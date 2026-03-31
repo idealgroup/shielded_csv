@@ -1,0 +1,81 @@
+use crate::{
+    claim::Claim,
+    resource::id::{ID, PrivateKey, PublicKey},
+    state::ledger::{BlockHeight, Ledger},
+};
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub struct AccountStateCommitment(pub u128);
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub struct Signature;
+
+/// An object that atomically:
+/// - nullifies an old account state, and
+/// - commits to a new account state.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub struct Tachygram {
+    /// Ephemeral public key from nullified account state
+    pub pubkey: PublicKey,
+    /// Commitment to new account state
+    pub msg: AccountStateCommitment,
+}
+
+impl Tachygram {
+    pub fn verify(&self, signature: &Signature) -> bool {
+        // TODO
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct InclusionProof(pub u128);
+
+impl InclusionProof {
+    pub fn verify(&self) -> bool {
+        // TODO
+        true
+    }
+}
+
+impl Claim for Tachygram {
+    type Resource = ID;
+    type State = Ledger;
+
+    type UniquenessProof = NonInclusionProof;
+    type UniquenessProofAux = PublicKey;
+
+    type ValidityProof = Signature;
+    type SerialNumber = PublicKey;
+
+    type InclusionProof = InclusionProof;
+}
+
+#[derive(Debug, Clone)]
+pub struct NonInclusionProof {
+    pub t0: BlockHeight,
+    pub t1: BlockHeight,
+    pub pubkey: PublicKey,
+}
+
+impl NonInclusionProof {
+    pub fn verify(&self) -> bool {
+        // TODO
+        true
+    }
+}
+
+impl PrivateKey {
+    pub fn sign_account_state(
+        &self,
+        account_state_commitment: &AccountStateCommitment,
+    ) -> (Tachygram, Signature) {
+        (
+            Tachygram {
+                pubkey: self.derive_pubkey(),
+                msg: account_state_commitment.clone(),
+            },
+            Signature,
+        )
+    }
+}

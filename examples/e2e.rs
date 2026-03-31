@@ -1,113 +1,159 @@
-//! E2E flow: Alice sending $5 to Bob
-
-use rand::rngs::StdRng;
+use rand::{RngExt, rngs::StdRng};
 use shielded_csv::{
-    account::{Account, ID},
-    ledger::Ledger,
-    resource::Resource,
-    state::State,
+    claim::{
+        note::{self, Note, SerialNumber},
+        tachygram::Tachygram,
+    },
+    resource::{
+        id::{ID, IDSeed, PrivateKey},
+        value::Value,
+    },
+    state::{
+        State,
+        account::{AccountState, GenesisAccount, StateTransitionProof},
+        ledger::Ledger,
+    },
 };
+
+fn initialise_account(
+    rng: &mut StdRng,
+    seed: IDSeed,
+    ledger: &mut Ledger,
+) -> (AccountState, Tachygram, StateTransitionProof) {
+    let privkey = seed.derive_privkey();
+
+    // Alice's genesis account
+    let genesis = GenesisAccount::from_seed(seed, rng);
+
+    // Alice's genesis tachygram
+    let genesis_commitment = {
+        let blind = rng.random();
+        genesis.commit(blind)
+    };
+    // Sign genesis account with privkey
+    let (tachygram, sig) = privkey.sign_account_state(&genesis_commitment);
+
+    // Submit tachygram to ledger
+    ledger.update(&tachygram, &sig, &ledger.signature());
+
+    // Initialise AliceID
+    let id = ID {
+        randomness: seed,
+        genesis_block_height: ledger.height(),
+    };
+
+    // Initialise sigma_alice
+    let sigma = AccountState {
+        id: id,
+        privkey: PrivateKey::random(rng),
+        balance: Value::default(),
+        incoming_notes: vec![],
+        outgoing_notes: vec![],
+        ledger_state: ledger.accumulator(),
+    };
+
+    let tachygram_inclusion_proof = ledger.prove_claim_inclusion(&tachygram);
+
+    // State transition proof for sigma_alice
+    let sigma_state_transition_proof =
+        AccountState::genesis(&genesis, &(tachygram, tachygram_inclusion_proof), &sigma);
+
+    (sigma, tachygram, sigma_state_transition_proof)
+}
 
 fn main() {
     let mut rng: StdRng = rand::make_rng();
-    let amount = 5.into();
 
-    // New ledger
+    // Instantiate a new ledger
     let mut ledger = Ledger::new();
 
-    // Alice ID
-    let alice = ID::random(&mut rng);
-    // Bob ID
-    let bob = ID::random(&mut rng);
+    // Initialise Alice's AccountState
+    let alice_seed = IDSeed::random(&mut rng);
+    let (mut sigma_alice, alice_genesis_tachygram, sigma_alice_state_transition_proof) =
+        initialise_account(&mut rng, alice_seed, &mut ledger);
 
-    // Alice's initial account state
-    let mut sigma_alice = Account::random(alice, &mut rng);
-    // Seed Alice account with $5
-    sigma_alice.mint(amount);
+    // Initialise Bob's AccountState
+    let bob_seed = IDSeed::random(&mut rng);
+    let (mut sigma_bob, _bob_genesis_tachygram, sigma_bob_state_transition_proof) =
+        initialise_account(&mut rng, bob_seed, &mut ledger);
 
-    // Bob's initial account state
-    let mut sigma_bob = Account::random(bob, &mut rng);
+    // Mint a $5 note to Alice out of thin air
+    // FIXME do not allow note construction in production
+    let minted_note = Note {
+        owner: sigma_alice.id(),
+        value: Value(5),
+        serial_number: SerialNumber::random(&mut rng),
+        ledger_state: Some(ledger.accumulator()),
+    };
 
-    // 1. Alice creates claim Y
-    // - update σ_A.balance -= val
-    let y_value = sigma_alice.spend_value(amount);
-    // - create note Y { value: val, owner: Bob, salt: u64 }
-    let y = y_value.create_claim(&sigma_alice, &bob);
+    // Uniqueness proof for `minted_note` in `sigma_alice`
+    let minted_note_uniqueness_proof =
+        sigma_alice.prove_claim_uniqueness(&minted_note.serial_number, &());
 
-    // Add Y to σ_A.outgoing_notes
-    sigma_alice.add_outgoing_note(y);
+    // Add $5 note to Alice's balance
+    let sigma_alice_state_transition_proof = sigma_alice.update(
+        &minted_note,
+        &note::ValidityProof::Mint(minted_note_uniqueness_proof),
+        &sigma_alice_state_transition_proof,
+    );
 
-    // 2. Alice creates claim σ'_A
-    let mut sigma2_alice = sigma_alice.new_privkey(&mut rng);
-    //  - sign σ'_A with σ_A.pubkey
-    let sigma_alice_tachygram = alice.create_claim(&sigma_alice, &sigma2_alice);
+    // Alice creates $1 Note addressed to Bob
+    let mut a2b_note = Note {
+        owner: sigma_bob.id(),
+        value: Value(1),
+        serial_number: SerialNumber::random(&mut rng),
+        ledger_state: None,
+    };
 
-    // 3. Ledger in state ω_ledger receives σ'_A.tachygram with ledger_state ω,
-    //    where σ'_A.ledger_state = ω
-    //     - ledger.check_claim(σ'_A)
-    //         - check σ'_A has a valid signature
-    //         - check ω < ω_ledger, i.e. σ'_A commits to an earlier ledger state
-    //           that is not from a different fork
-    ledger.check_claim(&sigma_alice_tachygram);
-    // - update ω_ledger = ω'
-    ledger.add_tachygram(sigma_alice_tachygram);
+    // Alice updates her balance to decrease $1
+    let sigma_alice_state_transition_proof = sigma_alice.update(
+        &a2b_note,
+        &note::ValidityProof::Spend,
+        &sigma_alice_state_transition_proof,
+    );
 
-    // 4. Construct uniqueness proof for σ'_A in ledger state ω'
-    //     - ω'.prove_uniqueness(σ'_A)
-    //         - exists σ^{old}_A.P signature over σ_A at time t_0
-    //         - exists σ_A.P signature over σ'_A at time t_1
-    //         - σ_A.P non-inclusion proof in ledger between t_0, t_1
-    //         - output σ'_A.uniqueness_proof
+    // Alice creates a new ephemeral private key
+    let alice_privkey = sigma_alice.privkey;
+    let mut sigma_alice = {
+        let new_privkey = PrivateKey::random(&mut rng);
+        sigma_alice.new_privkey(new_privkey)
+    };
 
-    // 5. Alice updates σ'_A.ledger_state to ω'
-    sigma2_alice.ledger_state = ledger.accumulator();
+    // Generate alice_tachygram
+    let (alice_tachygram, alice_tachygram_sig) = {
+        let blind = rng.random();
+        alice_privkey.sign_account_state(&sigma_alice.commit(blind))
+    };
 
-    // 6. Construct validity proof for σ'_A
-    //     - pub input: ω'
-    //     - σ'_A.prove_validity(ω')
-    //         - σ'_A.uniqueness_proof in ledger state ω'
-    //         - σ'_A is valid state transition from σ_A
-    //     - output σ'_A.validity_proof
+    // Submit alice_tachygram to ledger
+    ledger.update(&alice_tachygram, &alice_tachygram_sig, &ledger.signature());
 
-    // 7. Construct validity proof for Y
-    //     - σ'_A.prove_validity(Y)
-    //         - verify σ'_A.validity_proof
-    //         - check that note Y exists in state σ'_A
-    //         - attach σ'_A.ledger_state (ω') to note Y
+    // Finalise sigma_alice and ingest alice_tachygram uniqueness and inclusion
+    // proofs
+    let sigma_alice_state_transition_proof = sigma_alice.finalise(
+        &sigma_alice_state_transition_proof,
+        &alice_genesis_tachygram,
+        &alice_tachygram,
+        &ledger,
+    );
 
-    // 8. Bob receives note Y with ledger state ω'
-    //     - σ_B.check_claim(Y)
-    //         - verify Y.validity_proof
-    //         - Bob is receiver of Y
+    // Update a2b_note ledger_state
+    a2b_note.ledger_state = Some(sigma_alice.ledger_state);
 
-    // 9. Construct uniqueness proof for Y
-    //     - σ_B.prove_uniqueness(Y): non-inclusion of Y in Bob state σ_B
-    let y_uniqueness_proof = sigma_bob.prove_uniqueness(&y);
+    // Inclusion proof of `a2b_note` in `sigma_alice`
+    let a2b_note_inclusion_proof = sigma_alice.prove_claim_inclusion(&a2b_note);
 
-    // 10. Bob updates state
-    //     - verify σ_B.prove_uniqueness(Y)
-    //     - update account.ledger_state
-    //         - if ω' <= account.ledger_state then nothing
-    //         - else ω' > account.ledger_state then update account.ledger_state to ω'
-    //     - update σ_B.balance += Y.value
-    //     - add Y to σ_B.incoming_notes
-    //     - output σ'_B
+    // Uniqueness proof for `a2b_note` in `sigma_bob`
+    let a2b_note_uniqueness_proof = sigma_bob.prove_claim_uniqueness(&a2b_note.serial_number, &());
+
+    // Bob receives $1
+    let _sigma_bob_state_transition_proof = sigma_bob.update(
+        &a2b_note,
+        &note::ValidityProof::Receive(
+            sigma_alice_state_transition_proof,
+            a2b_note_inclusion_proof,
+            a2b_note_uniqueness_proof,
+        ),
+        &sigma_bob_state_transition_proof,
+    );
 }
-
-/*
-    - account has accumulator of notes, ledger has accumulator of id's?
-
-    resource.prove_local_validity(state)
-    resource.prove_uniqueness(state)
-    resource.verify_local_validity(state)
-    resource.verify_uniqueness(state)
-
-    1. check resource semantics i.e. well formation
-        - account checks that note is addressed to recipient
-        - ledger checks that nullifier is addressed to ledger
-    2. check non-inclusion
-        - account checks note has not been received before
-        - ledger checks nullifier has not appeared before
-
-
-*/

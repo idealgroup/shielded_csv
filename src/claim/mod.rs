@@ -10,12 +10,19 @@
 //! e.g. a tachygram is a claim, its account id is a resource
 //!     - state nullifier: pubkey
 //!     - state validity proof: signature using pubkey
+//!
 
-use crate::state::State;
+pub mod note;
+pub mod tachygram;
+
+use crate::{resource::Resource, state::State};
 
 pub trait Claim {
+    type Resource: Resource;
     type State: State;
+    type InclusionProof;
     type UniquenessProof;
+    type UniquenessProofAux;
     type ValidityProof;
     type SerialNumber;
 }
