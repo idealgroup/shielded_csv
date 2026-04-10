@@ -12,6 +12,7 @@
 //!     - state validity proof: signature using pubkey
 //!
 
+pub mod nonce;
 pub mod note;
 pub mod tachygram;
 
