@@ -12,15 +12,20 @@
 //!     - state validity proof: signature using pubkey
 //!
 
-pub mod nonce;
+pub mod hardware;
 pub mod note;
 pub mod tachygram;
 
 use crate::{resource::Resource, state::State};
 
 pub trait Claim {
+    /// The resource over which this claim is being made
     type Resource: Resource;
+
+    /// The state in which this claim is recorded. The claim must be unique
+    /// within the state.
     type State: State;
+
     type InclusionProof;
     type UniquenessProof;
     type UniquenessProofAux;

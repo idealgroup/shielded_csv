@@ -1,21 +1,46 @@
-use crate::{claim::nonce::Nonce, state::State};
+use rand::{RngExt, rngs::StdRng};
 
+use crate::{
+    claim::{
+        hardware::{HardwareClaim, HardwareClaimProof, Nonce},
+        tachygram::AccountStateCommitment,
+    },
+    state::State,
+};
+
+/// TODO revocation; use some global checkpoint of blacklist?
+/// Need to store incoming coin until it is finalised, so we can revert it
+/// "Insurance" component for victims of double-spend?
+/// Recipient has setting for maximum off-chain depth they would accept?
+/// "Hybrid design", offline is for preconf, periodically settle online
 pub struct Hardware {
     signing_key: PrivateKey,
     nonce: Nonce,
+    account_state_cm: AccountStateCommitment,
 }
 
 impl Hardware {
-    pub fn sign_nonce(&self) -> Signature {
-        Signature(0)
+    /// A new hardware wallet with nonce 0, initialised at the given
+    /// account state commitment.
+    pub fn new(account_state_cm: AccountStateCommitment) -> Self {
+        let mut rng: StdRng = rand::make_rng();
+        Self { signing_key: PrivateKey(rng.random()), nonce: Nonce::default(), account_state_cm }
+    }
+
+    /// Sign over the nonce and the account state commitment
+    pub fn sign_nonce_and_state_cm(&self) -> Signature {
+        let nonce: u128 = self.nonce.inner().into();
+
+        Signature(nonce ^ self.account_state_cm.0)
     }
 }
 
 impl State for Hardware {
-    type Genesis = Self;
+    type Genesis = AccountStateCommitment;
     type GenesisClaim = ();
 
-    type Claim = Nonce;
+    /// NB the tachygram pubkey is just fixed to the hardware pubkey
+    type Claim = HardwareClaim;
     type ValidityProof = Signature;
 
     fn genesis(
@@ -23,27 +48,35 @@ impl State for Hardware {
         genesis_claim: &Self::GenesisClaim,
         initial_state: &Self,
     ) -> Self::ValidityProof {
-        initial_state.sign_nonce()
+        initial_state.sign_nonce_and_state_cm()
     }
 
     fn update(
         &mut self,
-        claim: &Self::Claim,
-        claim_validity_proof: &<Self::Claim as crate::claim::Claim>::ValidityProof,
-        state_validity_proof: &Self::ValidityProof,
-    ) -> Self::ValidityProof {
+        claim: &HardwareClaim,
+        _claim_validity_proof: &<Self::Claim as crate::claim::Claim>::ValidityProof,
+        state_validity_proof: &Signature,
+    ) -> Signature {
+        // Increment nonce
         self.nonce.increment();
-        self.sign_nonce()
+
+        // Update account state commitment
+        self.account_state_cm = claim.account_state_cm;
+
+        self.sign_nonce_and_state_cm()
     }
 
     fn prove_claim_inclusion(
         &self,
         claim: &Self::Claim,
     ) -> <Self::Claim as crate::claim::Claim>::InclusionProof {
-        assert!(*claim <= self.nonce);
-        let sig = self.sign_nonce();
+        let sig = self.sign_nonce_and_state_cm();
 
-        (sig, self.signing_key.derive_pubkey(), self.nonce)
+        HardwareClaimProof {
+            signature: sig,
+            pubkey: self.signing_key.derive_pubkey(),
+            nonce: self.nonce,
+        }
     }
 
     fn prove_claim_uniqueness(
@@ -51,11 +84,13 @@ impl State for Hardware {
         claim: &<Self::Claim as crate::claim::Claim>::SerialNumber,
         aux: &<Self::Claim as crate::claim::Claim>::UniquenessProofAux,
     ) -> <Self::Claim as crate::claim::Claim>::UniquenessProof {
-        assert!(claim.inner() - 1 == self.nonce.inner());
+        let sig = self.sign_nonce_and_state_cm();
 
-        let sig = self.sign_nonce();
-
-        (sig, self.signing_key.derive_pubkey(), self.nonce)
+        HardwareClaimProof {
+            signature: sig,
+            pubkey: self.signing_key.derive_pubkey(),
+            nonce: self.nonce,
+        }
     }
 }
 
