@@ -2,45 +2,149 @@ use rand::{RngExt, rngs::StdRng};
 
 use crate::{
     claim::{
-        hardware::{HardwareClaim, HardwareClaimProof, Nonce},
-        tachygram::AccountStateCommitment,
+        note::Note,
+        tachygram::{self, AccountStateCommitment, Tachygram},
     },
     state::State,
 };
 
-/// TODO revocation; use some global checkpoint of blacklist?
-/// Need to store incoming coin until it is finalised, so we can revert it
-/// "Insurance" component for victims of double-spend?
-/// Recipient has setting for maximum off-chain depth they would accept?
-/// "Hybrid design", offline is for preconf, periodically settle online
+/// Monotonic counter
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Nonce(u64);
+
+impl Nonce {
+    pub fn inner(&self) -> u64 {
+        self.0
+    }
+
+    pub fn increment(&mut self) {
+        self.0 += 1;
+    }
+}
+
+/// Attestation by issuer of hardware
+#[derive(Debug, Clone, Copy)]
+pub struct Attestation(u128);
+
 pub struct Hardware {
-    signing_key: PrivateKey,
+    /// Attestation by issuer of hardware. This is hard-coded in the hardware.
+    /// Signature over `private_key` by trusted authority.
+    attestation: Attestation,
+    /// Private key hard-coded in the hardware.
+    /// Root key, signs output of firmware.
+    private_key: PrivateKey,
+    /// Public key hard-coded in the hardware.
+    public_key: PublicKey,
+    /// Programmable firmware loaded on the hardware.
+    /// The programme output is signed by the hardware's `private_key`.
+    pub firmware: Firmware,
+}
+
+/// Zero-knowledge proof of hardware claim, concealing the pubkey.
+/// The proof relation also includes attestation and non-membership in the
+/// revocation list.
+pub struct HardwareProof {
+    /// Signature over pubkey by issuing authority
+    /// Conceptually, this is a device-bound credential
+    /// [pub input] issuer pubkey
+    pub attestation: Attestation,
+    /// [private input] Long-lived key in the hardware
+    pub pubkey: PublicKey,
+    /// Signature of pubkey over nonce and account state cm
+    pub signature: Signature,
+    pub nonce: Nonce,
+    /// FIXME change this to non-inclusion proof in revocation_list
+    pub revocation_list: Vec<PublicKey>,
+}
+
+/// Programmable firmware loaded on the hardware via secure boot process.
+/// Need to store incoming coin until it is finalised, so we can revert it
+pub struct Firmware {
+    /// A monotonic counter.
     nonce: Nonce,
+    /// The latest account state commitment signed by the hardware.
+    /// This is programmable.
     account_state_cm: AccountStateCommitment,
+    /// The maximum off-chain payment depth that this recipient will accept.
+    /// TODO max_revocation_list_age? Is this the same as max_preconf_depth?
+    max_preconf_depth: u64,
+    /// List of pubkeys of revoked hardware
+    revocation_list: Vec<PublicKey>,
+    /// List of incoming (notes, (old_tachygram, signature), (tachygram, signature)) that have not
+    /// been submitted to the ledger
+    pub unfinalised_notes: Vec<(
+        Note,
+        (Tachygram, tachygram::Signature),
+        (Tachygram, tachygram::Signature),
+    )>,
+}
+
+impl Firmware {
+    pub fn new(
+        account_state_cm: AccountStateCommitment,
+        max_preconf_depth: u64,
+        revocation_list: Vec<PublicKey>,
+    ) -> Self {
+        Firmware {
+            nonce: Nonce::default(),
+            account_state_cm,
+            max_preconf_depth,
+            revocation_list,
+            unfinalised_notes: Vec::new(),
+        }
+    }
 }
 
 impl Hardware {
     /// A new hardware wallet with nonce 0, initialised at the given
     /// account state commitment.
-    pub fn new(account_state_cm: AccountStateCommitment) -> Self {
+    pub fn new(
+        account_state_cm: AccountStateCommitment,
+        max_preconf_depth: u64,
+        revocation_list: Vec<PublicKey>,
+    ) -> Self {
         let mut rng: StdRng = rand::make_rng();
-        Self { signing_key: PrivateKey(rng.random()), nonce: Nonce::default(), account_state_cm }
+
+        let firmware = Firmware::new(account_state_cm, max_preconf_depth, revocation_list);
+
+        let private_key = PrivateKey(rng.random());
+        let public_key = private_key.derive_pubkey();
+
+        Self {
+            attestation: Attestation(rng.random()),
+            private_key,
+            public_key,
+            firmware,
+        }
+    }
+
+    pub fn nonce(&self) -> Nonce {
+        self.firmware.nonce
+    }
+
+    pub fn hardware_claim_proof(&self, signature: Signature) -> HardwareProof {
+        HardwareProof {
+            attestation: self.attestation,
+            pubkey: self.public_key,
+            signature,
+            nonce: self.firmware.nonce,
+            revocation_list: self.firmware.revocation_list.clone(),
+        }
     }
 
     /// Sign over the nonce and the account state commitment
     pub fn sign_nonce_and_state_cm(&self) -> Signature {
-        let nonce: u128 = self.nonce.inner().into();
+        let nonce: u128 = self.firmware.nonce.inner().into();
 
-        Signature(nonce ^ self.account_state_cm.0)
+        Signature(nonce ^ self.firmware.account_state_cm.0)
     }
 }
 
 impl State for Hardware {
-    type Genesis = AccountStateCommitment;
+    type Genesis = Self;
     type GenesisClaim = ();
 
-    /// NB the tachygram pubkey is just fixed to the hardware pubkey
-    type Claim = HardwareClaim;
+    type Claim = Tachygram;
     type ValidityProof = Signature;
 
     fn genesis(
@@ -53,15 +157,15 @@ impl State for Hardware {
 
     fn update(
         &mut self,
-        claim: &HardwareClaim,
+        claim: &Tachygram,
         _claim_validity_proof: &<Self::Claim as crate::claim::Claim>::ValidityProof,
-        state_validity_proof: &Signature,
+        _state_validity_proof: &Signature,
     ) -> Signature {
         // Increment nonce
-        self.nonce.increment();
+        self.firmware.nonce.increment();
 
         // Update account state commitment
-        self.account_state_cm = claim.account_state_cm;
+        self.firmware.account_state_cm = claim.msg;
 
         self.sign_nonce_and_state_cm()
     }
@@ -70,13 +174,7 @@ impl State for Hardware {
         &self,
         claim: &Self::Claim,
     ) -> <Self::Claim as crate::claim::Claim>::InclusionProof {
-        let sig = self.sign_nonce_and_state_cm();
-
-        HardwareClaimProof {
-            signature: sig,
-            pubkey: self.signing_key.derive_pubkey(),
-            nonce: self.nonce,
-        }
+        unimplemented!()
     }
 
     fn prove_claim_uniqueness(
@@ -84,18 +182,16 @@ impl State for Hardware {
         claim: &<Self::Claim as crate::claim::Claim>::SerialNumber,
         aux: &<Self::Claim as crate::claim::Claim>::UniquenessProofAux,
     ) -> <Self::Claim as crate::claim::Claim>::UniquenessProof {
-        let sig = self.sign_nonce_and_state_cm();
-
-        HardwareClaimProof {
-            signature: sig,
-            pubkey: self.signing_key.derive_pubkey(),
-            nonce: self.nonce,
-        }
+        unimplemented!()
     }
 }
 
 pub struct PrivateKey(pub u128);
+
+#[derive(Debug, Clone, Copy)]
 pub struct PublicKey(pub u128);
+
+#[derive(Debug, Clone, Copy)]
 pub struct Signature(pub u128);
 
 impl Signature {

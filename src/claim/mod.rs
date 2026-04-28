@@ -12,7 +12,6 @@
 //!     - state validity proof: signature using pubkey
 //!
 
-pub mod hardware;
 pub mod note;
 pub mod tachygram;
 

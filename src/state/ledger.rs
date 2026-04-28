@@ -1,7 +1,10 @@
 use crate::{
     claim::tachygram::{self, Tachygram},
     resource::id::PublicKey,
-    state::State,
+    state::{
+        State,
+        account::{AccountState, StateTransitionProof},
+    },
 };
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -39,6 +42,31 @@ impl Ledger {
 
     pub fn advance_height(&mut self, num_blocks: u64) {
         self.height = BlockHeight(self.height.0 + num_blocks)
+    }
+}
+
+impl AccountState {
+    /// Ingest tachygram inclusion and uniqueness proofs
+    /// TODO: abstract this over consensus and hardware
+    pub fn finalise(
+        &mut self,
+        state_transition_proof: &StateTransitionProof,
+        old_tachygram: &Tachygram,
+        tachygram: &Tachygram,
+        ledger: &Ledger,
+    ) -> StateTransitionProof {
+        assert!(state_transition_proof.verify());
+
+        let tachygram_inclusion_proof = ledger.prove_claim_inclusion(tachygram);
+        assert!(tachygram_inclusion_proof.verify());
+
+        let tachygram_uniqueness_proof =
+            ledger.prove_claim_uniqueness(&tachygram.pubkey, &old_tachygram.pubkey);
+        assert!(tachygram_uniqueness_proof.verify());
+
+        self.ledger_state = ledger.accumulator();
+
+        StateTransitionProof(1)
     }
 }
 

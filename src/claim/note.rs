@@ -18,7 +18,7 @@ impl SerialNumber {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct InclusionProof(pub u128);
 
 impl InclusionProof {
@@ -28,7 +28,7 @@ impl InclusionProof {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub enum NonInclusionProof {
     Dummy,
     Proof(u128),
@@ -64,7 +64,7 @@ impl ValidityProof {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct Note {
     pub owner: ID,
     pub value: Value,
