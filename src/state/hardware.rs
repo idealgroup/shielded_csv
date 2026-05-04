@@ -5,7 +5,7 @@ use crate::{
         note::Note,
         tachygram::{self, AccountStateCommitment, Tachygram},
     },
-    state::State,
+    state::{State, account::StateTransitionProof},
 };
 
 /// Monotonic counter
@@ -40,6 +40,7 @@ pub struct Hardware {
     pub firmware: Firmware,
 }
 
+#[derive(Debug, Clone)]
 /// Zero-knowledge proof of hardware claim, concealing the pubkey.
 /// The proof relation also includes attestation and non-membership in the
 /// revocation list.
@@ -145,7 +146,7 @@ impl State for Hardware {
     type GenesisClaim = ();
 
     type Claim = Tachygram;
-    type ValidityProof = HardwareProof;
+    type ValidityProof = StateTransitionProof;
 
     fn genesis(
         genesis_state: &Self::Genesis,
@@ -153,15 +154,20 @@ impl State for Hardware {
         initial_state: &Self,
     ) -> Self::ValidityProof {
         let signature = initial_state.sign_nonce_and_state_cm();
-        genesis_state.hardware_claim_proof(signature)
+        let hardware_proof = genesis_state.hardware_claim_proof(signature);
+
+        StateTransitionProof::Hardware(hardware_proof)
     }
 
     fn update(
         &mut self,
         claim: &Tachygram,
         _claim_validity_proof: &<Self::Claim as crate::claim::Claim>::ValidityProof,
-        _state_validity_proof: &HardwareProof,
-    ) -> HardwareProof {
+        state_validity_proof: &StateTransitionProof,
+    ) -> StateTransitionProof {
+        // FIXME recursive proof should be included in HardwareProof
+        assert!(state_validity_proof.verify());
+
         // Increment nonce
         self.firmware.nonce.increment();
 
@@ -169,7 +175,9 @@ impl State for Hardware {
         self.firmware.account_state_cm = claim.msg;
 
         let signature = self.sign_nonce_and_state_cm();
-        self.hardware_claim_proof(signature)
+        let hardware_proof = self.hardware_claim_proof(signature);
+
+        StateTransitionProof::Hardware(hardware_proof)
     }
 
     fn prove_claim_inclusion(

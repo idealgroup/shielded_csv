@@ -104,7 +104,8 @@ fn main() {
         alice_max_preconf_depth,
         revocation_list.clone(),
     );
-    let alice_hardware_signature = Hardware::genesis(&alice_hardware, &(), &alice_hardware);
+    let sigma_alice_state_transition_proof =
+        Hardware::genesis(&alice_hardware, &(), &alice_hardware);
 
     // Initialise Bob's AccountState
     let bob_seed = IDSeed::random(&mut rng);
@@ -154,7 +155,7 @@ fn main() {
 
     // Alice creates a new ephemeral private key
     let alice_privkey = sigma_alice.privkey;
-    let mut sigma_alice = {
+    let sigma_alice = {
         let new_privkey = PrivateKey::random(&mut rng);
         sigma_alice.new_privkey(new_privkey)
     };
@@ -166,11 +167,10 @@ fn main() {
     };
 
     // Sign alice_tachygram with alice_hardware
-    // FIXME Bob should verify this
-    let alice_hardware_claim_validity_proof = alice_hardware.update(
+    let sigma_alice_state_transition_proof = alice_hardware.update(
         &alice_tachygram,
         &alice_tachygram_sig,
-        &alice_hardware_signature,
+        &sigma_alice_state_transition_proof,
     );
 
     // Inclusion proof of `a2b_note` in `sigma_alice`
@@ -184,8 +184,7 @@ fn main() {
     let sigma_bob_state_transition_proof = sigma_bob.update(
         &a2b_note,
         &note::ValidityProof::Receive(
-            // FIXME take HardwareProof here
-            sigma_alice_state_transition_proof,
+            sigma_alice_state_transition_proof.clone(),
             a2b_note_inclusion_proof,
             a2b_note_uniqueness_proof,
         ),
@@ -212,14 +211,8 @@ fn main() {
 
     // Finalise sigma_alice and ingest alice_tachygram uniqueness and inclusion
     // proofs
-    // FIXME this should be done by Bob, but Alice needs to update her
-    // ledger_state
-    let sigma_alice_state_transition_proof = sigma_alice.finalise(
-        &sigma_alice_state_transition_proof,
-        &alice_genesis_tachygram,
-        &alice_tachygram,
-        &ledger,
-    );
+    let (sigma_alice_state_transition_proof, _accumulator) = sigma_alice_state_transition_proof
+        .finalise(&alice_genesis_tachygram, &alice_tachygram, &ledger);
 
     // Bob updates his state using Alice's finalised state
     let _sigma_bob_state_transition_proof = sigma_bob.update(

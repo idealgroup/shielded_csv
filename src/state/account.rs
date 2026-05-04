@@ -34,6 +34,7 @@ use crate::{
     },
     state::{
         State,
+        hardware::HardwareProof,
         ledger::{self, Accumulator, Ledger},
     },
 };
@@ -89,13 +90,14 @@ impl AccountState {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum StateTransitionProof {
     Genesis,
     Finalise,
     UpdateLedgerState,
     IncomingNote,
     OutgoingNote,
+    Hardware(HardwareProof),
 }
 
 impl StateTransitionProof {
