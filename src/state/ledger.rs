@@ -4,6 +4,7 @@ use crate::{
     state::{
         State,
         account::{AccountState, StateTransitionProof},
+        hardware,
     },
 };
 
@@ -16,6 +17,7 @@ pub struct Ledger {
     accumulator: Accumulator,
     tachygrams: Vec<(Tachygram, BlockHeight)>,
     signature: ValidatorSignature,
+    revocation_list: Vec<hardware::PublicKey>,
 }
 
 impl Ledger {
@@ -25,11 +27,16 @@ impl Ledger {
             accumulator: Accumulator(0),
             tachygrams: vec![],
             signature: ValidatorSignature,
+            revocation_list: vec![],
         }
     }
 
     pub fn accumulator(&self) -> Accumulator {
         self.accumulator
+    }
+
+    pub fn revocation_list(&self) -> Vec<hardware::PublicKey> {
+        self.revocation_list.clone()
     }
 
     pub fn signature(&self) -> ValidatorSignature {
@@ -42,6 +49,10 @@ impl Ledger {
 
     pub fn advance_height(&mut self, num_blocks: u64) {
         self.height = BlockHeight(self.height.0 + num_blocks)
+    }
+
+    pub fn revoke_hardware(&mut self, hardware: hardware::PublicKey) {
+        self.revocation_list.push(hardware);
     }
 }
 

@@ -5,7 +5,11 @@ use crate::{
         note::Note,
         tachygram::{self, AccountStateCommitment, Tachygram},
     },
-    state::{State, account::StateTransitionProof},
+    state::{
+        State,
+        account::StateTransitionProof,
+        ledger::{Accumulator, Ledger},
+    },
 };
 
 /// Monotonic counter
@@ -25,6 +29,10 @@ impl Nonce {
 /// Attestation by issuer of hardware
 #[derive(Debug, Clone, Copy)]
 pub struct Attestation(u128);
+
+#[derive(Debug, Clone)]
+/// Proof that a given `PubKey` is not revoked in some ledger state
+pub struct NonRevocationProof(PublicKey, Accumulator);
 
 pub struct Hardware {
     /// Attestation by issuer of hardware. This is hard-coded in the hardware.
@@ -54,8 +62,7 @@ pub struct HardwareProof {
     /// Signature of pubkey over nonce and account state cm
     pub signature: Signature,
     pub nonce: Nonce,
-    /// FIXME change this to non-inclusion proof in revocation_list
-    pub revocation_list: Vec<PublicKey>,
+    pub non_revocation_proof: NonRevocationProof,
 }
 
 /// Programmable firmware loaded on the hardware via secure boot process.
@@ -78,20 +85,23 @@ pub struct Firmware {
         (Tachygram, tachygram::Signature),
         (Tachygram, tachygram::Signature),
     )>,
+    /// The latest ledger accumulator seen by the firmware.
+    pub accumulator: Accumulator,
 }
 
 impl Firmware {
     pub fn new(
         account_state_cm: AccountStateCommitment,
         max_preconf_depth: u64,
-        revocation_list: Vec<PublicKey>,
+        ledger: &Ledger,
     ) -> Self {
         Firmware {
             nonce: Nonce::default(),
             account_state_cm,
             max_preconf_depth,
-            revocation_list,
             unfinalised_notes: Vec::new(),
+            revocation_list: ledger.revocation_list(),
+            accumulator: ledger.accumulator(),
         }
     }
 }
@@ -102,11 +112,11 @@ impl Hardware {
     pub fn new(
         account_state_cm: AccountStateCommitment,
         max_preconf_depth: u64,
-        revocation_list: Vec<PublicKey>,
+        ledger: &Ledger,
     ) -> Self {
         let mut rng: StdRng = rand::make_rng();
 
-        let firmware = Firmware::new(account_state_cm, max_preconf_depth, revocation_list);
+        let firmware = Firmware::new(account_state_cm, max_preconf_depth, ledger);
 
         let private_key = PrivateKey(rng.random());
         let public_key = private_key.derive_pubkey();
@@ -124,12 +134,14 @@ impl Hardware {
     }
 
     pub fn hardware_claim_proof(&self, signature: Signature) -> HardwareProof {
+        let non_revocation_proof = NonRevocationProof(self.public_key, self.firmware.accumulator);
+
         HardwareProof {
             attestation: self.attestation,
             pubkey: self.public_key,
             signature,
             nonce: self.firmware.nonce,
-            revocation_list: self.firmware.revocation_list.clone(),
+            non_revocation_proof,
         }
     }
 

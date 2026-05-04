@@ -89,12 +89,12 @@ fn main() {
     let mut rng: StdRng = rand::make_rng();
     let alice_max_preconf_depth = 0;
     let bob_max_preconf_depth = 1;
-    let revocation_list = Vec::new();
 
     // Instantiate a new ledger
     let mut ledger = Ledger::new();
 
     // Initialise Alice's AccountState
+    // FIXME ingest state transition proof somewhere?
     let alice_seed = IDSeed::random(&mut rng);
     let (mut sigma_alice, alice_genesis_tachygram, sigma_alice_state_transition_proof) =
         initialise_account(&mut rng, alice_seed, &mut ledger);
@@ -102,7 +102,7 @@ fn main() {
     let mut alice_hardware = Hardware::new(
         alice_genesis_tachygram.msg,
         alice_max_preconf_depth,
-        revocation_list.clone(),
+        &ledger,
     );
     let sigma_alice_state_transition_proof =
         Hardware::genesis(&alice_hardware, &(), &alice_hardware);
@@ -112,11 +112,7 @@ fn main() {
     let (mut sigma_bob, bob_genesis_tachygram, sigma_bob_state_transition_proof) =
         initialise_account(&mut rng, bob_seed, &mut ledger);
     // Instantiate bob's hardware
-    let mut bob_hardware = Hardware::new(
-        bob_genesis_tachygram.msg,
-        bob_max_preconf_depth,
-        revocation_list,
-    );
+    let mut bob_hardware = Hardware::new(bob_genesis_tachygram.msg, bob_max_preconf_depth, &ledger);
 
     // Mint a $5 note to Alice out of thin air
     // FIXME do not allow note construction in production
