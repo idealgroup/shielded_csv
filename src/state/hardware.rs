@@ -145,29 +145,31 @@ impl State for Hardware {
     type GenesisClaim = ();
 
     type Claim = Tachygram;
-    type ValidityProof = Signature;
+    type ValidityProof = HardwareProof;
 
     fn genesis(
         genesis_state: &Self::Genesis,
         genesis_claim: &Self::GenesisClaim,
         initial_state: &Self,
     ) -> Self::ValidityProof {
-        initial_state.sign_nonce_and_state_cm()
+        let signature = initial_state.sign_nonce_and_state_cm();
+        genesis_state.hardware_claim_proof(signature)
     }
 
     fn update(
         &mut self,
         claim: &Tachygram,
         _claim_validity_proof: &<Self::Claim as crate::claim::Claim>::ValidityProof,
-        _state_validity_proof: &Signature,
-    ) -> Signature {
+        _state_validity_proof: &HardwareProof,
+    ) -> HardwareProof {
         // Increment nonce
         self.firmware.nonce.increment();
 
         // Update account state commitment
         self.firmware.account_state_cm = claim.msg;
 
-        self.sign_nonce_and_state_cm()
+        let signature = self.sign_nonce_and_state_cm();
+        self.hardware_claim_proof(signature)
     }
 
     fn prove_claim_inclusion(

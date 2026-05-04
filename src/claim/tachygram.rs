@@ -1,7 +1,7 @@
 use crate::{
     claim::Claim,
     resource::id::{ID, PrivateKey, PublicKey},
-    state::ledger::{BlockHeight, Ledger},
+    state::ledger::{Accumulator, BlockHeight, Ledger},
 };
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -29,7 +29,10 @@ impl Tachygram {
 }
 
 #[derive(Debug, Clone)]
-pub struct InclusionProof(pub u128);
+pub struct InclusionProof {
+    pub account_state_commitment: AccountStateCommitment,
+    pub accumulator: Accumulator,
+}
 
 impl InclusionProof {
     pub fn verify(&self) -> bool {
@@ -56,6 +59,7 @@ pub struct NonInclusionProof {
     pub t0: BlockHeight,
     pub t1: BlockHeight,
     pub pubkey: PublicKey,
+    pub t1_accumulator: Accumulator,
 }
 
 impl NonInclusionProof {

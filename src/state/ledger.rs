@@ -46,27 +46,16 @@ impl Ledger {
 }
 
 impl AccountState {
-    /// Ingest tachygram inclusion and uniqueness proofs
-    /// TODO: abstract this over consensus and hardware
-    pub fn finalise(
+    pub fn update_ledger_state(
         &mut self,
-        state_transition_proof: &StateTransitionProof,
-        old_tachygram: &Tachygram,
-        tachygram: &Tachygram,
-        ledger: &Ledger,
+        state_transition_proof: StateTransitionProof,
+        accumulator: Accumulator,
     ) -> StateTransitionProof {
         assert!(state_transition_proof.verify());
 
-        let tachygram_inclusion_proof = ledger.prove_claim_inclusion(tachygram);
-        assert!(tachygram_inclusion_proof.verify());
+        self.ledger_state = accumulator;
 
-        let tachygram_uniqueness_proof =
-            ledger.prove_claim_uniqueness(&tachygram.pubkey, &old_tachygram.pubkey);
-        assert!(tachygram_uniqueness_proof.verify());
-
-        self.ledger_state = ledger.accumulator();
-
-        StateTransitionProof(1)
+        StateTransitionProof::UpdateLedgerState
     }
 }
 
@@ -134,7 +123,10 @@ impl State for Ledger {
                 .any(|t| t == *tachygram)
         );
 
-        tachygram::InclusionProof(0)
+        tachygram::InclusionProof {
+            account_state_commitment: tachygram.msg,
+            accumulator: self.accumulator,
+        }
     }
 
     /// Prove uniqueness of tachygram.pubkey in ledger
@@ -179,6 +171,7 @@ impl State for Ledger {
             t0,
             t1,
             pubkey: *pubkey,
+            t1_accumulator: self.accumulator,
         }
     }
 }

@@ -167,12 +167,7 @@ fn main() {
 
     // Sign alice_tachygram with alice_hardware
     // FIXME Bob should verify this
-    let alice_hardware_claim_validity_proof = {
-        let alice_hardware_signature = alice_hardware.sign_nonce_and_state_cm();
-        alice_hardware.hardware_claim_proof(alice_hardware_signature)
-    };
-
-    alice_hardware.update(
+    let alice_hardware_claim_validity_proof = alice_hardware.update(
         &alice_tachygram,
         &alice_tachygram_sig,
         &alice_hardware_signature,

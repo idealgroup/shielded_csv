@@ -130,12 +130,11 @@ fn main() {
 
     // Finalise sigma_alice and ingest alice_tachygram uniqueness and inclusion
     // proofs
-    let sigma_alice_state_transition_proof = sigma_alice.finalise(
-        &sigma_alice_state_transition_proof,
-        &alice_genesis_tachygram,
-        &alice_tachygram,
-        &ledger,
-    );
+    let (sigma_alice_state_transition_proof, accumulator) = sigma_alice_state_transition_proof
+        .finalise(&alice_genesis_tachygram, &alice_tachygram, &ledger);
+
+    let sigma_alice_state_transition_proof =
+        sigma_alice.update_ledger_state(sigma_alice_state_transition_proof, accumulator);
 
     // Update a2b_note ledger_state
     a2b_note.ledger_state = Some(sigma_alice.ledger_state);

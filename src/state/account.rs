@@ -32,7 +32,10 @@ use crate::{
         id::{ID, IDSeed, PrivateKey},
         value::Value,
     },
-    state::{State, ledger},
+    state::{
+        State,
+        ledger::{self, Accumulator, Ledger},
+    },
 };
 
 pub struct GenesisAccount {
@@ -87,12 +90,38 @@ impl AccountState {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct StateTransitionProof(pub u128);
+pub enum StateTransitionProof {
+    Genesis,
+    Finalise,
+    UpdateLedgerState,
+    IncomingNote,
+    OutgoingNote,
+}
 
 impl StateTransitionProof {
     pub fn verify(&self) -> bool {
         // TODO
         true
+    }
+
+    /// Ingest tachygram inclusion and uniqueness proofs
+    /// TODO: abstract this over consensus and hardware
+    pub fn finalise(
+        &self,
+        old_tachygram: &Tachygram,
+        tachygram: &Tachygram,
+        ledger: &Ledger,
+    ) -> (StateTransitionProof, Accumulator) {
+        assert!(self.verify());
+
+        let tachygram_inclusion_proof = ledger.prove_claim_inclusion(tachygram);
+        assert!(tachygram_inclusion_proof.verify());
+
+        let tachygram_uniqueness_proof =
+            ledger.prove_claim_uniqueness(&tachygram.pubkey, &old_tachygram.pubkey);
+        assert!(tachygram_uniqueness_proof.verify());
+
+        (StateTransitionProof::Finalise, ledger.accumulator())
     }
 }
 
@@ -120,7 +149,7 @@ impl State for AccountState {
         // FIXME Must we check genesis state commitment is consistent with
         // tachygram?
 
-        StateTransitionProof(0)
+        StateTransitionProof::Genesis
     }
 
     /// Add note to account state, and produce validity proof for new state.
@@ -144,13 +173,13 @@ impl State for AccountState {
             // Advance account.ledger_state to max(account.ledger_state, note.ledger_state)
             // and assert that they are in the same fork
 
-            StateTransitionProof(1)
+            StateTransitionProof::IncomingNote
         } else {
             // Outgoing note
             self.outgoing_notes.push(note.serial_number);
             self.balance -= note.value;
 
-            StateTransitionProof(2)
+            StateTransitionProof::OutgoingNote
         }
     }
 
