@@ -35,3 +35,5 @@ pub mod claim;
 #[allow(dead_code)]
 #[allow(unused_variables)]
 pub mod state;
+
+pub mod settlement;
