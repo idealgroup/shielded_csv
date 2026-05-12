@@ -116,6 +116,8 @@ impl StateTransitionProof {
     ) -> (StateTransitionProof, Accumulator) {
         assert!(self.verify());
 
+        // FIXME include tachygram well formation proof?
+
         let tachygram_inclusion_proof = ledger.prove_claim_inclusion(tachygram);
         assert!(tachygram_inclusion_proof.verify());
 

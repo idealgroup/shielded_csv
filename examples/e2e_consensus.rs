@@ -31,7 +31,7 @@ fn initialise_account(
         genesis.commit(blind)
     };
     // Sign genesis account with privkey
-    let (tachygram, sig) = privkey.sign_account_state(&genesis_commitment);
+    let (tachygram, sig) = privkey.sign_account_state(seed, &genesis_commitment);
 
     // Submit tachygram to ledger
     ledger.update(&tachygram, &sig, &ledger.signature());
@@ -122,7 +122,7 @@ fn main() {
     // Generate alice_tachygram
     let (alice_tachygram, alice_tachygram_sig) = {
         let blind = rng.random();
-        alice_privkey.sign_account_state(&sigma_alice.commit(blind))
+        alice_privkey.sign_account_state(sigma_alice.id().randomness, &sigma_alice.commit(blind))
     };
 
     // Submit alice_tachygram to ledger

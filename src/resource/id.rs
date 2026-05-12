@@ -18,7 +18,7 @@ impl Resource for ID {
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
-pub struct IDSeed(u128);
+pub struct IDSeed(pub u128);
 
 impl IDSeed {
     pub fn random(rng: &mut StdRng) -> Self {
