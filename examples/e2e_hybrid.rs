@@ -37,7 +37,7 @@ use shielded_csv::{
     state::{
         State,
         account::{AccountState, GenesisAccount, StateTransitionProof},
-        hardware::Hardware,
+        hardware::Host,
         ledger::Ledger,
     },
 };
@@ -125,17 +125,17 @@ fn main() {
         sigma_alice_state_transition_proof,
     ) = initialise_account(&mut rng, alice_seed, &mut ledger);
 
-    // Instantiate Alice's hardware
-    let mut alice_hardware = Hardware::new(
+    // Instantiate Alice's hardware host
+    let mut alice_host = Host::new(
         // Genesis account state commitment
         alice_genesis_tachygram.msg,
         alice_max_preconf_depth,
         &ledger,
     );
-    let sigma_alice_state_transition_proof = Hardware::genesis(
-        &alice_hardware,
+    let sigma_alice_state_transition_proof = Host::genesis(
+        &sigma_alice,
         &sigma_alice_state_transition_proof,
-        &alice_hardware,
+        &alice_host,
     );
 
     // Initialise Bob's AccountState
@@ -146,8 +146,8 @@ fn main() {
         _bob_genesis_well_formation_proof,
         sigma_bob_state_transition_proof,
     ) = initialise_account(&mut rng, bob_seed, &mut ledger);
-    // Instantiate bob's hardware
-    let mut bob_hardware = Hardware::new(bob_genesis_tachygram.msg, bob_max_preconf_depth, &ledger);
+    // Instantiate bob's hardware host
+    let mut bob_host = Host::new(bob_genesis_tachygram.msg, bob_max_preconf_depth, &ledger);
 
     // Mint a $5 note to Alice out of thin air
     let minted_note = Note {
@@ -196,8 +196,8 @@ fn main() {
         alice_privkey.sign_account_state(sigma_alice.id().randomness, &sigma_alice.commit(blind))
     };
 
-    // Sign alice_tachygram with alice_hardware
-    let sigma_alice_state_transition_proof = alice_hardware.update(
+    // Sign alice_tachygram with Alice's hardware host
+    let sigma_alice_state_transition_proof = alice_host.update(
         &alice_tachygram,
         &(alice_tachygram_sig, alice_well_formation_proof),
         &sigma_alice_state_transition_proof,
@@ -221,24 +221,19 @@ fn main() {
         &sigma_bob_state_transition_proof,
     );
 
-    // Bob adds a2b_note and the corresponding tachygrams to his firmware's
+    // Bob adds a2b_note and the corresponding tachygrams to his host's
     // `unfinalised_notes`.
     // He also adds Alice's unfinalised notes.
-    let unfinalised_notes =
-        alice_hardware
-            .firmware
-            .unfinalised_notes
-            .into_iter()
-            .chain(std::iter::once((
-                a2b_note,
-                (alice_genesis_tachygram, alice_genesis_well_formation_proof),
-                (alice_tachygram, alice_well_formation_proof),
-            )));
+    let unfinalised_notes = alice_host
+        .unfinalised_notes
+        .into_iter()
+        .chain(std::iter::once((
+            a2b_note,
+            (alice_genesis_tachygram, alice_genesis_well_formation_proof),
+            (alice_tachygram, alice_well_formation_proof),
+        )));
     for unfinalised_note in unfinalised_notes {
-        bob_hardware
-            .firmware
-            .unfinalised_notes
-            .push(unfinalised_note);
+        bob_host.unfinalised_notes.push(unfinalised_note);
     }
 
     // Bob submits Alice's tachygram to the ledger
@@ -246,7 +241,7 @@ fn main() {
         _,
         (old_tachygram, old_tachygram_well_formation_proof),
         (tachygram, tachygram_well_formation_proof),
-    ) in bob_hardware.firmware.unfinalised_notes.iter()
+    ) in bob_host.unfinalised_notes.iter()
     {
         ledger.update(
             old_tachygram,
