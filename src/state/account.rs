@@ -107,7 +107,6 @@ impl StateTransitionProof {
     }
 
     /// Ingest tachygram inclusion and uniqueness proofs
-    /// TODO: abstract this over consensus and hardware
     pub fn finalise(
         &self,
         old_tachygram: &Tachygram,
@@ -115,8 +114,6 @@ impl StateTransitionProof {
         ledger: &Ledger,
     ) -> (StateTransitionProof, Accumulator) {
         assert!(self.verify());
-
-        // FIXME include tachygram well formation proof?
 
         let tachygram_inclusion_proof = ledger.prove_claim_inclusion(tachygram);
         assert!(tachygram_inclusion_proof.verify());
@@ -131,17 +128,21 @@ impl StateTransitionProof {
 
 impl State for AccountState {
     type Genesis = GenesisAccount;
-    type GenesisClaim = (Tachygram, tachygram::InclusionProof);
+    type GenesisClaim = (Tachygram, tachygram::InclusionProof, u128);
     type Claim = Note;
     type ValidityProof = StateTransitionProof;
 
     /// Initialise an account_state given a genesis_state.
     fn genesis(
         genesis_state: &GenesisAccount,
-        genesis_claim: &(Tachygram, tachygram::InclusionProof),
+        genesis_claim: &(Tachygram, tachygram::InclusionProof, u128),
         account_state: &Self,
     ) -> Self::ValidityProof {
-        let (tachygram, tachygram_inclusion_proof) = genesis_claim;
+        let (tachygram, tachygram_inclusion_proof, blind) = genesis_claim;
+
+        // Check genesis state commitment is consistent with tachygram
+        assert_eq!(genesis_state.commit(*blind), tachygram.msg);
+
         assert_eq!(genesis_state.seed, account_state.id().randomness);
 
         assert_eq!(
@@ -150,8 +151,6 @@ impl State for AccountState {
         );
 
         assert!(tachygram_inclusion_proof.verify());
-        // FIXME Must we check genesis state commitment is consistent with
-        // tachygram?
 
         StateTransitionProof::Genesis
     }

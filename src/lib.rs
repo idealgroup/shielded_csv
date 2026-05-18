@@ -1,3 +1,6 @@
+//! The ledger's validators maintain the newest tachygrams in a window and
+//! guarantee uniqueness of account state commitments within this window.
+//!
 //! For notes:
 //! - resource: value
 //!     - claim: Note

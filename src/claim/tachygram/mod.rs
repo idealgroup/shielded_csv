@@ -34,6 +34,7 @@ impl Tachygram {
     }
 }
 
+/// Inclusion of tachygram in ledger accumulator
 #[derive(Debug, Clone)]
 pub struct InclusionProof {
     pub account_state_commitment: AccountStateCommitment,
@@ -47,6 +48,21 @@ impl InclusionProof {
     }
 }
 
+/// Well formation of ciphertext as the encryption of long-lived ID under
+/// ephemeral privkey
+#[derive(Debug, Clone, Copy)]
+pub struct WellFormationProof {
+    enc_id: Ciphertext,
+    ephemeral_privkey: PrivateKey,
+}
+
+impl WellFormationProof {
+    pub fn verify(&self) -> bool {
+        // TODO
+        true
+    }
+}
+
 impl Claim for Tachygram {
     type Resource = ID;
     type State = Ledger;
@@ -54,7 +70,7 @@ impl Claim for Tachygram {
     type UniquenessProof = NonInclusionProof;
     type UniquenessProofAux = PublicKey;
 
-    type ValidityProof = Signature;
+    type ValidityProof = (Signature, WellFormationProof);
     type SerialNumber = PublicKey;
 
     type InclusionProof = InclusionProof;
@@ -80,15 +96,20 @@ impl PrivateKey {
         &self,
         id: IDSeed,
         account_state_commitment: &AccountStateCommitment,
-    ) -> (Tachygram, Signature) {
+    ) -> (Tachygram, WellFormationProof, Signature) {
         let sig = Signature(self.0);
+        let enc_id = Ciphertext(self.0 ^ id.0);
 
         (
             Tachygram {
                 pubkey: self.derive_pubkey(),
                 msg: account_state_commitment.clone(),
                 sig,
-                enc_id: Ciphertext(self.0 ^ id.0),
+                enc_id,
+            },
+            WellFormationProof {
+                enc_id,
+                ephemeral_privkey: *self,
             },
             sig,
         )
