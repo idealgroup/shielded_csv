@@ -3,11 +3,11 @@ use rand::{RngExt, rngs::StdRng};
 use crate::{
     claim::{
         note::Note,
-        tachygram::{self, AccountStateCommitment, Tachygram},
+        tachygram::{AccountStateCommitment, Tachygram, WellFormationProof},
     },
     state::{
         State,
-        account::StateTransitionProof,
+        account::{AccountState, StateTransitionProof},
         ledger::{Accumulator, Ledger},
     },
 };
@@ -33,6 +33,28 @@ pub struct Attestation(u128);
 #[derive(Debug, Clone)]
 /// Proof that a given `PubKey` is not revoked in some ledger state
 pub struct NonRevocationProof(PublicKey, Accumulator);
+
+pub struct Host {
+    hardware: Hardware,
+    /// The latest account state commitment signed by the hardware.
+    /// This is programmable.
+    account_state_cm: AccountStateCommitment,
+    /// The maximum off-chain payment depth that this recipient will accept.
+    /// TODO max_revocation_list_age? Is this the same as max_preconf_depth?
+    max_preconf_depth: u64,
+    /// List of pubkeys of revoked hardware
+    revocation_list: Vec<PublicKey>,
+    /// List of incoming (note, (old_tachygram, old_well_formation_proof),
+    /// (new_tachygram, new_well_formation proof)) that have not been
+    /// submitted to the ledger
+    pub unfinalised_notes: Vec<(
+        Note,
+        (Tachygram, WellFormationProof),
+        (Tachygram, WellFormationProof),
+    )>,
+    /// The latest ledger accumulator seen by the firmware.
+    pub accumulator: Accumulator,
+}
 
 pub struct Hardware {
     /// Attestation by issuer of hardware. This is hard-coded in the hardware.
@@ -70,53 +92,22 @@ pub struct HardwareProof {
 pub struct Firmware {
     /// A monotonic counter.
     nonce: Nonce,
-    /// The latest account state commitment signed by the hardware.
-    /// This is programmable.
-    account_state_cm: AccountStateCommitment,
-    /// The maximum off-chain payment depth that this recipient will accept.
-    /// TODO max_revocation_list_age? Is this the same as max_preconf_depth?
-    max_preconf_depth: u64,
-    /// List of pubkeys of revoked hardware
-    revocation_list: Vec<PublicKey>,
-    /// List of incoming (notes, (old_tachygram, signature), (tachygram, signature)) that have not
-    /// been submitted to the ledger
-    pub unfinalised_notes: Vec<(
-        Note,
-        (Tachygram, tachygram::Signature),
-        (Tachygram, tachygram::Signature),
-    )>,
-    /// The latest ledger accumulator seen by the firmware.
-    pub accumulator: Accumulator,
 }
 
 impl Firmware {
-    pub fn new(
-        account_state_cm: AccountStateCommitment,
-        max_preconf_depth: u64,
-        ledger: &Ledger,
-    ) -> Self {
+    pub fn new() -> Self {
         Firmware {
             nonce: Nonce::default(),
-            account_state_cm,
-            max_preconf_depth,
-            unfinalised_notes: Vec::new(),
-            revocation_list: ledger.revocation_list(),
-            accumulator: ledger.accumulator(),
         }
     }
 }
 
 impl Hardware {
-    /// A new hardware wallet with nonce 0, initialised at the given
-    /// account state commitment.
-    pub fn new(
-        account_state_cm: AccountStateCommitment,
-        max_preconf_depth: u64,
-        ledger: &Ledger,
-    ) -> Self {
+    /// A new hardware wallet with nonce 0.
+    pub fn new() -> Self {
         let mut rng: StdRng = rand::make_rng();
 
-        let firmware = Firmware::new(account_state_cm, max_preconf_depth, ledger);
+        let firmware = Firmware::new();
 
         let private_key = PrivateKey(rng.random());
         let public_key = private_key.derive_pubkey();
@@ -128,46 +119,75 @@ impl Hardware {
             firmware,
         }
     }
+}
 
-    pub fn nonce(&self) -> Nonce {
-        self.firmware.nonce
+impl Host {
+    /// A new host with hardware initialised at the given account state
+    /// commitment.
+    pub fn new(
+        account_state_cm: AccountStateCommitment,
+        max_preconf_depth: u64,
+        ledger: &Ledger,
+    ) -> Self {
+        Self {
+            hardware: Hardware::new(),
+            account_state_cm,
+            max_preconf_depth,
+            unfinalised_notes: Vec::new(),
+            revocation_list: ledger.revocation_list(),
+            accumulator: ledger.accumulator(),
+        }
     }
 
-    pub fn hardware_claim_proof(&self, signature: Signature) -> HardwareProof {
-        let non_revocation_proof = NonRevocationProof(self.public_key, self.firmware.accumulator);
+    pub fn nonce(&self) -> Nonce {
+        self.hardware.firmware.nonce
+    }
+
+    pub fn hardware_claim_proof(
+        &self,
+        signature: Signature,
+        state_transition_proof: &StateTransitionProof,
+    ) -> HardwareProof {
+        let non_revocation_proof = NonRevocationProof(self.hardware.public_key, self.accumulator);
+        assert!(state_transition_proof.verify());
 
         HardwareProof {
-            attestation: self.attestation,
-            pubkey: self.public_key,
+            attestation: self.hardware.attestation,
+            pubkey: self.hardware.public_key,
             signature,
-            nonce: self.firmware.nonce,
+            nonce: self.hardware.firmware.nonce,
             non_revocation_proof,
         }
     }
 
     /// Sign over the nonce and the account state commitment
     pub fn sign_nonce_and_state_cm(&self) -> Signature {
-        let nonce: u128 = self.firmware.nonce.inner().into();
+        let nonce: u128 = self.hardware.firmware.nonce.inner().into();
 
-        Signature(nonce ^ self.firmware.account_state_cm.0)
+        Signature(nonce ^ self.account_state_cm.0)
     }
 }
 
-impl State for Hardware {
-    type Genesis = Self;
-    type GenesisClaim = ();
+impl State for Host {
+    type Genesis = AccountState;
+    type GenesisClaim = StateTransitionProof;
 
     type Claim = Tachygram;
     type ValidityProof = StateTransitionProof;
 
     fn genesis(
         genesis_state: &Self::Genesis,
-        genesis_claim: &Self::GenesisClaim,
+        // State transition proof for account genesis
+        genesis_claim: &StateTransitionProof,
         initial_state: &Self,
     ) -> Self::ValidityProof {
+        // Sign initial account state cm
         let signature = initial_state.sign_nonce_and_state_cm();
-        let hardware_proof = genesis_state.hardware_claim_proof(signature);
 
+        // ZK proof of signature
+        let hardware_proof = initial_state.hardware_claim_proof(signature, genesis_claim);
+
+        // Return ZK proof of signature
         StateTransitionProof::Hardware(hardware_proof)
     }
 
@@ -177,17 +197,14 @@ impl State for Hardware {
         _claim_validity_proof: &<Self::Claim as crate::claim::Claim>::ValidityProof,
         state_validity_proof: &StateTransitionProof,
     ) -> StateTransitionProof {
-        // FIXME recursive proof should be included in HardwareProof
-        assert!(state_validity_proof.verify());
-
         // Increment nonce
-        self.firmware.nonce.increment();
+        self.hardware.firmware.nonce.increment();
 
         // Update account state commitment
-        self.firmware.account_state_cm = claim.msg;
+        self.account_state_cm = claim.msg;
 
         let signature = self.sign_nonce_and_state_cm();
-        let hardware_proof = self.hardware_claim_proof(signature);
+        let hardware_proof = self.hardware_claim_proof(signature, state_validity_proof);
 
         StateTransitionProof::Hardware(hardware_proof)
     }

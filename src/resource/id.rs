@@ -8,6 +8,8 @@ use rand::{RngExt, rngs::StdRng};
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub struct ID {
     pub randomness: IDSeed,
+    /// Since consensus is unable to check the global uniqueness of an ID, the
+    /// block height is included in the definition of ID to ensure uniqueness.
     pub genesis_block_height: BlockHeight,
 }
 
@@ -18,7 +20,7 @@ impl Resource for ID {
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
-pub struct IDSeed(u128);
+pub struct IDSeed(pub u128);
 
 impl IDSeed {
     pub fn random(rng: &mut StdRng) -> Self {

@@ -1,5 +1,5 @@
 use crate::{
-    claim::tachygram::{self, Tachygram},
+    claim::tachygram::{self, Tachygram, WellFormationProof},
     resource::id::PublicKey,
     state::{
         State,
@@ -106,17 +106,17 @@ impl State for Ledger {
     fn update(
         &mut self,
         tachygram: &Self::Claim,
-        signature: &tachygram::Signature,
+        validity_proof: &(tachygram::Signature, WellFormationProof),
         ledger_validity_proof: &ValidatorSignature,
     ) -> Self::ValidityProof {
         assert!(ledger_validity_proof.verify());
+        let (signature, well_formation_proof) = validity_proof;
 
         // - check tachygram has a valid signature
         assert!(tachygram.verify(signature));
-        // // - check ω < ω_ledger, i.e. tachygram commits to an earlier ledger state
-        // //   that is not from a different fork
-        // FIXME define LessThan
-        // assert!(tachygram.msg.0 <= self.accumulator.0);
+
+        // - check tachygram is well formed
+        assert!(well_formation_proof.verify());
 
         self.tachygrams.push((*tachygram, self.height));
 

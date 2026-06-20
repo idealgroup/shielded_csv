@@ -14,8 +14,12 @@
 //!   - age of revocation list only matters for offline receivers; after payment
 //!     is finalised the receiver is assured of no double-spend
 //!
+//! We assume the existence of a double-spend detection service, that stores
+//! all tachygrams and is able to detect duplicates.
+//!
 //! Security invariants:
-//! - faulty hardware should be "caught" in checkpoint and not finalised
+//! - "recoverability": faulty hardware should be "caught" in checkpoint and
+//!   not finalised
 //!     - any offline double-spend must also reuse ephemeral pubkey, sufficient
 //!       to just detect this, i.e. hardware pubkey can remain private
 //! - receiver sets maximum offline interval that they consider acceptable
@@ -24,7 +28,7 @@ use rand::{RngExt, rngs::StdRng};
 use shielded_csv::{
     claim::{
         note::{self, Note, SerialNumber},
-        tachygram::Tachygram,
+        tachygram::{Tachygram, WellFormationProof},
     },
     resource::{
         id::{ID, IDSeed, PrivateKey},
@@ -33,32 +37,43 @@ use shielded_csv::{
     state::{
         State,
         account::{AccountState, GenesisAccount, StateTransitionProof},
-        hardware::Hardware,
+        hardware::Host,
         ledger::Ledger,
     },
 };
 
+// Account initialisation must be online even in the hybrid setting.
+// This is because the ledger height at which the genesis tachygram is included
+// is part of the account ID.
 fn initialise_account(
     rng: &mut StdRng,
     seed: IDSeed,
     ledger: &mut Ledger,
-) -> (AccountState, Tachygram, StateTransitionProof) {
+) -> (
+    AccountState,
+    Tachygram,
+    WellFormationProof,
+    StateTransitionProof,
+) {
     let privkey = seed.derive_privkey();
 
     // Alice's genesis account
     let genesis = GenesisAccount::from_seed(seed, rng);
 
     // Alice's genesis tachygram
-    let genesis_commitment = {
-        let blind = rng.random();
-        genesis.commit(blind)
-    };
+    let blind = rng.random();
+    let genesis_commitment = genesis.commit(blind);
 
     // Sign genesis account with privkey
-    let (tachygram, sig) = privkey.sign_account_state(&genesis_commitment);
+    let (tachygram, well_formation_proof, sig) =
+        privkey.sign_account_state(seed, &genesis_commitment);
 
     // Submit tachygram to ledger
-    ledger.update(&tachygram, &sig, &ledger.signature());
+    ledger.update(
+        &tachygram,
+        &(sig, well_formation_proof),
+        &ledger.signature(),
+    );
 
     // Initialise AliceID
     let id = ID {
@@ -79,10 +94,18 @@ fn initialise_account(
     let tachygram_inclusion_proof = ledger.prove_claim_inclusion(&tachygram);
 
     // State transition proof for sigma_alice
-    let sigma_state_transition_proof =
-        AccountState::genesis(&genesis, &(tachygram, tachygram_inclusion_proof), &sigma);
+    let sigma_state_transition_proof = AccountState::genesis(
+        &genesis,
+        &(tachygram, tachygram_inclusion_proof, blind),
+        &sigma,
+    );
 
-    (sigma, tachygram, sigma_state_transition_proof)
+    (
+        sigma,
+        tachygram,
+        well_formation_proof,
+        sigma_state_transition_proof,
+    )
 }
 
 fn main() {
@@ -94,28 +117,39 @@ fn main() {
     let mut ledger = Ledger::new();
 
     // Initialise Alice's AccountState
-    // FIXME ingest state transition proof somewhere?
     let alice_seed = IDSeed::random(&mut rng);
-    let (mut sigma_alice, alice_genesis_tachygram, sigma_alice_state_transition_proof) =
-        initialise_account(&mut rng, alice_seed, &mut ledger);
-    // Instantiate Alice's hardware
-    let mut alice_hardware = Hardware::new(
+    let (
+        mut sigma_alice,
+        alice_genesis_tachygram,
+        alice_genesis_well_formation_proof,
+        sigma_alice_state_transition_proof,
+    ) = initialise_account(&mut rng, alice_seed, &mut ledger);
+
+    // Instantiate Alice's hardware host
+    let mut alice_host = Host::new(
+        // Genesis account state commitment
         alice_genesis_tachygram.msg,
         alice_max_preconf_depth,
         &ledger,
     );
-    let sigma_alice_state_transition_proof =
-        Hardware::genesis(&alice_hardware, &(), &alice_hardware);
+    let sigma_alice_state_transition_proof = Host::genesis(
+        &sigma_alice,
+        &sigma_alice_state_transition_proof,
+        &alice_host,
+    );
 
     // Initialise Bob's AccountState
     let bob_seed = IDSeed::random(&mut rng);
-    let (mut sigma_bob, bob_genesis_tachygram, sigma_bob_state_transition_proof) =
-        initialise_account(&mut rng, bob_seed, &mut ledger);
-    // Instantiate bob's hardware
-    let mut bob_hardware = Hardware::new(bob_genesis_tachygram.msg, bob_max_preconf_depth, &ledger);
+    let (
+        mut sigma_bob,
+        bob_genesis_tachygram,
+        _bob_genesis_well_formation_proof,
+        sigma_bob_state_transition_proof,
+    ) = initialise_account(&mut rng, bob_seed, &mut ledger);
+    // Instantiate bob's hardware host
+    let mut bob_host = Host::new(bob_genesis_tachygram.msg, bob_max_preconf_depth, &ledger);
 
     // Mint a $5 note to Alice out of thin air
-    // FIXME do not allow note construction in production
     let minted_note = Note {
         owner: sigma_alice.id(),
         value: Value(5),
@@ -157,15 +191,15 @@ fn main() {
     };
 
     // Generate alice_tachygram
-    let (alice_tachygram, alice_tachygram_sig) = {
+    let (alice_tachygram, alice_well_formation_proof, alice_tachygram_sig) = {
         let blind = rng.random();
-        alice_privkey.sign_account_state(&sigma_alice.commit(blind))
+        alice_privkey.sign_account_state(sigma_alice.id().randomness, &sigma_alice.commit(blind))
     };
 
-    // Sign alice_tachygram with alice_hardware
-    let sigma_alice_state_transition_proof = alice_hardware.update(
+    // Sign alice_tachygram with Alice's hardware host
+    let sigma_alice_state_transition_proof = alice_host.update(
         &alice_tachygram,
-        &alice_tachygram_sig,
+        &(alice_tachygram_sig, alice_well_formation_proof),
         &sigma_alice_state_transition_proof,
     );
 
@@ -187,22 +221,39 @@ fn main() {
         &sigma_bob_state_transition_proof,
     );
 
-    // Bob adds a2b_note and the corresponding (tachygram, signature) to his
-    // firmware's `unfinalised_notes`
-    // FIXME alice_genesis_tachygram should not have a corresponding sig
-    bob_hardware.firmware.unfinalised_notes.push((
-        a2b_note,
-        (alice_genesis_tachygram, alice_tachygram_sig),
-        (alice_tachygram, alice_tachygram_sig),
-    ));
+    // Bob adds a2b_note and the corresponding tachygrams to his host's
+    // `unfinalised_notes`.
+    // He also adds Alice's unfinalised notes.
+    let unfinalised_notes = alice_host
+        .unfinalised_notes
+        .into_iter()
+        .chain(std::iter::once((
+            a2b_note,
+            (alice_genesis_tachygram, alice_genesis_well_formation_proof),
+            (alice_tachygram, alice_well_formation_proof),
+        )));
+    for unfinalised_note in unfinalised_notes {
+        bob_host.unfinalised_notes.push(unfinalised_note);
+    }
 
     // Bob submits Alice's tachygram to the ledger
-    for (_, (old_tachygram, old_sig), (tachygram, sig)) in
-        bob_hardware.firmware.unfinalised_notes.iter()
+    for (
+        _,
+        (old_tachygram, old_tachygram_well_formation_proof),
+        (tachygram, tachygram_well_formation_proof),
+    ) in bob_host.unfinalised_notes.iter()
     {
-        ledger.update(old_tachygram, old_sig, &ledger.signature());
+        ledger.update(
+            old_tachygram,
+            &(old_tachygram.sig, *old_tachygram_well_formation_proof),
+            &ledger.signature(),
+        );
 
-        ledger.update(tachygram, sig, &ledger.signature());
+        ledger.update(
+            tachygram,
+            &(tachygram.sig, *tachygram_well_formation_proof),
+            &ledger.signature(),
+        );
     }
 
     // Finalise sigma_alice and ingest alice_tachygram uniqueness and inclusion
