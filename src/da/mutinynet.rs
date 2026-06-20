@@ -75,6 +75,17 @@ pub struct Publication {
     pub data: Vec<u8>,
 }
 
+/// Outcome of a scan: the publications found, plus how far the chain was
+/// scanned so the caller can persist its cursor.
+#[derive(Clone, Debug)]
+pub struct ScanResult {
+    /// Publications found, in block order.
+    pub publications: Vec<Publication>,
+    /// Highest block height scanned (inclusive). Persist this; resume by
+    /// passing `scanned_through + 1` as the next `from_height`.
+    pub scanned_through: u32,
+}
+
 /// Configuration for the Mutinynet annex backend.
 #[derive(Clone, Debug)]
 pub struct MutinynetDa {
@@ -87,8 +98,6 @@ pub struct MutinynetDa {
     /// Decoded prefix that publication txids must start with. Empty disables
     /// nSequence mining.
     marker_prefix: Vec<u8>,
-    /// Highest block height scanned so far; `None` until the first scan.
-    last_scanned: Option<u32>,
 }
 
 impl MutinynetDa {
@@ -121,7 +130,6 @@ impl MutinynetDa {
             esplora_url,
             network,
             marker_prefix,
-            last_scanned: None,
         })
     }
 
@@ -230,43 +238,19 @@ impl MutinynetDa {
         Ok(AnnexId(tx.compute_txid()))
     }
 
-    /// Highest block height scanned so far, or `None` before the first scan.
-    /// Persist this to resume later: pass `height + 1` as the next
-    /// [`scan_from`](Self::scan_from) start.
-    pub fn last_scanned_height(&self) -> Option<u32> {
-        self.last_scanned
-    }
-
-    /// Scan blocks `[from_height, tip]` for our publications and advance the
-    /// stored cursor ([`last_scanned_height`](Self::last_scanned_height)) to the
-    /// tip on success. Returns the publications found, in block order.
-    ///
-    /// On error the cursor is left unchanged, so the call can be retried from
-    /// the same `from_height`. Note that the scan runs through the current tip,
-    /// which can be reorged; to avoid acting on unstable blocks, scan with a
-    /// confirmation margin or rescan the last few heights.
-    pub async fn scan_from(
-        &mut self,
-        from_height: u32,
-    ) -> Result<Vec<Publication>, MutinynetError> {
-        let (publications, tip) = self.scan_range(from_height).await?;
-        if tip >= from_height {
-            self.last_scanned = Some(tip);
-        }
-        Ok(publications)
-    }
-
-    /// Scan blocks `[from_height, tip]` and return the publications found along
-    /// with the tip height scanned through. Pure read — does not touch the
-    /// cursor.
+    /// Scan blocks `[from_height, tip]` for our publications. Stateless: the
+    /// caller (e.g. the publisher, alongside its own persisted state) owns the
+    /// cursor — pass the resume height in, and persist
+    /// [`ScanResult::scanned_through`] to resume from `+ 1` next time.
     ///
     /// For each block, txids are matched against `marker_prefix` (cheap, no
     /// fetch); only the few that match are downloaded and checked for our annex
     /// framing.
-    async fn scan_range(
-        &self,
-        from_height: u32,
-    ) -> Result<(Vec<Publication>, u32), MutinynetError> {
+    ///
+    /// Note: this scans through the current tip, which can be reorged; to avoid
+    /// acting on unstable blocks, rescan the last few heights or have the caller
+    /// keep its cursor a confirmation margin behind.
+    pub async fn scan_from(&self, from_height: u32) -> Result<ScanResult, MutinynetError> {
         let client = self.esplora_client();
         let tip = client.get_height().await.map_err(MutinynetError::Esplora)?;
 
@@ -298,7 +282,10 @@ impl MutinynetDa {
             }
         }
 
-        Ok((publications, tip))
+        Ok(ScanResult {
+            publications,
+            scanned_through: tip,
+        })
     }
 }
 
@@ -327,10 +314,10 @@ impl NullifierDa for MutinynetDa {
 
     async fn scan(&self) -> Result<Vec<Vec<u8>>, MutinynetError> {
         // Full scan from genesis, returning payloads in publication order. For
-        // bounded/incremental scans with a cursor, use
+        // bounded/incremental scans with a caller-held cursor, use
         // [`MutinynetDa::scan_from`].
-        let (publications, _tip) = self.scan_range(0).await?;
-        Ok(publications.into_iter().map(|p| p.data).collect())
+        let result = self.scan_from(0).await?;
+        Ok(result.publications.into_iter().map(|p| p.data).collect())
     }
 
     async fn retrieve(&self, handle: &AnnexId) -> Result<Vec<u8>, MutinynetError> {
@@ -719,7 +706,7 @@ mod tests {
         )
         .expect("hardcoded test key parses");
 
-        let mut da = MutinynetDa::new(
+        let da = MutinynetDa::new(
             secret_key,
             "https://mutinynet.com/api".to_string(),
             Network::Signet,
@@ -731,13 +718,13 @@ mod tests {
         let from = tip.saturating_sub(WINDOW);
         println!("scanning [{from}, {tip}]…");
 
-        let pubs = da.scan_from(from).await.expect("scan");
+        let result = da.scan_from(from).await.expect("scan");
         println!(
-            "found {} publication(s); last scanned height {:?}",
-            pubs.len(),
-            da.last_scanned_height()
+            "found {} publication(s); scanned through height {}",
+            result.publications.len(),
+            result.scanned_through
         );
-        for p in &pubs {
+        for p in &result.publications {
             println!(
                 "  {} @ {}: {:?}",
                 p.handle,
