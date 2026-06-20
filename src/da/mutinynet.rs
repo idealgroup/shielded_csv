@@ -64,6 +64,17 @@ impl core::fmt::Display for AnnexId {
     }
 }
 
+/// A publication discovered on-chain by a scan.
+#[derive(Clone, Debug)]
+pub struct Publication {
+    /// Handle locating the publication (its transaction).
+    pub handle: AnnexId,
+    /// Block height the publication was confirmed in.
+    pub height: u32,
+    /// The recovered payload (annex contents after the framing header).
+    pub data: Vec<u8>,
+}
+
 /// Configuration for the Mutinynet annex backend.
 #[derive(Clone, Debug)]
 pub struct MutinynetDa {
@@ -76,6 +87,8 @@ pub struct MutinynetDa {
     /// Decoded prefix that publication txids must start with. Empty disables
     /// nSequence mining.
     marker_prefix: Vec<u8>,
+    /// Highest block height scanned so far; `None` until the first scan.
+    last_scanned: Option<u32>,
 }
 
 impl MutinynetDa {
@@ -108,6 +121,7 @@ impl MutinynetDa {
             esplora_url,
             network,
             marker_prefix,
+            last_scanned: None,
         })
     }
 
@@ -215,6 +229,77 @@ impl MutinynetDa {
             .map_err(MutinynetError::Esplora)?;
         Ok(AnnexId(tx.compute_txid()))
     }
+
+    /// Highest block height scanned so far, or `None` before the first scan.
+    /// Persist this to resume later: pass `height + 1` as the next
+    /// [`scan_from`](Self::scan_from) start.
+    pub fn last_scanned_height(&self) -> Option<u32> {
+        self.last_scanned
+    }
+
+    /// Scan blocks `[from_height, tip]` for our publications and advance the
+    /// stored cursor ([`last_scanned_height`](Self::last_scanned_height)) to the
+    /// tip on success. Returns the publications found, in block order.
+    ///
+    /// On error the cursor is left unchanged, so the call can be retried from
+    /// the same `from_height`. Note that the scan runs through the current tip,
+    /// which can be reorged; to avoid acting on unstable blocks, scan with a
+    /// confirmation margin or rescan the last few heights.
+    pub async fn scan_from(
+        &mut self,
+        from_height: u32,
+    ) -> Result<Vec<Publication>, MutinynetError> {
+        let (publications, tip) = self.scan_range(from_height).await?;
+        if tip >= from_height {
+            self.last_scanned = Some(tip);
+        }
+        Ok(publications)
+    }
+
+    /// Scan blocks `[from_height, tip]` and return the publications found along
+    /// with the tip height scanned through. Pure read — does not touch the
+    /// cursor.
+    ///
+    /// For each block, txids are matched against `marker_prefix` (cheap, no
+    /// fetch); only the few that match are downloaded and checked for our annex
+    /// framing.
+    async fn scan_range(
+        &self,
+        from_height: u32,
+    ) -> Result<(Vec<Publication>, u32), MutinynetError> {
+        let client = self.esplora_client();
+        let tip = client.get_height().await.map_err(MutinynetError::Esplora)?;
+
+        let mut publications = Vec::new();
+        for height in from_height..=tip {
+            let hash = client
+                .get_block_hash(height)
+                .await
+                .map_err(MutinynetError::Esplora)?;
+            let txids = client
+                .get_block_txids(&hash)
+                .await
+                .map_err(MutinynetError::Esplora)?;
+
+            for txid in txids {
+                if !txid_matches_marker(&txid, &self.marker_prefix) {
+                    continue;
+                }
+                let Some(tx) = client.get_tx(&txid).await.map_err(MutinynetError::Esplora)? else {
+                    continue;
+                };
+                if let Some(data) = extract_payload(&tx) {
+                    publications.push(Publication {
+                        handle: AnnexId(txid),
+                        height,
+                        data,
+                    });
+                }
+            }
+        }
+
+        Ok((publications, tip))
+    }
 }
 
 impl NullifierDa for MutinynetDa {
@@ -241,10 +326,11 @@ impl NullifierDa for MutinynetDa {
     }
 
     async fn scan(&self) -> Result<Vec<Vec<u8>>, MutinynetError> {
-        // Planned: scan the chain for txids matching `marker_prefix`, keep only
-        // annexes whose header is `0x50 0x00` followed by `PROTOCOL_MAGIC`, and
-        // return the payloads (after the header) in publication order.
-        todo!("scan marker-prefixed txids and extract annexes")
+        // Full scan from genesis, returning payloads in publication order. For
+        // bounded/incremental scans with a cursor, use
+        // [`MutinynetDa::scan_from`].
+        let (publications, _tip) = self.scan_range(0).await?;
+        Ok(publications.into_iter().map(|p| p.data).collect())
     }
 
     async fn retrieve(&self, handle: &AnnexId) -> Result<Vec<u8>, MutinynetError> {
@@ -294,6 +380,30 @@ impl core::fmt::Display for MutinynetError {
 }
 
 impl std::error::Error for MutinynetError {}
+
+/// Whether `txid`'s displayed (big-endian) form starts with `marker`. An empty
+/// marker matches everything. Mirrors the byte order used by `mine_nsequence`.
+fn txid_matches_marker(txid: &Txid, marker: &[u8]) -> bool {
+    if marker.is_empty() {
+        return true;
+    }
+    let mut bytes = txid.to_byte_array();
+    bytes.reverse();
+    bytes.starts_with(marker)
+}
+
+/// Recover our payload from a transaction's input-0 annex, if it carries our
+/// framing (`0x50 || 0x00 || "SCSV"`). Returns `None` for anything else.
+fn extract_payload(tx: &Transaction) -> Option<Vec<u8>> {
+    let annex = tx.input.first()?.witness.taproot_annex()?;
+    let header_len = 2 + PROTOCOL_MAGIC.len();
+    let (header, payload) = annex.split_at_checked(header_len)?;
+    if header[0] == ANNEX_PREFIX && header[1] == ANNEX_DATA_TAG && header[2..] == PROTOCOL_MAGIC {
+        Some(payload.to_vec())
+    } else {
+        None
+    }
+}
 
 /// Sign every input of `tx` as a Taproot key-path spend. Input 0 carries the
 /// data annex (`annex_bytes`); the rest are plain key-path spends.
@@ -490,6 +600,48 @@ mod tests {
         }
     }
 
+    /// `extract_payload` recovers exactly what `build_annex_tx` framed, and
+    /// returns `None` for a transaction without our annex.
+    #[test]
+    fn extract_payload_roundtrips() {
+        let da = MutinynetDa::new(
+            test_key(),
+            "http://example.test".to_string(),
+            Network::Regtest,
+            "",
+        )
+        .unwrap();
+
+        for &payload in &[&b""[..], b"hello", &[0x42; 1000]] {
+            let tx = da.build_annex_tx(payload, fake_utxos(1)).expect("build");
+            assert_eq!(extract_payload(&tx).as_deref(), Some(payload));
+        }
+
+        // A transaction with no annex (empty witness) is not ours.
+        let mut bare = da.build_annex_tx(b"x", fake_utxos(1)).expect("build");
+        bare.input[0].witness = Witness::new();
+        assert_eq!(extract_payload(&bare), None);
+    }
+
+    /// Mining yields a txid whose *displayed* hex starts with the marker, and
+    /// `txid_matches_marker` agrees with that displayed order.
+    #[test]
+    fn mined_txid_matches_displayed_marker() {
+        let da = MutinynetDa::new(
+            test_key(),
+            "http://example.test".to_string(),
+            Network::Regtest,
+            "ab", // 1 byte → ~256 attempts on average
+        )
+        .unwrap();
+
+        let tx = da.build_annex_tx(b"hello", fake_utxos(1)).expect("build");
+        let txid = tx.compute_txid();
+        assert!(txid.to_string().starts_with("ab"), "displayed txid: {txid}");
+        assert!(txid_matches_marker(&txid, &[0xab]));
+        assert!(!txid_matches_marker(&txid, &[0xff]));
+    }
+
     /// End-to-end publish against Mutinynet (custom Bitcoin signet, ~30s blocks).
     ///
     /// `#[ignore]` because it needs network access and a funded address.
@@ -497,7 +649,7 @@ mod tests {
     /// transactions, so no extra node setup is required.
     ///
     /// To run:
-    /// 1. `cargo test --features bitcoin publish_to_mutinynet -- --ignored --nocapture`
+    /// 1. `cargo test publish_to_mutinynet -- --ignored --nocapture`
     /// 2. Fund the printed publisher address from a Mutinynet faucet
     ///    (≥800 sats is enough):
     ///      - <https://faucet.mutinynet.com/>
@@ -549,5 +701,49 @@ mod tests {
             "publication txid: {} (https://mutinynet.com/tx/{})",
             id.0, id.0
         );
+    }
+
+    /// End-to-end scan against Mutinynet: finds publications made by
+    /// `publish_to_mutinynet` (same key/marker).
+    ///
+    /// Run after publishing:
+    /// `cargo test scan_mutinynet -- --ignored --nocapture`
+    /// Scans a recent window; widen `WINDOW` if your publication is older.
+    #[tokio::test]
+    #[ignore]
+    async fn scan_mutinynet() {
+        const WINDOW: u32 = 300;
+
+        let secret_key = SecretKey::from_str(
+            "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+        )
+        .expect("hardcoded test key parses");
+
+        let mut da = MutinynetDa::new(
+            secret_key,
+            "https://mutinynet.com/api".to_string(),
+            Network::Signet,
+            "4242",
+        )
+        .expect("config validates");
+
+        let tip = da.esplora_client().get_height().await.expect("height");
+        let from = tip.saturating_sub(WINDOW);
+        println!("scanning [{from}, {tip}]…");
+
+        let pubs = da.scan_from(from).await.expect("scan");
+        println!(
+            "found {} publication(s); last scanned height {:?}",
+            pubs.len(),
+            da.last_scanned_height()
+        );
+        for p in &pubs {
+            println!(
+                "  {} @ {}: {:?}",
+                p.handle,
+                p.height,
+                String::from_utf8_lossy(&p.data)
+            );
+        }
     }
 }
