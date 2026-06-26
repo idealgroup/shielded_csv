@@ -16,16 +16,34 @@ pub trait Handle: Clone + Debug {}
 pub trait NullifierDa {
     type Handle: Handle;
     type Error: Debug;
+    /// Pull-based block scanner this backend produces; see [`scanner`].
+    ///
+    /// [`scanner`]: NullifierDa::scanner
+    type Scanner: NullifierScanner<Error = Self::Error>;
 
     /// Publish `data` and return a handle locating it.
-    fn publish(&self, data: &[u8]) -> impl Future<Output = Result<Self::Handle, Self::Error>> + Send;
-
-    /// Scan the backend for all published payloads, in publication order.
-    fn scan(&self) -> impl Future<Output = Result<Vec<Vec<u8>>, Self::Error>> + Send;
-
-    /// Retrieve the payload for a specific [`Handle`].
-    fn retrieve(
+    fn publish(
         &self,
-        handle: &Self::Handle,
-    ) -> impl Future<Output = Result<Vec<u8>, Self::Error>> + Send;
+        data: &[u8],
+    ) -> impl Future<Output = Result<Self::Handle, Self::Error>> + Send;
+
+    /// Build a stateful, pull-based scanner that yields published blocks one at
+    /// a time, starting from `from_height`. The caller owns the cursor and
+    /// drives it by repeatedly calling [`NullifierScanner::next_block`].
+    fn scanner(&self, from_height: u32) -> Self::Scanner;
+}
+
+/// A stateful, pull-based scanner over a backend's published blocks, produced by
+/// [`NullifierDa::scanner`]. Each [`next_block`](NullifierScanner::next_block)
+/// call yields the next block carrying publications, awaiting it if it has not
+/// been produced yet, so a consumer can simply loop.
+pub trait NullifierScanner {
+    type Error: Debug;
+    /// Per-block result yielded by [`next_block`](NullifierScanner::next_block):
+    /// a block's publications plus whatever block metadata the backend exposes.
+    type Block;
+
+    /// Return the next block carrying at least one publication, waiting until it
+    /// is available. The cursor advances only past successfully scanned blocks.
+    fn next_block(&mut self) -> impl Future<Output = Result<Self::Block, Self::Error>> + Send;
 }
