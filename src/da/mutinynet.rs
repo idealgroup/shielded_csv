@@ -227,6 +227,8 @@ impl MutinynetDa {
             .ok_or(MutinynetError::InsufficientFunds)?;
 
         let mut tx = Transaction {
+            // Use version 1 in order to disable BIP 68 relative-timelock semantics which make use
+            // of the nSequence number we use for grinding the marker prefix.
             version: Version(1),
             lock_time: LockTime::Blocks(Height::ZERO),
             input: utxos
@@ -323,9 +325,13 @@ impl MutinynetDa {
             });
         }
 
-        // Spend every UTXO (no coin selection): this consolidates the publisher
+        // WARN/TODO(Luckylee): Spends every UTXO (no coin selection): this consolidates the publisher
         // wallet down to the single change output, which the next publish then
-        // reuses. Assumes sequential publishing — a second publish before this
+        // reuses. This may be unintended when you call this - so we might need a sanity check for
+        // dust utxos or an upper limit here (e.g. use only the largest utxos until the fees are
+        // covered)
+        //
+        // Assumes sequential publishing — a second publish before this
         // tx is visible would double-spend the same inputs.
         let utxos = self.fetch_utxo_outpoints().await?;
         // build_annex_tx returns InsufficientFunds if utxos are empty or don't
