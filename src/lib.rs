@@ -40,3 +40,6 @@ pub mod claim;
 pub mod state;
 
 pub mod da;
+#[allow(dead_code)]
+#[allow(unused_variables)]
+pub mod full_node;
