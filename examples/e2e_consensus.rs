@@ -2,7 +2,7 @@ use rand::{RngExt, rngs::StdRng};
 use shielded_csv::{
     claim::{
         note::{self, Note, SerialNumber},
-        tachygram::{Tachygram, WellFormationProof},
+        tachygram::Tachygram,
     },
     resource::{
         id::{ID, IDSeed, PrivateKey},
@@ -19,12 +19,7 @@ fn initialise_account(
     rng: &mut StdRng,
     seed: IDSeed,
     ledger: &mut Ledger,
-) -> (
-    AccountState,
-    Tachygram,
-    WellFormationProof,
-    StateTransitionProof,
-) {
+) -> (AccountState, Tachygram, StateTransitionProof) {
     let privkey = seed.derive_privkey();
 
     // Alice's genesis account
@@ -34,15 +29,10 @@ fn initialise_account(
     let blind = rng.random();
     let genesis_commitment = genesis.commit(blind);
     // Sign genesis account with privkey
-    let (tachygram, well_formation_proof, sig) =
-        privkey.sign_account_state(seed, &genesis_commitment);
+    let (tachygram, sig) = privkey.sign_account_state(seed, &genesis_commitment);
 
     // Submit tachygram to ledger
-    ledger.update(
-        &tachygram,
-        &(sig, well_formation_proof),
-        &ledger.signature(),
-    );
+    ledger.update(&tachygram, &sig, &ledger.signature());
 
     // Initialise AliceID
     let id = ID {
@@ -69,12 +59,7 @@ fn initialise_account(
         &sigma,
     );
 
-    (
-        sigma,
-        tachygram,
-        well_formation_proof,
-        sigma_state_transition_proof,
-    )
+    (sigma, tachygram, sigma_state_transition_proof)
 }
 
 fn main() {
@@ -85,21 +70,13 @@ fn main() {
 
     // Initialise Alice's AccountState
     let alice_seed = IDSeed::random(&mut rng);
-    let (
-        mut sigma_alice,
-        alice_genesis_tachygram,
-        _alice_genesis_well_formation_proof,
-        sigma_alice_state_transition_proof,
-    ) = initialise_account(&mut rng, alice_seed, &mut ledger);
+    let (mut sigma_alice, alice_genesis_tachygram, sigma_alice_state_transition_proof) =
+        initialise_account(&mut rng, alice_seed, &mut ledger);
 
     // Initialise Bob's AccountState
     let bob_seed = IDSeed::random(&mut rng);
-    let (
-        mut sigma_bob,
-        _bob_genesis_tachygram,
-        _bob_genesis_well_formation_proof,
-        sigma_bob_state_transition_proof,
-    ) = initialise_account(&mut rng, bob_seed, &mut ledger);
+    let (mut sigma_bob, _bob_genesis_tachygram, sigma_bob_state_transition_proof) =
+        initialise_account(&mut rng, bob_seed, &mut ledger);
 
     // Mint a $5 note to Alice out of thin air
     let minted_note = Note {
@@ -143,17 +120,13 @@ fn main() {
     };
 
     // Generate alice_tachygram
-    let (alice_tachygram, alice_well_formation_proof, alice_tachygram_sig) = {
+    let (alice_tachygram, alice_tachygram_sig) = {
         let blind = rng.random();
         alice_privkey.sign_account_state(sigma_alice.id().randomness, &sigma_alice.commit(blind))
     };
 
     // Submit alice_tachygram to ledger
-    ledger.update(
-        &alice_tachygram,
-        &(alice_tachygram_sig, alice_well_formation_proof),
-        &ledger.signature(),
-    );
+    ledger.update(&alice_tachygram, &alice_tachygram_sig, &ledger.signature());
 
     // Finalise sigma_alice and ingest alice_tachygram uniqueness and inclusion
     // proofs

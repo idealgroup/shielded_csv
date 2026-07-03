@@ -1,23 +1,20 @@
 use crate::{
-    claim::tachygram::{self, Tachygram, WellFormationProof},
+    claim::tachygram::{self, Tachygram},
     resource::id::PublicKey,
     state::{
         State,
         account::{AccountState, StateTransitionProof},
-        hardware,
     },
 };
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub struct BlockHeight(u64);
 
-/// NB: We can think of hardware as a local ledger
 pub struct Ledger {
     height: BlockHeight,
     accumulator: Accumulator,
     tachygrams: Vec<(Tachygram, BlockHeight)>,
     signature: ValidatorSignature,
-    revocation_list: Vec<hardware::PublicKey>,
 }
 
 impl Ledger {
@@ -27,16 +24,11 @@ impl Ledger {
             accumulator: Accumulator(0),
             tachygrams: vec![],
             signature: ValidatorSignature,
-            revocation_list: vec![],
         }
     }
 
     pub fn accumulator(&self) -> Accumulator {
         self.accumulator
-    }
-
-    pub fn revocation_list(&self) -> Vec<hardware::PublicKey> {
-        self.revocation_list.clone()
     }
 
     pub fn signature(&self) -> ValidatorSignature {
@@ -49,10 +41,6 @@ impl Ledger {
 
     pub fn advance_height(&mut self, num_blocks: u64) {
         self.height = BlockHeight(self.height.0 + num_blocks)
-    }
-
-    pub fn revoke_hardware(&mut self, hardware: hardware::PublicKey) {
-        self.revocation_list.push(hardware);
     }
 }
 
@@ -106,17 +94,13 @@ impl State for Ledger {
     fn update(
         &mut self,
         tachygram: &Self::Claim,
-        validity_proof: &(tachygram::Signature, WellFormationProof),
+        signature: &tachygram::Signature,
         ledger_validity_proof: &ValidatorSignature,
     ) -> Self::ValidityProof {
         assert!(ledger_validity_proof.verify());
-        let (signature, well_formation_proof) = validity_proof;
 
         // - check tachygram has a valid signature
         assert!(tachygram.verify(signature));
-
-        // - check tachygram is well formed
-        assert!(well_formation_proof.verify());
 
         self.tachygrams.push((*tachygram, self.height));
 
