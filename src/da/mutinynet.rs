@@ -169,7 +169,7 @@ impl MutinynetDa {
     }
 
     /// The shared esplora client, built once in [`new`](MutinynetDa::new).
-    fn esplora_client(&self) -> &AsyncClient<DefaultSleeper> {
+    pub(crate) fn esplora_client(&self) -> &AsyncClient<DefaultSleeper> {
         &self.client
     }
 
@@ -680,23 +680,21 @@ fn compact_size_len(n: u64) -> u64 {
     }
 }
 
+/// Test-only support shared by every network test in the crate (the DA-layer
+/// tests below and the publisher's integration tests).
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod test_support {
     use std::str::FromStr;
     use std::sync::LazyLock;
 
-    fn test_key() -> SecretKey {
-        SecretKey::from_str("1111111111111111111111111111111111111111111111111111111111111111")
-            .unwrap()
-    }
+    use super::*;
 
-    /// Shared publisher for the ignored network tests. cargo runs tests in
-    /// parallel, so they must share one [`MutinynetDa`] — its `publish_lock`
-    /// then serializes their publishes, preventing them from double-spending the
-    /// same wallet. (Test-only key — anyone with this hex can spend the
-    /// publisher's funds; only ever fund it on Mutinynet.)
-    fn shared_da() -> &'static MutinynetDa {
+    /// Shared publisher wallet for the ignored network tests. cargo runs tests
+    /// in parallel, so all network tests must share one [`MutinynetDa`] — its
+    /// `publish_lock` then serializes their publishes, preventing them from
+    /// double-spending the same wallet. (Test-only key — anyone with this hex
+    /// can spend the publisher's funds; only ever fund it on Mutinynet.)
+    pub(crate) fn shared_da() -> &'static MutinynetDa {
         static DA: LazyLock<MutinynetDa> = LazyLock::new(|| {
             let secret_key = SecretKey::from_str(
                 "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
@@ -711,6 +709,18 @@ mod tests {
             .expect("config validates")
         });
         &DA
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::shared_da;
+    use super::*;
+    use std::str::FromStr;
+
+    fn test_key() -> SecretKey {
+        SecretKey::from_str("1111111111111111111111111111111111111111111111111111111111111111")
+            .unwrap()
     }
 
     fn fake_utxos(n: usize) -> Vec<(OutPoint, u64)> {

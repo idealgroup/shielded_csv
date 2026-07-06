@@ -304,4 +304,122 @@ mod tests {
             "only the unpublished tachygram remains queued"
         );
     }
+    /// Ignored network tests against Mutinynet. They share the DA-layer test
+    /// wallet (see [`crate::da::mutinynet::test_support`]); fund the address
+    /// printed by `print_publisher_address` via
+    /// <https://faucet.mutinynet.com/>.
+    mod mutinynet {
+        use std::collections::HashSet;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        use super::*;
+        use crate::da::NullifierScanner;
+        use crate::da::mutinynet::test_support::shared_da;
+
+        /// Print the shared test wallet's funding address.
+        ///
+        /// Run with
+        /// `cargo test print_publisher_address -- --ignored --nocapture`.
+        #[test]
+        #[ignore]
+        fn print_publisher_address() {
+            println!("Publisher address: {}", shared_da().address());
+        }
+
+        /// Full publisher round-trip against Mutinynet: submit three
+        /// tachygrams, flush them as annex bundles (2 + 1 across two
+        /// transactions), then scan the chain and feed our own publications
+        /// back through the internal validator until both bundles confirm.
+        ///
+        /// `#[ignore]` — needs network access and a funded wallet. If it
+        /// fails with `InsufficientFunds`, fund the printed address from
+        /// <https://faucet.mutinynet.com/> and re-run:
+        ///
+        /// `cargo test publisher_flush_and_ingest_mutinynet -- --ignored --nocapture`
+        ///
+        /// Takes ~1-2 Mutinynet blocks (~30-60s).
+        #[tokio::test]
+        #[ignore]
+        async fn publisher_flush_and_ingest_mutinynet() {
+            let da = shared_da();
+            println!(
+                "Publisher address: {} (fund via https://faucet.mutinynet.com/ on InsufficientFunds)",
+                da.address()
+            );
+
+            // Several Mutinynet blocks (~30s each), so the test fails fast
+            // instead of hanging if the chain stalls.
+            const TEST_TIMEOUT: Duration = Duration::from_secs(300);
+
+            // Unique seeds per run so repeated runs spend fresh nullifiers.
+            let base = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos();
+            let tachygrams: Vec<Tachygram> = (0..3).map(|i| tachygram(base + i as u128)).collect();
+
+            let mut publisher = tokio::time::timeout(TEST_TIMEOUT, async {
+                let start_tip = da.esplora_client().get_height().await.expect("tip height");
+
+                let mut publisher = Publisher::new(
+                    da,
+                    PublisherConfig {
+                        max_bundle_size: 2,
+                        window_blocks: 8,
+                    },
+                );
+                for tachygram in &tachygrams {
+                    publisher.submit(*tachygram).expect("submit");
+                }
+                assert_eq!(publisher.pending(), 3);
+
+                let handles = publisher
+                    .flush()
+                    .await
+                    .expect("flush (fund the address above if this is InsufficientFunds)");
+                assert_eq!(
+                    handles.len(),
+                    2,
+                    "3 tachygrams at bundle size 2 → 2 publications"
+                );
+                assert_eq!(publisher.pending(), 0);
+                for handle in &handles {
+                    println!("published bundle: https://mutinynet.com/tx/{}", handle.0);
+                }
+
+                // Scan our publications back, as any full node would, and feed
+                // them to the internal validator until both bundles are seen.
+                let mut waiting: HashSet<_> = handles.iter().map(|h| h.0).collect();
+                let mut scanner = da.scanner(start_tip + 1);
+                while !waiting.is_empty() {
+                    let block = scanner.next_block().await.expect("scan");
+                    for publication in &block.publications {
+                        waiting.remove(&publication.handle.0);
+                    }
+                    let payloads: Vec<Vec<u8>> = block
+                        .publications
+                        .iter()
+                        .map(|publication| publication.data.clone())
+                        .collect();
+                    let outcome = publisher.ingest_block(block.height, payloads);
+                    println!(
+                        "block {}: accepted {}, rejected {}",
+                        block.height, outcome.accepted, outcome.rejected
+                    );
+                }
+                publisher
+            })
+            .await
+            .expect("bundles did not confirm within the timeout");
+
+            // Every published nullifier is now spent within the window.
+            for tachygram in &tachygrams {
+                assert_eq!(
+                    publisher.submit(*tachygram),
+                    Err(SubmitError::Spent),
+                    "confirmed nullifier must be spent in the window"
+                );
+            }
+        }
+    }
 }

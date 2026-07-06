@@ -33,6 +33,26 @@ pub trait NullifierDa {
     fn scanner(&self, from_height: u32) -> Self::Scanner;
 }
 
+/// A shared reference to a backend is itself a backend (all methods take
+/// `&self`), so a component that owns a `NullifierDa` (e.g. a publisher) can
+/// share one instance with other users of the backend.
+impl<D: NullifierDa + Sync> NullifierDa for &D {
+    type Handle = D::Handle;
+    type Error = D::Error;
+    type Scanner = D::Scanner;
+
+    fn publish(
+        &self,
+        data: &[u8],
+    ) -> impl Future<Output = Result<Self::Handle, Self::Error>> + Send {
+        (**self).publish(data)
+    }
+
+    fn scanner(&self, from_height: u32) -> Self::Scanner {
+        (**self).scanner(from_height)
+    }
+}
+
 /// A stateful, pull-based scanner over a backend's published blocks, produced by
 /// [`NullifierDa::scanner`]. Each [`next_block`](NullifierScanner::next_block)
 /// call yields the next block carrying publications, awaiting it if it has not
