@@ -315,6 +315,11 @@ mod tests {
         use super::*;
         use crate::da::NullifierScanner;
         use crate::da::mutinynet::test_support::shared_da;
+        use crate::full_node::accumulator::{
+            Accumulator, InclusionAccumulator, NonInclusionAccumulator,
+        };
+        use crate::full_node::mmr::MmrAccumulator;
+        use crate::full_node::smt::{SmtAccumulator, key_of};
 
         /// Print the shared test wallet's funding address.
         ///
@@ -420,6 +425,46 @@ mod tests {
                     "confirmed nullifier must be spent in the window"
                 );
             }
+
+            // The scanned publications landed in both accumulators: each
+            // nullifier is provably included in the MMR, and its
+            // non-inclusion proof must fail against the SMT root.
+            let state = publisher.validator().state();
+            let root = publisher.validator().root();
+            let inclusion_root = root.inclusion.expect("full state has an MMR root");
+            let non_inclusion_root = root.non_inclusion.expect("full state has an SMT root");
+            for tachygram in &tachygrams {
+                let nullifier = tachygram.nullifier();
+
+                let leaf_index = (0..state.mmr.leaf_count())
+                    .find(|index| state.mmr.retrieve(index) == Some(nullifier))
+                    .expect("published nullifier appended to the MMR");
+                let proof = state
+                    .mmr
+                    .get_inclusion_proof(&leaf_index)
+                    .expect("retained leaf");
+                assert!(
+                    MmrAccumulator::verify_inclusion(&inclusion_root, &nullifier, &proof),
+                    "published nullifier must prove inclusion against the MMR root"
+                );
+
+                let key = key_of(&nullifier);
+                let proof = state.smt.get_non_inclusion_proof(&key);
+                assert!(
+                    !SmtAccumulator::verify_non_inclusion(&non_inclusion_root, &key, &proof),
+                    "spent nullifier must not have a valid non-inclusion proof"
+                );
+            }
+
+            // A nullifier we never published still proves non-inclusion
+            // against the same on-chain-derived root.
+            let unseen = tachygram(base + 999).nullifier();
+            let key = key_of(&unseen);
+            let proof = state.smt.get_non_inclusion_proof(&key);
+            assert!(
+                SmtAccumulator::verify_non_inclusion(&non_inclusion_root, &key, &proof),
+                "unseen nullifier must prove non-inclusion"
+            );
         }
     }
 }
