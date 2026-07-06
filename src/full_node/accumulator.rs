@@ -54,11 +54,22 @@ pub trait InclusionAccumulator: Accumulator {
     fn get_inclusion_proof(&self, key: &Self::Key) -> Option<Self::InclusionProof>;
 
     /// Verify an inclusion proof: that `item` is committed under `root`.
-    fn verify_inclusion(
-        root: &Self::Root,
-        item: &Self::Item,
-        proof: &Self::InclusionProof,
-    ) -> bool;
+    fn verify_inclusion(root: &Self::Root, item: &Self::Item, proof: &Self::InclusionProof)
+    -> bool;
+}
+
+/// An accumulator that supports removing previously appended items.
+///
+/// Needed by nodes that maintain a sliding window of recent items (e.g. the
+/// non-inclusion set over the last `B` DA blocks): when a block ages out of
+/// the window, its items are removed. Append-only structures (e.g. an MMR)
+/// simply do not implement this.
+pub trait RemovableAccumulator: Accumulator {
+    /// Remove the item stored under `key`, returning the resulting root.
+    ///
+    /// Removing a key that holds no item is a no-op and returns the current
+    /// root.
+    fn remove(&mut self, key: &Self::Key) -> Self::Root;
 }
 
 /// An accumulator that can prove and verify non-inclusion of a key.
