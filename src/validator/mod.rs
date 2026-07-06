@@ -259,7 +259,10 @@ impl<S: LedgerState> Validator<S> {
             };
             for tachygram in tachygrams {
                 let nullifier = tachygram.nullifier();
-                let valid = tachygram.verify(&tachygram.sig)
+                // The all-zero nullifier is reserved for absent accumulator
+                // leaves and can never be spent.
+                let valid = nullifier != [0u8; 32]
+                    && tachygram.verify(&tachygram.sig)
                     && !self.state.is_spent(&nullifier)
                     && !accepted.contains(&nullifier);
                 if valid {
