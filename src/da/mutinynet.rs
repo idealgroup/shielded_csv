@@ -23,10 +23,11 @@
 //!
 //! [annex]: https://github.com/bitcoin/bips/blob/master/bip-0341.mediawiki
 
+use super::network::BitcoinNetwork;
 use super::{Handle, NullifierDa, NullifierScanner};
 use ::bitcoin::{
-    Address, Amount, BlockHash, Network, OutPoint, ScriptBuf, Sequence, TapSighashType,
-    Transaction, TxIn, TxOut, Txid, Weight, Witness,
+    Address, Amount, BlockHash, OutPoint, ScriptBuf, Sequence, TapSighashType, Transaction, TxIn,
+    TxOut, Txid, Weight, Witness,
     absolute::LockTime,
     hashes::Hash,
     key::TapTweak,
@@ -35,8 +36,6 @@ use ::bitcoin::{
     sighash::{Annex, Prevouts, SighashCache},
     transaction::Version,
 };
-use esplora_client::{AsyncClient, Builder as EsploraBuilder, r#async::DefaultSleeper};
-use std::collections::HashSet;
 use std::time::Duration;
 
 /// Annex prefix byte (BIP-341).
@@ -111,11 +110,12 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 pub struct MutinynetDa {
     /// Secret key used to sign transactions.
     secret_key: SecretKey,
-    /// Esplora client, built once in [`new`](MutinynetDa::new) and reused across
-    /// requests so connections are pooled.
-    client: AsyncClient<DefaultSleeper>,
-    /// Bitcoin network; only [`Network::Signet`] or [`Network::Regtest`].
-    network: Network,
+    /// How the chain is reached (esplora or bitcoind JSON-RPC); see
+    /// [`BitcoinNetwork`].
+    backend: BitcoinNetwork,
+    /// The publisher's `tr(...)` descriptor, used by RPC backends to set up
+    /// their watch-only wallet.
+    descriptor: String,
     /// Decoded prefix that publication txids must start with. Empty disables
     /// nSequence mining.
     marker_prefix: Vec<u8>,
@@ -126,36 +126,21 @@ pub struct MutinynetDa {
 }
 
 impl MutinynetDa {
-    /// `marker_prefix` is hex-encoded; empty disables mining. Only
-    /// [`Network::Signet`] and [`Network::Regtest`] are supported, and the
-    /// Esplora URL must use `https://` (or `http://` for regtest).
+    /// `marker_prefix` is hex-encoded; empty disables mining. The network
+    /// (Signet or Regtest) follows from the [`BitcoinNetwork`] variant.
     pub fn new(
         secret_key: SecretKey,
-        esplora_url: String,
-        network: Network,
+        backend: BitcoinNetwork,
         marker_prefix: &str,
     ) -> Result<Self, MutinynetError> {
-        if !matches!(network, Network::Signet | Network::Regtest) {
-            return Err(MutinynetError::UnsupportedNetwork(network));
-        }
-
-        let scheme = esplora_url
-            .split_once("://")
-            .map(|(s, _)| s.to_ascii_lowercase());
-        match scheme.as_deref() {
-            Some("https") => {}
-            Some("http") if network == Network::Regtest => {}
-            _ => return Err(MutinynetError::InsecureEsploraUrl),
-        }
-
         let marker_prefix =
             hex::decode(marker_prefix).map_err(MutinynetError::InvalidMarkerPrefix)?;
-        let client = EsploraBuilder::new(&esplora_url)
-            .build_async()?;
+        let kp = secp256k1::Keypair::from_secret_key(SECP256K1, &secret_key);
+        let (xonly, _) = XOnlyPublicKey::from_keypair(&kp);
         Ok(Self {
             secret_key,
-            client,
-            network,
+            backend,
+            descriptor: format!("tr({})", hex::encode(xonly.serialize())),
             marker_prefix,
             publish_lock: tokio::sync::Mutex::new(()),
         })
@@ -165,45 +150,22 @@ impl MutinynetDa {
     pub fn address(&self) -> Address {
         let kp = secp256k1::Keypair::from_secret_key(SECP256K1, &self.secret_key);
         let (xonly, _) = XOnlyPublicKey::from_keypair(&kp);
-        Address::p2tr(SECP256K1, xonly, None, self.network)
+        Address::p2tr(SECP256K1, xonly, None, self.backend.network())
     }
 
-    /// The shared esplora client, built once in [`new`](MutinynetDa::new).
-    pub(crate) fn esplora_client(&self) -> &AsyncClient<DefaultSleeper> {
-        &self.client
+    /// The chain backend configured in [`new`](MutinynetDa::new).
+    pub fn backend(&self) -> &BitcoinNetwork {
+        &self.backend
     }
 
-    /// Fetch spendable outputs for the publisher address (up to 500, Esplora's
-    /// per-call cap), excluding any already spent by a pending tx.
-    ///
-    /// Esplora's UTXO endpoint is not reliably mempool-aware on every instance:
-    /// it can still list outputs that an unconfirmed tx already spends. Spending
-    /// one would double-spend our own in-flight publication and get rejected as
-    /// an equal-fee RBF replacement. So we drop any outpoint consumed by a
-    /// pending tx on this address. Unconfirmed change outputs are kept, so the
-    /// next publish chains off the in-flight tx instead of conflicting with it.
+    /// Fetch spendable outputs for the publisher address, mempool-aware:
+    /// outputs spent by pending txs are excluded and unconfirmed change is
+    /// kept, so the next publish chains off an in-flight tx instead of
+    /// conflicting with it. See [`BitcoinNetwork::spendable_utxos`].
     async fn fetch_utxo_outpoints(&self) -> Result<Vec<(OutPoint, u64)>, MutinynetError> {
-        let client = self.esplora_client();
-        let address = self.address();
-
-        let spent_in_mempool: HashSet<OutPoint> = client
-            .get_mempool_address_txs(&address)
-            .await?
-            .into_iter()
-            .flat_map(|tx| {
-                tx.vin
-                    .into_iter()
-                    .map(|vin| OutPoint::new(vin.txid, vin.vout))
-            })
-            .collect();
-
-        let utxos = client.get_address_utxos(&address).await?;
-
-        Ok(utxos
-            .into_iter()
-            .map(|u| (OutPoint::new(u.txid, u.vout), u.value.to_sat()))
-            .filter(|(outpoint, _)| !spent_in_mempool.contains(outpoint))
-            .collect())
+        self.backend
+            .spendable_utxos(&self.address(), &self.descriptor)
+            .await
     }
 
     /// Build and sign the publication transaction: a single key-path spend of
@@ -280,29 +242,25 @@ impl MutinynetDa {
     }
 
     async fn broadcast(&self, tx: &Transaction) -> Result<AnnexId, MutinynetError> {
-        self.esplora_client()
-            .broadcast(tx)
-            .await?;
+        self.backend.broadcast(tx).await?;
         Ok(AnnexId(tx.compute_txid()))
     }
 
-    /// Poll until esplora has ingested `txid` — it shows up among the address's
-    /// mempool txs, or has already confirmed. [`publish`] holds its lock across
-    /// this so the next publish's UTXO query already reflects the spend (and our
+    /// Poll until the backend has ingested `txid` — it is in the mempool or
+    /// has already confirmed. [`publish`] holds its lock across this so the
+    /// next publish's UTXO query already reflects the spend (and our
     /// unconfirmed change), instead of re-selecting the just-spent coin before
-    /// the API catches up and building a conflicting double-spend.
+    /// the backend catches up and building a conflicting double-spend.
     ///
     /// [`publish`]: NullifierDa::publish
     async fn wait_until_ingested(&self, txid: Txid) -> Result<(), MutinynetError> {
-        let client = self.esplora_client();
         let address = self.address();
         loop {
-            let in_mempool = client
-                .get_mempool_address_txs(&address)
+            if self
+                .backend
+                .is_ingested(txid, &address, &self.descriptor)
                 .await?
-                .iter()
-                .any(|tx| tx.txid == txid);
-            if in_mempool || client.get_tx_status(&txid).await?.confirmed {
+            {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -338,7 +296,6 @@ impl MutinynetDa {
         // cover the fee.
         self.build_annex_tx(data, utxos)
     }
-
 }
 
 /// A long-running, pull-based block scanner. Each [`next_block`] call returns
@@ -372,7 +329,7 @@ impl MutinynetDa {
 ///
 /// [`next_block`]: MutinynetScanner::next_block
 pub struct MutinynetScanner {
-    client: AsyncClient<DefaultSleeper>,
+    backend: BitcoinNetwork,
     marker_prefix: Vec<u8>,
     next_height: u32,
     poll_interval: Duration,
@@ -409,16 +366,13 @@ impl NullifierScanner for MutinynetScanner {
     /// [`poll_interval`]: MutinynetScanner::with_poll_interval
     async fn next_block(&mut self) -> Result<BlockPublications, MutinynetError> {
         loop {
-            let tip = self
-                .client
-                .get_height()
-                .await?;
+            let tip = self.backend.tip_height().await?;
             if self.next_height > tip {
                 tokio::time::sleep(self.poll_interval).await;
                 continue;
             }
 
-            let block = scan_block(&self.client, self.next_height, &self.marker_prefix).await?;
+            let block = scan_block(&self.backend, self.next_height, &self.marker_prefix).await?;
             self.next_height += 1;
             if !block.publications.is_empty() {
                 return Ok(block);
@@ -429,26 +383,19 @@ impl NullifierScanner for MutinynetScanner {
 
 /// Scan a single block by height for our publications.
 async fn scan_block(
-    client: &AsyncClient<DefaultSleeper>,
+    backend: &BitcoinNetwork,
     height: u32,
     marker_prefix: &[u8],
 ) -> Result<BlockPublications, MutinynetError> {
-    let hash = client
-        .get_block_hash(height)
-        .await?;
-    let txids = client
-        .get_block_txids(&hash)
-        .await?;
+    let hash = backend.block_hash(height).await?;
+    let txids = backend.block_txids(&hash).await?;
 
     let mut publications = Vec::new();
     for txid in txids {
         if !txid_matches_marker(&txid, marker_prefix) {
             continue;
         }
-        let Some(tx) = client
-            .get_tx(&txid)
-            .await?
-        else {
+        let Some(tx) = backend.transaction(txid, Some(&hash)).await? else {
             continue;
         };
         if let Some(data) = extract_payload(&tx) {
@@ -487,7 +434,7 @@ impl NullifierDa for MutinynetDa {
     /// time starting from `from_height`. See [`MutinynetScanner`].
     fn scanner(&self, from_height: u32) -> MutinynetScanner {
         MutinynetScanner {
-            client: self.esplora_client().clone(),
+            backend: self.backend.clone(),
             marker_prefix: self.marker_prefix.clone(),
             next_height: from_height,
             poll_interval: DEFAULT_POLL_INTERVAL,
@@ -500,16 +447,17 @@ pub enum MutinynetError {
     InsufficientFunds,
     InvalidMarkerPrefix(hex::FromHexError),
     MarkerNotFound,
-    /// Esplora URL is plaintext `http://` and the network is not Regtest.
+    /// Esplora URL is not `https://`.
     InsecureEsploraUrl,
-    /// Network is neither Signet nor Regtest.
-    UnsupportedNetwork(Network),
     /// Payload exceeds [`MAX_DATA_LEN`].
     DataTooLarge {
         len: usize,
         limit: usize,
     },
     Esplora(esplora_client::Error),
+    Rpc(bitcoincore_rpc::Error),
+    /// Setting up the watch-only wallet on an RPC backend failed.
+    WalletSetup(String),
 }
 
 impl core::fmt::Display for MutinynetError {
@@ -521,17 +469,15 @@ impl core::fmt::Display for MutinynetError {
                 f,
                 "exhausted nSequence search without finding a txid matching marker prefix"
             ),
-            Self::InsecureEsploraUrl => write!(
-                f,
-                "esplora URL must use https:// (http:// only allowed for Regtest)"
-            ),
-            Self::UnsupportedNetwork(n) => {
-                write!(f, "unsupported network {n}; only signet or regtest")
+            Self::InsecureEsploraUrl => {
+                write!(f, "esplora URL must use https://")
             }
             Self::DataTooLarge { len, limit } => {
                 write!(f, "payload is {len} bytes but the limit is {limit}")
             }
             Self::Esplora(e) => write!(f, "esplora: {e}"),
+            Self::Rpc(e) => write!(f, "bitcoind rpc: {e}"),
+            Self::WalletSetup(e) => write!(f, "watch-only wallet setup: {e}"),
         }
     }
 }
@@ -541,6 +487,12 @@ impl std::error::Error for MutinynetError {}
 impl From<esplora_client::Error> for MutinynetError {
     fn from(e: esplora_client::Error) -> Self {
         Self::Esplora(e)
+    }
+}
+
+impl From<bitcoincore_rpc::Error> for MutinynetError {
+    fn from(e: bitcoincore_rpc::Error) -> Self {
+        Self::Rpc(e)
     }
 }
 
@@ -694,16 +646,17 @@ pub(crate) mod test_support {
     /// `publish_lock` then serializes their publishes, preventing them from
     /// double-spending the same wallet. (Test-only key — anyone with this hex
     /// can spend the publisher's funds; only ever fund it on Mutinynet.)
+    /// The shared test wallet key (see [`shared_da`]).
+    pub(crate) fn shared_test_key() -> SecretKey {
+        SecretKey::from_str("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
+            .expect("hardcoded test key parses")
+    }
+
     pub(crate) fn shared_da() -> &'static MutinynetDa {
         static DA: LazyLock<MutinynetDa> = LazyLock::new(|| {
-            let secret_key = SecretKey::from_str(
-                "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
-            )
-            .expect("hardcoded test key parses");
             MutinynetDa::new(
-                secret_key,
-                "https://mutinynet.com/api".to_string(),
-                Network::Signet,
+                shared_test_key(),
+                BitcoinNetwork::mutinynet_esplora().expect("hosted esplora URL validates"),
                 "4242",
             )
             .expect("config validates")
@@ -723,6 +676,17 @@ mod tests {
             .unwrap()
     }
 
+    /// A regtest-network `MutinynetDa` for offline tests (tx building,
+    /// framing, fee estimation); no backend calls are ever made.
+    fn offline_da(marker_prefix: &str) -> MutinynetDa {
+        MutinynetDa::new(
+            test_key(),
+            BitcoinNetwork::regtest(crate::da::network::RpcConfig::new("http://127.0.0.1:18443")),
+            marker_prefix,
+        )
+        .unwrap()
+    }
+
     fn fake_utxos(n: usize) -> Vec<(OutPoint, u64)> {
         (0..n)
             .map(|i| (OutPoint::new(Txid::all_zeros(), i as u32), 100_000_000))
@@ -733,13 +697,7 @@ mod tests {
     /// taproot annex is `0x50 || 0x00 || "SCSV" || "0.0.1" || payload`.
     #[test]
     fn build_annex_tx_roundtrips_payload() {
-        let da = MutinynetDa::new(
-            test_key(),
-            "http://example.test".to_string(),
-            Network::Regtest,
-            "", // no mining → one signing pass
-        )
-        .unwrap();
+        let da = offline_da(""); // no mining → one signing pass
 
         let cases: &[&[u8]] = &[b"", b"hello", &[0x42; 520], &[0x42; 1500], &[0x42; 5000]];
 
@@ -776,13 +734,7 @@ mod tests {
     /// extra inputs are plain key-spends without an annex).
     #[test]
     fn fee_estimate_matches_actual_signed_size() {
-        let da = MutinynetDa::new(
-            test_key(),
-            "http://example.test".to_string(),
-            Network::Regtest,
-            "",
-        )
-        .unwrap();
+        let da = offline_da("");
 
         for &size in &[0usize, 100, 252, 253, 1500, 5000] {
             for &n_inputs in &[1usize, 3] {
@@ -813,13 +765,7 @@ mod tests {
     /// returns `None` for a transaction without our annex.
     #[test]
     fn extract_payload_roundtrips() {
-        let da = MutinynetDa::new(
-            test_key(),
-            "http://example.test".to_string(),
-            Network::Regtest,
-            "",
-        )
-        .unwrap();
+        let da = offline_da("");
 
         for &payload in &[&b""[..], b"hello", &[0x42; 1000]] {
             let tx = da.build_annex_tx(payload, fake_utxos(1)).expect("build");
@@ -836,13 +782,7 @@ mod tests {
     /// `txid_matches_marker` agrees with that displayed order.
     #[test]
     fn mined_txid_matches_displayed_marker() {
-        let da = MutinynetDa::new(
-            test_key(),
-            "http://example.test".to_string(),
-            Network::Regtest,
-            "ab", // 1 byte → ~256 attempts on average
-        )
-        .unwrap();
+        let da = offline_da("ab"); // 1 byte → ~256 attempts on average
 
         let tx = da.build_annex_tx(b"hello", fake_utxos(1)).expect("build");
         let txid = tx.compute_txid();
@@ -909,7 +849,7 @@ mod tests {
         let payload = b"round-trip from shielded_csv";
 
         let found = tokio::time::timeout(TEST_TIMEOUT, async {
-            let start_tip = da.esplora_client().get_height().await.expect("height");
+            let start_tip = da.backend().tip_height().await.expect("height");
 
             let id = da
                 .publish(payload)
@@ -938,6 +878,164 @@ mod tests {
         .await
         .expect("publication did not confirm within the timeout");
 
-        assert_eq!(found.data, payload, "scanned payload matches what we published");
+        assert_eq!(
+            found.data, payload,
+            "scanned payload matches what we published"
+        );
+    }
+
+    /// Publish + scan against a real Mutinynet node's bitcoind JSON-RPC
+    /// (the [`BitcoinNetwork::MutinynetRpc`] backend), typically reached
+    /// through an SSH tunnel:
+    ///
+    /// ```text
+    /// ssh -N -L 38332:localhost:38332 my-mutinynet-node &
+    /// SCSV_RPC_USER=... SCSV_RPC_PASS=... \
+    ///   cargo test mutinynet_rpc_publish_and_scan -- --ignored --nocapture
+    /// ```
+    ///
+    /// Env: `SCSV_RPC_URL` (default `http://127.0.0.1:38332`),
+    /// `SCSV_RPC_USER`, `SCSV_RPC_PASS`.
+    ///
+    /// Uses the shared test wallet key. The watch-only wallet import rescans
+    /// the last ~4 days so existing change UTXOs are found — bounded, so it
+    /// also works on pruned nodes (as long as the range is retained).
+    #[tokio::test]
+    #[ignore]
+    async fn mutinynet_rpc_publish_and_scan() {
+        use crate::da::network::{ImportRescan, RpcAuth, RpcConfig};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let url =
+            std::env::var("SCSV_RPC_URL").unwrap_or_else(|_| "http://127.0.0.1:38332".to_string());
+        let user = std::env::var("SCSV_RPC_USER").expect("set SCSV_RPC_USER");
+        let pass = std::env::var("SCSV_RPC_PASS").expect("set SCSV_RPC_PASS");
+
+        let four_days_ago = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_secs()
+            - 4 * 24 * 3600;
+        let config = RpcConfig::new(url)
+            .with_auth(RpcAuth::UserPass(user, pass))
+            .with_rescan(ImportRescan::Since(four_days_ago));
+
+        let da = MutinynetDa::new(
+            super::test_support::shared_test_key(),
+            BitcoinNetwork::mutinynet_rpc(config),
+            "4242",
+        )
+        .expect("config validates");
+        println!("publisher address: {}", da.address());
+
+        const TEST_TIMEOUT: Duration = Duration::from_secs(300);
+        let payload = b"rpc round-trip from shielded_csv";
+
+        let found = tokio::time::timeout(TEST_TIMEOUT, async {
+            let start_tip = da.backend().tip_height().await.expect("tip height");
+
+            let id = da
+                .publish(payload)
+                .await
+                .expect("publish (fund the address above if this is InsufficientFunds)");
+            println!("published {id}; waiting for confirmation…");
+
+            let mut scanner = da.scanner(start_tip + 1);
+            loop {
+                let block = scanner.next_block().await.expect("scan");
+                println!(
+                    "scanned block {} ({}): {} publication(s)",
+                    block.height,
+                    block.hash,
+                    block.publications.len()
+                );
+                if let Some(p) = block.publications.into_iter().find(|p| p.handle.0 == id.0) {
+                    break p;
+                }
+            }
+        })
+        .await
+        .expect("publication did not confirm within the timeout");
+
+        assert_eq!(
+            found.data, payload,
+            "scanned payload matches what we published"
+        );
+    }
+
+    /// End-to-end publish + scan against a local `bitcoind -regtest` via the
+    /// [`BitcoinNetwork::Regtest`] RPC backend: mine funds to the publisher,
+    /// publish an annex payload, mine a block, scan it back.
+    ///
+    /// Also exercises the watch-only wallet setup with a full rescan
+    /// (`ImportRescan::Full`): the coinbase funds land *before* the wallet
+    /// exists, so without the rescan the publisher would see no UTXOs.
+    ///
+    /// `#[ignore]` — needs a local regtest node. The annex is non-standard,
+    /// so it must run with `-acceptnonstdtxn=1` (the same policy Mutinynet
+    /// runs):
+    ///
+    /// ```text
+    /// bitcoind -regtest -daemon -acceptnonstdtxn=1 -rpcuser=scsv -rpcpassword=scsv
+    /// cargo test regtest_rpc_round_trip -- --ignored --nocapture
+    /// ```
+    ///
+    /// (On NixOS: `nix-shell -p bitcoind` first.)
+    #[tokio::test]
+    #[ignore]
+    async fn regtest_rpc_round_trip() {
+        use crate::da::network::{ImportRescan, RpcAuth, RpcConfig};
+        use bitcoincore_rpc::RpcApi;
+
+        const RPC_URL: &str = "http://127.0.0.1:18443";
+        let auth = || RpcAuth::UserPass("scsv".to_string(), "scsv".to_string());
+
+        let config = RpcConfig::new(RPC_URL)
+            .with_auth(auth())
+            .with_rescan(ImportRescan::Full);
+        let da = MutinynetDa::new(test_key(), BitcoinNetwork::regtest(config), "4242")
+            .expect("config validates");
+        let address = da.address();
+        println!("regtest publisher address: {address}");
+
+        // Fund the publisher: 101 blocks so the first coinbase matures.
+        let miner = bitcoincore_rpc::Client::new(RPC_URL, auth()).expect("rpc client");
+        miner
+            .generate_to_address(101, &address)
+            .expect("mine funding blocks (is bitcoind -regtest running?)");
+
+        let start_tip = da.backend().tip_height().await.expect("tip height");
+
+        let payload = b"regtest round-trip from shielded_csv";
+        let id = da.publish(payload).await.expect("publish");
+        println!("published {id}");
+
+        // Confirm the publication and scan it back.
+        miner
+            .generate_to_address(1, &address)
+            .expect("mine confirmation block");
+
+        let found = tokio::time::timeout(Duration::from_secs(60), async {
+            let mut scanner = da.scanner(start_tip + 1);
+            loop {
+                let block = scanner.next_block().await.expect("scan");
+                println!(
+                    "scanned block {} ({}): {} publication(s)",
+                    block.height,
+                    block.hash,
+                    block.publications.len()
+                );
+                if let Some(p) = block.publications.into_iter().find(|p| p.handle.0 == id.0) {
+                    break p;
+                }
+            }
+        })
+        .await
+        .expect("publication did not appear within the timeout");
+
+        assert_eq!(
+            found.data, payload,
+            "scanned payload matches what we published"
+        );
     }
 }

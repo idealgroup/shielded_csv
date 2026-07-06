@@ -364,7 +364,7 @@ mod tests {
             let tachygrams: Vec<Tachygram> = (0..3).map(|i| tachygram(base + i as u128)).collect();
 
             let mut publisher = tokio::time::timeout(TEST_TIMEOUT, async {
-                let start_tip = da.esplora_client().get_height().await.expect("tip height");
+                let start_tip = da.backend().tip_height().await.expect("tip height");
 
                 let mut publisher = Publisher::new(
                     da,

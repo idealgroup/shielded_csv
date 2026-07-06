@@ -1,0 +1,493 @@
+//! Bitcoin backend selection for the annex DA layer.
+//!
+//! [`BitcoinNetwork`] abstracts how [`MutinynetDa`] reaches the chain:
+//!
+//! - [`BitcoinNetwork::MutinynetEsplora`]: the hosted esplora HTTP API
+//!   (default <https://mutinynet.com/api>).
+//! - [`BitcoinNetwork::MutinynetRpc`]: the JSON-RPC interface of an existing
+//!   Mutinynet `bitcoind`. bitcoind binds RPC to localhost by default (and it
+//!   should never be exposed publicly) — reach a remote node with an SSH
+//!   tunnel and point the URL at the local end:
+//!   `ssh -N -L 38332:localhost:38332 my-node`, then
+//!   `RpcConfig::new("http://127.0.0.1:38332")`.
+//! - [`BitcoinNetwork::Regtest`]: a local `bitcoind -regtest`.
+//!
+//! # Watch-only wallet (RPC backends)
+//!
+//! Plain bitcoind has no address index, so the RPC backends maintain a
+//! watch-only wallet: on first use the wallet named
+//! [`RpcConfig::wallet`] is loaded (created if missing) and the publisher's
+//! `tr(...)` descriptor imported. `listunspent` with `minconf=0` then yields
+//! mempool-aware UTXOs — outputs spent by pending transactions are excluded
+//! and unconfirmed change is included — the exact semantics the esplora path
+//! implements manually, and what lets consecutive publishes chain off
+//! in-flight change.
+//!
+//! By default the import does **not** rescan (`timestamp: "now"`), so only
+//! funds received after the import are visible; set [`RpcConfig::rescan`]
+//! ([`ImportRescan`]) when pointing at an address with existing history —
+//! `Since(timestamp)` also works on pruned nodes as long as the range lies
+//! within the retained blocks, while `Full` does not.
+//!
+//! [`MutinynetDa`]: super::mutinynet::MutinynetDa
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use ::bitcoin::{Address, BlockHash, Network, OutPoint, Transaction, Txid};
+pub use bitcoincore_rpc::Auth as RpcAuth;
+use bitcoincore_rpc::{
+    Client, RpcApi,
+    json::{ImportDescriptors, Timestamp},
+};
+use esplora_client::{AsyncClient, Builder as EsploraBuilder, r#async::DefaultSleeper};
+use tokio::sync::OnceCell;
+
+use super::mutinynet::MutinynetError;
+
+/// The hosted Mutinynet esplora endpoint.
+pub const MUTINYNET_ESPLORA_URL: &str = "https://mutinynet.com/api";
+
+/// Default name of the watch-only wallet maintained on RPC backends.
+pub const DEFAULT_WATCH_WALLET: &str = "shielded-csv-watch";
+
+/// How far back to rescan when the publisher descriptor is first imported.
+/// A rescan is required to see funds the address received *before* the
+/// import; afterwards the wallet tracks new funds by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ImportRescan {
+    /// No rescan: only funds received after the import are visible.
+    #[default]
+    None,
+    /// Rescan from a unix timestamp. Works on pruned nodes as long as the
+    /// range lies within the retained blocks.
+    Since(u64),
+    /// Rescan the whole chain. Instant on a fresh regtest, expensive on a
+    /// synced Mutinynet node, and **fails on pruned nodes**.
+    Full,
+}
+
+/// Connection settings for a bitcoind JSON-RPC backend.
+#[derive(Clone, Debug)]
+pub struct RpcConfig {
+    /// JSON-RPC URL, e.g. `http://127.0.0.1:38332` (typically the local end
+    /// of an SSH tunnel for remote nodes).
+    pub url: String,
+    /// RPC authentication (`RpcAuth::CookieFile` or `RpcAuth::UserPass`).
+    pub auth: RpcAuth,
+    /// Name of the watch-only wallet to create/load for UTXO discovery.
+    pub wallet: String,
+    /// Rescan behaviour when the publisher descriptor is first imported.
+    pub rescan: ImportRescan,
+}
+
+impl RpcConfig {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            auth: RpcAuth::None,
+            wallet: DEFAULT_WATCH_WALLET.to_string(),
+            rescan: ImportRescan::None,
+        }
+    }
+
+    pub fn with_auth(mut self, auth: RpcAuth) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    pub fn with_wallet(mut self, wallet: impl Into<String>) -> Self {
+        self.wallet = wallet.into();
+        self
+    }
+
+    pub fn with_rescan(mut self, rescan: ImportRescan) -> Self {
+        self.rescan = rescan;
+        self
+    }
+}
+
+/// How the DA layer reaches the Bitcoin chain.
+#[derive(Clone, Debug)]
+pub enum BitcoinNetwork {
+    /// Mutinynet via the esplora HTTP API.
+    MutinynetEsplora(EsploraBackend),
+    /// An existing Mutinynet node via bitcoind JSON-RPC (see the module docs
+    /// for the SSH-tunnel pattern).
+    MutinynetRpc(RpcBackend),
+    /// A local `bitcoind -regtest` via JSON-RPC.
+    Regtest(RpcBackend),
+}
+
+impl BitcoinNetwork {
+    /// The hosted Mutinynet esplora endpoint.
+    pub fn mutinynet_esplora() -> Result<Self, MutinynetError> {
+        Self::mutinynet_esplora_at(MUTINYNET_ESPLORA_URL)
+    }
+
+    /// A custom Mutinynet esplora endpoint; must use `https://`.
+    pub fn mutinynet_esplora_at(url: &str) -> Result<Self, MutinynetError> {
+        let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
+        if scheme.as_deref() != Some("https") {
+            return Err(MutinynetError::InsecureEsploraUrl);
+        }
+        let client = EsploraBuilder::new(url).build_async()?;
+        Ok(Self::MutinynetEsplora(EsploraBackend { client }))
+    }
+
+    /// The JSON-RPC interface of an existing Mutinynet node.
+    pub fn mutinynet_rpc(config: RpcConfig) -> Self {
+        Self::MutinynetRpc(RpcBackend::new(config))
+    }
+
+    /// A local `bitcoind -regtest`.
+    pub fn regtest(config: RpcConfig) -> Self {
+        Self::Regtest(RpcBackend::new(config))
+    }
+
+    /// The bitcoin network of this backend (address encoding etc.).
+    pub fn network(&self) -> Network {
+        match self {
+            Self::MutinynetEsplora(_) | Self::MutinynetRpc(_) => Network::Signet,
+            Self::Regtest(_) => Network::Regtest,
+        }
+    }
+
+    /// Current chain tip height.
+    pub async fn tip_height(&self) -> Result<u32, MutinynetError> {
+        match self {
+            Self::MutinynetEsplora(esplora) => Ok(esplora.client.get_height().await?),
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+                let node = rpc.node().await?;
+                blocking(move || Ok(node.get_block_count()? as u32)).await
+            }
+        }
+    }
+
+    /// Spendable outputs of `address`, mempool-aware: outputs spent by a
+    /// pending tx are excluded and unconfirmed change is included, so the
+    /// next publish chains off an in-flight tx instead of conflicting with
+    /// it. `descriptor` is the address's `tr(...)` descriptor, used by RPC
+    /// backends to set up their watch-only wallet.
+    pub async fn spendable_utxos(
+        &self,
+        address: &Address,
+        descriptor: &str,
+    ) -> Result<Vec<(OutPoint, u64)>, MutinynetError> {
+        match self {
+            Self::MutinynetEsplora(esplora) => esplora.spendable_utxos(address).await,
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+                let wallet = rpc.wallet(descriptor, address).await?;
+                let address = address.clone();
+                blocking(move || {
+                    let utxos =
+                        wallet.list_unspent(Some(0), None, Some(&[&address]), Some(true), None)?;
+                    Ok(utxos
+                        .into_iter()
+                        .map(|u| (OutPoint::new(u.txid, u.vout), u.amount.to_sat()))
+                        .collect())
+                })
+                .await
+            }
+        }
+    }
+
+    /// Broadcast a signed transaction.
+    pub async fn broadcast(&self, tx: &Transaction) -> Result<(), MutinynetError> {
+        match self {
+            Self::MutinynetEsplora(esplora) => Ok(esplora.client.broadcast(tx).await?),
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+                let node = rpc.node().await?;
+                let tx = tx.clone();
+                blocking(move || {
+                    node.send_raw_transaction(&tx)?;
+                    Ok(())
+                })
+                .await
+            }
+        }
+    }
+
+    /// Whether `txid` has been ingested: it is in the mempool or already
+    /// confirmed. `address`/`descriptor` identify the publisher for backends
+    /// that answer via their wallet.
+    pub async fn is_ingested(
+        &self,
+        txid: Txid,
+        address: &Address,
+        descriptor: &str,
+    ) -> Result<bool, MutinynetError> {
+        match self {
+            Self::MutinynetEsplora(esplora) => {
+                let in_mempool = esplora
+                    .client
+                    .get_mempool_address_txs(address)
+                    .await?
+                    .iter()
+                    .any(|tx| tx.txid == txid);
+                if in_mempool {
+                    return Ok(true);
+                }
+                Ok(esplora.client.get_tx_status(&txid).await?.confirmed)
+            }
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+                let node = rpc.node().await?;
+                let wallet = rpc.wallet(descriptor, address).await?;
+                blocking(move || {
+                    match node.get_mempool_entry(&txid) {
+                        Ok(_) => return Ok(true),
+                        Err(e) if rpc_error_code(&e) == Some(RPC_INVALID_ADDRESS_OR_KEY) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                    // Not in the mempool: confirmed iff the watch-only wallet
+                    // has it with at least one confirmation.
+                    match wallet.get_transaction(&txid, Some(true)) {
+                        Ok(tx) => Ok(tx.info.confirmations > 0),
+                        Err(e) if rpc_error_code(&e) == Some(RPC_INVALID_ADDRESS_OR_KEY) => {
+                            Ok(false)
+                        }
+                        Err(e) => Err(e.into()),
+                    }
+                })
+                .await
+            }
+        }
+    }
+
+    /// Hash of the block at `height`.
+    pub async fn block_hash(&self, height: u32) -> Result<BlockHash, MutinynetError> {
+        match self {
+            Self::MutinynetEsplora(esplora) => Ok(esplora.client.get_block_hash(height).await?),
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+                let node = rpc.node().await?;
+                blocking(move || Ok(node.get_block_hash(height as u64)?)).await
+            }
+        }
+    }
+
+    /// Txids of the block with `hash`.
+    pub async fn block_txids(&self, hash: &BlockHash) -> Result<Vec<Txid>, MutinynetError> {
+        match self {
+            Self::MutinynetEsplora(esplora) => Ok(esplora.client.get_block_txids(hash).await?),
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+                let node = rpc.node().await?;
+                let hash = *hash;
+                blocking(move || Ok(node.get_block_info(&hash)?.tx)).await
+            }
+        }
+    }
+
+    /// Fetch a transaction. `block_hash` (when known) lets RPC backends
+    /// answer without `txindex=1`.
+    pub async fn transaction(
+        &self,
+        txid: Txid,
+        block_hash: Option<&BlockHash>,
+    ) -> Result<Option<Transaction>, MutinynetError> {
+        match self {
+            Self::MutinynetEsplora(esplora) => Ok(esplora.client.get_tx(&txid).await?),
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+                let node = rpc.node().await?;
+                let block_hash = block_hash.copied();
+                blocking(
+                    move || match node.get_raw_transaction(&txid, block_hash.as_ref()) {
+                        Ok(tx) => Ok(Some(tx)),
+                        Err(e) if rpc_error_code(&e) == Some(RPC_INVALID_ADDRESS_OR_KEY) => {
+                            Ok(None)
+                        }
+                        Err(e) => Err(e.into()),
+                    },
+                )
+                .await
+            }
+        }
+    }
+}
+
+/// Esplora HTTP backend.
+#[derive(Clone)]
+pub struct EsploraBackend {
+    client: AsyncClient<DefaultSleeper>,
+}
+
+impl std::fmt::Debug for EsploraBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EsploraBackend").finish_non_exhaustive()
+    }
+}
+
+impl EsploraBackend {
+    /// Esplora's UTXO endpoint is not reliably mempool-aware on every
+    /// instance: it can still list outputs that an unconfirmed tx already
+    /// spends. Spending one would double-spend our own in-flight publication
+    /// and get rejected as an equal-fee RBF replacement. So drop any outpoint
+    /// consumed by a pending tx on this address; unconfirmed change outputs
+    /// are kept.
+    async fn spendable_utxos(
+        &self,
+        address: &Address,
+    ) -> Result<Vec<(OutPoint, u64)>, MutinynetError> {
+        let spent_in_mempool: HashSet<OutPoint> = self
+            .client
+            .get_mempool_address_txs(address)
+            .await?
+            .into_iter()
+            .flat_map(|tx| {
+                tx.vin
+                    .into_iter()
+                    .map(|vin| OutPoint::new(vin.txid, vin.vout))
+            })
+            .collect();
+
+        let utxos = self.client.get_address_utxos(address).await?;
+
+        Ok(utxos
+            .into_iter()
+            .map(|u| (OutPoint::new(u.txid, u.vout), u.value.to_sat()))
+            .filter(|(outpoint, _)| !spent_in_mempool.contains(outpoint))
+            .collect())
+    }
+}
+
+/// bitcoind JSON-RPC backend. Clients are built lazily and shared; the
+/// wallet-scoped client is created after the watch-only wallet setup ran
+/// once.
+#[derive(Clone)]
+pub struct RpcBackend {
+    config: RpcConfig,
+    node: Arc<OnceCell<Arc<Client>>>,
+    wallet: Arc<OnceCell<Arc<Client>>>,
+}
+
+impl std::fmt::Debug for RpcBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RpcBackend")
+            .field("url", &self.config.url)
+            .field("wallet", &self.config.wallet)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `RPC_WALLET_NOT_FOUND`: `loadwallet` on a wallet that does not exist.
+const RPC_WALLET_NOT_FOUND: i32 = -18;
+/// `RPC_WALLET_ALREADY_LOADED` (and `-4` on some versions): `loadwallet` on
+/// an already-loaded wallet.
+const RPC_WALLET_ALREADY_LOADED: i32 = -35;
+/// `RPC_INVALID_ADDRESS_OR_KEY`: also "no such mempool or blockchain tx".
+const RPC_INVALID_ADDRESS_OR_KEY: i32 = -5;
+
+impl RpcBackend {
+    fn new(config: RpcConfig) -> Self {
+        Self {
+            config,
+            node: Arc::new(OnceCell::new()),
+            wallet: Arc::new(OnceCell::new()),
+        }
+    }
+
+    /// The node-level client, built on first use.
+    async fn node(&self) -> Result<Arc<Client>, MutinynetError> {
+        let config = self.config.clone();
+        self.node
+            .get_or_try_init(|| async move {
+                blocking(move || Ok(Arc::new(Client::new(&config.url, config.auth.clone())?))).await
+            })
+            .await
+            .cloned()
+    }
+
+    /// The wallet-scoped client; runs the watch-only wallet setup on first
+    /// use (load/create wallet, import the publisher descriptor).
+    async fn wallet(
+        &self,
+        descriptor: &str,
+        address: &Address,
+    ) -> Result<Arc<Client>, MutinynetError> {
+        let config = self.config.clone();
+        let descriptor = descriptor.to_string();
+        let address = address.clone();
+        self.wallet
+            .get_or_try_init(|| async move {
+                blocking(move || setup_watch_wallet(&config, &descriptor, &address).map(Arc::new))
+                    .await
+            })
+            .await
+            .cloned()
+    }
+}
+
+/// Load (or create) the watch-only wallet and make sure the publisher's
+/// descriptor is imported. Runs on the blocking pool; with a rescan
+/// configured the import blocks until bitcoind finishes rescanning.
+fn setup_watch_wallet(
+    config: &RpcConfig,
+    descriptor: &str,
+    address: &Address,
+) -> Result<Client, MutinynetError> {
+    let node = Client::new(&config.url, config.auth.clone())?;
+    match node.load_wallet(&config.wallet) {
+        Ok(_) => {}
+        Err(e) if rpc_error_code(&e) == Some(RPC_WALLET_ALREADY_LOADED) => {}
+        Err(e) if rpc_error_code(&e) == Some(RPC_WALLET_NOT_FOUND) => {
+            node.create_wallet(&config.wallet, Some(true), Some(true), None, None)?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+
+    let wallet_url = format!(
+        "{}/wallet/{}",
+        config.url.trim_end_matches('/'),
+        config.wallet
+    );
+    let wallet = Client::new(&wallet_url, config.auth.clone())?;
+
+    let info = wallet.get_address_info(address)?;
+    // Descriptor wallets report imported watch-only descriptors as "mine";
+    // legacy wallets as watch-only.
+    let already_imported = info.is_mine.unwrap_or(false) || info.is_watchonly.unwrap_or(false);
+    if !already_imported {
+        let checksum = wallet
+            .get_descriptor_info(descriptor)?
+            .checksum
+            .ok_or_else(|| {
+                MutinynetError::WalletSetup("getdescriptorinfo returned no checksum".to_string())
+            })?;
+        let results = wallet.import_descriptors(ImportDescriptors {
+            descriptor: format!("{descriptor}#{checksum}"),
+            timestamp: match config.rescan {
+                ImportRescan::None => Timestamp::Now,
+                ImportRescan::Since(time) => Timestamp::Time(time),
+                ImportRescan::Full => Timestamp::Time(0),
+            },
+            ..Default::default()
+        })?;
+        if let Some(failure) = results.iter().find(|r| !r.success) {
+            return Err(MutinynetError::WalletSetup(format!(
+                "importdescriptors failed: {:?}",
+                failure.error
+            )));
+        }
+    }
+    Ok(wallet)
+}
+
+/// Run a blocking bitcoincore-rpc call on tokio's blocking pool.
+async fn blocking<T, F>(f: F) -> Result<T, MutinynetError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, MutinynetError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .expect("blocking rpc task panicked")
+}
+
+/// The JSON-RPC error code of `e`, if it is a server-side RPC error.
+fn rpc_error_code(e: &bitcoincore_rpc::Error) -> Option<i32> {
+    match e {
+        bitcoincore_rpc::Error::JsonRpc(bitcoincore_rpc::jsonrpc::Error::Rpc(rpc)) => {
+            Some(rpc.code)
+        }
+        _ => None,
+    }
+}

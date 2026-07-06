@@ -4,6 +4,7 @@
 //! signet via Taproot annexes, etc.).
 
 pub mod mutinynet;
+pub mod network;
 
 use std::fmt::Debug;
 use std::future::Future;
