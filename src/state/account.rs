@@ -34,7 +34,6 @@ use crate::{
     },
     state::{
         State,
-        hardware::HardwareProof,
         ledger::{self, Accumulator, Ledger},
     },
 };
@@ -97,7 +96,6 @@ pub enum StateTransitionProof {
     UpdateLedgerState,
     IncomingNote,
     OutgoingNote,
-    Hardware(HardwareProof),
 }
 
 impl StateTransitionProof {

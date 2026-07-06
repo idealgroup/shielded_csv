@@ -1,7 +1,6 @@
 use crate::claim::Claim;
 
 pub mod account;
-pub mod hardware;
 pub mod ledger;
 
 
