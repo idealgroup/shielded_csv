@@ -45,5 +45,3 @@ pub mod da;
 pub mod full_node;
 
 pub mod poseidon;
-
-pub mod validator;

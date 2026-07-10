@@ -150,8 +150,7 @@ impl MutinynetDa {
 
         let marker_prefix =
             hex::decode(marker_prefix).map_err(MutinynetError::InvalidMarkerPrefix)?;
-        let client = EsploraBuilder::new(&esplora_url)
-            .build_async()?;
+        let client = EsploraBuilder::new(&esplora_url).build_async()?;
         Ok(Self {
             secret_key,
             client,
@@ -280,9 +279,7 @@ impl MutinynetDa {
     }
 
     async fn broadcast(&self, tx: &Transaction) -> Result<AnnexId, MutinynetError> {
-        self.esplora_client()
-            .broadcast(tx)
-            .await?;
+        self.esplora_client().broadcast(tx).await?;
         Ok(AnnexId(tx.compute_txid()))
     }
 
@@ -338,7 +335,6 @@ impl MutinynetDa {
         // cover the fee.
         self.build_annex_tx(data, utxos)
     }
-
 }
 
 /// A long-running, pull-based block scanner. Each [`next_block`] call returns
@@ -409,10 +405,7 @@ impl NullifierScanner for MutinynetScanner {
     /// [`poll_interval`]: MutinynetScanner::with_poll_interval
     async fn next_block(&mut self) -> Result<BlockPublications, MutinynetError> {
         loop {
-            let tip = self
-                .client
-                .get_height()
-                .await?;
+            let tip = self.client.get_height().await?;
             if self.next_height > tip {
                 tokio::time::sleep(self.poll_interval).await;
                 continue;
@@ -433,22 +426,15 @@ async fn scan_block(
     height: u32,
     marker_prefix: &[u8],
 ) -> Result<BlockPublications, MutinynetError> {
-    let hash = client
-        .get_block_hash(height)
-        .await?;
-    let txids = client
-        .get_block_txids(&hash)
-        .await?;
+    let hash = client.get_block_hash(height).await?;
+    let txids = client.get_block_txids(&hash).await?;
 
     let mut publications = Vec::new();
     for txid in txids {
         if !txid_matches_marker(&txid, marker_prefix) {
             continue;
         }
-        let Some(tx) = client
-            .get_tx(&txid)
-            .await?
-        else {
+        let Some(tx) = client.get_tx(&txid).await? else {
             continue;
         };
         if let Some(data) = extract_payload(&tx) {
@@ -928,6 +914,9 @@ mod tests {
         .await
         .expect("publication did not confirm within the timeout");
 
-        assert_eq!(found.data, payload, "scanned payload matches what we published");
+        assert_eq!(
+            found.data, payload,
+            "scanned payload matches what we published"
+        );
     }
 }
