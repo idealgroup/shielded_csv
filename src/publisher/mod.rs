@@ -3,7 +3,7 @@
 //!
 //! In the first (permissioned) iteration of the protocol the publisher and
 //! validator are the same party, so the publisher owns a
-//! [`Validator<FullState>`] view of the ledger: submissions are pre-checked
+//! [`FullNode<FullState>`] view of the ledger: submissions are pre-checked
 //! against the current uniqueness window and the operator drives a single DA
 //! scan loop for both roles via [`Publisher::ingest_block`].
 //!
@@ -14,7 +14,7 @@
 //!   enqueues the rest.
 //! - [`Publisher::flush`] serialises the queue into bundles of at most
 //!   [`PublisherConfig::max_bundle_size`] wire-encoded tachygrams — the
-//!   format [`Validator`] ingestion parses — and publishes each bundle via
+//!   format [`FullNode`] ingestion parses — and publishes each bundle via
 //!   the [`NullifierDa`] backend. Published tachygrams are drained from the
 //!   queue per bundle, so a mid-flush error keeps the unpublished remainder
 //!   queued.
@@ -26,7 +26,7 @@
 
 use crate::claim::tachygram::Tachygram;
 use crate::da::NullifierDa;
-use crate::validator::{BlockOutcome, FullState, LedgerState, Mode, Validator, ValidatorConfig};
+use crate::full_node::{BlockOutcome, FullNode, FullNodeConfig, FullState, LedgerState, Mode};
 
 #[derive(Debug, Clone, Copy)]
 pub struct PublisherConfig {
@@ -57,7 +57,7 @@ pub struct Publisher<D: NullifierDa> {
     queue: Vec<Tachygram>,
     /// The publisher's own view of the ledger (publisher = validator in the
     /// permissioned iteration).
-    validator: Validator<FullState>,
+    validator: FullNode<FullState>,
 }
 
 impl<D: NullifierDa> Publisher<D> {
@@ -70,7 +70,7 @@ impl<D: NullifierDa> Publisher<D> {
             config,
             da,
             queue: Vec::new(),
-            validator: Validator::new(ValidatorConfig {
+            validator: FullNode::new(FullNodeConfig {
                 mode: Mode::Full,
                 window_blocks: config.window_blocks,
             }),
@@ -82,7 +82,7 @@ impl<D: NullifierDa> Publisher<D> {
     }
 
     /// The internal ledger view, e.g. for serving proofs.
-    pub fn validator(&self) -> &Validator<FullState> {
+    pub fn validator(&self) -> &FullNode<FullState> {
         &self.validator
     }
 
@@ -225,9 +225,14 @@ mod tests {
         publisher.ingest_block(1, [tachygram(1).to_wire()]);
         assert_eq!(publisher.submit(tachygram(1)), Err(SubmitError::Spent));
 
-        // Outside the window (B = 2) the nullifier is submittable again.
+        // Empty blocks do not advance the window (it counts
+        // nullifier-bearing blocks): still spent.
         publisher.ingest_block(2, Vec::<Vec<u8>>::new());
-        publisher.ingest_block(3, Vec::<Vec<u8>>::new());
+        assert_eq!(publisher.submit(tachygram(1)), Err(SubmitError::Spent));
+
+        // After two nullifier-bearing blocks (B = 2) it is submittable again.
+        publisher.ingest_block(3, [tachygram(2).to_wire()]);
+        publisher.ingest_block(4, [tachygram(3).to_wire()]);
         assert_eq!(publisher.submit(tachygram(1)), Ok(()));
     }
 

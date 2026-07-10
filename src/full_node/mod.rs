@@ -1,4 +1,539 @@
-// TODO: Uses tachygram.verify() to verify tachygrams and then add them to the accumulator
+//! The full node core: consumes DA blocks, validates tachygrams, and
+//! maintains the consensus accumulators.
+//!
+//! The node is generic over its [`LedgerState`], so the accumulators it
+//! maintains are picked at the type level and unsupported queries are
+//! compile errors, mirroring the capability split of the accumulator traits:
+//!
+//! - [`InclusionOnly`]: MMR over the full nullifier history (archival-ish).
+//!   Cannot enforce the uniqueness rule — it has no non-inclusion window.
+//! - [`NonInclusionOnly`]: SMT over the nullifiers of the last
+//!   [`FullNodeConfig::window_blocks`] nullifier-bearing DA blocks; serves
+//!   non-inclusion proofs and enforces uniqueness.
+//! - [`FullState`]: both — what the doc calls a full node / validator.
+//!
+//! For binaries that pick the shape at runtime (e.g. from a config file),
+//! [`AnyFullNode::from_config`] wraps the three instantiations in an enum.
+//!
+//! # Consensus rules applied per block
+//!
+//! For each publication in a DA block, [`FullNode::ingest_block`]:
+//!
+//! 1. parses the payload as a bundle of wire-encoded [`Tachygram`]s
+//!    (malformed payloads are rejected whole),
+//! 2. checks the tachygram signature,
+//! 3. rejects nullifiers already seen within the window (double spends),
+//!    including duplicates inside the same block,
+//! 4. appends accepted nullifiers to the accumulators, and
+//! 5. if the block contributed at least one nullifier, enters it into the
+//!    window and expires the oldest window block beyond
+//!    [`FullNodeConfig::window_blocks`].
+//!
+//! The window counts nullifier-bearing blocks, not heights: blocks without
+//! accepted nullifiers never occupy (or expire) a window slot, so DA heights
+//! may gap freely — the scanner only reports blocks carrying publications —
+//! and quiet periods never leave the window stale.
+
 pub mod accumulator;
 pub mod mmr;
 pub mod smt;
+
+use std::collections::VecDeque;
+
+use crate::claim::tachygram::{TACHYGRAM_WIRE_LEN, Tachygram};
+use crate::full_node::accumulator::{
+    Accumulator, InclusionAccumulator, NonInclusionAccumulator, RemovableAccumulator,
+};
+use crate::full_node::mmr::{MmrAccumulator, MmrInclusionProof};
+use crate::full_node::smt::{SmtAccumulator, SmtNonInclusionProof, key_of};
+use crate::poseidon::Digest;
+
+/// Which accumulators a runtime-configured full node maintains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// MMR only: inclusion proofs over the full history.
+    InclusionOnly,
+    /// SMT only: non-inclusion proofs over the recent window.
+    NonInclusionOnly,
+    /// MMR + SMT: full node / validator.
+    Full,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FullNodeConfig {
+    pub mode: Mode,
+    /// The uniqueness window `B`: nullifiers must be unique among the last
+    /// `window_blocks` DA blocks that contributed at least one accepted
+    /// nullifier. Blocks without accepted nullifiers do not occupy a
+    /// window slot.
+    pub window_blocks: u32,
+}
+
+/// Commitment to a full node's accumulator state; `None` for accumulators
+/// this node does not maintain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateRoot {
+    pub inclusion: Option<Digest>,
+    pub non_inclusion: Option<Digest>,
+}
+
+/// Per-block ingestion summary.
+#[derive(Debug)]
+pub struct BlockOutcome {
+    pub height: u32,
+    /// Tachygrams accepted and appended to the accumulators.
+    pub accepted: usize,
+    /// Tachygrams rejected (bad signature, double spend) plus malformed
+    /// payloads (counted once each).
+    pub rejected: usize,
+    pub root: StateRoot,
+}
+
+/// The accumulator state a full node maintains; implementations decide which
+/// capabilities they support.
+pub trait LedgerState: Default {
+    /// Append the nullifiers of a newly validated block.
+    fn apply(&mut self, nullifiers: &[Digest]);
+
+    /// Drop nullifiers whose block aged out of the uniqueness window.
+    /// No-op for append-only (inclusion) state.
+    fn expire(&mut self, nullifiers: &[Digest]);
+
+    /// Whether `nullifier` was seen within the current window. States
+    /// without a window cannot check and return `false`.
+    fn is_spent(&self, nullifier: &Digest) -> bool;
+
+    fn root(&self) -> StateRoot;
+}
+
+/// MMR over the full nullifier history. Cannot enforce uniqueness on its
+/// own ([`LedgerState::is_spent`] is always `false`).
+#[derive(Default)]
+pub struct InclusionOnly(pub MmrAccumulator);
+
+impl LedgerState for InclusionOnly {
+    fn apply(&mut self, nullifiers: &[Digest]) {
+        self.0.extend(nullifiers.iter().copied());
+    }
+
+    fn expire(&mut self, _nullifiers: &[Digest]) {}
+
+    fn is_spent(&self, _nullifier: &Digest) -> bool {
+        false
+    }
+
+    fn root(&self) -> StateRoot {
+        StateRoot {
+            inclusion: Some(self.0.get_root()),
+            non_inclusion: None,
+        }
+    }
+}
+
+/// SMT over the nullifiers of the last `B` nullifier-bearing blocks.
+#[derive(Default)]
+pub struct NonInclusionOnly(pub SmtAccumulator);
+
+impl LedgerState for NonInclusionOnly {
+    fn apply(&mut self, nullifiers: &[Digest]) {
+        self.0.extend(nullifiers.iter().copied());
+    }
+
+    fn expire(&mut self, nullifiers: &[Digest]) {
+        for nullifier in nullifiers {
+            self.0.remove(&key_of(nullifier));
+        }
+    }
+
+    fn is_spent(&self, nullifier: &Digest) -> bool {
+        self.0.retrieve(&key_of(nullifier)).is_some()
+    }
+
+    fn root(&self) -> StateRoot {
+        StateRoot {
+            inclusion: None,
+            non_inclusion: Some(self.0.get_root()),
+        }
+    }
+}
+
+/// MMR + SMT: the full node state.
+#[derive(Default)]
+pub struct FullState {
+    pub mmr: MmrAccumulator,
+    pub smt: SmtAccumulator,
+}
+
+impl LedgerState for FullState {
+    fn apply(&mut self, nullifiers: &[Digest]) {
+        self.mmr.extend(nullifiers.iter().copied());
+        self.smt.extend(nullifiers.iter().copied());
+    }
+
+    fn expire(&mut self, nullifiers: &[Digest]) {
+        for nullifier in nullifiers {
+            self.smt.remove(&key_of(nullifier));
+        }
+    }
+
+    fn is_spent(&self, nullifier: &Digest) -> bool {
+        self.smt.retrieve(&key_of(nullifier)).is_some()
+    }
+
+    fn root(&self) -> StateRoot {
+        StateRoot {
+            inclusion: Some(self.mmr.get_root()),
+            non_inclusion: Some(self.smt.get_root()),
+        }
+    }
+}
+
+/// Parse a DA payload as a bundle of concatenated wire-encoded tachygrams.
+fn parse_bundle(data: &[u8]) -> Option<Vec<Tachygram>> {
+    if data.is_empty() || !data.len().is_multiple_of(TACHYGRAM_WIRE_LEN) {
+        return None;
+    }
+    data.chunks(TACHYGRAM_WIRE_LEN)
+        .map(Tachygram::from_wire)
+        .collect()
+}
+
+/// A full node generic over the accumulator state it maintains.
+pub struct FullNode<S: LedgerState> {
+    config: FullNodeConfig,
+    state: S,
+    /// Accepted nullifiers per nullifier-bearing block, oldest first; the
+    /// oldest entry is expired once the window exceeds
+    /// `config.window_blocks` entries.
+    window: VecDeque<(u32, Vec<Digest>)>,
+
+    last_height: Option<u32>,
+}
+
+impl<S: LedgerState> FullNode<S> {
+    pub fn new(config: FullNodeConfig) -> Self {
+        Self {
+            config,
+            state: S::default(),
+            window: VecDeque::new(),
+            last_height: None,
+        }
+    }
+
+    pub fn config(&self) -> &FullNodeConfig {
+        &self.config
+    }
+
+    pub fn state(&self) -> &S {
+        &self.state
+    }
+
+    pub fn root(&self) -> StateRoot {
+        self.state.root()
+    }
+
+    pub fn last_height(&self) -> Option<u32> {
+        self.last_height
+    }
+
+    /// Validate and ingest one DA block's publications.
+    ///
+    /// `payloads` are the recovered annex payloads of the block (e.g.
+    /// `Publication::data` from the Mutinynet scanner), each a bundle of
+    /// wire-encoded tachygrams.
+    ///
+    /// Heights may arrive with gaps (the scanner skips blocks carrying no
+    /// publications). Only blocks that contribute at least one accepted
+    /// nullifier occupy a slot in the uniqueness window; see
+    /// [`FullNodeConfig::window_blocks`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `height` does not increase monotonically.
+    pub fn ingest_block(
+        &mut self,
+        height: u32,
+        payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
+    ) -> BlockOutcome {
+        assert!(
+            self.last_height.is_none_or(|last| height > last),
+            "DA blocks must be ingested in increasing height order"
+        );
+
+        let mut accepted: Vec<Digest> = Vec::new();
+        let mut rejected = 0usize;
+        for payload in payloads {
+            let Some(tachygrams) = parse_bundle(payload.as_ref()) else {
+                rejected += 1;
+                continue;
+            };
+            for tachygram in tachygrams {
+                let nullifier = tachygram.nullifier();
+                // The all-zero nullifier is reserved for absent accumulator
+                // leaves and can never be spent.
+                let valid = nullifier != [0u8; 32]
+                    && tachygram.verify(&tachygram.sig)
+                    && !self.state.is_spent(&nullifier)
+                    && !accepted.contains(&nullifier);
+                if valid {
+                    accepted.push(nullifier);
+                } else {
+                    rejected += 1;
+                }
+            }
+        }
+
+        self.state.apply(&accepted);
+        let accepted_count = accepted.len();
+        // Only blocks that contributed a nullifier occupy a window slot, so
+        // empty or fully rejected blocks never advance the window. Expiry
+        // runs after the push: the window at check time was the previous
+        // `window_blocks` nullifier-bearing blocks.
+        if !accepted.is_empty() {
+            self.window.push_back((height, accepted));
+            while self.window.len() > self.config.window_blocks as usize {
+                let (_, expired) = self.window.pop_front().expect("window is non-empty");
+                self.state.expire(&expired);
+            }
+        }
+        self.last_height = Some(height);
+
+        BlockOutcome {
+            height,
+            accepted: accepted_count,
+            rejected,
+            root: self.state.root(),
+        }
+    }
+}
+
+impl FullNode<InclusionOnly> {
+    pub fn inclusion_proof(&self, leaf_index: u64) -> Option<MmrInclusionProof> {
+        self.state.0.get_inclusion_proof(&leaf_index)
+    }
+}
+
+impl FullNode<NonInclusionOnly> {
+    pub fn non_inclusion_proof(&self, nullifier: &Digest) -> SmtNonInclusionProof {
+        self.state.0.get_non_inclusion_proof(&key_of(nullifier))
+    }
+}
+
+impl FullNode<FullState> {
+    pub fn inclusion_proof(&self, leaf_index: u64) -> Option<MmrInclusionProof> {
+        self.state.mmr.get_inclusion_proof(&leaf_index)
+    }
+
+    pub fn non_inclusion_proof(&self, nullifier: &Digest) -> SmtNonInclusionProof {
+        self.state.smt.get_non_inclusion_proof(&key_of(nullifier))
+    }
+}
+
+/// Runtime-selected full node shape, for binaries driven by a config file.
+/// Library code should prefer the typed [`FullNode`] instantiations.
+pub enum AnyFullNode {
+    Inclusion(FullNode<InclusionOnly>),
+    NonInclusion(FullNode<NonInclusionOnly>),
+    Full(FullNode<FullState>),
+}
+
+impl AnyFullNode {
+    pub fn from_config(config: FullNodeConfig) -> Self {
+        match config.mode {
+            Mode::InclusionOnly => Self::Inclusion(FullNode::new(config)),
+            Mode::NonInclusionOnly => Self::NonInclusion(FullNode::new(config)),
+            Mode::Full => Self::Full(FullNode::new(config)),
+        }
+    }
+
+    pub fn ingest_block(
+        &mut self,
+        height: u32,
+        payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
+    ) -> BlockOutcome {
+        match self {
+            Self::Inclusion(v) => v.ingest_block(height, payloads),
+            Self::NonInclusion(v) => v.ingest_block(height, payloads),
+            Self::Full(v) => v.ingest_block(height, payloads),
+        }
+    }
+
+    pub fn root(&self) -> StateRoot {
+        match self {
+            Self::Inclusion(v) => v.root(),
+            Self::NonInclusion(v) => v.root(),
+            Self::Full(v) => v.root(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::claim::tachygram::AccountStateCommitment;
+    use crate::full_node::smt::SmtAccumulator;
+    use crate::resource::id::{IDSeed, PrivateKey};
+
+    fn tachygram(i: u128) -> Tachygram {
+        let (tachygram, _) =
+            PrivateKey(i).sign_account_state(IDSeed(i), &AccountStateCommitment(i));
+        tachygram
+    }
+
+    fn bundle(indices: &[u128]) -> Vec<u8> {
+        indices
+            .iter()
+            .flat_map(|i| tachygram(*i).to_wire())
+            .collect()
+    }
+
+    fn full_state_node(window_blocks: u32) -> FullNode<FullState> {
+        FullNode::new(FullNodeConfig {
+            mode: Mode::Full,
+            window_blocks,
+        })
+    }
+
+    #[test]
+    fn wire_codec_round_trips() {
+        let t = tachygram(7);
+        assert_eq!(Tachygram::from_wire(&t.to_wire()), Some(t));
+        assert_eq!(Tachygram::from_wire(&[0u8; 47]), None);
+    }
+
+    #[test]
+    fn accepts_valid_bundles_and_rejects_malformed_payloads() {
+        let mut node = full_state_node(2);
+        let outcome = node.ingest_block(
+            1,
+            [bundle(&[1, 2, 3]), vec![0xde, 0xad]], // second payload malformed
+        );
+        assert_eq!(outcome.accepted, 3);
+        assert_eq!(outcome.rejected, 1);
+        assert!(outcome.root.inclusion.is_some());
+        assert!(outcome.root.non_inclusion.is_some());
+    }
+
+    #[test]
+    fn double_spends_rejected_within_window_accepted_after_expiry() {
+        let mut node = full_state_node(2);
+
+        let outcome = node.ingest_block(1, [bundle(&[1])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
+
+        // Same nullifier again: still in the window → rejected. Heights may
+        // gap (the scanner skips blocks without publications); the window
+        // counts nullifier-bearing blocks, not heights.
+        let outcome = node.ingest_block(10, [bundle(&[1])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
+
+        // The fully rejected block did not occupy a window slot, so the
+        // nullifier is still windowed no matter how far the height advances.
+        let outcome = node.ingest_block(1000, [bundle(&[1])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
+
+        // Two nullifier-bearing blocks push block 1 out of the window (B=2)…
+        node.ingest_block(1001, [bundle(&[2])]);
+        node.ingest_block(1002, [bundle(&[3])]);
+
+        // …making its nullifier spendable again.
+        let outcome = node.ingest_block(1003, [bundle(&[1])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
+    }
+
+    #[test]
+    fn duplicates_within_one_block_are_rejected() {
+        let mut node = full_state_node(2);
+        let outcome = node.ingest_block(1, [bundle(&[5, 5])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (1, 1));
+    }
+
+    #[test]
+    fn full_node_serves_both_proofs() {
+        let mut node = full_state_node(2);
+        node.ingest_block(1, [bundle(&[1, 2])]);
+        let root = node.root();
+
+        // Inclusion of the first accepted nullifier.
+        let proof = node.inclusion_proof(0).expect("leaf exists");
+        assert!(MmrAccumulator::verify_inclusion(
+            &root.inclusion.unwrap(),
+            &tachygram(1).nullifier(),
+            &proof
+        ));
+
+        // Non-inclusion of an unseen nullifier.
+        let unseen = tachygram(9).nullifier();
+        let proof = node.non_inclusion_proof(&unseen);
+        assert!(SmtAccumulator::verify_non_inclusion(
+            &root.non_inclusion.unwrap(),
+            &key_of(&unseen),
+            &proof
+        ));
+
+        // A spent nullifier has no valid non-inclusion proof.
+        let spent = tachygram(1).nullifier();
+        let proof = node.non_inclusion_proof(&spent);
+        assert!(!SmtAccumulator::verify_non_inclusion(
+            &root.non_inclusion.unwrap(),
+            &key_of(&spent),
+            &proof
+        ));
+    }
+
+    #[test]
+    fn window_expiry_restores_non_inclusion() {
+        let mut node = full_state_node(2);
+        node.ingest_block(1, [bundle(&[1])]);
+        let nullifier = tachygram(1).nullifier();
+
+        // Empty blocks do not advance the window: the nullifier stays in the
+        // non-inclusion set.
+        node.ingest_block(2, Vec::<Vec<u8>>::new());
+        assert!(node.state().is_spent(&nullifier));
+
+        // Two nullifier-bearing blocks push it past the window (B=2).
+        node.ingest_block(3, [bundle(&[2])]);
+        node.ingest_block(4, [bundle(&[3])]);
+
+        let root = node.root();
+        let proof = node.non_inclusion_proof(&nullifier);
+        assert!(SmtAccumulator::verify_non_inclusion(
+            &root.non_inclusion.unwrap(),
+            &key_of(&nullifier),
+            &proof
+        ));
+        // The MMR still commits to the full history.
+        assert_eq!(node.state().mmr.leaf_count(), 3);
+    }
+
+    #[test]
+    fn inclusion_only_node_has_no_window() {
+        let mut node: FullNode<InclusionOnly> = FullNode::new(FullNodeConfig {
+            mode: Mode::InclusionOnly,
+            window_blocks: 2,
+        });
+        node.ingest_block(1, [bundle(&[1])]);
+        // No non-inclusion window → the repeat is accepted; history is
+        // append-only.
+        let outcome = node.ingest_block(2, [bundle(&[1])]);
+        assert_eq!(outcome.accepted, 1);
+        assert_eq!(node.state().0.leaf_count(), 2);
+        assert!(outcome.root.non_inclusion.is_none());
+    }
+
+    #[test]
+    fn any_full_node_dispatches_by_config() {
+        let mut node = AnyFullNode::from_config(FullNodeConfig {
+            mode: Mode::NonInclusionOnly,
+            window_blocks: 2,
+        });
+        let outcome = node.ingest_block(1, [bundle(&[1])]);
+        assert_eq!(outcome.accepted, 1);
+        assert!(matches!(node, AnyFullNode::NonInclusion(_)));
+
+        let root = node.root();
+        assert!(root.inclusion.is_none());
+        assert!(root.non_inclusion.is_some());
+    }
+}
