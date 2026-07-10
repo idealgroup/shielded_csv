@@ -8,8 +8,8 @@
 //! - [`InclusionOnly`]: MMR over the full nullifier history (archival-ish).
 //!   Cannot enforce the uniqueness rule — it has no non-inclusion window.
 //! - [`NonInclusionOnly`]: SMT over the nullifiers of the last
-//!   [`FullNodeConfig::window_blocks`] DA blocks; serves non-inclusion
-//!   proofs and enforces uniqueness.
+//!   [`FullNodeConfig::window_blocks`] nullifier-bearing DA blocks; serves
+//!   non-inclusion proofs and enforces uniqueness.
 //! - [`FullState`]: both — what the doc calls a full node / validator.
 //!
 //! For binaries that pick the shape at runtime (e.g. from a config file),
@@ -25,7 +25,14 @@
 //! 3. rejects nullifiers already seen within the window (double spends),
 //!    including duplicates inside the same block,
 //! 4. appends accepted nullifiers to the accumulators, and
-//! 5. expires nullifiers from blocks that aged out of the window.
+//! 5. if the block contributed at least one nullifier, enters it into the
+//!    window and expires the oldest window block beyond
+//!    [`FullNodeConfig::window_blocks`].
+//!
+//! The window counts nullifier-bearing blocks, not heights: blocks without
+//! accepted nullifiers never occupy (or expire) a window slot, so DA heights
+//! may gap freely — the scanner only reports blocks carrying publications —
+//! and quiet periods never leave the window stale.
 
 pub mod accumulator;
 pub mod mmr;
@@ -56,7 +63,9 @@ pub enum Mode {
 pub struct FullNodeConfig {
     pub mode: Mode,
     /// The uniqueness window `B`: nullifiers must be unique among the last
-    /// `window_blocks` DA blocks.
+    /// `window_blocks` DA blocks that contributed at least one accepted
+    /// nullifier. Blocks without accepted nullifiers do not occupy a
+    /// window slot.
     pub window_blocks: u32,
 }
 
@@ -121,7 +130,7 @@ impl LedgerState for InclusionOnly {
     }
 }
 
-/// SMT over the nullifiers of the last `B` blocks.
+/// SMT over the nullifiers of the last `B` nullifier-bearing blocks.
 #[derive(Default)]
 pub struct NonInclusionOnly(pub SmtAccumulator);
 
@@ -193,8 +202,9 @@ fn parse_bundle(data: &[u8]) -> Option<Vec<Tachygram>> {
 pub struct FullNode<S: LedgerState> {
     config: FullNodeConfig,
     state: S,
-    /// Nullifiers per ingested block, oldest first; drained as blocks age
-    /// out of the window.
+    /// Accepted nullifiers per nullifier-bearing block, oldest first; the
+    /// oldest entry is expired once the window exceeds
+    /// `config.window_blocks` entries.
     window: VecDeque<(u32, Vec<Digest>)>,
 
     last_height: Option<u32>,
@@ -232,6 +242,11 @@ impl<S: LedgerState> FullNode<S> {
     /// `Publication::data` from the Mutinynet scanner), each a bundle of
     /// wire-encoded tachygrams.
     ///
+    /// Heights may arrive with gaps (the scanner skips blocks carrying no
+    /// publications). Only blocks that contribute at least one accepted
+    /// nullifier occupy a slot in the uniqueness window; see
+    /// [`FullNodeConfig::window_blocks`].
+    ///
     /// # Panics
     ///
     /// Panics if `height` does not increase monotonically.
@@ -244,16 +259,6 @@ impl<S: LedgerState> FullNode<S> {
             self.last_height.is_none_or(|last| height > last),
             "DA blocks must be ingested in increasing height order"
         );
-
-        // Age out blocks first so the uniqueness window is
-        // (height - window_blocks, height] when checking this block.
-        while let Some((front_height, _)) = self.window.front() {
-            if height.saturating_sub(*front_height) < self.config.window_blocks {
-                break;
-            }
-            let (_, expired) = self.window.pop_front().expect("front exists");
-            self.state.expire(&expired);
-        }
 
         let mut accepted: Vec<Digest> = Vec::new();
         let mut rejected = 0usize;
@@ -277,7 +282,17 @@ impl<S: LedgerState> FullNode<S> {
 
         self.state.apply(&accepted);
         let accepted_count = accepted.len();
-        self.window.push_back((height, accepted));
+        // Only blocks that contributed a nullifier occupy a window slot, so
+        // empty or fully rejected blocks never advance the window. Expiry
+        // runs after the push: the window at check time was the previous
+        // `window_blocks` nullifier-bearing blocks.
+        if !accepted.is_empty() {
+            self.window.push_back((height, accepted));
+            while self.window.len() > self.config.window_blocks as usize {
+                let (_, expired) = self.window.pop_front().expect("window is non-empty");
+                self.state.expire(&expired);
+            }
+        }
         self.last_height = Some(height);
 
         BlockOutcome {
@@ -403,13 +418,23 @@ mod tests {
         let outcome = node.ingest_block(1, [bundle(&[1])]);
         assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
 
-        // Same nullifier again at height 2: still in the window → rejected.
-        let outcome = node.ingest_block(2, [bundle(&[1])]);
+        // Same nullifier again: still in the window → rejected. Heights may
+        // gap (the scanner skips blocks without publications); the window
+        // counts nullifier-bearing blocks, not heights.
+        let outcome = node.ingest_block(10, [bundle(&[1])]);
         assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
 
-        // At height 3 the block-1 nullifier has aged out (3 - 1 >= B=2) and
-        // is spendable again.
-        let outcome = node.ingest_block(3, [bundle(&[1])]);
+        // The fully rejected block did not occupy a window slot, so the
+        // nullifier is still windowed no matter how far the height advances.
+        let outcome = node.ingest_block(1000, [bundle(&[1])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
+
+        // Two nullifier-bearing blocks push block 1 out of the window (B=2)…
+        node.ingest_block(1001, [bundle(&[2])]);
+        node.ingest_block(1002, [bundle(&[3])]);
+
+        // …making its nullifier spendable again.
+        let outcome = node.ingest_block(1003, [bundle(&[1])]);
         assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
     }
 
@@ -459,9 +484,14 @@ mod tests {
         node.ingest_block(1, [bundle(&[1])]);
         let nullifier = tachygram(1).nullifier();
 
-        // Advance past the window with empty blocks.
+        // Empty blocks do not advance the window: the nullifier stays in the
+        // non-inclusion set.
         node.ingest_block(2, Vec::<Vec<u8>>::new());
-        node.ingest_block(3, Vec::<Vec<u8>>::new());
+        assert!(node.state().is_spent(&nullifier));
+
+        // Two nullifier-bearing blocks push it past the window (B=2).
+        node.ingest_block(3, [bundle(&[2])]);
+        node.ingest_block(4, [bundle(&[3])]);
 
         let root = node.root();
         let proof = node.non_inclusion_proof(&nullifier);
@@ -471,7 +501,7 @@ mod tests {
             &proof
         ));
         // The MMR still commits to the full history.
-        assert_eq!(node.state().mmr.leaf_count(), 1);
+        assert_eq!(node.state().mmr.leaf_count(), 3);
     }
 
     #[test]
