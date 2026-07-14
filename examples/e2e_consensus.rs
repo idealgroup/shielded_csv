@@ -2,7 +2,7 @@ use rand::{RngExt, rngs::StdRng};
 use shielded_csv::{
     claim::{
         note::{self, Note, SerialNumber},
-        tachygram::Tachygram,
+        sigil::Sigil,
     },
     resource::{
         id::{ID, IDSeed, PrivateKey},
@@ -19,20 +19,20 @@ fn initialise_account(
     rng: &mut StdRng,
     seed: IDSeed,
     ledger: &mut Ledger,
-) -> (AccountState, Tachygram, StateTransitionProof) {
+) -> (AccountState, Sigil, StateTransitionProof) {
     let privkey = seed.derive_privkey();
 
     // Alice's genesis account
     let genesis = GenesisAccount::from_seed(seed, rng);
 
-    // Alice's genesis tachygram
+    // Alice's genesis sigil
     let blind = rng.random();
     let genesis_commitment = genesis.commit(blind);
     // Sign genesis account with privkey
-    let (tachygram, sig) = privkey.sign_account_state(seed, &genesis_commitment);
+    let (sigil, sig) = privkey.sign_account_state(seed, &genesis_commitment);
 
-    // Submit tachygram to ledger
-    ledger.update(&tachygram, &sig, &ledger.signature());
+    // Submit sigil to ledger
+    ledger.update(&sigil, &sig, &ledger.signature());
 
     // Initialise AliceID
     let id = ID {
@@ -50,16 +50,16 @@ fn initialise_account(
         ledger_state: ledger.accumulator(),
     };
 
-    let tachygram_inclusion_proof = ledger.prove_claim_inclusion(&tachygram);
+    let sigil_inclusion_proof = ledger.prove_claim_inclusion(&sigil);
 
     // State transition proof for sigma_alice
     let sigma_state_transition_proof = AccountState::genesis(
         &genesis,
-        &(tachygram, tachygram_inclusion_proof, blind),
+        &(sigil, sigil_inclusion_proof, blind),
         &sigma,
     );
 
-    (sigma, tachygram, sigma_state_transition_proof)
+    (sigma, sigil, sigma_state_transition_proof)
 }
 
 fn main() {
@@ -70,12 +70,12 @@ fn main() {
 
     // Initialise Alice's AccountState
     let alice_seed = IDSeed::random(&mut rng);
-    let (mut sigma_alice, alice_genesis_tachygram, sigma_alice_state_transition_proof) =
+    let (mut sigma_alice, alice_genesis_sigil, sigma_alice_state_transition_proof) =
         initialise_account(&mut rng, alice_seed, &mut ledger);
 
     // Initialise Bob's AccountState
     let bob_seed = IDSeed::random(&mut rng);
-    let (mut sigma_bob, _bob_genesis_tachygram, sigma_bob_state_transition_proof) =
+    let (mut sigma_bob, _bob_genesis_sigil, sigma_bob_state_transition_proof) =
         initialise_account(&mut rng, bob_seed, &mut ledger);
 
     // Mint a $5 note to Alice out of thin air
@@ -119,19 +119,19 @@ fn main() {
         sigma_alice.new_privkey(new_privkey)
     };
 
-    // Generate alice_tachygram
-    let (alice_tachygram, alice_tachygram_sig) = {
+    // Generate alice_sigil
+    let (alice_sigil, alice_sigil_sig) = {
         let blind = rng.random();
         alice_privkey.sign_account_state(sigma_alice.id().randomness, &sigma_alice.commit(blind))
     };
 
-    // Submit alice_tachygram to ledger
-    ledger.update(&alice_tachygram, &alice_tachygram_sig, &ledger.signature());
+    // Submit alice_sigil to ledger
+    ledger.update(&alice_sigil, &alice_sigil_sig, &ledger.signature());
 
-    // Finalise sigma_alice and ingest alice_tachygram uniqueness and inclusion
+    // Finalise sigma_alice and ingest alice_sigil uniqueness and inclusion
     // proofs
     let (sigma_alice_state_transition_proof, accumulator) = sigma_alice_state_transition_proof
-        .finalise(&alice_genesis_tachygram, &alice_tachygram, &ledger);
+        .finalise(&alice_genesis_sigil, &alice_sigil, &ledger);
 
     let sigma_alice_state_transition_proof =
         sigma_alice.update_ledger_state(sigma_alice_state_transition_proof, accumulator);

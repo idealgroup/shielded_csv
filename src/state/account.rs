@@ -3,10 +3,10 @@
 //!
 //! "genesis state": sigma0 { alice_seed, privkey1 }
 //!
-//! "genesis tachygram"
-//! tachygram0 = privkey0.sign(sigma0)
+//! "genesis sigil"
+//! sigil0 = privkey0.sign(sigma0)
 //!
-//! tachygram0 submitted at ledger_height h0
+//! sigil0 submitted at ledger_height h0
 //!
 //! AliceID { seed, ledger_height = h0 }
 //!
@@ -17,8 +17,8 @@
 //!     - use private key from prev `FinalisedAccountState` to nullify on-chain
 //!
 //! Two-phase account state transition:
-//! - Phase 1: sign new account state with old account state priv key, produce tachygram for this transition
-//! - Phase 2: construct inclusion proof of tachygram in ledger
+//! - Phase 1: sign new account state with old account state priv key, produce sigil for this transition
+//! - Phase 2: construct inclusion proof of sigil in ledger
 //!
 
 use rand::rngs::StdRng;
@@ -26,7 +26,7 @@ use rand::rngs::StdRng;
 use crate::{
     claim::{
         note::{self, Note},
-        tachygram::{self, AccountStateCommitment, Tachygram},
+        sigil::{self, AccountStateCommitment, Sigil},
     },
     resource::{
         id::{ID, IDSeed, PrivateKey},
@@ -104,21 +104,21 @@ impl StateTransitionProof {
         true
     }
 
-    /// Ingest tachygram inclusion and uniqueness proofs
+    /// Ingest sigil inclusion and uniqueness proofs
     pub fn finalise(
         &self,
-        old_tachygram: &Tachygram,
-        tachygram: &Tachygram,
+        old_sigil: &Sigil,
+        sigil: &Sigil,
         ledger: &Ledger,
     ) -> (StateTransitionProof, Accumulator) {
         assert!(self.verify());
 
-        let tachygram_inclusion_proof = ledger.prove_claim_inclusion(tachygram);
-        assert!(tachygram_inclusion_proof.verify());
+        let sigil_inclusion_proof = ledger.prove_claim_inclusion(sigil);
+        assert!(sigil_inclusion_proof.verify());
 
-        let tachygram_uniqueness_proof =
-            ledger.prove_claim_uniqueness(&tachygram.pubkey, &old_tachygram.pubkey);
-        assert!(tachygram_uniqueness_proof.verify());
+        let sigil_uniqueness_proof =
+            ledger.prove_claim_uniqueness(&sigil.pubkey, &old_sigil.pubkey);
+        assert!(sigil_uniqueness_proof.verify());
 
         (StateTransitionProof::Finalise, ledger.accumulator())
     }
@@ -126,29 +126,29 @@ impl StateTransitionProof {
 
 impl State for AccountState {
     type Genesis = GenesisAccount;
-    type GenesisClaim = (Tachygram, tachygram::InclusionProof, u128);
+    type GenesisClaim = (Sigil, sigil::InclusionProof, u128);
     type Claim = Note;
     type ValidityProof = StateTransitionProof;
 
     /// Initialise an account_state given a genesis_state.
     fn genesis(
         genesis_state: &GenesisAccount,
-        genesis_claim: &(Tachygram, tachygram::InclusionProof, u128),
+        genesis_claim: &(Sigil, sigil::InclusionProof, u128),
         account_state: &Self,
     ) -> Self::ValidityProof {
-        let (tachygram, tachygram_inclusion_proof, blind) = genesis_claim;
+        let (sigil, sigil_inclusion_proof, blind) = genesis_claim;
 
-        // Check genesis state commitment is consistent with tachygram
-        assert_eq!(genesis_state.commit(*blind), tachygram.msg);
+        // Check genesis state commitment is consistent with sigil
+        assert_eq!(genesis_state.commit(*blind), sigil.msg);
 
         assert_eq!(genesis_state.seed, account_state.id().randomness);
 
         assert_eq!(
-            tachygram.pubkey,
+            sigil.pubkey,
             genesis_state.seed.derive_privkey().derive_pubkey()
         );
 
-        assert!(tachygram_inclusion_proof.verify());
+        assert!(sigil_inclusion_proof.verify());
 
         StateTransitionProof::Genesis
     }
