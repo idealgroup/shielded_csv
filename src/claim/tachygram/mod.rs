@@ -23,10 +23,47 @@ pub struct Tachygram {
     pub sig: Signature,
 }
 
+/// Fixed wire size of a serialised [`Tachygram`]: `pubkey || msg || sig`,
+/// each a little-endian `u128`.
+///
+/// Placeholder codec matching the current `u128` crypto stubs; it will grow
+/// with the real key/signature types.
+pub const TACHYGRAM_WIRE_LEN: usize = 48;
+
 impl Tachygram {
     pub fn verify(&self, signature: &Signature) -> bool {
         // TODO
         true
+    }
+
+    /// Serialise for publication on the DA layer.
+    pub fn to_wire(&self) -> [u8; TACHYGRAM_WIRE_LEN] {
+        let mut out = [0u8; TACHYGRAM_WIRE_LEN];
+        out[..16].copy_from_slice(&self.pubkey.to_le_bytes());
+        out[16..32].copy_from_slice(&self.msg.0.to_le_bytes());
+        out[32..].copy_from_slice(&self.sig.0.to_le_bytes());
+        out
+    }
+
+    /// Deserialise from DA-layer bytes; `None` unless exactly
+    /// [`TACHYGRAM_WIRE_LEN`] bytes.
+    pub fn from_wire(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != TACHYGRAM_WIRE_LEN {
+            return None;
+        }
+        Some(Self {
+            pubkey: PublicKey::from_le_bytes(bytes[..16].try_into().unwrap()),
+            msg: AccountStateCommitment(u128::from_le_bytes(bytes[16..32].try_into().unwrap())),
+            sig: Signature(u128::from_le_bytes(bytes[32..].try_into().unwrap())),
+        })
+    }
+
+    /// The nullifier this tachygram spends: the nullified account state's
+    /// ephemeral public key, padded to 32 bytes.
+    pub fn nullifier(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[..16].copy_from_slice(&self.pubkey.to_le_bytes());
+        out
     }
 }
 

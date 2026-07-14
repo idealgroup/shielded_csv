@@ -51,3 +51,13 @@ impl PrivateKey {
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub struct PublicKey(u128);
+
+impl PublicKey {
+    pub fn to_le_bytes(self) -> [u8; 16] {
+        self.0.to_le_bytes()
+    }
+
+    pub fn from_le_bytes(bytes: [u8; 16]) -> Self {
+        Self(u128::from_le_bytes(bytes))
+    }
+}
