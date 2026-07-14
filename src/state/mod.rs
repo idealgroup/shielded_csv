@@ -3,6 +3,10 @@ use crate::claim::Claim;
 pub mod account;
 pub mod ledger;
 
+
+// TODO: Do we abstract the ledger state as a State now? I remember that being the original goal at
+// first and me and robin being against that but now as far as i can see there wouldn't be an issue
+// with implementing the state trait for it in order to later derive chain proofs.
 pub trait State {
     type Genesis;
     type GenesisClaim;
