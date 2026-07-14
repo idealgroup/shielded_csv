@@ -14,7 +14,7 @@ pub struct Signature(u128);
 /// - nullifies an old account state, and
 /// - commits to a new account state.
 #[derive(Debug, Clone, PartialEq, Copy)]
-pub struct Tachygram {
+pub struct Sigil {
     /// Ephemeral public key from nullified account state
     pub pubkey: PublicKey,
     /// Commitment to new account state
@@ -23,14 +23,14 @@ pub struct Tachygram {
     pub sig: Signature,
 }
 
-/// Fixed wire size of a serialised [`Tachygram`]: `pubkey || msg || sig`,
+/// Fixed wire size of a serialised [`Sigil`]: `pubkey || msg || sig`,
 /// each a little-endian `u128`.
 ///
 /// Placeholder codec matching the current `u128` crypto stubs; it will grow
 /// with the real key/signature types.
 pub const TACHYGRAM_WIRE_LEN: usize = 48;
 
-impl Tachygram {
+impl Sigil {
     pub fn verify(&self, signature: &Signature) -> bool {
         // TODO
         true
@@ -58,7 +58,7 @@ impl Tachygram {
         })
     }
 
-    /// The nullifier this tachygram spends: the nullified account state's
+    /// The nullifier this sigil spends: the nullified account state's
     /// ephemeral public key, padded to 32 bytes.
     pub fn nullifier(&self) -> [u8; 32] {
         let mut out = [0u8; 32];
@@ -67,7 +67,7 @@ impl Tachygram {
     }
 }
 
-/// Inclusion of tachygram in ledger accumulator
+/// Inclusion of sigil in ledger accumulator
 #[derive(Debug, Clone)]
 pub struct InclusionProof {
     pub account_state_commitment: AccountStateCommitment,
@@ -81,7 +81,7 @@ impl InclusionProof {
     }
 }
 
-impl Claim for Tachygram {
+impl Claim for Sigil {
     type Resource = ID;
     type State = Ledger;
 
@@ -114,11 +114,11 @@ impl PrivateKey {
         &self,
         id: IDSeed,
         account_state_commitment: &AccountStateCommitment,
-    ) -> (Tachygram, Signature) {
+    ) -> (Sigil, Signature) {
         let sig = Signature(self.0);
 
         (
-            Tachygram {
+            Sigil {
                 pubkey: self.derive_pubkey(),
                 msg: account_state_commitment.clone(),
                 sig,

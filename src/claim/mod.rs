@@ -7,13 +7,13 @@
 //! e.g. a note is a claim, its value is a resource
 //!     - note nullifier: note ID
 //!     - note validity proof
-//! e.g. a tachygram is a claim, its account id is a resource
+//! e.g. a sigil is a claim, its account id is a resource
 //!     - state nullifier: pubkey
 //!     - state validity proof: signature using pubkey
 //!
 
 pub mod note;
-pub mod tachygram;
+pub mod sigil;
 
 use crate::{resource::Resource, state::State};
 
