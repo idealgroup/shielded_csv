@@ -3,6 +3,7 @@
 //! The [`NullifierDa`] trait abstracts over the underlying backend (Bitcoin
 //! signet via Taproot annexes, etc.).
 
+pub mod memory;
 pub mod mutinynet;
 pub mod network;
 

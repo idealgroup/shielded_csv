@@ -1,0 +1,85 @@
+//! The wallet-to-publisher transaction: a [`Tachygram`] plus its validity
+//! proof.
+//!
+//! A client (wallet) builds a [`Transaction`], serialises it, and posts it to
+//! a publisher, which strips the tachygram and feeds it to
+//! [`Publisher::submit`]. The proof is a placeholder ([`TxProof`]) matching the
+//! current all-stub crypto: it will grow into the real client-side PCD proof
+//! that the account-state transition is valid.
+//!
+//! [`Publisher::submit`]: crate::publisher::Publisher::submit
+
+use serde::{Deserialize, Serialize};
+
+use crate::claim::tachygram::Tachygram;
+
+/// Placeholder validity proof carried alongside a tachygram.
+///
+/// Real transactions will carry the client-side proof that the new
+/// account-state commitment is a valid transition from the nullified one;
+/// today it is an empty stub whose [`verify`](TxProof::verify) is always true,
+/// mirroring the other `verify() -> true` proof stubs in the crate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TxProof;
+
+impl TxProof {
+    /// Whether the proof is valid. Always `true` while proofs are stubbed.
+    pub fn verify(&self) -> bool {
+        // TODO: verify the real client-side PCD proof.
+        true
+    }
+}
+
+/// A transaction submitted by a wallet to a publisher: the tachygram that
+/// nullifies the old account state and commits to the new one, plus its
+/// validity proof.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Transaction {
+    /// The account-state transition being published.
+    pub tachygram: Tachygram,
+    /// Proof that the transition is valid (placeholder).
+    pub proof: TxProof,
+}
+
+impl Transaction {
+    pub fn new(tachygram: Tachygram, proof: TxProof) -> Self {
+        Self { tachygram, proof }
+    }
+
+    /// Serialise for transport to a publisher (bincode).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        bincode::serde::encode_to_vec(self, bincode::config::standard())
+            .expect("Transaction serialises")
+    }
+
+    /// Deserialise a transaction received by a publisher; `Err` on malformed
+    /// bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, bincode::error::DecodeError> {
+        bincode::serde::decode_from_slice(bytes, bincode::config::standard()).map(|(tx, _)| tx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::claim::tachygram::AccountStateCommitment;
+    use crate::resource::id::{IDSeed, PrivateKey};
+
+    fn sample_tx(secret: u128) -> Transaction {
+        let (tachygram, _) =
+            PrivateKey(secret).sign_account_state(IDSeed(secret), &AccountStateCommitment(secret));
+        Transaction::new(tachygram, TxProof)
+    }
+
+    #[test]
+    fn bincode_round_trips() {
+        let tx = sample_tx(42);
+        let bytes = tx.to_bytes();
+        assert_eq!(Transaction::from_bytes(&bytes).unwrap(), tx);
+    }
+
+    #[test]
+    fn from_bytes_rejects_garbage() {
+        assert!(Transaction::from_bytes(&[0xff; 3]).is_err());
+    }
+}

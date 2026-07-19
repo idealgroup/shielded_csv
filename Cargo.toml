@@ -9,10 +9,16 @@ bitcoin = { version = "0.32", features = ["rand-std"] }
 secp256k1 = { version = "0.29", features = ["global-context"] }
 esplora-client = { version = "0.12", default-features = false, features = ["async-https-rustls", "tokio"] }
 hex = { version = "0.4" }
-tokio = { version = "1", features = ["time", "macros", "rt", "sync"] }
+tokio = { version = "1", features = ["time", "macros", "rt", "rt-multi-thread", "net", "sync"] }
 ckb-merkle-mountain-range = "0.6.1"
 sparse-merkle-tree = "0.6.1"
 light-poseidon = "0.4.0"
 ark-bn254 = "0.5"
 ark-ff = "0.5"
 bitcoincore-rpc = "0.19.0"
+serde = { version = "1", features = ["derive"] }
+bincode = { version = "2", features = ["serde"] }
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"

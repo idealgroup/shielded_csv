@@ -1,19 +1,21 @@
+use serde::{Deserialize, Serialize};
+
 use crate::{
     claim::Claim,
     resource::id::{ID, IDSeed, PrivateKey, PublicKey},
     state::ledger::{Accumulator, BlockHeight, Ledger},
 };
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Clone, Copy, Serialize, Deserialize)]
 pub struct AccountStateCommitment(pub u128);
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Clone, Copy, Serialize, Deserialize)]
 pub struct Signature(u128);
 
 /// An object that atomically:
 /// - nullifies an old account state, and
 /// - commits to a new account state.
-#[derive(Debug, Clone, PartialEq, Copy)]
+#[derive(Debug, Clone, PartialEq, Copy, Serialize, Deserialize)]
 pub struct Tachygram {
     /// Ephemeral public key from nullified account state
     pub pubkey: PublicKey,

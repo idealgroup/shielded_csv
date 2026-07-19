@@ -28,6 +28,8 @@ use crate::claim::tachygram::Tachygram;
 use crate::da::NullifierDa;
 use crate::full_node::{BlockOutcome, FullNode, FullNodeConfig, FullState, LedgerState, Mode};
 
+pub mod server;
+
 #[derive(Debug, Clone, Copy)]
 pub struct PublisherConfig {
     /// Maximum number of tachygrams per DA publication.

@@ -47,3 +47,9 @@ pub mod full_node;
 pub mod poseidon;
 
 pub mod publisher;
+
+pub mod transaction;
+
+#[allow(dead_code)]
+#[allow(unused_variables)]
+pub mod wallet;

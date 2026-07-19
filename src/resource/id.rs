@@ -4,6 +4,7 @@ use crate::{
     state::{account::AccountState, ledger::BlockHeight},
 };
 use rand::{RngExt, rngs::StdRng};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub struct ID {
@@ -49,7 +50,7 @@ impl PrivateKey {
     }
 }
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Clone, Copy, Serialize, Deserialize)]
 pub struct PublicKey(u128);
 
 impl PublicKey {
