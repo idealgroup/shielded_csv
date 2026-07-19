@@ -1,5 +1,5 @@
 use crate::{
-    claim::tachygram::Tachygram,
+    claim::sigil::Sigil,
     resource::Resource,
     state::{account::AccountState, ledger::BlockHeight},
 };
@@ -15,7 +15,7 @@ pub struct ID {
 }
 
 impl Resource for ID {
-    type Claim = Tachygram;
+    type Claim = Sigil;
     type Owner = AccountState;
     type State = AccountState;
 }

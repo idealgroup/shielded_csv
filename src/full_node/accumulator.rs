@@ -17,7 +17,7 @@
 /// accumulator. Items are addressed by a [`Self::Key`] (e.g. a hashed public
 /// key) for (non-)inclusion lookups.
 pub trait Accumulator {
-    /// The items being accumulated (e.g. a tachygram / account state
+    /// The items being accumulated (e.g. a sigil / account state
     /// commitment).
     type Item;
 

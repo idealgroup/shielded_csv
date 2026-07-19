@@ -1,4 +1,4 @@
-//! A CLI wallet: create an account, then send transactions (tachygram +
+//! A CLI wallet: create an account, then send transactions (sigil +
 //! placeholder proof) to a publisher over HTTP.
 //!
 //! ```text
@@ -110,7 +110,7 @@ async fn send(publisher: &str, keyfile: &Path, to: &str, amount: u64) -> anyhow:
     println!("transaction submitted");
     println!("  to:        {to}");
     println!("  amount:    {amount}");
-    println!("  nullifier: {}", hex::encode(tx.tachygram.nullifier()));
+    println!("  nullifier: {}", hex::encode(tx.sigil.nullifier()));
     Ok(())
 }
 

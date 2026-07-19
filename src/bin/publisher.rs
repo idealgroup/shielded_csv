@@ -35,7 +35,7 @@ struct Opts {
     /// Uniqueness window `B`, in nullifier-bearing blocks.
     #[arg(long, default_value_t = 8)]
     window: u32,
-    /// Maximum tachygrams per published bundle.
+    /// Maximum sigils per published bundle.
     #[arg(long, default_value_t = 4)]
     bundle: usize,
     /// Seconds between publish (flush) attempts.

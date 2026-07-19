@@ -1,4 +1,4 @@
-//! The ledger's validators maintain the newest tachygrams in a window and
+//! The ledger's validators maintain the newest sigils in a window and
 //! guarantee uniqueness of account state commitments within this window.
 //!
 //! For notes:
@@ -24,7 +24,7 @@
 //!
 //! For ledgers:
 //! - state
-//!     - stateValidityRelation: all tachygrams are valid
+//!     - stateValidityRelation: all sigils are valid
 //!     - stateValidityProof: consensus signature
 
 #[allow(dead_code)]

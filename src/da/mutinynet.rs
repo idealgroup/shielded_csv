@@ -310,7 +310,7 @@ impl MutinynetDa {
 /// loop {
 ///     let block = scanner.next_block().await?;
 ///     for publication in &block.publications {
-///         // process this block's nullifiers / tachygrams
+///         // process this block's nullifiers / sigils
 ///         let _ = &publication.data;
 ///     }
 /// }

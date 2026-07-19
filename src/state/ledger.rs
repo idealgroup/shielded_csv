@@ -1,5 +1,5 @@
 use crate::{
-    claim::tachygram::{self, Tachygram},
+    claim::sigil::{self, Sigil},
     resource::id::PublicKey,
     state::{
         State,
@@ -13,7 +13,7 @@ pub struct BlockHeight(u64);
 pub struct Ledger {
     height: BlockHeight,
     accumulator: Accumulator,
-    tachygrams: Vec<(Tachygram, BlockHeight)>,
+    sigils: Vec<(Sigil, BlockHeight)>,
     signature: ValidatorSignature,
 }
 
@@ -22,7 +22,7 @@ impl Ledger {
         Self {
             height: BlockHeight(0),
             accumulator: Accumulator(0),
-            tachygrams: vec![],
+            sigils: vec![],
             signature: ValidatorSignature,
         }
     }
@@ -62,7 +62,7 @@ impl AccountState {
 pub struct Accumulator(u128);
 
 impl Accumulator {
-    pub fn add_tachygram(&mut self, tachygram: Tachygram) {}
+    pub fn add_sigil(&mut self, sigil: Sigil) {}
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -76,7 +76,7 @@ impl ValidatorSignature {
 }
 
 impl State for Ledger {
-    type Claim = Tachygram;
+    type Claim = Sigil;
     type ValidityProof = ValidatorSignature;
 
     type Genesis = Self;
@@ -93,50 +93,45 @@ impl State for Ledger {
     /// Updates state with a given claim, outputting a proof of update validity
     fn update(
         &mut self,
-        tachygram: &Self::Claim,
-        signature: &tachygram::Signature,
+        sigil: &Self::Claim,
+        signature: &sigil::Signature,
         ledger_validity_proof: &ValidatorSignature,
     ) -> Self::ValidityProof {
         assert!(ledger_validity_proof.verify());
 
-        // - check tachygram has a valid signature
-        assert!(tachygram.verify(signature));
+        // - check sigil has a valid signature
+        assert!(sigil.verify(signature));
 
-        self.tachygrams.push((*tachygram, self.height));
+        self.sigils.push((*sigil, self.height));
 
         ValidatorSignature
     }
 
     fn prove_claim_inclusion(
         &self,
-        tachygram: &Self::Claim,
+        sigil: &Self::Claim,
     ) -> <Self::Claim as crate::claim::Claim>::InclusionProof {
-        assert!(
-            self.tachygrams
-                .iter()
-                .map(|tachygram| tachygram.0)
-                .any(|t| t == *tachygram)
-        );
+        assert!(self.sigils.iter().map(|sigil| sigil.0).any(|t| t == *sigil));
 
-        tachygram::InclusionProof {
-            account_state_commitment: tachygram.msg,
+        sigil::InclusionProof {
+            account_state_commitment: sigil.msg,
             accumulator: self.accumulator,
         }
     }
 
-    /// Prove uniqueness of tachygram.pubkey in ledger
+    /// Prove uniqueness of sigil.pubkey in ledger
     fn prove_claim_uniqueness(
         &self,
         pubkey: &PublicKey,
         old_pubkey: &PublicKey,
     ) -> <Self::Claim as crate::claim::Claim>::UniquenessProof {
-        // - exists (σ^{old}.P, Comm(σ)) tachygram at time t_0
+        // - exists (σ^{old}.P, Comm(σ)) sigil at time t_0
         let t0 = {
-            self.tachygrams
+            self.sigils
                 .iter()
-                .filter_map(|tachygram| {
-                    if tachygram.0.pubkey == *old_pubkey {
-                        Some(tachygram.1)
+                .filter_map(|sigil| {
+                    if sigil.0.pubkey == *old_pubkey {
+                        Some(sigil.1)
                     } else {
                         None
                     }
@@ -145,13 +140,13 @@ impl State for Ledger {
                 .unwrap()
         };
 
-        // - exists (σ.P, Comm(σ')) tachygram at time t_1
+        // - exists (σ.P, Comm(σ')) sigil at time t_1
         let t1 = {
-            self.tachygrams
+            self.sigils
                 .iter()
-                .filter_map(|tachygram| {
-                    if tachygram.0.pubkey == *pubkey {
-                        Some(tachygram.1)
+                .filter_map(|sigil| {
+                    if sigil.0.pubkey == *pubkey {
+                        Some(sigil.1)
                     } else {
                         None
                     }
@@ -162,7 +157,7 @@ impl State for Ledger {
 
         // - σ.P non-inclusion proof in ledger between t_0, t_1
         // - output σ'.uniqueness_proof
-        tachygram::NonInclusionProof {
+        sigil::NonInclusionProof {
             t0,
             t1,
             pubkey: *pubkey,

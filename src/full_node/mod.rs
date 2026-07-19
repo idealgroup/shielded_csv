@@ -1,4 +1,4 @@
-//! The full node core: consumes DA blocks, validates tachygrams, and
+//! The full node core: consumes DA blocks, validates sigils, and
 //! maintains the consensus accumulators.
 //!
 //! The node is generic over its [`LedgerState`], so the accumulators it
@@ -19,9 +19,9 @@
 //!
 //! For each publication in a DA block, [`FullNode::ingest_block`]:
 //!
-//! 1. parses the payload as a bundle of wire-encoded [`Tachygram`]s
+//! 1. parses the payload as a bundle of wire-encoded [`Sigil`]s
 //!    (malformed payloads are rejected whole),
-//! 2. checks the tachygram signature,
+//! 2. checks the sigil signature,
 //! 3. rejects nullifiers already seen within the window (double spends),
 //!    including duplicates inside the same block,
 //! 4. appends accepted nullifiers to the accumulators, and
@@ -40,7 +40,7 @@ pub mod smt;
 
 use std::collections::VecDeque;
 
-use crate::claim::tachygram::{TACHYGRAM_WIRE_LEN, Tachygram};
+use crate::claim::sigil::{SIGIL_WIRE_LEN, Sigil};
 use crate::full_node::accumulator::{
     Accumulator, InclusionAccumulator, NonInclusionAccumulator, RemovableAccumulator,
 };
@@ -81,9 +81,9 @@ pub struct StateRoot {
 #[derive(Debug)]
 pub struct BlockOutcome {
     pub height: u32,
-    /// Tachygrams accepted and appended to the accumulators.
+    /// Sigils accepted and appended to the accumulators.
     pub accepted: usize,
-    /// Tachygrams rejected (bad signature, double spend) plus malformed
+    /// Sigils rejected (bad signature, double spend) plus malformed
     /// payloads (counted once each).
     pub rejected: usize,
     pub root: StateRoot,
@@ -188,14 +188,12 @@ impl LedgerState for FullState {
     }
 }
 
-/// Parse a DA payload as a bundle of concatenated wire-encoded tachygrams.
-fn parse_bundle(data: &[u8]) -> Option<Vec<Tachygram>> {
-    if data.is_empty() || !data.len().is_multiple_of(TACHYGRAM_WIRE_LEN) {
+/// Parse a DA payload as a bundle of concatenated wire-encoded sigils.
+fn parse_bundle(data: &[u8]) -> Option<Vec<Sigil>> {
+    if data.is_empty() || !data.len().is_multiple_of(SIGIL_WIRE_LEN) {
         return None;
     }
-    data.chunks(TACHYGRAM_WIRE_LEN)
-        .map(Tachygram::from_wire)
-        .collect()
+    data.chunks(SIGIL_WIRE_LEN).map(Sigil::from_wire).collect()
 }
 
 /// A full node generic over the accumulator state it maintains.
@@ -240,7 +238,7 @@ impl<S: LedgerState> FullNode<S> {
     ///
     /// `payloads` are the recovered annex payloads of the block (e.g.
     /// `Publication::data` from the Mutinynet scanner), each a bundle of
-    /// wire-encoded tachygrams.
+    /// wire-encoded sigils.
     ///
     /// Heights may arrive with gaps (the scanner skips blocks carrying no
     /// publications). Only blocks that contribute at least one accepted
@@ -263,16 +261,16 @@ impl<S: LedgerState> FullNode<S> {
         let mut accepted: Vec<Digest> = Vec::new();
         let mut rejected = 0usize;
         for payload in payloads {
-            let Some(tachygrams) = parse_bundle(payload.as_ref()) else {
+            let Some(sigils) = parse_bundle(payload.as_ref()) else {
                 rejected += 1;
                 continue;
             };
-            for tachygram in tachygrams {
-                let nullifier = tachygram.nullifier();
+            for sigil in sigils {
+                let nullifier = sigil.nullifier();
                 // The all-zero nullifier is reserved for absent accumulator
                 // leaves and can never be spent.
                 let valid = nullifier != [0u8; 32]
-                    && tachygram.verify(&tachygram.sig)
+                    && sigil.verify(&sigil.sig)
                     && !self.state.is_spent(&nullifier)
                     && !accepted.contains(&nullifier);
                 if valid {
@@ -370,21 +368,17 @@ impl AnyFullNode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::claim::tachygram::AccountStateCommitment;
+    use crate::claim::sigil::AccountStateCommitment;
     use crate::full_node::smt::SmtAccumulator;
     use crate::resource::id::{IDSeed, PrivateKey};
 
-    fn tachygram(i: u128) -> Tachygram {
-        let (tachygram, _) =
-            PrivateKey(i).sign_account_state(IDSeed(i), &AccountStateCommitment(i));
-        tachygram
+    fn sigil(i: u128) -> Sigil {
+        let (sigil, _) = PrivateKey(i).sign_account_state(IDSeed(i), &AccountStateCommitment(i));
+        sigil
     }
 
     fn bundle(indices: &[u128]) -> Vec<u8> {
-        indices
-            .iter()
-            .flat_map(|i| tachygram(*i).to_wire())
-            .collect()
+        indices.iter().flat_map(|i| sigil(*i).to_wire()).collect()
     }
 
     fn full_state_node(window_blocks: u32) -> FullNode<FullState> {
@@ -396,9 +390,9 @@ mod tests {
 
     #[test]
     fn wire_codec_round_trips() {
-        let t = tachygram(7);
-        assert_eq!(Tachygram::from_wire(&t.to_wire()), Some(t));
-        assert_eq!(Tachygram::from_wire(&[0u8; 47]), None);
+        let t = sigil(7);
+        assert_eq!(Sigil::from_wire(&t.to_wire()), Some(t));
+        assert_eq!(Sigil::from_wire(&[0u8; 47]), None);
     }
 
     #[test]
@@ -458,12 +452,12 @@ mod tests {
         let proof = node.inclusion_proof(0).expect("leaf exists");
         assert!(MmrAccumulator::verify_inclusion(
             &root.inclusion.unwrap(),
-            &tachygram(1).nullifier(),
+            &sigil(1).nullifier(),
             &proof
         ));
 
         // Non-inclusion of an unseen nullifier.
-        let unseen = tachygram(9).nullifier();
+        let unseen = sigil(9).nullifier();
         let proof = node.non_inclusion_proof(&unseen);
         assert!(SmtAccumulator::verify_non_inclusion(
             &root.non_inclusion.unwrap(),
@@ -472,7 +466,7 @@ mod tests {
         ));
 
         // A spent nullifier has no valid non-inclusion proof.
-        let spent = tachygram(1).nullifier();
+        let spent = sigil(1).nullifier();
         let proof = node.non_inclusion_proof(&spent);
         assert!(!SmtAccumulator::verify_non_inclusion(
             &root.non_inclusion.unwrap(),
@@ -485,7 +479,7 @@ mod tests {
     fn window_expiry_restores_non_inclusion() {
         let mut node = full_state_node(2);
         node.ingest_block(1, [bundle(&[1])]);
-        let nullifier = tachygram(1).nullifier();
+        let nullifier = sigil(1).nullifier();
 
         // Empty blocks do not advance the window: the nullifier stays in the
         // non-inclusion set.

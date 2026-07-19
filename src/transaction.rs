@@ -1,8 +1,8 @@
-//! The wallet-to-publisher transaction: a [`Tachygram`] plus its validity
+//! The wallet-to-publisher transaction: a [`Sigil`] plus its validity
 //! proof.
 //!
 //! A client (wallet) builds a [`Transaction`], serialises it, and posts it to
-//! a publisher, which strips the tachygram and feeds it to
+//! a publisher, which strips the sigil and feeds it to
 //! [`Publisher::submit`]. The proof is a placeholder ([`TxProof`]) matching the
 //! current all-stub crypto: it will grow into the real client-side PCD proof
 //! that the account-state transition is valid.
@@ -11,9 +11,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::claim::tachygram::Tachygram;
+use crate::claim::sigil::Sigil;
 
-/// Placeholder validity proof carried alongside a tachygram.
+/// Placeholder validity proof carried alongside a sigil.
 ///
 /// Real transactions will carry the client-side proof that the new
 /// account-state commitment is a valid transition from the nullified one;
@@ -30,20 +30,20 @@ impl TxProof {
     }
 }
 
-/// A transaction submitted by a wallet to a publisher: the tachygram that
+/// A transaction submitted by a wallet to a publisher: the sigil that
 /// nullifies the old account state and commits to the new one, plus its
 /// validity proof.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Transaction {
     /// The account-state transition being published.
-    pub tachygram: Tachygram,
+    pub sigil: Sigil,
     /// Proof that the transition is valid (placeholder).
     pub proof: TxProof,
 }
 
 impl Transaction {
-    pub fn new(tachygram: Tachygram, proof: TxProof) -> Self {
-        Self { tachygram, proof }
+    pub fn new(sigil: Sigil, proof: TxProof) -> Self {
+        Self { sigil, proof }
     }
 
     /// Serialise for transport to a publisher (bincode).
@@ -62,13 +62,13 @@ impl Transaction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::claim::tachygram::AccountStateCommitment;
+    use crate::claim::sigil::AccountStateCommitment;
     use crate::resource::id::{IDSeed, PrivateKey};
 
     fn sample_tx(secret: u128) -> Transaction {
-        let (tachygram, _) =
+        let (sigil, _) =
             PrivateKey(secret).sign_account_state(IDSeed(secret), &AccountStateCommitment(secret));
-        Transaction::new(tachygram, TxProof)
+        Transaction::new(sigil, TxProof)
     }
 
     #[test]

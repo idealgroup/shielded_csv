@@ -3,9 +3,8 @@
 //!
 //! This is the user-facing side of the protocol — the counterpart to the
 //! [`Publisher`](crate::publisher::Publisher). It mirrors the wallet in
-//! ZeroSync's ZKCoins/Coins: a secret key persisted as hex, a locally tracked
-//! nonce for replay-freshness, and a `send` that signs a transaction and POSTs
-//! it to the configured publisher URL.
+//! ZeroSync's ZKCoins/Coins: a secret key persisted as hex and a `send` that
+//! signs a transaction and POSTs it to the configured publisher URL.
 //!
 //! The crypto is still stubbed (keys and signatures are `u128`s), so the
 //! wallet's secret doubles as the account seed and its current ephemeral
@@ -16,7 +15,7 @@
 
 use rand::{RngExt, rngs::StdRng};
 
-use crate::claim::tachygram::AccountStateCommitment;
+use crate::claim::sigil::AccountStateCommitment;
 use crate::resource::id::{IDSeed, PrivateKey, PublicKey};
 use crate::transaction::{Transaction, TxProof};
 
@@ -69,11 +68,13 @@ impl Wallet {
 
     /// Build a transaction transitioning the account to `commitment`.
     ///
-    /// The tachygram nullifies the current ephemeral key and commits to the new
+    /// The sigil nullifies the current ephemeral key and commits to the new
     /// account state; the proof is a placeholder.
     pub fn build_transaction(&self, commitment: AccountStateCommitment) -> Transaction {
-        let (tachygram, _sig) = self.privkey().sign_account_state(IDSeed(self.secret), &commitment);
-        Transaction::new(tachygram, TxProof)
+        let (sigil, _sig) = self
+            .privkey()
+            .sign_account_state(IDSeed(self.secret), &commitment);
+        Transaction::new(sigil, TxProof)
     }
 
     /// Build a payment transaction to `recipient` for `amount`.
@@ -147,13 +148,13 @@ mod tests {
         let wallet = Wallet::from_secret(7);
         let a = wallet.build_payment(1, 5);
         let b = wallet.advance(&mut rng).build_payment(1, 5);
-        assert_ne!(a.tachygram.nullifier(), b.tachygram.nullifier());
+        assert_ne!(a.sigil.nullifier(), b.sigil.nullifier());
     }
 
     #[test]
     fn zero_secret_avoids_the_reserved_nullifier() {
         // secret 0 would nullify the all-zero key without the `nonzero` bump.
         let wallet = Wallet::from_secret(0);
-        assert_ne!(wallet.build_payment(0, 0).tachygram.nullifier(), [0u8; 32]);
+        assert_ne!(wallet.build_payment(0, 0).sigil.nullifier(), [0u8; 32]);
     }
 }

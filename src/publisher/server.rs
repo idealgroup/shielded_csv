@@ -1,7 +1,7 @@
 //! The publisher's REST API.
 //!
 //! A wallet posts a wire-encoded [`Transaction`] to `POST /tx`; the handler
-//! decodes it, checks the placeholder proof, and hands the tachygram to
+//! decodes it, checks the placeholder proof, and hands the sigil to
 //! [`Publisher::submit`]. Publishing to the DA layer and ingesting scanned
 //! blocks are driven separately (see the `publisher` binary), so the API layer
 //! only needs shared access to the [`Publisher`].
@@ -106,7 +106,7 @@ where
     }
 
     let mut publisher = state.publisher.lock().await;
-    match publisher.submit(tx.tachygram) {
+    match publisher.submit(tx.sigil) {
         Ok(()) => (StatusCode::OK, "accepted").into_response(),
         Err(e) => (submit_error_status(e), submit_error_message(e)).into_response(),
     }
@@ -124,7 +124,7 @@ fn submit_error_status(e: SubmitError) -> StatusCode {
 fn submit_error_message(e: SubmitError) -> &'static str {
     match e {
         SubmitError::InvalidNullifier => "invalid nullifier (the all-zero nullifier is reserved)",
-        SubmitError::InvalidSignature => "invalid tachygram signature",
+        SubmitError::InvalidSignature => "invalid sigil signature",
         SubmitError::Spent => "nullifier already spent within the uniqueness window",
         SubmitError::AlreadyQueued => "nullifier already waiting in the publisher queue",
     }

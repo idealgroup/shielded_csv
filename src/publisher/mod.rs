@@ -1,4 +1,4 @@
-//! The publisher node: accepts tachygrams from clients, bundles them, and
+//! The publisher node: accepts sigils from clients, bundles them, and
 //! writes the bundles to the DA layer.
 //!
 //! In the first (permissioned) iteration of the protocol the publisher and
@@ -9,22 +9,22 @@
 //!
 //! The flow is queue → bundle → publish:
 //!
-//! - [`Publisher::submit`] verifies the tachygram signature, rejects
+//! - [`Publisher::submit`] verifies the sigil signature, rejects
 //!   nullifiers already spent within the window or already queued, and
 //!   enqueues the rest.
 //! - [`Publisher::flush`] serialises the queue into bundles of at most
-//!   [`PublisherConfig::max_bundle_size`] wire-encoded tachygrams — the
+//!   [`PublisherConfig::max_bundle_size`] wire-encoded sigils — the
 //!   format [`FullNode`] ingestion parses — and publishes each bundle via
-//!   the [`NullifierDa`] backend. Published tachygrams are drained from the
+//!   the [`NullifierDa`] backend. Published sigils are drained from the
 //!   queue per bundle, so a mid-flush error keeps the unpublished remainder
 //!   queued.
 //! - [`Publisher::ingest_block`] feeds a scanned DA block to the internal
-//!   validator and prunes queued tachygrams whose nullifier has meanwhile
+//!   validator and prunes queued sigils whose nullifier has meanwhile
 //!   been spent on-chain (e.g. by our own previous flush landing).
 //!
 //! Preconfirmations and fee-proof aggregation are future work.
 
-use crate::claim::tachygram::Tachygram;
+use crate::claim::sigil::Sigil;
 use crate::da::NullifierDa;
 use crate::full_node::{BlockOutcome, FullNode, FullNodeConfig, FullState, LedgerState, Mode};
 
@@ -32,7 +32,7 @@ pub mod server;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PublisherConfig {
-    /// Maximum number of tachygrams per DA publication.
+    /// Maximum number of sigils per DA publication.
     pub max_bundle_size: usize,
     /// Uniqueness window `B` of the internal validator view.
     pub window_blocks: u32,
@@ -43,7 +43,7 @@ pub struct PublisherConfig {
 pub enum SubmitError {
     /// The nullifier is invalid (the all-zero nullifier is reserved).
     InvalidNullifier,
-    /// The tachygram's signature is invalid.
+    /// The sigil's signature is invalid.
     InvalidSignature,
     /// The nullifier was already spent within the uniqueness window.
     Spent,
@@ -55,8 +55,8 @@ pub enum SubmitError {
 pub struct Publisher<D: NullifierDa> {
     config: PublisherConfig,
     da: D,
-    /// Tachygrams accepted but not yet published, in submission order.
-    queue: Vec<Tachygram>,
+    /// Sigils accepted but not yet published, in submission order.
+    queue: Vec<Sigil>,
     /// The publisher's own view of the ledger (publisher = validator in the
     /// permissioned iteration).
     validator: FullNode<FullState>,
@@ -66,7 +66,7 @@ impl<D: NullifierDa> Publisher<D> {
     pub fn new(da: D, config: PublisherConfig) -> Self {
         assert!(
             config.max_bundle_size > 0,
-            "bundles must hold at least one tachygram"
+            "bundles must hold at least one sigil"
         );
         Self {
             config,
@@ -88,17 +88,17 @@ impl<D: NullifierDa> Publisher<D> {
         &self.validator
     }
 
-    /// Number of tachygrams waiting to be published.
+    /// Number of sigils waiting to be published.
     pub fn pending(&self) -> usize {
         self.queue.len()
     }
 
-    /// Accept a client's tachygram into the publication queue.
-    pub fn submit(&mut self, tachygram: Tachygram) -> Result<(), SubmitError> {
-        if !tachygram.verify(&tachygram.sig) {
+    /// Accept a client's sigil into the publication queue.
+    pub fn submit(&mut self, sigil: Sigil) -> Result<(), SubmitError> {
+        if !sigil.verify(&sigil.sig) {
             return Err(SubmitError::InvalidSignature);
         }
-        let nullifier = tachygram.nullifier();
+        let nullifier = sigil.nullifier();
         if nullifier == [0u8; 32] {
             return Err(SubmitError::InvalidNullifier);
         }
@@ -108,22 +108,22 @@ impl<D: NullifierDa> Publisher<D> {
         if self.queue.iter().any(|t| t.nullifier() == nullifier) {
             return Err(SubmitError::AlreadyQueued);
         }
-        self.queue.push(tachygram);
+        self.queue.push(sigil);
         Ok(())
     }
 
-    /// Publish the queued tachygrams as bundles, returning one DA handle per
+    /// Publish the queued sigils as bundles, returning one DA handle per
     /// bundle.
     ///
     /// Bundles are drained from the queue as they are published, so on error
-    /// the queue still holds exactly the unpublished tachygrams.
+    /// the queue still holds exactly the unpublished sigils.
     pub async fn flush(&mut self) -> Result<Vec<D::Handle>, D::Error> {
         let mut handles = Vec::new();
         while !self.queue.is_empty() {
             let take = self.queue.len().min(self.config.max_bundle_size);
             let bundle: Vec<u8> = self.queue[..take]
                 .iter()
-                .flat_map(|tachygram| tachygram.to_wire())
+                .flat_map(|sigil| sigil.to_wire())
                 .collect();
             handles.push(self.da.publish(&bundle).await?);
             self.queue.drain(..take);
@@ -132,7 +132,7 @@ impl<D: NullifierDa> Publisher<D> {
     }
 
     /// Feed a scanned DA block to the internal validator and prune queued
-    /// tachygrams whose nullifier is now spent on-chain.
+    /// sigils whose nullifier is now spent on-chain.
     pub fn ingest_block(
         &mut self,
         height: u32,
@@ -141,7 +141,7 @@ impl<D: NullifierDa> Publisher<D> {
         let outcome = self.validator.ingest_block(height, payloads);
         let validator = &self.validator;
         self.queue
-            .retain(|tachygram| !validator.state().is_spent(&tachygram.nullifier()));
+            .retain(|sigil| !validator.state().is_spent(&sigil.nullifier()));
         outcome
     }
 }
@@ -152,7 +152,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::claim::tachygram::{AccountStateCommitment, TACHYGRAM_WIRE_LEN};
+    use crate::claim::sigil::{AccountStateCommitment, SIGIL_WIRE_LEN};
     use crate::da::{Handle, NullifierScanner};
     use crate::resource::id::{IDSeed, PrivateKey};
 
@@ -194,10 +194,9 @@ mod tests {
         }
     }
 
-    fn tachygram(i: u128) -> Tachygram {
-        let (tachygram, _) =
-            PrivateKey(i).sign_account_state(IDSeed(i), &AccountStateCommitment(i));
-        tachygram
+    fn sigil(i: u128) -> Sigil {
+        let (sigil, _) = PrivateKey(i).sign_account_state(IDSeed(i), &AccountStateCommitment(i));
+        sigil
     }
 
     fn publisher(max_bundle_size: usize) -> Publisher<MockDa> {
@@ -213,29 +212,26 @@ mod tests {
     #[test]
     fn submit_rejects_queue_duplicates() {
         let mut publisher = publisher(8);
-        assert_eq!(publisher.submit(tachygram(1)), Ok(()));
-        assert_eq!(
-            publisher.submit(tachygram(1)),
-            Err(SubmitError::AlreadyQueued)
-        );
+        assert_eq!(publisher.submit(sigil(1)), Ok(()));
+        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::AlreadyQueued));
         assert_eq!(publisher.pending(), 1);
     }
 
     #[test]
     fn submit_rejects_nullifiers_spent_in_window() {
         let mut publisher = publisher(8);
-        publisher.ingest_block(1, [tachygram(1).to_wire()]);
-        assert_eq!(publisher.submit(tachygram(1)), Err(SubmitError::Spent));
+        publisher.ingest_block(1, [sigil(1).to_wire()]);
+        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Spent));
 
         // Empty blocks do not advance the window (it counts
         // nullifier-bearing blocks): still spent.
         publisher.ingest_block(2, Vec::<Vec<u8>>::new());
-        assert_eq!(publisher.submit(tachygram(1)), Err(SubmitError::Spent));
+        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Spent));
 
         // After two nullifier-bearing blocks (B = 2) it is submittable again.
-        publisher.ingest_block(3, [tachygram(2).to_wire()]);
-        publisher.ingest_block(4, [tachygram(3).to_wire()]);
-        assert_eq!(publisher.submit(tachygram(1)), Ok(()));
+        publisher.ingest_block(3, [sigil(2).to_wire()]);
+        publisher.ingest_block(4, [sigil(3).to_wire()]);
+        assert_eq!(publisher.submit(sigil(1)), Ok(()));
     }
 
     #[test]
@@ -243,7 +239,7 @@ mod tests {
         let mut publisher = publisher(8);
         // PrivateKey(0) derives the zero pubkey → all-zero nullifier.
         assert_eq!(
-            publisher.submit(tachygram(0)),
+            publisher.submit(sigil(0)),
             Err(SubmitError::InvalidNullifier)
         );
     }
@@ -252,7 +248,7 @@ mod tests {
     async fn flush_chunks_bundles_and_drains_queue() {
         let mut publisher = publisher(2);
         for i in 1..=5 {
-            publisher.submit(tachygram(i)).unwrap();
+            publisher.submit(sigil(i)).unwrap();
         }
         let handles = publisher.flush().await.unwrap();
         // 2 + 2 + 1 bundles, in publication order.
@@ -265,11 +261,7 @@ mod tests {
         let published = publisher.da.published.lock().unwrap().clone();
         assert_eq!(
             published.iter().map(Vec::len).collect::<Vec<_>>(),
-            vec![
-                2 * TACHYGRAM_WIRE_LEN,
-                2 * TACHYGRAM_WIRE_LEN,
-                TACHYGRAM_WIRE_LEN
-            ]
+            vec![2 * SIGIL_WIRE_LEN, 2 * SIGIL_WIRE_LEN, SIGIL_WIRE_LEN]
         );
 
         // Flushing an empty queue publishes nothing.
@@ -280,7 +272,7 @@ mod tests {
     async fn published_bundles_round_trip_through_the_validator() {
         let mut publisher = publisher(2);
         for i in 1..=5 {
-            publisher.submit(tachygram(i)).unwrap();
+            publisher.submit(sigil(i)).unwrap();
         }
         publisher.flush().await.unwrap();
 
@@ -292,23 +284,23 @@ mod tests {
         assert!(outcome.root.non_inclusion.is_some());
 
         // All five are now spent in the window.
-        assert_eq!(publisher.submit(tachygram(3)), Err(SubmitError::Spent));
+        assert_eq!(publisher.submit(sigil(3)), Err(SubmitError::Spent));
     }
 
     #[test]
-    fn ingest_prunes_queued_tachygrams_published_elsewhere() {
+    fn ingest_prunes_queued_sigils_published_elsewhere() {
         let mut publisher = publisher(8);
-        publisher.submit(tachygram(1)).unwrap();
-        publisher.submit(tachygram(2)).unwrap();
+        publisher.submit(sigil(1)).unwrap();
+        publisher.submit(sigil(2)).unwrap();
 
-        // Another publisher lands tachygram 1 on the DA layer first.
-        publisher.ingest_block(1, [tachygram(1).to_wire()]);
+        // Another publisher lands sigil 1 on the DA layer first.
+        publisher.ingest_block(1, [sigil(1).to_wire()]);
 
         assert_eq!(publisher.pending(), 1);
         assert_eq!(
             publisher.queue[0].nullifier(),
-            tachygram(2).nullifier(),
-            "only the unpublished tachygram remains queued"
+            sigil(2).nullifier(),
+            "only the unpublished sigil remains queued"
         );
     }
     /// Ignored network tests against Mutinynet. They share the DA-layer test
@@ -339,7 +331,7 @@ mod tests {
         }
 
         /// Full publisher round-trip against Mutinynet: submit three
-        /// tachygrams, flush them as annex bundles (2 + 1 across two
+        /// sigils, flush them as annex bundles (2 + 1 across two
         /// transactions), then scan the chain and feed our own publications
         /// back through the internal validator until both bundles confirm.
         ///
@@ -368,7 +360,7 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .expect("clock after epoch")
                 .as_nanos();
-            let tachygrams: Vec<Tachygram> = (0..3).map(|i| tachygram(base + i as u128)).collect();
+            let sigils: Vec<Sigil> = (0..3).map(|i| sigil(base + i as u128)).collect();
 
             let mut publisher = tokio::time::timeout(TEST_TIMEOUT, async {
                 let start_tip = da.backend().tip_height().await.expect("tip height");
@@ -380,8 +372,8 @@ mod tests {
                         window_blocks: 8,
                     },
                 );
-                for tachygram in &tachygrams {
-                    publisher.submit(*tachygram).expect("submit");
+                for sigil in &sigils {
+                    publisher.submit(*sigil).expect("submit");
                 }
                 assert_eq!(publisher.pending(), 3);
 
@@ -392,7 +384,7 @@ mod tests {
                 assert_eq!(
                     handles.len(),
                     2,
-                    "3 tachygrams at bundle size 2 → 2 publications"
+                    "3 sigils at bundle size 2 → 2 publications"
                 );
                 assert_eq!(publisher.pending(), 0);
                 for handle in &handles {
@@ -425,9 +417,9 @@ mod tests {
             .expect("bundles did not confirm within the timeout");
 
             // Every published nullifier is now spent within the window.
-            for tachygram in &tachygrams {
+            for sigil in &sigils {
                 assert_eq!(
-                    publisher.submit(*tachygram),
+                    publisher.submit(*sigil),
                     Err(SubmitError::Spent),
                     "confirmed nullifier must be spent in the window"
                 );
@@ -440,8 +432,8 @@ mod tests {
             let root = publisher.validator().root();
             let inclusion_root = root.inclusion.expect("full state has an MMR root");
             let non_inclusion_root = root.non_inclusion.expect("full state has an SMT root");
-            for tachygram in &tachygrams {
-                let nullifier = tachygram.nullifier();
+            for sigil in &sigils {
+                let nullifier = sigil.nullifier();
 
                 let leaf_index = (0..state.mmr.leaf_count())
                     .find(|index| state.mmr.retrieve(index) == Some(nullifier))
@@ -465,7 +457,7 @@ mod tests {
 
             // A nullifier we never published still proves non-inclusion
             // against the same on-chain-derived root.
-            let unseen = tachygram(base + 999).nullifier();
+            let unseen = sigil(base + 999).nullifier();
             let key = key_of(&unseen);
             let proof = state.smt.get_non_inclusion_proof(&key);
             assert!(
