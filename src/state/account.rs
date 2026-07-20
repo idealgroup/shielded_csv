@@ -31,7 +31,7 @@ use crate::{
         sigil::{self, AccountStateCommitment, Sigil},
     },
     resource::{
-        id::{Address, ID, IDSeed, PrivateKey},
+        id::{Address, ID, IDSeed, PrivateKey, PublicKey},
         value::Value,
     },
     state::{
@@ -99,14 +99,17 @@ impl GenesisAccount {
     }
 }
 
+/// The committed account state: the data that is persisted and proven.
+///
+/// It deliberately excludes wallet-only material such as the private key — that
+/// lives on [`Account`], which owns one of these (the same split as ZKCoins'
+/// `AccountState` vs `ClientAccount`).
 #[derive(Debug, Clone)]
 pub struct AccountState {
-    /// Persistent account ID.
-    pub id: ID,
-    /// Ephemeral private key for the current account state.
-    pub privkey: PrivateKey,
     /// The address coins are sent to.
     pub owner: Address,
+    /// The account's current public key.
+    pub public_key: PublicKey,
     /// Account balance in the current account state.
     pub balance: Value,
     /// Identifiers of coins this account has received.
@@ -118,24 +121,6 @@ pub struct AccountState {
 }
 
 impl AccountState {
-    /// A fresh, zero-balance account for `id`/`privkey`, with its address
-    /// blinded by `blind`.
-    pub fn new(id: ID, privkey: PrivateKey, blind: u128, ledger_state: Accumulator) -> Self {
-        Self {
-            owner: Self::address(&privkey, blind),
-            id,
-            privkey,
-            balance: Value::default(),
-            received_coins: Vec::new(),
-            sent_coins: Vec::new(),
-            ledger_state,
-        }
-    }
-
-    pub fn id(&self) -> ID {
-        self.id
-    }
-
     pub fn owner(&self) -> Address {
         self.owner
     }
@@ -144,36 +129,13 @@ impl AccountState {
         self.balance
     }
 
-    /// Derive the payment address for `privkey` blinded by `blind`.
-    ///
-    // TODO(review): not sure this address construction is in line with the
-    // HackMD spec or correct in the Tachyon-style nullifier scheme. The spec's
-    // Address is a (blindable) commitment to the account ID, and the nullifier
-    // must be derived from the account state in a second-preimage-resistant way
-    // to prevent Faerie-Gold — revisit whether hashing pubkey||blind here is the
-    // right binding.
-    pub fn address(privkey: &PrivateKey, blind: u128) -> Address {
-        Address::derive(privkey.derive_pubkey(), blind)
-    }
-
-    pub fn new_privkey(&self, privkey: PrivateKey) -> Self {
-        let mut new_state = self.clone();
-        new_state.privkey = privkey;
-
-        new_state
-    }
-
-    pub fn commit(&self, blind: u128) -> AccountStateCommitment {
-        commit_account_state(&self.privkey, blind)
-    }
-
     /// A hash of the account state, used to derive coin identifiers (ZKCoins
     /// `AccountState::hash`).
     pub fn hash(&self) -> [u8; 32] {
         let mut preimage = Vec::with_capacity(72);
         preimage.extend_from_slice(&self.owner.to_bytes());
         preimage.extend_from_slice(&self.balance.0.to_le_bytes());
-        preimage.extend_from_slice(&self.privkey.derive_pubkey().to_bytes());
+        preimage.extend_from_slice(&self.public_key.to_bytes());
         sha256::Hash::hash(&preimage).to_byte_array()
     }
 
@@ -220,6 +182,90 @@ impl AccountState {
             .ok_or(BalanceError::Overflow)?;
         self.received_coins.push(coin.identifier);
         Ok(())
+    }
+}
+
+/// A client's account: the wallet-side wrapper that owns the private key, the
+/// account ID, and the committed [`AccountState`]. Mirrors ZKCoins'
+/// `ClientAccount`: the key and ID are not part of the proven state, so they
+/// live here rather than on [`AccountState`].
+#[derive(Debug, Clone)]
+pub struct Account {
+    id: ID,
+    privkey: PrivateKey,
+    /// Blinding factor opening the account's address.
+    blind: u128,
+    state: AccountState,
+}
+
+impl Account {
+    /// A fresh, zero-balance account for `id`/`privkey`, with its address
+    /// blinded by `blind`.
+    pub fn new(id: ID, privkey: PrivateKey, blind: u128, ledger_state: Accumulator) -> Self {
+        let public_key = privkey.derive_pubkey();
+        let state = AccountState {
+            owner: Self::address(public_key, blind),
+            public_key,
+            balance: Value::default(),
+            received_coins: Vec::new(),
+            sent_coins: Vec::new(),
+            ledger_state,
+        };
+        Self {
+            id,
+            privkey,
+            blind,
+            state,
+        }
+    }
+
+    /// Derive the payment address for `public_key` blinded by `blind`.
+    ///
+    // TODO(review): not sure this address construction is in line with the
+    // HackMD spec or correct in the Tachyon-style nullifier scheme. The spec's
+    // Address is a (blindable) commitment to the account ID, and the nullifier
+    // must be derived from the account state in a second-preimage-resistant way
+    // to prevent Faerie-Gold — revisit whether hashing pubkey||blind here is the
+    // right binding.
+    pub fn address(public_key: PublicKey, blind: u128) -> Address {
+        Address::derive(public_key, blind)
+    }
+
+    pub fn id(&self) -> ID {
+        self.id
+    }
+
+    pub fn owner(&self) -> Address {
+        self.state.owner
+    }
+
+    pub fn balance(&self) -> Value {
+        self.state.balance
+    }
+
+    /// The committed state — the part that is persisted and proven.
+    pub fn state(&self) -> &AccountState {
+        &self.state
+    }
+
+    /// Commitment to the current account state, blinded by the account's blind.
+    pub fn commit(&self) -> AccountStateCommitment {
+        commit_account_state(&self.privkey, self.blind)
+    }
+
+    /// Credit `amount` to the balance (bootstrap mint).
+    pub fn mint(&mut self, amount: Value) -> Result<(), BalanceError> {
+        self.state.mint(amount)
+    }
+
+    /// Spend `amount` to `recipient`, returning the coin.
+    pub fn send(&mut self, recipient: Address, amount: Value) -> Result<Coin, BalanceError> {
+        self.state.send(recipient, amount)
+    }
+
+    /// Receive a coin addressed to this account.
+    pub fn receive(&mut self, coin: &Coin) -> Result<(), BalanceError> {
+        self.state.receive(coin)
     }
 }
 
@@ -275,7 +321,11 @@ impl State for AccountState {
         // Check genesis state commitment is consistent with sigil
         assert_eq!(genesis_state.commit(*blind), sigil.msg);
 
-        assert_eq!(genesis_state.seed, account_state.id().randomness);
+        // The account state must commit to the genesis key.
+        assert_eq!(
+            account_state.public_key,
+            genesis_state.seed.derive_privkey().derive_pubkey()
+        );
 
         assert_eq!(
             sigil.pubkey,
@@ -337,7 +387,7 @@ impl State for AccountState {
 mod tests {
     use super::*;
 
-    fn account(secret: u128, blind: u128) -> AccountState {
+    fn account(secret: u128, blind: u128) -> Account {
         let ledger = Ledger::new();
         let mut seed = [0u8; 32];
         seed[..16].copy_from_slice(&secret.to_le_bytes());
@@ -346,7 +396,7 @@ mod tests {
             randomness: seed,
             genesis_block_height: ledger.height(),
         };
-        AccountState::new(id, seed.derive_privkey(), blind, ledger.accumulator())
+        Account::new(id, seed.derive_privkey(), blind, ledger.accumulator())
     }
 
     #[test]

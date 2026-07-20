@@ -11,10 +11,10 @@ use shielded_csv::{
         id::{ID, IDSeed},
         value::Value,
     },
-    state::{account::AccountState, ledger::Ledger},
+    state::{account::Account, ledger::Ledger},
 };
 
-fn account(rng: &mut StdRng, ledger: &Ledger) -> AccountState {
+fn account(rng: &mut StdRng, ledger: &Ledger) -> Account {
     let seed = IDSeed::random(rng);
     let privkey = seed.derive_privkey();
     let id = ID {
@@ -22,7 +22,7 @@ fn account(rng: &mut StdRng, ledger: &Ledger) -> AccountState {
         genesis_block_height: ledger.height(),
     };
     let blind: u128 = rng.random();
-    AccountState::new(id, privkey, blind, ledger.accumulator())
+    Account::new(id, privkey, blind, ledger.accumulator())
 }
 
 fn main() {
