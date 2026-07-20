@@ -22,10 +22,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::ledger::mmr::{MmrAccumulator, MmrInclusionProof};
 use crate::ledger::{
-    BlockOutcome, Cursor, InclusionOnly, Ledger, LedgerConfig, SignedRoot, ValidatorKey,
-    accumulator::InclusionAccumulator,
+    BlockOutcome, Cursor, HistoryQueries, InclusionOnly, Ledger, LedgerConfig, SignedRoot,
+    ValidatorKey, accumulator::InclusionAccumulator,
 };
 use crate::poseidon::Digest;
+use crate::vrpc::FullVrpc;
 
 pub mod client;
 pub mod server;
@@ -109,6 +110,66 @@ impl Archive {
             signed_root: self.signed_root(),
             tip_height: self.ledger.last_height(),
         })
+    }
+}
+
+/// The archive's query API — what its HTTP server serves. Implemented by the
+/// standalone [`Archive`] and by a [`FullVrpc`]: a full ledger carries the
+/// same MMR the archive would maintain, so a node running both services
+/// answers vRPC *and* archive queries from one shared ledger.
+pub trait ArchiveApi {
+    /// A complete, self-verifying inclusion response for `nullifier` against
+    /// the full history, or `None` if it was never accepted.
+    fn inclusion(&self, nullifier: Digest) -> Option<ArchiveInclusionResponse>;
+
+    /// The current state root, signed by the validator.
+    fn signed_root(&self) -> SignedRoot;
+
+    /// The height of the last ingested DA block, or `None`.
+    fn tip_height(&self) -> Option<u32>;
+
+    /// The validator's public key — the identity clients pin roots against.
+    fn validator_pubkey(&self) -> XOnlyPublicKey;
+}
+
+impl ArchiveApi for Archive {
+    fn inclusion(&self, nullifier: Digest) -> Option<ArchiveInclusionResponse> {
+        Archive::inclusion(self, nullifier)
+    }
+
+    fn signed_root(&self) -> SignedRoot {
+        Archive::signed_root(self)
+    }
+
+    fn tip_height(&self) -> Option<u32> {
+        Archive::tip_height(self)
+    }
+
+    fn validator_pubkey(&self) -> XOnlyPublicKey {
+        Archive::validator_pubkey(self)
+    }
+}
+
+impl ArchiveApi for FullVrpc {
+    fn inclusion(&self, nullifier: Digest) -> Option<ArchiveInclusionResponse> {
+        Some(ArchiveInclusionResponse {
+            nullifier,
+            proof: self.ledger().prove_nullifier(&nullifier)?,
+            signed_root: FullVrpc::signed_root(self),
+            tip_height: FullVrpc::tip_height(self),
+        })
+    }
+
+    fn signed_root(&self) -> SignedRoot {
+        FullVrpc::signed_root(self)
+    }
+
+    fn tip_height(&self) -> Option<u32> {
+        FullVrpc::tip_height(self)
+    }
+
+    fn validator_pubkey(&self) -> XOnlyPublicKey {
+        FullVrpc::validator_pubkey(self)
     }
 }
 

@@ -25,9 +25,10 @@ use axum::{
 use serde::Serialize;
 use tokio::sync::Mutex;
 
-use crate::vrpc::Vrpc;
+use crate::ledger::{Ledger, LedgerState, WindowQueries};
+use crate::vrpc::{Vrpc, VrpcService};
 
-/// Shared handle to the vRPC backing the API.
+/// Shared handle to the (pruned) vRPC backing the API.
 pub type SharedVrpc = Arc<Mutex<Vrpc>>;
 
 #[derive(Serialize)]
@@ -40,19 +41,28 @@ struct StatusResponse {
     validator: String,
 }
 
-/// Build the vRPC API router over a shared [`Vrpc`].
-pub fn router(vrpc: SharedVrpc) -> Router {
+/// Build the vRPC API router over a shared [`VrpcService`] of either ledger
+/// shape (pruned [`Vrpc`] or [`FullVrpc`](crate::vrpc::FullVrpc)).
+pub fn router<S>(vrpc: Arc<Mutex<VrpcService<S>>>) -> Router
+where
+    S: LedgerState + Send + 'static,
+    Ledger<S>: WindowQueries,
+{
     Router::new()
         .route("/health", get(health))
-        .route("/status", get(status))
-        .route("/root", get(root))
-        .route("/non-inclusion/{nullifier}", get(non_inclusion))
-        .route("/inclusion/{nullifier}", get(inclusion))
+        .route("/status", get(status::<S>))
+        .route("/root", get(root::<S>))
+        .route("/non-inclusion/{nullifier}", get(non_inclusion::<S>))
+        .route("/inclusion/{nullifier}", get(inclusion::<S>))
         .with_state(vrpc)
 }
 
 /// Bind `addr` and serve the vRPC API until the process exits.
-pub async fn serve(vrpc: SharedVrpc, addr: &str) -> std::io::Result<()> {
+pub async fn serve<S>(vrpc: Arc<Mutex<VrpcService<S>>>, addr: &str) -> std::io::Result<()>
+where
+    S: LedgerState + Send + 'static,
+    Ledger<S>: WindowQueries,
+{
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, router(vrpc)).await
 }
@@ -61,7 +71,11 @@ async fn health() -> &'static str {
     "OK"
 }
 
-async fn status(State(vrpc): State<SharedVrpc>) -> impl IntoResponse {
+async fn status<S>(State(vrpc): State<Arc<Mutex<VrpcService<S>>>>) -> impl IntoResponse
+where
+    S: LedgerState + Send + 'static,
+    Ledger<S>: WindowQueries,
+{
     let vrpc = vrpc.lock().await;
     Json(StatusResponse {
         window_blocks: vrpc.window_blocks(),
@@ -73,17 +87,25 @@ async fn status(State(vrpc): State<SharedVrpc>) -> impl IntoResponse {
 /// Bincode content-type for the binary proof/root endpoints.
 const OCTET_STREAM: (header::HeaderName, &str) = (header::CONTENT_TYPE, "application/octet-stream");
 
-async fn root(State(vrpc): State<SharedVrpc>) -> impl IntoResponse {
+async fn root<S>(State(vrpc): State<Arc<Mutex<VrpcService<S>>>>) -> impl IntoResponse
+where
+    S: LedgerState + Send + 'static,
+    Ledger<S>: WindowQueries,
+{
     let signed = vrpc.lock().await.signed_root();
     let bytes = bincode::serde::encode_to_vec(signed, bincode::config::standard())
         .expect("signed root serialises");
     ([OCTET_STREAM], bytes)
 }
 
-async fn non_inclusion(
-    State(vrpc): State<SharedVrpc>,
+async fn non_inclusion<S>(
+    State(vrpc): State<Arc<Mutex<VrpcService<S>>>>,
     Path(nullifier): Path<String>,
-) -> impl IntoResponse {
+) -> impl IntoResponse
+where
+    S: LedgerState + Send + 'static,
+    Ledger<S>: WindowQueries,
+{
     let nullifier = match parse_nullifier(&nullifier) {
         Some(nullifier) => nullifier,
         None => {
@@ -98,10 +120,14 @@ async fn non_inclusion(
     ([OCTET_STREAM], response.to_bytes()).into_response()
 }
 
-async fn inclusion(
-    State(vrpc): State<SharedVrpc>,
+async fn inclusion<S>(
+    State(vrpc): State<Arc<Mutex<VrpcService<S>>>>,
     Path(nullifier): Path<String>,
-) -> impl IntoResponse {
+) -> impl IntoResponse
+where
+    S: LedgerState + Send + 'static,
+    Ledger<S>: WindowQueries,
+{
     let nullifier = match parse_nullifier(&nullifier) {
         Some(nullifier) => nullifier,
         None => {

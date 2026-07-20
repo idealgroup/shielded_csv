@@ -579,37 +579,80 @@ impl<S: LedgerState> Ledger<S> {
     }
 }
 
-impl Ledger<InclusionOnly> {
-    pub fn inclusion_proof(&self, leaf_index: u64) -> Option<MmrInclusionProof> {
-        self.state.0.get_inclusion_proof(&leaf_index)
-    }
+/// Window (SMT) queries a vRPC serves — implemented by every ledger shape
+/// that maintains the non-inclusion accumulator, so a service can be generic
+/// over pruned ([`NonInclusionOnly`]) and full ([`FullState`]) ledgers.
+pub trait WindowQueries {
+    /// The wire-serializable non-inclusion proof for `nullifier`.
+    fn compiled_non_inclusion_proof(&self, nullifier: &Digest) -> CompiledNonInclusionProof;
 
+    /// A membership proof that `nullifier` IS in the retained window, or
+    /// `None` if it is not (never spent, or already expired).
+    fn compiled_inclusion_proof(&self, nullifier: &Digest) -> Option<CompiledInclusionProof>;
+}
+
+/// Full-history (MMR) queries an archive serves — implemented by every
+/// ledger shape that maintains the inclusion accumulator.
+pub trait HistoryQueries {
     /// Locate `nullifier` anywhere in the full history and prove its
     /// inclusion, or `None` if it was never accepted. Linear scan over the
     /// leaf store — demo grade; an index would replace this.
-    pub fn prove_nullifier(&self, nullifier: &Digest) -> Option<MmrInclusionProof> {
-        let mmr = &self.state.0;
-        let leaf = (0..mmr.leaf_count()).find(|i| mmr.retrieve(i) == Some(*nullifier))?;
-        mmr.get_inclusion_proof(&leaf)
+    fn prove_nullifier(&self, nullifier: &Digest) -> Option<MmrInclusionProof>;
+}
+
+fn prove_in_mmr(mmr: &MmrAccumulator, nullifier: &Digest) -> Option<MmrInclusionProof> {
+    let leaf = (0..mmr.leaf_count()).find(|i| mmr.retrieve(i) == Some(*nullifier))?;
+    mmr.get_inclusion_proof(&leaf)
+}
+
+fn compiled_non_inclusion(smt: &SmtAccumulator, nullifier: &Digest) -> CompiledNonInclusionProof {
+    let key = key_of(nullifier);
+    smt.get_non_inclusion_proof(&key).compile(&key)
+}
+
+impl HistoryQueries for Ledger<InclusionOnly> {
+    fn prove_nullifier(&self, nullifier: &Digest) -> Option<MmrInclusionProof> {
+        prove_in_mmr(&self.state.0, nullifier)
+    }
+}
+
+impl WindowQueries for Ledger<NonInclusionOnly> {
+    fn compiled_non_inclusion_proof(&self, nullifier: &Digest) -> CompiledNonInclusionProof {
+        compiled_non_inclusion(&self.state.0, nullifier)
+    }
+
+    fn compiled_inclusion_proof(&self, nullifier: &Digest) -> Option<CompiledInclusionProof> {
+        self.state.0.compiled_inclusion_proof(nullifier)
+    }
+}
+
+// A full ledger answers both: window queries from its SMT and history
+// queries from its MMR — one state serves the vRPC *and* the archive.
+impl WindowQueries for Ledger<FullState> {
+    fn compiled_non_inclusion_proof(&self, nullifier: &Digest) -> CompiledNonInclusionProof {
+        compiled_non_inclusion(&self.state.smt, nullifier)
+    }
+
+    fn compiled_inclusion_proof(&self, nullifier: &Digest) -> Option<CompiledInclusionProof> {
+        self.state.smt.compiled_inclusion_proof(nullifier)
+    }
+}
+
+impl HistoryQueries for Ledger<FullState> {
+    fn prove_nullifier(&self, nullifier: &Digest) -> Option<MmrInclusionProof> {
+        prove_in_mmr(&self.state.mmr, nullifier)
+    }
+}
+
+impl Ledger<InclusionOnly> {
+    pub fn inclusion_proof(&self, leaf_index: u64) -> Option<MmrInclusionProof> {
+        self.state.0.get_inclusion_proof(&leaf_index)
     }
 }
 
 impl Ledger<NonInclusionOnly> {
     pub fn non_inclusion_proof(&self, nullifier: &Digest) -> SmtNonInclusionProof {
         self.state.0.get_non_inclusion_proof(&key_of(nullifier))
-    }
-
-    /// The wire-serializable non-inclusion proof for `nullifier` (what the vRPC
-    /// serves).
-    pub fn compiled_non_inclusion_proof(&self, nullifier: &Digest) -> CompiledNonInclusionProof {
-        let key = key_of(nullifier);
-        self.state.0.get_non_inclusion_proof(&key).compile(&key)
-    }
-
-    /// A membership proof that `nullifier` IS in the retained window, or
-    /// `None` if it is not (never spent, or already expired).
-    pub fn compiled_inclusion_proof(&self, nullifier: &Digest) -> Option<CompiledInclusionProof> {
-        self.state.0.compiled_inclusion_proof(nullifier)
     }
 }
 

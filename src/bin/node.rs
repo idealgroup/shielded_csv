@@ -31,6 +31,7 @@ use tokio::task::JoinSet;
 
 use shielded_csv::archive::server as archive_server;
 use shielded_csv::archive::{Archive, server::SharedArchive};
+
 use shielded_csv::config::Config;
 use shielded_csv::da::memory::MemoryDa;
 use shielded_csv::da::{NullifierDa, NullifierScanner};
@@ -38,7 +39,7 @@ use shielded_csv::ledger::{Cursor, ValidatorKey};
 use shielded_csv::publisher::server as publisher_server;
 use shielded_csv::publisher::{Publisher, PublisherConfig, server::SharedPublisher};
 use shielded_csv::vrpc::server as vrpc_server;
-use shielded_csv::vrpc::{Vrpc, VrpcConfig, server::SharedVrpc};
+use shielded_csv::vrpc::{FullVrpc, Vrpc, VrpcConfig};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -173,11 +174,27 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+/// The vRPC handle: pruned (non-inclusion only) when the archive service is
+/// off, or over a full ledger shared with the archive when both are on.
+#[derive(Clone)]
+enum WindowHandle {
+    Pruned(Arc<Mutex<Vrpc>>),
+    Full(Arc<Mutex<FullVrpc>>),
+}
+
+/// The archive handle: its own inclusion-only ledger, or the vRPC's full
+/// ledger (same MMR — no second copy, no second ingest).
+#[derive(Clone)]
+enum HistoryHandle {
+    Own(SharedArchive),
+    Shared(Arc<Mutex<FullVrpc>>),
+}
+
 /// The running (shared) service handles.
 struct Services<D: NullifierDa> {
     publisher: Option<SharedPublisher<D>>,
-    vrpc: Option<SharedVrpc>,
-    archive: Option<SharedArchive>,
+    vrpc: Option<WindowHandle>,
+    archive: Option<HistoryHandle>,
 }
 
 /// Build the enabled services over `da`, opening persistent state where a
@@ -202,33 +219,54 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         })
         .transpose()?
         .map(|p| Arc::new(Mutex::new(p)));
-    let vrpc = settings
-        .vrpc
-        .as_ref()
-        .map(|v| {
+    let key = settings.validator_key.clone();
+    let (vrpc, archive) = match (&settings.vrpc, &settings.archive) {
+        // Both services: ONE full ledger — the vRPC's window (SMT over B')
+        // and the archive's history (MMR) live in the same state, ingested
+        // once.
+        (Some(v), Some(a)) => {
             let config = VrpcConfig {
                 window_blocks: v.window,
             };
-            let key = settings.validator_key.clone();
-            match &v.data_dir {
-                Some(dir) => Vrpc::open(config, key, dir.clone()).context("opening vRPC state"),
-                None => Ok(Vrpc::new(config, key)),
-            }
-        })
-        .transpose()?
-        .map(|v| Arc::new(Mutex::new(v)));
-    let archive = settings
-        .archive
-        .as_ref()
-        .map(|a| {
-            let key = settings.validator_key.clone();
-            match &a.data_dir {
-                Some(dir) => Archive::open(key, dir.clone()).context("opening archive state"),
-                None => Ok(Archive::new(key)),
-            }
-        })
-        .transpose()?
-        .map(|a| Arc::new(Mutex::new(a)));
+            let data_dir = a.data_dir.clone().or_else(|| v.data_dir.clone());
+            let full = match data_dir {
+                Some(dir) => {
+                    FullVrpc::open(config, key, dir).context("opening full-ledger state")?
+                }
+                None => FullVrpc::new(config, key),
+            };
+            let full = Arc::new(Mutex::new(full));
+            println!(
+                "vRPC + archive share one full ledger (window B'={})",
+                v.window
+            );
+            (
+                Some(WindowHandle::Full(full.clone())),
+                Some(HistoryHandle::Shared(full)),
+            )
+        }
+        (Some(v), None) => {
+            let config = VrpcConfig {
+                window_blocks: v.window,
+            };
+            let vrpc = match &v.data_dir {
+                Some(dir) => Vrpc::open(config, key, dir.clone()).context("opening vRPC state")?,
+                None => Vrpc::new(config, key),
+            };
+            (Some(WindowHandle::Pruned(Arc::new(Mutex::new(vrpc)))), None)
+        }
+        (None, Some(a)) => {
+            let archive = match &a.data_dir {
+                Some(dir) => Archive::open(key, dir.clone()).context("opening archive state")?,
+                None => Archive::new(key),
+            };
+            (
+                None,
+                Some(HistoryHandle::Own(Arc::new(Mutex::new(archive)))),
+            )
+        }
+        (None, None) => (None, None),
+    };
     Ok(Services {
         publisher,
         vrpc,
@@ -245,10 +283,13 @@ async fn resume_height<D: NullifierDa>(services: &Services<D>, default_resume: u
     if let Some(p) = &services.publisher {
         cursors.push(p.lock().await.cursor());
     }
-    if let Some(v) = &services.vrpc {
-        cursors.push(v.lock().await.cursor());
+    match &services.vrpc {
+        Some(WindowHandle::Pruned(v)) => cursors.push(v.lock().await.cursor()),
+        Some(WindowHandle::Full(v)) => cursors.push(v.lock().await.cursor()),
+        None => {}
     }
-    if let Some(a) = &services.archive {
+    // A shared archive rides on the vRPC's ledger — same cursor.
+    if let Some(HistoryHandle::Own(a)) = &services.archive {
         cursors.push(a.lock().await.cursor());
     }
     cursors
@@ -277,16 +318,29 @@ async fn commit_all<D: NullifierDa>(
             }
         }
     }
-    if let Some(v) = &services.vrpc {
-        let mut v = v.lock().await;
-        if v.cursor().is_none_or(|c| height > c.height) {
-            match v.commit_block(height, block_hash, payloads.iter()) {
-                Ok(o) => report.push(format!("vrpc {}/{}", o.accepted, o.rejected)),
-                Err(e) => die(e),
+    match &services.vrpc {
+        Some(WindowHandle::Pruned(v)) => {
+            let mut v = v.lock().await;
+            if v.cursor().is_none_or(|c| height > c.height) {
+                match v.commit_block(height, block_hash, payloads.iter()) {
+                    Ok(o) => report.push(format!("vrpc {}/{}", o.accepted, o.rejected)),
+                    Err(e) => die(e),
+                }
             }
         }
+        // One ingest covers the vRPC window AND the archive history.
+        Some(WindowHandle::Full(v)) => {
+            let mut v = v.lock().await;
+            if v.cursor().is_none_or(|c| height > c.height) {
+                match v.commit_block(height, block_hash, payloads.iter()) {
+                    Ok(o) => report.push(format!("vrpc+archive {}/{}", o.accepted, o.rejected)),
+                    Err(e) => die(e),
+                }
+            }
+        }
+        None => {}
     }
-    if let Some(a) = &services.archive {
+    if let Some(HistoryHandle::Own(a)) = &services.archive {
         let mut a = a.lock().await;
         if a.cursor().is_none_or(|c| height > c.height) {
             match a.commit_block(height, block_hash, payloads.iter()) {
@@ -317,15 +371,29 @@ where
         println!("publisher listening on http://{addr}");
         set.spawn(async move { publisher_server::serve(p, &addr).await });
     }
-    if let (Some(v), Some(cfg)) = (&services.vrpc, &s.vrpc) {
-        let (v, addr) = (v.clone(), cfg.addr.clone());
+    if let (Some(handle), Some(cfg)) = (&services.vrpc, &s.vrpc) {
+        let addr = cfg.addr.clone();
         println!("vRPC listening on http://{addr}");
-        set.spawn(async move { vrpc_server::serve(v, &addr).await });
+        match handle.clone() {
+            WindowHandle::Pruned(v) => {
+                set.spawn(async move { vrpc_server::serve(v, &addr).await });
+            }
+            WindowHandle::Full(v) => {
+                set.spawn(async move { vrpc_server::serve(v, &addr).await });
+            }
+        }
     }
-    if let (Some(a), Some(cfg)) = (&services.archive, &s.archive) {
-        let (a, addr) = (a.clone(), cfg.addr.clone());
+    if let (Some(handle), Some(cfg)) = (&services.archive, &s.archive) {
+        let addr = cfg.addr.clone();
         println!("archive listening on http://{addr}");
-        set.spawn(async move { archive_server::serve(a, &addr).await });
+        match handle.clone() {
+            HistoryHandle::Own(a) => {
+                set.spawn(async move { archive_server::serve(a, &addr).await });
+            }
+            HistoryHandle::Shared(v) => {
+                set.spawn(async move { archive_server::serve(v, &addr).await });
+            }
+        }
     }
 }
 

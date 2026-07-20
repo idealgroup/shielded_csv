@@ -37,7 +37,8 @@ use crate::ledger::smt::{
     CompiledInclusionProof, CompiledNonInclusionProof, SmtAccumulator, key_of,
 };
 use crate::ledger::{
-    BlockOutcome, Cursor, Ledger, LedgerConfig, NonInclusionOnly, SignedRoot, ValidatorKey,
+    BlockOutcome, Cursor, FullState, Ledger, LedgerConfig, LedgerState, NonInclusionOnly,
+    SignedRoot, ValidatorKey, WindowQueries,
 };
 use crate::poseidon::Digest;
 
@@ -53,14 +54,27 @@ pub struct VrpcConfig {
     pub window_blocks: u32,
 }
 
-/// A verifiable-RPC service over a pruned non-inclusion ledger.
-pub struct Vrpc {
+/// A verifiable-RPC service, generic over its ledger shape: pruned
+/// ([`Vrpc`], the common standalone form) or full ([`FullVrpc`], sharing one
+/// ledger with an archive — the MMR history rides along in the same state).
+pub struct VrpcService<S: LedgerState> {
     config: VrpcConfig,
-    ledger: Ledger<NonInclusionOnly>,
+    ledger: Ledger<S>,
     validator: ValidatorKey,
 }
 
-impl Vrpc {
+/// The pruned vRPC: non-inclusion window only (cheap to run, replicable).
+pub type Vrpc = VrpcService<NonInclusionOnly>;
+
+/// A vRPC over a full ledger: serves the same window queries *plus* — via
+/// [`ArchiveApi`](crate::archive::ArchiveApi) — full-history inclusion
+/// proofs, from one shared state.
+pub type FullVrpc = VrpcService<FullState>;
+
+impl<S: LedgerState> VrpcService<S>
+where
+    Ledger<S>: WindowQueries,
+{
     /// An in-memory vRPC (loses its window on exit).
     pub fn new(config: VrpcConfig, validator: ValidatorKey) -> Self {
         Self {
@@ -126,6 +140,12 @@ impl Vrpc {
     /// The validator's public key — the identity clients pin roots against.
     pub fn validator_pubkey(&self) -> XOnlyPublicKey {
         self.validator.public()
+    }
+
+    /// Read access to the underlying ledger (e.g. for history queries on a
+    /// [`FullVrpc`]).
+    pub fn ledger(&self) -> &Ledger<S> {
+        &self.ledger
     }
 
     /// The current state root, signed by the validator.
@@ -341,6 +361,40 @@ mod tests {
         vrpc.ingest_block(2, [encode_bundle(&[sigil(2)])]);
         vrpc.ingest_block(3, [encode_bundle(&[sigil(3)])]);
         assert!(vrpc.inclusion(sigil(1).nullifier()).is_none());
+    }
+
+    #[test]
+    fn full_vrpc_serves_window_and_history_from_one_ledger() {
+        use crate::archive::ArchiveApi;
+
+        let mut vrpc: FullVrpc = FullVrpc::new(VrpcConfig { window_blocks: 2 }, validator_key());
+        let validator = vrpc.validator_pubkey();
+        let nullifier = sigil(1).nullifier();
+
+        vrpc.ingest_block(1, [encode_bundle(&[sigil(1)])]);
+
+        // Window side (SMT): spent, so no non-inclusion, and membership holds.
+        assert!(!vrpc.non_inclusion(nullifier).verify(&validator));
+        assert!(vrpc.inclusion(nullifier).unwrap().verify(&validator));
+        // History side (MMR, via the archive API) — same ledger, same ingest.
+        assert!(
+            ArchiveApi::inclusion(&vrpc, nullifier)
+                .unwrap()
+                .verify(&validator)
+        );
+
+        // Two more blocks expire the spend from the B'=2 window: the window
+        // truthfully forgets it...
+        vrpc.ingest_block(2, [encode_bundle(&[sigil(2)])]);
+        vrpc.ingest_block(3, [encode_bundle(&[sigil(3)])]);
+        assert!(vrpc.non_inclusion(nullifier).verify(&validator));
+        assert!(vrpc.inclusion(nullifier).is_none());
+        // ...while the SAME service still proves the full history.
+        assert!(
+            ArchiveApi::inclusion(&vrpc, nullifier)
+                .unwrap()
+                .verify(&validator)
+        );
     }
 
     #[test]

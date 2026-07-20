@@ -23,9 +23,9 @@ use axum::{
 use serde::Serialize;
 use tokio::sync::Mutex;
 
-use crate::archive::Archive;
+use crate::archive::{Archive, ArchiveApi};
 
-/// Shared handle to the archive backing the API.
+/// Shared handle to the (standalone) archive backing the API.
 pub type SharedArchive = Arc<Mutex<Archive>>;
 
 #[derive(Serialize)]
@@ -36,18 +36,22 @@ struct StatusResponse {
     validator: String,
 }
 
-/// Build the archive API router over a shared [`Archive`].
-pub fn router(archive: SharedArchive) -> Router {
+/// Build the archive API router over any shared [`ArchiveApi`] provider —
+/// a standalone [`Archive`] or a [`FullVrpc`](crate::vrpc::FullVrpc).
+pub fn router<A: ArchiveApi + Send + 'static>(archive: Arc<Mutex<A>>) -> Router {
     Router::new()
         .route("/health", get(health))
-        .route("/status", get(status))
-        .route("/root", get(root))
-        .route("/inclusion/{nullifier}", get(inclusion))
+        .route("/status", get(status::<A>))
+        .route("/root", get(root::<A>))
+        .route("/inclusion/{nullifier}", get(inclusion::<A>))
         .with_state(archive)
 }
 
 /// Bind `addr` and serve the archive API until the process exits.
-pub async fn serve(archive: SharedArchive, addr: &str) -> std::io::Result<()> {
+pub async fn serve<A: ArchiveApi + Send + 'static>(
+    archive: Arc<Mutex<A>>,
+    addr: &str,
+) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, router(archive)).await
 }
@@ -56,7 +60,9 @@ async fn health() -> &'static str {
     "OK"
 }
 
-async fn status(State(archive): State<SharedArchive>) -> impl IntoResponse {
+async fn status<A: ArchiveApi + Send + 'static>(
+    State(archive): State<Arc<Mutex<A>>>,
+) -> impl IntoResponse {
     let archive = archive.lock().await;
     Json(StatusResponse {
         tip_height: archive.tip_height(),
@@ -67,15 +73,17 @@ async fn status(State(archive): State<SharedArchive>) -> impl IntoResponse {
 /// Bincode content-type for the binary proof/root endpoints.
 const OCTET_STREAM: (header::HeaderName, &str) = (header::CONTENT_TYPE, "application/octet-stream");
 
-async fn root(State(archive): State<SharedArchive>) -> impl IntoResponse {
+async fn root<A: ArchiveApi + Send + 'static>(
+    State(archive): State<Arc<Mutex<A>>>,
+) -> impl IntoResponse {
     let signed = archive.lock().await.signed_root();
     let bytes = bincode::serde::encode_to_vec(signed, bincode::config::standard())
         .expect("signed root serialises");
     ([OCTET_STREAM], bytes)
 }
 
-async fn inclusion(
-    State(archive): State<SharedArchive>,
+async fn inclusion<A: ArchiveApi + Send + 'static>(
+    State(archive): State<Arc<Mutex<A>>>,
     Path(nullifier): Path<String>,
 ) -> impl IntoResponse {
     let nullifier = match parse_nullifier(&nullifier) {
