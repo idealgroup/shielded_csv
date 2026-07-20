@@ -6,16 +6,13 @@
 //! ```text
 //! 0x50                annex prefix (BIP-341)
 //! 0x00                non-consensus application tag
-//! "SCSV"              protocol magic
-//! "0.0.1"             protocol version
 //! data                payload
 //! ```
 //!
-//! Magic and version (see [`PROTOCOL_MAGIC`], [`PROTOCOL_VERSION`]) must both
-//! match exactly for a scanner to recognize a publication.
-//!
-//! The tx `nSequence` is mined so its txid starts with a marker prefix, for
-//! cheap on-chain indexing.
+//! The tx `nSequence` is mined so its txid starts with a marker prefix. That
+//! prefix is how a scanner recognizes our publications — and how the protocol
+//! is versioned: a breaking change picks a new marker prefix, so the annex
+//! itself carries no magic or version.
 //!
 //! A non-empty annex is non-standard in Bitcoin Core; Mutinynet's node runs
 //! `-acceptnonstdtxn`, so `https://mutinynet.com/api` relays these out of the
@@ -44,15 +41,6 @@ const ANNEX_PREFIX: u8 = 0x50;
 /// Non-consensus application-data tag (per Peter Todd), distinguishing our
 /// payloads from future consensus-relevant annex fields.
 const ANNEX_DATA_TAG: u8 = 0x00;
-
-/// Protocol magic identifying a publication as ours.
-const PROTOCOL_MAGIC: [u8; 4] = *b"SCSV";
-
-/// Protocol version, written after [`PROTOCOL_MAGIC`] in the annex framing.
-/// Magic and version must both match exactly for a scanner to recognize a
-/// publication, so bumping this is a hard format break: publications written
-/// under a different version are ignored (and vice versa).
-const PROTOCOL_VERSION: [u8; 5] = *b"0.0.1";
 
 /// Max nonce values tried when mining the txid marker prefix.
 const MAX_MINING_ATTEMPTS: u32 = 1_000_000;
@@ -208,14 +196,10 @@ impl MutinynetDa {
             }],
         };
 
-        // Annex framing on input 0 (see module docs): prefix, tag, magic,
-        // version, data.
-        let mut annex_bytes =
-            Vec::with_capacity(2 + PROTOCOL_MAGIC.len() + PROTOCOL_VERSION.len() + data.len());
+        // Annex framing on input 0 (see module docs): prefix, tag, data.
+        let mut annex_bytes = Vec::with_capacity(2 + data.len());
         annex_bytes.push(ANNEX_PREFIX);
         annex_bytes.push(ANNEX_DATA_TAG);
-        annex_bytes.extend_from_slice(&PROTOCOL_MAGIC);
-        annex_bytes.extend_from_slice(&PROTOCOL_VERSION);
         annex_bytes.extend_from_slice(data);
 
         let fee = annex_min_fee(&tx, annex_bytes.len());
@@ -508,23 +492,13 @@ fn txid_matches_marker(txid: &Txid, marker: &[u8]) -> bool {
 }
 
 /// Recover our payload from a transaction's input-0 annex, if it carries our
-/// framing (`ANNEX_PREFIX || ANNEX_DATA_TAG || PROTOCOL_MAGIC ||
-/// PROTOCOL_VERSION`). Returns `None` for anything else, including publications
-/// written under a different protocol version.
+/// framing (`ANNEX_PREFIX || ANNEX_DATA_TAG || data`). Returns `None` for
+/// anything else. Publications are identified by their txid marker prefix (see
+/// the scanner); the annex itself is unversioned.
 fn extract_payload(tx: &Transaction) -> Option<Vec<u8>> {
     let annex = tx.input.first()?.witness.taproot_annex()?;
-    let magic_end = 2 + PROTOCOL_MAGIC.len();
-    let header_len = magic_end + PROTOCOL_VERSION.len();
-    let (header, payload) = annex.split_at_checked(header_len)?;
-    if header[0] == ANNEX_PREFIX
-        && header[1] == ANNEX_DATA_TAG
-        && header[2..magic_end] == PROTOCOL_MAGIC
-        && header[magic_end..] == PROTOCOL_VERSION
-    {
-        Some(payload.to_vec())
-    } else {
-        None
-    }
+    let (header, payload) = annex.split_at_checked(2)?;
+    (header[0] == ANNEX_PREFIX && header[1] == ANNEX_DATA_TAG).then(|| payload.to_vec())
 }
 
 /// Sign every input of `tx` as a Taproot key-path spend. Input 0 carries the
@@ -694,7 +668,7 @@ mod tests {
     }
 
     /// The payload must round-trip through the annex of input 0: the witness's
-    /// taproot annex is `0x50 || 0x00 || "SCSV" || "0.0.1" || payload`.
+    /// taproot annex is `0x50 || 0x00 || payload`.
     #[test]
     fn build_annex_tx_roundtrips_payload() {
         let da = offline_da(""); // no mining → one signing pass
@@ -708,18 +682,10 @@ mod tests {
                 .taproot_annex()
                 .expect("input 0 carries an annex");
 
-            let magic_end = 2 + PROTOCOL_MAGIC.len();
-            let header_len = magic_end + PROTOCOL_VERSION.len();
             assert_eq!(annex[0], ANNEX_PREFIX, "annex must start with ANNEX_PREFIX");
             assert_eq!(annex[1], ANNEX_DATA_TAG, "annex tag must be ANNEX_DATA_TAG");
-            assert_eq!(&annex[2..magic_end], &PROTOCOL_MAGIC, "protocol magic");
             assert_eq!(
-                &annex[magic_end..header_len],
-                &PROTOCOL_VERSION,
-                "protocol version"
-            );
-            assert_eq!(
-                &annex[header_len..],
+                &annex[2..],
                 payload,
                 "payload roundtrip failed for {} bytes",
                 payload.len()
