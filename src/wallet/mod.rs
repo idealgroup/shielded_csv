@@ -132,23 +132,20 @@ impl Wallet {
         amount: Value,
     ) -> Result<(Coin, Transaction), BalanceError> {
         let coin = self.state.send(recipient, amount)?;
-        // Sign the new account state with the current ephemeral key.
-        let sigil = self
-            .ephemeral_privkey()
-            .sign_account_state(&self.commitment());
-        let tx = Transaction::new(sigil, TxProof);
-        // Rotate to the next ephemeral key.
+        // The key being nullified is the current ephemeral key; rotate *before*
+        // committing, so the new state's commitment binds the next key.
+        let nullified_key = self.ephemeral_privkey();
         self.index += 1;
         self.state.public_key = self.ephemeral_privkey().derive_pubkey();
+        // Sign the new account state's commitment with the nullified key.
+        let sigil = nullified_key.sign_account_state(&self.commitment());
+        let tx = Transaction::new(sigil, TxProof);
         Ok((coin, tx))
     }
 
-    /// Commitment to the current account state (placeholder: the low 16 bytes of
-    /// its hash), signed by the sigil.
+    /// Commitment to the current account state, signed by the sigil.
     fn commitment(&self) -> AccountStateCommitment {
-        AccountStateCommitment(u128::from_le_bytes(
-            self.state.hash()[..16].try_into().unwrap(),
-        ))
+        self.state.commit(self.blind)
     }
 
     /// Serialise for keyfile storage.
@@ -250,6 +247,18 @@ mod tests {
         bob.receive(&coin_a).unwrap();
         assert_eq!(bob.balance(), Value(3));
         assert_eq!(alice.balance(), Value(5));
+    }
+
+    #[test]
+    fn sigil_commits_to_the_post_send_state() {
+        let mut w = wallet(1);
+        w.mint(Value(10)).unwrap();
+        let (_, tx) = w.send(wallet(2).address(), Value(3)).unwrap();
+        // The signed commitment opens to the wallet's state *after* the send:
+        // post-debit, with the rotated (next) ephemeral key bound in.
+        assert_eq!(tx.sigil.msg, w.state.commit(w.blind));
+        // It is hidden by the wallet's blind — a different opening fails.
+        assert_ne!(tx.sigil.msg, w.state.commit(w.blind ^ 1));
     }
 
     #[test]

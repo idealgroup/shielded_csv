@@ -14,18 +14,32 @@ use crate::{
     resource::id::{ID, PrivateKey, PublicKey},
 };
 
-#[derive(Debug, PartialEq, Clone, Copy, Serialize, Deserialize)]
-pub struct AccountStateCommitment(pub u128);
+/// A Poseidon commitment to an account state (see
+/// [`AccountState::commit`](crate::state::account::AccountState::commit)):
+/// binds the owner, the current public key, the balance, both coin lists, and
+/// the ledger anchor, hidden by the account's blinding factor.
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
+pub struct AccountStateCommitment(pub Digest);
+
+impl AccountStateCommitment {
+    /// A distinct throwaway commitment per `i` — a test fixture, not a real
+    /// account-state binding.
+    #[cfg(test)]
+    pub(crate) fn dummy(i: u128) -> Self {
+        Self(crate::poseidon::hash_bytes(&i.to_le_bytes()))
+    }
+}
 
 /// A BIP340 Schnorr signature over the account-state commitment, made with the
 /// nullified state's ephemeral key.
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
 pub struct Signature(pub schnorr::Signature);
 
-/// The BIP340 message signed by / verified against a sigil: a 32-byte digest of
-/// the account-state commitment.
+/// The BIP340 message signed by / verified against a sigil: a 32-byte SHA-256
+/// digest of the account-state commitment (hashed rather than signed raw, to
+/// domain-separate sigil signatures from any other signature over a digest).
 fn signing_message(commitment: &AccountStateCommitment) -> Message {
-    let digest = sha256::Hash::hash(&commitment.0.to_le_bytes());
+    let digest = sha256::Hash::hash(&commitment.0);
     Message::from_digest(digest.to_byte_array())
 }
 

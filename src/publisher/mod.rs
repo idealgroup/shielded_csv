@@ -309,7 +309,7 @@ mod tests {
         bytes[..16].copy_from_slice(&i.to_le_bytes());
         let seed = IDSeed(bytes);
         seed.derive_privkey()
-            .sign_account_state(&AccountStateCommitment(i))
+            .sign_account_state(&AccountStateCommitment::dummy(i))
     }
 
     fn publisher(max_bundle_size: usize) -> Publisher<MockDa> {

@@ -7,8 +7,8 @@
 //! Routes:
 //! - `GET /health`                 — liveness probe.
 //! - `GET /status`                 — window, tip height, validator key (JSON).
-//! - `GET /root`                   — the validator-signed [`SignedRoot`] (bincode).
-//! - `GET /non-inclusion/{hex}`    — a [`NonInclusionResponse`] for a nullifier
+//! - `GET /root`                   — the validator-signed [`SignedRoot`](crate::ledger::SignedRoot) (bincode).
+//! - `GET /non-inclusion/{hex}`    — a [`NonInclusionResponse`](crate::vrpc::NonInclusionResponse) for a nullifier
 //!   given as 64 hex chars (bincode).
 
 use std::sync::Arc;

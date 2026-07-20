@@ -117,7 +117,7 @@ mod tests {
         let seed = IDSeed(bytes);
         let sigil = seed
             .derive_privkey()
-            .sign_account_state(&AccountStateCommitment(i));
+            .sign_account_state(&AccountStateCommitment::dummy(i));
         let sig = sigil.sig;
         (sigil, sig)
     }

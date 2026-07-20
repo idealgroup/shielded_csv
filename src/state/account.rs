@@ -31,6 +31,7 @@ use crate::{
         sigil::{self, AccountStateCommitment, Sigil},
     },
     ledger::{FullState, Ledger, StateRoot},
+    poseidon::hash_bytes,
     resource::{
         id::{Address, ID, IDSeed, PrivateKey, PublicKey},
         value::Value,
@@ -65,18 +66,14 @@ impl std::fmt::Display for BalanceError {
 
 impl std::error::Error for BalanceError {}
 
-/// The account-state commitment for a state whose ephemeral key is `privkey`,
-/// blinded by `blind`.
-///
-/// Placeholder binding: a hash of the state's public key and the blind. It does
-/// not yet commit to the *next* ephemeral key (see the account model TODO).
-fn commit_account_state(privkey: &PrivateKey, blind: u128) -> AccountStateCommitment {
-    let pubkey = privkey.derive_pubkey().to_bytes();
+/// The commitment to a *genesis* account state: before the first transition
+/// the state is nothing but its ephemeral key, so the commitment binds that
+/// key, hidden by `blind`.
+fn commit_genesis_state(privkey: &PrivateKey, blind: u128) -> AccountStateCommitment {
     let mut preimage = [0u8; 48];
-    preimage[..32].copy_from_slice(&pubkey);
+    preimage[..32].copy_from_slice(&privkey.derive_pubkey().to_bytes());
     preimage[32..].copy_from_slice(&blind.to_le_bytes());
-    let digest = sha256::Hash::hash(&preimage);
-    AccountStateCommitment(u128::from_le_bytes(digest[..16].try_into().unwrap()))
+    AccountStateCommitment(hash_bytes(&preimage))
 }
 
 pub struct GenesisAccount {
@@ -86,7 +83,7 @@ pub struct GenesisAccount {
 
 impl GenesisAccount {
     pub fn commit(&self, blind: u128) -> AccountStateCommitment {
-        commit_account_state(&self.privkey, blind)
+        commit_genesis_state(&self.privkey, blind)
     }
 
     pub fn from_seed(seed: IDSeed, rng: &mut StdRng) -> Self {
@@ -125,6 +122,31 @@ impl AccountState {
 
     pub fn balance(&self) -> Value {
         self.balance
+    }
+
+    /// Commitment to this account state, hidden by `blind`: a Poseidon hash
+    /// binding every committed field — the owner, the current (post-transition)
+    /// public key, the balance, both coin lists, and the ledger anchor. This is
+    /// the value a [`Sigil`] signs, and the value a state-transition proof will
+    /// eventually open.
+    ///
+    /// The coin lists are count-prefixed so the boundary between them is
+    /// unambiguous; the total input is length-prefixed by the hash itself.
+    pub fn commit(&self, blind: u128) -> AccountStateCommitment {
+        let coins = self.received_coins.len() + self.sent_coins.len();
+        let mut preimage = Vec::with_capacity(32 + 32 + 8 + 16 + 66 + 2 * 4 + coins * 32);
+        preimage.extend_from_slice(&self.owner.to_bytes());
+        preimage.extend_from_slice(&self.public_key.to_bytes());
+        preimage.extend_from_slice(&self.balance.0.to_le_bytes());
+        preimage.extend_from_slice(&blind.to_le_bytes());
+        preimage.extend_from_slice(&self.ledger_state.commitment_bytes());
+        for list in [&self.received_coins, &self.sent_coins] {
+            preimage.extend_from_slice(&(list.len() as u32).to_le_bytes());
+            for id in list.iter() {
+                preimage.extend_from_slice(id);
+            }
+        }
+        AccountStateCommitment(hash_bytes(&preimage))
     }
 
     /// A hash of the account state, used to derive coin identifiers (ZKCoins
@@ -248,7 +270,7 @@ impl Account {
 
     /// Commitment to the current account state, blinded by the account's blind.
     pub fn commit(&self) -> AccountStateCommitment {
-        commit_account_state(&self.privkey, self.blind)
+        self.state.commit(self.blind)
     }
 
     /// Credit `amount` to the balance (bootstrap mint).
@@ -441,6 +463,33 @@ mod tests {
         // ...but not twice.
         assert_eq!(bob.receive(&coin), Err(BalanceError::AlreadyReceived));
         assert_eq!(bob.balance(), Value(4));
+    }
+
+    #[test]
+    fn commitment_binds_the_full_state_and_the_blind() {
+        let alice = account(1, 100);
+        let base = alice.state().commit(100);
+
+        // The blind hides: same state, different blind, different commitment.
+        assert_ne!(base, alice.state().commit(101));
+
+        let mut s = alice.state().clone();
+        s.balance = Value(1);
+        assert_ne!(base, s.commit(100));
+
+        let mut s = alice.state().clone();
+        s.ledger_state.non_inclusion = Some(crate::poseidon::ZERO_DIGEST);
+        assert_ne!(base, s.commit(100));
+
+        // The received/sent boundary is unambiguous: the same coin id lands in
+        // different commitments depending on which list holds it.
+        let mut received = alice.state().clone();
+        received.received_coins.push([9u8; 32]);
+        let mut sent = alice.state().clone();
+        sent.sent_coins.push([9u8; 32]);
+        assert_ne!(base, received.commit(100));
+        assert_ne!(base, sent.commit(100));
+        assert_ne!(received.commit(100), sent.commit(100));
     }
 
     #[test]

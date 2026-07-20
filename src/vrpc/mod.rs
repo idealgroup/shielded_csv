@@ -1,6 +1,6 @@
 //! The vRPC (verifiable RPC): a read-only service that serves clients real,
 //! self-verifying non-inclusion proofs over a *configurable* window of DA
-//! blocks, plus a validator-signed [`StateRoot`] they can trust out-of-band.
+//! blocks, plus a validator-signed [`StateRoot`](crate::ledger::StateRoot) they can trust out-of-band.
 //!
 //! A wallet building a transaction must show its nullifier has not already been
 //! spent — a non-inclusion proof against the ledger's sliding SMT window. The
@@ -206,7 +206,7 @@ mod tests {
         bytes[..16].copy_from_slice(&i.to_le_bytes());
         let seed = IDSeed(bytes);
         seed.derive_privkey()
-            .sign_account_state(&AccountStateCommitment(i))
+            .sign_account_state(&AccountStateCommitment::dummy(i))
     }
 
     fn validator_key() -> ValidatorKey {

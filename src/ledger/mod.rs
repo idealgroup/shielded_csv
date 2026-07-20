@@ -97,21 +97,25 @@ impl StateRoot {
         }
     }
 
-    /// The BIP340 message a validator signs to attest this root: a 32-byte
-    /// SHA-256 digest over both accumulator roots, each length-tagged so an
-    /// absent (`None`) root is distinct from a present all-zero one.
-    pub fn signing_message(&self) -> Message {
-        let mut preimage = Vec::with_capacity(2 * 33);
-        for root in [self.inclusion, self.non_inclusion] {
-            match root {
-                Some(digest) => {
-                    preimage.push(1);
-                    preimage.extend_from_slice(&digest);
-                }
-                None => preimage.extend_from_slice(&[0u8; 33]),
+    /// Deterministic 66-byte encoding of both accumulator roots, each tagged
+    /// so an absent (`None`) root is distinct from a present all-zero one.
+    /// Used as the preimage of validator attestations and inside account-state
+    /// commitments.
+    pub fn commitment_bytes(&self) -> [u8; 66] {
+        let mut bytes = [0u8; 66];
+        for (slot, root) in [self.inclusion, self.non_inclusion].into_iter().enumerate() {
+            if let Some(digest) = root {
+                bytes[slot * 33] = 1;
+                bytes[slot * 33 + 1..(slot + 1) * 33].copy_from_slice(&digest);
             }
         }
-        Message::from_digest(sha256::Hash::hash(&preimage).to_byte_array())
+        bytes
+    }
+
+    /// The BIP340 message a validator signs to attest this root: a 32-byte
+    /// SHA-256 digest over [`Self::commitment_bytes`].
+    pub fn signing_message(&self) -> Message {
+        Message::from_digest(sha256::Hash::hash(&self.commitment_bytes()).to_byte_array())
     }
 }
 
@@ -627,7 +631,7 @@ mod tests {
         bytes[..16].copy_from_slice(&i.to_le_bytes());
         let seed = IDSeed(bytes);
         seed.derive_privkey()
-            .sign_account_state(&AccountStateCommitment(i))
+            .sign_account_state(&AccountStateCommitment::dummy(i))
     }
 
     fn bundle(indices: &[u128]) -> Vec<u8> {
