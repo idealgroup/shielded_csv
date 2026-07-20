@@ -6,7 +6,6 @@
 //! placeholders for the eventual client-side circuit.
 
 use bitcoin::hashes::{Hash, sha256};
-use rand::{RngExt, rngs::StdRng};
 
 use crate::{
     claim::Claim,
@@ -38,16 +37,6 @@ pub struct Coin {
 impl Coin {
     pub fn recipient(&self) -> Address {
         self.recipient
-    }
-}
-
-/// A random serial-number placeholder retained for the [`Claim`] scaffolding.
-#[derive(Debug, PartialEq, Clone, Copy)]
-pub struct SerialNumber(u128);
-
-impl SerialNumber {
-    pub fn random(rng: &mut StdRng) -> Self {
-        Self(rng.random())
     }
 }
 

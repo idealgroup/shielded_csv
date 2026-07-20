@@ -108,22 +108,22 @@ impl State for Ledger<FullState> {
 mod tests {
     use super::*;
     use crate::claim::sigil::AccountStateCommitment;
-    use crate::ledger::{LedgerConfig, Mode};
+    use crate::ledger::LedgerConfig;
     use crate::resource::id::IDSeed;
 
     fn signed_sigil(i: u128) -> (Sigil, Signature) {
         let mut bytes = [0u8; 32];
         bytes[..16].copy_from_slice(&i.to_le_bytes());
         let seed = IDSeed(bytes);
-        seed.derive_privkey()
-            .sign_account_state(seed, &AccountStateCommitment(i))
+        let sigil = seed
+            .derive_privkey()
+            .sign_account_state(&AccountStateCommitment(i));
+        let sig = sigil.sig;
+        (sigil, sig)
     }
 
     fn ledger() -> Ledger<FullState> {
-        Ledger::new(LedgerConfig {
-            mode: Mode::Full,
-            window_blocks: 8,
-        })
+        Ledger::new(LedgerConfig { window_blocks: 8 })
     }
 
     #[test]

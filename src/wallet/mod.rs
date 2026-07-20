@@ -133,9 +133,9 @@ impl Wallet {
     ) -> Result<(Coin, Transaction), BalanceError> {
         let coin = self.state.send(recipient, amount)?;
         // Sign the new account state with the current ephemeral key.
-        let (sigil, _) = self
+        let sigil = self
             .ephemeral_privkey()
-            .sign_account_state(IDSeed(self.seed), &self.commitment());
+            .sign_account_state(&self.commitment());
         let tx = Transaction::new(sigil, TxProof);
         // Rotate to the next ephemeral key.
         self.index += 1;

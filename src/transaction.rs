@@ -77,9 +77,9 @@ mod tests {
         let mut bytes = [0u8; 32];
         bytes[..16].copy_from_slice(&secret.to_le_bytes());
         let seed = IDSeed(bytes);
-        let (sigil, _) = seed
+        let sigil = seed
             .derive_privkey()
-            .sign_account_state(seed, &AccountStateCommitment(secret));
+            .sign_account_state(&AccountStateCommitment(secret));
         Transaction::new(sigil, TxProof)
     }
 

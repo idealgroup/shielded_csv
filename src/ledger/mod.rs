@@ -1,19 +1,16 @@
-//! The full node core: consumes DA blocks, validates sigils, and
-//! maintains the consensus accumulators.
+//! The ledger: consumes DA blocks, validates sigils, and maintains the
+//! consensus accumulators. A *full node* is a service that runs one of these.
 //!
-//! The node is generic over its [`LedgerState`], so the accumulators it
+//! [`Ledger`] is generic over its [`LedgerState`], so the accumulators it
 //! maintains are picked at the type level and unsupported queries are
 //! compile errors, mirroring the capability split of the accumulator traits:
 //!
-//! - [`InclusionOnly`]: MMR over the full nullifier history (archival-ish).
+//! - [`InclusionOnly`]: MMR over the full nullifier history (archival).
 //!   Cannot enforce the uniqueness rule — it has no non-inclusion window.
 //! - [`NonInclusionOnly`]: SMT over the nullifiers of the last
 //!   [`LedgerConfig::window_blocks`] nullifier-bearing DA blocks; serves
-//!   non-inclusion proofs and enforces uniqueness.
-//! - [`FullState`]: both — what the doc calls a full node / validator.
-//!
-//! For binaries that pick the shape at runtime (e.g. from a config file),
-//! [`AnyLedger::from_config`] wraps the three instantiations in an enum.
+//!   non-inclusion proofs and enforces uniqueness (the pruned / vRPC shape).
+//! - [`FullState`]: both — a full node / validator.
 //!
 //! # Consensus rules applied per block
 //!
@@ -52,24 +49,15 @@ use crate::ledger::mmr::{MmrAccumulator, MmrInclusionProof};
 use crate::ledger::smt::{SmtAccumulator, SmtNonInclusionProof, key_of};
 use crate::poseidon::Digest;
 
-/// Which accumulators a runtime-configured full node maintains.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    /// MMR only: inclusion proofs over the full history.
-    InclusionOnly,
-    /// SMT only: non-inclusion proofs over the recent window.
-    NonInclusionOnly,
-    /// MMR + SMT: full node / validator.
-    Full,
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct LedgerConfig {
-    pub mode: Mode,
     /// The uniqueness window `B`: nullifiers must be unique among the last
     /// `window_blocks` DA blocks that contributed at least one accepted
     /// nullifier. Blocks without accepted nullifiers do not occupy a
     /// window slot.
+    ///
+    /// Which accumulators the ledger maintains (inclusion, non-inclusion, or
+    /// both) is chosen at the type level by its [`LedgerState`] parameter.
     pub window_blocks: u32,
 }
 
@@ -549,44 +537,6 @@ impl Ledger<FullState> {
     }
 }
 
-/// Runtime-selected full node shape, for binaries driven by a config file.
-/// Library code should prefer the typed [`Ledger`] instantiations.
-pub enum AnyLedger {
-    Inclusion(Ledger<InclusionOnly>),
-    NonInclusion(Ledger<NonInclusionOnly>),
-    Full(Ledger<FullState>),
-}
-
-impl AnyLedger {
-    pub fn from_config(config: LedgerConfig) -> Self {
-        match config.mode {
-            Mode::InclusionOnly => Self::Inclusion(Ledger::new(config)),
-            Mode::NonInclusionOnly => Self::NonInclusion(Ledger::new(config)),
-            Mode::Full => Self::Full(Ledger::new(config)),
-        }
-    }
-
-    pub fn ingest_block(
-        &mut self,
-        height: u32,
-        payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
-    ) -> BlockOutcome {
-        match self {
-            Self::Inclusion(v) => v.ingest_block(height, payloads),
-            Self::NonInclusion(v) => v.ingest_block(height, payloads),
-            Self::Full(v) => v.ingest_block(height, payloads),
-        }
-    }
-
-    pub fn root(&self) -> StateRoot {
-        match self {
-            Self::Inclusion(v) => v.root(),
-            Self::NonInclusion(v) => v.root(),
-            Self::Full(v) => v.root(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,10 +549,8 @@ mod tests {
         let mut bytes = [0u8; 32];
         bytes[..16].copy_from_slice(&i.to_le_bytes());
         let seed = IDSeed(bytes);
-        let (sigil, _) = seed
-            .derive_privkey()
-            .sign_account_state(seed, &AccountStateCommitment(i));
-        sigil
+        seed.derive_privkey()
+            .sign_account_state(&AccountStateCommitment(i))
     }
 
     fn bundle(indices: &[u128]) -> Vec<u8> {
@@ -610,10 +558,7 @@ mod tests {
     }
 
     fn full_state_node(window_blocks: u32) -> Ledger<FullState> {
-        Ledger::new(LedgerConfig {
-            mode: Mode::Full,
-            window_blocks,
-        })
+        Ledger::new(LedgerConfig { window_blocks })
     }
 
     #[test]
@@ -732,10 +677,7 @@ mod tests {
 
     #[test]
     fn inclusion_only_node_has_no_window() {
-        let mut node: Ledger<InclusionOnly> = Ledger::new(LedgerConfig {
-            mode: Mode::InclusionOnly,
-            window_blocks: 2,
-        });
+        let mut node: Ledger<InclusionOnly> = Ledger::new(LedgerConfig { window_blocks: 2 });
         node.ingest_block(1, [bundle(&[1])]);
         // No non-inclusion window → the repeat is accepted; history is
         // append-only.
@@ -746,28 +688,10 @@ mod tests {
     }
 
     #[test]
-    fn any_ledger_dispatches_by_config() {
-        let mut node = AnyLedger::from_config(LedgerConfig {
-            mode: Mode::NonInclusionOnly,
-            window_blocks: 2,
-        });
-        let outcome = node.ingest_block(1, [bundle(&[1])]);
-        assert_eq!(outcome.accepted, 1);
-        assert!(matches!(node, AnyLedger::NonInclusion(_)));
-
-        let root = node.root();
-        assert!(root.inclusion.is_none());
-        assert!(root.non_inclusion.is_some());
-    }
-
-    #[test]
     fn disk_node_reloads_state_and_cursor_on_reopen() {
         let dir = std::env::temp_dir().join("scsv_fullnode_persist_test");
         let _ = std::fs::remove_dir_all(&dir);
-        let config = LedgerConfig {
-            mode: Mode::Full,
-            window_blocks: 4,
-        };
+        let config = LedgerConfig { window_blocks: 4 };
 
         let (root, cursor) = {
             let mut node = Ledger::<FullState>::open(config, dir.clone()).unwrap();
@@ -795,10 +719,7 @@ mod tests {
     fn open_discards_un_checkpointed_mmr_appends() {
         let dir = std::env::temp_dir().join("scsv_ledger_crash_test");
         let _ = std::fs::remove_dir_all(&dir);
-        let config = LedgerConfig {
-            mode: Mode::Full,
-            window_blocks: 8,
-        };
+        let config = LedgerConfig { window_blocks: 8 };
 
         // Commit block 1 (checkpointed).
         let root_after_1 = {

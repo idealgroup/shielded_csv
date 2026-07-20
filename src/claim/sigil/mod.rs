@@ -11,7 +11,7 @@ use crate::{
         smt::{SmtAccumulator, SmtNonInclusionProof, key_of},
     },
     poseidon::Digest,
-    resource::id::{ID, IDSeed, PrivateKey, PublicKey},
+    resource::id::{ID, PrivateKey, PublicKey},
 };
 
 #[derive(Debug, PartialEq, Clone, Copy, Serialize, Deserialize)]
@@ -122,21 +122,16 @@ impl NonInclusionProof {
 }
 
 impl PrivateKey {
-    pub fn sign_account_state(
-        &self,
-        id: IDSeed,
-        account_state_commitment: &AccountStateCommitment,
-    ) -> (Sigil, Signature) {
+    /// Sign an account-state commitment, producing the [`Sigil`] that carries
+    /// the nullifier (this key's x-only pubkey), the commitment, and the
+    /// Schnorr signature over it.
+    pub fn sign_account_state(&self, account_state_commitment: &AccountStateCommitment) -> Sigil {
         let message = signing_message(account_state_commitment);
         let sig = Signature(SECP256K1.sign_schnorr_no_aux_rand(&message, &self.keypair()));
-
-        (
-            Sigil {
-                pubkey: self.derive_pubkey(),
-                msg: *account_state_commitment,
-                sig,
-            },
+        Sigil {
+            pubkey: self.derive_pubkey(),
+            msg: *account_state_commitment,
             sig,
-        )
+        }
     }
 }

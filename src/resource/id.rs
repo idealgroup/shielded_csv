@@ -47,11 +47,6 @@ impl IDSeed {
 pub struct PrivateKey(pub SecretKey);
 
 impl PrivateKey {
-    /// The account's genesis private key from its seed.
-    pub fn from_seed(seed: IDSeed) -> Self {
-        seed.derive_privkey()
-    }
-
     /// The BIP32 child private key at `index` of `master` — the key rotation
     /// used to advance the account state (see [`crate::wallet`]).
     pub fn derive(master: &Xpriv, index: u32) -> Self {

@@ -29,7 +29,7 @@ use std::path::PathBuf;
 
 use crate::claim::sigil::{Sigil, encode_bundle};
 use crate::da::NullifierDa;
-use crate::ledger::{BlockOutcome, Cursor, FullState, Ledger, LedgerConfig, LedgerState, Mode};
+use crate::ledger::{BlockOutcome, Cursor, FullState, Ledger, LedgerConfig, LedgerState};
 
 pub mod server;
 
@@ -94,7 +94,6 @@ impl<D: NullifierDa> Publisher<D> {
 
     fn validator_config(config: PublisherConfig) -> LedgerConfig {
         LedgerConfig {
-            mode: Mode::Full,
             window_blocks: config.window_blocks,
         }
     }
@@ -268,10 +267,8 @@ mod tests {
         let mut bytes = [0u8; 32];
         bytes[..16].copy_from_slice(&i.to_le_bytes());
         let seed = IDSeed(bytes);
-        let (sigil, _) = seed
-            .derive_privkey()
-            .sign_account_state(seed, &AccountStateCommitment(i));
-        sigil
+        seed.derive_privkey()
+            .sign_account_state(&AccountStateCommitment(i))
     }
 
     fn publisher(max_bundle_size: usize) -> Publisher<MockDa> {
