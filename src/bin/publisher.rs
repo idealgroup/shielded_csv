@@ -41,6 +41,10 @@ struct Opts {
     /// Seconds between publish (flush) attempts.
     #[arg(long, default_value_t = 2)]
     interval: u64,
+    /// Directory to persist validator state in; enables restart/resume. If
+    /// unset, the validator runs in memory and loses state on exit.
+    #[arg(long)]
+    data_dir: Option<std::path::PathBuf>,
     /// Funded secret key (hex) — required for `--da mutinynet`.
     #[arg(long)]
     secret: Option<String>,
@@ -93,7 +97,13 @@ where
 async fn run_memory(opts: Opts, config: PublisherConfig) -> anyhow::Result<()> {
     let da = MemoryDa::default();
     let scan_da = da.clone();
-    let publisher: SharedPublisher<MemoryDa> = Arc::new(Mutex::new(Publisher::new(da, config)));
+    let publisher = match &opts.data_dir {
+        Some(dir) => Publisher::open(da, config, dir.clone()).context("opening validator state")?,
+        None => Publisher::new(da, config),
+    };
+    // Resume from the persisted cursor, else from the start of the log.
+    let resume = publisher.cursor().map_or(0, |c| c.height + 1);
+    let publisher: SharedPublisher<MemoryDa> = Arc::new(Mutex::new(publisher));
 
     spawn_flush_loop(publisher.clone(), opts.interval);
 
@@ -101,7 +111,7 @@ async fn run_memory(opts: Opts, config: PublisherConfig) -> anyhow::Result<()> {
     {
         let publisher = publisher.clone();
         tokio::spawn(async move {
-            let mut scanner = scan_da.scanner(0);
+            let mut scanner = scan_da.scanner(resume);
             loop {
                 let block = match scanner.next_block().await {
                     Ok(block) => block,
@@ -110,10 +120,18 @@ async fn run_memory(opts: Opts, config: PublisherConfig) -> anyhow::Result<()> {
                         break;
                     }
                 };
-                let outcome = publisher
-                    .lock()
-                    .await
-                    .ingest_block(block.height, block.payloads);
+                // The in-memory DA has no real block hash.
+                let outcome = match publisher.lock().await.commit_block(
+                    block.height,
+                    [0u8; 32],
+                    block.payloads,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(e) => {
+                        eprintln!("commit error: {e:?}");
+                        break;
+                    }
+                };
                 println!(
                     "block {}: accepted {}, rejected {}",
                     block.height, outcome.accepted, outcome.rejected
@@ -131,6 +149,7 @@ async fn run_memory(opts: Opts, config: PublisherConfig) -> anyhow::Result<()> {
 async fn run_mutinynet(opts: Opts, config: PublisherConfig) -> anyhow::Result<()> {
     use std::str::FromStr;
 
+    use bitcoin::hashes::Hash;
     use secp256k1::SecretKey;
     use shielded_csv::da::mutinynet::MutinynetDa;
     use shielded_csv::da::network::BitcoinNetwork;
@@ -151,15 +170,20 @@ async fn run_mutinynet(opts: Opts, config: PublisherConfig) -> anyhow::Result<()
     )?));
 
     let start_tip = da.backend().tip_height().await?;
-    let publisher: SharedPublisher<&'static MutinynetDa> =
-        Arc::new(Mutex::new(Publisher::new(da, config)));
+    let publisher = match &opts.data_dir {
+        Some(dir) => Publisher::open(da, config, dir.clone()).context("opening validator state")?,
+        None => Publisher::new(da, config),
+    };
+    // Resume from the persisted cursor, else from the current tip.
+    let resume = publisher.cursor().map_or(start_tip + 1, |c| c.height + 1);
+    let publisher: SharedPublisher<&'static MutinynetDa> = Arc::new(Mutex::new(publisher));
 
     spawn_flush_loop(publisher.clone(), opts.interval);
 
     {
         let publisher = publisher.clone();
         tokio::spawn(async move {
-            let mut scanner = da.scanner(start_tip + 1);
+            let mut scanner = da.scanner(resume);
             loop {
                 let block = match scanner.next_block().await {
                     Ok(block) => block,
@@ -170,7 +194,17 @@ async fn run_mutinynet(opts: Opts, config: PublisherConfig) -> anyhow::Result<()
                 };
                 let payloads: Vec<Vec<u8>> =
                     block.publications.iter().map(|p| p.data.clone()).collect();
-                let outcome = publisher.lock().await.ingest_block(block.height, payloads);
+                let outcome = match publisher.lock().await.commit_block(
+                    block.height,
+                    block.hash.to_byte_array(),
+                    payloads,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(e) => {
+                        eprintln!("commit error: {e:?}");
+                        break;
+                    }
+                };
                 println!(
                     "block {}: accepted {}, rejected {}",
                     block.height, outcome.accepted, outcome.rejected

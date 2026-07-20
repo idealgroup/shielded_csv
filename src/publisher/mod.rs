@@ -24,9 +24,14 @@
 //!
 //! Preconfirmations and fee-proof aggregation are future work.
 
+use std::io;
+use std::path::PathBuf;
+
 use crate::claim::sigil::{Sigil, encode_bundle};
 use crate::da::NullifierDa;
-use crate::full_node::{BlockOutcome, FullNode, FullNodeConfig, FullState, LedgerState, Mode};
+use crate::full_node::{
+    BlockOutcome, Cursor, FullNode, FullNodeConfig, FullState, LedgerState, Mode,
+};
 
 pub mod server;
 
@@ -70,11 +75,36 @@ impl<D: NullifierDa> Publisher<D> {
             config,
             da,
             queue: Vec::new(),
-            validator: FullNode::new(FullNodeConfig {
-                mode: Mode::Full,
-                window_blocks: config.window_blocks,
-            }),
+            validator: FullNode::new(Self::validator_config(config)),
         }
+    }
+
+    /// A publisher whose validator persists to (and reloads from) `dir`, so it
+    /// resumes with its accumulators, window, and scan cursor after a restart.
+    pub fn open(da: D, config: PublisherConfig, dir: PathBuf) -> io::Result<Self> {
+        assert!(
+            config.max_bundle_size > 0,
+            "bundles must hold at least one sigil"
+        );
+        Ok(Self {
+            config,
+            da,
+            queue: Vec::new(),
+            validator: FullNode::open(Self::validator_config(config), dir)?,
+        })
+    }
+
+    fn validator_config(config: PublisherConfig) -> FullNodeConfig {
+        FullNodeConfig {
+            mode: Mode::Full,
+            window_blocks: config.window_blocks,
+        }
+    }
+
+    /// The validator's resume cursor (last ingested block), or `None` if it has
+    /// ingested nothing yet.
+    pub fn cursor(&self) -> Option<Cursor> {
+        self.validator.cursor()
     }
 
     pub fn config(&self) -> &PublisherConfig {
@@ -124,17 +154,38 @@ impl<D: NullifierDa> Publisher<D> {
     }
 
     /// Feed a scanned DA block to the internal validator and prune queued
-    /// sigils whose nullifier is now spent on-chain.
+    /// sigils whose nullifier is now spent on-chain. Pure in-memory core; use
+    /// [`Publisher::commit_block`] to also persist a disk-backed validator.
     pub fn ingest_block(
         &mut self,
         height: u32,
         payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> BlockOutcome {
         let outcome = self.validator.ingest_block(height, payloads);
+        self.prune_queue();
+        outcome
+    }
+
+    /// Like [`Publisher::ingest_block`], but records the block hash and
+    /// checkpoints the validator to disk (a no-op for an in-memory validator).
+    /// Services driving a scan loop should use this.
+    pub fn commit_block(
+        &mut self,
+        height: u32,
+        block_hash: [u8; 32],
+        payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
+    ) -> io::Result<BlockOutcome> {
+        let outcome = self.validator.commit_block(height, block_hash, payloads)?;
+        self.prune_queue();
+        Ok(outcome)
+    }
+
+    /// Drop queued sigils whose nullifier is now spent within the validator's
+    /// window (e.g. landed on-chain by our own flush or another publisher).
+    fn prune_queue(&mut self) {
         let validator = &self.validator;
         self.queue
             .retain(|sigil| !validator.state().is_spent(&sigil.nullifier()));
-        outcome
     }
 }
 
