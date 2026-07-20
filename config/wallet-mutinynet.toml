@@ -1,0 +1,12 @@
+# Wallet talking to the local Mutinynet demo services (start them with the
+# other configs in this directory first).
+#   cargo run --bin wallet -- --config config/wallet-mutinynet.toml <command>
+# CLI flags override anything set here.
+
+publisher = "http://127.0.0.1:8080"
+vrpc = "http://127.0.0.1:8090"
+# Full-history fallback for receive/confirm once a spend leaves B'.
+archive = "http://127.0.0.1:8100"
+# The demo validator's pubkey (printed by the vrpc binary on startup).
+validator = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
+keyfile = ".data/wallet.bin"

@@ -26,21 +26,26 @@ use shielded_csv::publisher::{Publisher, PublisherConfig};
 #[derive(Parser, Debug)]
 #[command(name = "publisher", about = "Run the shielded_csv publisher service")]
 struct Opts {
-    /// Address to bind the REST API on.
-    #[arg(long, default_value = "127.0.0.1:8080")]
-    addr: String,
+    /// TOML config file providing defaults for the flags below (same names).
+    /// CLI flags win over the file; `publisher.toml` in the current directory
+    /// is used when present and `--config` is not given.
+    #[arg(long)]
+    config: Option<std::path::PathBuf>,
+    /// Address to bind the REST API on [default: 127.0.0.1:8080].
+    #[arg(long)]
+    addr: Option<String>,
     /// DA backend: `memory` (offline, default) or `mutinynet`.
-    #[arg(long, default_value = "memory")]
-    da: String,
-    /// Uniqueness window `B`, in nullifier-bearing blocks.
-    #[arg(long, default_value_t = 8)]
-    window: u32,
-    /// Maximum sigils per published bundle.
-    #[arg(long, default_value_t = 4)]
-    bundle: usize,
-    /// Seconds between publish (flush) attempts.
-    #[arg(long, default_value_t = 2)]
-    interval: u64,
+    #[arg(long)]
+    da: Option<String>,
+    /// Uniqueness window `B`, in nullifier-bearing blocks [default: 8].
+    #[arg(long)]
+    window: Option<u32>,
+    /// Maximum sigils per published bundle [default: 4].
+    #[arg(long)]
+    bundle: Option<usize>,
+    /// Seconds between publish (flush) attempts [default: 2].
+    #[arg(long)]
+    interval: Option<u64>,
     /// Directory to persist validator state in; enables restart/resume. If
     /// unset, the validator runs in memory and loses state on exit.
     #[arg(long)]
@@ -49,12 +54,55 @@ struct Opts {
     #[arg(long)]
     secret: Option<String>,
     /// txid marker prefix (hex) for nSequence mining; empty disables it.
-    #[arg(long, default_value = "")]
-    marker: String,
+    #[arg(long)]
+    marker: Option<String>,
     /// Validator x-only pubkey (hex, 32 bytes). When set, every submission
     /// must carry a vRPC non-inclusion proof signed by this validator.
     #[arg(long)]
     validator: Option<String>,
+}
+
+/// The `--config` file: every field optional, same names as the CLI flags.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    addr: Option<String>,
+    da: Option<String>,
+    window: Option<u32>,
+    bundle: Option<usize>,
+    interval: Option<u64>,
+    data_dir: Option<std::path::PathBuf>,
+    secret: Option<String>,
+    marker: Option<String>,
+    validator: Option<String>,
+}
+
+/// Flags with the file config and built-in defaults folded in.
+struct Settings {
+    addr: String,
+    da: String,
+    interval: u64,
+    data_dir: Option<std::path::PathBuf>,
+    secret: Option<String>,
+    marker: String,
+}
+
+/// Load `--config` (or `publisher.toml` in the current directory, if
+/// present). Unknown keys are errors, so typos don't silently fall back to
+/// defaults.
+fn load_file_config(explicit: Option<&std::path::Path>) -> anyhow::Result<FileConfig> {
+    let path = match explicit {
+        Some(path) => Some(path.to_path_buf()),
+        None => std::path::Path::new("publisher.toml")
+            .exists()
+            .then(|| std::path::PathBuf::from("publisher.toml")),
+    };
+    let Some(path) = path else {
+        return Ok(FileConfig::default());
+    };
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading config {}", path.display()))?;
+    toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))
 }
 
 #[tokio::main]
@@ -62,21 +110,35 @@ async fn main() -> anyhow::Result<()> {
     use std::str::FromStr;
 
     let opts = Opts::parse();
+    // Precedence: CLI flag > config file > built-in default.
+    let file = load_file_config(opts.config.as_deref())?;
     let trusted_validator = opts
         .validator
+        .or(file.validator)
         .as_deref()
         .map(secp256k1::XOnlyPublicKey::from_str)
         .transpose()
         .context("parsing --validator as a 32-byte hex x-only pubkey")?;
     let config = PublisherConfig {
-        max_bundle_size: opts.bundle,
-        window_blocks: opts.window,
+        max_bundle_size: opts.bundle.or(file.bundle).unwrap_or(4),
+        window_blocks: opts.window.or(file.window).unwrap_or(8),
         trusted_validator,
     };
+    let settings = Settings {
+        addr: opts
+            .addr
+            .or(file.addr)
+            .unwrap_or_else(|| "127.0.0.1:8080".into()),
+        da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
+        interval: opts.interval.or(file.interval).unwrap_or(2),
+        data_dir: opts.data_dir.or(file.data_dir),
+        secret: opts.secret.or(file.secret),
+        marker: opts.marker.or(file.marker).unwrap_or_default(),
+    };
 
-    match opts.da.as_str() {
-        "memory" => run_memory(opts, config).await,
-        "mutinynet" => run_mutinynet(opts, config).await,
+    match settings.da.as_str() {
+        "memory" => run_memory(settings, config).await,
+        "mutinynet" => run_mutinynet(settings, config).await,
         other => anyhow::bail!("unknown --da `{other}`, expected `memory` or `mutinynet`"),
     }
 }
@@ -120,7 +182,7 @@ where
     });
 }
 
-async fn run_memory(opts: Opts, config: PublisherConfig) -> anyhow::Result<()> {
+async fn run_memory(opts: Settings, config: PublisherConfig) -> anyhow::Result<()> {
     let da = MemoryDa::default();
     let scan_da = da.clone();
     let flush_da = da.clone();
@@ -179,7 +241,7 @@ async fn run_memory(opts: Opts, config: PublisherConfig) -> anyhow::Result<()> {
         .context("serving the publisher API")
 }
 
-async fn run_mutinynet(opts: Opts, config: PublisherConfig) -> anyhow::Result<()> {
+async fn run_mutinynet(opts: Settings, config: PublisherConfig) -> anyhow::Result<()> {
     use std::str::FromStr;
 
     use bitcoin::hashes::Hash;
@@ -274,4 +336,24 @@ async fn run_mutinynet(opts: Opts, config: PublisherConfig) -> anyhow::Result<()
     server::serve(publisher, &opts.addr)
         .await
         .context("serving the publisher API")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shipped_example_config_parses() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("config/publisher-mutinynet.toml");
+        let file = load_file_config(Some(&path)).unwrap();
+        assert_eq!(file.da.as_deref(), Some("mutinynet"));
+        assert!(file.secret.is_some());
+        assert!(file.validator.is_some());
+    }
+
+    #[test]
+    fn unknown_config_keys_are_rejected() {
+        assert!(toml::from_str::<FileConfig>("windw = 4").is_err());
+    }
 }

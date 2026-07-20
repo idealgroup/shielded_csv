@@ -1,0 +1,11 @@
+# Archival node on Mutinynet: full nullifier history, never-expiring
+# inclusion proofs.
+#   cargo run --bin archive -- --config config/archive-mutinynet.toml
+# CLI flags override anything set here.
+
+da = "mutinynet"
+addr = "127.0.0.1:8100"
+# Keeps the MMR on disk (an archive's history outgrows RAM by design).
+data_dir = ".data/archive"
+# Scanner construction needs a key; reuses the shared TEST-ONLY key.
+secret = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"

@@ -34,9 +34,14 @@ use shielded_csv::wallet::{CoinCode, PublisherClient, Wallet};
 #[derive(Parser, Debug)]
 #[command(name = "wallet", about = "A CLI wallet for the shielded_csv protocol")]
 struct Cli {
-    /// Publisher REST endpoint.
-    #[arg(long, default_value = "http://127.0.0.1:8080")]
-    publisher: String,
+    /// TOML config file providing defaults for the flags below (same names).
+    /// CLI flags win over the file; `wallet.toml` in the current directory is
+    /// used when neither `--config` nor a flag is given.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Publisher REST endpoint [default: http://127.0.0.1:8080].
+    #[arg(long)]
+    publisher: Option<String>,
     /// vRPC REST endpoint. When set (with `--validator`), `send` fetches and
     /// attaches a non-inclusion proof for the spent nullifier.
     #[arg(long)]
@@ -49,11 +54,39 @@ struct Cli {
     /// window: the archive proves inclusion over the full history.
     #[arg(long)]
     archive: Option<String>,
-    /// Path to the wallet keyfile.
-    #[arg(long, default_value = ".data/wallet.bin")]
-    keyfile: PathBuf,
+    /// Path to the wallet keyfile [default: .data/wallet.bin].
+    #[arg(long)]
+    keyfile: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
+}
+
+/// The `--config` file: every field optional, same names as the CLI flags.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    publisher: Option<String>,
+    vrpc: Option<String>,
+    validator: Option<String>,
+    archive: Option<String>,
+    keyfile: Option<PathBuf>,
+}
+
+/// Load `--config` (or `wallet.toml` in the current directory, if present).
+/// Unknown keys are errors, so typos don't silently fall back to defaults.
+fn load_file_config(explicit: Option<&Path>) -> anyhow::Result<FileConfig> {
+    let path = match explicit {
+        Some(path) => Some(path.to_path_buf()),
+        None => Path::new("wallet.toml")
+            .exists()
+            .then(|| PathBuf::from("wallet.toml")),
+    };
+    let Some(path) = path else {
+        return Ok(FileConfig::default());
+    };
+    let text =
+        fs::read_to_string(&path).with_context(|| format!("reading config {}", path.display()))?;
+    toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))
 }
 
 #[derive(Subcommand, Debug)]
@@ -106,6 +139,7 @@ enum Commands {
 
 fn main() -> anyhow::Result<()> {
     let Cli {
+        config,
         publisher,
         vrpc,
         validator,
@@ -113,6 +147,17 @@ fn main() -> anyhow::Result<()> {
         keyfile,
         command,
     } = Cli::parse();
+    // Precedence: CLI flag > config file > built-in default.
+    let file = load_file_config(config.as_deref())?;
+    let publisher = publisher
+        .or(file.publisher)
+        .unwrap_or_else(|| "http://127.0.0.1:8080".into());
+    let vrpc = vrpc.or(file.vrpc);
+    let validator = validator.or(file.validator);
+    let archive = archive.or(file.archive);
+    let keyfile = keyfile
+        .or(file.keyfile)
+        .unwrap_or_else(|| PathBuf::from(".data/wallet.bin"));
     match command {
         Commands::Init => init(&keyfile),
         Commands::Address => address(&keyfile),
@@ -469,4 +514,25 @@ fn write_keyfile(keyfile: &Path, contents: &[u8]) -> anyhow::Result<()> {
         fs::write(keyfile, contents).context("writing keyfile")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shipped_example_config_parses() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/wallet-mutinynet.toml");
+        let file = load_file_config(Some(&path)).unwrap();
+        assert!(file.publisher.is_some());
+        assert!(file.vrpc.is_some());
+        assert!(file.archive.is_some());
+        assert!(file.validator.is_some());
+    }
+
+    #[test]
+    fn unknown_config_keys_are_rejected() {
+        assert!(toml::from_str::<FileConfig>("keyfle = \"x\"").is_err());
+    }
 }

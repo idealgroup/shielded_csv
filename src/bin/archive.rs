@@ -32,12 +32,17 @@ use shielded_csv::ledger::ValidatorKey;
 #[derive(Parser, Debug)]
 #[command(name = "archive", about = "Run the shielded_csv archival-node service")]
 struct Opts {
-    /// Address to bind the REST API on.
-    #[arg(long, default_value = "127.0.0.1:8100")]
-    addr: String,
+    /// TOML config file providing defaults for the flags below (same names).
+    /// CLI flags win over the file; `archive.toml` in the current directory
+    /// is used when present and `--config` is not given.
+    #[arg(long)]
+    config: Option<std::path::PathBuf>,
+    /// Address to bind the REST API on [default: 127.0.0.1:8100].
+    #[arg(long)]
+    addr: Option<String>,
     /// DA backend: `memory` (offline, default) or `mutinynet`.
-    #[arg(long, default_value = "memory")]
-    da: String,
+    #[arg(long)]
+    da: Option<String>,
     /// The validator's signing key (hex, 32 bytes) for attesting roots. If
     /// unset, a fixed demo key is used and its pubkey is printed on startup.
     #[arg(long)]
@@ -50,22 +55,72 @@ struct Opts {
     #[arg(long)]
     secret: Option<String>,
     /// txid marker prefix (hex) used by the publisher; empty disables it.
-    #[arg(long, default_value = "")]
+    #[arg(long)]
+    marker: Option<String>,
+}
+
+/// The `--config` file: every field optional, same names as the CLI flags.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    addr: Option<String>,
+    da: Option<String>,
+    validator_secret: Option<String>,
+    data_dir: Option<std::path::PathBuf>,
+    secret: Option<String>,
+    marker: Option<String>,
+}
+
+/// Flags with the file config and built-in defaults folded in.
+struct Settings {
+    addr: String,
+    da: String,
+    data_dir: Option<std::path::PathBuf>,
+    secret: Option<String>,
     marker: String,
+}
+
+/// Load `--config` (or `archive.toml` in the current directory, if present).
+/// Unknown keys are errors, so typos don't silently fall back to defaults.
+fn load_file_config(explicit: Option<&std::path::Path>) -> anyhow::Result<FileConfig> {
+    let path = match explicit {
+        Some(path) => Some(path.to_path_buf()),
+        None => std::path::Path::new("archive.toml")
+            .exists()
+            .then(|| std::path::PathBuf::from("archive.toml")),
+    };
+    let Some(path) = path else {
+        return Ok(FileConfig::default());
+    };
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading config {}", path.display()))?;
+    toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let opts = Opts::parse();
-    let validator = validator_key(opts.validator_secret.as_deref())?;
+    // Precedence: CLI flag > config file > built-in default.
+    let file = load_file_config(opts.config.as_deref())?;
+    let validator = validator_key(opts.validator_secret.or(file.validator_secret).as_deref())?;
+    let settings = Settings {
+        addr: opts
+            .addr
+            .or(file.addr)
+            .unwrap_or_else(|| "127.0.0.1:8100".into()),
+        da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
+        data_dir: opts.data_dir.or(file.data_dir),
+        secret: opts.secret.or(file.secret),
+        marker: opts.marker.or(file.marker).unwrap_or_default(),
+    };
     println!(
         "archive validator pubkey: {} (clients pin roots to this)",
         hex::encode(validator.public().serialize())
     );
 
-    match opts.da.as_str() {
-        "memory" => run_memory(opts, validator).await,
-        "mutinynet" => run_mutinynet(opts, validator).await,
+    match settings.da.as_str() {
+        "memory" => run_memory(settings, validator).await,
+        "mutinynet" => run_mutinynet(settings, validator).await,
         other => anyhow::bail!("unknown --da `{other}`, expected `memory` or `mutinynet`"),
     }
 }
@@ -94,7 +149,7 @@ fn open_archive(
     Ok((archive, resume))
 }
 
-async fn run_memory(opts: Opts, validator: ValidatorKey) -> anyhow::Result<()> {
+async fn run_memory(opts: Settings, validator: ValidatorKey) -> anyhow::Result<()> {
     let da = MemoryDa::default();
     let scan_da = da.clone();
     let (archive, resume) = open_archive(validator, opts.data_dir.as_ref(), 0)?;
@@ -125,7 +180,7 @@ async fn run_memory(opts: Opts, validator: ValidatorKey) -> anyhow::Result<()> {
         .context("serving the archive API")
 }
 
-async fn run_mutinynet(opts: Opts, validator: ValidatorKey) -> anyhow::Result<()> {
+async fn run_mutinynet(opts: Settings, validator: ValidatorKey) -> anyhow::Result<()> {
     use bitcoin::hashes::Hash;
     use shielded_csv::da::annex::AnnexDa;
     use shielded_csv::da::network::BitcoinNetwork;
@@ -193,4 +248,18 @@ async fn commit_or_die(
         "block {}: accepted {}, rejected {}",
         height, outcome.accepted, outcome.rejected
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shipped_example_config_parses() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/archive-mutinynet.toml");
+        let file = load_file_config(Some(&path)).unwrap();
+        assert_eq!(file.da.as_deref(), Some("mutinynet"));
+        assert!(file.data_dir.is_some());
+    }
 }

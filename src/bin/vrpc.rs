@@ -35,16 +35,22 @@ use shielded_csv::vrpc::{Vrpc, VrpcConfig};
 #[derive(Parser, Debug)]
 #[command(name = "vrpc", about = "Run the shielded_csv verifiable-RPC service")]
 struct Opts {
-    /// Address to bind the REST API on.
-    #[arg(long, default_value = "127.0.0.1:8090")]
-    addr: String,
+    /// TOML config file providing defaults for the flags below (same names).
+    /// CLI flags win over the file; `vrpc.toml` in the current directory is
+    /// used when present and `--config` is not given.
+    #[arg(long)]
+    config: Option<std::path::PathBuf>,
+    /// Address to bind the REST API on [default: 127.0.0.1:8090].
+    #[arg(long)]
+    addr: Option<String>,
     /// DA backend: `memory` (offline, default) or `mutinynet`.
-    #[arg(long, default_value = "memory")]
-    da: String,
+    #[arg(long)]
+    da: Option<String>,
     /// The non-inclusion window `B'` to serve, in nullifier-bearing blocks.
-    /// Independent of consensus `B`; typically wider (e.g. 2 * B).
-    #[arg(long, default_value_t = 16)]
-    window: u32,
+    /// Independent of consensus `B`; typically wider (e.g. 2 * B)
+    /// [default: 16].
+    #[arg(long)]
+    window: Option<u32>,
     /// The validator's signing key (hex, 32 bytes) for attesting roots. If
     /// unset, a fixed demo key is used and its pubkey is printed on startup.
     #[arg(long)]
@@ -56,25 +62,76 @@ struct Opts {
     #[arg(long)]
     secret: Option<String>,
     /// txid marker prefix (hex) used by the publisher; empty disables it.
-    #[arg(long, default_value = "")]
+    #[arg(long)]
+    marker: Option<String>,
+}
+
+/// The `--config` file: every field optional, same names as the CLI flags.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    addr: Option<String>,
+    da: Option<String>,
+    window: Option<u32>,
+    validator_secret: Option<String>,
+    data_dir: Option<std::path::PathBuf>,
+    secret: Option<String>,
+    marker: Option<String>,
+}
+
+/// Flags with the file config and built-in defaults folded in.
+struct Settings {
+    addr: String,
+    da: String,
+    data_dir: Option<std::path::PathBuf>,
+    secret: Option<String>,
     marker: String,
+}
+
+/// Load `--config` (or `vrpc.toml` in the current directory, if present).
+/// Unknown keys are errors, so typos don't silently fall back to defaults.
+fn load_file_config(explicit: Option<&std::path::Path>) -> anyhow::Result<FileConfig> {
+    let path = match explicit {
+        Some(path) => Some(path.to_path_buf()),
+        None => std::path::Path::new("vrpc.toml")
+            .exists()
+            .then(|| std::path::PathBuf::from("vrpc.toml")),
+    };
+    let Some(path) = path else {
+        return Ok(FileConfig::default());
+    };
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading config {}", path.display()))?;
+    toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let opts = Opts::parse();
+    // Precedence: CLI flag > config file > built-in default.
+    let file = load_file_config(opts.config.as_deref())?;
     let config = VrpcConfig {
-        window_blocks: opts.window,
+        window_blocks: opts.window.or(file.window).unwrap_or(16),
     };
-    let validator = validator_key(opts.validator_secret.as_deref())?;
+    let validator = validator_key(opts.validator_secret.or(file.validator_secret).as_deref())?;
+    let settings = Settings {
+        addr: opts
+            .addr
+            .or(file.addr)
+            .unwrap_or_else(|| "127.0.0.1:8090".into()),
+        da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
+        data_dir: opts.data_dir.or(file.data_dir),
+        secret: opts.secret.or(file.secret),
+        marker: opts.marker.or(file.marker).unwrap_or_default(),
+    };
     println!(
         "vRPC validator pubkey: {} (clients pin roots to this)",
         hex::encode(validator.public().serialize())
     );
 
-    match opts.da.as_str() {
-        "memory" => run_memory(opts, config, validator).await,
-        "mutinynet" => run_mutinynet(opts, config, validator).await,
+    match settings.da.as_str() {
+        "memory" => run_memory(settings, config, validator).await,
+        "mutinynet" => run_mutinynet(settings, config, validator).await,
         other => anyhow::bail!("unknown --da `{other}`, expected `memory` or `mutinynet`"),
     }
 }
@@ -104,7 +161,11 @@ fn open_vrpc(
     Ok((vrpc, resume))
 }
 
-async fn run_memory(opts: Opts, config: VrpcConfig, validator: ValidatorKey) -> anyhow::Result<()> {
+async fn run_memory(
+    opts: Settings,
+    config: VrpcConfig,
+    validator: ValidatorKey,
+) -> anyhow::Result<()> {
     let da = MemoryDa::default();
     let scan_da = da.clone();
     let (vrpc, resume) = open_vrpc(config, validator, opts.data_dir.as_ref(), 0)?;
@@ -138,7 +199,7 @@ fn spawn_memory_scan(vrpc: SharedVrpc, da: MemoryDa, resume: u32) {
 }
 
 async fn run_mutinynet(
-    opts: Opts,
+    opts: Settings,
     config: VrpcConfig,
     validator: ValidatorKey,
 ) -> anyhow::Result<()> {
@@ -204,4 +265,18 @@ async fn commit_or_die(
         "block {}: accepted {}, rejected {}",
         height, outcome.accepted, outcome.rejected
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shipped_example_config_parses() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/vrpc-mutinynet.toml");
+        let file = load_file_config(Some(&path)).unwrap();
+        assert_eq!(file.da.as_deref(), Some("mutinynet"));
+        assert_eq!(file.window, Some(16));
+    }
 }
