@@ -1,0 +1,74 @@
+# Example shielded_csv.toml with every option, all commented out and set to
+# its built-in default. Copy it next to the binaries and uncomment what you
+# need:
+#
+#   cp config/shielded_csv.example.toml shielded_csv.toml
+#
+# Every binary (publisher, vrpc, archive, wallet) reads this same file,
+# bitcoin.conf-style: shared settings at the top level, per-service settings
+# in the sections below. Precedence: CLI flag > this file > built-in default.
+# Unknown keys are errors, so a typo fails loudly instead of being ignored.
+#
+# Convention in this file: prose comments start with "# ", commented-out
+# options with "#" directly followed by the option (a test uncomments them
+# all and checks the result still parses).
+
+# DA backend for all services: "memory" (in-process log, offline demo) or
+# "mutinynet" (real Taproot-annex transactions).
+#da = "memory"
+
+# Funded secret key (hex, 32 bytes) for the DA layer. Required for
+# da = "mutinynet": the publisher spends from it, and scanner construction
+# needs it too. NEVER a mainnet key.
+#secret = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+
+# txid marker prefix (hex) for nSequence mining; empty disables it.
+#marker = ""
+
+# The validator identity. Root-signing services (vrpc, archive) sign with
+# `validator_secret`; clients (wallet, publisher) pin proofs to the matching
+# x-only public key `validator`. When `validator_secret` is unset the
+# services use a fixed demo key, whose pubkey is the value below. When
+# `validator` is unset the publisher does NOT require uniqueness proofs.
+#validator = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
+#validator_secret = "1111111111111111111111111111111111111111111111111111111111111111"
+
+[publisher]
+# Address the publisher binds its REST API on.
+#addr = "127.0.0.1:8080"
+# Consensus uniqueness window B, in nullifier-bearing blocks.
+#window = 8
+# Maximum sigils per published bundle.
+#bundle = 4
+# Seconds between publish (flush) attempts.
+#interval = 2
+# Directory to persist validator state in; enables restart/resume. Unset:
+# in-memory, state lost on exit.
+#data_dir = ".data/publisher"
+
+[vrpc]
+# Address the vRPC binds its REST API on.
+#addr = "127.0.0.1:8090"
+# The non-inclusion window B' served, in nullifier-bearing blocks.
+# Independent of consensus B; typically wider (e.g. 2 * B).
+#window = 16
+# Directory to persist the window + scan cursor in.
+#data_dir = ".data/vrpc"
+
+[archive]
+# Address the archive binds its REST API on.
+#addr = "127.0.0.1:8100"
+# Directory to persist the full-history MMR + scan cursor in (an archive's
+# history belongs on disk, not in RAM).
+#data_dir = ".data/archive"
+
+[wallet]
+# Path to the wallet keyfile.
+#keyfile = ".data/wallet.bin"
+# Service endpoints. Normally DERIVED from the [publisher]/[vrpc]/[archive]
+# addr values above — only set these when the services run on another host.
+# vrpc + validator enable verified sends/receives; archive adds the
+# full-history fallback for receive/confirm.
+#publisher = "http://127.0.0.1:8080"
+#vrpc = "http://127.0.0.1:8090"
+#archive = "http://127.0.0.1:8100"

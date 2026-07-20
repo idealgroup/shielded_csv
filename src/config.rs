@@ -177,6 +177,54 @@ mod tests {
         );
     }
 
+    /// The shipped example lists every option commented out (`#option = ...`;
+    /// prose comments use `# `). Uncommenting them all must yield a valid,
+    /// fully-populated config — so an option that is renamed or removed makes
+    /// this test fail instead of silently rotting in the example.
+    #[test]
+    fn the_commented_example_covers_every_option_and_still_parses() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/shielded_csv.example.toml");
+        let text = fs::read_to_string(path).unwrap();
+        let uncommented: String = text
+            .lines()
+            .map(|line| {
+                // `#option = ...` → `option = ...`; leave `# prose` alone.
+                match line.strip_prefix('#') {
+                    Some(rest) if rest.starts_with(|c: char| c.is_ascii_lowercase()) => rest,
+                    _ => line,
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let config: Config = toml::from_str(&uncommented).expect("example options all parse");
+
+        // Every field is populated once uncommented — i.e. the example
+        // actually covers the full option surface.
+        assert!(config.da.is_some());
+        assert!(config.secret.is_some());
+        assert!(config.marker.is_some());
+        assert!(config.validator.is_some());
+        assert!(config.validator_secret.is_some());
+        assert!(config.publisher.addr.is_some());
+        assert!(config.publisher.window.is_some());
+        assert!(config.publisher.bundle.is_some());
+        assert!(config.publisher.interval.is_some());
+        assert!(config.publisher.data_dir.is_some());
+        assert!(config.vrpc.addr.is_some());
+        assert!(config.vrpc.window.is_some());
+        assert!(config.vrpc.data_dir.is_some());
+        assert!(config.archive.addr.is_some());
+        assert!(config.archive.data_dir.is_some());
+        assert!(config.wallet.keyfile.is_some());
+        assert!(config.wallet.publisher.is_some());
+        assert!(config.wallet.vrpc.is_some());
+        assert!(config.wallet.archive.is_some());
+
+        // And as shipped (everything commented) it is a valid empty config.
+        let as_shipped: Config = toml::from_str(&text).expect("shipped example parses");
+        assert!(as_shipped.da.is_none());
+    }
+
     #[test]
     fn wallet_endpoint_overrides_beat_derived_addresses() {
         let config: Config = toml::from_str(
