@@ -6,8 +6,8 @@
 //! wallet address                               # show the receiving address
 //! wallet mint --amount 10                       # bootstrap a balance (no bridge yet)
 //! wallet send --to <addr-hex> --amount 3        # pay: debit, publish the sigil, emit a coin
-//! wallet receive --identifier <hex> --amount 3  # ingest a coin someone sent you
-//!   (add --nullifier <hex> with --vrpc/--validator to verify it landed first)
+//! wallet receive --coin <code>                  # ingest a coin someone sent you
+//!   (with --vrpc/--validator, verifies the sender's spend landed first)
 //! wallet balance
 //! wallet status                                 # query the publisher
 //! ```
@@ -25,7 +25,7 @@ use secp256k1::XOnlyPublicKey;
 use shielded_csv::claim::coin::Coin;
 use shielded_csv::resource::{id::Address, value::Value};
 use shielded_csv::vrpc::client::VrpcClient;
-use shielded_csv::wallet::{PublisherClient, Wallet};
+use shielded_csv::wallet::{CoinCode, PublisherClient, Wallet};
 
 #[derive(Parser, Debug)]
 #[command(name = "wallet", about = "A CLI wallet for the shielded_csv protocol")]
@@ -72,12 +72,17 @@ enum Commands {
     /// `--validator` set, verifies the sender's transition landed on the
     /// ledger (an inclusion proof for their nullifier) before crediting.
     Receive {
-        /// The coin identifier (64 hex chars).
+        /// The coin code printed by the sender's `send` — carries the
+        /// identifier, amount, and nullifier in one string.
         #[arg(long)]
-        identifier: String,
+        coin: Option<String>,
+        /// The coin identifier (64 hex chars); alternative to `--coin`.
         #[arg(long)]
-        amount: u64,
-        /// The sender's nullifier (64 hex chars, printed by their `send`);
+        identifier: Option<String>,
+        /// The coin amount; alternative to `--coin`.
+        #[arg(long)]
+        amount: Option<u64>,
+        /// The sender's nullifier (64 hex chars); alternative to `--coin`,
         /// required when verifying via `--vrpc`.
         #[arg(long)]
         nullifier: Option<String>,
@@ -108,6 +113,7 @@ fn main() -> anyhow::Result<()> {
             amount,
         )),
         Commands::Receive {
+            coin,
             identifier,
             amount,
             nullifier,
@@ -115,7 +121,8 @@ fn main() -> anyhow::Result<()> {
             vrpc.as_deref(),
             validator.as_deref(),
             &keyfile,
-            &identifier,
+            coin.as_deref(),
+            identifier.as_deref(),
             amount,
             nullifier.as_deref(),
         )),
@@ -236,10 +243,13 @@ async fn send(
     println!("  balance:   {}", wallet.balance().0);
     println!("  nullifier: {}", hex::encode(tx.sigil.nullifier()));
     println!();
-    println!("hand this coin to the recipient (they run `receive`):");
-    println!("  --identifier {}", hex::encode(coin.identifier));
-    println!("  --amount {}", coin.amount.0);
-    println!("  --nullifier {}", hex::encode(tx.sigil.nullifier()));
+    let code = CoinCode {
+        identifier: coin.identifier,
+        amount: coin.amount.0,
+        nullifier: tx.sigil.nullifier(),
+    };
+    println!("hand this coin code to the recipient (they run `receive --coin <code>`):");
+    println!("  {code}");
     Ok(())
 }
 
@@ -247,12 +257,28 @@ async fn receive(
     vrpc: Option<&str>,
     validator: Option<&str>,
     keyfile: &Path,
-    identifier: &str,
-    amount: u64,
+    coin: Option<&str>,
+    identifier: Option<&str>,
+    amount: Option<u64>,
     nullifier: Option<&str>,
 ) -> anyhow::Result<()> {
     let mut wallet = load_wallet(keyfile)?;
-    let identifier = parse_hash32(identifier).context("--identifier")?;
+
+    // The handoff arrives either as one coin code or as individual flags.
+    let (identifier, amount, nullifier) = match coin {
+        Some(code) => {
+            let code: CoinCode = code.parse().context("--coin")?;
+            (code.identifier, code.amount, Some(code.nullifier))
+        }
+        None => (
+            parse_hash32(identifier.context("--coin or --identifier is required")?)
+                .context("--identifier")?,
+            amount.context("--coin or --amount is required")?,
+            nullifier
+                .map(|n| parse_hash32(n).context("--nullifier"))
+                .transpose()?,
+        ),
+    };
 
     // Verify the sender's transition landed on the ledger before crediting,
     // when a vRPC and a validator key to pin its proofs to are configured.
@@ -260,10 +286,9 @@ async fn receive(
         (Some(vrpc), Some(validator)) => {
             let validator = parse_validator(validator)?;
             let nullifier = nullifier.context(
-                "--nullifier is required to verify the sender's transaction \
-                 (the sender's `send` prints it)",
+                "the sender's nullifier is required to verify their transaction \
+                 (pass --coin or --nullifier; the sender's `send` prints both)",
             )?;
-            let nullifier = parse_hash32(nullifier).context("--nullifier")?;
             let proof = VrpcClient::new(vrpc).inclusion(&nullifier).await?.context(
                 "the sender's transaction is not on the ledger (within the vRPC window) \
                      — not crediting",

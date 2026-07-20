@@ -201,17 +201,55 @@ impl Wallet {
     }
 }
 
+/// A coin handoff code: everything the recipient needs to receive a payment,
+/// as a single copy-pasteable string (hex of the bincode encoding). Carries
+/// the coin (identifier + amount) plus the sender's nullifier so the
+/// recipient can verify the spend landed before crediting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoinCode {
+    pub identifier: [u8; 32],
+    pub amount: u64,
+    /// The nullifier of the sender's transition that emitted the coin.
+    pub nullifier: [u8; 32],
+}
+
+impl std::fmt::Display for CoinCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let bytes = bincode::serde::encode_to_vec(self, bincode::config::standard())
+            .expect("coin code serialises");
+        f.write_str(&hex::encode(bytes))
+    }
+}
+
+impl std::str::FromStr for CoinCode {
+    type Err = WalletError;
+
+    fn from_str(s: &str) -> Result<Self, WalletError> {
+        let bytes = hex::decode(s.trim()).map_err(|_| WalletError::BadCoinCode)?;
+        let (code, read): (Self, usize) =
+            bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
+                .map_err(|_| WalletError::BadCoinCode)?;
+        if read != bytes.len() {
+            return Err(WalletError::BadCoinCode);
+        }
+        Ok(code)
+    }
+}
+
 /// Errors from wallet key handling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalletError {
     /// The keyfile was not a valid serialised wallet.
     BadKeyfile,
+    /// The string was not a valid coin handoff code.
+    BadCoinCode,
 }
 
 impl std::fmt::Display for WalletError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             WalletError::BadKeyfile => write!(f, "keyfile is not a valid wallet"),
+            WalletError::BadCoinCode => write!(f, "not a valid coin code"),
         }
     }
 }
@@ -311,6 +349,19 @@ mod tests {
         let reloaded = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
         assert_eq!(reloaded, w);
         assert_eq!(reloaded.state.ledger_state, root);
+    }
+
+    #[test]
+    fn coin_codes_round_trip_and_reject_garbage() {
+        let code = CoinCode {
+            identifier: [7u8; 32],
+            amount: 42,
+            nullifier: [9u8; 32],
+        };
+        assert_eq!(code.to_string().parse::<CoinCode>().unwrap(), code);
+        assert!("not hex".parse::<CoinCode>().is_err());
+        // Trailing data must not decode.
+        assert!(format!("{code}00").parse::<CoinCode>().is_err());
     }
 
     #[test]
