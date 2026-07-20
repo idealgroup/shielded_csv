@@ -582,6 +582,15 @@ impl Ledger<InclusionOnly> {
     pub fn inclusion_proof(&self, leaf_index: u64) -> Option<MmrInclusionProof> {
         self.state.0.get_inclusion_proof(&leaf_index)
     }
+
+    /// Locate `nullifier` anywhere in the full history and prove its
+    /// inclusion, or `None` if it was never accepted. Linear scan over the
+    /// leaf store — demo grade; an index would replace this.
+    pub fn prove_nullifier(&self, nullifier: &Digest) -> Option<MmrInclusionProof> {
+        let mmr = &self.state.0;
+        let leaf = (0..mmr.leaf_count()).find(|i| mmr.retrieve(i) == Some(*nullifier))?;
+        mmr.get_inclusion_proof(&leaf)
+    }
 }
 
 impl Ledger<NonInclusionOnly> {

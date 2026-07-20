@@ -22,6 +22,7 @@ use ckb_merkle_mountain_range::{
     Error as MmrError, MMR, MMRStoreReadOps, MMRStoreWriteOps, Merge, MerkleProof,
     Result as MmrResult, leaf_index_to_pos, util::MemStore,
 };
+use serde::{Deserialize, Serialize};
 
 use super::accumulator::{Accumulator, InclusionAccumulator};
 use crate::poseidon::{Digest, ZERO_DIGEST, hash_bytes, hash_pair};
@@ -221,7 +222,9 @@ impl Default for MmrAccumulator {
 }
 
 /// Inclusion proof: a Merkle path from a leaf position to the bagged root.
-#[derive(Debug, Clone)]
+/// Plain data (positions + sibling hashes), so it serialises directly for the
+/// wire and verifies standalone via [`MmrAccumulator::verify_inclusion`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MmrInclusionProof {
     /// MMR node position of the proven leaf.
     pos: u64,

@@ -39,6 +39,7 @@ pub mod claim;
 #[allow(unused_variables)]
 pub mod state;
 
+pub mod archive;
 pub mod da;
 pub mod ledger;
 
