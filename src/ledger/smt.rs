@@ -15,7 +15,10 @@
 //! not be inserted. Real items are hashes / public keys, so this is
 //! unreachable in practice; `append` asserts it anyway.
 
-use sparse_merkle_tree::{H256, MerkleProof, SparseMerkleTree, default_store::DefaultStore};
+use serde::{Deserialize, Serialize};
+use sparse_merkle_tree::{
+    CompiledMerkleProof, H256, MerkleProof, SparseMerkleTree, default_store::DefaultStore,
+};
 
 use super::accumulator::{Accumulator, NonInclusionAccumulator, RemovableAccumulator};
 use crate::poseidon::{Digest, PoseidonSmtHasher, hash_bytes};
@@ -51,9 +54,41 @@ pub struct SmtNonInclusionProof {
     proof: MerkleProof,
 }
 
+impl SmtNonInclusionProof {
+    /// Compile to the wire-serializable form for `key` (the key this proof was
+    /// requested for). The rich [`MerkleProof`] is not serialisable; its
+    /// compiled program is a plain byte string that verifies standalone via
+    /// [`SmtAccumulator::verify_compiled_non_inclusion`]. Consumes the proof.
+    pub fn compile(self, key: &Digest) -> CompiledNonInclusionProof {
+        let compiled = self
+            .proof
+            .compile(vec![to_h256(key)])
+            .expect("a single-key non-inclusion proof compiles");
+        CompiledNonInclusionProof(compiled.into())
+    }
+}
+
+/// The wire form of a [`SmtNonInclusionProof`]: the compiled Merkle-proof
+/// program. Serialisable (unlike the rich proof) and verified against a root
+/// and key with [`SmtAccumulator::verify_compiled_non_inclusion`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledNonInclusionProof(pub Vec<u8>);
+
 impl SmtAccumulator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Verify a [`CompiledNonInclusionProof`]: recompute the root assuming
+    /// `key` maps to the zero (absent) value and compare it to `root`.
+    pub fn verify_compiled_non_inclusion(
+        root: &Digest,
+        key: &Digest,
+        proof: &CompiledNonInclusionProof,
+    ) -> bool {
+        CompiledMerkleProof(proof.0.clone())
+            .verify::<PoseidonSmtHasher>(&to_h256(root), vec![(to_h256(key), H256::zero())])
+            .unwrap_or(false)
     }
 }
 
@@ -173,6 +208,39 @@ mod tests {
             &ZERO_DIGEST,
             &absent,
             &proof
+        ));
+    }
+
+    #[test]
+    fn compiled_non_inclusion_proofs_match_the_rich_proof() {
+        let mut acc = SmtAccumulator::new();
+        acc.batch_append((0..5).map(item));
+        let root = acc.get_root();
+
+        // Absent key: the compiled proof verifies against the root, and
+        // survives a serde round-trip (the wire path).
+        let absent = key_of(&item(42));
+        let compiled = acc.get_non_inclusion_proof(&absent).compile(&absent);
+        let bytes = bincode::serde::encode_to_vec(&compiled, bincode::config::standard()).unwrap();
+        let (compiled, _): (CompiledNonInclusionProof, _) =
+            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert!(SmtAccumulator::verify_compiled_non_inclusion(
+            &root, &absent, &compiled
+        ));
+
+        // Present key: its compiled "non-inclusion" proof must not verify.
+        let present = key_of(&item(3));
+        let compiled = acc.get_non_inclusion_proof(&present).compile(&present);
+        assert!(!SmtAccumulator::verify_compiled_non_inclusion(
+            &root, &present, &compiled
+        ));
+
+        // Absent-key proof against the wrong root must not verify.
+        let compiled = acc.get_non_inclusion_proof(&absent).compile(&absent);
+        assert!(!SmtAccumulator::verify_compiled_non_inclusion(
+            &ZERO_DIGEST,
+            &absent,
+            &compiled
         ));
     }
 

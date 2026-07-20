@@ -1,0 +1,190 @@
+//! HTTP client for a vRPC's REST API (see [`crate::vrpc::server`]).
+//!
+//! The vRPC is untrusted, so responses are self-verifying: [`VrpcClient::root`]
+//! returns a validator-signed root and [`VrpcClient::non_inclusion`] a proof
+//! that verifies against it. A caller pins the validator's public key and
+//! checks it — see [`NonInclusionResponse::verify`].
+
+use std::time::Duration;
+
+use secp256k1::XOnlyPublicKey;
+
+use crate::ledger::SignedRoot;
+use crate::poseidon::Digest;
+use crate::vrpc::NonInclusionResponse;
+
+/// Overall deadline for a vRPC request.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Deadline for establishing the TCP/TLS connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A thin HTTP client for a vRPC endpoint.
+#[derive(Debug, Clone)]
+pub struct VrpcClient {
+    base_url: String,
+    http: reqwest::Client,
+}
+
+/// Errors talking to a vRPC.
+#[derive(Debug)]
+pub enum ClientError {
+    /// The HTTP request failed to send or the response could not be read.
+    Http(reqwest::Error),
+    /// The vRPC returned a non-success status.
+    Status(u16),
+    /// The response body was not a decodable vRPC response.
+    Malformed,
+}
+
+impl std::fmt::Display for ClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClientError::Http(e) => write!(f, "vRPC request failed: {e}"),
+            ClientError::Status(code) => write!(f, "vRPC returned status {code}"),
+            ClientError::Malformed => write!(f, "vRPC returned a malformed response"),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+impl From<reqwest::Error> for ClientError {
+    fn from(e: reqwest::Error) -> Self {
+        ClientError::Http(e)
+    }
+}
+
+impl VrpcClient {
+    /// A client targeting `base_url`, e.g. `http://127.0.0.1:8090`.
+    pub fn new(base_url: impl Into<String>) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()
+            .expect("reqwest client builds with valid timeouts");
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            http,
+        }
+    }
+
+    /// Fetch the current validator-signed state root (`GET /root`). The caller
+    /// should check [`SignedRoot::verify`] and that the validator is expected.
+    pub async fn root(&self) -> Result<SignedRoot, ClientError> {
+        let bytes = self.get_bytes("root").await?;
+        let (signed, read): (SignedRoot, usize) =
+            bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
+                .map_err(|_| ClientError::Malformed)?;
+        if read != bytes.len() {
+            return Err(ClientError::Malformed);
+        }
+        Ok(signed)
+    }
+
+    /// Fetch a non-inclusion proof for `nullifier`
+    /// (`GET /non-inclusion/{hex}`). The response self-verifies against its
+    /// signed root via [`NonInclusionResponse::verify`].
+    pub async fn non_inclusion(
+        &self,
+        nullifier: &Digest,
+    ) -> Result<NonInclusionResponse, ClientError> {
+        let bytes = self
+            .get_bytes(&format!("non-inclusion/{}", hex::encode(nullifier)))
+            .await?;
+        NonInclusionResponse::from_bytes(&bytes).ok_or(ClientError::Malformed)
+    }
+
+    /// Fetch a verified non-inclusion proof: like [`Self::non_inclusion`], but
+    /// returns `Ok(true)` only if the proof verifies against `validator`.
+    pub async fn verify_non_inclusion(
+        &self,
+        nullifier: &Digest,
+        validator: &XOnlyPublicKey,
+    ) -> Result<bool, ClientError> {
+        Ok(self.non_inclusion(nullifier).await?.verify(validator))
+    }
+
+    async fn get_bytes(&self, path: &str) -> Result<Vec<u8>, ClientError> {
+        let res = self
+            .http
+            .get(format!("{}/{}", self.base_url, path))
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(ClientError::Status(res.status().as_u16()));
+        }
+        Ok(res.bytes().await?.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::claim::sigil::{AccountStateCommitment, Sigil, encode_bundle};
+    use crate::ledger::ValidatorKey;
+    use crate::resource::id::IDSeed;
+    use crate::vrpc::server;
+    use crate::vrpc::{Vrpc, VrpcConfig};
+    use secp256k1::SecretKey;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    fn sigil(i: u128) -> Sigil {
+        let mut bytes = [0u8; 32];
+        bytes[..16].copy_from_slice(&i.to_le_bytes());
+        let seed = IDSeed(bytes);
+        seed.derive_privkey()
+            .sign_account_state(&AccountStateCommitment(i))
+    }
+
+    /// Spin up a real vRPC server on an ephemeral port and return its base URL
+    /// and validator key.
+    async fn spawn_vrpc() -> (String, XOnlyPublicKey) {
+        let validator = ValidatorKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap());
+        let pubkey = validator.public();
+        let mut vrpc = Vrpc::new(VrpcConfig { window_blocks: 4 }, validator);
+        vrpc.ingest_block(1, [encode_bundle(&[sigil(1)])]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared = Arc::new(Mutex::new(vrpc));
+        tokio::spawn(async move {
+            axum::serve(listener, server::router(shared)).await.unwrap();
+        });
+        (format!("http://{addr}"), pubkey)
+    }
+
+    #[tokio::test]
+    async fn round_trips_root_and_non_inclusion_over_http() {
+        let (base, validator) = spawn_vrpc().await;
+        let client = VrpcClient::new(base);
+
+        // The signed root round-trips and binds to the validator.
+        let root = client.root().await.unwrap();
+        assert!(root.verify());
+        assert_eq!(root.validator, validator);
+
+        // An unseen nullifier verifies; a spent one does not.
+        assert!(
+            client
+                .verify_non_inclusion(&sigil(2).nullifier(), &validator)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !client
+                .verify_non_inclusion(&sigil(1).nullifier(), &validator)
+                .await
+                .unwrap()
+        );
+
+        // A proof is worthless pinned to the wrong validator key.
+        let other = ValidatorKey::new(SecretKey::from_slice(&[4u8; 32]).unwrap()).public();
+        assert!(
+            !client
+                .verify_non_inclusion(&sigil(2).nullifier(), &other)
+                .await
+                .unwrap()
+        );
+    }
+}

@@ -48,4 +48,6 @@ pub mod publisher;
 
 pub mod transaction;
 
+pub mod vrpc;
+
 pub mod wallet;

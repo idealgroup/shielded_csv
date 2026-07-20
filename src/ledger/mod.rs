@@ -39,6 +39,8 @@ use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use bitcoin::hashes::{Hash, sha256};
+use secp256k1::{Keypair, Message, SECP256K1, SecretKey, XOnlyPublicKey, schnorr};
 use serde::{Deserialize, Serialize};
 
 use crate::claim::sigil::{Sigil, decode_bundle};
@@ -46,7 +48,7 @@ use crate::ledger::accumulator::{
     Accumulator, InclusionAccumulator, NonInclusionAccumulator, RemovableAccumulator,
 };
 use crate::ledger::mmr::{MmrAccumulator, MmrInclusionProof};
-use crate::ledger::smt::{SmtAccumulator, SmtNonInclusionProof, key_of};
+use crate::ledger::smt::{CompiledNonInclusionProof, SmtAccumulator, SmtNonInclusionProof, key_of};
 use crate::poseidon::Digest;
 
 #[derive(Debug, Clone, Copy)]
@@ -80,7 +82,7 @@ impl ValidatorSignature {
 
 /// Commitment to a full node's accumulator state; `None` for accumulators
 /// this node does not maintain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateRoot {
     pub inclusion: Option<Digest>,
     pub non_inclusion: Option<Digest>,
@@ -93,6 +95,74 @@ impl StateRoot {
             inclusion: None,
             non_inclusion: None,
         }
+    }
+
+    /// The BIP340 message a validator signs to attest this root: a 32-byte
+    /// SHA-256 digest over both accumulator roots, each length-tagged so an
+    /// absent (`None`) root is distinct from a present all-zero one.
+    pub fn signing_message(&self) -> Message {
+        let mut preimage = Vec::with_capacity(2 * 33);
+        for root in [self.inclusion, self.non_inclusion] {
+            match root {
+                Some(digest) => {
+                    preimage.push(1);
+                    preimage.extend_from_slice(&digest);
+                }
+                None => preimage.extend_from_slice(&[0u8; 33]),
+            }
+        }
+        Message::from_digest(sha256::Hash::hash(&preimage).to_byte_array())
+    }
+}
+
+/// A validator's key for attesting [`StateRoot`]s (the permissioned iteration:
+/// the validator signs each root it publishes; the permissionless direction
+/// replaces the signature with a chain-state proof).
+pub struct ValidatorKey(Keypair);
+
+impl ValidatorKey {
+    pub fn new(secret: SecretKey) -> Self {
+        Self(Keypair::from_secret_key(SECP256K1, &secret))
+    }
+
+    /// The validator's x-only public key — the identity a client pins a
+    /// [`SignedRoot`] against.
+    pub fn public(&self) -> XOnlyPublicKey {
+        XOnlyPublicKey::from_keypair(&self.0).0
+    }
+
+    /// Sign `root`, producing a [`SignedRoot`] a client can trust out-of-band.
+    pub fn sign(&self, root: StateRoot) -> SignedRoot {
+        SignedRoot {
+            root,
+            validator: self.public(),
+            signature: SECP256K1.sign_schnorr_no_aux_rand(&root.signing_message(), &self.0),
+        }
+    }
+}
+
+/// A [`StateRoot`] with the validator's BIP340 Schnorr signature over it, so a
+/// client can trust a root fetched from an untrusted RPC by checking the
+/// signature against the validator's known public key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedRoot {
+    pub root: StateRoot,
+    pub validator: XOnlyPublicKey,
+    pub signature: schnorr::Signature,
+}
+
+impl SignedRoot {
+    /// Whether `signature` is a valid attestation of `root` by `validator`.
+    /// The caller must *additionally* check `validator` is the validator it
+    /// expects — a valid signature by an unknown key proves nothing.
+    pub fn verify(&self) -> bool {
+        SECP256K1
+            .verify_schnorr(
+                &self.signature,
+                &self.root.signing_message(),
+                &self.validator,
+            )
+            .is_ok()
     }
 }
 
@@ -524,6 +594,13 @@ impl Ledger<InclusionOnly> {
 impl Ledger<NonInclusionOnly> {
     pub fn non_inclusion_proof(&self, nullifier: &Digest) -> SmtNonInclusionProof {
         self.state.0.get_non_inclusion_proof(&key_of(nullifier))
+    }
+
+    /// The wire-serializable non-inclusion proof for `nullifier` (what the vRPC
+    /// serves).
+    pub fn compiled_non_inclusion_proof(&self, nullifier: &Digest) -> CompiledNonInclusionProof {
+        let key = key_of(nullifier);
+        self.state.0.get_non_inclusion_proof(&key).compile(&key)
     }
 }
 
