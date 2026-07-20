@@ -10,17 +10,20 @@ secret = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
 validator = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 
 [publisher]
+enable = true
 addr = "127.0.0.1:8080"
 window = 8
 interval = 5
 data_dir = ".data/publisher"
 
 [vrpc]
+enable = true
 addr = "127.0.0.1:8090"
 window = 16
 data_dir = ".data/vrpc"
 
 [archive]
+enable = true
 addr = "127.0.0.1:8100"
 data_dir = ".data/archive"
 

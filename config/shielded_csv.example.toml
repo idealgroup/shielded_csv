@@ -11,12 +11,14 @@ marker = ""
 #secret = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
 
 # Validator pubkey (x-only, hex) that proofs are pinned to; unset disables proof enforcement
-#validator = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
+validator = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 
 # Validator root-signing key (hex, 32 bytes); unset uses the demo key (pubkey above)
 #validator_secret = "1111111111111111111111111111111111111111111111111111111111111111"
 
 [publisher]
+# Run this service: true | false
+enable = true
 # REST API bind address
 addr = "127.0.0.1:8080"
 # Consensus uniqueness window B, in nullifier-bearing blocks
@@ -29,6 +31,8 @@ interval = 2
 data_dir = ".data/publisher"
 
 [vrpc]
+# Run this service: true | false
+enable = true
 # REST API bind address
 addr = "127.0.0.1:8090"
 # Served non-inclusion window B', in nullifier-bearing blocks; typically 2 * B
@@ -37,6 +41,8 @@ window = 16
 data_dir = ".data/vrpc"
 
 [archive]
+# Run this service: true | false
+enable = true
 # REST API bind address
 addr = "127.0.0.1:8100"
 # Full-history directory; comment out to run in memory

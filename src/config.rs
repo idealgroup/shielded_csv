@@ -54,6 +54,8 @@ pub struct Config {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublisherSection {
+    /// Whether the node runs this service.
+    pub enable: Option<bool>,
     /// Address the publisher binds its REST API on.
     pub addr: Option<String>,
     /// Consensus uniqueness window `B`, in nullifier-bearing blocks.
@@ -69,6 +71,8 @@ pub struct PublisherSection {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VrpcSection {
+    /// Whether the node runs this service.
+    pub enable: Option<bool>,
     /// Address the vRPC binds its REST API on.
     pub addr: Option<String>,
     /// The non-inclusion window `B'` served, in nullifier-bearing blocks.
@@ -80,6 +84,8 @@ pub struct VrpcSection {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArchiveSection {
+    /// Whether the node runs this service.
+    pub enable: Option<bool>,
     /// Address the archive binds its REST API on.
     pub addr: Option<String>,
     /// Directory to persist the MMR + scan cursor in.
@@ -194,6 +200,13 @@ mod tests {
         let shipped: Config = toml::from_str(&text).expect("shipped example parses");
         assert_eq!(shipped.da.as_deref(), Some("memory"));
         assert_eq!(shipped.marker.as_deref(), Some(""));
+        // The default node runs all three services, verified (the pinned
+        // demo validator is active — one in-process node can serve its own
+        // proofs).
+        assert_eq!(shipped.publisher.enable, Some(true));
+        assert_eq!(shipped.vrpc.enable, Some(true));
+        assert_eq!(shipped.archive.enable, Some(true));
+        assert!(shipped.validator.is_some());
         assert_eq!(shipped.publisher.addr.as_deref(), Some("127.0.0.1:8080"));
         assert_eq!(shipped.publisher.window, Some(8));
         assert_eq!(shipped.publisher.bundle, Some(4));
@@ -206,7 +219,6 @@ mod tests {
         assert!(shipped.archive.data_dir.is_some());
         assert!(shipped.wallet.keyfile.is_some());
         assert!(shipped.secret.is_none());
-        assert!(shipped.validator.is_none());
 
         // With every commented option uncommented: the whole option surface
         // is documented and still parses.
@@ -227,6 +239,9 @@ mod tests {
         assert!(full.marker.is_some());
         assert!(full.validator.is_some());
         assert!(full.validator_secret.is_some());
+        assert!(full.publisher.enable.is_some());
+        assert!(full.vrpc.enable.is_some());
+        assert!(full.archive.enable.is_some());
         assert!(full.publisher.addr.is_some());
         assert!(full.publisher.window.is_some());
         assert!(full.publisher.bundle.is_some());

@@ -111,6 +111,7 @@ impl StateRoot {
 /// A validator's key for attesting [`StateRoot`]s (the permissioned iteration:
 /// the validator signs each root it publishes; the permissionless direction
 /// replaces the signature with a chain-state proof).
+#[derive(Clone)]
 pub struct ValidatorKey(Keypair);
 
 impl ValidatorKey {
