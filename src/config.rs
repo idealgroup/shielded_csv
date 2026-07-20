@@ -177,14 +177,39 @@ mod tests {
         );
     }
 
-    /// The shipped example lists every option commented out (`#option = ...`;
-    /// prose comments use `# `). Uncommenting them all must yield a valid,
-    /// fully-populated config — so an option that is renamed or removed makes
-    /// this test fail instead of silently rotting in the example.
+    /// The shipped example carries reasonable defaults *active*, with only
+    /// situational options commented (`#option = ...`; prose comments use
+    /// `# `). Two guarantees: as shipped it parses to a sensible offline
+    /// setup, and with every commented option uncommented it parses with the
+    /// full option surface populated — so a renamed, removed, or undocumented
+    /// option makes this test fail instead of silently rotting in the example.
     #[test]
-    fn the_commented_example_covers_every_option_and_still_parses() {
+    fn the_example_config_covers_every_option_and_stays_valid() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/shielded_csv.example.toml");
         let text = fs::read_to_string(path).unwrap();
+
+        // As shipped: an offline demo with the built-in service defaults
+        // active, and the situational options (funded key, validator
+        // pinning, endpoint overrides) off.
+        let shipped: Config = toml::from_str(&text).expect("shipped example parses");
+        assert_eq!(shipped.da.as_deref(), Some("memory"));
+        assert_eq!(shipped.marker.as_deref(), Some(""));
+        assert_eq!(shipped.publisher.addr.as_deref(), Some("127.0.0.1:8080"));
+        assert_eq!(shipped.publisher.window, Some(8));
+        assert_eq!(shipped.publisher.bundle, Some(4));
+        assert_eq!(shipped.publisher.interval, Some(2));
+        assert!(shipped.publisher.data_dir.is_some());
+        assert_eq!(shipped.vrpc.addr.as_deref(), Some("127.0.0.1:8090"));
+        assert_eq!(shipped.vrpc.window, Some(16));
+        assert!(shipped.vrpc.data_dir.is_some());
+        assert_eq!(shipped.archive.addr.as_deref(), Some("127.0.0.1:8100"));
+        assert!(shipped.archive.data_dir.is_some());
+        assert!(shipped.wallet.keyfile.is_some());
+        assert!(shipped.secret.is_none());
+        assert!(shipped.validator.is_none());
+
+        // With every commented option uncommented: the whole option surface
+        // is documented and still parses.
         let uncommented: String = text
             .lines()
             .map(|line| {
@@ -196,33 +221,26 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let config: Config = toml::from_str(&uncommented).expect("example options all parse");
-
-        // Every field is populated once uncommented — i.e. the example
-        // actually covers the full option surface.
-        assert!(config.da.is_some());
-        assert!(config.secret.is_some());
-        assert!(config.marker.is_some());
-        assert!(config.validator.is_some());
-        assert!(config.validator_secret.is_some());
-        assert!(config.publisher.addr.is_some());
-        assert!(config.publisher.window.is_some());
-        assert!(config.publisher.bundle.is_some());
-        assert!(config.publisher.interval.is_some());
-        assert!(config.publisher.data_dir.is_some());
-        assert!(config.vrpc.addr.is_some());
-        assert!(config.vrpc.window.is_some());
-        assert!(config.vrpc.data_dir.is_some());
-        assert!(config.archive.addr.is_some());
-        assert!(config.archive.data_dir.is_some());
-        assert!(config.wallet.keyfile.is_some());
-        assert!(config.wallet.publisher.is_some());
-        assert!(config.wallet.vrpc.is_some());
-        assert!(config.wallet.archive.is_some());
-
-        // And as shipped (everything commented) it is a valid empty config.
-        let as_shipped: Config = toml::from_str(&text).expect("shipped example parses");
-        assert!(as_shipped.da.is_none());
+        let full: Config = toml::from_str(&uncommented).expect("example options all parse");
+        assert!(full.da.is_some());
+        assert!(full.secret.is_some());
+        assert!(full.marker.is_some());
+        assert!(full.validator.is_some());
+        assert!(full.validator_secret.is_some());
+        assert!(full.publisher.addr.is_some());
+        assert!(full.publisher.window.is_some());
+        assert!(full.publisher.bundle.is_some());
+        assert!(full.publisher.interval.is_some());
+        assert!(full.publisher.data_dir.is_some());
+        assert!(full.vrpc.addr.is_some());
+        assert!(full.vrpc.window.is_some());
+        assert!(full.vrpc.data_dir.is_some());
+        assert!(full.archive.addr.is_some());
+        assert!(full.archive.data_dir.is_some());
+        assert!(full.wallet.keyfile.is_some());
+        assert!(full.wallet.publisher.is_some());
+        assert!(full.wallet.vrpc.is_some());
+        assert!(full.wallet.archive.is_some());
     }
 
     #[test]
