@@ -332,6 +332,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             None => Archive::new(key),
         };
         let archive = Arc::new(Mutex::new(archive));
+        println!("services [{label}] use one inclusion-only ledger");
         return Ok(Services {
             publisher: None,
             vrpc: None,

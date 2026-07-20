@@ -126,29 +126,53 @@ impl Config {
     }
 
     /// The wallet's publisher endpoint: `[wallet] publisher`, else derived
-    /// from the address the publisher binds (`[publisher] addr`).
+    /// from the address the publisher binds (`[publisher] addr`, or the
+    /// default address when the service is merely enabled).
     pub fn wallet_publisher(&self) -> Option<String> {
-        endpoint(&self.wallet.publisher, &self.publisher.addr)
+        endpoint(
+            &self.wallet.publisher,
+            &self.publisher.addr,
+            self.publisher.enable.unwrap_or(false),
+            "127.0.0.1:8080",
+        )
     }
 
     /// The wallet's vRPC endpoint: `[wallet] vrpc`, else derived from
-    /// `[vrpc] addr`. `None` (nowhere configured) means unverified mode.
+    /// `[vrpc] addr` / the enabled default. `None` means unverified mode.
     pub fn wallet_vrpc(&self) -> Option<String> {
-        endpoint(&self.wallet.vrpc, &self.vrpc.addr)
+        endpoint(
+            &self.wallet.vrpc,
+            &self.vrpc.addr,
+            self.vrpc.enable.unwrap_or(false),
+            "127.0.0.1:8090",
+        )
     }
 
     /// The wallet's archive endpoint: `[wallet] archive`, else derived from
-    /// `[archive] addr`. `None` means no full-history fallback.
+    /// `[archive] addr` / the enabled default. `None` means no full-history
+    /// fallback.
     pub fn wallet_archive(&self) -> Option<String> {
-        endpoint(&self.wallet.archive, &self.archive.addr)
+        endpoint(
+            &self.wallet.archive,
+            &self.archive.addr,
+            self.archive.enable.unwrap_or(false),
+            "127.0.0.1:8100",
+        )
     }
 }
 
-/// An explicit endpoint override, else `http://{bind_addr}`.
-fn endpoint(explicit: &Option<String>, bind_addr: &Option<String>) -> Option<String> {
+/// An explicit endpoint override, else `http://{bind_addr}`, else — when the
+/// service is enabled without an explicit address — its default bind address.
+fn endpoint(
+    explicit: &Option<String>,
+    bind_addr: &Option<String>,
+    enabled: bool,
+    default_addr: &str,
+) -> Option<String> {
     explicit
         .clone()
         .or_else(|| bind_addr.as_ref().map(|addr| format!("http://{addr}")))
+        .or_else(|| enabled.then(|| format!("http://{default_addr}")))
 }
 
 #[cfg(test)]
@@ -274,6 +298,12 @@ mod tests {
         assert_eq!(config.wallet_vrpc().as_deref(), Some("http://remote:8090"));
         // Nothing configured anywhere: no endpoint.
         assert_eq!(Config::default().wallet_publisher(), None);
+        // Enabled without an addr: the default bind address is derived.
+        let config: Config = toml::from_str("[vrpc]\nenable = true").unwrap();
+        assert_eq!(
+            config.wallet_vrpc().as_deref(),
+            Some("http://127.0.0.1:8090")
+        );
     }
 
     #[test]
