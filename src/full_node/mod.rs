@@ -39,6 +39,10 @@ pub mod mmr;
 pub mod smt;
 
 use std::collections::VecDeque;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 use crate::claim::sigil::{Sigil, decode_bundle};
 use crate::full_node::accumulator::{
@@ -104,6 +108,15 @@ pub trait LedgerState: Default {
     fn is_spent(&self, nullifier: &Digest) -> bool;
 
     fn root(&self) -> StateRoot;
+
+    /// Open the disk-backed parts of the state under `dir` (the archival MMR).
+    /// Windowed parts start empty and are rebuilt via [`LedgerState::rebuild_window`].
+    fn open(dir: &Path) -> io::Result<Self>;
+
+    /// Rebuild the sliding-window (non-inclusion) structure from the retained
+    /// window's nullifiers, after [`LedgerState::open`]. The inclusion (MMR)
+    /// state is already loaded from disk and must not be touched here.
+    fn rebuild_window(&mut self, nullifiers: &[Digest]);
 }
 
 /// MMR over the full nullifier history. Cannot enforce uniqueness on its
@@ -128,6 +141,12 @@ impl LedgerState for InclusionOnly {
             non_inclusion: None,
         }
     }
+
+    fn open(dir: &Path) -> io::Result<Self> {
+        Ok(Self(MmrAccumulator::open(dir)?))
+    }
+
+    fn rebuild_window(&mut self, _nullifiers: &[Digest]) {}
 }
 
 /// SMT over the nullifiers of the last `B` nullifier-bearing blocks.
@@ -154,6 +173,16 @@ impl LedgerState for NonInclusionOnly {
             inclusion: None,
             non_inclusion: Some(self.0.get_root()),
         }
+    }
+
+    fn open(_dir: &Path) -> io::Result<Self> {
+        // The SMT is bounded (last B blocks) and reconstructed from the window,
+        // so a pruned node keeps it in RAM.
+        Ok(Self::default())
+    }
+
+    fn rebuild_window(&mut self, nullifiers: &[Digest]) {
+        self.0.batch_append(nullifiers.iter().copied());
     }
 }
 
@@ -186,6 +215,17 @@ impl LedgerState for FullState {
             non_inclusion: Some(self.smt.get_root()),
         }
     }
+
+    fn open(dir: &Path) -> io::Result<Self> {
+        Ok(Self {
+            mmr: MmrAccumulator::open(dir)?,
+            smt: SmtAccumulator::new(),
+        })
+    }
+
+    fn rebuild_window(&mut self, nullifiers: &[Digest]) {
+        self.smt.batch_append(nullifiers.iter().copied());
+    }
 }
 
 /// Parse a DA payload as a bincode-encoded bundle of sigils. A malformed
@@ -197,6 +237,51 @@ fn parse_bundle(data: &[u8]) -> Option<Vec<Sigil>> {
 }
 
 /// A full node generic over the accumulator state it maintains.
+/// The scan cursor: the last DA block a node ingested, for resume and reorg
+/// detection on restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cursor {
+    pub height: u32,
+    pub block_hash: [u8; 32],
+}
+
+/// Basename of the bincode sidecar holding a node's window + cursor. The MMR
+/// lives in its own files (see [`MmrAccumulator::open`]).
+const SIDECAR_FILE: &str = "state.bin";
+
+/// On-disk snapshot of the non-MMR state: the sliding window (from which the
+/// SMT is rebuilt) and the scan cursor.
+#[derive(Default, Serialize, Deserialize)]
+struct Sidecar {
+    window: VecDeque<(u32, Vec<Digest>)>,
+    last_height: Option<u32>,
+    last_block_hash: Option<[u8; 32]>,
+}
+
+impl Sidecar {
+    fn load(dir: &Path) -> io::Result<Self> {
+        match std::fs::read(dir.join(SIDECAR_FILE)) {
+            Ok(bytes) => bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
+                .map(|(sidecar, _)| sidecar)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn save(&self, dir: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let bytes = bincode::serde::encode_to_vec(self, bincode::config::standard())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        // Atomic replace: write a temp file, fsync, then rename.
+        let tmp = dir.join(format!("{SIDECAR_FILE}.tmp"));
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, dir.join(SIDECAR_FILE))
+    }
+}
+
 pub struct FullNode<S: LedgerState> {
     config: FullNodeConfig,
     state: S,
@@ -206,6 +291,10 @@ pub struct FullNode<S: LedgerState> {
     window: VecDeque<(u32, Vec<Digest>)>,
 
     last_height: Option<u32>,
+    /// Hash of the block at `last_height`, for reorg detection on resume.
+    last_block_hash: Option<[u8; 32]>,
+    /// Data directory for persistence; `None` for an in-memory node.
+    dir: Option<PathBuf>,
 }
 
 impl<S: LedgerState> FullNode<S> {
@@ -215,7 +304,71 @@ impl<S: LedgerState> FullNode<S> {
             state: S::default(),
             window: VecDeque::new(),
             last_height: None,
+            last_block_hash: None,
+            dir: None,
         }
+    }
+
+    /// Open a disk-backed node under `dir`, reloading persisted state (the
+    /// archival MMR from its own files, plus the window and cursor from the
+    /// sidecar) and rebuilding the sliding window. Later [`FullNode::commit_block`]
+    /// calls checkpoint back to `dir`. Reused by any service that owns a full
+    /// node (the publisher today, a standalone full-node binary later).
+    pub fn open(config: FullNodeConfig, dir: PathBuf) -> io::Result<Self> {
+        let sidecar = Sidecar::load(&dir)?;
+        let mut state = S::open(&dir)?;
+        let window_nullifiers: Vec<Digest> = sidecar
+            .window
+            .iter()
+            .flat_map(|(_, nullifiers)| nullifiers.iter().copied())
+            .collect();
+        state.rebuild_window(&window_nullifiers);
+        Ok(Self {
+            config,
+            state,
+            window: sidecar.window,
+            last_height: sidecar.last_height,
+            last_block_hash: sidecar.last_block_hash,
+            dir: Some(dir),
+        })
+    }
+
+    /// The last ingested block as a resume cursor (height + block hash), or
+    /// `None` if nothing has been ingested.
+    pub fn cursor(&self) -> Option<Cursor> {
+        Some(Cursor {
+            height: self.last_height?,
+            block_hash: self.last_block_hash.unwrap_or([0u8; 32]),
+        })
+    }
+
+    /// Ingest a block and, for a disk-backed node, record its hash and
+    /// checkpoint to disk. This is the persistence-aware entry point services
+    /// should drive; [`FullNode::ingest_block`] is the pure in-memory core.
+    pub fn commit_block(
+        &mut self,
+        height: u32,
+        block_hash: [u8; 32],
+        payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
+    ) -> io::Result<BlockOutcome> {
+        let outcome = self.ingest_block(height, payloads);
+        self.last_block_hash = Some(block_hash);
+        self.checkpoint()?;
+        Ok(outcome)
+    }
+
+    /// Persist the window + cursor sidecar (a no-op for an in-memory node); the
+    /// MMR persists itself as it appends.
+    pub fn checkpoint(&self) -> io::Result<()> {
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        Sidecar {
+            window: self.window.clone(),
+            last_height: self.last_height,
+            last_block_hash: self.last_block_hash,
+        }
+        .save(dir)
     }
 
     pub fn config(&self) -> &FullNodeConfig {
@@ -536,5 +689,36 @@ mod tests {
         let root = node.root();
         assert!(root.inclusion.is_none());
         assert!(root.non_inclusion.is_some());
+    }
+
+    #[test]
+    fn disk_node_reloads_state_and_cursor_on_reopen() {
+        let dir = std::env::temp_dir().join("scsv_fullnode_persist_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = FullNodeConfig {
+            mode: Mode::Full,
+            window_blocks: 4,
+        };
+
+        let (root, cursor) = {
+            let mut node = FullNode::<FullState>::open(config, dir.clone()).unwrap();
+            node.commit_block(1, [1u8; 32], [bundle(&[1, 2])]).unwrap();
+            node.commit_block(2, [2u8; 32], [bundle(&[3])]).unwrap();
+            assert!(node.state().is_spent(&sigil(1).nullifier()));
+            (node.root(), node.cursor().unwrap())
+        };
+
+        // Reopen from disk: spent nullifiers, the cursor, and the MMR/SMT roots
+        // all survive.
+        let node = FullNode::<FullState>::open(config, dir.clone()).unwrap();
+        assert!(node.state().is_spent(&sigil(1).nullifier()));
+        assert!(node.state().is_spent(&sigil(3).nullifier()));
+        assert!(!node.state().is_spent(&sigil(99).nullifier()));
+        assert_eq!(node.cursor().unwrap(), cursor);
+        assert_eq!(node.cursor().unwrap().height, 2);
+        assert_eq!(node.cursor().unwrap().block_hash, [2u8; 32]);
+        assert_eq!(node.root(), root);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
