@@ -27,14 +27,16 @@ pub trait Accumulator {
     /// A succinct commitment to the entire accumulator state.
     type Root;
 
-    /// Append a single item, returning the resulting root.
-    fn append(&mut self, item: Self::Item) -> Self::Root;
+    /// Append a single item. Read the new commitment with
+    /// [`Accumulator::get_root`].
+    fn append(&mut self, item: Self::Item);
 
-    /// Append a batch of items, returning the resulting root.
+    /// Append a batch of items.
     ///
-    /// Equivalent to calling [`Accumulator::append`] for each item, but
-    /// implementations may commit a single new root for the whole batch.
-    fn extend<I: IntoIterator<Item = Self::Item>>(&mut self, items: I) -> Self::Root;
+    /// Equivalent to calling [`Accumulator::append`] for each item. Named
+    /// `batch_append` rather than `extend` to avoid clashing with the standard
+    /// [`Extend`] trait.
+    fn batch_append<I: IntoIterator<Item = Self::Item>>(&mut self, items: I);
 
     /// Retrieve the item stored under `key`, if one exists.
     fn retrieve(&self, key: &Self::Key) -> Option<Self::Item>;
@@ -65,11 +67,9 @@ pub trait InclusionAccumulator: Accumulator {
 /// the window, its items are removed. Append-only structures (e.g. an MMR)
 /// simply do not implement this.
 pub trait RemovableAccumulator: Accumulator {
-    /// Remove the item stored under `key`, returning the resulting root.
-    ///
-    /// Removing a key that holds no item is a no-op and returns the current
-    /// root.
-    fn remove(&mut self, key: &Self::Key) -> Self::Root;
+    /// Remove the item stored under `key`. Removing a key that holds no item is
+    /// a no-op. Read the new commitment with [`Accumulator::get_root`].
+    fn remove(&mut self, key: &Self::Key);
 }
 
 /// An accumulator that can prove and verify non-inclusion of a key.

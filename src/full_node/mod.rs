@@ -113,7 +113,7 @@ pub struct InclusionOnly(pub MmrAccumulator);
 
 impl LedgerState for InclusionOnly {
     fn apply(&mut self, nullifiers: &[Digest]) {
-        self.0.extend(nullifiers.iter().copied());
+        self.0.batch_append(nullifiers.iter().copied());
     }
 
     fn expire(&mut self, _nullifiers: &[Digest]) {}
@@ -136,7 +136,7 @@ pub struct NonInclusionOnly(pub SmtAccumulator);
 
 impl LedgerState for NonInclusionOnly {
     fn apply(&mut self, nullifiers: &[Digest]) {
-        self.0.extend(nullifiers.iter().copied());
+        self.0.batch_append(nullifiers.iter().copied());
     }
 
     fn expire(&mut self, nullifiers: &[Digest]) {
@@ -166,8 +166,8 @@ pub struct FullState {
 
 impl LedgerState for FullState {
     fn apply(&mut self, nullifiers: &[Digest]) {
-        self.mmr.extend(nullifiers.iter().copied());
-        self.smt.extend(nullifiers.iter().copied());
+        self.mmr.batch_append(nullifiers.iter().copied());
+        self.smt.batch_append(nullifiers.iter().copied());
     }
 
     fn expire(&mut self, nullifiers: &[Digest]) {

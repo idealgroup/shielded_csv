@@ -62,24 +62,20 @@ impl Accumulator for SmtAccumulator {
     type Key = Digest;
     type Root = Digest;
 
-    fn append(&mut self, item: Digest) -> Digest {
+    fn append(&mut self, item: Digest) {
         assert_ne!(
             item, [0u8; 32],
             "the all-zero item is reserved for absent leaves"
         );
-        let root = self
-            .tree
+        self.tree
             .update(to_h256(&key_of(&item)), to_h256(&item))
             .expect("in-memory store");
-        to_digest(root)
     }
 
-    fn extend<I: IntoIterator<Item = Digest>>(&mut self, items: I) -> Digest {
-        let mut root = self.get_root();
+    fn batch_append<I: IntoIterator<Item = Digest>>(&mut self, items: I) {
         for item in items {
-            root = self.append(item);
+            self.append(item);
         }
-        root
     }
 
     fn retrieve(&self, key: &Digest) -> Option<Digest> {
@@ -97,12 +93,10 @@ impl Accumulator for SmtAccumulator {
 }
 
 impl RemovableAccumulator for SmtAccumulator {
-    fn remove(&mut self, key: &Digest) -> Digest {
-        let root = self
-            .tree
+    fn remove(&mut self, key: &Digest) {
+        self.tree
             .update(to_h256(key), H256::zero())
             .expect("in-memory store");
-        to_digest(root)
     }
 }
 
@@ -143,11 +137,13 @@ mod tests {
     #[test]
     fn append_retrieve_remove_round_trip() {
         let mut acc = SmtAccumulator::new();
-        let root_after_insert = acc.append(item(1));
+        acc.append(item(1));
+        let root_after_insert = acc.get_root();
         assert_ne!(root_after_insert, ZERO_DIGEST);
         assert_eq!(acc.retrieve(&key_of(&item(1))), Some(item(1)));
 
-        let root_after_remove = acc.remove(&key_of(&item(1)));
+        acc.remove(&key_of(&item(1)));
+        let root_after_remove = acc.get_root();
         assert_eq!(root_after_remove, ZERO_DIGEST);
         assert_eq!(acc.retrieve(&key_of(&item(1))), None);
     }
@@ -155,7 +151,8 @@ mod tests {
     #[test]
     fn non_inclusion_proofs() {
         let mut acc = SmtAccumulator::new();
-        let root = acc.extend((0..5).map(item));
+        acc.batch_append((0..5).map(item));
+        let root = acc.get_root();
 
         // Absent key: proof verifies.
         let absent = key_of(&item(42));
@@ -183,7 +180,7 @@ mod tests {
         // Insert a nullifier, prove it is present (non-inclusion fails),
         // age it out of the window, prove non-inclusion succeeds again.
         let mut acc = SmtAccumulator::new();
-        acc.extend((0..4).map(item));
+        acc.batch_append((0..4).map(item));
         let key = key_of(&item(0));
 
         let root = acc.get_root();
@@ -191,7 +188,8 @@ mod tests {
         assert!(!SmtAccumulator::verify_non_inclusion(&root, &key, &proof));
 
         // Block containing item(0) falls out of the B-block window.
-        let root = acc.remove(&key);
+        acc.remove(&key);
+        let root = acc.get_root();
         let proof = acc.get_non_inclusion_proof(&key);
         assert!(SmtAccumulator::verify_non_inclusion(&root, &key, &proof));
 
@@ -202,14 +200,14 @@ mod tests {
     #[test]
     fn root_is_insertion_order_independent() {
         let mut a = SmtAccumulator::new();
-        a.extend([item(1), item(2), item(3)]);
+        a.batch_append([item(1), item(2), item(3)]);
         let mut b = SmtAccumulator::new();
-        b.extend([item(3), item(1), item(2)]);
+        b.batch_append([item(3), item(1), item(2)]);
         assert_eq!(a.get_root(), b.get_root());
 
         // And removal returns to the same root as never having inserted.
         let mut c = SmtAccumulator::new();
-        c.extend([item(1), item(2), item(3), item(4)]);
+        c.batch_append([item(1), item(2), item(3), item(4)]);
         c.remove(&key_of(&item(4)));
         assert_eq!(a.get_root(), c.get_root());
     }

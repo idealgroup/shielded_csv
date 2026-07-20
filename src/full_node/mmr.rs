@@ -72,11 +72,11 @@ impl Accumulator for MmrAccumulator {
     type Key = u64;
     type Root = Digest;
 
-    fn append(&mut self, item: Digest) -> Digest {
-        self.extend([item])
+    fn append(&mut self, item: Digest) {
+        self.batch_append([item]);
     }
 
-    fn extend<I: IntoIterator<Item = Digest>>(&mut self, items: I) -> Digest {
+    fn batch_append<I: IntoIterator<Item = Digest>>(&mut self, items: I) {
         let items: Vec<Digest> = items.into_iter().collect();
         let mut mmr = self.mmr();
         for item in &items {
@@ -87,7 +87,6 @@ impl Accumulator for MmrAccumulator {
         drop(mmr);
         self.mmr_size = new_size;
         self.leaves.extend(items);
-        self.get_root()
     }
 
     fn retrieve(&self, key: &u64) -> Option<Digest> {
@@ -162,7 +161,8 @@ mod tests {
     #[test]
     fn tampered_proofs_are_rejected() {
         let mut acc = MmrAccumulator::new();
-        let root = acc.extend((0..5).map(item));
+        acc.batch_append((0..5).map(item));
+        let root = acc.get_root();
 
         let proof = acc.get_inclusion_proof(&2).unwrap();
         // Wrong item under a valid proof.
@@ -188,7 +188,7 @@ mod tests {
     #[test]
     fn old_proofs_fail_against_new_root_but_leaf_stays_provable() {
         let mut acc = MmrAccumulator::new();
-        acc.extend((0..4).map(item));
+        acc.batch_append((0..4).map(item));
         let old_root = acc.get_root();
         let old_proof = acc.get_inclusion_proof(&1).unwrap();
         assert!(MmrAccumulator::verify_inclusion(
@@ -197,7 +197,8 @@ mod tests {
             &old_proof
         ));
 
-        let new_root = acc.append(item(4));
+        acc.append(item(4));
+        let new_root = acc.get_root();
         assert_ne!(old_root, new_root);
         // The old proof still verifies against the root it was made for,
         // and a fresh proof covers the new root.
@@ -215,14 +216,15 @@ mod tests {
     }
 
     #[test]
-    fn extend_matches_sequential_appends() {
+    fn batch_append_matches_sequential_appends() {
         let mut a = MmrAccumulator::new();
-        let root_batch = a.extend((0..6).map(item));
+        a.batch_append((0..6).map(item));
+        let root_batch = a.get_root();
         let mut b = MmrAccumulator::new();
-        let mut root_seq = ZERO_DIGEST;
         for i in 0..6 {
-            root_seq = b.append(item(i));
+            b.append(item(i));
         }
+        let root_seq = b.get_root();
         assert_eq!(root_batch, root_seq);
     }
 }
