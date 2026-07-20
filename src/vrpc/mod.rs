@@ -1,23 +1,24 @@
 //! The vRPC (verifiable RPC): a read-only service that serves clients real,
-//! self-verifying non-inclusion proofs over a *configurable* window of DA
-//! blocks, plus a validator-signed [`StateRoot`](crate::ledger::StateRoot) they can trust out-of-band.
+//! self-verifying non-inclusion proofs, plus a validator-signed
+//! [`StateRoot`](crate::ledger::StateRoot) they can trust out-of-band.
 //!
-//! A wallet building a transaction must show its nullifier has not already been
-//! spent — a non-inclusion proof against the ledger's sliding SMT window. The
-//! vRPC runs a pruned [`Ledger<NonInclusionOnly>`]: it scans the DA layer (like
-//! the publisher) but keeps only the non-inclusion accumulator, so it is cheap
-//! to run and can be replicated.
+//! A wallet building a transaction must show its nullifier has not already
+//! been spent — a non-inclusion proof against the ledger's sliding SMT
+//! window. The vRPC runs a pruned [`Ledger<NonInclusionOnly>`]: it scans the
+//! DA layer (like the publisher) but keeps only the non-inclusion side, so it
+//! is cheap to run and can be replicated.
 //!
-//! # Configurable window
+//! # Consensus window `B` vs. retention `B'`
 //!
-//! The window the vRPC serves, [`VrpcConfig::window_blocks`] (`B'`), is
-//! independent of the publisher's *consensus* window `B`. A vRPC typically runs
-//! a **wider** window (e.g. `2 * B`): consensus only guarantees uniqueness over
-//! the last `B` nullifier-bearing blocks, but a wallet wants to prove its
-//! nullifier is fresh against a safer, deeper horizon before a sigil is final.
-//! Because [`Ledger`] expiry counts nullifier-bearing blocks against its own
-//! `window_blocks`, serving a wider window is just a larger config — the vRPC
-//! retains (and can disprove membership over) more blocks than consensus does.
+//! There is ONE consensus window `B` ([`VrpcConfig::window_blocks`]) — every
+//! node expires nullifiers from the SMT after `B` nullifier-bearing blocks,
+//! so all nodes agree on the SMT root. What distinguishes a vRPC is
+//! *retention* `B'` ([`VrpcConfig::retention_blocks`]): it keeps the last
+//! `B'` per-block SMT roots (committed in the SMT-history MMR, part of the
+//! signed root) plus enough block data to rebuild any of those historical
+//! windows — so it can serve a non-inclusion proof *as of* any
+//! nullifier-bearing block within `B'`, however long ago that window itself
+//! expired. See [`HistoricalNonInclusionResponse`].
 //!
 //! # Trust
 //!
@@ -37,8 +38,8 @@ use crate::ledger::smt::{
     CompiledInclusionProof, CompiledNonInclusionProof, SmtAccumulator, key_of,
 };
 use crate::ledger::{
-    BlockOutcome, Cursor, FullState, Ledger, LedgerConfig, LedgerState, NonInclusionOnly,
-    SignedRoot, ValidatorKey, WindowQueries,
+    BlockOutcome, Cursor, FullState, HistoricalNonInclusion, Ledger, LedgerConfig, LedgerState,
+    NonInclusionOnly, SignedRoot, ValidatorKey, WindowQueries,
 };
 use crate::poseidon::Digest;
 
@@ -48,10 +49,12 @@ pub mod server;
 /// Configuration for a [`Vrpc`] service.
 #[derive(Debug, Clone, Copy)]
 pub struct VrpcConfig {
-    /// The non-inclusion window `B'` this vRPC serves proofs over, in
-    /// nullifier-bearing DA blocks. Independent of (and typically `>=`) the
-    /// publisher's consensus window `B` — e.g. `2 * B`.
+    /// The *consensus* uniqueness window `B`, in nullifier-bearing DA blocks
+    /// — the same value every node runs.
     pub window_blocks: u32,
+    /// Retention `B'` (`>= B`): how many nullifier-bearing blocks back the
+    /// vRPC can serve *historical* non-inclusion proofs for.
+    pub retention_blocks: u32,
 }
 
 /// A verifiable-RPC service, generic over its ledger shape: pruned
@@ -96,9 +99,12 @@ where
     }
 
     fn ledger_config(config: VrpcConfig) -> LedgerConfig {
-        LedgerConfig {
-            window_blocks: config.window_blocks,
-        }
+        // To rebuild the window as of any of the last B' checkpoints, the
+        // deque must retain the B blocks *before* the oldest one too.
+        LedgerConfig::with_retention(
+            config.window_blocks,
+            config.retention_blocks + config.window_blocks,
+        )
     }
 
     /// The resume cursor (last ingested DA block), or `None` if it has ingested
@@ -127,9 +133,14 @@ where
         self.ledger.ingest_block(height, payloads)
     }
 
-    /// The window `B'` this vRPC serves.
+    /// The consensus uniqueness window `B`.
     pub fn window_blocks(&self) -> u32 {
         self.config.window_blocks
+    }
+
+    /// The retention `B'`: how far back historical proofs are served.
+    pub fn retention_blocks(&self) -> u32 {
+        self.config.retention_blocks
     }
 
     /// The height of the last ingested DA block, or `None`.
@@ -164,6 +175,23 @@ where
         }
     }
 
+    /// A complete, self-verifying *historical* non-inclusion response:
+    /// `nullifier` was absent from the consensus window as of
+    /// nullifier-bearing block `height`. `None` if `height` bears no
+    /// nullifiers or is beyond retention.
+    pub fn historical_non_inclusion(
+        &self,
+        nullifier: Digest,
+        height: u32,
+    ) -> Option<HistoricalNonInclusionResponse> {
+        Some(HistoricalNonInclusionResponse {
+            nullifier,
+            historical: self.ledger.historical_non_inclusion(&nullifier, height)?,
+            signed_root: self.signed_root(),
+            tip_height: self.ledger.last_height(),
+        })
+    }
+
     /// A complete, self-verifying *inclusion* response for `nullifier`, or
     /// `None` if it is not in the retained window (never spent, or expired).
     /// This is what a payment recipient checks: the sender's transition landed.
@@ -190,7 +218,7 @@ pub struct NonInclusionResponse {
     pub proof: CompiledNonInclusionProof,
     /// The validator-signed root the proof verifies against.
     pub signed_root: SignedRoot,
-    /// The window `B'` the serving vRPC covers.
+    /// The consensus uniqueness window `B`.
     pub window_blocks: u32,
     /// The vRPC's last ingested DA height (freshness), or `None`.
     pub tip_height: Option<u32>,
@@ -225,6 +253,51 @@ impl NonInclusionResponse {
             return false;
         };
         SmtAccumulator::verify_compiled_non_inclusion(&root, &key_of(&self.nullifier), &self.proof)
+    }
+}
+
+/// A [`HistoricalNonInclusion`] bundled with the signed current root it
+/// verifies against: `nullifier` was absent from the consensus window as of
+/// block `historical.height` — provable long after that window expired,
+/// because the historical SMT root is committed in the signed root's
+/// SMT-history MMR.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoricalNonInclusionResponse {
+    /// The nullifier this proves was absent as of the historical block.
+    pub nullifier: Digest,
+    /// The historical window snapshot proof.
+    pub historical: HistoricalNonInclusion,
+    /// The validator-signed *current* root the proof verifies against.
+    pub signed_root: SignedRoot,
+    /// The vRPC's last ingested DA height (freshness), or `None`.
+    pub tip_height: Option<u32>,
+}
+
+impl HistoricalNonInclusionResponse {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        bincode::serde::encode_to_vec(self, bincode::config::standard())
+            .expect("response serialises")
+    }
+
+    /// Decode a response; `None` unless `bytes` is exactly one bincode-encoded
+    /// response with no trailing data.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (response, read): (Self, usize) =
+            bincode::serde::decode_from_slice(bytes, bincode::config::standard()).ok()?;
+        (read == bytes.len()).then_some(response)
+    }
+
+    /// Verify against `expected_validator` (same pinning rules as
+    /// [`NonInclusionResponse::verify`]): signed current root, historical
+    /// root committed in its SMT-history MMR, nullifier absent from it.
+    pub fn verify(&self, expected_validator: &XOnlyPublicKey) -> bool {
+        if &self.signed_root.validator != expected_validator || !self.signed_root.verify() {
+            return false;
+        }
+        let Some(history_root) = self.signed_root.root.smt_history else {
+            return false;
+        };
+        self.historical.verify(&history_root, &self.nullifier)
     }
 }
 
@@ -293,13 +366,19 @@ mod tests {
         ValidatorKey::new(SecretKey::from_slice(&[7u8; 32]).unwrap())
     }
 
-    fn vrpc(window_blocks: u32) -> Vrpc {
-        Vrpc::new(VrpcConfig { window_blocks }, validator_key())
+    fn vrpc(window_blocks: u32, retention_blocks: u32) -> Vrpc {
+        Vrpc::new(
+            VrpcConfig {
+                window_blocks,
+                retention_blocks,
+            },
+            validator_key(),
+        )
     }
 
     #[test]
     fn serves_verifiable_non_inclusion_over_the_configured_window() {
-        let mut vrpc = vrpc(4);
+        let mut vrpc = vrpc(4, 8);
         let validator = vrpc.validator_pubkey();
 
         vrpc.ingest_block(1, [encode_bundle(&[sigil(1)])]);
@@ -320,28 +399,44 @@ mod tests {
     }
 
     #[test]
-    fn wider_window_disproves_membership_consensus_already_expired() {
-        // The vRPC runs a wide window B' = 4. A B = 2 consensus window would
-        // expire sigil(1) after two later nullifier-bearing blocks, but the
-        // vRPC still retains it, so it can still prove sigil(1) *is* present
-        // (non-inclusion fails) where consensus no longer could.
-        let mut vrpc = vrpc(4);
+    fn serves_historical_non_inclusion_after_consensus_expiry() {
+        // Consensus window B = 2, retention B' = 4: the SMT expires like
+        // every node's, but historical windows stay provable.
+        let mut vrpc = vrpc(2, 4);
         let validator = vrpc.validator_pubkey();
-        // Four nullifier-bearing blocks: the B'=4 window holds sigils 1..=4.
         for i in 1..=4u128 {
             vrpc.ingest_block(i as u32, [encode_bundle(&[sigil(i)])]);
         }
-        // sigil(1) is the oldest of four retained blocks — still inside B'=4.
-        assert!(!vrpc.non_inclusion(sigil(1).nullifier()).verify(&validator));
 
-        // A fifth nullifier-bearing block expires block 1 from the B'=4 window.
-        vrpc.ingest_block(5, [encode_bundle(&[sigil(5)])]);
+        // Consensus-honest: sigil(1) has expired from the B=2 window, so its
+        // CURRENT non-inclusion verifies (that is what consensus says).
         assert!(vrpc.non_inclusion(sigil(1).nullifier()).verify(&validator));
-    }
 
+        // The historical window as of block 1 still proves what mattered at
+        // publication time: a fresh nullifier was absent...
+        let fresh = sigil(9).nullifier();
+        let response = vrpc.historical_non_inclusion(fresh, 1).unwrap();
+        let wire = HistoricalNonInclusionResponse::from_bytes(&response.to_bytes()).unwrap();
+        assert!(wire.verify(&validator));
+
+        // ...while sigil(1) itself was PRESENT at block 1, so its historical
+        // "non-inclusion" must not verify.
+        let spent = vrpc
+            .historical_non_inclusion(sigil(1).nullifier(), 1)
+            .unwrap();
+        assert!(!spent.verify(&validator));
+
+        // A height bearing no nullifiers is not provable, and neither is one
+        // beyond retention.
+        assert!(vrpc.historical_non_inclusion(fresh, 99).is_none());
+        for i in 5..=9u128 {
+            vrpc.ingest_block(i as u32, [encode_bundle(&[sigil(i)])]);
+        }
+        assert!(vrpc.historical_non_inclusion(fresh, 1).is_none());
+    }
     #[test]
     fn serves_verifiable_inclusion_for_spent_nullifiers() {
-        let mut vrpc = vrpc(2);
+        let mut vrpc = vrpc(2, 8);
         let validator = vrpc.validator_pubkey();
 
         // Unspent: no membership proof exists.
@@ -367,7 +462,13 @@ mod tests {
     fn full_vrpc_serves_window_and_history_from_one_ledger() {
         use crate::archive::ArchiveApi;
 
-        let mut vrpc: FullVrpc = FullVrpc::new(VrpcConfig { window_blocks: 2 }, validator_key());
+        let mut vrpc: FullVrpc = FullVrpc::new(
+            VrpcConfig {
+                window_blocks: 2,
+                retention_blocks: 4,
+            },
+            validator_key(),
+        );
         let validator = vrpc.validator_pubkey();
         let nullifier = sigil(1).nullifier();
 
@@ -399,7 +500,7 @@ mod tests {
 
     #[test]
     fn signed_root_binds_to_the_validator() {
-        let vrpc = vrpc(4);
+        let vrpc = vrpc(4, 8);
         let signed = vrpc.signed_root();
         assert!(signed.verify());
         assert_eq!(signed.validator, vrpc.validator_pubkey());

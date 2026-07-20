@@ -30,6 +30,9 @@ pub const DEFAULT_FILE: &str = "shielded_csv.toml";
 pub struct Config {
     /// DA backend for all services: `memory` or `mutinynet`.
     pub da: Option<String>,
+    /// The consensus uniqueness window `B`, in nullifier-bearing blocks —
+    /// a protocol parameter, identical for every service.
+    pub window: Option<u32>,
     /// Funded secret key (hex) for the DA layer (publishing and scanner
     /// construction).
     pub secret: Option<String>,
@@ -58,8 +61,6 @@ pub struct PublisherSection {
     pub enable: Option<bool>,
     /// Address the publisher binds its REST API on.
     pub addr: Option<String>,
-    /// Consensus uniqueness window `B`, in nullifier-bearing blocks.
-    pub window: Option<u32>,
     /// Maximum sigils per published bundle.
     pub bundle: Option<usize>,
     /// Seconds between publish (flush) attempts.
@@ -75,8 +76,9 @@ pub struct VrpcSection {
     pub enable: Option<bool>,
     /// Address the vRPC binds its REST API on.
     pub addr: Option<String>,
-    /// The non-inclusion window `B'` served, in nullifier-bearing blocks.
-    pub window: Option<u32>,
+    /// Retention `B'`: how many nullifier-bearing blocks back historical
+    /// non-inclusion proofs are served.
+    pub retention: Option<u32>,
     /// Directory to persist the window + scan cursor in.
     pub data_dir: Option<PathBuf>,
 }
@@ -164,9 +166,9 @@ mod tests {
         assert_eq!(config.da.as_deref(), Some("mutinynet"));
         assert!(config.secret.is_some());
         assert!(config.validator.is_some());
-        // Services.
-        assert_eq!(config.publisher.window, Some(8));
-        assert_eq!(config.vrpc.window, Some(16));
+        // Consensus + services.
+        assert_eq!(config.window, Some(8));
+        assert_eq!(config.vrpc.retention, Some(16));
         assert!(config.archive.data_dir.is_some());
         // The wallet derives every endpoint from the service sections.
         assert_eq!(
@@ -208,12 +210,12 @@ mod tests {
         assert_eq!(shipped.archive.enable, Some(true));
         assert!(shipped.validator.is_some());
         assert_eq!(shipped.publisher.addr.as_deref(), Some("127.0.0.1:8080"));
-        assert_eq!(shipped.publisher.window, Some(8));
+        assert_eq!(shipped.window, Some(8));
         assert_eq!(shipped.publisher.bundle, Some(4));
         assert_eq!(shipped.publisher.interval, Some(2));
         assert!(shipped.publisher.data_dir.is_some());
         assert_eq!(shipped.vrpc.addr.as_deref(), Some("127.0.0.1:8090"));
-        assert_eq!(shipped.vrpc.window, Some(16));
+        assert_eq!(shipped.vrpc.retention, Some(16));
         assert!(shipped.vrpc.data_dir.is_some());
         assert_eq!(shipped.archive.addr.as_deref(), Some("127.0.0.1:8100"));
         assert!(shipped.archive.data_dir.is_some());
@@ -235,6 +237,7 @@ mod tests {
             .join("\n");
         let full: Config = toml::from_str(&uncommented).expect("example options all parse");
         assert!(full.da.is_some());
+        assert!(full.window.is_some());
         assert!(full.secret.is_some());
         assert!(full.marker.is_some());
         assert!(full.validator.is_some());
@@ -243,12 +246,11 @@ mod tests {
         assert!(full.vrpc.enable.is_some());
         assert!(full.archive.enable.is_some());
         assert!(full.publisher.addr.is_some());
-        assert!(full.publisher.window.is_some());
         assert!(full.publisher.bundle.is_some());
         assert!(full.publisher.interval.is_some());
         assert!(full.publisher.data_dir.is_some());
         assert!(full.vrpc.addr.is_some());
-        assert!(full.vrpc.window.is_some());
+        assert!(full.vrpc.retention.is_some());
         assert!(full.vrpc.data_dir.is_some());
         assert!(full.archive.addr.is_some());
         assert!(full.archive.data_dir.is_some());

@@ -10,6 +10,9 @@
 //! - `GET /root`                   — the validator-signed [`SignedRoot`](crate::ledger::SignedRoot) (bincode).
 //! - `GET /non-inclusion/{hex}`    — a [`NonInclusionResponse`](crate::vrpc::NonInclusionResponse) for a nullifier
 //!   given as 64 hex chars (bincode).
+//! - `GET /non-inclusion/{hex}/{height}` — a
+//!   [`HistoricalNonInclusionResponse`](crate::vrpc::HistoricalNonInclusionResponse) as of a past
+//!   nullifier-bearing block (bincode); 404 if unavailable.
 //! - `GET /inclusion/{hex}`        — an [`InclusionResponse`](crate::vrpc::InclusionResponse) proving the
 //!   nullifier IS in the window (bincode); 404 if it is not.
 
@@ -53,6 +56,10 @@ where
         .route("/status", get(status::<S>))
         .route("/root", get(root::<S>))
         .route("/non-inclusion/{nullifier}", get(non_inclusion::<S>))
+        .route(
+            "/non-inclusion/{nullifier}/{height}",
+            get(historical_non_inclusion::<S>),
+        )
         .route("/inclusion/{nullifier}", get(inclusion::<S>))
         .with_state(vrpc)
 }
@@ -118,6 +125,38 @@ where
     };
     let response = vrpc.lock().await.non_inclusion(nullifier);
     ([OCTET_STREAM], response.to_bytes()).into_response()
+}
+
+async fn historical_non_inclusion<S>(
+    State(vrpc): State<Arc<Mutex<VrpcService<S>>>>,
+    Path((nullifier, height)): Path<(String, u32)>,
+) -> impl IntoResponse
+where
+    S: LedgerState + Send + 'static,
+    Ledger<S>: WindowQueries,
+{
+    let nullifier = match parse_nullifier(&nullifier) {
+        Some(nullifier) => nullifier,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "nullifier must be 64 hex chars (32 bytes)",
+            )
+                .into_response();
+        }
+    };
+    match vrpc
+        .lock()
+        .await
+        .historical_non_inclusion(nullifier, height)
+    {
+        Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            "no nullifier-bearing block at that height within retention",
+        )
+            .into_response(),
+    }
 }
 
 async fn inclusion<S>(

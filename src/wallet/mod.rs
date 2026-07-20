@@ -348,6 +348,7 @@ mod tests {
         let root = StateRoot {
             inclusion: None,
             non_inclusion: Some([9u8; 32]),
+            smt_history: None,
         };
         w.anchor_ledger_state(root);
 

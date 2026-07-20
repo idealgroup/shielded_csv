@@ -2,8 +2,9 @@
 //! writes the bundles to the DA layer.
 //!
 //! In the first (permissioned) iteration of the protocol the publisher and
-//! validator are the same party, so the publisher owns a
-//! [`Ledger<FullState>`] view of the ledger: submissions are pre-checked
+//! validator are the same party, so the publisher owns a pruned
+//! [`Ledger<NonInclusionOnly>`] view of the ledger (the consensus window is
+//! all it needs for its checks): submissions are pre-checked
 //! against the current uniqueness window and the operator drives a single DA
 //! scan loop for both roles via [`Publisher::ingest_block`].
 //!
@@ -31,7 +32,7 @@ use secp256k1::XOnlyPublicKey;
 
 use crate::claim::sigil::{Sigil, encode_bundle};
 use crate::da::NullifierDa;
-use crate::ledger::{BlockOutcome, Cursor, FullState, Ledger, LedgerConfig, LedgerState};
+use crate::ledger::{BlockOutcome, Cursor, Ledger, LedgerConfig, LedgerState, NonInclusionOnly};
 use crate::transaction::Transaction;
 
 pub mod server;
@@ -74,7 +75,7 @@ pub struct Publisher<D: NullifierDa> {
     queue: Vec<Sigil>,
     /// The publisher's own view of the ledger (publisher = validator in the
     /// permissioned iteration).
-    validator: Ledger<FullState>,
+    validator: Ledger<NonInclusionOnly>,
 }
 
 impl<D: NullifierDa> Publisher<D> {
@@ -107,9 +108,7 @@ impl<D: NullifierDa> Publisher<D> {
     }
 
     fn validator_config(config: PublisherConfig) -> LedgerConfig {
-        LedgerConfig {
-            window_blocks: config.window_blocks,
-        }
+        LedgerConfig::new(config.window_blocks)
     }
 
     /// The validator's resume cursor (last ingested block), or `None` if it has
@@ -123,7 +122,7 @@ impl<D: NullifierDa> Publisher<D> {
     }
 
     /// The internal ledger view, e.g. for serving proofs.
-    pub fn validator(&self) -> &Ledger<FullState> {
+    pub fn validator(&self) -> &Ledger<NonInclusionOnly> {
         &self.validator
     }
 
@@ -387,8 +386,9 @@ mod tests {
         let payloads = publisher.da.published.lock().unwrap().clone();
         let outcome = publisher.ingest_block(1, payloads);
         assert_eq!((outcome.accepted, outcome.rejected), (5, 0));
-        assert!(outcome.root.inclusion.is_some());
+        assert!(outcome.root.inclusion.is_none());
         assert!(outcome.root.non_inclusion.is_some());
+        assert!(outcome.root.smt_history.is_some());
 
         // All five are now spent in the window.
         assert_eq!(publisher.submit(sigil(3)), Err(SubmitError::Spent));
@@ -421,10 +421,7 @@ mod tests {
         use super::*;
         use crate::da::NullifierScanner;
         use crate::da::annex::test_support::shared_da;
-        use crate::ledger::accumulator::{
-            Accumulator, InclusionAccumulator, NonInclusionAccumulator,
-        };
-        use crate::ledger::mmr::MmrAccumulator;
+        use crate::ledger::accumulator::NonInclusionAccumulator;
         use crate::ledger::smt::{SmtAccumulator, key_of};
 
         /// Print the shared test wallet's funding address.
@@ -533,29 +530,15 @@ mod tests {
                 );
             }
 
-            // The scanned publications landed in both accumulators: each
-            // nullifier is provably included in the MMR, and its
-            // non-inclusion proof must fail against the SMT root.
+            // The scanned publications landed in the window SMT (the pruned
+            // publisher keeps no MMR): each nullifier's non-inclusion proof
+            // must fail against the SMT root.
             let state = publisher.validator().state();
             let root = publisher.validator().root();
-            let inclusion_root = root.inclusion.expect("full state has an MMR root");
-            let non_inclusion_root = root.non_inclusion.expect("full state has an SMT root");
+            assert!(root.inclusion.is_none(), "a pruned publisher has no MMR");
+            let non_inclusion_root = root.non_inclusion.expect("window SMT root");
             for sigil in &sigils {
-                let nullifier = sigil.nullifier();
-
-                let leaf_index = (0..state.mmr.leaf_count())
-                    .find(|index| state.mmr.retrieve(index) == Some(nullifier))
-                    .expect("published nullifier appended to the MMR");
-                let proof = state
-                    .mmr
-                    .get_inclusion_proof(&leaf_index)
-                    .expect("retained leaf");
-                assert!(
-                    MmrAccumulator::verify_inclusion(&inclusion_root, &nullifier, &proof),
-                    "published nullifier must prove inclusion against the MMR root"
-                );
-
-                let key = key_of(&nullifier);
+                let key = key_of(&sigil.nullifier());
                 let proof = state.smt.get_non_inclusion_proof(&key);
                 assert!(
                     !SmtAccumulator::verify_non_inclusion(&non_inclusion_root, &key, &proof),

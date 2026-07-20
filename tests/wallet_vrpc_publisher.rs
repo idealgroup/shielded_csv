@@ -28,7 +28,13 @@ async fn wallet_fetches_proof_from_vrpc_and_publisher_verifies_it() {
 
     // The vRPC: a pruned non-inclusion ledger over a wide window (B'=16),
     // signing roots with `validator`.
-    let mut vrpc = Vrpc::new(VrpcConfig { window_blocks: 16 }, validator);
+    let mut vrpc = Vrpc::new(
+        VrpcConfig {
+            window_blocks: 16,
+            retention_blocks: 32,
+        },
+        validator,
+    );
 
     // The publisher: consensus window B=8, and it REQUIRES every submission to
     // carry a non-inclusion proof signed by the vRPC's validator.
@@ -137,7 +143,13 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
 
     // A deliberately tiny vRPC window (B'=2) so history expires quickly; the
     // archive keeps everything.
-    let mut vrpc = Vrpc::new(VrpcConfig { window_blocks: 2 }, key());
+    let mut vrpc = Vrpc::new(
+        VrpcConfig {
+            window_blocks: 2,
+            retention_blocks: 4,
+        },
+        key(),
+    );
     let mut archive = Archive::new(key());
     let mut publisher = Publisher::new(
         da.clone(),

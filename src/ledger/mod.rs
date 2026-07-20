@@ -55,14 +55,40 @@ use crate::poseidon::Digest;
 
 #[derive(Debug, Clone, Copy)]
 pub struct LedgerConfig {
-    /// The uniqueness window `B`: nullifiers must be unique among the last
-    /// `window_blocks` DA blocks that contributed at least one accepted
-    /// nullifier. Blocks without accepted nullifiers do not occupy a
-    /// window slot.
+    /// The *consensus* uniqueness window `B`: nullifiers must be unique among
+    /// the last `window_blocks` DA blocks that contributed at least one
+    /// accepted nullifier. Blocks without accepted nullifiers do not occupy a
+    /// window slot. Every node runs the same `B` — the SMT always expires
+    /// after `B` blocks, so all nodes agree on the SMT root.
     ///
     /// Which accumulators the ledger maintains (inclusion, non-inclusion, or
     /// both) is chosen at the type level by its [`LedgerState`] parameter.
     pub window_blocks: u32,
+    /// How many nullifier-bearing block entries to *retain* (`>= B`).
+    /// Retention does not affect consensus: entries past `B` are already
+    /// expired from the SMT, but keeping them lets the node rebuild the
+    /// window SMT as of a recent historical block and serve non-inclusion
+    /// proofs against historical roots (what a vRPC does over `B'`).
+    pub retention_blocks: u32,
+}
+
+impl LedgerConfig {
+    /// A consensus-only config: retain exactly the window.
+    pub const fn new(window_blocks: u32) -> Self {
+        Self {
+            window_blocks,
+            retention_blocks: window_blocks,
+        }
+    }
+
+    /// Retain `retention_blocks` (clamped to at least the window) of history
+    /// beyond consensus, for serving historical non-inclusion proofs.
+    pub fn with_retention(window_blocks: u32, retention_blocks: u32) -> Self {
+        Self {
+            window_blocks,
+            retention_blocks: retention_blocks.max(window_blocks),
+        }
+    }
 }
 
 /// A ledger block height.
@@ -75,6 +101,11 @@ pub struct BlockHeight(pub u32);
 pub struct StateRoot {
     pub inclusion: Option<Digest>,
     pub non_inclusion: Option<Digest>,
+    /// Root of the SMT-history MMR: one leaf per nullifier-bearing block,
+    /// committing that block's height and post-block SMT root (see
+    /// [`history_leaf`]). Lets historical non-inclusion proofs verify against
+    /// the *current* signed root.
+    pub smt_history: Option<Digest>,
 }
 
 impl StateRoot {
@@ -83,16 +114,20 @@ impl StateRoot {
         Self {
             inclusion: None,
             non_inclusion: None,
+            smt_history: None,
         }
     }
 
-    /// Deterministic 66-byte encoding of both accumulator roots, each tagged
+    /// Deterministic 99-byte encoding of the accumulator roots, each tagged
     /// so an absent (`None`) root is distinct from a present all-zero one.
     /// Used as the preimage of validator attestations and inside account-state
     /// commitments.
-    pub fn commitment_bytes(&self) -> [u8; 66] {
-        let mut bytes = [0u8; 66];
-        for (slot, root) in [self.inclusion, self.non_inclusion].into_iter().enumerate() {
+    pub fn commitment_bytes(&self) -> [u8; 99] {
+        let mut bytes = [0u8; 99];
+        for (slot, root) in [self.inclusion, self.non_inclusion, self.smt_history]
+            .into_iter()
+            .enumerate()
+        {
             if let Some(digest) = root {
                 bytes[slot * 33] = 1;
                 bytes[slot * 33 + 1..(slot + 1) * 33].copy_from_slice(&digest);
@@ -203,6 +238,28 @@ pub trait LedgerState: Default {
 
     /// Truncate the MMR to `leaves`/`nodes` (a no-op for states without one).
     fn truncate_mmr(&mut self, leaves: u64, nodes: u64);
+
+    /// Record the post-block SMT root for `height` into the SMT-history MMR
+    /// (a no-op for states without a window). Called once per
+    /// nullifier-bearing block, after apply + expiry.
+    fn record_history(&mut self, height: u32);
+
+    /// The SMT-history MMR's `(leaf_count, node_count)`, or `None` for
+    /// states without one.
+    fn history_counts(&self) -> Option<(u64, u64)>;
+
+    /// Truncate the SMT-history MMR (a no-op for states without one).
+    fn truncate_history(&mut self, leaves: u64, nodes: u64);
+}
+
+/// The SMT-history MMR leaf item for (`height`, `smt_root`): the height is
+/// bound into the leaf so a verifier knows *which* block a historical root
+/// belongs to.
+pub fn history_leaf(height: u32, smt_root: &Digest) -> Digest {
+    let mut preimage = [0u8; 36];
+    preimage[..4].copy_from_slice(&height.to_le_bytes());
+    preimage[4..].copy_from_slice(smt_root);
+    crate::poseidon::hash_bytes(&preimage)
 }
 
 /// MMR over the full nullifier history. Cannot enforce uniqueness on its
@@ -225,6 +282,7 @@ impl LedgerState for InclusionOnly {
         StateRoot {
             inclusion: Some(self.0.get_root()),
             non_inclusion: None,
+            smt_history: None,
         }
     }
 
@@ -241,42 +299,61 @@ impl LedgerState for InclusionOnly {
     fn truncate_mmr(&mut self, leaves: u64, nodes: u64) {
         self.0.truncate(leaves, nodes);
     }
+
+    fn record_history(&mut self, _height: u32) {}
+
+    fn history_counts(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    fn truncate_history(&mut self, _leaves: u64, _nodes: u64) {}
 }
 
-/// SMT over the nullifiers of the last `B` nullifier-bearing blocks.
+/// Subdirectory holding the SMT-history MMR's files.
+const HISTORY_DIR: &str = "smt_history";
+
+/// SMT over the nullifiers of the last `B` nullifier-bearing blocks, plus
+/// the MMR of historical per-block SMT roots.
 #[derive(Default)]
-pub struct NonInclusionOnly(pub SmtAccumulator);
+pub struct NonInclusionOnly {
+    pub smt: SmtAccumulator,
+    pub history: MmrAccumulator,
+}
 
 impl LedgerState for NonInclusionOnly {
     fn apply(&mut self, nullifiers: &[Digest]) {
-        self.0.batch_append(nullifiers.iter().copied());
+        self.smt.batch_append(nullifiers.iter().copied());
     }
 
     fn expire(&mut self, nullifiers: &[Digest]) {
         for nullifier in nullifiers {
-            self.0.remove(&key_of(nullifier));
+            self.smt.remove(&key_of(nullifier));
         }
     }
 
     fn is_spent(&self, nullifier: &Digest) -> bool {
-        self.0.retrieve(&key_of(nullifier)).is_some()
+        self.smt.retrieve(&key_of(nullifier)).is_some()
     }
 
     fn root(&self) -> StateRoot {
         StateRoot {
             inclusion: None,
-            non_inclusion: Some(self.0.get_root()),
+            non_inclusion: Some(self.smt.get_root()),
+            smt_history: Some(self.history.get_root()),
         }
     }
 
-    fn open(_dir: &Path) -> io::Result<Self> {
+    fn open(dir: &Path) -> io::Result<Self> {
         // The SMT is bounded (last B blocks) and reconstructed from the window,
-        // so a pruned node keeps it in RAM.
-        Ok(Self::default())
+        // so a pruned node keeps it in RAM; the root history persists.
+        Ok(Self {
+            smt: SmtAccumulator::new(),
+            history: MmrAccumulator::open(&dir.join(HISTORY_DIR))?,
+        })
     }
 
     fn rebuild_window(&mut self, nullifiers: &[Digest]) {
-        self.0.batch_append(nullifiers.iter().copied());
+        self.smt.batch_append(nullifiers.iter().copied());
     }
 
     fn mmr_counts(&self) -> Option<(u64, u64)> {
@@ -284,13 +361,27 @@ impl LedgerState for NonInclusionOnly {
     }
 
     fn truncate_mmr(&mut self, _leaves: u64, _nodes: u64) {}
+
+    fn record_history(&mut self, height: u32) {
+        self.history
+            .append(history_leaf(height, &self.smt.get_root()));
+    }
+
+    fn history_counts(&self) -> Option<(u64, u64)> {
+        Some((self.history.leaf_count(), self.history.node_count()))
+    }
+
+    fn truncate_history(&mut self, leaves: u64, nodes: u64) {
+        self.history.truncate(leaves, nodes);
+    }
 }
 
-/// MMR + SMT: the full node state.
+/// MMR + SMT + SMT-root history: the full node state.
 #[derive(Default)]
 pub struct FullState {
     pub mmr: MmrAccumulator,
     pub smt: SmtAccumulator,
+    pub history: MmrAccumulator,
 }
 
 impl LedgerState for FullState {
@@ -313,6 +404,7 @@ impl LedgerState for FullState {
         StateRoot {
             inclusion: Some(self.mmr.get_root()),
             non_inclusion: Some(self.smt.get_root()),
+            smt_history: Some(self.history.get_root()),
         }
     }
 
@@ -320,6 +412,7 @@ impl LedgerState for FullState {
         Ok(Self {
             mmr: MmrAccumulator::open(dir)?,
             smt: SmtAccumulator::new(),
+            history: MmrAccumulator::open(&dir.join(HISTORY_DIR))?,
         })
     }
 
@@ -333,6 +426,19 @@ impl LedgerState for FullState {
 
     fn truncate_mmr(&mut self, leaves: u64, nodes: u64) {
         self.mmr.truncate(leaves, nodes);
+    }
+
+    fn record_history(&mut self, height: u32) {
+        self.history
+            .append(history_leaf(height, &self.smt.get_root()));
+    }
+
+    fn history_counts(&self) -> Option<(u64, u64)> {
+        Some((self.history.leaf_count(), self.history.node_count()))
+    }
+
+    fn truncate_history(&mut self, leaves: u64, nodes: u64) {
+        self.history.truncate(leaves, nodes);
     }
 }
 
@@ -369,6 +475,8 @@ struct Sidecar {
     /// checkpointed — so a re-ingested block cannot double-append. `None` for
     /// non-inclusion-only nodes (no MMR).
     mmr_counts: Option<(u64, u64)>,
+    /// Same crash-consistency checkpoint for the SMT-history MMR.
+    history_counts: Option<(u64, u64)>,
 }
 
 impl Sidecar {
@@ -398,10 +506,14 @@ impl Sidecar {
 pub struct Ledger<S: LedgerState> {
     config: LedgerConfig,
     state: S,
-    /// Accepted nullifiers per nullifier-bearing block, oldest first; the
-    /// oldest entry is expired once the window exceeds
-    /// `config.window_blocks` entries.
+    /// Accepted nullifiers per nullifier-bearing block, oldest first. An
+    /// entry is expired *from the SMT* once it slides past the consensus
+    /// window (`config.window_blocks`) but stays retained here up to
+    /// `config.retention_blocks` entries, for rebuilding historical windows.
     window: VecDeque<(u32, Vec<Digest>)>,
+    /// How many front entries of `window` are already expired from the SMT
+    /// (they are retention-only history).
+    expired_prefix: usize,
 
     last_height: Option<u32>,
     /// Hash of the block at `last_height`, for reorg detection on resume.
@@ -412,10 +524,15 @@ pub struct Ledger<S: LedgerState> {
 
 impl<S: LedgerState> Ledger<S> {
     pub fn new(config: LedgerConfig) -> Self {
+        assert!(
+            config.retention_blocks >= config.window_blocks,
+            "retention must cover at least the consensus window"
+        );
         Self {
             config,
             state: S::default(),
             window: VecDeque::new(),
+            expired_prefix: 0,
             last_height: None,
             last_block_hash: None,
             dir: None,
@@ -428,18 +545,32 @@ impl<S: LedgerState> Ledger<S> {
     /// calls checkpoint back to `dir`. Reused by any service that owns a full
     /// node (the publisher today, a standalone full-node binary later).
     pub fn open(config: LedgerConfig, dir: PathBuf) -> io::Result<Self> {
+        assert!(
+            config.retention_blocks >= config.window_blocks,
+            "retention must cover at least the consensus window"
+        );
         let sidecar = Sidecar::load(&dir)?;
         let mut state = S::open(&dir)?;
-        // Crash-consistency: truncate the MMR back to the last checkpoint so an
-        // append that outran its cursor is discarded before we resume (the same
-        // block is then re-ingested cleanly). A fresh dir has `None` and is left
-        // as-is.
+        // Crash-consistency: truncate the MMRs back to the last checkpoint so
+        // an append that outran its cursor is discarded before we resume (the
+        // same block is then re-ingested cleanly). A fresh dir has `None` and
+        // is left as-is.
         if let Some((leaves, nodes)) = sidecar.mmr_counts {
             state.truncate_mmr(leaves, nodes);
         }
+        if let Some((leaves, nodes)) = sidecar.history_counts {
+            state.truncate_history(leaves, nodes);
+        }
+        // Only the last `window_blocks` retained entries are live in the SMT;
+        // older retained entries are history for rebuilding past windows.
+        let expired_prefix = sidecar
+            .window
+            .len()
+            .saturating_sub(config.window_blocks as usize);
         let window_nullifiers: Vec<Digest> = sidecar
             .window
             .iter()
+            .skip(expired_prefix)
             .flat_map(|(_, nullifiers)| nullifiers.iter().copied())
             .collect();
         state.rebuild_window(&window_nullifiers);
@@ -447,6 +578,7 @@ impl<S: LedgerState> Ledger<S> {
             config,
             state,
             window: sidecar.window,
+            expired_prefix,
             last_height: sidecar.last_height,
             last_block_hash: sidecar.last_block_hash,
             dir: Some(dir),
@@ -488,6 +620,7 @@ impl<S: LedgerState> Ledger<S> {
             last_height: self.last_height,
             last_block_hash: self.last_block_hash,
             mmr_counts: self.state.mmr_counts(),
+            history_counts: self.state.history_counts(),
         }
         .save(dir)
     }
@@ -563,10 +696,21 @@ impl<S: LedgerState> Ledger<S> {
         // `window_blocks` nullifier-bearing blocks.
         if !accepted.is_empty() {
             self.window.push_back((height, accepted));
-            while self.window.len() > self.config.window_blocks as usize {
-                let (_, expired) = self.window.pop_front().expect("window is non-empty");
+            // Consensus expiry: entries sliding past B leave the SMT (but stay
+            // retained in the deque, marked by `expired_prefix`).
+            while self.window.len() - self.expired_prefix > self.config.window_blocks as usize {
+                let (_, expired) = &self.window[self.expired_prefix];
+                let expired = expired.clone();
                 self.state.expire(&expired);
+                self.expired_prefix += 1;
             }
+            // Retention: drop history-only entries beyond `retention_blocks`.
+            while self.window.len() > self.config.retention_blocks as usize {
+                self.window.pop_front().expect("window is non-empty");
+                self.expired_prefix -= 1;
+            }
+            // Record this block's post-expiry SMT root into the history MMR.
+            self.state.record_history(height);
         }
         self.last_height = Some(height);
 
@@ -576,6 +720,39 @@ impl<S: LedgerState> Ledger<S> {
             rejected,
             root: self.state.root(),
         }
+    }
+}
+
+/// A historical non-inclusion proof: `nullifier` was absent from the
+/// consensus window *as of* nullifier-bearing block `height`. The historical
+/// SMT root is authenticated by its inclusion (as [`history_leaf`]) in the
+/// SMT-history MMR, whose root the validator signs in the current
+/// [`StateRoot`] — so old proofs verify against the *current* signed root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoricalNonInclusion {
+    /// The nullifier-bearing block this window snapshot belongs to.
+    pub height: u32,
+    /// The SMT root as of `height` (covering the `B` blocks up to it).
+    pub smt_root: Digest,
+    /// Non-inclusion of the nullifier against `smt_root`.
+    pub smt_proof: CompiledNonInclusionProof,
+    /// Inclusion of `history_leaf(height, smt_root)` in the history MMR.
+    pub history_proof: MmrInclusionProof,
+}
+
+impl HistoricalNonInclusion {
+    /// Verify against the (signed) current `smt_history` root: the snapshot
+    /// root is genuine for `height`, and the nullifier is absent from it.
+    pub fn verify(&self, history_root: &Digest, nullifier: &Digest) -> bool {
+        MmrAccumulator::verify_inclusion(
+            history_root,
+            &history_leaf(self.height, &self.smt_root),
+            &self.history_proof,
+        ) && SmtAccumulator::verify_compiled_non_inclusion(
+            &self.smt_root,
+            &key_of(nullifier),
+            &self.smt_proof,
+        )
     }
 }
 
@@ -589,6 +766,58 @@ pub trait WindowQueries {
     /// A membership proof that `nullifier` IS in the retained window, or
     /// `None` if it is not (never spent, or already expired).
     fn compiled_inclusion_proof(&self, nullifier: &Digest) -> Option<CompiledInclusionProof>;
+
+    /// A [`HistoricalNonInclusion`] as of nullifier-bearing block `height`,
+    /// or `None` if `height` bears no nullifiers or is out of retention.
+    fn historical_non_inclusion(
+        &self,
+        nullifier: &Digest,
+        height: u32,
+    ) -> Option<HistoricalNonInclusion>;
+}
+
+/// Rebuild the window SMT as of the retained entry at `height` and prove
+/// `nullifier`'s non-inclusion against it, plus the history-MMR inclusion of
+/// that snapshot root. Retention permitting: the full window at that time
+/// must still be in the deque.
+fn prove_historical(
+    window: &VecDeque<(u32, Vec<Digest>)>,
+    history: &MmrAccumulator,
+    window_blocks: u32,
+    nullifier: &Digest,
+    height: u32,
+) -> Option<HistoricalNonInclusion> {
+    let idx = window.iter().position(|(h, _)| *h == height)?;
+    // Global ordinal of this entry among all checkpoints ever recorded: one
+    // history leaf is appended per nullifier-bearing block, so the deque's
+    // last entry has ordinal `leaf_count - 1`.
+    let ordinal = history.leaf_count() - window.len() as u64 + idx as u64;
+    // The window at that time covered ordinals (ordinal-B, ordinal]; all of
+    // them must still be retained to rebuild the snapshot.
+    let start_ordinal = ordinal.saturating_sub(window_blocks as u64 - 1);
+    let deque_start_global = history.leaf_count() - window.len() as u64;
+    if start_ordinal < deque_start_global {
+        return None;
+    }
+    let start_idx = (start_ordinal - deque_start_global) as usize;
+
+    let mut snapshot = SmtAccumulator::new();
+    for (_, nullifiers) in window.iter().skip(start_idx).take(idx - start_idx + 1) {
+        snapshot.batch_append(nullifiers.iter().copied());
+    }
+    let smt_root = snapshot.get_root();
+    debug_assert_eq!(
+        history.retrieve(&ordinal),
+        Some(history_leaf(height, &smt_root)),
+        "rebuilt snapshot must match the recorded history leaf"
+    );
+    let key = key_of(nullifier);
+    Some(HistoricalNonInclusion {
+        height,
+        smt_root,
+        smt_proof: snapshot.get_non_inclusion_proof(&key).compile(&key),
+        history_proof: history.get_inclusion_proof(&ordinal)?,
+    })
 }
 
 /// Full-history (MMR) queries an archive serves — implemented by every
@@ -618,11 +847,25 @@ impl HistoryQueries for Ledger<InclusionOnly> {
 
 impl WindowQueries for Ledger<NonInclusionOnly> {
     fn compiled_non_inclusion_proof(&self, nullifier: &Digest) -> CompiledNonInclusionProof {
-        compiled_non_inclusion(&self.state.0, nullifier)
+        compiled_non_inclusion(&self.state.smt, nullifier)
     }
 
     fn compiled_inclusion_proof(&self, nullifier: &Digest) -> Option<CompiledInclusionProof> {
-        self.state.0.compiled_inclusion_proof(nullifier)
+        self.state.smt.compiled_inclusion_proof(nullifier)
+    }
+
+    fn historical_non_inclusion(
+        &self,
+        nullifier: &Digest,
+        height: u32,
+    ) -> Option<HistoricalNonInclusion> {
+        prove_historical(
+            &self.window,
+            &self.state.history,
+            self.config.window_blocks,
+            nullifier,
+            height,
+        )
     }
 }
 
@@ -635,6 +878,20 @@ impl WindowQueries for Ledger<FullState> {
 
     fn compiled_inclusion_proof(&self, nullifier: &Digest) -> Option<CompiledInclusionProof> {
         self.state.smt.compiled_inclusion_proof(nullifier)
+    }
+
+    fn historical_non_inclusion(
+        &self,
+        nullifier: &Digest,
+        height: u32,
+    ) -> Option<HistoricalNonInclusion> {
+        prove_historical(
+            &self.window,
+            &self.state.history,
+            self.config.window_blocks,
+            nullifier,
+            height,
+        )
     }
 }
 
@@ -652,7 +909,7 @@ impl Ledger<InclusionOnly> {
 
 impl Ledger<NonInclusionOnly> {
     pub fn non_inclusion_proof(&self, nullifier: &Digest) -> SmtNonInclusionProof {
-        self.state.0.get_non_inclusion_proof(&key_of(nullifier))
+        self.state.smt.get_non_inclusion_proof(&key_of(nullifier))
     }
 }
 
@@ -687,7 +944,7 @@ mod tests {
     }
 
     fn full_state_node(window_blocks: u32) -> Ledger<FullState> {
-        Ledger::new(LedgerConfig { window_blocks })
+        Ledger::new(LedgerConfig::new(window_blocks))
     }
 
     #[test]
@@ -806,7 +1063,7 @@ mod tests {
 
     #[test]
     fn inclusion_only_node_has_no_window() {
-        let mut node: Ledger<InclusionOnly> = Ledger::new(LedgerConfig { window_blocks: 2 });
+        let mut node: Ledger<InclusionOnly> = Ledger::new(LedgerConfig::new(2));
         node.ingest_block(1, [bundle(&[1])]);
         // No non-inclusion window → the repeat is accepted; history is
         // append-only.
@@ -820,7 +1077,7 @@ mod tests {
     fn disk_node_reloads_state_and_cursor_on_reopen() {
         let dir = std::env::temp_dir().join("scsv_fullnode_persist_test");
         let _ = std::fs::remove_dir_all(&dir);
-        let config = LedgerConfig { window_blocks: 4 };
+        let config = LedgerConfig::new(4);
 
         let (root, cursor) = {
             let mut node = Ledger::<FullState>::open(config, dir.clone()).unwrap();
@@ -848,7 +1105,7 @@ mod tests {
     fn open_discards_un_checkpointed_mmr_appends() {
         let dir = std::env::temp_dir().join("scsv_ledger_crash_test");
         let _ = std::fs::remove_dir_all(&dir);
-        let config = LedgerConfig { window_blocks: 8 };
+        let config = LedgerConfig::new(8);
 
         // Commit block 1 (checkpointed).
         let root_after_1 = {

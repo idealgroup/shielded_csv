@@ -246,7 +246,7 @@ async fn send(
                 );
             }
             println!(
-                "  uniqueness: proof over B'={} blocks (vRPC tip {})",
+                "  uniqueness: proof over the consensus window B={} (vRPC tip {})",
                 proof.window_blocks,
                 proof.tip_height.map_or("none".into(), |h| h.to_string()),
             );
@@ -378,7 +378,7 @@ async fn verified_inclusion(
         return Ok(Some((
             proof.signed_root.root,
             format!(
-                "vRPC window B'={}, tip {}",
+                "vRPC window B={}, tip {}",
                 proof.window_blocks,
                 proof.tip_height.map_or("none".into(), |h| h.to_string()),
             ),

@@ -40,7 +40,7 @@ pub struct Archive {
 /// The archive keeps everything, so the uniqueness window is irrelevant to it;
 /// the MMR ignores expiry. A window of 1 keeps the ledger's internal
 /// window queue (which exists regardless) from retaining history in RAM.
-const ARCHIVE_LEDGER_CONFIG: LedgerConfig = LedgerConfig { window_blocks: 1 };
+const ARCHIVE_LEDGER_CONFIG: LedgerConfig = LedgerConfig::new(1);
 
 impl Archive {
     /// An in-memory archive (loses its history on exit).

@@ -165,7 +165,7 @@ mod tests {
 
     fn validator() -> Validator {
         Validator::new(
-            Ledger::new(LedgerConfig { window_blocks: 8 }),
+            Ledger::new(LedgerConfig::new(8)),
             ValidatorKey::new(SecretKey::from_slice(&[7u8; 32]).unwrap()),
         )
     }

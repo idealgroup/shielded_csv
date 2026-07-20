@@ -55,6 +55,10 @@ struct Opts {
     /// DA backend: `memory` (offline, default) or `mutinynet`.
     #[arg(long)]
     da: Option<String>,
+    /// Consensus uniqueness window `B`, in nullifier-bearing blocks
+    /// [default: 8]. A protocol parameter — identical on every node.
+    #[arg(long)]
+    window: Option<u32>,
     /// Funded secret key (hex) — required for `--da mutinynet`.
     #[arg(long)]
     secret: Option<String>,
@@ -74,6 +78,8 @@ struct Opts {
 /// Everything resolved from CLI + config + defaults.
 struct Settings {
     da: String,
+    /// Consensus window `B`, shared by every service.
+    window: u32,
     secret: Option<String>,
     marker: String,
     publisher: Option<PublisherSettings>,
@@ -85,7 +91,6 @@ struct Settings {
 
 struct PublisherSettings {
     addr: String,
-    window: u32,
     bundle: usize,
     interval: u64,
     data_dir: Option<std::path::PathBuf>,
@@ -93,7 +98,8 @@ struct PublisherSettings {
 
 struct VrpcSettings {
     addr: String,
-    window: u32,
+    /// Retention `B'`: how far back historical proofs are served.
+    retention: u32,
     data_dir: Option<std::path::PathBuf>,
 }
 
@@ -123,6 +129,7 @@ async fn main() -> anyhow::Result<()> {
 
     let settings = Settings {
         da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
+        window: opts.window.or(file.window).unwrap_or(8),
         secret: opts.secret.or(file.secret),
         marker: opts.marker.or(file.marker).unwrap_or_default(),
         publisher: file
@@ -134,14 +141,13 @@ async fn main() -> anyhow::Result<()> {
                     .publisher
                     .addr
                     .unwrap_or_else(|| "127.0.0.1:8080".into()),
-                window: file.publisher.window.unwrap_or(8),
                 bundle: file.publisher.bundle.unwrap_or(4),
                 interval: file.publisher.interval.unwrap_or(2),
                 data_dir: file.publisher.data_dir,
             }),
         vrpc: file.vrpc.enable.unwrap_or(false).then(|| VrpcSettings {
             addr: file.vrpc.addr.unwrap_or_else(|| "127.0.0.1:8090".into()),
-            window: file.vrpc.window.unwrap_or(16),
+            retention: file.vrpc.retention.unwrap_or(16),
             data_dir: file.vrpc.data_dir,
         }),
         archive: file
@@ -207,7 +213,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         .map(|p| {
             let config = PublisherConfig {
                 max_bundle_size: p.bundle,
-                window_blocks: p.window,
+                window_blocks: settings.window,
                 trusted_validator: settings.trusted_validator,
             };
             match &p.data_dir {
@@ -226,7 +232,8 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         // once.
         (Some(v), Some(a)) => {
             let config = VrpcConfig {
-                window_blocks: v.window,
+                window_blocks: settings.window,
+                retention_blocks: v.retention,
             };
             let data_dir = a.data_dir.clone().or_else(|| v.data_dir.clone());
             let full = match data_dir {
@@ -237,8 +244,8 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             };
             let full = Arc::new(Mutex::new(full));
             println!(
-                "vRPC + archive share one full ledger (window B'={})",
-                v.window
+                "vRPC + archive share one full ledger (B={}, retention B'={})",
+                settings.window, v.retention
             );
             (
                 Some(WindowHandle::Full(full.clone())),
@@ -247,7 +254,8 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         }
         (Some(v), None) => {
             let config = VrpcConfig {
-                window_blocks: v.window,
+                window_blocks: settings.window,
+                retention_blocks: v.retention,
             };
             let vrpc = match &v.data_dir {
                 Some(dir) => Vrpc::open(config, key, dir.clone()).context("opening vRPC state")?,

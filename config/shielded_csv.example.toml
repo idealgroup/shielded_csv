@@ -4,6 +4,10 @@
 # DA backend: memory | mutinynet
 da = "memory"
 
+# Consensus uniqueness window B, in nullifier-bearing blocks (a protocol
+# parameter — identical on every node)
+window = 8
+
 # txid marker prefix (hex); empty disables marker mining
 marker = ""
 
@@ -21,8 +25,6 @@ validator = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 enable = true
 # REST API bind address
 addr = "127.0.0.1:8080"
-# Consensus uniqueness window B, in nullifier-bearing blocks
-window = 8
 # Max sigils per published bundle
 bundle = 4
 # Seconds between publish attempts
@@ -35,8 +37,9 @@ data_dir = ".data/publisher"
 enable = true
 # REST API bind address
 addr = "127.0.0.1:8090"
-# Served non-inclusion window B', in nullifier-bearing blocks; typically 2 * B
-window = 16
+# Retention B': how many nullifier-bearing blocks back historical
+# non-inclusion proofs are served; typically 2 * B
+retention = 16
 # State directory; comment out to run in memory
 data_dir = ".data/vrpc"
 

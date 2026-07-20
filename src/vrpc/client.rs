@@ -11,7 +11,7 @@ use secp256k1::XOnlyPublicKey;
 
 use crate::ledger::SignedRoot;
 use crate::poseidon::Digest;
-use crate::vrpc::{InclusionResponse, NonInclusionResponse};
+use crate::vrpc::{HistoricalNonInclusionResponse, InclusionResponse, NonInclusionResponse};
 
 /// Overall deadline for a vRPC request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -94,6 +94,30 @@ impl VrpcClient {
         NonInclusionResponse::from_bytes(&bytes).ok_or(ClientError::Malformed)
     }
 
+    /// Fetch a historical non-inclusion proof: `nullifier` was absent from
+    /// the consensus window as of nullifier-bearing block `height`
+    /// (`GET /non-inclusion/{hex}/{height}`). `Ok(None)` if that height bears
+    /// no nullifiers or is beyond the vRPC's retention (HTTP 404).
+    pub async fn historical_non_inclusion(
+        &self,
+        nullifier: &Digest,
+        height: u32,
+    ) -> Result<Option<HistoricalNonInclusionResponse>, ClientError> {
+        match self
+            .get_bytes(&format!(
+                "non-inclusion/{}/{height}",
+                hex::encode(nullifier)
+            ))
+            .await
+        {
+            Ok(bytes) => HistoricalNonInclusionResponse::from_bytes(&bytes)
+                .map(Some)
+                .ok_or(ClientError::Malformed),
+            Err(ClientError::Status(404)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Fetch a membership proof that `nullifier` IS in the window
     /// (`GET /inclusion/{hex}`). `Ok(None)` if the vRPC does not hold the
     /// nullifier (HTTP 404) — never spent, or expired from the window. The
@@ -162,7 +186,13 @@ mod tests {
     async fn spawn_vrpc() -> (String, XOnlyPublicKey) {
         let validator = ValidatorKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap());
         let pubkey = validator.public();
-        let mut vrpc = Vrpc::new(VrpcConfig { window_blocks: 4 }, validator);
+        let mut vrpc = Vrpc::new(
+            VrpcConfig {
+                window_blocks: 4,
+                retention_blocks: 8,
+            },
+            validator,
+        );
         vrpc.ingest_block(1, [encode_bundle(&[sigil(1)])]);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -205,6 +235,22 @@ mod tests {
                 .verify_non_inclusion(&sigil(2).nullifier(), &other)
                 .await
                 .unwrap()
+        );
+
+        // Historical: block 1's window proves an unseen nullifier absent as
+        // of that block; a height with no nullifiers 404s.
+        let historical = client
+            .historical_non_inclusion(&sigil(2).nullifier(), 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(historical.verify(&validator));
+        assert!(
+            client
+                .historical_non_inclusion(&sigil(2).nullifier(), 42)
+                .await
+                .unwrap()
+                .is_none()
         );
 
         // Inclusion: the spent nullifier proves membership; an unseen one 404s.
