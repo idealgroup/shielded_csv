@@ -27,9 +27,12 @@
 use std::io;
 use std::path::PathBuf;
 
+use secp256k1::XOnlyPublicKey;
+
 use crate::claim::sigil::{Sigil, encode_bundle};
 use crate::da::NullifierDa;
 use crate::ledger::{BlockOutcome, Cursor, FullState, Ledger, LedgerConfig, LedgerState};
+use crate::transaction::Transaction;
 
 pub mod server;
 
@@ -39,6 +42,11 @@ pub struct PublisherConfig {
     pub max_bundle_size: usize,
     /// Uniqueness window `B` of the internal validator view.
     pub window_blocks: u32,
+    /// Validator public key to verify attached vRPC uniqueness proofs against.
+    /// `Some` requires every submission to carry a non-inclusion proof signed
+    /// by this validator (the light-client path); `None` disables the check,
+    /// accepting submissions on the publisher's own ledger view alone.
+    pub trusted_validator: Option<XOnlyPublicKey>,
 }
 
 /// Why a submission was rejected.
@@ -50,6 +58,12 @@ pub enum SubmitError {
     Spent,
     /// The nullifier is already waiting in the queue.
     AlreadyQueued,
+    /// A trusted validator is configured but the transaction carried no
+    /// uniqueness proof.
+    MissingUniquenessProof,
+    /// The attached uniqueness proof is invalid: not signed by the trusted
+    /// validator, does not verify, or is for a different nullifier.
+    InvalidUniquenessProof,
 }
 
 /// A publisher backed by the DA layer `D`.
@@ -116,6 +130,33 @@ impl<D: NullifierDa> Publisher<D> {
     /// Number of sigils waiting to be published.
     pub fn pending(&self) -> usize {
         self.queue.len()
+    }
+
+    /// Verify a transaction's attached vRPC uniqueness proof against the
+    /// configured trusted validator, if any.
+    ///
+    /// With no `trusted_validator` configured this is a no-op (the publisher
+    /// relies on its own ledger view). With one configured, the transaction
+    /// must carry a non-inclusion proof that (a) verifies against that
+    /// validator's signed root and (b) is for this sigil's own nullifier — so a
+    /// proof for some other nullifier cannot be replayed here.
+    ///
+    /// The publisher does **not** require the proof's root to match its own
+    /// tip: the vRPC may be a block or two ahead or behind. The proof attests
+    /// uniqueness as of the validator's signed root; [`Publisher::submit`]'s
+    /// own [`is_spent`](LedgerState::is_spent) check is the authoritative,
+    /// up-to-the-tip guard.
+    pub fn verify_uniqueness(&self, tx: &Transaction) -> Result<(), SubmitError> {
+        let Some(validator) = self.config.trusted_validator else {
+            return Ok(());
+        };
+        let Some(proof) = &tx.uniqueness else {
+            return Err(SubmitError::MissingUniquenessProof);
+        };
+        if proof.nullifier != tx.sigil.nullifier() || !proof.verify(&validator) {
+            return Err(SubmitError::InvalidUniquenessProof);
+        }
+        Ok(())
     }
 
     /// Accept a client's sigil into the publication queue.
@@ -277,6 +318,7 @@ mod tests {
             PublisherConfig {
                 max_bundle_size,
                 window_blocks: 2,
+                trusted_validator: None,
             },
         )
     }
@@ -435,6 +477,7 @@ mod tests {
                     PublisherConfig {
                         max_bundle_size: 2,
                         window_blocks: 8,
+                        trusted_validator: None,
                     },
                 );
                 for sigil in &sigils {

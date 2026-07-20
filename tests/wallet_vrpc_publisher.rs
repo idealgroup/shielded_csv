@@ -1,0 +1,98 @@
+//! End-to-end wiring: a wallet fetches a non-inclusion proof from a vRPC,
+//! attaches it to its transaction, and a publisher that trusts the vRPC's
+//! validator verifies the proof before accepting.
+//!
+//! All three share one in-memory DA, so the whole loop runs in-process and
+//! deterministically (no HTTP, no background loops): the vRPC transport itself
+//! is covered by `vrpc::client`'s HTTP round-trip test.
+
+use secp256k1::SecretKey;
+
+use shielded_csv::da::memory::MemoryDa;
+use shielded_csv::da::{NullifierDa, NullifierScanner};
+use shielded_csv::ledger::ValidatorKey;
+use shielded_csv::publisher::{Publisher, PublisherConfig, SubmitError};
+use shielded_csv::resource::value::Value;
+use shielded_csv::vrpc::{Vrpc, VrpcConfig};
+use shielded_csv::wallet::Wallet;
+
+#[tokio::test]
+async fn wallet_fetches_proof_from_vrpc_and_publisher_verifies_it() {
+    let da = MemoryDa::default();
+    let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
+    let vpub = validator.public();
+
+    // The vRPC: a pruned non-inclusion ledger over a wide window (B'=16),
+    // signing roots with `validator`.
+    let mut vrpc = Vrpc::new(VrpcConfig { window_blocks: 16 }, validator);
+
+    // The publisher: consensus window B=8, and it REQUIRES every submission to
+    // carry a non-inclusion proof signed by the vRPC's validator.
+    let mut publisher = Publisher::new(
+        da.clone(),
+        PublisherConfig {
+            max_bundle_size: 4,
+            window_blocks: 8,
+            trusted_validator: Some(vpub),
+        },
+    );
+
+    // A funded wallet and a recipient.
+    let mut rng: rand::rngs::StdRng = rand::make_rng();
+    let mut wallet = Wallet::generate(&mut rng);
+    wallet.mint(Value(10)).unwrap();
+    let recipient = Wallet::generate(&mut rng).address();
+
+    // Build the payment. The tx has no uniqueness proof yet.
+    let (_coin, tx) = wallet.send(recipient, Value(3)).unwrap();
+    let nullifier = tx.sigil.nullifier();
+    assert!(tx.uniqueness.is_none());
+
+    // Fetch the proof from the vRPC (empty ledger → the nullifier is unspent)
+    // and attach it. It verifies against the pinned validator key.
+    let proof = vrpc.non_inclusion(nullifier);
+    assert!(proof.verify(&vpub));
+    let tx = tx.with_uniqueness(proof);
+
+    // The proof-requiring publisher rejects a bare tx...
+    let mut bare = tx.clone();
+    bare.uniqueness = None;
+    assert_eq!(
+        publisher.verify_uniqueness(&bare),
+        Err(SubmitError::MissingUniquenessProof),
+    );
+
+    // ...and a proof minted for a *different* nullifier (replay guard).
+    let (_c2, other_tx) = {
+        let mut w2 = Wallet::generate(&mut rng);
+        w2.mint(Value(5)).unwrap();
+        let r2 = Wallet::generate(&mut rng).address();
+        w2.send(r2, Value(1)).unwrap()
+    };
+    let mut swapped = tx.clone();
+    swapped.uniqueness = Some(vrpc.non_inclusion(other_tx.sigil.nullifier()));
+    assert_eq!(
+        publisher.verify_uniqueness(&swapped),
+        Err(SubmitError::InvalidUniquenessProof),
+    );
+
+    // The genuine tx passes verification and is queued.
+    assert_eq!(publisher.verify_uniqueness(&tx), Ok(()));
+    assert_eq!(publisher.submit(tx.sigil), Ok(()));
+
+    // Publish and scan the block back into both nodes, as the operators' scan
+    // loops would.
+    publisher.flush().await.unwrap();
+    let mut scanner = da.scanner(0);
+    let block = scanner.next_block().await.unwrap();
+    publisher
+        .commit_block(block.height, [0u8; 32], block.payloads.clone())
+        .unwrap();
+    vrpc.commit_block(block.height, [0u8; 32], block.payloads)
+        .unwrap();
+
+    // The nullifier is now spent within the window: the vRPC no longer proves
+    // its non-inclusion, and the publisher's own ledger rejects a re-spend.
+    assert!(!vrpc.non_inclusion(nullifier).verify(&vpub));
+    assert_eq!(publisher.submit(tx.sigil), Err(SubmitError::Spent));
+}

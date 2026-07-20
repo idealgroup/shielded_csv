@@ -145,8 +145,9 @@ impl Vrpc {
 
 /// A non-inclusion proof for a nullifier, bundled with the signed root it
 /// verifies against and the window it covers. Serialised with bincode over the
-/// wire (see [`Self::to_bytes`]).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// wire (see [`Self::to_bytes`]); also the uniqueness proof a wallet attaches
+/// to its [`Transaction`](crate::transaction::Transaction).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NonInclusionResponse {
     /// The nullifier this proves is absent from the window.
     pub nullifier: Digest,

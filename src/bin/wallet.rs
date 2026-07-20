@@ -19,8 +19,11 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 
+use secp256k1::XOnlyPublicKey;
+
 use shielded_csv::claim::coin::Coin;
 use shielded_csv::resource::{id::Address, value::Value};
+use shielded_csv::vrpc::client::VrpcClient;
 use shielded_csv::wallet::{PublisherClient, Wallet};
 
 #[derive(Parser, Debug)]
@@ -29,6 +32,13 @@ struct Cli {
     /// Publisher REST endpoint.
     #[arg(long, default_value = "http://127.0.0.1:8080")]
     publisher: String,
+    /// vRPC REST endpoint. When set (with `--validator`), `send` fetches and
+    /// attaches a non-inclusion proof for the spent nullifier.
+    #[arg(long)]
+    vrpc: Option<String>,
+    /// The vRPC validator's x-only pubkey (hex, 32 bytes) to pin proofs to.
+    #[arg(long)]
+    validator: Option<String>,
     /// Path to the wallet keyfile.
     #[arg(long, default_value = ".data/wallet.bin")]
     keyfile: PathBuf,
@@ -72,6 +82,8 @@ enum Commands {
 fn main() -> anyhow::Result<()> {
     let Cli {
         publisher,
+        vrpc,
+        validator,
         keyfile,
         command,
     } = Cli::parse();
@@ -80,7 +92,14 @@ fn main() -> anyhow::Result<()> {
         Commands::Address => address(&keyfile),
         Commands::Balance => balance(&keyfile),
         Commands::Mint { amount } => mint(&keyfile, amount),
-        Commands::Send { to, amount } => tokio_block_on(send(&publisher, &keyfile, &to, amount)),
+        Commands::Send { to, amount } => tokio_block_on(send(
+            &publisher,
+            vrpc.as_deref(),
+            validator.as_deref(),
+            &keyfile,
+            &to,
+            amount,
+        )),
         Commands::Receive { identifier, amount } => receive(&keyfile, &identifier, amount),
         Commands::Status => tokio_block_on(status(&publisher)),
     }
@@ -131,7 +150,14 @@ fn mint(keyfile: &Path, amount: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn send(publisher: &str, keyfile: &Path, to: &str, amount: u64) -> anyhow::Result<()> {
+async fn send(
+    publisher: &str,
+    vrpc: Option<&str>,
+    validator: Option<&str>,
+    keyfile: &Path,
+    to: &str,
+    amount: u64,
+) -> anyhow::Result<()> {
     if amount == 0 {
         anyhow::bail!("--amount must be greater than 0");
     }
@@ -141,6 +167,32 @@ async fn send(publisher: &str, keyfile: &Path, to: &str, amount: u64) -> anyhow:
     let (coin, tx) = wallet
         .send(recipient, Value(amount))
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    // Attach a vRPC uniqueness proof if a vRPC and a validator key to pin it to
+    // are both configured.
+    let tx = match (vrpc, validator) {
+        (Some(vrpc), Some(validator)) => {
+            let validator = parse_validator(validator)?;
+            let nullifier = tx.sigil.nullifier();
+            let proof = VrpcClient::new(vrpc).non_inclusion(&nullifier).await?;
+            if !proof.verify(&validator) {
+                anyhow::bail!(
+                    "vRPC returned an invalid or already-spent non-inclusion proof for this \
+                     nullifier — not publishing"
+                );
+            }
+            println!(
+                "  uniqueness: proof over B'={} blocks (vRPC tip {})",
+                proof.window_blocks,
+                proof.tip_height.map_or("none".into(), |h| h.to_string()),
+            );
+            tx.with_uniqueness(proof)
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!("--vrpc and --validator must be set together");
+        }
+        (None, None) => tx,
+    };
 
     match PublisherClient::new(publisher).submit(&tx).await {
         Ok(()) => {}
@@ -193,6 +245,11 @@ async fn status(publisher: &str) -> anyhow::Result<()> {
 
 fn parse_address(s: &str) -> anyhow::Result<Address> {
     Ok(Address(parse_hash32(s).context("recipient address")?))
+}
+
+fn parse_validator(s: &str) -> anyhow::Result<XOnlyPublicKey> {
+    XOnlyPublicKey::from_slice(&parse_hash32(s).context("--validator")?)
+        .context("--validator is not a valid x-only public key")
 }
 
 fn parse_hash32(s: &str) -> anyhow::Result<[u8; 32]> {

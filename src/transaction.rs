@@ -12,6 +12,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::claim::sigil::Sigil;
+use crate::vrpc::NonInclusionResponse;
 
 /// Placeholder validity proof carried alongside a sigil.
 ///
@@ -32,18 +33,37 @@ impl TxProof {
 
 /// A transaction submitted by a wallet to a publisher: the sigil that
 /// nullifies the old account state and commits to the new one, plus its
-/// validity proof.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// validity proof and (optionally) a uniqueness proof.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Transaction {
     /// The account-state transition being published.
     pub sigil: Sigil,
     /// Proof that the transition is valid (placeholder).
     pub proof: TxProof,
+    /// A vRPC non-inclusion proof that the sigil's nullifier is unspent in the
+    /// served window, signed by the validator. `None` when the wallet did not
+    /// consult a vRPC; a publisher configured with a trusted validator key
+    /// requires and re-checks it (see [`Publisher::submit`]).
+    ///
+    /// [`Publisher::submit`]: crate::publisher::Publisher::submit
+    pub uniqueness: Option<NonInclusionResponse>,
 }
 
 impl Transaction {
+    /// A transaction with no uniqueness proof (the wallet did not consult a
+    /// vRPC). Use [`Transaction::with_uniqueness`] to attach one.
     pub fn new(sigil: Sigil, proof: TxProof) -> Self {
-        Self { sigil, proof }
+        Self {
+            sigil,
+            proof,
+            uniqueness: None,
+        }
+    }
+
+    /// Attach a vRPC uniqueness proof to this transaction.
+    pub fn with_uniqueness(mut self, uniqueness: NonInclusionResponse) -> Self {
+        self.uniqueness = Some(uniqueness);
+        self
     }
 
     /// Serialise for transport to a publisher (bincode).

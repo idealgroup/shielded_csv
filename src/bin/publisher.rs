@@ -51,14 +51,27 @@ struct Opts {
     /// txid marker prefix (hex) for nSequence mining; empty disables it.
     #[arg(long, default_value = "")]
     marker: String,
+    /// Validator x-only pubkey (hex, 32 bytes). When set, every submission
+    /// must carry a vRPC non-inclusion proof signed by this validator.
+    #[arg(long)]
+    validator: Option<String>,
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    use std::str::FromStr;
+
     let opts = Opts::parse();
+    let trusted_validator = opts
+        .validator
+        .as_deref()
+        .map(secp256k1::XOnlyPublicKey::from_str)
+        .transpose()
+        .context("parsing --validator as a 32-byte hex x-only pubkey")?;
     let config = PublisherConfig {
         max_bundle_size: opts.bundle,
         window_blocks: opts.window,
+        trusted_validator,
     };
 
     match opts.da.as_str() {
