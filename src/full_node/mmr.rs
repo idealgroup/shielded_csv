@@ -13,9 +13,14 @@
 //! The store is in-memory; demo grade. Storage errors are impossible with
 //! [`MemStore`], so the infallible trait surface is honest here.
 
+use std::cell::RefCell;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
 use ckb_merkle_mountain_range::{
-    Merge, MerkleProof, Result as MmrResult, leaf_index_to_pos,
-    util::{MemMMR, MemStore},
+    Error as MmrError, MMR, MMRStoreReadOps, MMRStoreWriteOps, Merge, MerkleProof,
+    Result as MmrResult, leaf_index_to_pos, util::MemStore,
 };
 
 use super::accumulator::{Accumulator, InclusionAccumulator};
@@ -32,13 +37,161 @@ impl Merge for PoseidonMerge {
     }
 }
 
+/// Bytes per stored element (a [`Digest`]).
+const ELEM_LEN: u64 = 32;
+
+/// A flat-file store of 32-byte elements at dense `u64` positions: the element
+/// at position `pos` is the 32 bytes at byte offset `pos * 32`. Reads past the
+/// end return `None`; the file length divided by 32 is the element count.
+/// Interior mutability (like ckb's [`MemStore`]) so the ckb store ops, which
+/// take `&Store`, can read and append.
+#[derive(Debug)]
+struct FileStore {
+    file: RefCell<File>,
+}
+
+impl FileStore {
+    fn open(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        Ok(Self {
+            file: RefCell::new(file),
+        })
+    }
+
+    /// Number of 32-byte elements currently stored.
+    fn count(&self) -> u64 {
+        self.file
+            .borrow()
+            .metadata()
+            .map(|m| m.len() / ELEM_LEN)
+            .unwrap_or(0)
+    }
+
+    fn read_at(&self, index: u64) -> io::Result<Option<Digest>> {
+        let mut file = self.file.borrow_mut();
+        let offset = index * ELEM_LEN;
+        if offset + ELEM_LEN > file.metadata()?.len() {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        let mut buf = [0u8; 32];
+        file.read_exact(&mut buf)?;
+        Ok(Some(buf))
+    }
+
+    fn write_at(&self, index: u64, elems: &[Digest]) -> io::Result<()> {
+        let mut file = self.file.borrow_mut();
+        file.seek(SeekFrom::Start(index * ELEM_LEN))?;
+        for elem in elems {
+            file.write_all(elem)?;
+        }
+        file.flush()?;
+        Ok(())
+    }
+}
+
+fn io_to_mmr(e: io::Error) -> MmrError {
+    MmrError::StoreError(e.to_string())
+}
+
+impl MMRStoreReadOps<Digest> for &FileStore {
+    fn get_elem(&self, pos: u64) -> MmrResult<Option<Digest>> {
+        self.read_at(pos).map_err(io_to_mmr)
+    }
+}
+
+impl MMRStoreWriteOps<Digest> for &FileStore {
+    fn append(&mut self, pos: u64, elems: Vec<Digest>) -> MmrResult<()> {
+        self.write_at(pos, &elems).map_err(io_to_mmr)
+    }
+}
+
+/// The MMR node store: in-memory (default) or a flat file (archival).
+enum NodeStore {
+    Mem(MemStore<Digest>),
+    File(FileStore),
+}
+
+impl MMRStoreReadOps<Digest> for &NodeStore {
+    fn get_elem(&self, pos: u64) -> MmrResult<Option<Digest>> {
+        match self {
+            NodeStore::Mem(s) => s.get_elem(pos),
+            NodeStore::File(s) => s.get_elem(pos),
+        }
+    }
+}
+
+impl MMRStoreWriteOps<Digest> for &NodeStore {
+    fn append(&mut self, pos: u64, elems: Vec<Digest>) -> MmrResult<()> {
+        match self {
+            NodeStore::Mem(s) => {
+                let mut store = s;
+                store.append(pos, elems)
+            }
+            NodeStore::File(s) => {
+                let mut store = s;
+                store.append(pos, elems)
+            }
+        }
+    }
+}
+
+/// The raw-item store (leaf index → original item), for [`Accumulator::retrieve`]:
+/// in-memory (default) or a flat file (archival).
+#[derive(Debug)]
+enum LeafStore {
+    Mem(Vec<Digest>),
+    File(FileStore),
+}
+
+impl LeafStore {
+    fn len(&self) -> u64 {
+        match self {
+            LeafStore::Mem(v) => v.len() as u64,
+            LeafStore::File(s) => s.count(),
+        }
+    }
+
+    fn get(&self, index: u64) -> Option<Digest> {
+        match self {
+            LeafStore::Mem(v) => v.get(usize::try_from(index).ok()?).copied(),
+            LeafStore::File(s) => s.read_at(index).ok().flatten(),
+        }
+    }
+
+    fn extend(&mut self, items: &[Digest]) {
+        match self {
+            LeafStore::Mem(v) => v.extend_from_slice(items),
+            LeafStore::File(s) => s.write_at(s.count(), items).expect("leaf store append"),
+        }
+    }
+}
+
 /// Append-only inclusion accumulator over the full item history.
-#[derive(Default)]
+///
+/// Backed either in memory (the default) or on disk via
+/// [`MmrAccumulator::open`] — the latter is what an archival node uses to keep
+/// the full history off RAM.
 pub struct MmrAccumulator {
-    store: MemStore<Digest>,
-    mmr_size: u64,
+    store: NodeStore,
     /// Leaf index → original item, for [`Accumulator::retrieve`].
-    leaves: Vec<Digest>,
+    leaves: LeafStore,
+    mmr_size: u64,
+}
+
+impl Default for MmrAccumulator {
+    fn default() -> Self {
+        Self {
+            store: NodeStore::Mem(MemStore::default()),
+            leaves: LeafStore::Mem(Vec::new()),
+            mmr_size: 0,
+        }
+    }
 }
 
 /// Inclusion proof: a Merkle path from a leaf position to the bagged root.
@@ -56,13 +209,28 @@ impl MmrAccumulator {
         Self::default()
     }
 
-    /// Number of leaves appended so far.
-    pub fn leaf_count(&self) -> u64 {
-        self.leaves.len() as u64
+    /// Open (creating if absent) a disk-backed MMR under `dir`, reconstructing
+    /// its size from the existing `mmr_nodes`/`mmr_leaves` files. Used by
+    /// archival nodes to keep the full history on disk rather than in RAM.
+    pub fn open(dir: &Path) -> io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let store = FileStore::open(&dir.join("mmr_nodes"))?;
+        let leaves = FileStore::open(&dir.join("mmr_leaves"))?;
+        let mmr_size = store.count();
+        Ok(Self {
+            store: NodeStore::File(store),
+            leaves: LeafStore::File(leaves),
+            mmr_size,
+        })
     }
 
-    fn mmr(&self) -> MemMMR<'_, Digest, PoseidonMerge> {
-        MemMMR::new(self.mmr_size, &self.store)
+    /// Number of leaves appended so far.
+    pub fn leaf_count(&self) -> u64 {
+        self.leaves.len()
+    }
+
+    fn mmr(&self) -> MMR<Digest, PoseidonMerge, &NodeStore> {
+        MMR::new(self.mmr_size, &self.store)
     }
 }
 
@@ -80,17 +248,17 @@ impl Accumulator for MmrAccumulator {
         let items: Vec<Digest> = items.into_iter().collect();
         let mut mmr = self.mmr();
         for item in &items {
-            mmr.push(hash_bytes(item)).expect("in-memory store");
+            mmr.push(hash_bytes(item)).expect("mmr store append");
         }
         let new_size = mmr.mmr_size();
-        mmr.commit().expect("in-memory store");
+        mmr.commit().expect("mmr store commit");
         drop(mmr);
         self.mmr_size = new_size;
-        self.leaves.extend(items);
+        self.leaves.extend(&items);
     }
 
     fn retrieve(&self, key: &u64) -> Option<Digest> {
-        self.leaves.get(usize::try_from(*key).ok()?).copied()
+        self.leaves.get(*key)
     }
 
     fn get_root(&self) -> Digest {
@@ -226,5 +394,41 @@ mod tests {
         }
         let root_seq = b.get_root();
         assert_eq!(root_batch, root_seq);
+    }
+
+    #[test]
+    fn disk_backed_mmr_survives_reopen() {
+        let dir = std::env::temp_dir().join("scsv_mmr_reopen_test");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A disk-backed MMR matches the in-memory one, node for node.
+        let (root, proof) = {
+            let mut disk = MmrAccumulator::open(&dir).unwrap();
+            disk.batch_append((0..5).map(item));
+            let mut mem = MmrAccumulator::new();
+            mem.batch_append((0..5).map(item));
+            assert_eq!(disk.get_root(), mem.get_root());
+
+            let root = disk.get_root();
+            let proof = disk.get_inclusion_proof(&2).unwrap();
+            assert!(MmrAccumulator::verify_inclusion(&root, &item(2), &proof));
+            (root, proof)
+        };
+
+        // Reopen from disk: size, leaves, root, and fresh proofs all survive,
+        // and a proof made before reopening still verifies.
+        let disk = MmrAccumulator::open(&dir).unwrap();
+        assert_eq!(disk.leaf_count(), 5);
+        assert_eq!(disk.get_root(), root);
+        assert_eq!(disk.retrieve(&2), Some(item(2)));
+        let reopened_proof = disk.get_inclusion_proof(&2).unwrap();
+        assert!(MmrAccumulator::verify_inclusion(
+            &disk.get_root(),
+            &item(2),
+            &reopened_proof
+        ));
+        assert!(MmrAccumulator::verify_inclusion(&root, &item(2), &proof));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
