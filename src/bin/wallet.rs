@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use rand::RngExt;
 
 use shielded_csv::wallet::{PublisherClient, Wallet};
 
@@ -79,20 +78,19 @@ fn init(keyfile: &Path) -> anyhow::Result<()> {
         anyhow::bail!("keyfile already exists at {}", keyfile.display());
     }
     let mut rng: rand::rngs::StdRng = rand::make_rng();
-    let secret: u128 = rng.random();
-    let wallet = Wallet::from_secret(secret);
+    let wallet = Wallet::generate(&mut rng);
     if let Some(parent) = keyfile.parent() {
         fs::create_dir_all(parent).context("creating keyfile directory")?;
     }
-    fs::write(keyfile, wallet.to_hex()).context("writing keyfile")?;
+    fs::write(keyfile, wallet.to_keyfile()).context("writing keyfile")?;
     println!("wallet created at {}", keyfile.display());
     Ok(())
 }
 
 fn load_wallet(keyfile: &Path) -> anyhow::Result<Wallet> {
-    let hex = fs::read_to_string(keyfile)
+    let contents = fs::read_to_string(keyfile)
         .with_context(|| format!("reading {} (run `init` first)", keyfile.display()))?;
-    Ok(Wallet::from_hex(&hex)?)
+    Ok(Wallet::from_keyfile(&contents)?)
 }
 
 async fn send(publisher: &str, keyfile: &Path, to: &str, amount: u64) -> anyhow::Result<()> {
@@ -102,10 +100,9 @@ async fn send(publisher: &str, keyfile: &Path, to: &str, amount: u64) -> anyhow:
 
     PublisherClient::new(publisher).submit(&tx).await?;
 
-    // Advance the account state (rotate the ephemeral key) and persist it, so
+    // Advance the account state (bump the rotation index) and persist it, so
     // the next send nullifies a fresh key.
-    let mut rng: rand::rngs::StdRng = rand::make_rng();
-    fs::write(keyfile, wallet.advance(&mut rng).to_hex()).context("saving advanced wallet")?;
+    fs::write(keyfile, wallet.advance().to_keyfile()).context("saving advanced wallet")?;
 
     println!("transaction submitted");
     println!("  to:        {to}");

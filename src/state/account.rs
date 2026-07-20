@@ -23,6 +23,8 @@
 
 use rand::rngs::StdRng;
 
+use bitcoin::hashes::{Hash, sha256};
+
 use crate::{
     claim::{
         note::{self, Note},
@@ -38,6 +40,20 @@ use crate::{
     },
 };
 
+/// The account-state commitment for a state whose ephemeral key is `privkey`,
+/// blinded by `blind`.
+///
+/// Placeholder binding: a hash of the state's public key and the blind. It does
+/// not yet commit to the *next* ephemeral key (see the account model TODO).
+fn commit_account_state(privkey: &PrivateKey, blind: u128) -> AccountStateCommitment {
+    let pubkey = privkey.derive_pubkey().to_bytes();
+    let mut preimage = [0u8; 48];
+    preimage[..32].copy_from_slice(&pubkey);
+    preimage[32..].copy_from_slice(&blind.to_le_bytes());
+    let digest = sha256::Hash::hash(&preimage);
+    AccountStateCommitment(u128::from_le_bytes(digest[..16].try_into().unwrap()))
+}
+
 pub struct GenesisAccount {
     seed: IDSeed,
     privkey: PrivateKey,
@@ -45,7 +61,7 @@ pub struct GenesisAccount {
 
 impl GenesisAccount {
     pub fn commit(&self, blind: u128) -> AccountStateCommitment {
-        AccountStateCommitment(self.privkey.0 ^ blind)
+        commit_account_state(&self.privkey, blind)
     }
 
     pub fn from_seed(seed: IDSeed, rng: &mut StdRng) -> Self {
@@ -85,7 +101,7 @@ impl AccountState {
     }
 
     pub fn commit(&self, blind: u128) -> AccountStateCommitment {
-        AccountStateCommitment(self.privkey.0 ^ blind)
+        commit_account_state(&self.privkey, blind)
     }
 }
 

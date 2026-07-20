@@ -63,11 +63,15 @@ impl Transaction {
 mod tests {
     use super::*;
     use crate::claim::sigil::AccountStateCommitment;
-    use crate::resource::id::{IDSeed, PrivateKey};
+    use crate::resource::id::IDSeed;
 
     fn sample_tx(secret: u128) -> Transaction {
-        let (sigil, _) =
-            PrivateKey(secret).sign_account_state(IDSeed(secret), &AccountStateCommitment(secret));
+        let mut bytes = [0u8; 32];
+        bytes[..16].copy_from_slice(&secret.to_le_bytes());
+        let seed = IDSeed(bytes);
+        let (sigil, _) = seed
+            .derive_privkey()
+            .sign_account_state(seed, &AccountStateCommitment(secret));
         Transaction::new(sigil, TxProof)
     }
 

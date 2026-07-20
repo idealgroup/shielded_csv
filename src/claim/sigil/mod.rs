@@ -1,3 +1,5 @@
+use bitcoin::hashes::{Hash, sha256};
+use secp256k1::{Message, SECP256K1, schnorr};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -9,8 +11,17 @@ use crate::{
 #[derive(Debug, PartialEq, Clone, Copy, Serialize, Deserialize)]
 pub struct AccountStateCommitment(pub u128);
 
-#[derive(Debug, PartialEq, Clone, Copy, Serialize, Deserialize)]
-pub struct Signature(u128);
+/// A BIP340 Schnorr signature over the account-state commitment, made with the
+/// nullified state's ephemeral key.
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
+pub struct Signature(pub schnorr::Signature);
+
+/// The BIP340 message signed by / verified against a sigil: a 32-byte digest of
+/// the account-state commitment.
+fn signing_message(commitment: &AccountStateCommitment) -> Message {
+    let digest = sha256::Hash::hash(&commitment.0.to_le_bytes());
+    Message::from_digest(digest.to_byte_array())
+}
 
 /// An object that atomically:
 /// - nullifies an old account state, and
@@ -25,48 +36,33 @@ pub struct Sigil {
     pub sig: Signature,
 }
 
-/// Fixed wire size of a serialised [`Sigil`]: `pubkey || msg || sig`,
-/// each a little-endian `u128`.
-///
-/// Placeholder codec matching the current `u128` crypto stubs; it will grow
-/// with the real key/signature types.
-pub const SIGIL_WIRE_LEN: usize = 48;
-
 impl Sigil {
+    /// Whether `signature` is a valid Schnorr signature by this sigil's public
+    /// key over its account-state commitment.
     pub fn verify(&self, signature: &Signature) -> bool {
-        // TODO
-        true
+        SECP256K1
+            .verify_schnorr(&signature.0, &signing_message(&self.msg), &self.pubkey.0)
+            .is_ok()
     }
 
-    /// Serialise for publication on the DA layer.
-    pub fn to_wire(&self) -> [u8; SIGIL_WIRE_LEN] {
-        let mut out = [0u8; SIGIL_WIRE_LEN];
-        out[..16].copy_from_slice(&self.pubkey.to_le_bytes());
-        out[16..32].copy_from_slice(&self.msg.0.to_le_bytes());
-        out[32..].copy_from_slice(&self.sig.0.to_le_bytes());
-        out
-    }
-
-    /// Deserialise from DA-layer bytes; `None` unless exactly
-    /// [`SIGIL_WIRE_LEN`] bytes.
-    pub fn from_wire(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != SIGIL_WIRE_LEN {
-            return None;
-        }
-        Some(Self {
-            pubkey: PublicKey::from_le_bytes(bytes[..16].try_into().unwrap()),
-            msg: AccountStateCommitment(u128::from_le_bytes(bytes[16..32].try_into().unwrap())),
-            sig: Signature(u128::from_le_bytes(bytes[32..].try_into().unwrap())),
-        })
-    }
-
-    /// The nullifier this sigil spends: the nullified account state's
-    /// ephemeral public key, padded to 32 bytes.
+    /// The nullifier this sigil spends: the nullified account state's ephemeral
+    /// public key (a 32-byte x-only key).
     pub fn nullifier(&self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        out[..16].copy_from_slice(&self.pubkey.to_le_bytes());
-        out
+        self.pubkey.to_bytes()
     }
+}
+
+/// Serialise a bundle of sigils for publication on the DA layer.
+pub fn encode_bundle(sigils: &[Sigil]) -> Vec<u8> {
+    bincode::serde::encode_to_vec(sigils, bincode::config::standard()).expect("sigils serialise")
+}
+
+/// Deserialise a DA-layer bundle back into its sigils; `None` unless `bytes` is
+/// exactly a bincode-encoded sequence of sigils with no trailing data.
+pub fn decode_bundle(bytes: &[u8]) -> Option<Vec<Sigil>> {
+    let (sigils, read): (Vec<Sigil>, usize) =
+        bincode::serde::decode_from_slice(bytes, bincode::config::standard()).ok()?;
+    (read == bytes.len()).then_some(sigils)
 }
 
 /// Inclusion of sigil in ledger accumulator
@@ -117,12 +113,13 @@ impl PrivateKey {
         id: IDSeed,
         account_state_commitment: &AccountStateCommitment,
     ) -> (Sigil, Signature) {
-        let sig = Signature(self.0);
+        let message = signing_message(account_state_commitment);
+        let sig = Signature(SECP256K1.sign_schnorr_no_aux_rand(&message, &self.keypair()));
 
         (
             Sigil {
                 pubkey: self.derive_pubkey(),
-                msg: account_state_commitment.clone(),
+                msg: *account_state_commitment,
                 sig,
             },
             sig,

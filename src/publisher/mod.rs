@@ -24,7 +24,7 @@
 //!
 //! Preconfirmations and fee-proof aggregation are future work.
 
-use crate::claim::sigil::Sigil;
+use crate::claim::sigil::{Sigil, encode_bundle};
 use crate::da::NullifierDa;
 use crate::full_node::{BlockOutcome, FullNode, FullNodeConfig, FullState, LedgerState, Mode};
 
@@ -41,8 +41,6 @@ pub struct PublisherConfig {
 /// Why a submission was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmitError {
-    /// The nullifier is invalid (the all-zero nullifier is reserved).
-    InvalidNullifier,
     /// The sigil's signature is invalid.
     InvalidSignature,
     /// The nullifier was already spent within the uniqueness window.
@@ -99,9 +97,6 @@ impl<D: NullifierDa> Publisher<D> {
             return Err(SubmitError::InvalidSignature);
         }
         let nullifier = sigil.nullifier();
-        if nullifier == [0u8; 32] {
-            return Err(SubmitError::InvalidNullifier);
-        }
         if self.validator.state().is_spent(&nullifier) {
             return Err(SubmitError::Spent);
         }
@@ -121,10 +116,7 @@ impl<D: NullifierDa> Publisher<D> {
         let mut handles = Vec::new();
         while !self.queue.is_empty() {
             let take = self.queue.len().min(self.config.max_bundle_size);
-            let bundle: Vec<u8> = self.queue[..take]
-                .iter()
-                .flat_map(|sigil| sigil.to_wire())
-                .collect();
+            let bundle = encode_bundle(&self.queue[..take]);
             handles.push(self.da.publish(&bundle).await?);
             self.queue.drain(..take);
         }
@@ -152,9 +144,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::claim::sigil::{AccountStateCommitment, SIGIL_WIRE_LEN};
+    use crate::claim::sigil::{AccountStateCommitment, decode_bundle};
     use crate::da::{Handle, NullifierScanner};
-    use crate::resource::id::{IDSeed, PrivateKey};
+    use crate::resource::id::IDSeed;
 
     /// In-memory DA backend recording published payloads.
     #[derive(Clone, Default)]
@@ -194,8 +186,14 @@ mod tests {
         }
     }
 
+    /// A distinct, validly-signed sigil per `i`.
     fn sigil(i: u128) -> Sigil {
-        let (sigil, _) = PrivateKey(i).sign_account_state(IDSeed(i), &AccountStateCommitment(i));
+        let mut bytes = [0u8; 32];
+        bytes[..16].copy_from_slice(&i.to_le_bytes());
+        let seed = IDSeed(bytes);
+        let (sigil, _) = seed
+            .derive_privkey()
+            .sign_account_state(seed, &AccountStateCommitment(i));
         sigil
     }
 
@@ -220,7 +218,7 @@ mod tests {
     #[test]
     fn submit_rejects_nullifiers_spent_in_window() {
         let mut publisher = publisher(8);
-        publisher.ingest_block(1, [sigil(1).to_wire()]);
+        publisher.ingest_block(1, [encode_bundle(&[sigil(1)])]);
         assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Spent));
 
         // Empty blocks do not advance the window (it counts
@@ -229,19 +227,9 @@ mod tests {
         assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Spent));
 
         // After two nullifier-bearing blocks (B = 2) it is submittable again.
-        publisher.ingest_block(3, [sigil(2).to_wire()]);
-        publisher.ingest_block(4, [sigil(3).to_wire()]);
+        publisher.ingest_block(3, [encode_bundle(&[sigil(2)])]);
+        publisher.ingest_block(4, [encode_bundle(&[sigil(3)])]);
         assert_eq!(publisher.submit(sigil(1)), Ok(()));
-    }
-
-    #[test]
-    fn submit_rejects_the_zero_nullifier() {
-        let mut publisher = publisher(8);
-        // PrivateKey(0) derives the zero pubkey → all-zero nullifier.
-        assert_eq!(
-            publisher.submit(sigil(0)),
-            Err(SubmitError::InvalidNullifier)
-        );
     }
 
     #[tokio::test]
@@ -260,8 +248,11 @@ mod tests {
 
         let published = publisher.da.published.lock().unwrap().clone();
         assert_eq!(
-            published.iter().map(Vec::len).collect::<Vec<_>>(),
-            vec![2 * SIGIL_WIRE_LEN, 2 * SIGIL_WIRE_LEN, SIGIL_WIRE_LEN]
+            published
+                .iter()
+                .map(|bundle| decode_bundle(bundle).unwrap().len())
+                .collect::<Vec<_>>(),
+            vec![2, 2, 1]
         );
 
         // Flushing an empty queue publishes nothing.
@@ -294,7 +285,7 @@ mod tests {
         publisher.submit(sigil(2)).unwrap();
 
         // Another publisher lands sigil 1 on the DA layer first.
-        publisher.ingest_block(1, [sigil(1).to_wire()]);
+        publisher.ingest_block(1, [encode_bundle(&[sigil(1)])]);
 
         assert_eq!(publisher.pending(), 1);
         assert_eq!(

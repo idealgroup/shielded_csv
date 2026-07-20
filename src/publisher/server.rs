@@ -115,7 +115,7 @@ where
 /// HTTP status for a rejected submission.
 fn submit_error_status(e: SubmitError) -> StatusCode {
     match e {
-        SubmitError::InvalidNullifier | SubmitError::InvalidSignature => StatusCode::BAD_REQUEST,
+        SubmitError::InvalidSignature => StatusCode::BAD_REQUEST,
         SubmitError::Spent | SubmitError::AlreadyQueued => StatusCode::CONFLICT,
     }
 }
@@ -123,7 +123,6 @@ fn submit_error_status(e: SubmitError) -> StatusCode {
 /// Human-readable reason for a rejected submission.
 fn submit_error_message(e: SubmitError) -> &'static str {
     match e {
-        SubmitError::InvalidNullifier => "invalid nullifier (the all-zero nullifier is reserved)",
         SubmitError::InvalidSignature => "invalid sigil signature",
         SubmitError::Spent => "nullifier already spent within the uniqueness window",
         SubmitError::AlreadyQueued => "nullifier already waiting in the publisher queue",

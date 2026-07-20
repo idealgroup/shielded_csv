@@ -40,7 +40,7 @@ pub mod smt;
 
 use std::collections::VecDeque;
 
-use crate::claim::sigil::{SIGIL_WIRE_LEN, Sigil};
+use crate::claim::sigil::{Sigil, decode_bundle};
 use crate::full_node::accumulator::{
     Accumulator, InclusionAccumulator, NonInclusionAccumulator, RemovableAccumulator,
 };
@@ -188,12 +188,12 @@ impl LedgerState for FullState {
     }
 }
 
-/// Parse a DA payload as a bundle of concatenated wire-encoded sigils.
+/// Parse a DA payload as a bincode-encoded bundle of sigils. A malformed
+/// payload (bad encoding, trailing bytes, or an empty bundle) is rejected
+/// whole.
 fn parse_bundle(data: &[u8]) -> Option<Vec<Sigil>> {
-    if data.is_empty() || !data.len().is_multiple_of(SIGIL_WIRE_LEN) {
-        return None;
-    }
-    data.chunks(SIGIL_WIRE_LEN).map(Sigil::from_wire).collect()
+    let sigils = decode_bundle(data)?;
+    (!sigils.is_empty()).then_some(sigils)
 }
 
 /// A full node generic over the accumulator state it maintains.
@@ -368,17 +368,23 @@ impl AnyFullNode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::claim::sigil::AccountStateCommitment;
+    use crate::claim::sigil::{AccountStateCommitment, encode_bundle};
     use crate::full_node::smt::SmtAccumulator;
-    use crate::resource::id::{IDSeed, PrivateKey};
+    use crate::resource::id::IDSeed;
 
+    /// A distinct, validly-signed sigil per `i`.
     fn sigil(i: u128) -> Sigil {
-        let (sigil, _) = PrivateKey(i).sign_account_state(IDSeed(i), &AccountStateCommitment(i));
+        let mut bytes = [0u8; 32];
+        bytes[..16].copy_from_slice(&i.to_le_bytes());
+        let seed = IDSeed(bytes);
+        let (sigil, _) = seed
+            .derive_privkey()
+            .sign_account_state(seed, &AccountStateCommitment(i));
         sigil
     }
 
     fn bundle(indices: &[u128]) -> Vec<u8> {
-        indices.iter().flat_map(|i| sigil(*i).to_wire()).collect()
+        encode_bundle(&indices.iter().map(|i| sigil(*i)).collect::<Vec<_>>())
     }
 
     fn full_state_node(window_blocks: u32) -> FullNode<FullState> {
@@ -389,10 +395,11 @@ mod tests {
     }
 
     #[test]
-    fn wire_codec_round_trips() {
-        let t = sigil(7);
-        assert_eq!(Sigil::from_wire(&t.to_wire()), Some(t));
-        assert_eq!(Sigil::from_wire(&[0u8; 47]), None);
+    fn bundle_codec_round_trips() {
+        let sigils = vec![sigil(7), sigil(8)];
+        assert_eq!(decode_bundle(&encode_bundle(&sigils)), Some(sigils));
+        // Garbage bytes are not a valid bundle.
+        assert_eq!(decode_bundle(&[0xde, 0xad]), None);
     }
 
     #[test]
