@@ -5,6 +5,7 @@ use crate::{
 };
 use bitcoin::Network;
 use bitcoin::bip32::{ChildNumber, Xpriv};
+use bitcoin::hashes::{Hash, sha256};
 use rand::{RngExt, rngs::StdRng};
 use secp256k1::{Keypair, SECP256K1, SecretKey, XOnlyPublicKey};
 use serde::{Deserialize, Serialize};
@@ -97,5 +98,27 @@ impl PublicKey {
     /// are not a valid x-only public key.
     pub fn from_bytes(bytes: [u8; 32]) -> Result<Self, secp256k1::Error> {
         Ok(Self(XOnlyPublicKey::from_slice(&bytes)?))
+    }
+}
+
+/// A payment address: a commitment to an account that coins are sent to.
+///
+/// Derived by hashing the account's public key with a blinding factor, so the
+/// address can't be linked to the pubkeys the account publishes on-chain
+/// (following ZKCoins). An account can expose several diversified addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Address(pub [u8; 32]);
+
+impl Address {
+    /// Derive an address from `pubkey` blinded by `blind`.
+    pub fn derive(pubkey: PublicKey, blind: u128) -> Self {
+        let mut preimage = [0u8; 48];
+        preimage[..32].copy_from_slice(&pubkey.to_bytes());
+        preimage[32..].copy_from_slice(&blind.to_le_bytes());
+        Self(sha256::Hash::hash(&preimage).to_byte_array())
+    }
+
+    pub fn to_bytes(self) -> [u8; 32] {
+        self.0
     }
 }

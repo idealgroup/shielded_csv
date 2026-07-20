@@ -1,11 +1,11 @@
 //! The ledger's validators maintain the newest sigils in a window and
 //! guarantee uniqueness of account state commitments within this window.
 //!
-//! For notes:
+//! For coins:
 //! - resource: value
-//!     - claim: Note
-//!         - validityProof: note proof
-//!         - nullifier: Note.SerialNumber
+//!     - claim: Coin
+//!         - validityProof: coin proof
+//!         - nullifier: Coin.identifier
 //!         - uniquenessProof: relative to account
 //!
 //! For accounts:
