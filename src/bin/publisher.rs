@@ -145,8 +145,11 @@ async fn run_memory(opts: Opts, config: PublisherConfig) -> anyhow::Result<()> {
                 ) {
                     Ok(outcome) => outcome,
                     Err(e) => {
-                        eprintln!("commit error: {e:?}");
-                        break;
+                        // A persistence failure is unrecoverable: keeping the
+                        // HTTP server up would accept transactions the validator
+                        // never ingests (stale proofs). Take the process down.
+                        eprintln!("fatal: commit/persist error: {e:?}");
+                        std::process::exit(1);
                     }
                 };
                 println!(
@@ -238,8 +241,11 @@ async fn run_mutinynet(opts: Opts, config: PublisherConfig) -> anyhow::Result<()
                 ) {
                     Ok(outcome) => outcome,
                     Err(e) => {
-                        eprintln!("commit error: {e:?}");
-                        break;
+                        // A persistence failure is unrecoverable: keeping the
+                        // HTTP server up would accept transactions the validator
+                        // never ingests (stale proofs). Take the process down.
+                        eprintln!("fatal: commit/persist error: {e:?}");
+                        std::process::exit(1);
                     }
                 };
                 println!(

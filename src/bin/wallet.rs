@@ -142,8 +142,19 @@ async fn send(publisher: &str, keyfile: &Path, to: &str, amount: u64) -> anyhow:
         .send(recipient, Value(amount))
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    PublisherClient::new(publisher).submit(&tx).await?;
-    // Persist only after the publisher accepted the transition.
+    match PublisherClient::new(publisher).submit(&tx).await {
+        Ok(()) => {}
+        // This exact sigil was already accepted (a prior attempt whose response
+        // was lost): the transition already happened, so persist and continue.
+        Err(e) if e.is_already_submitted() => {
+            eprintln!("note: this transaction was already published; recovering wallet state");
+        }
+        // Any other failure (transient network, etc.): do NOT persist, so a
+        // retry reuses the same ephemeral key against a publisher that has not
+        // accepted this sigil yet — no lost key, no stuck wallet.
+        Err(e) => return Err(e.into()),
+    }
+    // Persist only once the transition is known to have landed.
     write_keyfile(keyfile, &wallet.to_keyfile())?;
 
     println!("payment sent");

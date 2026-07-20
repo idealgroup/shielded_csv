@@ -53,7 +53,15 @@ impl State for Ledger<FullState> {
         assert!(ledger_validity_proof.verify());
         assert!(sigil.verify(signature));
         let height = self.last_height().map_or(0, |h| h + 1);
-        self.ingest_block(height, [sigil::encode_bundle(&[*sigil])]);
+        let outcome = self.ingest_block(height, [sigil::encode_bundle(&[*sigil])]);
+        // The ledger silently drops rejected sigils (double spend within the
+        // window, etc.); refuse to attest a transition that did not happen —
+        // otherwise a later prove_claim_inclusion would panic on the absent
+        // nullifier.
+        assert_eq!(
+            outcome.accepted, 1,
+            "ledger rejected the sigil (double spend or malformed)"
+        );
         ValidatorSignature
     }
 

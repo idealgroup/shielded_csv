@@ -32,15 +32,27 @@ pub struct PublisherStatus {
 pub enum ClientError {
     /// The HTTP request failed to send or the response could not be read.
     Http(reqwest::Error),
-    /// The publisher rejected the transaction, with its message.
-    Rejected(String),
+    /// The publisher rejected the transaction (with its status and message).
+    Rejected { status: u16, message: String },
+}
+
+impl ClientError {
+    /// Whether the publisher rejected the transaction with `409 Conflict` — the
+    /// nullifier is already spent in the window or already queued, i.e. this
+    /// exact sigil was already accepted (e.g. by a prior attempt whose response
+    /// was lost). Idempotent callers can treat this as success.
+    pub fn is_already_submitted(&self) -> bool {
+        matches!(self, ClientError::Rejected { status: 409, .. })
+    }
 }
 
 impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ClientError::Http(e) => write!(f, "publisher request failed: {e}"),
-            ClientError::Rejected(msg) => write!(f, "publisher rejected transaction: {msg}"),
+            ClientError::Rejected { message, .. } => {
+                write!(f, "publisher rejected transaction: {message}")
+            }
         }
     }
 }
@@ -79,7 +91,11 @@ impl PublisherClient {
         if res.status().is_success() {
             Ok(())
         } else {
-            Err(ClientError::Rejected(res.text().await.unwrap_or_default()))
+            let status = res.status().as_u16();
+            Err(ClientError::Rejected {
+                status,
+                message: res.text().await.unwrap_or_default(),
+            })
         }
     }
 
