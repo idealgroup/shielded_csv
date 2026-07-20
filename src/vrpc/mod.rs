@@ -34,12 +34,13 @@ use std::path::PathBuf;
 use secp256k1::XOnlyPublicKey;
 use serde::{Deserialize, Serialize};
 
+use crate::archive::{ArchiveApi, ArchiveInclusionResponse};
 use crate::ledger::smt::{
     CompiledInclusionProof, CompiledNonInclusionProof, SmtAccumulator, key_of,
 };
 use crate::ledger::{
-    BlockOutcome, Cursor, FullState, HistoricalNonInclusion, Ledger, LedgerConfig, LedgerState,
-    NonInclusionOnly, SignedRoot, ValidatorKey, WindowQueries,
+    BlockOutcome, Cursor, FullState, HistoricalNonInclusion, HistoryQueries, Ledger, LedgerConfig,
+    LedgerState, NonInclusionOnly, SharedLedger, SignedRoot, ValidatorKey, WindowQueries, share,
 };
 use crate::poseidon::Digest;
 
@@ -62,7 +63,7 @@ pub struct VrpcConfig {
 /// ledger with an archive — the MMR history rides along in the same state).
 pub struct VrpcService<S: LedgerState> {
     config: VrpcConfig,
-    ledger: Ledger<S>,
+    ledger: SharedLedger<S>,
     validator: ValidatorKey,
 }
 
@@ -80,25 +81,41 @@ where
 {
     /// An in-memory vRPC (loses its window on exit).
     pub fn new(config: VrpcConfig, validator: ValidatorKey) -> Self {
-        Self {
+        Self::with_ledger(
             config,
-            ledger: Ledger::new(Self::ledger_config(config)),
             validator,
-        }
+            share(Ledger::new(Self::ledger_config(config))),
+        )
     }
 
     /// A vRPC whose window + scan cursor persist to (and reload from) `dir`, so
     /// it resumes after a restart. The SMT itself is rebuilt from the retained
     /// window on open (a pruned node keeps no MMR).
     pub fn open(config: VrpcConfig, validator: ValidatorKey, dir: PathBuf) -> io::Result<Self> {
-        Ok(Self {
+        Ok(Self::with_ledger(
             config,
-            ledger: Ledger::open(Self::ledger_config(config), dir)?,
             validator,
-        })
+            share(Ledger::open(Self::ledger_config(config), dir)?),
+        ))
     }
 
-    fn ledger_config(config: VrpcConfig) -> LedgerConfig {
+    /// A vRPC serving from an externally owned (shared) ledger — how the node
+    /// runs one ledger under several services. The caller is responsible for
+    /// having configured the ledger's window/retention consistently.
+    pub fn with_ledger(
+        config: VrpcConfig,
+        validator: ValidatorKey,
+        ledger: SharedLedger<S>,
+    ) -> Self {
+        Self {
+            config,
+            ledger,
+            validator,
+        }
+    }
+
+    /// The ledger config a standalone vRPC runs.
+    pub fn ledger_config(config: VrpcConfig) -> LedgerConfig {
         // To rebuild the window as of any of the last B' checkpoints, the
         // deque must retain the B blocks *before* the oldest one too.
         LedgerConfig::with_retention(
@@ -110,7 +127,7 @@ where
     /// The resume cursor (last ingested DA block), or `None` if it has ingested
     /// nothing yet.
     pub fn cursor(&self) -> Option<Cursor> {
-        self.ledger.cursor()
+        self.ledger.lock().unwrap().cursor()
     }
 
     /// Ingest a scanned DA block, recording its hash and checkpointing to disk
@@ -121,7 +138,10 @@ where
         block_hash: [u8; 32],
         payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> io::Result<BlockOutcome> {
-        self.ledger.commit_block(height, block_hash, payloads)
+        self.ledger
+            .lock()
+            .unwrap()
+            .commit_block(height, block_hash, payloads)
     }
 
     /// Pure in-memory ingest (no persistence); used by tests.
@@ -130,7 +150,7 @@ where
         height: u32,
         payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> BlockOutcome {
-        self.ledger.ingest_block(height, payloads)
+        self.ledger.lock().unwrap().ingest_block(height, payloads)
     }
 
     /// The consensus uniqueness window `B`.
@@ -145,7 +165,7 @@ where
 
     /// The height of the last ingested DA block, or `None`.
     pub fn tip_height(&self) -> Option<u32> {
-        self.ledger.last_height()
+        self.ledger.lock().unwrap().last_height()
     }
 
     /// The validator's public key — the identity clients pin roots against.
@@ -153,25 +173,25 @@ where
         self.validator.public()
     }
 
-    /// Read access to the underlying ledger (e.g. for history queries on a
-    /// [`FullVrpc`]).
-    pub fn ledger(&self) -> &Ledger<S> {
+    /// The shared handle to the underlying ledger.
+    pub fn ledger(&self) -> &SharedLedger<S> {
         &self.ledger
     }
 
     /// The current state root, signed by the validator.
     pub fn signed_root(&self) -> SignedRoot {
-        self.validator.sign(self.ledger.root())
+        self.validator.sign(self.ledger.lock().unwrap().root())
     }
 
     /// A complete, self-verifying non-inclusion response for `nullifier`.
     pub fn non_inclusion(&self, nullifier: Digest) -> NonInclusionResponse {
+        let ledger = self.ledger.lock().unwrap();
         NonInclusionResponse {
             nullifier,
-            proof: self.ledger.compiled_non_inclusion_proof(&nullifier),
-            signed_root: self.signed_root(),
+            proof: ledger.compiled_non_inclusion_proof(&nullifier),
+            signed_root: self.validator.sign(ledger.root()),
             window_blocks: self.config.window_blocks,
-            tip_height: self.ledger.last_height(),
+            tip_height: ledger.last_height(),
         }
     }
 
@@ -184,11 +204,12 @@ where
         nullifier: Digest,
         height: u32,
     ) -> Option<HistoricalNonInclusionResponse> {
+        let ledger = self.ledger.lock().unwrap();
         Some(HistoricalNonInclusionResponse {
             nullifier,
-            historical: self.ledger.historical_non_inclusion(&nullifier, height)?,
-            signed_root: self.signed_root(),
-            tip_height: self.ledger.last_height(),
+            historical: ledger.historical_non_inclusion(&nullifier, height)?,
+            signed_root: self.validator.sign(ledger.root()),
+            tip_height: ledger.last_height(),
         })
     }
 
@@ -196,13 +217,38 @@ where
     /// `None` if it is not in the retained window (never spent, or expired).
     /// This is what a payment recipient checks: the sender's transition landed.
     pub fn inclusion(&self, nullifier: Digest) -> Option<InclusionResponse> {
+        let ledger = self.ledger.lock().unwrap();
         Some(InclusionResponse {
             nullifier,
-            proof: self.ledger.compiled_inclusion_proof(&nullifier)?,
-            signed_root: self.signed_root(),
+            proof: ledger.compiled_inclusion_proof(&nullifier)?,
+            signed_root: self.validator.sign(ledger.root()),
             window_blocks: self.config.window_blocks,
-            tip_height: self.ledger.last_height(),
+            tip_height: ledger.last_height(),
         })
+    }
+}
+
+impl ArchiveApi for FullVrpc {
+    fn inclusion(&self, nullifier: Digest) -> Option<ArchiveInclusionResponse> {
+        let ledger = self.ledger.lock().unwrap();
+        Some(ArchiveInclusionResponse {
+            nullifier,
+            proof: ledger.prove_nullifier(&nullifier)?,
+            signed_root: self.validator.sign(ledger.root()),
+            tip_height: ledger.last_height(),
+        })
+    }
+
+    fn signed_root(&self) -> SignedRoot {
+        FullVrpc::signed_root(self)
+    }
+
+    fn tip_height(&self) -> Option<u32> {
+        FullVrpc::tip_height(self)
+    }
+
+    fn validator_pubkey(&self) -> XOnlyPublicKey {
+        FullVrpc::validator_pubkey(self)
     }
 }
 

@@ -25,19 +25,21 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use crate::da::NullifierDa;
+use crate::ledger::{Ledger, LedgerState, NonInclusionOnly, WindowQueries};
 use crate::publisher::{Publisher, SubmitError};
 use crate::transaction::Transaction;
 
-/// Shared handle to the publisher backing the API.
-pub type SharedPublisher<D> = Arc<Mutex<Publisher<D>>>;
+/// Shared handle to the publisher backing the API. Generic over the ledger
+/// shape so a node can serve a publisher over a shared full ledger.
+pub type SharedPublisher<D, S = NonInclusionOnly> = Arc<Mutex<Publisher<D, S>>>;
 
 /// Axum state: the shared publisher.
-struct AppState<D: NullifierDa> {
-    publisher: SharedPublisher<D>,
+struct AppState<D: NullifierDa, S: LedgerState> {
+    publisher: SharedPublisher<D, S>,
 }
 
 // Manual `Clone` so the state clones via its `Arc` without requiring `D: Clone`.
-impl<D: NullifierDa> Clone for AppState<D> {
+impl<D: NullifierDa, S: LedgerState> Clone for AppState<D, S> {
     fn clone(&self) -> Self {
         Self {
             publisher: self.publisher.clone(),
@@ -52,27 +54,31 @@ struct StatusResponse {
 }
 
 /// Build the publisher API router over a shared [`Publisher`].
-pub fn router<D>(publisher: SharedPublisher<D>) -> Router
+pub fn router<D, S>(publisher: SharedPublisher<D, S>) -> Router
 where
     D: NullifierDa + Send + 'static,
     D::Handle: Send,
     D::Error: Send,
     D::Scanner: Send,
+    S: LedgerState + Send + 'static,
+    Ledger<S>: WindowQueries,
 {
     Router::new()
         .route("/health", get(health))
-        .route("/status", get(status::<D>))
-        .route("/tx", post(submit_tx::<D>))
+        .route("/status", get(status::<D, S>))
+        .route("/tx", post(submit_tx::<D, S>))
         .with_state(AppState { publisher })
 }
 
 /// Bind `addr` and serve the publisher API until the process exits.
-pub async fn serve<D>(publisher: SharedPublisher<D>, addr: &str) -> std::io::Result<()>
+pub async fn serve<D, S>(publisher: SharedPublisher<D, S>, addr: &str) -> std::io::Result<()>
 where
     D: NullifierDa + Send + 'static,
     D::Handle: Send,
     D::Error: Send,
     D::Scanner: Send,
+    S: LedgerState + Send + 'static,
+    Ledger<S>: WindowQueries,
 {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, router(publisher)).await
@@ -82,9 +88,11 @@ async fn health() -> &'static str {
     "OK"
 }
 
-async fn status<D>(State(state): State<AppState<D>>) -> impl IntoResponse
+async fn status<D, S>(State(state): State<AppState<D, S>>) -> impl IntoResponse
 where
     D: NullifierDa,
+    S: LedgerState,
+    Ledger<S>: WindowQueries,
 {
     let publisher = state.publisher.lock().await;
     Json(StatusResponse {
@@ -93,9 +101,11 @@ where
     })
 }
 
-async fn submit_tx<D>(State(state): State<AppState<D>>, body: Bytes) -> impl IntoResponse
+async fn submit_tx<D, S>(State(state): State<AppState<D, S>>, body: Bytes) -> impl IntoResponse
 where
     D: NullifierDa,
+    S: LedgerState,
+    Ledger<S>: WindowQueries,
 {
     let tx = match Transaction::from_bytes(&body) {
         Ok(tx) => tx,

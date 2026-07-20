@@ -26,7 +26,6 @@ use crate::ledger::{
     ValidatorKey, accumulator::InclusionAccumulator,
 };
 use crate::poseidon::Digest;
-use crate::vrpc::FullVrpc;
 
 pub mod client;
 pub mod server;
@@ -147,29 +146,6 @@ impl ArchiveApi for Archive {
 
     fn validator_pubkey(&self) -> XOnlyPublicKey {
         Archive::validator_pubkey(self)
-    }
-}
-
-impl ArchiveApi for FullVrpc {
-    fn inclusion(&self, nullifier: Digest) -> Option<ArchiveInclusionResponse> {
-        Some(ArchiveInclusionResponse {
-            nullifier,
-            proof: self.ledger().prove_nullifier(&nullifier)?,
-            signed_root: FullVrpc::signed_root(self),
-            tip_height: FullVrpc::tip_height(self),
-        })
-    }
-
-    fn signed_root(&self) -> SignedRoot {
-        FullVrpc::signed_root(self)
-    }
-
-    fn tip_height(&self) -> Option<u32> {
-        FullVrpc::tip_height(self)
-    }
-
-    fn validator_pubkey(&self) -> XOnlyPublicKey {
-        FullVrpc::validator_pubkey(self)
     }
 }
 

@@ -32,7 +32,10 @@ use secp256k1::XOnlyPublicKey;
 
 use crate::claim::sigil::{Sigil, encode_bundle};
 use crate::da::NullifierDa;
-use crate::ledger::{BlockOutcome, Cursor, Ledger, LedgerConfig, LedgerState, NonInclusionOnly};
+use crate::ledger::{
+    BlockOutcome, Cursor, Ledger, LedgerConfig, LedgerState, NonInclusionOnly, SharedLedger,
+    WindowQueries, share,
+};
 use crate::transaction::Transaction;
 
 pub mod server;
@@ -67,19 +70,53 @@ pub enum SubmitError {
     InvalidUniquenessProof,
 }
 
-/// A publisher backed by the DA layer `D`.
-pub struct Publisher<D: NullifierDa> {
+/// A publisher backed by the DA layer `D`, over any ledger shape carrying
+/// the consensus window (its `is_spent` checks only need the SMT). The
+/// default shape is the pruned [`NonInclusionOnly`]; a node sharing one
+/// ledger across services hands in e.g. a [`FullState`](crate::ledger::FullState)
+/// handle via [`Publisher::with_ledger`].
+pub struct Publisher<D: NullifierDa, S: LedgerState = NonInclusionOnly> {
     config: PublisherConfig,
     da: D,
     /// Sigils accepted but not yet published, in submission order.
     queue: Vec<Sigil>,
-    /// The publisher's own view of the ledger (publisher = validator in the
-    /// permissioned iteration).
-    validator: Ledger<NonInclusionOnly>,
+    /// The publisher's view of the ledger (publisher = validator in the
+    /// permissioned iteration) — possibly shared with co-located services.
+    validator: SharedLedger<S>,
 }
 
-impl<D: NullifierDa> Publisher<D> {
+impl<D: NullifierDa> Publisher<D, NonInclusionOnly> {
     pub fn new(da: D, config: PublisherConfig) -> Self {
+        Self::with_ledger(
+            da,
+            config,
+            share(Ledger::new(Self::validator_config(config))),
+        )
+    }
+
+    /// A publisher whose validator persists to (and reloads from) `dir`, so it
+    /// resumes with its accumulators, window, and scan cursor after a restart.
+    pub fn open(da: D, config: PublisherConfig, dir: PathBuf) -> io::Result<Self> {
+        Ok(Self::with_ledger(
+            da,
+            config,
+            share(Ledger::open(Self::validator_config(config), dir)?),
+        ))
+    }
+
+    fn validator_config(config: PublisherConfig) -> LedgerConfig {
+        LedgerConfig::new(config.window_blocks)
+    }
+}
+
+impl<D: NullifierDa, S: LedgerState> Publisher<D, S>
+where
+    Ledger<S>: WindowQueries,
+{
+    /// A publisher over an externally owned (shared) ledger — how the node
+    /// runs one ledger under several services. The caller is responsible for
+    /// the ledger's window matching `config.window_blocks`.
+    pub fn with_ledger(da: D, config: PublisherConfig, validator: SharedLedger<S>) -> Self {
         assert!(
             config.max_bundle_size > 0,
             "bundles must hold at least one sigil"
@@ -88,41 +125,22 @@ impl<D: NullifierDa> Publisher<D> {
             config,
             da,
             queue: Vec::new(),
-            validator: Ledger::new(Self::validator_config(config)),
+            validator,
         }
-    }
-
-    /// A publisher whose validator persists to (and reloads from) `dir`, so it
-    /// resumes with its accumulators, window, and scan cursor after a restart.
-    pub fn open(da: D, config: PublisherConfig, dir: PathBuf) -> io::Result<Self> {
-        assert!(
-            config.max_bundle_size > 0,
-            "bundles must hold at least one sigil"
-        );
-        Ok(Self {
-            config,
-            da,
-            queue: Vec::new(),
-            validator: Ledger::open(Self::validator_config(config), dir)?,
-        })
-    }
-
-    fn validator_config(config: PublisherConfig) -> LedgerConfig {
-        LedgerConfig::new(config.window_blocks)
     }
 
     /// The validator's resume cursor (last ingested block), or `None` if it has
     /// ingested nothing yet.
     pub fn cursor(&self) -> Option<Cursor> {
-        self.validator.cursor()
+        self.validator.lock().unwrap().cursor()
     }
 
     pub fn config(&self) -> &PublisherConfig {
         &self.config
     }
 
-    /// The internal ledger view, e.g. for serving proofs.
-    pub fn validator(&self) -> &Ledger<NonInclusionOnly> {
+    /// The shared handle to the internal ledger view.
+    pub fn validator(&self) -> &SharedLedger<S> {
         &self.validator
     }
 
@@ -164,7 +182,7 @@ impl<D: NullifierDa> Publisher<D> {
             return Err(SubmitError::InvalidSignature);
         }
         let nullifier = sigil.nullifier();
-        if self.validator.state().is_spent(&nullifier) {
+        if self.validator.lock().unwrap().state().is_spent(&nullifier) {
             return Err(SubmitError::Spent);
         }
         if self.queue.iter().any(|t| t.nullifier() == nullifier) {
@@ -226,7 +244,11 @@ impl<D: NullifierDa> Publisher<D> {
         height: u32,
         payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> BlockOutcome {
-        let outcome = self.validator.ingest_block(height, payloads);
+        let outcome = self
+            .validator
+            .lock()
+            .unwrap()
+            .ingest_block(height, payloads);
         self.prune_queue();
         outcome
     }
@@ -240,7 +262,11 @@ impl<D: NullifierDa> Publisher<D> {
         block_hash: [u8; 32],
         payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> io::Result<BlockOutcome> {
-        let outcome = self.validator.commit_block(height, block_hash, payloads)?;
+        let outcome = self
+            .validator
+            .lock()
+            .unwrap()
+            .commit_block(height, block_hash, payloads)?;
         self.prune_queue();
         Ok(outcome)
     }
@@ -248,7 +274,7 @@ impl<D: NullifierDa> Publisher<D> {
     /// Drop queued sigils whose nullifier is now spent within the validator's
     /// window (e.g. landed on-chain by our own flush or another publisher).
     fn prune_queue(&mut self) {
-        let validator = &self.validator;
+        let validator = self.validator.lock().unwrap();
         self.queue
             .retain(|sigil| !validator.state().is_spent(&sigil.nullifier()));
     }
@@ -533,8 +559,8 @@ mod tests {
             // The scanned publications landed in the window SMT (the pruned
             // publisher keeps no MMR): each nullifier's non-inclusion proof
             // must fail against the SMT root.
-            let state = publisher.validator().state();
-            let root = publisher.validator().root();
+            let validator = publisher.validator().lock().unwrap();
+            let (state, root) = (validator.state(), validator.root());
             assert!(root.inclusion.is_none(), "a pruned publisher has no MMR");
             let non_inclusion_root = root.non_inclusion.expect("window SMT root");
             for sigil in &sigils {

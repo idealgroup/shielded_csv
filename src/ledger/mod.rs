@@ -503,6 +503,16 @@ impl Sidecar {
     }
 }
 
+/// A ledger shared between co-located services (e.g. the node's publisher,
+/// vRPC, and archive all reading/committing one instance). Guarded by a
+/// blocking mutex: critical sections are short and never held across awaits.
+pub type SharedLedger<S> = std::sync::Arc<std::sync::Mutex<Ledger<S>>>;
+
+/// Wrap a ledger for sharing.
+pub fn share<S: LedgerState>(ledger: Ledger<S>) -> SharedLedger<S> {
+    std::sync::Arc::new(std::sync::Mutex::new(ledger))
+}
+
 pub struct Ledger<S: LedgerState> {
     config: LedgerConfig,
     state: S,

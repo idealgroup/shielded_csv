@@ -35,7 +35,9 @@ use shielded_csv::archive::{Archive, server::SharedArchive};
 use shielded_csv::config::Config;
 use shielded_csv::da::memory::MemoryDa;
 use shielded_csv::da::{NullifierDa, NullifierScanner};
-use shielded_csv::ledger::{Cursor, ValidatorKey};
+use shielded_csv::ledger::{
+    Cursor, FullState, Ledger, NonInclusionOnly, SharedLedger, ValidatorKey, share,
+};
 use shielded_csv::publisher::server as publisher_server;
 use shielded_csv::publisher::{Publisher, PublisherConfig, server::SharedPublisher};
 use shielded_csv::vrpc::server as vrpc_server;
@@ -180,184 +182,282 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-/// The vRPC handle: pruned (non-inclusion only) when the archive service is
-/// off, or over a full ledger shared with the archive when both are on.
+/// The publisher handle, over whichever shared ledger shape the node runs.
+enum PubHandle<D: NullifierDa> {
+    Pruned(SharedPublisher<D, NonInclusionOnly>),
+    Full(SharedPublisher<D, FullState>),
+}
+
+impl<D: NullifierDa> Clone for PubHandle<D> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Pruned(p) => Self::Pruned(p.clone()),
+            Self::Full(p) => Self::Full(p.clone()),
+        }
+    }
+}
+
+/// The vRPC handle: over the shared pruned ledger, or the shared full one.
 #[derive(Clone)]
 enum WindowHandle {
     Pruned(Arc<Mutex<Vrpc>>),
     Full(Arc<Mutex<FullVrpc>>),
 }
 
-/// The archive handle: its own inclusion-only ledger, or the vRPC's full
-/// ledger (same MMR — no second copy, no second ingest).
+/// The archive handle: its own inclusion-only ledger (archive-only node), or
+/// the shared full ledger served through the internal [`FullVrpc`].
 #[derive(Clone)]
 enum HistoryHandle {
     Own(SharedArchive),
     Shared(Arc<Mutex<FullVrpc>>),
 }
 
-/// The running (shared) service handles.
+/// Exactly one service commits scanned blocks into the node's ledger; every
+/// other enabled service reads the same instance. The publisher is preferred
+/// (its commit also prunes the publication queue).
+enum Committer<D: NullifierDa> {
+    PublisherPruned(SharedPublisher<D, NonInclusionOnly>),
+    PublisherFull(SharedPublisher<D, FullState>),
+    VrpcPruned(Arc<Mutex<Vrpc>>),
+    VrpcFull(Arc<Mutex<FullVrpc>>),
+    Archive(SharedArchive),
+}
+
+impl<D: NullifierDa> Clone for Committer<D> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::PublisherPruned(p) => Self::PublisherPruned(p.clone()),
+            Self::PublisherFull(p) => Self::PublisherFull(p.clone()),
+            Self::VrpcPruned(v) => Self::VrpcPruned(v.clone()),
+            Self::VrpcFull(v) => Self::VrpcFull(v.clone()),
+            Self::Archive(a) => Self::Archive(a.clone()),
+        }
+    }
+}
+
+impl<D: NullifierDa> Committer<D> {
+    async fn cursor(&self) -> Option<Cursor> {
+        match self {
+            Self::PublisherPruned(p) => p.lock().await.cursor(),
+            Self::PublisherFull(p) => p.lock().await.cursor(),
+            Self::VrpcPruned(v) => v.lock().await.cursor(),
+            Self::VrpcFull(v) => v.lock().await.cursor(),
+            Self::Archive(a) => a.lock().await.cursor(),
+        }
+    }
+
+    async fn commit(
+        &self,
+        height: u32,
+        block_hash: [u8; 32],
+        payloads: &[Vec<u8>],
+    ) -> std::io::Result<shielded_csv::ledger::BlockOutcome> {
+        match self {
+            Self::PublisherPruned(p) => {
+                p.lock()
+                    .await
+                    .commit_block(height, block_hash, payloads.iter())
+            }
+            Self::PublisherFull(p) => {
+                p.lock()
+                    .await
+                    .commit_block(height, block_hash, payloads.iter())
+            }
+            Self::VrpcPruned(v) => v
+                .lock()
+                .await
+                .commit_block(height, block_hash, payloads.iter()),
+            Self::VrpcFull(v) => v
+                .lock()
+                .await
+                .commit_block(height, block_hash, payloads.iter()),
+            Self::Archive(a) => a
+                .lock()
+                .await
+                .commit_block(height, block_hash, payloads.iter()),
+        }
+    }
+}
+
+/// The running (shared) service handles: one ledger, several views, one
+/// committer.
 struct Services<D: NullifierDa> {
-    publisher: Option<SharedPublisher<D>>,
+    publisher: Option<PubHandle<D>>,
     vrpc: Option<WindowHandle>,
     archive: Option<HistoryHandle>,
+    committer: Committer<D>,
+    /// Enabled service names, for the block log.
+    label: String,
 }
 
-/// Build the enabled services over `da`, opening persistent state where a
-/// `data_dir` is configured. The vRPC and archive share the node's one
-/// validator identity.
+impl<D: NullifierDa> Clone for Services<D> {
+    fn clone(&self) -> Self {
+        Self {
+            publisher: self.publisher.clone(),
+            vrpc: self.vrpc.clone(),
+            archive: self.archive.clone(),
+            committer: self.committer.clone(),
+            label: self.label.clone(),
+        }
+    }
+}
+
+/// Build the enabled services over ONE shared ledger of the most capable
+/// shape they require: [`FullState`] when the archive runs (it needs the
+/// MMR), pruned [`NonInclusionOnly`] otherwise, and [`InclusionOnly`] (via a
+/// standalone [`Archive`]) for an archive-only node. Persistent state goes
+/// to the first configured `data_dir` ([archive] > [vrpc] > [publisher]).
 fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<Services<D>> {
-    let publisher = settings
-        .publisher
-        .as_ref()
-        .map(|p| {
-            let config = PublisherConfig {
-                max_bundle_size: p.bundle,
-                window_blocks: settings.window,
-                trusted_validator: settings.trusted_validator,
-            };
-            match &p.data_dir {
-                Some(dir) => {
-                    Publisher::open(da, config, dir.clone()).context("opening publisher state")
-                }
-                None => Ok(Publisher::new(da, config)),
-            }
-        })
-        .transpose()?
-        .map(|p| Arc::new(Mutex::new(p)));
     let key = settings.validator_key.clone();
-    let (vrpc, archive) = match (&settings.vrpc, &settings.archive) {
-        // Both services: ONE full ledger — the vRPC's window (SMT over B')
-        // and the archive's history (MMR) live in the same state, ingested
-        // once.
-        (Some(v), Some(a)) => {
-            let config = VrpcConfig {
-                window_blocks: settings.window,
-                retention_blocks: v.retention,
-            };
-            let data_dir = a.data_dir.clone().or_else(|| v.data_dir.clone());
-            let full = match data_dir {
-                Some(dir) => {
-                    FullVrpc::open(config, key, dir).context("opening full-ledger state")?
-                }
-                None => FullVrpc::new(config, key),
-            };
-            let full = Arc::new(Mutex::new(full));
-            println!(
-                "vRPC + archive share one full ledger (B={}, retention B'={})",
-                settings.window, v.retention
-            );
-            (
-                Some(WindowHandle::Full(full.clone())),
-                Some(HistoryHandle::Shared(full)),
-            )
-        }
-        (Some(v), None) => {
-            let config = VrpcConfig {
-                window_blocks: settings.window,
-                retention_blocks: v.retention,
-            };
-            let vrpc = match &v.data_dir {
-                Some(dir) => Vrpc::open(config, key, dir.clone()).context("opening vRPC state")?,
-                None => Vrpc::new(config, key),
-            };
-            (Some(WindowHandle::Pruned(Arc::new(Mutex::new(vrpc)))), None)
-        }
-        (None, Some(a)) => {
-            let archive = match &a.data_dir {
-                Some(dir) => Archive::open(key, dir.clone()).context("opening archive state")?,
-                None => Archive::new(key),
-            };
-            (
-                None,
-                Some(HistoryHandle::Own(Arc::new(Mutex::new(archive)))),
-            )
-        }
-        (None, None) => (None, None),
+    let (p_cfg, v_cfg, a_cfg) = (
+        settings.publisher.as_ref(),
+        settings.vrpc.as_ref(),
+        settings.archive.as_ref(),
+    );
+    let label = [
+        p_cfg.map(|_| "publisher"),
+        v_cfg.map(|_| "vrpc"),
+        a_cfg.map(|_| "archive"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("+");
+
+    // Archive-only: no SMT needed anywhere — the cheapest shape suffices.
+    if p_cfg.is_none() && v_cfg.is_none() {
+        let a = a_cfg.expect("at least one service is enabled");
+        let archive = match &a.data_dir {
+            Some(dir) => Archive::open(key, dir.clone()).context("opening archive state")?,
+            None => Archive::new(key),
+        };
+        let archive = Arc::new(Mutex::new(archive));
+        return Ok(Services {
+            publisher: None,
+            vrpc: None,
+            archive: Some(HistoryHandle::Own(archive.clone())),
+            committer: Committer::Archive(archive),
+            label,
+        });
+    }
+
+    // Every other combination: ONE shared ledger. Retention comes from the
+    // vRPC when enabled, else consensus-only.
+    let vrpc_config = VrpcConfig {
+        window_blocks: settings.window,
+        retention_blocks: v_cfg.map_or(settings.window, |v| v.retention),
     };
-    Ok(Services {
-        publisher,
-        vrpc,
-        archive,
-    })
+    let ledger_config = Vrpc::ledger_config(vrpc_config);
+    let data_dir = a_cfg
+        .and_then(|a| a.data_dir.clone())
+        .or_else(|| v_cfg.and_then(|v| v.data_dir.clone()))
+        .or_else(|| p_cfg.and_then(|p| p.data_dir.clone()));
+    let publisher_config = |p: &PublisherSettings| PublisherConfig {
+        max_bundle_size: p.bundle,
+        window_blocks: settings.window,
+        trusted_validator: settings.trusted_validator,
+    };
+    println!(
+        "services [{label}] share one {} ledger (B={}, retention B'={})",
+        if a_cfg.is_some() { "full" } else { "pruned" },
+        settings.window,
+        vrpc_config.retention_blocks,
+    );
+
+    if a_cfg.is_some() {
+        // The archive needs the MMR: the shared ledger is FullState.
+        let ledger: SharedLedger<FullState> = share(match &data_dir {
+            Some(dir) => {
+                Ledger::open(ledger_config, dir.clone()).context("opening shared ledger state")?
+            }
+            None => Ledger::new(ledger_config),
+        });
+        let service = Arc::new(Mutex::new(FullVrpc::with_ledger(
+            vrpc_config,
+            key,
+            ledger.clone(),
+        )));
+        let publisher = p_cfg.map(|p| {
+            Arc::new(Mutex::new(Publisher::with_ledger(
+                da,
+                publisher_config(p),
+                ledger.clone(),
+            )))
+        });
+        let committer = match &publisher {
+            Some(p) => Committer::PublisherFull(p.clone()),
+            None => Committer::VrpcFull(service.clone()),
+        };
+        Ok(Services {
+            publisher: publisher.map(PubHandle::Full),
+            vrpc: v_cfg.map(|_| WindowHandle::Full(service.clone())),
+            archive: Some(HistoryHandle::Shared(service)),
+            committer,
+            label,
+        })
+    } else {
+        // No archive: the pruned non-inclusion shape carries everything.
+        let ledger: SharedLedger<NonInclusionOnly> = share(match &data_dir {
+            Some(dir) => {
+                Ledger::open(ledger_config, dir.clone()).context("opening shared ledger state")?
+            }
+            None => Ledger::new(ledger_config),
+        });
+        let service = Arc::new(Mutex::new(Vrpc::with_ledger(
+            vrpc_config,
+            key,
+            ledger.clone(),
+        )));
+        let publisher = p_cfg.map(|p| {
+            Arc::new(Mutex::new(Publisher::with_ledger(
+                da,
+                publisher_config(p),
+                ledger.clone(),
+            )))
+        });
+        let committer = match &publisher {
+            Some(p) => Committer::PublisherPruned(p.clone()),
+            None => Committer::VrpcPruned(service.clone()),
+        };
+        Ok(Services {
+            publisher: publisher.map(PubHandle::Pruned),
+            vrpc: v_cfg.map(|_| WindowHandle::Pruned(service)),
+            archive: None,
+            committer,
+            label,
+        })
+    }
 }
 
-/// The DA height to resume scanning from: one past the *lowest* enabled
-/// cursor (services behind others catch up; the per-service guard in
-/// [`commit_all`] keeps the ones ahead from double-ingesting), or
-/// `default_resume` when nothing has been ingested yet.
+/// The DA height to resume scanning from: one past the committer's cursor
+/// (all services share its ledger), or `default_resume`.
 async fn resume_height<D: NullifierDa>(services: &Services<D>, default_resume: u32) -> u32 {
-    let mut cursors: Vec<Option<Cursor>> = Vec::new();
-    if let Some(p) = &services.publisher {
-        cursors.push(p.lock().await.cursor());
-    }
-    match &services.vrpc {
-        Some(WindowHandle::Pruned(v)) => cursors.push(v.lock().await.cursor()),
-        Some(WindowHandle::Full(v)) => cursors.push(v.lock().await.cursor()),
-        None => {}
-    }
-    // A shared archive rides on the vRPC's ledger — same cursor.
-    if let Some(HistoryHandle::Own(a)) = &services.archive {
-        cursors.push(a.lock().await.cursor());
-    }
-    cursors
-        .into_iter()
-        .map(|c| c.map_or(default_resume, |c| c.height + 1))
-        .min()
-        .unwrap_or(default_resume)
+    services
+        .committer
+        .cursor()
+        .await
+        .map_or(default_resume, |c| c.height + 1)
 }
 
-/// Commit a scanned block to every enabled service that has not ingested it
-/// yet, taking the process down on a persistence failure (a node that stops
-/// ingesting would serve stale proofs).
+/// Commit a scanned block ONCE into the shared ledger (via the committer —
+/// every service sees it), taking the process down on a persistence failure.
 async fn commit_all<D: NullifierDa>(
     services: &Services<D>,
     height: u32,
     block_hash: [u8; 32],
     payloads: &[Vec<u8>],
 ) {
-    let mut report = Vec::new();
-    if let Some(p) = &services.publisher {
-        let mut p = p.lock().await;
-        if p.cursor().is_none_or(|c| height > c.height) {
-            match p.commit_block(height, block_hash, payloads.iter()) {
-                Ok(o) => report.push(format!("publisher {}/{}", o.accepted, o.rejected)),
-                Err(e) => die(e),
-            }
-        }
+    match services
+        .committer
+        .commit(height, block_hash, payloads)
+        .await
+    {
+        Ok(o) => println!(
+            "block {height}: accepted {}, rejected {} ({})",
+            o.accepted, o.rejected, services.label
+        ),
+        Err(e) => die(e),
     }
-    match &services.vrpc {
-        Some(WindowHandle::Pruned(v)) => {
-            let mut v = v.lock().await;
-            if v.cursor().is_none_or(|c| height > c.height) {
-                match v.commit_block(height, block_hash, payloads.iter()) {
-                    Ok(o) => report.push(format!("vrpc {}/{}", o.accepted, o.rejected)),
-                    Err(e) => die(e),
-                }
-            }
-        }
-        // One ingest covers the vRPC window AND the archive history.
-        Some(WindowHandle::Full(v)) => {
-            let mut v = v.lock().await;
-            if v.cursor().is_none_or(|c| height > c.height) {
-                match v.commit_block(height, block_hash, payloads.iter()) {
-                    Ok(o) => report.push(format!("vrpc+archive {}/{}", o.accepted, o.rejected)),
-                    Err(e) => die(e),
-                }
-            }
-        }
-        None => {}
-    }
-    if let Some(HistoryHandle::Own(a)) = &services.archive {
-        let mut a = a.lock().await;
-        if a.cursor().is_none_or(|c| height > c.height) {
-            match a.commit_block(height, block_hash, payloads.iter()) {
-                Ok(o) => report.push(format!("archive {}/{}", o.accepted, o.rejected)),
-                Err(e) => die(e),
-            }
-        }
-    }
-    println!("block {height} (accepted/rejected): {}", report.join(", "));
 }
 
 fn die(e: std::io::Error) -> ! {
@@ -374,10 +474,17 @@ where
     D::Error: Send,
     D::Scanner: Send,
 {
-    if let (Some(p), Some(cfg)) = (&services.publisher, &s.publisher) {
-        let (p, addr) = (p.clone(), cfg.addr.clone());
+    if let (Some(handle), Some(cfg)) = (&services.publisher, &s.publisher) {
+        let addr = cfg.addr.clone();
         println!("publisher listening on http://{addr}");
-        set.spawn(async move { publisher_server::serve(p, &addr).await });
+        match handle.clone() {
+            PubHandle::Pruned(p) => {
+                set.spawn(async move { publisher_server::serve(p, &addr).await });
+            }
+            PubHandle::Full(p) => {
+                set.spawn(async move { publisher_server::serve(p, &addr).await });
+            }
+        }
     }
     if let (Some(handle), Some(cfg)) = (&services.vrpc, &s.vrpc) {
         let addr = cfg.addr.clone();
@@ -418,12 +525,14 @@ async fn join_servers(mut set: JoinSet<std::io::Result<()>>) -> anyhow::Result<(
 
 /// Spawn the publisher's periodic flush loop (publishing happens outside the
 /// publisher lock; see the publisher module docs).
-fn spawn_flush_loop<D>(publisher: SharedPublisher<D>, da: D, interval: u64)
+fn spawn_flush_loop<D, S>(publisher: SharedPublisher<D, S>, da: D, interval: u64)
 where
     D: NullifierDa + Clone + Send + 'static,
     D::Handle: Send,
     D::Error: Send,
     D::Scanner: Send,
+    S: shielded_csv::ledger::LedgerState + Send + 'static,
+    shielded_csv::ledger::Ledger<S>: shielded_csv::ledger::WindowQueries,
 {
     tokio::spawn(async move {
         loop {
@@ -434,7 +543,7 @@ where
                     publisher.next_bundle()
                 };
                 let Some(sigils) = sigils else { break };
-                let bundle = Publisher::<D>::encode_bundle(&sigils);
+                let bundle = Publisher::<D, S>::encode_bundle(&sigils);
                 match da.publish(&bundle).await {
                     Ok(_) => println!("flushed 1 bundle to the DA layer"),
                     Err(e) => {
@@ -455,17 +564,16 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
     let services = build_services(&settings, da.clone())?;
     let resume = resume_height(&services, 0).await;
 
-    if let (Some(p), Some(cfg)) = (&services.publisher, &settings.publisher) {
-        spawn_flush_loop(p.clone(), da.clone(), cfg.interval);
+    if let (Some(handle), Some(cfg)) = (&services.publisher, &settings.publisher) {
+        match handle {
+            PubHandle::Pruned(p) => spawn_flush_loop(p.clone(), da.clone(), cfg.interval),
+            PubHandle::Full(p) => spawn_flush_loop(p.clone(), da.clone(), cfg.interval),
+        }
     }
 
     {
         let scan_da = da.clone();
-        let services = Services {
-            publisher: services.publisher.clone(),
-            vrpc: services.vrpc.clone(),
-            archive: services.archive.clone(),
-        };
+        let services = services.clone();
         tokio::spawn(async move {
             let mut scanner = scan_da.scanner(resume);
             loop {
@@ -512,16 +620,15 @@ async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
     if services.publisher.is_some() {
         println!("publisher address: {}", da.address());
     }
-    if let (Some(p), Some(cfg)) = (&services.publisher, &settings.publisher) {
-        spawn_flush_loop(p.clone(), da, cfg.interval);
+    if let (Some(handle), Some(cfg)) = (&services.publisher, &settings.publisher) {
+        match handle {
+            PubHandle::Pruned(p) => spawn_flush_loop(p.clone(), da, cfg.interval),
+            PubHandle::Full(p) => spawn_flush_loop(p.clone(), da, cfg.interval),
+        }
     }
 
     {
-        let services = Services {
-            publisher: services.publisher.clone(),
-            vrpc: services.vrpc.clone(),
-            archive: services.archive.clone(),
-        };
+        let services = services.clone();
         tokio::spawn(async move {
             let mut scanner = da.scanner(resume);
             loop {
