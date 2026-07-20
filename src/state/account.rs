@@ -30,13 +30,13 @@ use crate::{
         coin::{self, Coin, CoinId, coin_identifier},
         sigil::{self, AccountStateCommitment, Sigil},
     },
-    ledger::{FullState, Ledger, StateRoot},
+    ledger::StateRoot,
     poseidon::hash_bytes,
     resource::{
         id::{Address, ID, IDSeed, PrivateKey, PublicKey},
         value::Value,
     },
-    state::State,
+    state::{State, ledger::Validator},
 };
 
 /// Why a balance operation was rejected.
@@ -309,18 +309,18 @@ impl StateTransitionProof {
         &self,
         old_sigil: &Sigil,
         sigil: &Sigil,
-        ledger: &Ledger<FullState>,
+        validator: &Validator,
     ) -> (StateTransitionProof, StateRoot) {
         assert!(self.verify());
 
-        let sigil_inclusion_proof = ledger.prove_claim_inclusion(sigil);
+        let sigil_inclusion_proof = validator.prove_claim_inclusion(sigil);
         assert!(sigil_inclusion_proof.verify());
 
         let sigil_uniqueness_proof =
-            ledger.prove_claim_uniqueness(&sigil.pubkey, &old_sigil.pubkey);
+            validator.prove_claim_uniqueness(&sigil.pubkey, &old_sigil.pubkey);
         assert!(sigil_uniqueness_proof.verify());
 
-        (StateTransitionProof::Finalise, ledger.root())
+        (StateTransitionProof::Finalise, validator.ledger().root())
     }
 }
 

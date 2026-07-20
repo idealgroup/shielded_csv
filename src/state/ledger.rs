@@ -1,14 +1,16 @@
 //! The account-facing [`State`] view over the real ledger.
 //!
 //! The ledger itself is [`crate::ledger::Ledger`] (the accumulator state
-//! machine). This module wires it into the `Claim`/`State` abstraction: a
-//! [`Ledger<FullState>`] implements [`State`] for [`Sigil`] claims, producing
-//! real inclusion (MMR) and non-inclusion (SMT) proofs against its roots.
+//! machine) and deliberately holds no signing key. A [`Validator`] pairs a
+//! [`Ledger<FullState>`] with the [`ValidatorKey`] that attests its roots, and
+//! wires the pair into the `Claim`/`State` abstraction: it implements
+//! [`State`] for [`Sigil`] claims with real [`SignedRoot`] validity proofs and
+//! real inclusion (MMR) / non-inclusion (SMT) proofs against its roots.
 
 use crate::{
     claim::sigil::{self, Sigil, Signature},
     ledger::{
-        BlockHeight, FullState, Ledger, StateRoot, ValidatorSignature,
+        BlockHeight, FullState, Ledger, SignedRoot, StateRoot, ValidatorKey,
         accumulator::{Accumulator, InclusionAccumulator, NonInclusionAccumulator},
         smt::key_of,
     },
@@ -32,28 +34,64 @@ impl AccountState {
     }
 }
 
-impl State for Ledger<FullState> {
+/// A validator: the full-state ledger paired with the key that signs its
+/// roots. Every [`State`] transition returns a fresh [`SignedRoot`]
+/// attestation, and each update requires the previous one — so the validity
+/// proofs chain from root to root.
+pub struct Validator {
+    ledger: Ledger<FullState>,
+    key: ValidatorKey,
+}
+
+impl Validator {
+    pub fn new(ledger: Ledger<FullState>, key: ValidatorKey) -> Self {
+        Self { ledger, key }
+    }
+
+    /// The underlying accumulator state machine.
+    pub fn ledger(&self) -> &Ledger<FullState> {
+        &self.ledger
+    }
+
+    /// The validator's identity — the key clients pin attestations against.
+    pub fn public(&self) -> crate::resource::id::PublicKey {
+        PublicKey(self.key.public())
+    }
+
+    /// Sign the ledger's current root.
+    pub fn attest(&self) -> SignedRoot {
+        self.key.sign(self.ledger.root())
+    }
+}
+
+impl State for Validator {
     type Genesis = ();
     type GenesisClaim = ();
     type Claim = Sigil;
-    type ValidityProof = ValidatorSignature;
+    type ValidityProof = SignedRoot;
 
-    fn genesis(_genesis: &(), _claim: &(), _initial: &Self) -> ValidatorSignature {
-        ValidatorSignature
+    fn genesis(_genesis: &(), _claim: &(), initial: &Self) -> SignedRoot {
+        initial.attest()
     }
 
     /// Ingest a signed sigil as a single-sigil block, appending its nullifier
-    /// to the accumulators.
+    /// to the accumulators and attesting the new root.
     fn update(
         &mut self,
         sigil: &Sigil,
         signature: &Signature,
-        ledger_validity_proof: &ValidatorSignature,
-    ) -> ValidatorSignature {
+        ledger_validity_proof: &SignedRoot,
+    ) -> SignedRoot {
+        // The prior proof must be this validator's own attestation of the
+        // state being advanced — not just any valid signature.
+        assert_eq!(ledger_validity_proof.validator, self.key.public());
+        assert_eq!(ledger_validity_proof.root, self.ledger.root());
         assert!(ledger_validity_proof.verify());
         assert!(sigil.verify(signature));
-        let height = self.last_height().map_or(0, |h| h + 1);
-        let outcome = self.ingest_block(height, [sigil::encode_bundle(&[*sigil])]);
+        let height = self.ledger.last_height().map_or(0, |h| h + 1);
+        let outcome = self
+            .ledger
+            .ingest_block(height, [sigil::encode_bundle(&[*sigil])]);
         // The ledger silently drops rejected sigils (double spend within the
         // window, etc.); refuse to attest a transition that did not happen —
         // otherwise a later prove_claim_inclusion would panic on the absent
@@ -62,13 +100,13 @@ impl State for Ledger<FullState> {
             outcome.accepted, 1,
             "ledger rejected the sigil (double spend or malformed)"
         );
-        ValidatorSignature
+        self.attest()
     }
 
     /// Prove the sigil's nullifier is included in the ledger's MMR.
     fn prove_claim_inclusion(&self, sigil: &Sigil) -> sigil::InclusionProof {
         let nullifier = sigil.nullifier();
-        let mmr = &self.state().mmr;
+        let mmr = &self.ledger.state().mmr;
         let leaf = (0..mmr.leaf_count())
             .find(|index| mmr.retrieve(index) == Some(nullifier))
             .expect("the sigil's nullifier is in the ledger");
@@ -78,7 +116,7 @@ impl State for Ledger<FullState> {
         sigil::InclusionProof {
             nullifier,
             proof,
-            root: self.root(),
+            root: self.ledger.root(),
         }
     }
 
@@ -91,21 +129,24 @@ impl State for Ledger<FullState> {
     ) -> sigil::NonInclusionProof {
         let nullifier = pubkey.to_bytes();
         let proof = self
+            .ledger
             .state()
             .smt
             .get_non_inclusion_proof(&key_of(&nullifier));
         sigil::NonInclusionProof {
             t0: BlockHeight(0),
-            t1: BlockHeight(self.last_height().unwrap_or(0)),
+            t1: BlockHeight(self.ledger.last_height().unwrap_or(0)),
             nullifier,
             proof,
-            root: self.root(),
+            root: self.ledger.root(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use secp256k1::SecretKey;
+
     use super::*;
     use crate::claim::sigil::AccountStateCommitment;
     use crate::ledger::LedgerConfig;
@@ -122,23 +163,33 @@ mod tests {
         (sigil, sig)
     }
 
-    fn ledger() -> Ledger<FullState> {
-        Ledger::new(LedgerConfig { window_blocks: 8 })
+    fn validator() -> Validator {
+        Validator::new(
+            Ledger::new(LedgerConfig { window_blocks: 8 }),
+            ValidatorKey::new(SecretKey::from_slice(&[7u8; 32]).unwrap()),
+        )
     }
 
     #[test]
-    fn ledger_serves_real_inclusion_and_non_inclusion_proofs() {
-        let mut ledger = ledger();
+    fn validator_serves_real_inclusion_and_non_inclusion_proofs() {
+        let mut validator = validator();
+        let genesis = Validator::genesis(&(), &(), &validator);
+        assert!(genesis.verify());
+
         let (spent, sig) = signed_sigil(1);
-        ledger.update(&spent, &sig, &ValidatorSignature);
+        let attestation = validator.update(&spent, &sig, &genesis);
+        // The returned proof attests the *new* root, by this validator.
+        assert!(attestation.verify());
+        assert_eq!(attestation.root, validator.ledger().root());
+        assert_eq!(attestation.validator, validator.public().0);
 
         // The ingested sigil's nullifier proves inclusion against the MMR root.
-        assert!(ledger.prove_claim_inclusion(&spent).verify());
+        assert!(validator.prove_claim_inclusion(&spent).verify());
 
         // A nullifier never spent proves non-inclusion against the SMT root.
         let (unspent, _) = signed_sigil(2);
         assert!(
-            ledger
+            validator
                 .prove_claim_uniqueness(&unspent.pubkey, &spent.pubkey)
                 .verify()
         );
@@ -146,9 +197,22 @@ mod tests {
         // The spent nullifier's "non-inclusion" proof must NOT verify — it is
         // in the window.
         assert!(
-            !ledger
+            !validator
                 .prove_claim_uniqueness(&spent.pubkey, &spent.pubkey)
                 .verify()
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion")]
+    fn update_rejects_a_stale_attestation() {
+        let mut validator = validator();
+        let genesis = Validator::genesis(&(), &(), &validator);
+        let (a, sig_a) = signed_sigil(1);
+        validator.update(&a, &sig_a, &genesis);
+        // Reusing the genesis attestation after the root moved must panic —
+        // proofs chain, they don't float.
+        let (b, sig_b) = signed_sigil(2);
+        validator.update(&b, &sig_b, &genesis);
     }
 }

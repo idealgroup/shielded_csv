@@ -67,19 +67,6 @@ pub struct LedgerConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 pub struct BlockHeight(pub u32);
 
-/// The validator's attestation over a ledger state root. Placeholder: in the
-/// permissioned iteration the validator signs the root; in the unpermissioned
-/// one this is replaced by a chain-state proof.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ValidatorSignature;
-
-impl ValidatorSignature {
-    pub fn verify(&self) -> bool {
-        // TODO: verify the validator's signature over the state root.
-        true
-    }
-}
-
 /// Commitment to a full node's accumulator state; `None` for accumulators
 /// this node does not maintain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

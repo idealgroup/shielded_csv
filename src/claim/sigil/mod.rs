@@ -5,13 +5,14 @@ use serde::{Deserialize, Serialize};
 use crate::{
     claim::Claim,
     ledger::{
-        BlockHeight, FullState, Ledger, StateRoot,
+        BlockHeight, StateRoot,
         accumulator::{InclusionAccumulator, NonInclusionAccumulator},
         mmr::{MmrAccumulator, MmrInclusionProof},
         smt::{SmtAccumulator, SmtNonInclusionProof, key_of},
     },
     poseidon::Digest,
     resource::id::{ID, PrivateKey, PublicKey},
+    state::ledger::Validator,
 };
 
 /// A Poseidon commitment to an account state (see
@@ -104,7 +105,7 @@ impl InclusionProof {
 
 impl Claim for Sigil {
     type Resource = ID;
-    type State = Ledger<FullState>;
+    type State = Validator;
 
     type UniquenessProof = NonInclusionProof;
     type UniquenessProofAux = PublicKey;
