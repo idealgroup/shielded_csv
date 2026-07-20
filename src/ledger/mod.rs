@@ -144,6 +144,13 @@ pub trait LedgerState: Default {
     /// window's nullifiers, after [`LedgerState::open`]. The inclusion (MMR)
     /// state is already loaded from disk and must not be touched here.
     fn rebuild_window(&mut self, nullifiers: &[Digest]);
+
+    /// The MMR's `(leaf_count, node_count)`, for the crash-consistency
+    /// checkpoint, or `None` for states without an MMR.
+    fn mmr_counts(&self) -> Option<(u64, u64)>;
+
+    /// Truncate the MMR to `leaves`/`nodes` (a no-op for states without one).
+    fn truncate_mmr(&mut self, leaves: u64, nodes: u64);
 }
 
 /// MMR over the full nullifier history. Cannot enforce uniqueness on its
@@ -174,6 +181,14 @@ impl LedgerState for InclusionOnly {
     }
 
     fn rebuild_window(&mut self, _nullifiers: &[Digest]) {}
+
+    fn mmr_counts(&self) -> Option<(u64, u64)> {
+        Some((self.0.leaf_count(), self.0.node_count()))
+    }
+
+    fn truncate_mmr(&mut self, leaves: u64, nodes: u64) {
+        self.0.truncate(leaves, nodes);
+    }
 }
 
 /// SMT over the nullifiers of the last `B` nullifier-bearing blocks.
@@ -211,6 +226,12 @@ impl LedgerState for NonInclusionOnly {
     fn rebuild_window(&mut self, nullifiers: &[Digest]) {
         self.0.batch_append(nullifiers.iter().copied());
     }
+
+    fn mmr_counts(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    fn truncate_mmr(&mut self, _leaves: u64, _nodes: u64) {}
 }
 
 /// MMR + SMT: the full node state.
@@ -253,6 +274,14 @@ impl LedgerState for FullState {
     fn rebuild_window(&mut self, nullifiers: &[Digest]) {
         self.smt.batch_append(nullifiers.iter().copied());
     }
+
+    fn mmr_counts(&self) -> Option<(u64, u64)> {
+        Some((self.mmr.leaf_count(), self.mmr.node_count()))
+    }
+
+    fn truncate_mmr(&mut self, leaves: u64, nodes: u64) {
+        self.mmr.truncate(leaves, nodes);
+    }
 }
 
 /// Parse a DA payload as a bincode-encoded bundle of sigils. A malformed
@@ -283,6 +312,11 @@ struct Sidecar {
     window: VecDeque<(u32, Vec<Digest>)>,
     last_height: Option<u32>,
     last_block_hash: Option<[u8; 32]>,
+    /// MMR leaf/node counts at the last checkpoint. On open the MMR files are
+    /// truncated to these, discarding any appends that a crash left un-
+    /// checkpointed — so a re-ingested block cannot double-append. `None` for
+    /// non-inclusion-only nodes (no MMR).
+    mmr_counts: Option<(u64, u64)>,
 }
 
 impl Sidecar {
@@ -344,6 +378,13 @@ impl<S: LedgerState> Ledger<S> {
     pub fn open(config: LedgerConfig, dir: PathBuf) -> io::Result<Self> {
         let sidecar = Sidecar::load(&dir)?;
         let mut state = S::open(&dir)?;
+        // Crash-consistency: truncate the MMR back to the last checkpoint so an
+        // append that outran its cursor is discarded before we resume (the same
+        // block is then re-ingested cleanly). A fresh dir has `None` and is left
+        // as-is.
+        if let Some((leaves, nodes)) = sidecar.mmr_counts {
+            state.truncate_mmr(leaves, nodes);
+        }
         let window_nullifiers: Vec<Digest> = sidecar
             .window
             .iter()
@@ -394,6 +435,7 @@ impl<S: LedgerState> Ledger<S> {
             window: self.window.clone(),
             last_height: self.last_height,
             last_block_hash: self.last_block_hash,
+            mmr_counts: self.state.mmr_counts(),
         }
         .save(dir)
     }
@@ -745,6 +787,45 @@ mod tests {
         assert_eq!(node.cursor().unwrap().height, 2);
         assert_eq!(node.cursor().unwrap().block_hash, [2u8; 32]);
         assert_eq!(node.root(), root);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_discards_un_checkpointed_mmr_appends() {
+        let dir = std::env::temp_dir().join("scsv_ledger_crash_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = LedgerConfig {
+            mode: Mode::Full,
+            window_blocks: 8,
+        };
+
+        // Commit block 1 (checkpointed).
+        let root_after_1 = {
+            let mut ledger = Ledger::<FullState>::open(config, dir.clone()).unwrap();
+            ledger.commit_block(1, [1u8; 32], [bundle(&[1])]).unwrap();
+            ledger.root()
+        };
+
+        // Simulate a crash: ingest block 2 into the MMR files WITHOUT
+        // checkpointing (ingest_block does not update the sidecar).
+        {
+            let mut ledger = Ledger::<FullState>::open(config, dir.clone()).unwrap();
+            ledger.ingest_block(2, [bundle(&[2])]);
+        }
+
+        // Reopen: the un-checkpointed block-2 append is truncated away, so the
+        // MMR/SMT roots match the checkpointed 1-block state.
+        let mut reopened = Ledger::<FullState>::open(config, dir.clone()).unwrap();
+        assert_eq!(reopened.root(), root_after_1);
+
+        // Re-ingesting block 2 now yields a clean 2-block state — no double
+        // append (which would diverge the MMR root).
+        reopened.commit_block(2, [2u8; 32], [bundle(&[2])]).unwrap();
+        let mut clean = Ledger::<FullState>::new(config);
+        clean.ingest_block(1, [bundle(&[1])]);
+        clean.ingest_block(2, [bundle(&[2])]);
+        assert_eq!(reopened.root(), clean.root());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

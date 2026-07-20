@@ -90,8 +90,17 @@ impl FileStore {
         for elem in elems {
             file.write_all(elem)?;
         }
-        file.flush()?;
+        // Durability: the sidecar checkpoint's crash-consistency guarantee
+        // relies on appended MMR bytes actually reaching disk.
+        file.sync_data()?;
         Ok(())
+    }
+
+    /// Truncate to `elems` 32-byte elements.
+    fn truncate(&self, elems: u64) -> io::Result<()> {
+        let file = self.file.borrow();
+        file.set_len(elems * ELEM_LEN)?;
+        file.sync_data()
     }
 }
 
@@ -141,6 +150,16 @@ impl MMRStoreWriteOps<Digest> for &NodeStore {
     }
 }
 
+impl NodeStore {
+    /// Truncate the node store to `nodes` elements. Only meaningful for the
+    /// file backing (the in-memory store is never reloaded from disk).
+    fn truncate(&self, nodes: u64) {
+        if let NodeStore::File(store) = self {
+            store.truncate(nodes).expect("truncate mmr nodes");
+        }
+    }
+}
+
 /// The raw-item store (leaf index → original item), for [`Accumulator::retrieve`]:
 /// in-memory (default) or a flat file (archival).
 #[derive(Debug)]
@@ -168,6 +187,13 @@ impl LeafStore {
         match self {
             LeafStore::Mem(v) => v.extend_from_slice(items),
             LeafStore::File(s) => s.write_at(s.count(), items).expect("leaf store append"),
+        }
+    }
+
+    fn truncate(&mut self, leaves: u64) {
+        match self {
+            LeafStore::Mem(v) => v.truncate(leaves as usize),
+            LeafStore::File(s) => s.truncate(leaves).expect("truncate mmr leaves"),
         }
     }
 }
@@ -228,6 +254,19 @@ impl MmrAccumulator {
     /// Number of leaves appended so far.
     pub fn leaf_count(&self) -> u64 {
         self.leaves.len()
+    }
+
+    /// Number of MMR nodes (positions) currently stored.
+    pub fn node_count(&self) -> u64 {
+        self.mmr_size
+    }
+
+    /// Truncate the MMR back to `leaves` leaves / `nodes` nodes, discarding
+    /// anything appended past a checkpoint (crash-consistency on reopen).
+    pub fn truncate(&mut self, leaves: u64, nodes: u64) {
+        self.store.truncate(nodes);
+        self.leaves.truncate(leaves);
+        self.mmr_size = nodes;
     }
 
     fn mmr(&self) -> MMR<Digest, PoseidonMerge, &NodeStore> {

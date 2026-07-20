@@ -188,6 +188,26 @@ async fn run_mutinynet(opts: Opts, config: PublisherConfig) -> anyhow::Result<()
         Some(dir) => Publisher::open(da, config, dir.clone()).context("opening validator state")?,
         None => Publisher::new(da, config),
     };
+    // Reorg detection on resume: if the chain's block at the cursor height no
+    // longer has the hash we persisted, the ledger was built on a block that
+    // was reorged out. Rollback is not implemented yet, so we warn loudly.
+    if let Some(cursor) = publisher.cursor()
+        && cursor.block_hash != [0u8; 32]
+    {
+        let chain_hash = da
+            .backend()
+            .block_hash(cursor.height)
+            .await?
+            .to_byte_array();
+        if chain_hash != cursor.block_hash {
+            eprintln!(
+                "WARNING: reorg detected at resume height {} — the persisted block hash \
+                 no longer matches the chain. Ledger rollback is not yet implemented; \
+                 state may be inconsistent.",
+                cursor.height
+            );
+        }
+    }
     // Resume from the persisted cursor, else from the current tip.
     let resume = publisher.cursor().map_or(start_tip + 1, |c| c.height + 1);
     let publisher: SharedPublisher<&'static AnnexDa> = Arc::new(Mutex::new(publisher));
