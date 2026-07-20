@@ -3,7 +3,7 @@
 //!
 //! In the first (permissioned) iteration of the protocol the publisher and
 //! validator are the same party, so the publisher owns a
-//! [`FullNode<FullState>`] view of the ledger: submissions are pre-checked
+//! [`Ledger<FullState>`] view of the ledger: submissions are pre-checked
 //! against the current uniqueness window and the operator drives a single DA
 //! scan loop for both roles via [`Publisher::ingest_block`].
 //!
@@ -14,7 +14,7 @@
 //!   enqueues the rest.
 //! - [`Publisher::flush`] serialises the queue into bundles of at most
 //!   [`PublisherConfig::max_bundle_size`] wire-encoded sigils — the
-//!   format [`FullNode`] ingestion parses — and publishes each bundle via
+//!   format [`Ledger`] ingestion parses — and publishes each bundle via
 //!   the [`NullifierDa`] backend. Published sigils are drained from the
 //!   queue per bundle, so a mid-flush error keeps the unpublished remainder
 //!   queued.
@@ -29,9 +29,7 @@ use std::path::PathBuf;
 
 use crate::claim::sigil::{Sigil, encode_bundle};
 use crate::da::NullifierDa;
-use crate::full_node::{
-    BlockOutcome, Cursor, FullNode, FullNodeConfig, FullState, LedgerState, Mode,
-};
+use crate::ledger::{BlockOutcome, Cursor, FullState, Ledger, LedgerConfig, LedgerState, Mode};
 
 pub mod server;
 
@@ -62,7 +60,7 @@ pub struct Publisher<D: NullifierDa> {
     queue: Vec<Sigil>,
     /// The publisher's own view of the ledger (publisher = validator in the
     /// permissioned iteration).
-    validator: FullNode<FullState>,
+    validator: Ledger<FullState>,
 }
 
 impl<D: NullifierDa> Publisher<D> {
@@ -75,7 +73,7 @@ impl<D: NullifierDa> Publisher<D> {
             config,
             da,
             queue: Vec::new(),
-            validator: FullNode::new(Self::validator_config(config)),
+            validator: Ledger::new(Self::validator_config(config)),
         }
     }
 
@@ -90,12 +88,12 @@ impl<D: NullifierDa> Publisher<D> {
             config,
             da,
             queue: Vec::new(),
-            validator: FullNode::open(Self::validator_config(config), dir)?,
+            validator: Ledger::open(Self::validator_config(config), dir)?,
         })
     }
 
-    fn validator_config(config: PublisherConfig) -> FullNodeConfig {
-        FullNodeConfig {
+    fn validator_config(config: PublisherConfig) -> LedgerConfig {
+        LedgerConfig {
             mode: Mode::Full,
             window_blocks: config.window_blocks,
         }
@@ -112,7 +110,7 @@ impl<D: NullifierDa> Publisher<D> {
     }
 
     /// The internal ledger view, e.g. for serving proofs.
-    pub fn validator(&self) -> &FullNode<FullState> {
+    pub fn validator(&self) -> &Ledger<FullState> {
         &self.validator
     }
 
@@ -384,11 +382,11 @@ mod tests {
         use super::*;
         use crate::da::NullifierScanner;
         use crate::da::mutinynet::test_support::shared_da;
-        use crate::full_node::accumulator::{
+        use crate::ledger::accumulator::{
             Accumulator, InclusionAccumulator, NonInclusionAccumulator,
         };
-        use crate::full_node::mmr::MmrAccumulator;
-        use crate::full_node::smt::{SmtAccumulator, key_of};
+        use crate::ledger::mmr::MmrAccumulator;
+        use crate::ledger::smt::{SmtAccumulator, key_of};
 
         /// Print the shared test wallet's funding address.
         ///

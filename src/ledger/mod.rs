@@ -8,16 +8,16 @@
 //! - [`InclusionOnly`]: MMR over the full nullifier history (archival-ish).
 //!   Cannot enforce the uniqueness rule — it has no non-inclusion window.
 //! - [`NonInclusionOnly`]: SMT over the nullifiers of the last
-//!   [`FullNodeConfig::window_blocks`] nullifier-bearing DA blocks; serves
+//!   [`LedgerConfig::window_blocks`] nullifier-bearing DA blocks; serves
 //!   non-inclusion proofs and enforces uniqueness.
 //! - [`FullState`]: both — what the doc calls a full node / validator.
 //!
 //! For binaries that pick the shape at runtime (e.g. from a config file),
-//! [`AnyFullNode::from_config`] wraps the three instantiations in an enum.
+//! [`AnyLedger::from_config`] wraps the three instantiations in an enum.
 //!
 //! # Consensus rules applied per block
 //!
-//! For each publication in a DA block, [`FullNode::ingest_block`]:
+//! For each publication in a DA block, [`Ledger::ingest_block`]:
 //!
 //! 1. parses the payload as a bundle of wire-encoded [`Sigil`]s
 //!    (malformed payloads are rejected whole),
@@ -27,7 +27,7 @@
 //! 4. appends accepted nullifiers to the accumulators, and
 //! 5. if the block contributed at least one nullifier, enters it into the
 //!    window and expires the oldest window block beyond
-//!    [`FullNodeConfig::window_blocks`].
+//!    [`LedgerConfig::window_blocks`].
 //!
 //! The window counts nullifier-bearing blocks, not heights: blocks without
 //! accepted nullifiers never occupy (or expire) a window slot, so DA heights
@@ -45,11 +45,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::claim::sigil::{Sigil, decode_bundle};
-use crate::full_node::accumulator::{
+use crate::ledger::accumulator::{
     Accumulator, InclusionAccumulator, NonInclusionAccumulator, RemovableAccumulator,
 };
-use crate::full_node::mmr::{MmrAccumulator, MmrInclusionProof};
-use crate::full_node::smt::{SmtAccumulator, SmtNonInclusionProof, key_of};
+use crate::ledger::mmr::{MmrAccumulator, MmrInclusionProof};
+use crate::ledger::smt::{SmtAccumulator, SmtNonInclusionProof, key_of};
 use crate::poseidon::Digest;
 
 /// Which accumulators a runtime-configured full node maintains.
@@ -64,7 +64,7 @@ pub enum Mode {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct FullNodeConfig {
+pub struct LedgerConfig {
     pub mode: Mode,
     /// The uniqueness window `B`: nullifiers must be unique among the last
     /// `window_blocks` DA blocks that contributed at least one accepted
@@ -282,8 +282,8 @@ impl Sidecar {
     }
 }
 
-pub struct FullNode<S: LedgerState> {
-    config: FullNodeConfig,
+pub struct Ledger<S: LedgerState> {
+    config: LedgerConfig,
     state: S,
     /// Accepted nullifiers per nullifier-bearing block, oldest first; the
     /// oldest entry is expired once the window exceeds
@@ -297,8 +297,8 @@ pub struct FullNode<S: LedgerState> {
     dir: Option<PathBuf>,
 }
 
-impl<S: LedgerState> FullNode<S> {
-    pub fn new(config: FullNodeConfig) -> Self {
+impl<S: LedgerState> Ledger<S> {
+    pub fn new(config: LedgerConfig) -> Self {
         Self {
             config,
             state: S::default(),
@@ -311,10 +311,10 @@ impl<S: LedgerState> FullNode<S> {
 
     /// Open a disk-backed node under `dir`, reloading persisted state (the
     /// archival MMR from its own files, plus the window and cursor from the
-    /// sidecar) and rebuilding the sliding window. Later [`FullNode::commit_block`]
+    /// sidecar) and rebuilding the sliding window. Later [`Ledger::commit_block`]
     /// calls checkpoint back to `dir`. Reused by any service that owns a full
     /// node (the publisher today, a standalone full-node binary later).
-    pub fn open(config: FullNodeConfig, dir: PathBuf) -> io::Result<Self> {
+    pub fn open(config: LedgerConfig, dir: PathBuf) -> io::Result<Self> {
         let sidecar = Sidecar::load(&dir)?;
         let mut state = S::open(&dir)?;
         let window_nullifiers: Vec<Digest> = sidecar
@@ -344,7 +344,7 @@ impl<S: LedgerState> FullNode<S> {
 
     /// Ingest a block and, for a disk-backed node, record its hash and
     /// checkpoint to disk. This is the persistence-aware entry point services
-    /// should drive; [`FullNode::ingest_block`] is the pure in-memory core.
+    /// should drive; [`Ledger::ingest_block`] is the pure in-memory core.
     pub fn commit_block(
         &mut self,
         height: u32,
@@ -371,7 +371,7 @@ impl<S: LedgerState> FullNode<S> {
         .save(dir)
     }
 
-    pub fn config(&self) -> &FullNodeConfig {
+    pub fn config(&self) -> &LedgerConfig {
         &self.config
     }
 
@@ -396,7 +396,7 @@ impl<S: LedgerState> FullNode<S> {
     /// Heights may arrive with gaps (the scanner skips blocks carrying no
     /// publications). Only blocks that contribute at least one accepted
     /// nullifier occupy a slot in the uniqueness window; see
-    /// [`FullNodeConfig::window_blocks`].
+    /// [`LedgerConfig::window_blocks`].
     ///
     /// # Panics
     ///
@@ -458,19 +458,19 @@ impl<S: LedgerState> FullNode<S> {
     }
 }
 
-impl FullNode<InclusionOnly> {
+impl Ledger<InclusionOnly> {
     pub fn inclusion_proof(&self, leaf_index: u64) -> Option<MmrInclusionProof> {
         self.state.0.get_inclusion_proof(&leaf_index)
     }
 }
 
-impl FullNode<NonInclusionOnly> {
+impl Ledger<NonInclusionOnly> {
     pub fn non_inclusion_proof(&self, nullifier: &Digest) -> SmtNonInclusionProof {
         self.state.0.get_non_inclusion_proof(&key_of(nullifier))
     }
 }
 
-impl FullNode<FullState> {
+impl Ledger<FullState> {
     pub fn inclusion_proof(&self, leaf_index: u64) -> Option<MmrInclusionProof> {
         self.state.mmr.get_inclusion_proof(&leaf_index)
     }
@@ -481,19 +481,19 @@ impl FullNode<FullState> {
 }
 
 /// Runtime-selected full node shape, for binaries driven by a config file.
-/// Library code should prefer the typed [`FullNode`] instantiations.
-pub enum AnyFullNode {
-    Inclusion(FullNode<InclusionOnly>),
-    NonInclusion(FullNode<NonInclusionOnly>),
-    Full(FullNode<FullState>),
+/// Library code should prefer the typed [`Ledger`] instantiations.
+pub enum AnyLedger {
+    Inclusion(Ledger<InclusionOnly>),
+    NonInclusion(Ledger<NonInclusionOnly>),
+    Full(Ledger<FullState>),
 }
 
-impl AnyFullNode {
-    pub fn from_config(config: FullNodeConfig) -> Self {
+impl AnyLedger {
+    pub fn from_config(config: LedgerConfig) -> Self {
         match config.mode {
-            Mode::InclusionOnly => Self::Inclusion(FullNode::new(config)),
-            Mode::NonInclusionOnly => Self::NonInclusion(FullNode::new(config)),
-            Mode::Full => Self::Full(FullNode::new(config)),
+            Mode::InclusionOnly => Self::Inclusion(Ledger::new(config)),
+            Mode::NonInclusionOnly => Self::NonInclusion(Ledger::new(config)),
+            Mode::Full => Self::Full(Ledger::new(config)),
         }
     }
 
@@ -522,7 +522,7 @@ impl AnyFullNode {
 mod tests {
     use super::*;
     use crate::claim::sigil::{AccountStateCommitment, encode_bundle};
-    use crate::full_node::smt::SmtAccumulator;
+    use crate::ledger::smt::SmtAccumulator;
     use crate::resource::id::IDSeed;
 
     /// A distinct, validly-signed sigil per `i`.
@@ -540,8 +540,8 @@ mod tests {
         encode_bundle(&indices.iter().map(|i| sigil(*i)).collect::<Vec<_>>())
     }
 
-    fn full_state_node(window_blocks: u32) -> FullNode<FullState> {
-        FullNode::new(FullNodeConfig {
+    fn full_state_node(window_blocks: u32) -> Ledger<FullState> {
+        Ledger::new(LedgerConfig {
             mode: Mode::Full,
             window_blocks,
         })
@@ -603,7 +603,7 @@ mod tests {
     }
 
     #[test]
-    fn full_node_serves_both_proofs() {
+    fn ledger_serves_both_proofs() {
         let mut node = full_state_node(2);
         node.ingest_block(1, [bundle(&[1, 2])]);
         let root = node.root();
@@ -663,7 +663,7 @@ mod tests {
 
     #[test]
     fn inclusion_only_node_has_no_window() {
-        let mut node: FullNode<InclusionOnly> = FullNode::new(FullNodeConfig {
+        let mut node: Ledger<InclusionOnly> = Ledger::new(LedgerConfig {
             mode: Mode::InclusionOnly,
             window_blocks: 2,
         });
@@ -677,14 +677,14 @@ mod tests {
     }
 
     #[test]
-    fn any_full_node_dispatches_by_config() {
-        let mut node = AnyFullNode::from_config(FullNodeConfig {
+    fn any_ledger_dispatches_by_config() {
+        let mut node = AnyLedger::from_config(LedgerConfig {
             mode: Mode::NonInclusionOnly,
             window_blocks: 2,
         });
         let outcome = node.ingest_block(1, [bundle(&[1])]);
         assert_eq!(outcome.accepted, 1);
-        assert!(matches!(node, AnyFullNode::NonInclusion(_)));
+        assert!(matches!(node, AnyLedger::NonInclusion(_)));
 
         let root = node.root();
         assert!(root.inclusion.is_none());
@@ -695,13 +695,13 @@ mod tests {
     fn disk_node_reloads_state_and_cursor_on_reopen() {
         let dir = std::env::temp_dir().join("scsv_fullnode_persist_test");
         let _ = std::fs::remove_dir_all(&dir);
-        let config = FullNodeConfig {
+        let config = LedgerConfig {
             mode: Mode::Full,
             window_blocks: 4,
         };
 
         let (root, cursor) = {
-            let mut node = FullNode::<FullState>::open(config, dir.clone()).unwrap();
+            let mut node = Ledger::<FullState>::open(config, dir.clone()).unwrap();
             node.commit_block(1, [1u8; 32], [bundle(&[1, 2])]).unwrap();
             node.commit_block(2, [2u8; 32], [bundle(&[3])]).unwrap();
             assert!(node.state().is_spent(&sigil(1).nullifier()));
@@ -710,7 +710,7 @@ mod tests {
 
         // Reopen from disk: spent nullifiers, the cursor, and the MMR/SMT roots
         // all survive.
-        let node = FullNode::<FullState>::open(config, dir.clone()).unwrap();
+        let node = Ledger::<FullState>::open(config, dir.clone()).unwrap();
         assert!(node.state().is_spent(&sigil(1).nullifier()));
         assert!(node.state().is_spent(&sigil(3).nullifier()));
         assert!(!node.state().is_spent(&sigil(99).nullifier()));
