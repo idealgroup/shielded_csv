@@ -79,11 +79,43 @@ fn init(keyfile: &Path) -> anyhow::Result<()> {
     }
     let mut rng: rand::rngs::StdRng = rand::make_rng();
     let wallet = Wallet::generate(&mut rng);
-    if let Some(parent) = keyfile.parent() {
-        fs::create_dir_all(parent).context("creating keyfile directory")?;
-    }
-    fs::write(keyfile, wallet.to_keyfile()).context("writing keyfile")?;
+    write_keyfile(keyfile, &wallet.to_keyfile())?;
     println!("wallet created at {}", keyfile.display());
+    Ok(())
+}
+
+/// Write the wallet secret to `keyfile` with owner-only permissions (0600),
+/// creating the parent directory (0700) if needed. The seed is sensitive, so
+/// it must not be world-readable.
+fn write_keyfile(keyfile: &Path, contents: &str) -> anyhow::Result<()> {
+    if let Some(parent) = keyfile.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).context("creating keyfile directory")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(keyfile)
+            .context("writing keyfile")?;
+        file.write_all(contents.as_bytes())
+            .context("writing keyfile")?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(keyfile, contents).context("writing keyfile")?;
+    }
     Ok(())
 }
 
@@ -94,6 +126,12 @@ fn load_wallet(keyfile: &Path) -> anyhow::Result<Wallet> {
 }
 
 async fn send(publisher: &str, keyfile: &Path, to: &str, amount: u64) -> anyhow::Result<()> {
+    if to.trim().is_empty() {
+        anyhow::bail!("--to must not be empty");
+    }
+    if amount == 0 {
+        anyhow::bail!("--amount must be greater than 0");
+    }
     let wallet = load_wallet(keyfile)?;
     let recipient = recipient_to_u128(to);
     let tx = wallet.build_payment(recipient, amount);
@@ -102,7 +140,7 @@ async fn send(publisher: &str, keyfile: &Path, to: &str, amount: u64) -> anyhow:
 
     // Advance the account state (bump the rotation index) and persist it, so
     // the next send nullifies a fresh key.
-    fs::write(keyfile, wallet.advance().to_keyfile()).context("saving advanced wallet")?;
+    write_keyfile(keyfile, &wallet.advance().to_keyfile()).context("saving advanced wallet")?;
 
     println!("transaction submitted");
     println!("  to:        {to}");

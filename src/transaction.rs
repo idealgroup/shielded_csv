@@ -53,9 +53,17 @@ impl Transaction {
     }
 
     /// Deserialise a transaction received by a publisher; `Err` on malformed
-    /// bytes.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, bincode::error::DecodeError> {
-        bincode::serde::decode_from_slice(bytes, bincode::config::standard()).map(|(tx, _)| tx)
+    /// bytes or any trailing data after the transaction.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let (tx, read) = bincode::serde::decode_from_slice(bytes, bincode::config::standard())
+            .map_err(|e| e.to_string())?;
+        if read != bytes.len() {
+            return Err(format!(
+                "{} trailing byte(s) after transaction",
+                bytes.len() - read
+            ));
+        }
+        Ok(tx)
     }
 }
 
@@ -85,5 +93,12 @@ mod tests {
     #[test]
     fn from_bytes_rejects_garbage() {
         assert!(Transaction::from_bytes(&[0xff; 3]).is_err());
+    }
+
+    #[test]
+    fn from_bytes_rejects_trailing_data() {
+        let mut bytes = sample_tx(42).to_bytes();
+        bytes.push(0x00);
+        assert!(Transaction::from_bytes(&bytes).is_err());
     }
 }
