@@ -3,8 +3,8 @@
 //! The [`NullifierDa`] trait abstracts over the underlying backend (Bitcoin
 //! signet via Taproot annexes, etc.).
 
+pub mod annex;
 pub mod memory;
-pub mod mutinynet;
 pub mod network;
 
 use std::fmt::Debug;

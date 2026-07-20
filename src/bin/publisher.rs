@@ -168,7 +168,7 @@ async fn run_mutinynet(opts: Opts, config: PublisherConfig) -> anyhow::Result<()
 
     use bitcoin::hashes::Hash;
     use secp256k1::SecretKey;
-    use shielded_csv::da::mutinynet::MutinynetDa;
+    use shielded_csv::da::annex::AnnexDa;
     use shielded_csv::da::network::BitcoinNetwork;
 
     let secret = opts
@@ -178,13 +178,10 @@ async fn run_mutinynet(opts: Opts, config: PublisherConfig) -> anyhow::Result<()
     let secret_key = SecretKey::from_str(secret).context("parsing --secret as a hex key")?;
     let backend = BitcoinNetwork::mutinynet_esplora()?;
     // Leak the backend to `'static` so it can be shared, `Copy`, between the
-    // publisher and the scanner (mirrors the `&'static MutinynetDa` the
+    // publisher and the scanner (mirrors the `&'static AnnexDa` the
     // integration tests use).
-    let da: &'static MutinynetDa = Box::leak(Box::new(MutinynetDa::new(
-        secret_key,
-        backend,
-        &opts.marker,
-    )?));
+    let da: &'static AnnexDa =
+        Box::leak(Box::new(AnnexDa::new(secret_key, backend, &opts.marker)?));
 
     let start_tip = da.backend().tip_height().await?;
     let publisher = match &opts.data_dir {
@@ -193,7 +190,7 @@ async fn run_mutinynet(opts: Opts, config: PublisherConfig) -> anyhow::Result<()
     };
     // Resume from the persisted cursor, else from the current tip.
     let resume = publisher.cursor().map_or(start_tip + 1, |c| c.height + 1);
-    let publisher: SharedPublisher<&'static MutinynetDa> = Arc::new(Mutex::new(publisher));
+    let publisher: SharedPublisher<&'static AnnexDa> = Arc::new(Mutex::new(publisher));
 
     spawn_flush_loop(publisher.clone(), da, opts.interval);
 

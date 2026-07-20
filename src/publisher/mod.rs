@@ -372,7 +372,7 @@ mod tests {
         );
     }
     /// Ignored network tests against Mutinynet. They share the DA-layer test
-    /// wallet (see [`crate::da::mutinynet::test_support`]); fund the address
+    /// wallet (see [`crate::da::annex::test_support`]); fund the address
     /// printed by `print_publisher_address` via
     /// <https://faucet.mutinynet.com/>.
     mod mutinynet {
@@ -381,7 +381,7 @@ mod tests {
 
         use super::*;
         use crate::da::NullifierScanner;
-        use crate::da::mutinynet::test_support::shared_da;
+        use crate::da::annex::test_support::shared_da;
         use crate::ledger::accumulator::{
             Accumulator, InclusionAccumulator, NonInclusionAccumulator,
         };

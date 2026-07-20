@@ -1,6 +1,6 @@
 //! Bitcoin backend selection for the annex DA layer.
 //!
-//! [`BitcoinNetwork`] abstracts how [`MutinynetDa`] reaches the chain:
+//! [`BitcoinNetwork`] abstracts how [`AnnexDa`] reaches the chain:
 //!
 //! - [`BitcoinNetwork::MutinynetEsplora`]: the hosted esplora HTTP API
 //!   (default <https://mutinynet.com/api>).
@@ -29,7 +29,7 @@
 //! `Since(timestamp)` also works on pruned nodes as long as the range lies
 //! within the retained blocks, while `Full` does not.
 //!
-//! [`MutinynetDa`]: super::mutinynet::MutinynetDa
+//! [`AnnexDa`]: super::annex::AnnexDa
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -43,7 +43,7 @@ use bitcoincore_rpc::{
 use esplora_client::{AsyncClient, Builder as EsploraBuilder, r#async::DefaultSleeper};
 use tokio::sync::OnceCell;
 
-use super::mutinynet::MutinynetError;
+use super::annex::DaError;
 
 /// The hosted Mutinynet esplora endpoint.
 pub const MUTINYNET_ESPLORA_URL: &str = "https://mutinynet.com/api";
@@ -121,15 +121,15 @@ pub enum BitcoinNetwork {
 
 impl BitcoinNetwork {
     /// The hosted Mutinynet esplora endpoint.
-    pub fn mutinynet_esplora() -> Result<Self, MutinynetError> {
+    pub fn mutinynet_esplora() -> Result<Self, DaError> {
         Self::mutinynet_esplora_at(MUTINYNET_ESPLORA_URL)
     }
 
     /// A custom Mutinynet esplora endpoint; must use `https://`.
-    pub fn mutinynet_esplora_at(url: &str) -> Result<Self, MutinynetError> {
+    pub fn mutinynet_esplora_at(url: &str) -> Result<Self, DaError> {
         let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
         if scheme.as_deref() != Some("https") {
-            return Err(MutinynetError::InsecureEsploraUrl);
+            return Err(DaError::InsecureEsploraUrl);
         }
         let client = EsploraBuilder::new(url).build_async()?;
         Ok(Self::MutinynetEsplora(EsploraBackend { client }))
@@ -154,7 +154,7 @@ impl BitcoinNetwork {
     }
 
     /// Current chain tip height.
-    pub async fn tip_height(&self) -> Result<u32, MutinynetError> {
+    pub async fn tip_height(&self) -> Result<u32, DaError> {
         match self {
             Self::MutinynetEsplora(esplora) => Ok(esplora.client.get_height().await?),
             Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
@@ -173,7 +173,7 @@ impl BitcoinNetwork {
         &self,
         address: &Address,
         descriptor: &str,
-    ) -> Result<Vec<(OutPoint, u64)>, MutinynetError> {
+    ) -> Result<Vec<(OutPoint, u64)>, DaError> {
         match self {
             Self::MutinynetEsplora(esplora) => esplora.spendable_utxos(address).await,
             Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
@@ -193,7 +193,7 @@ impl BitcoinNetwork {
     }
 
     /// Broadcast a signed transaction.
-    pub async fn broadcast(&self, tx: &Transaction) -> Result<(), MutinynetError> {
+    pub async fn broadcast(&self, tx: &Transaction) -> Result<(), DaError> {
         match self {
             Self::MutinynetEsplora(esplora) => Ok(esplora.client.broadcast(tx).await?),
             Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
@@ -216,7 +216,7 @@ impl BitcoinNetwork {
         txid: Txid,
         address: &Address,
         descriptor: &str,
-    ) -> Result<bool, MutinynetError> {
+    ) -> Result<bool, DaError> {
         match self {
             Self::MutinynetEsplora(esplora) => {
                 let in_mempool = esplora
@@ -255,7 +255,7 @@ impl BitcoinNetwork {
     }
 
     /// Hash of the block at `height`.
-    pub async fn block_hash(&self, height: u32) -> Result<BlockHash, MutinynetError> {
+    pub async fn block_hash(&self, height: u32) -> Result<BlockHash, DaError> {
         match self {
             Self::MutinynetEsplora(esplora) => Ok(esplora.client.get_block_hash(height).await?),
             Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
@@ -266,7 +266,7 @@ impl BitcoinNetwork {
     }
 
     /// Txids of the block with `hash`.
-    pub async fn block_txids(&self, hash: &BlockHash) -> Result<Vec<Txid>, MutinynetError> {
+    pub async fn block_txids(&self, hash: &BlockHash) -> Result<Vec<Txid>, DaError> {
         match self {
             Self::MutinynetEsplora(esplora) => Ok(esplora.client.get_block_txids(hash).await?),
             Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
@@ -283,7 +283,7 @@ impl BitcoinNetwork {
         &self,
         txid: Txid,
         block_hash: Option<&BlockHash>,
-    ) -> Result<Option<Transaction>, MutinynetError> {
+    ) -> Result<Option<Transaction>, DaError> {
         match self {
             Self::MutinynetEsplora(esplora) => Ok(esplora.client.get_tx(&txid).await?),
             Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
@@ -323,10 +323,7 @@ impl EsploraBackend {
     /// and get rejected as an equal-fee RBF replacement. So drop any outpoint
     /// consumed by a pending tx on this address; unconfirmed change outputs
     /// are kept.
-    async fn spendable_utxos(
-        &self,
-        address: &Address,
-    ) -> Result<Vec<(OutPoint, u64)>, MutinynetError> {
+    async fn spendable_utxos(&self, address: &Address) -> Result<Vec<(OutPoint, u64)>, DaError> {
         let spent_in_mempool: HashSet<OutPoint> = self
             .client
             .get_mempool_address_txs(address)
@@ -386,7 +383,7 @@ impl RpcBackend {
     }
 
     /// The node-level client, built on first use.
-    async fn node(&self) -> Result<Arc<Client>, MutinynetError> {
+    async fn node(&self) -> Result<Arc<Client>, DaError> {
         let config = self.config.clone();
         self.node
             .get_or_try_init(|| async move {
@@ -398,11 +395,7 @@ impl RpcBackend {
 
     /// The wallet-scoped client; runs the watch-only wallet setup on first
     /// use (load/create wallet, import the publisher descriptor).
-    async fn wallet(
-        &self,
-        descriptor: &str,
-        address: &Address,
-    ) -> Result<Arc<Client>, MutinynetError> {
+    async fn wallet(&self, descriptor: &str, address: &Address) -> Result<Arc<Client>, DaError> {
         let config = self.config.clone();
         let descriptor = descriptor.to_string();
         let address = address.clone();
@@ -423,7 +416,7 @@ fn setup_watch_wallet(
     config: &RpcConfig,
     descriptor: &str,
     address: &Address,
-) -> Result<Client, MutinynetError> {
+) -> Result<Client, DaError> {
     let node = Client::new(&config.url, config.auth.clone())?;
     match node.load_wallet(&config.wallet) {
         Ok(_) => {}
@@ -450,7 +443,7 @@ fn setup_watch_wallet(
             .get_descriptor_info(descriptor)?
             .checksum
             .ok_or_else(|| {
-                MutinynetError::WalletSetup("getdescriptorinfo returned no checksum".to_string())
+                DaError::WalletSetup("getdescriptorinfo returned no checksum".to_string())
             })?;
         let results = wallet.import_descriptors(ImportDescriptors {
             descriptor: format!("{descriptor}#{checksum}"),
@@ -462,7 +455,7 @@ fn setup_watch_wallet(
             ..Default::default()
         })?;
         if let Some(failure) = results.iter().find(|r| !r.success) {
-            return Err(MutinynetError::WalletSetup(format!(
+            return Err(DaError::WalletSetup(format!(
                 "importdescriptors failed: {:?}",
                 failure.error
             )));
@@ -472,10 +465,10 @@ fn setup_watch_wallet(
 }
 
 /// Run a blocking bitcoincore-rpc call on tokio's blocking pool.
-async fn blocking<T, F>(f: F) -> Result<T, MutinynetError>
+async fn blocking<T, F>(f: F) -> Result<T, DaError>
 where
     T: Send + 'static,
-    F: FnOnce() -> Result<T, MutinynetError> + Send + 'static,
+    F: FnOnce() -> Result<T, DaError> + Send + 'static,
 {
     tokio::task::spawn_blocking(f)
         .await
