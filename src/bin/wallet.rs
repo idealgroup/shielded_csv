@@ -182,16 +182,13 @@ async fn send(
     let recipient = parse_address(to)?;
     let mut wallet = load_wallet(keyfile)?;
 
-    let (coin, tx) = wallet
-        .send(recipient, Value(amount))
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-
-    // Attach a vRPC uniqueness proof if a vRPC and a validator key to pin it to
-    // are both configured.
-    let tx = match (vrpc, validator) {
+    // With a vRPC configured, fetch the uniqueness proof for the upcoming
+    // nullifier *first*: its verified signed root anchors the new account
+    // state, so the sigil's commitment binds the root it was built against.
+    let (coin, tx) = match (vrpc, validator) {
         (Some(vrpc), Some(validator)) => {
             let validator = parse_validator(validator)?;
-            let nullifier = tx.sigil.nullifier();
+            let nullifier = wallet.next_nullifier();
             let proof = VrpcClient::new(vrpc).non_inclusion(&nullifier).await?;
             if !proof.verify(&validator) {
                 anyhow::bail!(
@@ -204,12 +201,18 @@ async fn send(
                 proof.window_blocks,
                 proof.tip_height.map_or("none".into(), |h| h.to_string()),
             );
-            tx.with_uniqueness(proof)
+            wallet.anchor_ledger_state(proof.signed_root.root);
+            let (coin, tx) = wallet
+                .send(recipient, Value(amount))
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            (coin, tx.with_uniqueness(proof))
         }
         (Some(_), None) | (None, Some(_)) => {
             anyhow::bail!("--vrpc and --validator must be set together");
         }
-        (None, None) => tx,
+        (None, None) => wallet
+            .send(recipient, Value(amount))
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
     };
 
     match PublisherClient::new(publisher).submit(&tx).await {
@@ -273,6 +276,8 @@ async fn receive(
                 proof.window_blocks,
                 proof.tip_height.map_or("none".into(), |h| h.to_string()),
             );
+            // Advance the account's ledger anchor to the verified root.
+            wallet.anchor_ledger_state(proof.signed_root.root);
         }
         (Some(_), None) | (None, Some(_)) => {
             anyhow::bail!("--vrpc and --validator must be set together");

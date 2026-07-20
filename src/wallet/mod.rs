@@ -43,8 +43,8 @@ pub struct Wallet {
     state: AccountState,
 }
 
-/// The persisted form of a wallet (the recoverable/mutable fields; the address,
-/// keys, and ledger anchor are re-derived on load).
+/// The persisted form of a wallet (the recoverable/mutable fields; the address
+/// and keys are re-derived on load).
 #[derive(Serialize, Deserialize)]
 struct Persisted {
     seed: [u8; 32],
@@ -53,6 +53,9 @@ struct Persisted {
     balance: u64,
     received_coins: Vec<[u8; 32]>,
     sent_coins: Vec<[u8; 32]>,
+    /// The ledger root the account state is anchored to — part of the
+    /// committed state, so it must survive reloads.
+    ledger_state: StateRoot,
 }
 
 impl Wallet {
@@ -65,9 +68,11 @@ impl Wallet {
             Value::default(),
             Vec::new(),
             Vec::new(),
+            StateRoot::empty(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         seed: [u8; 32],
         index: u32,
@@ -75,6 +80,7 @@ impl Wallet {
         balance: Value,
         received_coins: Vec<[u8; 32]>,
         sent_coins: Vec<[u8; 32]>,
+        ledger_state: StateRoot,
     ) -> Self {
         let master = IDSeed(seed).master_xpriv();
         let owner = Address::derive(
@@ -88,7 +94,7 @@ impl Wallet {
             balance,
             received_coins,
             sent_coins,
-            ledger_state: StateRoot::empty(),
+            ledger_state,
         };
         Self {
             seed,
@@ -111,6 +117,21 @@ impl Wallet {
     /// The current ephemeral private key (nullifies the next transition).
     fn ephemeral_privkey(&self) -> PrivateKey {
         PrivateKey::derive(&IDSeed(self.seed).master_xpriv(), self.index + 1)
+    }
+
+    /// The nullifier the *next* [`Self::send`] will spend: the current
+    /// ephemeral public key. Lets a caller fetch proofs for the upcoming
+    /// transition before building it.
+    pub fn next_nullifier(&self) -> [u8; 32] {
+        self.ephemeral_privkey().derive_pubkey().to_bytes()
+    }
+
+    /// Anchor the account state to a ledger root (e.g. a verified
+    /// [`SignedRoot`](crate::ledger::SignedRoot)'s root from a vRPC). The
+    /// anchor is part of the committed state, so call this *before* the send
+    /// that should bind it.
+    pub fn anchor_ledger_state(&mut self, root: StateRoot) {
+        self.state.ledger_state = root;
     }
 
     /// Credit `amount` to the balance (bootstrap mint — no bridge yet).
@@ -157,6 +178,7 @@ impl Wallet {
             balance: self.state.balance.0,
             received_coins: self.state.received_coins.clone(),
             sent_coins: self.state.sent_coins.clone(),
+            ledger_state: self.state.ledger_state,
         };
         bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
             .expect("wallet serialises")
@@ -174,6 +196,7 @@ impl Wallet {
             Value(p.balance),
             p.received_coins,
             p.sent_coins,
+            p.ledger_state,
         ))
     }
 }
@@ -207,6 +230,7 @@ mod tests {
             Value::default(),
             Vec::new(),
             Vec::new(),
+            StateRoot::empty(),
         )
     }
 
@@ -259,6 +283,34 @@ mod tests {
         assert_eq!(tx.sigil.msg, w.state.commit(w.blind));
         // It is hidden by the wallet's blind — a different opening fails.
         assert_ne!(tx.sigil.msg, w.state.commit(w.blind ^ 1));
+    }
+
+    #[test]
+    fn ledger_anchor_binds_the_commitment_and_persists() {
+        let mut w = wallet(1);
+        w.mint(Value(10)).unwrap();
+        let root = StateRoot {
+            inclusion: None,
+            non_inclusion: Some([9u8; 32]),
+        };
+        w.anchor_ledger_state(root);
+
+        // The anchored send's nullifier is known in advance, and its sigil
+        // commits to the anchored state.
+        let expected_nullifier = w.next_nullifier();
+        let (_, tx) = w.send(wallet(2).address(), Value(3)).unwrap();
+        assert_eq!(tx.sigil.nullifier(), expected_nullifier);
+        assert_eq!(tx.sigil.msg, w.state.commit(w.blind));
+
+        // A different anchor opens to a different commitment.
+        let mut other = w.clone();
+        other.anchor_ledger_state(StateRoot::empty());
+        assert_ne!(tx.sigil.msg, other.state.commit(other.blind));
+
+        // The anchor survives the keyfile round-trip.
+        let reloaded = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
+        assert_eq!(reloaded, w);
+        assert_eq!(reloaded.state.ledger_state, root);
     }
 
     #[test]

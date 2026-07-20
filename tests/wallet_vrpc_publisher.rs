@@ -44,15 +44,17 @@ async fn wallet_fetches_proof_from_vrpc_and_publisher_verifies_it() {
     let mut recipient_wallet = Wallet::generate(&mut rng);
     let recipient = recipient_wallet.address();
 
-    // Build the payment. The tx has no uniqueness proof yet.
-    let (coin, tx) = wallet.send(recipient, Value(3)).unwrap();
-    let nullifier = tx.sigil.nullifier();
-    assert!(tx.uniqueness.is_none());
-
-    // Fetch the proof from the vRPC (empty ledger → the nullifier is unspent)
-    // and attach it. It verifies against the pinned validator key.
+    // Fetch the proof for the *upcoming* nullifier first (empty ledger → it is
+    // unspent), verify it against the pinned validator key, and anchor the new
+    // account state to the verified root — then build the payment, so the
+    // sigil's commitment binds the anchor.
+    let nullifier = wallet.next_nullifier();
     let proof = vrpc.non_inclusion(nullifier);
     assert!(proof.verify(&vpub));
+    wallet.anchor_ledger_state(proof.signed_root.root);
+    let (coin, tx) = wallet.send(recipient, Value(3)).unwrap();
+    assert_eq!(tx.sigil.nullifier(), nullifier);
+    assert!(tx.uniqueness.is_none());
     let tx = tx.with_uniqueness(proof);
 
     // The proof-requiring publisher rejects a bare tx...
