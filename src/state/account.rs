@@ -102,7 +102,7 @@ impl GenesisAccount {
 /// It deliberately excludes wallet-only material such as the private key — that
 /// lives on [`Account`], which owns one of these (the same split as ZKCoins'
 /// `AccountState` vs `ClientAccount`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountState {
     /// The address coins are sent to.
     pub owner: Address,

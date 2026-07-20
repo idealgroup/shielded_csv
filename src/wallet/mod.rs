@@ -1,135 +1,197 @@
-//! A minimal client wallet: holds a BIP32 master seed and the current
-//! rotation index, builds [`Transaction`]s, and (via [`PublisherClient`]) posts
-//! them to a publisher.
+//! A minimal client wallet over a real [`AccountState`].
 //!
-//! This is the user-facing side of the protocol — the counterpart to the
-//! [`Publisher`](crate::publisher::Publisher). It mirrors ZeroSync's
-//! ZKCoins/Coins wallet: a master key persisted to disk and a `send` that signs
-//! a transaction and POSTs it to the configured publisher URL.
+//! The wallet is the user-facing side of the protocol — the counterpart to the
+//! [`Publisher`](crate::publisher::Publisher). It owns a BIP32 master seed and a
+//! real account state (balance + coins), and mirrors ZeroSync's ZKCoins/Coins
+//! wallet: `send` debits a real balance, produces a [`Coin`] for the recipient,
+//! signs the account-state transition as a [`Transaction`], and POSTs it.
 //!
-//! The account's ephemeral key is the BIP32 child at the current `index`.
-//! Sending advances the account state by bumping the index — a deterministic
-//! rotation, so every send nullifies a distinct key and a re-derived wallet at
-//! the same index reproduces the same key (a lost keyfile write is
-//! recoverable). The keyfile stores `seed_hex:index`.
+//! Two keys derive from the seed: a *stable* identity key (BIP32 child 0) whose
+//! blinded hash is the account's receiving [`Address`], and a rotating
+//! *ephemeral* key (child `index + 1`) that nullifies each on-chain transition.
+//! Sending bumps the index; the identity/address never changes, so others can
+//! keep paying the same address. State is persisted as a bincode keyfile.
 
 use rand::{RngExt, rngs::StdRng};
+use serde::{Deserialize, Serialize};
 
+use crate::claim::coin::Coin;
 use crate::claim::sigil::AccountStateCommitment;
-use crate::resource::id::{IDSeed, PrivateKey, PublicKey};
+use crate::ledger::StateRoot;
+use crate::resource::id::{Address, IDSeed, PrivateKey};
+use crate::resource::value::Value;
+use crate::state::account::{AccountState, BalanceError};
 use crate::transaction::{Transaction, TxProof};
 
 pub mod client;
 
 pub use client::PublisherClient;
 
-/// A client wallet: a 32-byte BIP32 master seed plus the current rotation
-/// index (the account-state position).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// BIP32 child index reserved for the stable identity key (the receiving
+/// address); ephemeral keys use children `index + 1`.
+const IDENTITY_CHILD: u32 = 0;
+
+/// A client wallet: a BIP32 seed plus a real [`AccountState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wallet {
     seed: [u8; 32],
+    /// Ephemeral rotation counter (the current ephemeral key is child
+    /// `index + 1`).
     index: u32,
+    /// Blinding factor opening the receiving address.
+    blind: u128,
+    state: AccountState,
+}
+
+/// The persisted form of a wallet (the recoverable/mutable fields; the address,
+/// keys, and ledger anchor are re-derived on load).
+#[derive(Serialize, Deserialize)]
+struct Persisted {
+    seed: [u8; 32],
+    index: u32,
+    blind: u128,
+    balance: u64,
+    received_coins: Vec<[u8; 32]>,
+    sent_coins: Vec<[u8; 32]>,
 }
 
 impl Wallet {
-    /// A wallet with a fresh random master seed at index 0.
+    /// A wallet with a fresh random seed and zero balance.
     pub fn generate(rng: &mut StdRng) -> Self {
-        Self {
-            seed: rng.random(),
-            index: 0,
-        }
+        Self::build(
+            rng.random(),
+            0,
+            rng.random(),
+            Value::default(),
+            Vec::new(),
+            Vec::new(),
+        )
     }
 
-    /// A wallet from an explicit master seed at index 0.
-    pub fn from_seed(seed: [u8; 32]) -> Self {
-        Self { seed, index: 0 }
-    }
-
-    /// The current rotation index.
-    pub fn index(&self) -> u32 {
-        self.index
-    }
-
-    fn id_seed(&self) -> IDSeed {
-        IDSeed(self.seed)
-    }
-
-    /// The current ephemeral private key: the BIP32 child at `index`.
-    fn privkey(&self) -> PrivateKey {
-        PrivateKey::derive(&self.id_seed().master_xpriv(), self.index)
-    }
-
-    /// The current x-only public key — the nullifier of the next transaction.
-    pub fn public_key(&self) -> PublicKey {
-        self.privkey().derive_pubkey()
-    }
-
-    /// Serialise for keyfile storage as `seed_hex:index`.
-    pub fn to_keyfile(&self) -> String {
-        format!("{}:{}", hex::encode(self.seed), self.index)
-    }
-
-    /// Parse a wallet from the `seed_hex:index` encoding of [`Wallet::to_keyfile`].
-    pub fn from_keyfile(contents: &str) -> Result<Self, WalletError> {
-        let (seed_hex, index) = contents
-            .trim()
-            .split_once(':')
-            .ok_or(WalletError::BadKeyEncoding)?;
-        let bytes = hex::decode(seed_hex).map_err(|_| WalletError::BadKeyEncoding)?;
-        let seed: [u8; 32] = bytes.try_into().map_err(|_| WalletError::BadKeyEncoding)?;
-        let index = index.parse().map_err(|_| WalletError::BadKeyEncoding)?;
-        Ok(Self { seed, index })
-    }
-
-    /// Build a transaction transitioning the account to `commitment`, signed by
-    /// the current ephemeral key.
-    pub fn build_transaction(&self, commitment: AccountStateCommitment) -> Transaction {
-        let (sigil, _sig) = self
-            .privkey()
-            .sign_account_state(self.id_seed(), &commitment);
-        Transaction::new(sigil, TxProof)
-    }
-
-    /// Build a payment transaction to `recipient` for `amount`.
-    ///
-    /// Placeholder: with no note model yet, the recipient and amount fold into
-    /// the new account-state commitment — enough for a well-formed, signed
-    /// transaction per payment for the end-to-end publisher flow.
-    pub fn build_payment(&self, recipient: u128, amount: u64) -> Transaction {
-        let commitment = AccountStateCommitment(
-            recipient
-                .wrapping_mul(0x9E37_79B9)
-                .wrapping_add(amount as u128),
+    fn build(
+        seed: [u8; 32],
+        index: u32,
+        blind: u128,
+        balance: Value,
+        received_coins: Vec<[u8; 32]>,
+        sent_coins: Vec<[u8; 32]>,
+    ) -> Self {
+        let master = IDSeed(seed).master_xpriv();
+        let owner = Address::derive(
+            PrivateKey::derive(&master, IDENTITY_CHILD).derive_pubkey(),
+            blind,
         );
-        self.build_transaction(commitment)
+        let public_key = PrivateKey::derive(&master, index + 1).derive_pubkey();
+        let state = AccountState {
+            owner,
+            public_key,
+            balance,
+            received_coins,
+            sent_coins,
+            ledger_state: StateRoot::empty(),
+        };
+        Self {
+            seed,
+            index,
+            blind,
+            state,
+        }
     }
 
-    /// Advance to the next account state by bumping the BIP32 rotation index.
-    ///
-    /// Deterministic — a wallet re-derived at the same index reproduces the same
-    /// key, so a send whose keyfile write is lost can be recovered rather than
-    /// stranding the account.
-    pub fn advance(&self) -> Wallet {
-        Self {
+    /// The account's stable receiving address.
+    pub fn address(&self) -> Address {
+        self.state.owner
+    }
+
+    /// The current balance.
+    pub fn balance(&self) -> Value {
+        self.state.balance
+    }
+
+    /// The current ephemeral private key (nullifies the next transition).
+    fn ephemeral_privkey(&self) -> PrivateKey {
+        PrivateKey::derive(&IDSeed(self.seed).master_xpriv(), self.index + 1)
+    }
+
+    /// Credit `amount` to the balance (bootstrap mint — no bridge yet).
+    pub fn mint(&mut self, amount: Value) -> Result<(), BalanceError> {
+        self.state.mint(amount)
+    }
+
+    /// Receive a coin addressed to this wallet.
+    pub fn receive(&mut self, coin: &Coin) -> Result<(), BalanceError> {
+        self.state.receive(coin)
+    }
+
+    /// Spend `amount` to `recipient`: debits the balance and returns the coin
+    /// (to hand to the recipient) plus the signed [`Transaction`] (the
+    /// account-state transition) to publish. Advances the ephemeral key.
+    pub fn send(
+        &mut self,
+        recipient: Address,
+        amount: Value,
+    ) -> Result<(Coin, Transaction), BalanceError> {
+        let coin = self.state.send(recipient, amount)?;
+        // Sign the new account state with the current ephemeral key.
+        let (sigil, _) = self
+            .ephemeral_privkey()
+            .sign_account_state(IDSeed(self.seed), &self.commitment());
+        let tx = Transaction::new(sigil, TxProof);
+        // Rotate to the next ephemeral key.
+        self.index += 1;
+        self.state.public_key = self.ephemeral_privkey().derive_pubkey();
+        Ok((coin, tx))
+    }
+
+    /// Commitment to the current account state (placeholder: the low 16 bytes of
+    /// its hash), signed by the sigil.
+    fn commitment(&self) -> AccountStateCommitment {
+        AccountStateCommitment(u128::from_le_bytes(
+            self.state.hash()[..16].try_into().unwrap(),
+        ))
+    }
+
+    /// Serialise for keyfile storage.
+    pub fn to_keyfile(&self) -> Vec<u8> {
+        let persisted = Persisted {
             seed: self.seed,
-            index: self.index + 1,
-        }
+            index: self.index,
+            blind: self.blind,
+            balance: self.state.balance.0,
+            received_coins: self.state.received_coins.clone(),
+            sent_coins: self.state.sent_coins.clone(),
+        };
+        bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
+            .expect("wallet serialises")
+    }
+
+    /// Parse a wallet from its keyfile bytes.
+    pub fn from_keyfile(bytes: &[u8]) -> Result<Self, WalletError> {
+        let (p, _): (Persisted, usize) =
+            bincode::serde::decode_from_slice(bytes, bincode::config::standard())
+                .map_err(|_| WalletError::BadKeyfile)?;
+        Ok(Self::build(
+            p.seed,
+            p.index,
+            p.blind,
+            Value(p.balance),
+            p.received_coins,
+            p.sent_coins,
+        ))
     }
 }
 
 /// Errors from wallet key handling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalletError {
-    /// The keyfile was not a `seed_hex:index` pair with a 32-byte seed.
-    BadKeyEncoding,
+    /// The keyfile was not a valid serialised wallet.
+    BadKeyfile,
 }
 
 impl std::fmt::Display for WalletError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            WalletError::BadKeyEncoding => {
-                write!(f, "keyfile must be `seed_hex:index` with a 32-byte seed")
-            }
+            WalletError::BadKeyfile => write!(f, "keyfile is not a valid wallet"),
         }
     }
 }
@@ -140,40 +202,63 @@ impl std::error::Error for WalletError {}
 mod tests {
     use super::*;
 
-    #[test]
-    fn keyfile_round_trips() {
-        let wallet = Wallet::from_seed([7u8; 32]).advance().advance();
-        assert_eq!(Wallet::from_keyfile(&wallet.to_keyfile()), Ok(wallet));
+    fn wallet(secret: u8) -> Wallet {
+        Wallet::build(
+            [secret; 32],
+            0,
+            secret as u128,
+            Value::default(),
+            Vec::new(),
+            Vec::new(),
+        )
     }
 
     #[test]
-    fn from_keyfile_rejects_bad_input() {
-        assert_eq!(
-            Wallet::from_keyfile("abcd"),
-            Err(WalletError::BadKeyEncoding)
-        );
-        assert_eq!(
-            Wallet::from_keyfile("nothex:0"),
-            Err(WalletError::BadKeyEncoding)
-        );
+    fn keyfile_round_trips_with_balance() {
+        let mut w = wallet(7);
+        w.mint(Value(10)).unwrap();
+        let reloaded = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
+        assert_eq!(reloaded, w);
+        assert_eq!(reloaded.balance(), Value(10));
     }
 
     #[test]
-    fn advancing_nullifies_a_distinct_key() {
-        let wallet = Wallet::from_seed([9u8; 32]);
-        let a = wallet.build_payment(1, 5);
-        let b = wallet.advance().build_payment(1, 5);
-        assert_ne!(a.sigil.nullifier(), b.sigil.nullifier());
+    fn address_is_stable_across_sends() {
+        let mut w = wallet(1);
+        let addr = w.address();
+        w.mint(Value(10)).unwrap();
+        let recipient = wallet(2).address();
+        w.send(recipient, Value(3)).unwrap();
+        w.send(recipient, Value(3)).unwrap();
+        // The receiving address never changes, even as the ephemeral key rotates.
+        assert_eq!(w.address(), addr);
+        assert_eq!(w.balance(), Value(4));
     }
 
     #[test]
-    fn advance_is_deterministic() {
-        // Re-deriving at the same index reproduces the same key.
-        let wallet = Wallet::from_seed([3u8; 32]).advance();
-        let same = Wallet::from_keyfile(&wallet.to_keyfile()).unwrap();
+    fn send_produces_distinct_nullifiers_and_a_coin() {
+        let mut alice = wallet(1);
+        let mut bob = wallet(2);
+        alice.mint(Value(10)).unwrap();
+
+        let (coin_a, tx_a) = alice.send(bob.address(), Value(3)).unwrap();
+        let (_, tx_b) = alice.send(bob.address(), Value(2)).unwrap();
+        // Each send nullifies a fresh key.
+        assert_ne!(tx_a.sigil.nullifier(), tx_b.sigil.nullifier());
+
+        // The recipient can receive the coin.
+        bob.receive(&coin_a).unwrap();
+        assert_eq!(bob.balance(), Value(3));
+        assert_eq!(alice.balance(), Value(5));
+    }
+
+    #[test]
+    fn send_rejects_overspend() {
+        let mut w = wallet(1);
+        w.mint(Value(2)).unwrap();
         assert_eq!(
-            wallet.build_payment(1, 5).sigil.nullifier(),
-            same.build_payment(1, 5).sigil.nullifier()
+            w.send(wallet(2).address(), Value(5)).err(),
+            Some(BalanceError::InsufficientBalance)
         );
     }
 }

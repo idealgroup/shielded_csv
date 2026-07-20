@@ -1,15 +1,17 @@
-//! A CLI wallet: create an account, then send transactions (sigil +
-//! placeholder proof) to a publisher over HTTP.
+//! A CLI wallet over a real account: mint a balance, send coins (which debit
+//! the balance and publish the account-state transition), and receive coins.
 //!
 //! ```text
-//! wallet init                          # create and store a secret
-//! wallet send --to alice --amount 5    # sign a tx and POST it to the publisher
-//! wallet status                        # query the publisher
+//! wallet init                                  # create an account
+//! wallet address                               # show the receiving address
+//! wallet mint --amount 10                       # bootstrap a balance (no bridge yet)
+//! wallet send --to <addr-hex> --amount 3        # pay: debit, publish the sigil, emit a coin
+//! wallet receive --identifier <hex> --amount 3  # ingest a coin someone sent you
+//! wallet balance
+//! wallet status                                 # query the publisher
 //! ```
 //!
-//! The secret is stored as hex in `--keyfile`. Each `send` advances the
-//! account state (rotates the ephemeral key) and rewrites the keyfile, so the
-//! next send nullifies a fresh key — no separate nonce to track.
+//! The account state (seed, balance, coins) is persisted to `--keyfile`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,6 +19,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 
+use shielded_csv::claim::coin::Coin;
+use shielded_csv::resource::{id::Address, value::Value};
 use shielded_csv::wallet::{PublisherClient, Wallet};
 
 #[derive(Parser, Debug)]
@@ -25,8 +29,8 @@ struct Cli {
     /// Publisher REST endpoint.
     #[arg(long, default_value = "http://127.0.0.1:8080")]
     publisher: String,
-    /// Path to the wallet secret (hex).
-    #[arg(long, default_value = ".data/wallet.hex")]
+    /// Path to the wallet keyfile.
+    #[arg(long, default_value = ".data/wallet.bin")]
     keyfile: PathBuf,
     #[command(subcommand)]
     command: Commands,
@@ -34,15 +38,30 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Create a new wallet secret and store it.
+    /// Create a new account and store it.
     Init,
-    /// Send a payment to a recipient.
+    /// Print the account's receiving address.
+    Address,
+    /// Print the account balance.
+    Balance,
+    /// Credit the balance out of thin air (bootstrap — no bridge yet).
+    Mint {
+        #[arg(long)]
+        amount: u64,
+    },
+    /// Send a payment: debit the balance, publish the transition, emit a coin.
     Send {
-        /// Recipient identifier (any string; decimal/0x-hex are parsed as a
-        /// number, otherwise hashed).
+        /// Recipient address (64 hex chars).
         #[arg(long)]
         to: String,
-        /// Amount to send.
+        #[arg(long)]
+        amount: u64,
+    },
+    /// Receive a coin someone sent to this account.
+    Receive {
+        /// The coin identifier (64 hex chars).
+        #[arg(long)]
+        identifier: String,
         #[arg(long)]
         amount: u64,
     },
@@ -58,7 +77,11 @@ fn main() -> anyhow::Result<()> {
     } = Cli::parse();
     match command {
         Commands::Init => init(&keyfile),
+        Commands::Address => address(&keyfile),
+        Commands::Balance => balance(&keyfile),
+        Commands::Mint { amount } => mint(&keyfile, amount),
         Commands::Send { to, amount } => tokio_block_on(send(&publisher, &keyfile, &to, amount)),
+        Commands::Receive { identifier, amount } => receive(&keyfile, &identifier, amount),
         Commands::Status => tokio_block_on(status(&publisher)),
     }
 }
@@ -81,13 +104,102 @@ fn init(keyfile: &Path) -> anyhow::Result<()> {
     let wallet = Wallet::generate(&mut rng);
     write_keyfile(keyfile, &wallet.to_keyfile())?;
     println!("wallet created at {}", keyfile.display());
+    println!("  address: {}", hex::encode(wallet.address().to_bytes()));
     Ok(())
 }
 
-/// Write the wallet secret to `keyfile` with owner-only permissions (0600),
-/// creating the parent directory (0700) if needed. The seed is sensitive, so
-/// it must not be world-readable.
-fn write_keyfile(keyfile: &Path, contents: &str) -> anyhow::Result<()> {
+fn address(keyfile: &Path) -> anyhow::Result<()> {
+    println!(
+        "{}",
+        hex::encode(load_wallet(keyfile)?.address().to_bytes())
+    );
+    Ok(())
+}
+
+fn balance(keyfile: &Path) -> anyhow::Result<()> {
+    println!("{}", load_wallet(keyfile)?.balance().0);
+    Ok(())
+}
+
+fn mint(keyfile: &Path, amount: u64) -> anyhow::Result<()> {
+    let mut wallet = load_wallet(keyfile)?;
+    wallet
+        .mint(Value(amount))
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    write_keyfile(keyfile, &wallet.to_keyfile())?;
+    println!("minted {amount}; balance is now {}", wallet.balance().0);
+    Ok(())
+}
+
+async fn send(publisher: &str, keyfile: &Path, to: &str, amount: u64) -> anyhow::Result<()> {
+    if amount == 0 {
+        anyhow::bail!("--amount must be greater than 0");
+    }
+    let recipient = parse_address(to)?;
+    let mut wallet = load_wallet(keyfile)?;
+
+    let (coin, tx) = wallet
+        .send(recipient, Value(amount))
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    PublisherClient::new(publisher).submit(&tx).await?;
+    // Persist only after the publisher accepted the transition.
+    write_keyfile(keyfile, &wallet.to_keyfile())?;
+
+    println!("payment sent");
+    println!("  to:        {to}");
+    println!("  amount:    {amount}");
+    println!("  balance:   {}", wallet.balance().0);
+    println!("  nullifier: {}", hex::encode(tx.sigil.nullifier()));
+    println!();
+    println!("hand this coin to the recipient (they run `receive`):");
+    println!("  --identifier {}", hex::encode(coin.identifier));
+    println!("  --amount {}", coin.amount.0);
+    Ok(())
+}
+
+fn receive(keyfile: &Path, identifier: &str, amount: u64) -> anyhow::Result<()> {
+    let mut wallet = load_wallet(keyfile)?;
+    let identifier = parse_hash32(identifier).context("--identifier")?;
+    let coin = Coin {
+        identifier,
+        recipient: wallet.address(),
+        amount: Value(amount),
+    };
+    wallet.receive(&coin).map_err(|e| anyhow::anyhow!("{e}"))?;
+    write_keyfile(keyfile, &wallet.to_keyfile())?;
+    println!("received {amount}; balance is now {}", wallet.balance().0);
+    Ok(())
+}
+
+async fn status(publisher: &str) -> anyhow::Result<()> {
+    let status = PublisherClient::new(publisher).status().await?;
+    println!("publisher status");
+    println!("  pending:       {}", status.pending);
+    println!("  window blocks: {}", status.window_blocks);
+    Ok(())
+}
+
+fn parse_address(s: &str) -> anyhow::Result<Address> {
+    Ok(Address(parse_hash32(s).context("recipient address")?))
+}
+
+fn parse_hash32(s: &str) -> anyhow::Result<[u8; 32]> {
+    let bytes = hex::decode(s.trim()).context("must be hex")?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("must be 32 bytes (64 hex chars)"))
+}
+
+fn load_wallet(keyfile: &Path) -> anyhow::Result<Wallet> {
+    let bytes = fs::read(keyfile)
+        .with_context(|| format!("reading {} (run `init` first)", keyfile.display()))?;
+    Ok(Wallet::from_keyfile(&bytes)?)
+}
+
+/// Write the wallet keyfile with owner-only permissions (0600), creating the
+/// parent directory (0700) if needed. The seed is sensitive.
+fn write_keyfile(keyfile: &Path, contents: &[u8]) -> anyhow::Result<()> {
     if let Some(parent) = keyfile.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -109,70 +221,11 @@ fn write_keyfile(keyfile: &Path, contents: &str) -> anyhow::Result<()> {
             .mode(0o600)
             .open(keyfile)
             .context("writing keyfile")?;
-        file.write_all(contents.as_bytes())
-            .context("writing keyfile")?;
+        file.write_all(contents).context("writing keyfile")?;
     }
     #[cfg(not(unix))]
     {
         fs::write(keyfile, contents).context("writing keyfile")?;
     }
     Ok(())
-}
-
-fn load_wallet(keyfile: &Path) -> anyhow::Result<Wallet> {
-    let contents = fs::read_to_string(keyfile)
-        .with_context(|| format!("reading {} (run `init` first)", keyfile.display()))?;
-    Ok(Wallet::from_keyfile(&contents)?)
-}
-
-async fn send(publisher: &str, keyfile: &Path, to: &str, amount: u64) -> anyhow::Result<()> {
-    if to.trim().is_empty() {
-        anyhow::bail!("--to must not be empty");
-    }
-    if amount == 0 {
-        anyhow::bail!("--amount must be greater than 0");
-    }
-    let wallet = load_wallet(keyfile)?;
-    let recipient = recipient_to_u128(to);
-    let tx = wallet.build_payment(recipient, amount);
-
-    PublisherClient::new(publisher).submit(&tx).await?;
-
-    // Advance the account state (bump the rotation index) and persist it, so
-    // the next send nullifies a fresh key.
-    write_keyfile(keyfile, &wallet.advance().to_keyfile()).context("saving advanced wallet")?;
-
-    println!("transaction submitted");
-    println!("  to:        {to}");
-    println!("  amount:    {amount}");
-    println!("  nullifier: {}", hex::encode(tx.sigil.nullifier()));
-    Ok(())
-}
-
-async fn status(publisher: &str) -> anyhow::Result<()> {
-    let status = PublisherClient::new(publisher).status().await?;
-    println!("publisher status");
-    println!("  pending:       {}", status.pending);
-    println!("  window blocks: {}", status.window_blocks);
-    Ok(())
-}
-
-/// Interpret a recipient string as a number, falling back to a hash so that
-/// arbitrary labels (e.g. "alice") still map to a stable account value.
-fn recipient_to_u128(s: &str) -> u128 {
-    if let Some(hex) = s.strip_prefix("0x")
-        && let Ok(n) = u128::from_str_radix(hex, 16)
-    {
-        return n;
-    }
-    if let Ok(n) = s.parse::<u128>() {
-        return n;
-    }
-    // FNV-1a over the bytes: stable, dependency-free label hashing.
-    let mut hash: u128 = 0x0100_0000_01b3;
-    for byte in s.bytes() {
-        hash ^= byte as u128;
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
 }
