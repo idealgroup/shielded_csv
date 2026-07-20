@@ -153,6 +153,34 @@ impl<D: NullifierDa> Publisher<D> {
         Ok(handles)
     }
 
+    /// Drain the next bundle (up to `max_bundle_size` sigils) for publication.
+    /// Returns `None` when the queue is empty.
+    ///
+    /// This lets a caller publish to the (slow, awaiting) DA layer *without*
+    /// holding a lock on the whole publisher: drain a bundle under the lock,
+    /// release it, publish, and on failure return the bundle via
+    /// [`Publisher::requeue`].
+    pub fn next_bundle(&mut self) -> Option<Vec<Sigil>> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        let take = self.queue.len().min(self.config.max_bundle_size);
+        Some(self.queue.drain(..take).collect())
+    }
+
+    /// Return a drained-but-unpublished bundle to the front of the queue, in
+    /// submission order.
+    pub fn requeue(&mut self, sigils: Vec<Sigil>) {
+        for (index, sigil) in sigils.into_iter().enumerate() {
+            self.queue.insert(index, sigil);
+        }
+    }
+
+    /// Encode a set of sigils as a DA bundle payload.
+    pub fn encode_bundle(sigils: &[Sigil]) -> Vec<u8> {
+        encode_bundle(sigils)
+    }
+
     /// Feed a scanned DA block to the internal validator and prune queued
     /// sigils whose nullifier is now spent on-chain. Pure in-memory core; use
     /// [`Publisher::commit_block`] to also persist a disk-backed validator.

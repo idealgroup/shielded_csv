@@ -93,6 +93,14 @@ pub struct BlockPublications {
 /// latency low without hammering the API.
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How often [`MutinynetDa::wait_until_ingested`] re-checks whether a broadcast
+/// publication has been ingested.
+const INGEST_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Maximum ingestion checks before giving up, so a never-relayed tx cannot hold
+/// the publish lock indefinitely (~3 minutes at the poll interval above).
+const INGEST_MAX_ATTEMPTS: u32 = 180;
+
 /// Configuration for the Mutinynet annex backend.
 #[derive(Debug)]
 pub struct MutinynetDa {
@@ -239,7 +247,8 @@ impl MutinynetDa {
     /// [`publish`]: NullifierDa::publish
     async fn wait_until_ingested(&self, txid: Txid) -> Result<(), MutinynetError> {
         let address = self.address();
-        loop {
+        // Bounded so a never-relayed tx can't hold the publish lock forever.
+        for _ in 0..INGEST_MAX_ATTEMPTS {
             if self
                 .backend
                 .is_ingested(txid, &address, &self.descriptor)
@@ -247,8 +256,9 @@ impl MutinynetDa {
             {
                 return Ok(());
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(INGEST_POLL_INTERVAL).await;
         }
+        Err(MutinynetError::IngestTimeout(txid))
     }
 
     /// Gather the publisher's UTXOs and build the signed publication
@@ -442,6 +452,8 @@ pub enum MutinynetError {
     Rpc(bitcoincore_rpc::Error),
     /// Setting up the watch-only wallet on an RPC backend failed.
     WalletSetup(String),
+    /// A broadcast publication was not ingested within the timeout.
+    IngestTimeout(Txid),
 }
 
 impl core::fmt::Display for MutinynetError {
@@ -462,6 +474,9 @@ impl core::fmt::Display for MutinynetError {
             Self::Esplora(e) => write!(f, "esplora: {e}"),
             Self::Rpc(e) => write!(f, "bitcoind rpc: {e}"),
             Self::WalletSetup(e) => write!(f, "watch-only wallet setup: {e}"),
+            Self::IngestTimeout(txid) => {
+                write!(f, "publication {txid} was not ingested within the timeout")
+            }
         }
     }
 }

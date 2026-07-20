@@ -69,9 +69,15 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// Spawn the periodic publish (flush) loop.
-fn spawn_flush_loop<D>(publisher: SharedPublisher<D>, interval: u64)
+///
+/// Publishing awaits the (slow) DA layer, so it happens **outside** the
+/// publisher lock: each iteration drains one bundle under a brief lock, releases
+/// it, then publishes. This keeps `POST /tx` and `GET /status` responsive while
+/// a publication is in flight. `da` is a handle to the same DA layer the
+/// publisher holds.
+fn spawn_flush_loop<D>(publisher: SharedPublisher<D>, da: D, interval: u64)
 where
-    D: shielded_csv::da::NullifierDa + Send + 'static,
+    D: shielded_csv::da::NullifierDa + Clone + Send + 'static,
     D::Handle: Send,
     D::Error: Send,
     D::Scanner: Send,
@@ -79,16 +85,23 @@ where
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(interval)).await;
-            let mut publisher = publisher.lock().await;
-            if publisher.pending() == 0 {
-                continue;
-            }
-            match publisher.flush().await {
-                Ok(handles) if !handles.is_empty() => {
-                    println!("flushed {} bundle(s) to the DA layer", handles.len());
+            loop {
+                let sigils = {
+                    let mut publisher = publisher.lock().await;
+                    publisher.next_bundle()
+                };
+                let Some(sigils) = sigils else { break };
+                let bundle = Publisher::<D>::encode_bundle(&sigils);
+                match da.publish(&bundle).await {
+                    Ok(_) => println!("flushed 1 bundle to the DA layer"),
+                    Err(e) => {
+                        // Return the unpublished bundle and back off until the
+                        // next interval.
+                        publisher.lock().await.requeue(sigils);
+                        eprintln!("flush error: {e:?}");
+                        break;
+                    }
                 }
-                Ok(_) => {}
-                Err(e) => eprintln!("flush error: {e:?}"),
             }
         }
     });
@@ -97,6 +110,7 @@ where
 async fn run_memory(opts: Opts, config: PublisherConfig) -> anyhow::Result<()> {
     let da = MemoryDa::default();
     let scan_da = da.clone();
+    let flush_da = da.clone();
     let publisher = match &opts.data_dir {
         Some(dir) => Publisher::open(da, config, dir.clone()).context("opening validator state")?,
         None => Publisher::new(da, config),
@@ -105,7 +119,7 @@ async fn run_memory(opts: Opts, config: PublisherConfig) -> anyhow::Result<()> {
     let resume = publisher.cursor().map_or(0, |c| c.height + 1);
     let publisher: SharedPublisher<MemoryDa> = Arc::new(Mutex::new(publisher));
 
-    spawn_flush_loop(publisher.clone(), opts.interval);
+    spawn_flush_loop(publisher.clone(), flush_da, opts.interval);
 
     // Scan our own publications back and feed them to the validator.
     {
@@ -116,8 +130,11 @@ async fn run_memory(opts: Opts, config: PublisherConfig) -> anyhow::Result<()> {
                 let block = match scanner.next_block().await {
                     Ok(block) => block,
                     Err(e) => {
-                        eprintln!("scan error: {e:?}");
-                        break;
+                        // Transient scan errors must not kill the loop; the
+                        // cursor only advances on success, so retry.
+                        eprintln!("scan error (retrying): {e:?}");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
                     }
                 };
                 // The in-memory DA has no real block hash.
@@ -178,7 +195,7 @@ async fn run_mutinynet(opts: Opts, config: PublisherConfig) -> anyhow::Result<()
     let resume = publisher.cursor().map_or(start_tip + 1, |c| c.height + 1);
     let publisher: SharedPublisher<&'static MutinynetDa> = Arc::new(Mutex::new(publisher));
 
-    spawn_flush_loop(publisher.clone(), opts.interval);
+    spawn_flush_loop(publisher.clone(), da, opts.interval);
 
     {
         let publisher = publisher.clone();
@@ -188,8 +205,11 @@ async fn run_mutinynet(opts: Opts, config: PublisherConfig) -> anyhow::Result<()
                 let block = match scanner.next_block().await {
                     Ok(block) => block,
                     Err(e) => {
-                        eprintln!("scan error: {e:?}");
-                        break;
+                        // Transient esplora/RPC errors must not kill the loop;
+                        // the cursor only advances on success, so retry.
+                        eprintln!("scan error (retrying): {e:?}");
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue;
                     }
                 };
                 let payloads: Vec<Vec<u8>> =
