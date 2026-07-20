@@ -7,7 +7,9 @@
 //! wallet mint --amount 10                       # bootstrap a balance (no bridge yet)
 //! wallet send --to <addr-hex> --amount 3        # pay: debit, publish the sigil, emit a coin
 //! wallet receive --coin <code>                  # ingest a coin someone sent you
-//!   (with --vrpc/--validator, verifies the sender's spend landed first)
+//!   (with --vrpc/--validator, verifies the sender's spend landed first;
+//!    --archive adds a full-history fallback for coins older than B')
+//! wallet confirm                                # prove the last payment landed
 //! wallet balance
 //! wallet status                                 # query the publisher
 //! ```
@@ -22,7 +24,9 @@ use clap::{Parser, Subcommand};
 
 use secp256k1::XOnlyPublicKey;
 
+use shielded_csv::archive::client::ArchiveClient;
 use shielded_csv::claim::coin::Coin;
+use shielded_csv::ledger::StateRoot;
 use shielded_csv::resource::{id::Address, value::Value};
 use shielded_csv::vrpc::client::VrpcClient;
 use shielded_csv::wallet::{CoinCode, PublisherClient, Wallet};
@@ -40,6 +44,11 @@ struct Cli {
     /// The vRPC validator's x-only pubkey (hex, 32 bytes) to pin proofs to.
     #[arg(long)]
     validator: Option<String>,
+    /// Archive REST endpoint. Optional fallback for inclusion lookups
+    /// (`receive`, `confirm`) when a nullifier has expired from the vRPC's
+    /// window: the archive proves inclusion over the full history.
+    #[arg(long)]
+    archive: Option<String>,
     /// Path to the wallet keyfile.
     #[arg(long, default_value = ".data/wallet.bin")]
     keyfile: PathBuf,
@@ -87,6 +96,10 @@ enum Commands {
         #[arg(long)]
         nullifier: Option<String>,
     },
+    /// Check the wallet's last published payment landed on the ledger: a
+    /// verified inclusion proof for its nullifier (vRPC window, falling back
+    /// to the archive's full history with `--archive`).
+    Confirm,
     /// Query the publisher's status.
     Status,
 }
@@ -96,6 +109,7 @@ fn main() -> anyhow::Result<()> {
         publisher,
         vrpc,
         validator,
+        archive,
         keyfile,
         command,
     } = Cli::parse();
@@ -120,11 +134,18 @@ fn main() -> anyhow::Result<()> {
         } => tokio_block_on(receive(
             vrpc.as_deref(),
             validator.as_deref(),
+            archive.as_deref(),
             &keyfile,
             coin.as_deref(),
             identifier.as_deref(),
             amount,
             nullifier.as_deref(),
+        )),
+        Commands::Confirm => tokio_block_on(confirm(
+            vrpc.as_deref(),
+            validator.as_deref(),
+            archive.as_deref(),
+            &keyfile,
         )),
         Commands::Status => tokio_block_on(status(&publisher)),
     }
@@ -253,9 +274,11 @@ async fn send(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn receive(
     vrpc: Option<&str>,
     validator: Option<&str>,
+    archive: Option<&str>,
     keyfile: &Path,
     coin: Option<&str>,
     identifier: Option<&str>,
@@ -289,20 +312,15 @@ async fn receive(
                 "the sender's nullifier is required to verify their transaction \
                  (pass --coin or --nullifier; the sender's `send` prints both)",
             )?;
-            let proof = VrpcClient::new(vrpc).inclusion(&nullifier).await?.context(
-                "the sender's transaction is not on the ledger (within the vRPC window) \
-                     — not crediting",
-            )?;
-            if !proof.verify(&validator) {
-                anyhow::bail!("vRPC returned an invalid inclusion proof — not crediting");
-            }
-            println!(
-                "  verified: sender's nullifier is on the ledger (B'={} blocks, vRPC tip {})",
-                proof.window_blocks,
-                proof.tip_height.map_or("none".into(), |h| h.to_string()),
-            );
+            let (root, provenance) = verified_inclusion(vrpc, archive, &validator, &nullifier)
+                .await?
+                .context(
+                    "the sender's transaction is not on the ledger (not in the vRPC window, \
+                     nor the archive if one is configured) — not crediting",
+                )?;
+            println!("  verified: sender's nullifier is on the ledger ({provenance})");
             // Advance the account's ledger anchor to the verified root.
-            wallet.anchor_ledger_state(proof.signed_root.root);
+            wallet.anchor_ledger_state(root);
         }
         (Some(_), None) | (None, Some(_)) => {
             anyhow::bail!("--vrpc and --validator must be set together");
@@ -319,6 +337,75 @@ async fn receive(
     write_keyfile(keyfile, &wallet.to_keyfile())?;
     println!("received {amount}; balance is now {}", wallet.balance().0);
     Ok(())
+}
+
+/// Look up a *verified* inclusion proof for `nullifier`: the vRPC's window
+/// first, then the archive's full history if one is configured. Returns the
+/// verified signed root plus a human-readable provenance line, or `None` if
+/// neither service holds the nullifier. Bails if either returns a proof that
+/// fails verification against the pinned validator.
+async fn verified_inclusion(
+    vrpc: &str,
+    archive: Option<&str>,
+    validator: &XOnlyPublicKey,
+    nullifier: &[u8; 32],
+) -> anyhow::Result<Option<(StateRoot, String)>> {
+    if let Some(proof) = VrpcClient::new(vrpc).inclusion(nullifier).await? {
+        if !proof.verify(validator) {
+            anyhow::bail!("vRPC returned an invalid inclusion proof");
+        }
+        return Ok(Some((
+            proof.signed_root.root,
+            format!(
+                "vRPC window B'={}, tip {}",
+                proof.window_blocks,
+                proof.tip_height.map_or("none".into(), |h| h.to_string()),
+            ),
+        )));
+    }
+    let Some(archive) = archive else {
+        return Ok(None);
+    };
+    let Some(proof) = ArchiveClient::new(archive).inclusion(nullifier).await? else {
+        return Ok(None);
+    };
+    if !proof.verify(validator) {
+        anyhow::bail!("archive returned an invalid inclusion proof");
+    }
+    Ok(Some((
+        proof.signed_root.root,
+        format!(
+            "archive full history, tip {}",
+            proof.tip_height.map_or("none".into(), |h| h.to_string()),
+        ),
+    )))
+}
+
+async fn confirm(
+    vrpc: Option<&str>,
+    validator: Option<&str>,
+    archive: Option<&str>,
+    keyfile: &Path,
+) -> anyhow::Result<()> {
+    let wallet = load_wallet(keyfile)?;
+    let Some(nullifier) = wallet.last_nullifier() else {
+        anyhow::bail!("nothing to confirm: this wallet has not published a payment yet");
+    };
+    let (Some(vrpc), Some(validator)) = (vrpc, validator) else {
+        anyhow::bail!("--vrpc and --validator are required to confirm");
+    };
+    let validator = parse_validator(validator)?;
+    println!("confirming nullifier {}", hex::encode(nullifier));
+    match verified_inclusion(vrpc, archive, &validator, &nullifier).await? {
+        Some((_, provenance)) => {
+            println!("confirmed: the last payment is on the ledger ({provenance})");
+            Ok(())
+        }
+        None => anyhow::bail!(
+            "not (yet) on the ledger — the publisher may still be flushing, the block may not \
+             be scanned yet, or the nullifier expired from the vRPC window (try --archive)"
+        ),
+    }
 }
 
 async fn status(publisher: &str) -> anyhow::Result<()> {

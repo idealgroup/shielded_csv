@@ -40,6 +40,9 @@ pub struct Wallet {
     index: u32,
     /// Blinding factor opening the receiving address.
     blind: u128,
+    /// The nullifier of the last published transition, if any — what a
+    /// `confirm` checks landed on the ledger.
+    last_nullifier: Option<[u8; 32]>,
     state: AccountState,
 }
 
@@ -56,6 +59,8 @@ struct Persisted {
     /// The ledger root the account state is anchored to — part of the
     /// committed state, so it must survive reloads.
     ledger_state: StateRoot,
+    /// The nullifier of the last published transition, if any.
+    last_nullifier: Option<[u8; 32]>,
 }
 
 impl Wallet {
@@ -69,6 +74,7 @@ impl Wallet {
             Vec::new(),
             Vec::new(),
             StateRoot::empty(),
+            None,
         )
     }
 
@@ -81,6 +87,7 @@ impl Wallet {
         received_coins: Vec<[u8; 32]>,
         sent_coins: Vec<[u8; 32]>,
         ledger_state: StateRoot,
+        last_nullifier: Option<[u8; 32]>,
     ) -> Self {
         let master = IDSeed(seed).master_xpriv();
         let owner = Address::derive(
@@ -100,6 +107,7 @@ impl Wallet {
             seed,
             index,
             blind,
+            last_nullifier,
             state,
         }
     }
@@ -160,8 +168,15 @@ impl Wallet {
         self.state.public_key = self.ephemeral_privkey().derive_pubkey();
         // Sign the new account state's commitment with the nullified key.
         let sigil = nullified_key.sign_account_state(&self.commitment());
+        self.last_nullifier = Some(sigil.nullifier());
         let tx = Transaction::new(sigil, TxProof);
         Ok((coin, tx))
+    }
+
+    /// The nullifier of the last published transition, if any — what a
+    /// `confirm` checks landed on the ledger.
+    pub fn last_nullifier(&self) -> Option<[u8; 32]> {
+        self.last_nullifier
     }
 
     /// Commitment to the current account state, signed by the sigil.
@@ -179,6 +194,7 @@ impl Wallet {
             received_coins: self.state.received_coins.clone(),
             sent_coins: self.state.sent_coins.clone(),
             ledger_state: self.state.ledger_state,
+            last_nullifier: self.last_nullifier,
         };
         bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
             .expect("wallet serialises")
@@ -197,6 +213,7 @@ impl Wallet {
             p.received_coins,
             p.sent_coins,
             p.ledger_state,
+            p.last_nullifier,
         ))
     }
 }
@@ -269,6 +286,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             StateRoot::empty(),
+            None,
         )
     }
 
@@ -338,6 +356,8 @@ mod tests {
         let expected_nullifier = w.next_nullifier();
         let (_, tx) = w.send(wallet(2).address(), Value(3)).unwrap();
         assert_eq!(tx.sigil.nullifier(), expected_nullifier);
+        // ...and is remembered for a later `confirm`.
+        assert_eq!(w.last_nullifier(), Some(expected_nullifier));
         assert_eq!(tx.sigil.msg, w.state.commit(w.blind));
 
         // A different anchor opens to a different commitment.
