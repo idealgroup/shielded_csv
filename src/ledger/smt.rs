@@ -46,6 +46,7 @@ pub struct SmtAccumulator {
 
 /// Proof that no item is stored under a key: a Merkle path showing the key's
 /// leaf is the zero value under the claimed root.
+#[derive(Debug, Clone)]
 pub struct SmtNonInclusionProof {
     proof: MerkleProof,
 }

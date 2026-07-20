@@ -7,30 +7,30 @@
 
 use rand::{RngExt, rngs::StdRng};
 use shielded_csv::{
+    ledger::{BlockHeight, StateRoot},
     resource::{
         id::{ID, IDSeed},
         value::Value,
     },
-    state::{account::Account, ledger::Ledger},
+    state::account::Account,
 };
 
-fn account(rng: &mut StdRng, ledger: &Ledger) -> Account {
+fn account(rng: &mut StdRng) -> Account {
     let seed = IDSeed::random(rng);
     let privkey = seed.derive_privkey();
     let id = ID {
         randomness: seed,
-        genesis_block_height: ledger.height(),
+        genesis_block_height: BlockHeight(0),
     };
     let blind: u128 = rng.random();
-    Account::new(id, privkey, blind, ledger.accumulator())
+    Account::new(id, privkey, blind, StateRoot::empty())
 }
 
 fn main() {
     let mut rng: StdRng = rand::make_rng();
-    let ledger = Ledger::new();
 
-    let mut alice = account(&mut rng, &ledger);
-    let mut bob = account(&mut rng, &ledger);
+    let mut alice = account(&mut rng);
+    let mut bob = account(&mut rng);
 
     // Mint $10 to Alice out of thin air (bootstrap — no bridge yet).
     alice.mint(Value(10)).expect("mint");

@@ -4,8 +4,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     claim::Claim,
+    ledger::{
+        BlockHeight, FullState, Ledger, StateRoot,
+        accumulator::{InclusionAccumulator, NonInclusionAccumulator},
+        mmr::{MmrAccumulator, MmrInclusionProof},
+        smt::{SmtAccumulator, SmtNonInclusionProof, key_of},
+    },
+    poseidon::Digest,
     resource::id::{ID, IDSeed, PrivateKey, PublicKey},
-    state::ledger::{Accumulator, BlockHeight, Ledger},
 };
 
 #[derive(Debug, PartialEq, Clone, Copy, Serialize, Deserialize)]
@@ -65,23 +71,26 @@ pub fn decode_bundle(bytes: &[u8]) -> Option<Vec<Sigil>> {
     (read == bytes.len()).then_some(sigils)
 }
 
-/// Inclusion of sigil in ledger accumulator
+/// Inclusion of a sigil's nullifier in the ledger's inclusion (MMR)
+/// accumulator, against a committed [`StateRoot`].
 #[derive(Debug, Clone)]
 pub struct InclusionProof {
-    pub account_state_commitment: AccountStateCommitment,
-    pub accumulator: Accumulator,
+    pub nullifier: Digest,
+    pub proof: MmrInclusionProof,
+    pub root: StateRoot,
 }
 
 impl InclusionProof {
     pub fn verify(&self) -> bool {
-        // TODO
-        true
+        self.root.inclusion.is_some_and(|root| {
+            MmrAccumulator::verify_inclusion(&root, &self.nullifier, &self.proof)
+        })
     }
 }
 
 impl Claim for Sigil {
     type Resource = ID;
-    type State = Ledger;
+    type State = Ledger<FullState>;
 
     type UniquenessProof = NonInclusionProof;
     type UniquenessProofAux = PublicKey;
@@ -92,18 +101,23 @@ impl Claim for Sigil {
     type InclusionProof = InclusionProof;
 }
 
+/// Non-inclusion of a sigil's nullifier in the ledger's non-inclusion (SMT)
+/// accumulator over the window of blocks `(t0, t1]`, against a committed
+/// [`StateRoot`].
 #[derive(Debug, Clone)]
 pub struct NonInclusionProof {
     pub t0: BlockHeight,
     pub t1: BlockHeight,
-    pub pubkey: PublicKey,
-    pub t1_accumulator: Accumulator,
+    pub nullifier: Digest,
+    pub proof: SmtNonInclusionProof,
+    pub root: StateRoot,
 }
 
 impl NonInclusionProof {
     pub fn verify(&self) -> bool {
-        // TODO
-        true
+        self.root.non_inclusion.is_some_and(|root| {
+            SmtAccumulator::verify_non_inclusion(&root, &key_of(&self.nullifier), &self.proof)
+        })
     }
 }
 

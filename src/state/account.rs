@@ -30,14 +30,12 @@ use crate::{
         coin::{self, Coin, CoinId, coin_identifier},
         sigil::{self, AccountStateCommitment, Sigil},
     },
+    ledger::{FullState, Ledger, StateRoot},
     resource::{
         id::{Address, ID, IDSeed, PrivateKey, PublicKey},
         value::Value,
     },
-    state::{
-        State,
-        ledger::{self, Accumulator, Ledger},
-    },
+    state::State,
 };
 
 /// Why a balance operation was rejected.
@@ -116,8 +114,8 @@ pub struct AccountState {
     pub received_coins: Vec<CoinId>,
     /// Identifiers of coins this account has sent.
     pub sent_coins: Vec<CoinId>,
-    /// Ledger state.
-    pub ledger_state: ledger::Accumulator,
+    /// The ledger root this account state is anchored to.
+    pub ledger_state: StateRoot,
 }
 
 impl AccountState {
@@ -201,7 +199,7 @@ pub struct Account {
 impl Account {
     /// A fresh, zero-balance account for `id`/`privkey`, with its address
     /// blinded by `blind`.
-    pub fn new(id: ID, privkey: PrivateKey, blind: u128, ledger_state: Accumulator) -> Self {
+    pub fn new(id: ID, privkey: PrivateKey, blind: u128, ledger_state: StateRoot) -> Self {
         let public_key = privkey.derive_pubkey();
         let state = AccountState {
             owner: Self::address(public_key, blind),
@@ -289,8 +287,8 @@ impl StateTransitionProof {
         &self,
         old_sigil: &Sigil,
         sigil: &Sigil,
-        ledger: &Ledger,
-    ) -> (StateTransitionProof, Accumulator) {
+        ledger: &Ledger<FullState>,
+    ) -> (StateTransitionProof, StateRoot) {
         assert!(self.verify());
 
         let sigil_inclusion_proof = ledger.prove_claim_inclusion(sigil);
@@ -300,7 +298,7 @@ impl StateTransitionProof {
             ledger.prove_claim_uniqueness(&sigil.pubkey, &old_sigil.pubkey);
         assert!(sigil_uniqueness_proof.verify());
 
-        (StateTransitionProof::Finalise, ledger.accumulator())
+        (StateTransitionProof::Finalise, ledger.root())
     }
 }
 
@@ -388,15 +386,14 @@ mod tests {
     use super::*;
 
     fn account(secret: u128, blind: u128) -> Account {
-        let ledger = Ledger::new();
         let mut seed = [0u8; 32];
         seed[..16].copy_from_slice(&secret.to_le_bytes());
         let seed = IDSeed(seed);
         let id = ID {
             randomness: seed,
-            genesis_block_height: ledger.height(),
+            genesis_block_height: crate::ledger::BlockHeight(0),
         };
-        Account::new(id, seed.derive_privkey(), blind, ledger.accumulator())
+        Account::new(id, seed.derive_privkey(), blind, StateRoot::empty())
     }
 
     #[test]

@@ -195,6 +195,7 @@ impl Default for MmrAccumulator {
 }
 
 /// Inclusion proof: a Merkle path from a leaf position to the bagged root.
+#[derive(Debug, Clone)]
 pub struct MmrInclusionProof {
     /// MMR node position of the proven leaf.
     pos: u64,

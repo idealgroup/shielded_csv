@@ -1,7 +1,5 @@
 use crate::{
-    claim::sigil::Sigil,
-    resource::Resource,
-    state::{account::AccountState, ledger::BlockHeight},
+    claim::sigil::Sigil, ledger::BlockHeight, resource::Resource, state::account::AccountState,
 };
 use bitcoin::Network;
 use bitcoin::bip32::{ChildNumber, Xpriv};
