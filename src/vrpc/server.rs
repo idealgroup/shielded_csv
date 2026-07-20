@@ -10,6 +10,8 @@
 //! - `GET /root`                   — the validator-signed [`SignedRoot`](crate::ledger::SignedRoot) (bincode).
 //! - `GET /non-inclusion/{hex}`    — a [`NonInclusionResponse`](crate::vrpc::NonInclusionResponse) for a nullifier
 //!   given as 64 hex chars (bincode).
+//! - `GET /inclusion/{hex}`        — an [`InclusionResponse`](crate::vrpc::InclusionResponse) proving the
+//!   nullifier IS in the window (bincode); 404 if it is not.
 
 use std::sync::Arc;
 
@@ -45,6 +47,7 @@ pub fn router(vrpc: SharedVrpc) -> Router {
         .route("/status", get(status))
         .route("/root", get(root))
         .route("/non-inclusion/{nullifier}", get(non_inclusion))
+        .route("/inclusion/{nullifier}", get(inclusion))
         .with_state(vrpc)
 }
 
@@ -93,6 +96,30 @@ async fn non_inclusion(
     };
     let response = vrpc.lock().await.non_inclusion(nullifier);
     ([OCTET_STREAM], response.to_bytes()).into_response()
+}
+
+async fn inclusion(
+    State(vrpc): State<SharedVrpc>,
+    Path(nullifier): Path<String>,
+) -> impl IntoResponse {
+    let nullifier = match parse_nullifier(&nullifier) {
+        Some(nullifier) => nullifier,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "nullifier must be 64 hex chars (32 bytes)",
+            )
+                .into_response();
+        }
+    };
+    match vrpc.lock().await.inclusion(nullifier) {
+        Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            "nullifier is not in the retained window",
+        )
+            .into_response(),
+    }
 }
 
 /// Parse a 32-byte nullifier from its 64-char hex path segment.

@@ -41,10 +41,11 @@ async fn wallet_fetches_proof_from_vrpc_and_publisher_verifies_it() {
     let mut rng: rand::rngs::StdRng = rand::make_rng();
     let mut wallet = Wallet::generate(&mut rng);
     wallet.mint(Value(10)).unwrap();
-    let recipient = Wallet::generate(&mut rng).address();
+    let mut recipient_wallet = Wallet::generate(&mut rng);
+    let recipient = recipient_wallet.address();
 
     // Build the payment. The tx has no uniqueness proof yet.
-    let (_coin, tx) = wallet.send(recipient, Value(3)).unwrap();
+    let (coin, tx) = wallet.send(recipient, Value(3)).unwrap();
     let nullifier = tx.sigil.nullifier();
     assert!(tx.uniqueness.is_none());
 
@@ -95,4 +96,24 @@ async fn wallet_fetches_proof_from_vrpc_and_publisher_verifies_it() {
     // its non-inclusion, and the publisher's own ledger rejects a re-spend.
     assert!(!vrpc.non_inclusion(nullifier).verify(&vpub));
     assert_eq!(publisher.submit(tx.sigil), Err(SubmitError::Spent));
+
+    // Receive-side: before crediting the coin, the recipient asks the vRPC to
+    // prove the sender's transition landed — a membership proof for the
+    // sender's nullifier against the signed root.
+    let landed = vrpc
+        .inclusion(nullifier)
+        .expect("the spend is in the window");
+    assert!(landed.verify(&vpub));
+    recipient_wallet.receive(&coin).unwrap();
+    assert_eq!(recipient_wallet.balance(), Value(3));
+
+    // A nullifier that never hit the ledger has no inclusion proof — the
+    // recipient of a fabricated coin refuses to credit it.
+    let (_c3, phantom_tx) = {
+        let mut w3 = Wallet::generate(&mut rng);
+        w3.mint(Value(2)).unwrap();
+        let r3 = Wallet::generate(&mut rng).address();
+        w3.send(r3, Value(1)).unwrap()
+    };
+    assert!(vrpc.inclusion(phantom_tx.sigil.nullifier()).is_none());
 }

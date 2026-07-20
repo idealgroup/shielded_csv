@@ -33,7 +33,9 @@ use std::path::PathBuf;
 use secp256k1::XOnlyPublicKey;
 use serde::{Deserialize, Serialize};
 
-use crate::ledger::smt::{CompiledNonInclusionProof, SmtAccumulator, key_of};
+use crate::ledger::smt::{
+    CompiledInclusionProof, CompiledNonInclusionProof, SmtAccumulator, key_of,
+};
 use crate::ledger::{
     BlockOutcome, Cursor, Ledger, LedgerConfig, NonInclusionOnly, SignedRoot, ValidatorKey,
 };
@@ -141,6 +143,19 @@ impl Vrpc {
             tip_height: self.ledger.last_height(),
         }
     }
+
+    /// A complete, self-verifying *inclusion* response for `nullifier`, or
+    /// `None` if it is not in the retained window (never spent, or expired).
+    /// This is what a payment recipient checks: the sender's transition landed.
+    pub fn inclusion(&self, nullifier: Digest) -> Option<InclusionResponse> {
+        Some(InclusionResponse {
+            nullifier,
+            proof: self.ledger.compiled_inclusion_proof(&nullifier)?,
+            signed_root: self.signed_root(),
+            window_blocks: self.config.window_blocks,
+            tip_height: self.ledger.last_height(),
+        })
+    }
 }
 
 /// A non-inclusion proof for a nullifier, bundled with the signed root it
@@ -190,6 +205,51 @@ impl NonInclusionResponse {
             return false;
         };
         SmtAccumulator::verify_compiled_non_inclusion(&root, &key_of(&self.nullifier), &self.proof)
+    }
+}
+
+/// An SMT membership proof that a nullifier IS in the window — the recipient's
+/// counterpart to [`NonInclusionResponse`]: it shows the sender's transition
+/// landed on the ledger before the recipient credits the coin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InclusionResponse {
+    /// The nullifier this proves is present in the window.
+    pub nullifier: Digest,
+    /// The compiled, self-verifying membership proof.
+    pub proof: CompiledInclusionProof,
+    /// The validator-signed root the proof verifies against.
+    pub signed_root: SignedRoot,
+    /// The window `B'` the serving vRPC covers.
+    pub window_blocks: u32,
+    /// The vRPC's last ingested DA height (freshness), or `None`.
+    pub tip_height: Option<u32>,
+}
+
+impl InclusionResponse {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        bincode::serde::encode_to_vec(self, bincode::config::standard())
+            .expect("response serialises")
+    }
+
+    /// Decode a response; `None` unless `bytes` is exactly one bincode-encoded
+    /// response with no trailing data.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (response, read): (Self, usize) =
+            bincode::serde::decode_from_slice(bytes, bincode::config::standard()).ok()?;
+        (read == bytes.len()).then_some(response)
+    }
+
+    /// Verify this response proves `nullifier` is present in the window,
+    /// against a root signed by `expected_validator` (same pinning rules as
+    /// [`NonInclusionResponse::verify`]).
+    pub fn verify(&self, expected_validator: &XOnlyPublicKey) -> bool {
+        if &self.signed_root.validator != expected_validator || !self.signed_root.verify() {
+            return false;
+        }
+        let Some(root) = self.signed_root.root.non_inclusion else {
+            return false;
+        };
+        SmtAccumulator::verify_compiled_inclusion(&root, &self.nullifier, &self.proof)
     }
 }
 
@@ -257,6 +317,30 @@ mod tests {
         // A fifth nullifier-bearing block expires block 1 from the B'=4 window.
         vrpc.ingest_block(5, [encode_bundle(&[sigil(5)])]);
         assert!(vrpc.non_inclusion(sigil(1).nullifier()).verify(&validator));
+    }
+
+    #[test]
+    fn serves_verifiable_inclusion_for_spent_nullifiers() {
+        let mut vrpc = vrpc(2);
+        let validator = vrpc.validator_pubkey();
+
+        // Unspent: no membership proof exists.
+        assert!(vrpc.inclusion(sigil(1).nullifier()).is_none());
+
+        // Spent: the response self-verifies across a wire round-trip...
+        vrpc.ingest_block(1, [encode_bundle(&[sigil(1)])]);
+        let response = vrpc.inclusion(sigil(1).nullifier()).unwrap();
+        let wire = InclusionResponse::from_bytes(&response.to_bytes()).unwrap();
+        assert!(wire.verify(&validator));
+
+        // ...but is worthless against a different validator key.
+        let other = ValidatorKey::new(SecretKey::from_slice(&[8u8; 32]).unwrap());
+        assert!(!wire.verify(&other.public()));
+
+        // Expired out of the window: membership is no longer provable.
+        vrpc.ingest_block(2, [encode_bundle(&[sigil(2)])]);
+        vrpc.ingest_block(3, [encode_bundle(&[sigil(3)])]);
+        assert!(vrpc.inclusion(sigil(1).nullifier()).is_none());
     }
 
     #[test]

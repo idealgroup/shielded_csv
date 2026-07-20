@@ -7,6 +7,7 @@
 //! wallet mint --amount 10                       # bootstrap a balance (no bridge yet)
 //! wallet send --to <addr-hex> --amount 3        # pay: debit, publish the sigil, emit a coin
 //! wallet receive --identifier <hex> --amount 3  # ingest a coin someone sent you
+//!   (add --nullifier <hex> with --vrpc/--validator to verify it landed first)
 //! wallet balance
 //! wallet status                                 # query the publisher
 //! ```
@@ -67,13 +68,19 @@ enum Commands {
         #[arg(long)]
         amount: u64,
     },
-    /// Receive a coin someone sent to this account.
+    /// Receive a coin someone sent to this account. With `--vrpc` and
+    /// `--validator` set, verifies the sender's transition landed on the
+    /// ledger (an inclusion proof for their nullifier) before crediting.
     Receive {
         /// The coin identifier (64 hex chars).
         #[arg(long)]
         identifier: String,
         #[arg(long)]
         amount: u64,
+        /// The sender's nullifier (64 hex chars, printed by their `send`);
+        /// required when verifying via `--vrpc`.
+        #[arg(long)]
+        nullifier: Option<String>,
     },
     /// Query the publisher's status.
     Status,
@@ -100,7 +107,18 @@ fn main() -> anyhow::Result<()> {
             &to,
             amount,
         )),
-        Commands::Receive { identifier, amount } => receive(&keyfile, &identifier, amount),
+        Commands::Receive {
+            identifier,
+            amount,
+            nullifier,
+        } => tokio_block_on(receive(
+            vrpc.as_deref(),
+            validator.as_deref(),
+            &keyfile,
+            &identifier,
+            amount,
+            nullifier.as_deref(),
+        )),
         Commands::Status => tokio_block_on(status(&publisher)),
     }
 }
@@ -218,12 +236,50 @@ async fn send(
     println!("hand this coin to the recipient (they run `receive`):");
     println!("  --identifier {}", hex::encode(coin.identifier));
     println!("  --amount {}", coin.amount.0);
+    println!("  --nullifier {}", hex::encode(tx.sigil.nullifier()));
     Ok(())
 }
 
-fn receive(keyfile: &Path, identifier: &str, amount: u64) -> anyhow::Result<()> {
+async fn receive(
+    vrpc: Option<&str>,
+    validator: Option<&str>,
+    keyfile: &Path,
+    identifier: &str,
+    amount: u64,
+    nullifier: Option<&str>,
+) -> anyhow::Result<()> {
     let mut wallet = load_wallet(keyfile)?;
     let identifier = parse_hash32(identifier).context("--identifier")?;
+
+    // Verify the sender's transition landed on the ledger before crediting,
+    // when a vRPC and a validator key to pin its proofs to are configured.
+    match (vrpc, validator) {
+        (Some(vrpc), Some(validator)) => {
+            let validator = parse_validator(validator)?;
+            let nullifier = nullifier.context(
+                "--nullifier is required to verify the sender's transaction \
+                 (the sender's `send` prints it)",
+            )?;
+            let nullifier = parse_hash32(nullifier).context("--nullifier")?;
+            let proof = VrpcClient::new(vrpc).inclusion(&nullifier).await?.context(
+                "the sender's transaction is not on the ledger (within the vRPC window) \
+                     — not crediting",
+            )?;
+            if !proof.verify(&validator) {
+                anyhow::bail!("vRPC returned an invalid inclusion proof — not crediting");
+            }
+            println!(
+                "  verified: sender's nullifier is on the ledger (B'={} blocks, vRPC tip {})",
+                proof.window_blocks,
+                proof.tip_height.map_or("none".into(), |h| h.to_string()),
+            );
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!("--vrpc and --validator must be set together");
+        }
+        (None, None) => {}
+    }
+
     let coin = Coin {
         identifier,
         recipient: wallet.address(),

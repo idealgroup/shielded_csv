@@ -74,6 +74,13 @@ impl SmtNonInclusionProof {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompiledNonInclusionProof(pub Vec<u8>);
 
+/// The wire form of an SMT *membership* proof: shows an item IS stored in the
+/// window (`key_of(item)` maps to `item`), the inclusion counterpart of
+/// [`CompiledNonInclusionProof`]. Verified against a root and the item with
+/// [`SmtAccumulator::verify_compiled_inclusion`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledInclusionProof(pub Vec<u8>);
+
 impl SmtAccumulator {
     pub fn new() -> Self {
         Self::default()
@@ -88,6 +95,37 @@ impl SmtAccumulator {
     ) -> bool {
         CompiledMerkleProof(proof.0.clone())
             .verify::<PoseidonSmtHasher>(&to_h256(root), vec![(to_h256(key), H256::zero())])
+            .unwrap_or(false)
+    }
+
+    /// Prove `item` is stored in the window, or `None` if it is not. The
+    /// verifier derives both the key and the leaf value from the item alone,
+    /// so the proof carries only the Merkle path.
+    pub fn compiled_inclusion_proof(&self, item: &Digest) -> Option<CompiledInclusionProof> {
+        let key = key_of(item);
+        (self.retrieve(&key)? == *item).then(|| {
+            let compiled = self
+                .tree
+                .merkle_proof(vec![to_h256(&key)])
+                .expect("in-memory store")
+                .compile(vec![to_h256(&key)])
+                .expect("a single-key membership proof compiles");
+            CompiledInclusionProof(compiled.into())
+        })
+    }
+
+    /// Verify a [`CompiledInclusionProof`]: recompute the root assuming
+    /// `key_of(item)` maps to `item` and compare it to `root`.
+    pub fn verify_compiled_inclusion(
+        root: &Digest,
+        item: &Digest,
+        proof: &CompiledInclusionProof,
+    ) -> bool {
+        CompiledMerkleProof(proof.0.clone())
+            .verify::<PoseidonSmtHasher>(
+                &to_h256(root),
+                vec![(to_h256(&key_of(item)), to_h256(item))],
+            )
             .unwrap_or(false)
     }
 }
@@ -242,6 +280,41 @@ mod tests {
             &absent,
             &compiled
         ));
+    }
+
+    #[test]
+    fn compiled_inclusion_proofs() {
+        let mut acc = SmtAccumulator::new();
+        acc.batch_append((0..5).map(item));
+        let root = acc.get_root();
+
+        // A stored item proves membership, across a serde round-trip.
+        let compiled = acc.compiled_inclusion_proof(&item(3)).unwrap();
+        let bytes = bincode::serde::encode_to_vec(&compiled, bincode::config::standard()).unwrap();
+        let (compiled, _): (CompiledInclusionProof, _) =
+            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert!(SmtAccumulator::verify_compiled_inclusion(
+            &root,
+            &item(3),
+            &compiled
+        ));
+
+        // The proof binds to its item and root.
+        assert!(!SmtAccumulator::verify_compiled_inclusion(
+            &root,
+            &item(4),
+            &compiled
+        ));
+        assert!(!SmtAccumulator::verify_compiled_inclusion(
+            &ZERO_DIGEST,
+            &item(3),
+            &compiled
+        ));
+
+        // An absent item has no membership proof, including after removal.
+        assert!(acc.compiled_inclusion_proof(&item(42)).is_none());
+        acc.remove(&key_of(&item(3)));
+        assert!(acc.compiled_inclusion_proof(&item(3)).is_none());
     }
 
     #[test]

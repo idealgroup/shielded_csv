@@ -11,7 +11,7 @@ use secp256k1::XOnlyPublicKey;
 
 use crate::ledger::SignedRoot;
 use crate::poseidon::Digest;
-use crate::vrpc::NonInclusionResponse;
+use crate::vrpc::{InclusionResponse, NonInclusionResponse};
 
 /// Overall deadline for a vRPC request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -92,6 +92,26 @@ impl VrpcClient {
             .get_bytes(&format!("non-inclusion/{}", hex::encode(nullifier)))
             .await?;
         NonInclusionResponse::from_bytes(&bytes).ok_or(ClientError::Malformed)
+    }
+
+    /// Fetch a membership proof that `nullifier` IS in the window
+    /// (`GET /inclusion/{hex}`). `Ok(None)` if the vRPC does not hold the
+    /// nullifier (HTTP 404) — never spent, or expired from the window. The
+    /// response self-verifies via [`InclusionResponse::verify`].
+    pub async fn inclusion(
+        &self,
+        nullifier: &Digest,
+    ) -> Result<Option<InclusionResponse>, ClientError> {
+        match self
+            .get_bytes(&format!("inclusion/{}", hex::encode(nullifier)))
+            .await
+        {
+            Ok(bytes) => InclusionResponse::from_bytes(&bytes)
+                .map(Some)
+                .ok_or(ClientError::Malformed),
+            Err(ClientError::Status(404)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Fetch a verified non-inclusion proof: like [`Self::non_inclusion`], but
@@ -185,6 +205,17 @@ mod tests {
                 .verify_non_inclusion(&sigil(2).nullifier(), &other)
                 .await
                 .unwrap()
+        );
+
+        // Inclusion: the spent nullifier proves membership; an unseen one 404s.
+        let included = client.inclusion(&sigil(1).nullifier()).await.unwrap();
+        assert!(included.unwrap().verify(&validator));
+        assert!(
+            client
+                .inclusion(&sigil(2).nullifier())
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 }

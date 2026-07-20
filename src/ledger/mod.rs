@@ -48,7 +48,9 @@ use crate::ledger::accumulator::{
     Accumulator, InclusionAccumulator, NonInclusionAccumulator, RemovableAccumulator,
 };
 use crate::ledger::mmr::{MmrAccumulator, MmrInclusionProof};
-use crate::ledger::smt::{CompiledNonInclusionProof, SmtAccumulator, SmtNonInclusionProof, key_of};
+use crate::ledger::smt::{
+    CompiledInclusionProof, CompiledNonInclusionProof, SmtAccumulator, SmtNonInclusionProof, key_of,
+};
 use crate::poseidon::Digest;
 
 #[derive(Debug, Clone, Copy)]
@@ -592,6 +594,12 @@ impl Ledger<NonInclusionOnly> {
     pub fn compiled_non_inclusion_proof(&self, nullifier: &Digest) -> CompiledNonInclusionProof {
         let key = key_of(nullifier);
         self.state.0.get_non_inclusion_proof(&key).compile(&key)
+    }
+
+    /// A membership proof that `nullifier` IS in the retained window, or
+    /// `None` if it is not (never spent, or already expired).
+    pub fn compiled_inclusion_proof(&self, nullifier: &Digest) -> Option<CompiledInclusionProof> {
+        self.state.0.compiled_inclusion_proof(nullifier)
     }
 }
 
