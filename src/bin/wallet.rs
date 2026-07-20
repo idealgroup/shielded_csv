@@ -26,6 +26,7 @@ use secp256k1::XOnlyPublicKey;
 
 use shielded_csv::archive::client::ArchiveClient;
 use shielded_csv::claim::coin::Coin;
+use shielded_csv::config::Config;
 use shielded_csv::ledger::StateRoot;
 use shielded_csv::resource::{id::Address, value::Value};
 use shielded_csv::vrpc::client::VrpcClient;
@@ -34,9 +35,11 @@ use shielded_csv::wallet::{CoinCode, PublisherClient, Wallet};
 #[derive(Parser, Debug)]
 #[command(name = "wallet", about = "A CLI wallet for the shielded_csv protocol")]
 struct Cli {
-    /// TOML config file providing defaults for the flags below (same names).
-    /// CLI flags win over the file; `wallet.toml` in the current directory is
-    /// used when neither `--config` nor a flag is given.
+    /// The shared `shielded_csv.toml` config file (see the `config` module):
+    /// the wallet reads the top level plus `[wallet]`, and derives its
+    /// service endpoints from the `[publisher]`/`[vrpc]`/`[archive]`
+    /// sections. CLI flags win; `shielded_csv.toml` in the current directory
+    /// is used when `--config` is not given.
     #[arg(long)]
     config: Option<PathBuf>,
     /// Publisher REST endpoint [default: http://127.0.0.1:8080].
@@ -59,34 +62,6 @@ struct Cli {
     keyfile: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
-}
-
-/// The `--config` file: every field optional, same names as the CLI flags.
-#[derive(Debug, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileConfig {
-    publisher: Option<String>,
-    vrpc: Option<String>,
-    validator: Option<String>,
-    archive: Option<String>,
-    keyfile: Option<PathBuf>,
-}
-
-/// Load `--config` (or `wallet.toml` in the current directory, if present).
-/// Unknown keys are errors, so typos don't silently fall back to defaults.
-fn load_file_config(explicit: Option<&Path>) -> anyhow::Result<FileConfig> {
-    let path = match explicit {
-        Some(path) => Some(path.to_path_buf()),
-        None => Path::new("wallet.toml")
-            .exists()
-            .then(|| PathBuf::from("wallet.toml")),
-    };
-    let Some(path) = path else {
-        return Ok(FileConfig::default());
-    };
-    let text =
-        fs::read_to_string(&path).with_context(|| format!("reading config {}", path.display()))?;
-    toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))
 }
 
 #[derive(Subcommand, Debug)]
@@ -147,16 +122,17 @@ fn main() -> anyhow::Result<()> {
         keyfile,
         command,
     } = Cli::parse();
-    // Precedence: CLI flag > config file > built-in default.
-    let file = load_file_config(config.as_deref())?;
+    // Precedence: CLI flag > config file (endpoints derive from the service
+    // sections; see the `config` module) > built-in default.
+    let file = Config::load(config.as_deref())?;
     let publisher = publisher
-        .or(file.publisher)
+        .or(file.wallet_publisher())
         .unwrap_or_else(|| "http://127.0.0.1:8080".into());
-    let vrpc = vrpc.or(file.vrpc);
+    let vrpc = vrpc.or(file.wallet_vrpc());
+    let archive = archive.or(file.wallet_archive());
     let validator = validator.or(file.validator);
-    let archive = archive.or(file.archive);
     let keyfile = keyfile
-        .or(file.keyfile)
+        .or(file.wallet.keyfile)
         .unwrap_or_else(|| PathBuf::from(".data/wallet.bin"));
     match command {
         Commands::Init => init(&keyfile),
@@ -514,25 +490,4 @@ fn write_keyfile(keyfile: &Path, contents: &[u8]) -> anyhow::Result<()> {
         fs::write(keyfile, contents).context("writing keyfile")?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_shipped_example_config_parses() {
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/wallet-mutinynet.toml");
-        let file = load_file_config(Some(&path)).unwrap();
-        assert!(file.publisher.is_some());
-        assert!(file.vrpc.is_some());
-        assert!(file.archive.is_some());
-        assert!(file.validator.is_some());
-    }
-
-    #[test]
-    fn unknown_config_keys_are_rejected() {
-        assert!(toml::from_str::<FileConfig>("keyfle = \"x\"").is_err());
-    }
 }

@@ -1,0 +1,47 @@
+# One config for the whole Mutinynet demo — every binary reads this same
+# file, bitcoin.conf-style: shared settings at the top level, per-service
+# sections below. CLI flags override anything set here.
+#
+#   cargo run --bin publisher -- --config config/mutinynet.toml
+#   cargo run --bin vrpc      -- --config config/mutinynet.toml
+#   cargo run --bin archive   -- --config config/mutinynet.toml
+#   cargo run --bin wallet    -- --config config/mutinynet.toml send ...
+#
+# (Or copy it to ./shielded_csv.toml and drop the --config flag entirely.)
+
+da = "mutinynet"
+
+# Shared TEST-ONLY funded key (also hardcoded in da::annex::test_support) —
+# anyone with this hex can spend the funds; only ever fund it on Mutinynet.
+# Refill via https://faucet.mutinynet.com/
+secret = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+
+# The validator identity: root-signing services (vrpc, archive) sign with
+# `validator_secret` (unset = the fixed demo key), and clients (wallet,
+# publisher) pin proofs to this matching public key.
+validator = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
+# validator_secret = "<hex>"
+
+[publisher]
+addr = "127.0.0.1:8080"
+# Consensus uniqueness window B, in nullifier-bearing blocks.
+window = 8
+interval = 5
+data_dir = ".data/publisher"
+
+[vrpc]
+addr = "127.0.0.1:8090"
+# B': wider than consensus B, so wallets prove against a deeper horizon.
+window = 16
+data_dir = ".data/vrpc"
+
+[archive]
+addr = "127.0.0.1:8100"
+# The archive keeps the full history — on disk, not in RAM.
+data_dir = ".data/archive"
+
+[wallet]
+keyfile = ".data/wallet.bin"
+# Endpoints derive automatically from the service addrs above; only override
+# them when the services run on another host:
+# publisher = "http://other-host:8080"
