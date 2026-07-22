@@ -24,7 +24,7 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     extract::{Path, State},
-    http::{StatusCode, header},
+    http::StatusCode,
     response::IntoResponse,
     routing::get,
 };
@@ -32,6 +32,7 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use crate::ledger::{Ledger, LedgerState, WindowQueries};
+use crate::rpc::server::{OCTET_STREAM, parse_nullifier};
 use crate::vrpc::VrpcService;
 
 #[derive(Serialize)]
@@ -96,9 +97,6 @@ where
     })
 }
 
-/// Bincode content-type for the binary proof/root endpoints.
-const OCTET_STREAM: (header::HeaderName, &str) = (header::CONTENT_TYPE, "application/octet-stream");
-
 async fn root<S>(State(vrpc): State<Arc<Mutex<VrpcService<S>>>>) -> impl IntoResponse
 where
     S: LedgerState + Send + 'static,
@@ -119,14 +117,8 @@ where
     Ledger<S>: WindowQueries,
 {
     let nullifier = match parse_nullifier(&nullifier) {
-        Some(nullifier) => nullifier,
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                "nullifier must be 64 hex chars (32 bytes)",
-            )
-                .into_response();
-        }
+        Ok(nullifier) => nullifier,
+        Err(response) => return response,
     };
     let response = vrpc.lock().await.non_inclusion(nullifier);
     ([OCTET_STREAM], response.to_bytes()).into_response()
@@ -141,14 +133,8 @@ where
     Ledger<S>: WindowQueries,
 {
     let nullifier = match parse_nullifier(&nullifier) {
-        Some(nullifier) => nullifier,
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                "nullifier must be 64 hex chars (32 bytes)",
-            )
-                .into_response();
-        }
+        Ok(nullifier) => nullifier,
+        Err(response) => return response,
     };
     match vrpc
         .lock()
@@ -173,14 +159,8 @@ where
     Ledger<S>: WindowQueries,
 {
     let nullifier = match parse_nullifier(&nullifier) {
-        Some(nullifier) => nullifier,
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                "nullifier must be 64 hex chars (32 bytes)",
-            )
-                .into_response();
-        }
+        Ok(nullifier) => nullifier,
+        Err(response) => return response,
     };
     match vrpc.lock().await.range_non_inclusion(nullifier, from, to) {
         Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
@@ -201,14 +181,8 @@ where
     Ledger<S>: WindowQueries,
 {
     let nullifier = match parse_nullifier(&nullifier) {
-        Some(nullifier) => nullifier,
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                "nullifier must be 64 hex chars (32 bytes)",
-            )
-                .into_response();
-        }
+        Ok(nullifier) => nullifier,
+        Err(response) => return response,
     };
     match vrpc.lock().await.inclusion(nullifier) {
         Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
@@ -236,9 +210,4 @@ where
         )
             .into_response(),
     }
-}
-
-/// Parse a 32-byte nullifier from its 64-char hex path segment.
-fn parse_nullifier(s: &str) -> Option<[u8; 32]> {
-    hex::decode(s).ok()?.try_into().ok()
 }

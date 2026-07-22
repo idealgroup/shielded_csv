@@ -20,7 +20,7 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     extract::{Path, State},
-    http::{StatusCode, header},
+    http::StatusCode,
     response::IntoResponse,
     routing::get,
 };
@@ -28,6 +28,7 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use crate::archive::{Archive, ArchiveApi};
+use crate::rpc::server::{OCTET_STREAM, parse_nullifier};
 
 /// Shared handle to the (standalone) archive backing the API.
 pub type SharedArchive = Arc<Mutex<Archive>>;
@@ -83,9 +84,6 @@ async fn status<A: ArchiveApi + Send + 'static>(
     })
 }
 
-/// Bincode content-type for the binary proof/root endpoints.
-const OCTET_STREAM: (header::HeaderName, &str) = (header::CONTENT_TYPE, "application/octet-stream");
-
 async fn root<A: ArchiveApi + Send + 'static>(
     State(archive): State<Arc<Mutex<A>>>,
 ) -> impl IntoResponse {
@@ -100,14 +98,8 @@ async fn inclusion<A: ArchiveApi + Send + 'static>(
     Path(nullifier): Path<String>,
 ) -> impl IntoResponse {
     let nullifier = match parse_nullifier(&nullifier) {
-        Some(nullifier) => nullifier,
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                "nullifier must be 64 hex chars (32 bytes)",
-            )
-                .into_response();
-        }
+        Ok(nullifier) => nullifier,
+        Err(response) => return response,
     };
     match archive.lock().await.inclusion(nullifier) {
         Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
@@ -124,14 +116,8 @@ async fn historical_non_inclusion<A: ArchiveApi + Send + 'static>(
     Path((nullifier, height)): Path<(String, u32)>,
 ) -> impl IntoResponse {
     let nullifier = match parse_nullifier(&nullifier) {
-        Some(n) => n,
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                "nullifier must be 64 hex chars (32 bytes)",
-            )
-                .into_response();
-        }
+        Ok(n) => n,
+        Err(response) => return response,
     };
     match archive
         .lock()
@@ -152,14 +138,8 @@ async fn range_non_inclusion<A: ArchiveApi + Send + 'static>(
     Path((nullifier, from, to)): Path<(String, u64, u64)>,
 ) -> impl IntoResponse {
     let nullifier = match parse_nullifier(&nullifier) {
-        Some(n) => n,
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                "nullifier must be 64 hex chars (32 bytes)",
-            )
-                .into_response();
-        }
+        Ok(n) => n,
+        Err(response) => return response,
     };
     match archive
         .lock()
@@ -179,9 +159,4 @@ async fn consistency<A: ArchiveApi + Send + 'static>(
         Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
         None => (StatusCode::NOT_FOUND, "consistency range is empty").into_response(),
     }
-}
-
-/// Parse a 32-byte nullifier from its 64-char hex path segment.
-fn parse_nullifier(s: &str) -> Option<[u8; 32]> {
-    hex::decode(s).ok()?.try_into().ok()
 }

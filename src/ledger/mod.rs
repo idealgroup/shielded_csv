@@ -1023,63 +1023,42 @@ fn compiled_non_inclusion(smt: &SmtAccumulator, nullifier: &Digest) -> CompiledN
     smt.get_non_inclusion_proof(&key).compile(&key)
 }
 
-impl WindowQueries for Ledger<NonInclusionOnly> {
-    fn compiled_non_inclusion_proof(&self, nullifier: &Digest) -> CompiledNonInclusionProof {
-        compiled_non_inclusion(&self.state.smt, nullifier)
-    }
+/// The window accumulators (the non-inclusion SMT and the SMT-history MMR) a
+/// [`WindowQueries`] ledger reads. Implemented by every [`LedgerState`] that
+/// maintains the non-inclusion side ([`NonInclusionOnly`] and [`FullState`]),
+/// so [`WindowQueries`] can be one blanket impl over both shapes.
+pub trait HasWindow {
+    fn smt(&self) -> &SmtAccumulator;
+    fn history(&self) -> &MmrAccumulator;
+}
 
-    fn compiled_inclusion_proof(&self, nullifier: &Digest) -> Option<CompiledInclusionProof> {
-        self.state.smt.compiled_inclusion_proof(nullifier)
+impl HasWindow for NonInclusionOnly {
+    fn smt(&self) -> &SmtAccumulator {
+        &self.smt
     }
-
-    fn historical_non_inclusion(
-        &self,
-        nullifier: &Digest,
-        height: u32,
-    ) -> Option<HistoricalNonInclusion> {
-        prove_historical(
-            &self.window,
-            &self.state.history,
-            self.config.window_blocks,
-            nullifier,
-            height,
-        )
-    }
-
-    fn range_non_inclusion(
-        &self,
-        nullifier: &Digest,
-        from_leaves: u64,
-        to_leaves: u64,
-    ) -> Option<RangeNonInclusion> {
-        prove_range(
-            &self.window,
-            &self.state.history,
-            self.config.window_blocks,
-            nullifier,
-            from_leaves,
-            to_leaves,
-        )
-    }
-
-    fn history_leaf_count(&self) -> u64 {
-        self.state.history.leaf_count()
-    }
-
-    fn history_consistency_proof(&self, from: u64, to: u64) -> Option<MmrConsistencyProof> {
-        self.state.history.consistency_proof_between(from, to)
+    fn history(&self) -> &MmrAccumulator {
+        &self.history
     }
 }
 
-// A full ledger answers both: window queries from its SMT and history
-// queries from its MMR — one state serves the vRPC *and* the archive.
-impl WindowQueries for Ledger<FullState> {
+impl HasWindow for FullState {
+    fn smt(&self) -> &SmtAccumulator {
+        &self.smt
+    }
+    fn history(&self) -> &MmrAccumulator {
+        &self.history
+    }
+}
+
+// One impl for every window-bearing ledger shape (pruned or full): the SMT
+// answers the window queries, the SMT-history MMR the historical/range ones.
+impl<S: LedgerState + HasWindow> WindowQueries for Ledger<S> {
     fn compiled_non_inclusion_proof(&self, nullifier: &Digest) -> CompiledNonInclusionProof {
-        compiled_non_inclusion(&self.state.smt, nullifier)
+        compiled_non_inclusion(self.state.smt(), nullifier)
     }
 
     fn compiled_inclusion_proof(&self, nullifier: &Digest) -> Option<CompiledInclusionProof> {
-        self.state.smt.compiled_inclusion_proof(nullifier)
+        self.state.smt().compiled_inclusion_proof(nullifier)
     }
 
     fn historical_non_inclusion(
@@ -1089,7 +1068,7 @@ impl WindowQueries for Ledger<FullState> {
     ) -> Option<HistoricalNonInclusion> {
         prove_historical(
             &self.window,
-            &self.state.history,
+            self.state.history(),
             self.config.window_blocks,
             nullifier,
             height,
@@ -1104,7 +1083,7 @@ impl WindowQueries for Ledger<FullState> {
     ) -> Option<RangeNonInclusion> {
         prove_range(
             &self.window,
-            &self.state.history,
+            self.state.history(),
             self.config.window_blocks,
             nullifier,
             from_leaves,
@@ -1113,11 +1092,11 @@ impl WindowQueries for Ledger<FullState> {
     }
 
     fn history_leaf_count(&self) -> u64 {
-        self.state.history.leaf_count()
+        self.state.history().leaf_count()
     }
 
     fn history_consistency_proof(&self, from: u64, to: u64) -> Option<MmrConsistencyProof> {
-        self.state.history.consistency_proof_between(from, to)
+        self.state.history().consistency_proof_between(from, to)
     }
 }
 
@@ -1127,19 +1106,15 @@ impl HistoryQueries for Ledger<FullState> {
     }
 }
 
-impl Ledger<NonInclusionOnly> {
+impl<S: LedgerState + HasWindow> Ledger<S> {
     pub fn non_inclusion_proof(&self, nullifier: &Digest) -> SmtNonInclusionProof {
-        self.state.smt.get_non_inclusion_proof(&key_of(nullifier))
+        self.state.smt().get_non_inclusion_proof(&key_of(nullifier))
     }
 }
 
 impl Ledger<FullState> {
     pub fn inclusion_proof(&self, leaf_index: u64) -> Option<MmrInclusionProof> {
         self.state.mmr.get_inclusion_proof(&leaf_index)
-    }
-
-    pub fn non_inclusion_proof(&self, nullifier: &Digest) -> SmtNonInclusionProof {
-        self.state.smt.get_non_inclusion_proof(&key_of(nullifier))
     }
 }
 

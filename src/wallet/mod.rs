@@ -179,6 +179,15 @@ impl Wallet {
     ///
     /// The caller must have already verified `new_root` is validator-signed;
     /// this only establishes it succeeds the root the wallet already trusts.
+    ///
+    /// Note `new_history_leaves` is a plain server-supplied count, not
+    /// cryptographically bound to `new_root` (an MMR root implies its size but
+    /// nothing here checks it). A wrong count is a *liveness* hazard, not a
+    /// forgery: the next advance's consistency proof is generated for that
+    /// count, so a wrong one simply fails to reconstruct this wallet's pinned
+    /// (true) anchor root and the chain stalls — it can never advance the wallet
+    /// to a root it hasn't re-verified. Binding the count (e.g. signing it into
+    /// the root) is future work.
     pub fn try_advance_anchor(
         &mut self,
         new_root: StateRoot,
