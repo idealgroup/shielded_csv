@@ -356,15 +356,12 @@ pub struct RootConsistencyResponse {
 
 impl RootConsistencyResponse {
     pub fn to_bytes(&self) -> Vec<u8> {
-        bincode::serde::encode_to_vec(self, bincode::config::standard())
-            .expect("response serialises")
+        crate::wire::encode(self)
     }
 
     /// Decode; `None` unless `bytes` is exactly one encoded response.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let (r, read): (Self, usize) =
-            bincode::serde::decode_from_slice(bytes, bincode::config::standard()).ok()?;
-        (read == bytes.len()).then_some(r)
+        crate::wire::decode_exact(bytes)
     }
 
     /// Verify the signed root is by `expected_validator`, and return its
@@ -374,22 +371,19 @@ impl RootConsistencyResponse {
     /// with `self.proof`. (The consistency proof itself is checked there,
     /// against the caller's own anchor.)
     pub fn verify_signature(&self, expected_validator: &XOnlyPublicKey) -> bool {
-        &self.signed_root.validator == expected_validator && self.signed_root.verify()
+        self.signed_root.checked_root(expected_validator).is_some()
     }
 }
 
 impl NonInclusionResponse {
     pub fn to_bytes(&self) -> Vec<u8> {
-        bincode::serde::encode_to_vec(self, bincode::config::standard())
-            .expect("response serialises")
+        crate::wire::encode(self)
     }
 
     /// Decode a response; `None` unless `bytes` is exactly one bincode-encoded
     /// response with no trailing data.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let (response, read): (Self, usize) =
-            bincode::serde::decode_from_slice(bytes, bincode::config::standard()).ok()?;
-        (read == bytes.len()).then_some(response)
+        crate::wire::decode_exact(bytes)
     }
 
     /// Verify this response proves `expected_nullifier` is absent from the
@@ -406,10 +400,10 @@ impl NonInclusionResponse {
         if &self.nullifier != expected_nullifier {
             return false;
         }
-        if &self.signed_root.validator != expected_validator || !self.signed_root.verify() {
+        let Some(state_root) = self.signed_root.checked_root(expected_validator) else {
             return false;
-        }
-        let Some(root) = self.signed_root.root.non_inclusion else {
+        };
+        let Some(root) = state_root.non_inclusion else {
             return false;
         };
         SmtAccumulator::verify_compiled_non_inclusion(&root, &key_of(&self.nullifier), &self.proof)
@@ -435,16 +429,13 @@ pub struct HistoricalNonInclusionResponse {
 
 impl HistoricalNonInclusionResponse {
     pub fn to_bytes(&self) -> Vec<u8> {
-        bincode::serde::encode_to_vec(self, bincode::config::standard())
-            .expect("response serialises")
+        crate::wire::encode(self)
     }
 
     /// Decode a response; `None` unless `bytes` is exactly one bincode-encoded
     /// response with no trailing data.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let (response, read): (Self, usize) =
-            bincode::serde::decode_from_slice(bytes, bincode::config::standard()).ok()?;
-        (read == bytes.len()).then_some(response)
+        crate::wire::decode_exact(bytes)
     }
 
     /// Verify against `expected_validator` (same pinning rules as
@@ -461,10 +452,10 @@ impl HistoricalNonInclusionResponse {
         if &self.nullifier != expected_nullifier || self.historical.height != expected_height {
             return false;
         }
-        if &self.signed_root.validator != expected_validator || !self.signed_root.verify() {
+        let Some(state_root) = self.signed_root.checked_root(expected_validator) else {
             return false;
-        }
-        let Some(history_root) = self.signed_root.root.smt_history else {
+        };
+        let Some(history_root) = state_root.smt_history else {
             return false;
         };
         self.historical.verify(&history_root, &self.nullifier)
@@ -492,16 +483,13 @@ pub struct RangeNonInclusionResponse {
 
 impl RangeNonInclusionResponse {
     pub fn to_bytes(&self) -> Vec<u8> {
-        bincode::serde::encode_to_vec(self, bincode::config::standard())
-            .expect("response serialises")
+        crate::wire::encode(self)
     }
 
     /// Decode a response; `None` unless `bytes` is exactly one bincode-encoded
     /// response with no trailing data.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let (response, read): (Self, usize) =
-            bincode::serde::decode_from_slice(bytes, bincode::config::standard()).ok()?;
-        (read == bytes.len()).then_some(response)
+        crate::wire::decode_exact(bytes)
     }
 
     /// Verify the range proves `expected_nullifier` absent across the whole
@@ -527,10 +515,10 @@ impl RangeNonInclusionResponse {
         {
             return false;
         }
-        if &self.signed_root.validator != expected_validator || !self.signed_root.verify() {
+        let Some(state_root) = self.signed_root.checked_root(expected_validator) else {
             return false;
-        }
-        let Some(history_root) = self.signed_root.root.smt_history else {
+        };
+        let Some(history_root) = state_root.smt_history else {
             return false;
         };
         self.range
@@ -560,16 +548,13 @@ pub struct InclusionResponse {
 
 impl InclusionResponse {
     pub fn to_bytes(&self) -> Vec<u8> {
-        bincode::serde::encode_to_vec(self, bincode::config::standard())
-            .expect("response serialises")
+        crate::wire::encode(self)
     }
 
     /// Decode a response; `None` unless `bytes` is exactly one bincode-encoded
     /// response with no trailing data.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let (response, read): (Self, usize) =
-            bincode::serde::decode_from_slice(bytes, bincode::config::standard()).ok()?;
-        (read == bytes.len()).then_some(response)
+        crate::wire::decode_exact(bytes)
     }
 
     /// Verify this response proves `expected_nullifier` is present in the
@@ -580,10 +565,10 @@ impl InclusionResponse {
         if &self.nullifier != expected_nullifier {
             return false;
         }
-        if &self.signed_root.validator != expected_validator || !self.signed_root.verify() {
+        let Some(state_root) = self.signed_root.checked_root(expected_validator) else {
             return false;
-        }
-        let Some(root) = self.signed_root.root.non_inclusion else {
+        };
+        let Some(root) = state_root.non_inclusion else {
             return false;
         };
         SmtAccumulator::verify_compiled_inclusion(&root, &self.nullifier, &self.proof)

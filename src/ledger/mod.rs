@@ -201,6 +201,14 @@ impl SignedRoot {
             )
             .is_ok()
     }
+
+    /// The attested [`StateRoot`], but only if this root is signed by *exactly*
+    /// `expected_validator` and the signature verifies — the validator-pinning
+    /// check every self-verifying response shares (a valid signature by any
+    /// other key proves nothing). `None` otherwise.
+    pub fn checked_root(&self, expected_validator: &XOnlyPublicKey) -> Option<StateRoot> {
+        (self.validator == *expected_validator && self.verify()).then_some(self.root)
+    }
 }
 
 /// Per-block ingestion summary.

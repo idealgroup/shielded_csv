@@ -281,16 +281,13 @@ pub struct ArchiveInclusionResponse {
 
 impl ArchiveInclusionResponse {
     pub fn to_bytes(&self) -> Vec<u8> {
-        bincode::serde::encode_to_vec(self, bincode::config::standard())
-            .expect("response serialises")
+        crate::wire::encode(self)
     }
 
     /// Decode a response; `None` unless `bytes` is exactly one bincode-encoded
     /// response with no trailing data.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let (response, read): (Self, usize) =
-            bincode::serde::decode_from_slice(bytes, bincode::config::standard()).ok()?;
-        (read == bytes.len()).then_some(response)
+        crate::wire::decode_exact(bytes)
     }
 
     /// Verify this response proves `expected_nullifier` is in the archived
@@ -301,10 +298,10 @@ impl ArchiveInclusionResponse {
         if &self.nullifier != expected_nullifier {
             return false;
         }
-        if &self.signed_root.validator != expected_validator || !self.signed_root.verify() {
+        let Some(state_root) = self.signed_root.checked_root(expected_validator) else {
             return false;
-        }
-        let Some(root) = self.signed_root.root.inclusion else {
+        };
+        let Some(root) = state_root.inclusion else {
             return false;
         };
         MmrAccumulator::verify_inclusion(&root, &self.nullifier, &self.proof)

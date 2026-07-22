@@ -49,4 +49,6 @@ pub mod transaction;
 
 pub mod vrpc;
 
+pub mod wire;
+
 pub mod wallet;
