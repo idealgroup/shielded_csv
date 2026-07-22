@@ -25,6 +25,7 @@
 //!
 //! Preconfirmations and fee-proof aggregation are future work.
 
+use std::collections::VecDeque;
 use std::io;
 use std::path::PathBuf;
 
@@ -36,6 +37,7 @@ use crate::ledger::{
     BlockOutcome, Cursor, Ledger, LedgerConfig, LedgerState, NonInclusionOnly, SharedLedger,
     WindowQueries, share,
 };
+use crate::poseidon::Digest;
 use crate::transaction::Transaction;
 
 pub mod server;
@@ -68,6 +70,9 @@ pub enum SubmitError {
     /// The attached uniqueness proof is invalid: not signed by the trusted
     /// validator, does not verify, or is for a different nullifier.
     InvalidUniquenessProof,
+    /// The uniqueness proof is against a root older than the consensus window
+    /// `B` — the client must refresh its anchor to a recent root and re-prove.
+    StaleUniquenessProof,
 }
 
 /// A publisher backed by the DA layer `D`, over any ledger shape carrying
@@ -83,6 +88,9 @@ pub struct Publisher<D: NullifierDa, S: LedgerState = NonInclusionOnly> {
     /// The publisher's view of the ledger (publisher = validator in the
     /// permissioned iteration) — possibly shared with co-located services.
     validator: SharedLedger<S>,
+    /// The SMT roots of the last `B` committed blocks (plus the current one):
+    /// a uniqueness proof is only fresh if it was made against one of these.
+    recent_smt_roots: VecDeque<Digest>,
 }
 
 impl<D: NullifierDa> Publisher<D, NonInclusionOnly> {
@@ -121,11 +129,26 @@ where
             config.max_bundle_size > 0,
             "bundles must hold at least one sigil"
         );
+        // Seed with the ledger's current SMT root so a proof against the
+        // present state is accepted before any block has been committed.
+        let initial_root = validator.lock().unwrap().root().non_inclusion;
         Self {
             config,
             da,
             queue: Vec::new(),
             validator,
+            recent_smt_roots: initial_root.into_iter().collect(),
+        }
+    }
+
+    /// Record a freshly committed block's SMT root, capping the ring at the
+    /// consensus window `B` (plus the current root).
+    fn record_root(&mut self, outcome: &BlockOutcome) {
+        if let Some(root) = outcome.root.non_inclusion {
+            self.recent_smt_roots.push_back(root);
+            while self.recent_smt_roots.len() > self.config.window_blocks as usize + 1 {
+                self.recent_smt_roots.pop_front();
+            }
         }
     }
 
@@ -158,11 +181,13 @@ where
     /// validator's signed root and (b) is for this sigil's own nullifier — so a
     /// proof for some other nullifier cannot be replayed here.
     ///
-    /// The publisher does **not** require the proof's root to match its own
-    /// tip: the vRPC may be a block or two ahead or behind. The proof attests
-    /// uniqueness as of the validator's signed root; [`Publisher::submit`]'s
-    /// own [`is_spent`](LedgerState::is_spent) check is the authoritative,
-    /// up-to-the-tip guard.
+    /// The proof's root must be *recent*: within the last `B` committed blocks
+    /// (the consensus window). A client whose anchor has aged past `B` cannot
+    /// transact until it refreshes to a newer root — the publisher can only
+    /// judge uniqueness over its window, so a proof older than that is
+    /// meaningless. [`Publisher::submit`]'s own
+    /// [`is_spent`](LedgerState::is_spent) check remains the authoritative,
+    /// up-to-the-tip guard against a double spend.
     pub fn verify_uniqueness(&self, tx: &Transaction) -> Result<(), SubmitError> {
         let Some(validator) = self.config.trusted_validator else {
             return Ok(());
@@ -174,6 +199,15 @@ where
         // minted for some other nullifier cannot be replayed here.
         if !proof.verify(&validator, &tx.sigil.nullifier()) {
             return Err(SubmitError::InvalidUniquenessProof);
+        }
+        // Freshness: the proof must be against a root within the window `B`.
+        let fresh = proof
+            .signed_root
+            .root
+            .non_inclusion
+            .is_some_and(|root| self.recent_smt_roots.contains(&root));
+        if !fresh {
+            return Err(SubmitError::StaleUniquenessProof);
         }
         Ok(())
     }
@@ -251,6 +285,7 @@ where
             .lock()
             .unwrap()
             .ingest_block(height, payloads);
+        self.record_root(&outcome);
         self.prune_queue();
         outcome
     }
@@ -269,6 +304,7 @@ where
             .lock()
             .unwrap()
             .commit_block(height, block_hash, payloads)?;
+        self.record_root(&outcome);
         self.prune_queue();
         Ok(outcome)
     }

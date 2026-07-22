@@ -132,7 +132,8 @@ fn submit_error_status(e: SubmitError) -> StatusCode {
     match e {
         SubmitError::InvalidSignature
         | SubmitError::MissingUniquenessProof
-        | SubmitError::InvalidUniquenessProof => StatusCode::BAD_REQUEST,
+        | SubmitError::InvalidUniquenessProof
+        | SubmitError::StaleUniquenessProof => StatusCode::BAD_REQUEST,
         SubmitError::Spent | SubmitError::AlreadyQueued => StatusCode::CONFLICT,
     }
 }
@@ -145,5 +146,8 @@ fn submit_error_message(e: SubmitError) -> &'static str {
         SubmitError::AlreadyQueued => "nullifier already waiting in the publisher queue",
         SubmitError::MissingUniquenessProof => "missing required vRPC uniqueness proof",
         SubmitError::InvalidUniquenessProof => "invalid vRPC uniqueness proof",
+        SubmitError::StaleUniquenessProof => {
+            "uniqueness proof is against a root older than the window; refresh the anchor"
+        }
     }
 }

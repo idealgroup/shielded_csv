@@ -12,6 +12,7 @@ use secp256k1::SecretKey;
 
 use shielded_csv::archive::Archive;
 use shielded_csv::claim::coin::Coin;
+use shielded_csv::claim::sigil::encode_bundle;
 use shielded_csv::da::memory::MemoryDa;
 use shielded_csv::da::{NullifierDa, NullifierScanner};
 use shielded_csv::ledger::ValidatorKey;
@@ -245,4 +246,61 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     })
     .unwrap();
     assert_eq!(bob.balance(), Value(3));
+}
+
+/// The publisher rejects a uniqueness proof whose root has aged past the
+/// consensus window B: the client must refresh its anchor to a recent root.
+#[tokio::test]
+async fn publisher_rejects_a_stale_uniqueness_proof() {
+    let da = MemoryDa::default();
+    let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
+    let vpub = validator.public();
+    // Consensus window B = 2 (both nodes; the vRPC additionally retains more).
+    let vrpc = Vrpc::new(
+        VrpcConfig {
+            window_blocks: 2,
+            retention_blocks: 8,
+        },
+        validator,
+    );
+    let mut publisher = Publisher::new(
+        da.clone(),
+        PublisherConfig {
+            max_bundle_size: 4,
+            window_blocks: 2,
+            trusted_validator: Some(vpub),
+        },
+    );
+
+    let mut rng: rand::rngs::StdRng = rand::make_rng();
+    let mut alice = Wallet::generate(&mut rng);
+    alice.mint(Value(10)).unwrap();
+
+    // A proof fetched against the CURRENT (empty) root.
+    let nullifier = alice.next_nullifier();
+    let (_coin, tx) = alice
+        .send(Wallet::generate(&mut rng).address(), Value(1))
+        .unwrap();
+    let tx = tx.with_uniqueness(vrpc.non_inclusion(nullifier));
+    // Fresh now: accepted.
+    assert_eq!(publisher.verify_uniqueness(&tx), Ok(()));
+
+    // Push B+1 = 3 nullifier-bearing blocks into the publisher, advancing its
+    // SMT root past the one the proof was made against.
+    for h in 1..=3u32 {
+        let mut w = Wallet::generate(&mut rng);
+        w.mint(Value(1)).unwrap();
+        let (_c, t) = w
+            .send(Wallet::generate(&mut rng).address(), Value(1))
+            .unwrap();
+        publisher
+            .commit_block(h, [0u8; 32], [encode_bundle(&[t.sigil])])
+            .unwrap();
+    }
+
+    // The old proof's root is now older than B: rejected as stale.
+    assert_eq!(
+        publisher.verify_uniqueness(&tx),
+        Err(SubmitError::StaleUniquenessProof),
+    );
 }
