@@ -144,6 +144,7 @@ fn main() -> anyhow::Result<()> {
             &publisher,
             vrpc.as_deref(),
             validator.as_deref(),
+            archive.as_deref(),
             &keyfile,
             &to,
             amount,
@@ -222,6 +223,7 @@ async fn send(
     publisher: &str,
     vrpc: Option<&str>,
     validator: Option<&str>,
+    archive: Option<&str>,
     keyfile: &Path,
     to: &str,
     amount: u64,
@@ -232,9 +234,11 @@ async fn send(
     let recipient = parse_address(to)?;
     let mut wallet = load_wallet(keyfile)?;
 
-    // With a vRPC configured, fetch the uniqueness proof for the upcoming
-    // nullifier *first*: its verified signed root anchors the new account
-    // state, so the sigil's commitment binds the root it was built against.
+    // With a vRPC configured, fetch the uniqueness (non-inclusion) proof for
+    // the upcoming nullifier *first* — its verified signed root is the one the
+    // new account state will anchor to — then advance the wallet's trusted
+    // anchor to it (verifying the append-only chain), so the sigil's
+    // commitment binds a root proven to succeed the one we already trusted.
     let (coin, tx) = match (vrpc, validator) {
         (Some(vrpc), Some(validator)) => {
             let validator = parse_validator(validator)?;
@@ -251,7 +255,14 @@ async fn send(
                 proof.window_blocks,
                 proof.tip_height.map_or("none".into(), |h| h.to_string()),
             );
-            wallet.anchor_ledger_state(proof.signed_root.root);
+            advance_anchor(
+                &mut wallet,
+                vrpc,
+                archive,
+                proof.signed_root.root,
+                proof.history_leaves,
+            )
+            .await?;
             let (coin, tx) = wallet
                 .send(recipient, Value(amount))
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -359,6 +370,63 @@ async fn receive(
     write_keyfile(keyfile, &wallet.to_keyfile())?;
     println!("received {amount}; balance is now {}", wallet.balance().0);
     Ok(())
+}
+
+/// Advance the wallet's trusted anchor to `new_root` (at `new_leaves`
+/// SMT-history leaves), verifying it is an append-only successor of the
+/// wallet's current anchor. On the first anchor (or an unchanged root) no
+/// proof is needed; otherwise a root-consistency proof is fetched — from the
+/// vRPC while the gap is within its retention `B'`, else from the archive
+/// (`--archive`), which retains everything. Persistence is the caller's.
+async fn advance_anchor(
+    wallet: &mut Wallet,
+    vrpc: &str,
+    archive: Option<&str>,
+    new_root: StateRoot,
+    new_leaves: u64,
+) -> anyhow::Result<()> {
+    let from = wallet.anchor_history_leaves();
+    // No prior anchor (trust-on-first-use) or no new blocks: nothing to chain.
+    if !wallet.is_anchored() || from >= new_leaves {
+        return wallet
+            .try_advance_anchor(new_root, new_leaves, None)
+            .map_err(|e| anyhow::anyhow!("{e}"));
+    }
+
+    // Fetch the consistency proof: vRPC first, then the archive if the vRPC
+    // has pruned the range.
+    let consistency = match VrpcClient::new(vrpc)
+        .root_consistency(from, new_leaves)
+        .await?
+    {
+        Some(response) => {
+            println!("  anchor: +{} blocks, chained via vRPC", new_leaves - from);
+            response
+        }
+        None => {
+            let archive = archive.context(
+                "the vRPC has pruned the range needed to update the wallet's anchor; \
+                 configure --archive for the full-history fallback",
+            )?;
+            let response = ArchiveClient::new(archive)
+                .root_consistency(from, new_leaves)
+                .await?
+                .context("the archive could not produce a consistency proof for the anchor")?;
+            println!(
+                "  anchor: +{} blocks, chained via archive (beyond vRPC retention)",
+                new_leaves - from
+            );
+            response
+        }
+    };
+    wallet
+        .try_advance_anchor(new_root, new_leaves, Some(&consistency.proof))
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "{e} — the server's root does not provably extend this wallet's last-trusted \
+                 root; refusing to publish"
+            )
+        })
 }
 
 /// Look up a *verified* inclusion proof for `nullifier`: the vRPC's window

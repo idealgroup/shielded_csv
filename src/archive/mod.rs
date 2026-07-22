@@ -29,7 +29,7 @@ use crate::ledger::{
     ValidatorKey, WindowQueries, accumulator::InclusionAccumulator,
 };
 use crate::poseidon::Digest;
-use crate::vrpc::HistoricalNonInclusionResponse;
+use crate::vrpc::{HistoricalNonInclusionResponse, RootConsistencyResponse};
 
 pub mod client;
 pub mod server;
@@ -126,6 +126,24 @@ impl Archive {
         })
     }
 
+    /// A root-consistency proof advancing a client's anchor from `from_leaves`
+    /// to `to_leaves` SMT-history leaves. Because the archive retains all
+    /// history, it serves this for *any* gap — the fallback when a vRPC has
+    /// pruned the range. `None` only if the range is empty/out of range.
+    pub fn root_consistency(
+        &self,
+        from_leaves: u64,
+        to_leaves: u64,
+    ) -> Option<RootConsistencyResponse> {
+        Some(RootConsistencyResponse {
+            proof: self
+                .ledger
+                .history_consistency_proof(from_leaves, to_leaves)?,
+            to_history_leaves: to_leaves,
+            signed_root: self.signed_root(),
+        })
+    }
+
     /// A complete, self-verifying inclusion response for `nullifier` against
     /// the full history, or `None` if it was never accepted.
     pub fn inclusion(&self, nullifier: Digest) -> Option<ArchiveInclusionResponse> {
@@ -147,6 +165,18 @@ pub trait ArchiveApi {
     /// the full history, or `None` if it was never accepted.
     fn inclusion(&self, nullifier: Digest) -> Option<ArchiveInclusionResponse>;
 
+    /// Historical non-inclusion over any past block (see
+    /// [`Archive::historical_non_inclusion`]).
+    fn historical_non_inclusion(
+        &self,
+        nullifier: Digest,
+        height: u32,
+    ) -> Option<HistoricalNonInclusionResponse>;
+
+    /// A root-consistency proof over any gap (see
+    /// [`Archive::root_consistency`]).
+    fn root_consistency(&self, from: u64, to: u64) -> Option<RootConsistencyResponse>;
+
     /// The current state root, signed by the validator.
     fn signed_root(&self) -> SignedRoot;
 
@@ -160,6 +190,18 @@ pub trait ArchiveApi {
 impl ArchiveApi for Archive {
     fn inclusion(&self, nullifier: Digest) -> Option<ArchiveInclusionResponse> {
         Archive::inclusion(self, nullifier)
+    }
+
+    fn historical_non_inclusion(
+        &self,
+        nullifier: Digest,
+        height: u32,
+    ) -> Option<HistoricalNonInclusionResponse> {
+        Archive::historical_non_inclusion(self, nullifier, height)
+    }
+
+    fn root_consistency(&self, from: u64, to: u64) -> Option<RootConsistencyResponse> {
+        Archive::root_consistency(self, from, to)
     }
 
     fn signed_root(&self) -> SignedRoot {

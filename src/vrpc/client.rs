@@ -11,7 +11,10 @@ use secp256k1::XOnlyPublicKey;
 
 use crate::ledger::SignedRoot;
 use crate::poseidon::Digest;
-use crate::vrpc::{HistoricalNonInclusionResponse, InclusionResponse, NonInclusionResponse};
+use crate::vrpc::{
+    HistoricalNonInclusionResponse, InclusionResponse, NonInclusionResponse,
+    RootConsistencyResponse,
+};
 
 /// Overall deadline for a vRPC request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -131,6 +134,27 @@ impl VrpcClient {
             .await
         {
             Ok(bytes) => InclusionResponse::from_bytes(&bytes)
+                .map(Some)
+                .ok_or(ClientError::Malformed),
+            Err(ClientError::Status(404)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Fetch a root-consistency proof advancing the client's anchor from
+    /// `from_leaves` to `to_leaves` SMT-history leaves
+    /// (`GET /consistency/{from}/{to}`). `Ok(None)` if the range is out of the
+    /// vRPC's retention (HTTP 404) — the caller falls back to an archive.
+    pub async fn root_consistency(
+        &self,
+        from_leaves: u64,
+        to_leaves: u64,
+    ) -> Result<Option<RootConsistencyResponse>, ClientError> {
+        match self
+            .get_bytes(&format!("consistency/{from_leaves}/{to_leaves}"))
+            .await
+        {
+            Ok(bytes) => RootConsistencyResponse::from_bytes(&bytes)
                 .map(Some)
                 .ok_or(ClientError::Malformed),
             Err(ClientError::Status(404)) => Ok(None),
@@ -265,6 +289,67 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn root_consistency_round_trips_and_advances_a_wallet_anchor() {
+        use crate::wallet::Wallet;
+
+        // A vRPC at 3 nullifier-bearing blocks, and a wallet anchored to the
+        // root as of block 1.
+        let validator = ValidatorKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap());
+        let vpub = validator.public();
+        let mut vrpc = Vrpc::new(
+            VrpcConfig {
+                window_blocks: 2,
+                retention_blocks: 8,
+            },
+            validator,
+        );
+        vrpc.ingest_block(1, [encode_bundle(&[sigil(1)])]);
+        let root1 = vrpc.non_inclusion(sigil(99).nullifier());
+        let (root_at_1, leaves_at_1) = (root1.signed_root.root, root1.history_leaves);
+        vrpc.ingest_block(2, [encode_bundle(&[sigil(2)])]);
+        vrpc.ingest_block(3, [encode_bundle(&[sigil(3)])]);
+        let root3 = vrpc.non_inclusion(sigil(99).nullifier());
+        let (root_at_3, leaves_at_3) = (root3.signed_root.root, root3.history_leaves);
+
+        let mut rng: rand::rngs::StdRng = rand::make_rng();
+        let mut wallet = Wallet::generate(&mut rng);
+        wallet
+            .try_advance_anchor(root_at_1, leaves_at_1, None)
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared = Arc::new(Mutex::new(vrpc));
+        tokio::spawn(async move {
+            axum::serve(listener, server::router(shared)).await.unwrap();
+        });
+        let client = VrpcClient::new(format!("http://{addr}"));
+
+        // Fetch the consistency proof over HTTP and advance the wallet's anchor
+        // to the block-3 root — a genuine append-only successor.
+        let consistency = client
+            .root_consistency(leaves_at_1, leaves_at_3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(consistency.verify_signature(&vpub));
+        wallet
+            .try_advance_anchor(root_at_3, leaves_at_3, Some(&consistency.proof))
+            .unwrap();
+        assert_eq!(wallet.anchor_history_leaves(), leaves_at_3);
+
+        // A forged target root the proof does not attest is refused.
+        let mut forged = root_at_3;
+        forged.smt_history = Some([9u8; 32]);
+        assert!(
+            wallet
+                .clone()
+                .try_advance_anchor(forged, leaves_at_3, Some(&consistency.proof))
+                .is_err()
         );
     }
 }

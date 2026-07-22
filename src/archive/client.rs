@@ -10,6 +10,7 @@ use crate::archive::ArchiveInclusionResponse;
 use crate::ledger::SignedRoot;
 use crate::poseidon::Digest;
 use crate::vrpc::client::ClientError;
+use crate::vrpc::{HistoricalNonInclusionResponse, RootConsistencyResponse};
 
 /// Overall deadline for an archive request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -63,6 +64,47 @@ impl ArchiveClient {
             .await
         {
             Ok(bytes) => ArchiveInclusionResponse::from_bytes(&bytes)
+                .map(Some)
+                .ok_or(ClientError::Malformed),
+            Err(ClientError::Status(404)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Fetch a historical non-inclusion proof over any past block
+    /// (`GET /non-inclusion/{hex}/{height}`). `Ok(None)` if that height bears
+    /// no nullifiers (HTTP 404).
+    pub async fn historical_non_inclusion(
+        &self,
+        nullifier: &Digest,
+        height: u32,
+    ) -> Result<Option<HistoricalNonInclusionResponse>, ClientError> {
+        match self
+            .get_bytes(&format!(
+                "non-inclusion/{}/{height}",
+                hex::encode(nullifier)
+            ))
+            .await
+        {
+            Ok(bytes) => HistoricalNonInclusionResponse::from_bytes(&bytes)
+                .map(Some)
+                .ok_or(ClientError::Malformed),
+            Err(ClientError::Status(404)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Fetch a root-consistency proof over any gap (`GET /consistency/{from}/{to}`).
+    pub async fn root_consistency(
+        &self,
+        from_leaves: u64,
+        to_leaves: u64,
+    ) -> Result<Option<RootConsistencyResponse>, ClientError> {
+        match self
+            .get_bytes(&format!("consistency/{from_leaves}/{to_leaves}"))
+            .await
+        {
+            Ok(bytes) => RootConsistencyResponse::from_bytes(&bytes)
                 .map(Some)
                 .ok_or(ClientError::Malformed),
             Err(ClientError::Status(404)) => Ok(None),

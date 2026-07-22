@@ -44,6 +44,11 @@ pub fn router<A: ArchiveApi + Send + 'static>(archive: Arc<Mutex<A>>) -> Router 
         .route("/status", get(status::<A>))
         .route("/root", get(root::<A>))
         .route("/inclusion/{nullifier}", get(inclusion::<A>))
+        .route(
+            "/non-inclusion/{nullifier}/{height}",
+            get(historical_non_inclusion::<A>),
+        )
+        .route("/consistency/{from}/{to}", get(consistency::<A>))
         .with_state(archive)
 }
 
@@ -103,6 +108,44 @@ async fn inclusion<A: ArchiveApi + Send + 'static>(
             "nullifier is not in the archived history",
         )
             .into_response(),
+    }
+}
+
+async fn historical_non_inclusion<A: ArchiveApi + Send + 'static>(
+    State(archive): State<Arc<Mutex<A>>>,
+    Path((nullifier, height)): Path<(String, u32)>,
+) -> impl IntoResponse {
+    let nullifier = match parse_nullifier(&nullifier) {
+        Some(n) => n,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "nullifier must be 64 hex chars (32 bytes)",
+            )
+                .into_response();
+        }
+    };
+    match archive
+        .lock()
+        .await
+        .historical_non_inclusion(nullifier, height)
+    {
+        Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            "no nullifier-bearing block at that height",
+        )
+            .into_response(),
+    }
+}
+
+async fn consistency<A: ArchiveApi + Send + 'static>(
+    State(archive): State<Arc<Mutex<A>>>,
+    Path((from, to)): Path<(u64, u64)>,
+) -> impl IntoResponse {
+    match archive.lock().await.root_consistency(from, to) {
+        Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
+        None => (StatusCode::NOT_FOUND, "consistency range is empty").into_response(),
     }
 }
 

@@ -35,6 +35,7 @@ use secp256k1::XOnlyPublicKey;
 use serde::{Deserialize, Serialize};
 
 use crate::archive::{ArchiveApi, ArchiveInclusionResponse};
+use crate::ledger::mmr::MmrConsistencyProof;
 use crate::ledger::smt::{
     CompiledInclusionProof, CompiledNonInclusionProof, SmtAccumulator, key_of,
 };
@@ -191,8 +192,29 @@ where
             proof: ledger.compiled_non_inclusion_proof(&nullifier),
             signed_root: self.validator.sign(ledger.root()),
             window_blocks: self.config.window_blocks,
+            history_leaves: ledger.history_leaf_count(),
             tip_height: ledger.last_height(),
         }
+    }
+
+    /// A consistency proof that the current signed root extends the client's
+    /// anchor at `from_leaves` SMT-history leaves — how a client refreshes its
+    /// trusted root (see [`crate::wallet::Wallet::try_advance_anchor`]). `None`
+    /// if `from_leaves` is not strictly in the past, or its history has been
+    /// pruned beyond this vRPC's retention (the client must fall back to an
+    /// archive). Pins the target to `to_leaves` so a concurrently advancing
+    /// ledger cannot race the check.
+    pub fn root_consistency(
+        &self,
+        from_leaves: u64,
+        to_leaves: u64,
+    ) -> Option<RootConsistencyResponse> {
+        let ledger = self.ledger.lock().unwrap();
+        Some(RootConsistencyResponse {
+            proof: ledger.history_consistency_proof(from_leaves, to_leaves)?,
+            to_history_leaves: to_leaves,
+            signed_root: self.validator.sign(ledger.root()),
+        })
     }
 
     /// A complete, self-verifying *historical* non-inclusion response:
@@ -239,6 +261,18 @@ impl ArchiveApi for FullVrpc {
         })
     }
 
+    fn historical_non_inclusion(
+        &self,
+        nullifier: Digest,
+        height: u32,
+    ) -> Option<HistoricalNonInclusionResponse> {
+        FullVrpc::historical_non_inclusion(self, nullifier, height)
+    }
+
+    fn root_consistency(&self, from: u64, to: u64) -> Option<RootConsistencyResponse> {
+        FullVrpc::root_consistency(self, from, to)
+    }
+
     fn signed_root(&self) -> SignedRoot {
         FullVrpc::signed_root(self)
     }
@@ -266,8 +300,48 @@ pub struct NonInclusionResponse {
     pub signed_root: SignedRoot,
     /// The consensus uniqueness window `B`.
     pub window_blocks: u32,
+    /// The SMT-history leaf count at `signed_root` — the target a client
+    /// requests a root-consistency proof up to when advancing its anchor.
+    pub history_leaves: u64,
     /// The vRPC's last ingested DA height (freshness), or `None`.
     pub tip_height: Option<u32>,
+}
+
+/// A [`RootConsistencyResponse`]'s verify result plus the trusted root it
+/// establishes — the append-only successor a client can advance its anchor to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootConsistencyResponse {
+    /// The proof that `signed_root` extends the client's anchor.
+    pub proof: MmrConsistencyProof,
+    /// The SMT-history leaf count at `signed_root` (the client's new anchor
+    /// count on success).
+    pub to_history_leaves: u64,
+    /// The validator-signed root the proof advances to.
+    pub signed_root: SignedRoot,
+}
+
+impl RootConsistencyResponse {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        bincode::serde::encode_to_vec(self, bincode::config::standard())
+            .expect("response serialises")
+    }
+
+    /// Decode; `None` unless `bytes` is exactly one encoded response.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (r, read): (Self, usize) =
+            bincode::serde::decode_from_slice(bytes, bincode::config::standard()).ok()?;
+        (read == bytes.len()).then_some(r)
+    }
+
+    /// Verify the signed root is by `expected_validator`, and return its
+    /// [`StateRoot`](crate::ledger::StateRoot) and history-leaf count so the
+    /// caller can pass them to
+    /// [`Wallet::try_advance_anchor`](crate::wallet::Wallet::try_advance_anchor)
+    /// with `self.proof`. (The consistency proof itself is checked there,
+    /// against the caller's own anchor.)
+    pub fn verify_signature(&self, expected_validator: &XOnlyPublicKey) -> bool {
+        &self.signed_root.validator == expected_validator && self.signed_root.verify()
+    }
 }
 
 impl NonInclusionResponse {

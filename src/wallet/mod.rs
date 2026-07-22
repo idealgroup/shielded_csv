@@ -151,6 +151,14 @@ impl Wallet {
         self.anchor_history_leaves
     }
 
+    /// Whether the wallet has anchored to a root with real history yet — i.e.
+    /// the next root it accepts must chain from it (vs. trust-on-first-use).
+    /// An anchor at zero SMT-history leaves (the empty ledger) is not yet a
+    /// chainable point — there is no history to extend from.
+    pub fn is_anchored(&self) -> bool {
+        self.anchor_history_leaves > 0
+    }
+
     /// Set the anchor root directly, without a consistency check (the caller
     /// vouches for it). Trust-on-first-use / pre-consistency path; prefer
     /// [`Self::try_advance_anchor`] once a consistency proof is available.
@@ -163,9 +171,9 @@ impl Wallet {
     /// append-only successor of the current anchor — so an untrusted server
     /// cannot feed the wallet a stale or forged root.
     ///
-    /// - First anchor (no prior `smt_history`): trust-on-first-use, accepted
-    ///   on the caller's signature check alone.
-    /// - Same root: a no-op success (no new blocks since).
+    /// - First anchor ([`Self::is_anchored`] is `false`): trust-on-first-use,
+    ///   accepted on the caller's signature check alone.
+    /// - Same `smt_history` root: a no-op success (no new blocks since).
     /// - Otherwise: `consistency` must prove `new_root.smt_history` extends the
     ///   anchor's `smt_history` (see [`MmrAccumulator::verify_consistency`]).
     ///
@@ -177,17 +185,21 @@ impl Wallet {
         new_history_leaves: u64,
         consistency: Option<&MmrConsistencyProof>,
     ) -> Result<(), WalletError> {
-        match (self.state.ledger_state.smt_history, new_root.smt_history) {
-            (None, _) => {} // trust-on-first-use
-            (Some(_), None) => return Err(WalletError::UnchainableRoot),
-            (Some(prev), Some(new)) if prev != new => {
-                let ok = consistency
-                    .is_some_and(|proof| MmrAccumulator::verify_consistency(&new, &prev, proof));
-                if !ok {
-                    return Err(WalletError::UnchainableRoot);
+        if self.is_anchored() {
+            match (self.state.ledger_state.smt_history, new_root.smt_history) {
+                (Some(prev), Some(new)) if prev != new => {
+                    let ok = consistency.is_some_and(|proof| {
+                        MmrAccumulator::verify_consistency(&new, &prev, proof)
+                    });
+                    if !ok {
+                        return Err(WalletError::UnchainableRoot);
+                    }
                 }
+                (Some(_), Some(_)) => {} // unchanged root
+                // Anchored means the prior root had `smt_history`; a new root
+                // that dropped it cannot be chained.
+                _ => return Err(WalletError::UnchainableRoot),
             }
-            (Some(_), Some(_)) => {} // unchanged root
         }
         self.state.ledger_state = new_root;
         self.anchor_history_leaves = new_history_leaves;

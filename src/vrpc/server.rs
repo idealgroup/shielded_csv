@@ -58,6 +58,7 @@ where
             get(historical_non_inclusion::<S>),
         )
         .route("/inclusion/{nullifier}", get(inclusion::<S>))
+        .route("/consistency/{from}/{to}", get(consistency::<S>))
         .with_state(vrpc)
 }
 
@@ -179,6 +180,24 @@ where
         None => (
             StatusCode::NOT_FOUND,
             "nullifier is not in the retained window",
+        )
+            .into_response(),
+    }
+}
+
+async fn consistency<S>(
+    State(vrpc): State<Arc<Mutex<VrpcService<S>>>>,
+    Path((from, to)): Path<(u64, u64)>,
+) -> impl IntoResponse
+where
+    S: LedgerState + Send + 'static,
+    Ledger<S>: WindowQueries,
+{
+    match vrpc.lock().await.root_consistency(from, to) {
+        Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            "consistency range is empty or pruned beyond retention (try an archive)",
         )
             .into_response(),
     }
