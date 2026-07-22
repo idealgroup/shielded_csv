@@ -493,24 +493,32 @@ impl RangeNonInclusionResponse {
     }
 
     /// Verify the range proves `expected_nullifier` absent across the whole
-    /// span from `expected_anchor_leaves` to the tip, against a root signed by
-    /// *exactly* `expected_validator`. In order: the response answers the
-    /// nullifier *and* the anchor the caller asked about (a server must not
-    /// silently shrink the range by moving the anchor forward); the response's
-    /// tiling window matches the caller's own known `window_blocks` (an
-    /// untrusted server cannot weaken coverage by claiming a smaller `B`); the
-    /// current root is signed and carries an SMT-history commitment; and the
-    /// tiles cover the range against it. Freshness of the tip (that the range
-    /// reaches a *recent* root) is the caller's separate check.
+    /// span the caller asked about, against a root signed by *exactly*
+    /// `expected_validator`. In order: the response answers the nullifier, the
+    /// **anchor** (`expected_anchor_leaves`) *and* the **tip**
+    /// (`expected_tip_leaves`) requested — a server must not silently shrink the
+    /// range at either end (moving the anchor forward, or stopping at an older
+    /// tip where the nullifier happened to still be absent); the response's
+    /// tiling window matches the caller's own known `window_blocks` (see the
+    /// soundness precondition on [`RangeNonInclusion::verify`]); the current
+    /// root is signed and carries an SMT-history commitment; and the tiles cover
+    /// the range against it.
+    ///
+    /// `expected_tip_leaves` is the leaf count the caller believes is current
+    /// (it requested the range up to it); binding it here is what makes the
+    /// proof mean "absent up to *now*" rather than "up to some root the server
+    /// chose".
     pub fn verify(
         &self,
         expected_validator: &XOnlyPublicKey,
         expected_nullifier: &Digest,
         expected_anchor_leaves: u64,
+        expected_tip_leaves: u64,
         window_blocks: u32,
     ) -> bool {
         if &self.nullifier != expected_nullifier
             || self.range.anchor_leaves != expected_anchor_leaves
+            || self.range.tip_leaves != expected_tip_leaves
             || self.window_blocks != window_blocks
         {
             return false;
@@ -678,21 +686,23 @@ mod tests {
         // wire round-trip, for the caller's own known window B = 2.
         let response = vrpc.range_non_inclusion(fresh, 1, leaves).unwrap();
         let wire = RangeNonInclusionResponse::from_bytes(&response.to_bytes()).unwrap();
-        assert!(wire.verify(&validator, &fresh, 1, 2));
+        assert!(wire.verify(&validator, &fresh, 1, leaves, 2));
 
         // It is bound to every term the caller asked about: the nullifier, the
         // anchor (a server must not shrink the range by moving it forward), the
-        // window B, and the validator.
-        assert!(!wire.verify(&validator, &sigil(98).nullifier(), 1, 2));
-        assert!(!wire.verify(&validator, &fresh, 2, 2));
-        assert!(!wire.verify(&validator, &fresh, 1, 3));
+        // tip (nor shrink it by stopping at an older tip), the window B, and the
+        // validator.
+        assert!(!wire.verify(&validator, &sigil(98).nullifier(), 1, leaves, 2));
+        assert!(!wire.verify(&validator, &fresh, 2, leaves, 2));
+        assert!(!wire.verify(&validator, &fresh, 1, leaves - 1, 2));
+        assert!(!wire.verify(&validator, &fresh, 1, leaves, 3));
         let other = ValidatorKey::new(SecretKey::from_slice(&[8u8; 32]).unwrap()).public();
-        assert!(!wire.verify(&other, &fresh, 1, 2));
+        assert!(!wire.verify(&other, &fresh, 1, leaves, 2));
 
         // A nullifier spent within the range does not get a valid range proof.
         let spent = sigil(3).nullifier();
         let spent_range = vrpc.range_non_inclusion(spent, 1, leaves).unwrap();
-        assert!(!spent_range.verify(&validator, &spent, 1, 2));
+        assert!(!spent_range.verify(&validator, &spent, 1, leaves, 2));
     }
 
     #[test]
@@ -722,7 +732,7 @@ mod tests {
         assert!(vrpc.range_non_inclusion(fresh, 1, leaves).is_none());
         // …but the archive tiles the whole gap, and it self-verifies.
         let response = archive.range_non_inclusion(fresh, 1, leaves).unwrap();
-        assert!(response.verify(&vpub, &fresh, 1, 2));
+        assert!(response.verify(&vpub, &fresh, 1, leaves, 2));
     }
 
     #[test]

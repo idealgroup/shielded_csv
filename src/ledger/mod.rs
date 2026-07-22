@@ -74,7 +74,12 @@ pub struct LedgerConfig {
 
 impl LedgerConfig {
     /// A consensus-only config: retain exactly the window.
+    ///
+    /// # Panics
+    /// If `window_blocks == 0` (a degenerate window; the SMT/expiry and range
+    /// arithmetic assume `B >= 1`).
     pub const fn new(window_blocks: u32) -> Self {
+        assert!(window_blocks >= 1, "consensus window B must be >= 1");
         Self {
             window_blocks,
             retention_blocks: window_blocks,
@@ -83,7 +88,11 @@ impl LedgerConfig {
 
     /// Retain `retention_blocks` (clamped to at least the window) of history
     /// beyond consensus, for serving historical non-inclusion proofs.
+    ///
+    /// # Panics
+    /// If `window_blocks == 0` (see [`LedgerConfig::new`]).
     pub fn with_retention(window_blocks: u32, retention_blocks: u32) -> Self {
+        assert!(window_blocks >= 1, "consensus window B must be >= 1");
         Self {
             window_blocks,
             retention_blocks: retention_blocks.max(window_blocks),
@@ -757,6 +766,14 @@ impl HistoricalNonInclusion {
 /// [`RangeNonInclusion::verify`]). This is the unbounded-`Vec` (demo) form of
 /// the spec's range proof; the eventual PCD folds the tiles into one
 /// fixed-size recursive proof — see the repo `CLAUDE.md`.
+///
+/// # Coordinates
+///
+/// SMT-history **leaf counts** (`anchor_leaves`, `tip_leaves`,
+/// [`WindowQueries::history_leaf_count`]) are 1-based; a window snapshot's
+/// **ordinal** ([`HistoricalNonInclusion::ordinal`]) is its 0-based leaf index.
+/// The two differ by one: `ordinal = leaves − 1`. Ranges are requested in leaf
+/// counts and checked in ordinals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RangeNonInclusion {
     /// SMT-history leaf count at the account's anchor. The anchor ordinal is
@@ -778,8 +795,15 @@ impl RangeNonInclusion {
     /// consecutive tiles advance by at most `B` (overlap — no block skipped);
     /// and the last tile's window reaches the tip.
     ///
-    /// The caller passes its *own* known `window_blocks`, so an untrusted server
-    /// cannot weaken coverage by claiming a smaller window.
+    /// # Precondition (soundness)
+    ///
+    /// `window_blocks` **must be the true consensus `B`**. A snapshot's SMT root
+    /// does not reveal how many blocks it aggregated, so `verify` trusts the
+    /// caller for that width: passing a `B` *larger* than consensus accepts a
+    /// gapped range (tiles spaced by the larger `B` while each covers only the
+    /// true, smaller window — leaving uncovered blocks). Callers must hardcode
+    /// the genuine consensus `B`, never a server-advertised one. A `B` *smaller*
+    /// than consensus only over-rejects honest ranges (a liveness cost).
     pub fn verify(&self, history_root: &Digest, nullifier: &Digest, window_blocks: u32) -> bool {
         if self.anchor_leaves == 0 || self.anchor_leaves > self.tip_leaves || self.tiles.is_empty()
         {
@@ -794,16 +818,20 @@ impl RangeNonInclusion {
                 return false;
             }
             let o = tile.ordinal;
+            // `anchor`, `tip`, and every `ordinal` are attacker-controlled wire
+            // fields; `saturating_add` keeps the bounds honest without
+            // overflowing on adversarial values (which would panic under
+            // overflow-checks and merely wrap otherwise).
             match prev {
                 // First tile must cover the anchor: anchor ∈ [o-B+1, o].
                 None => {
-                    if o < anchor || o >= anchor + b {
+                    if o < anchor || o >= anchor.saturating_add(b) {
                         return false;
                     }
                 }
                 // Strictly forward, and no gap (advance by at most B).
                 Some(p) => {
-                    if o <= p || o > p + b {
+                    if o <= p || o > p.saturating_add(b) {
                         return false;
                     }
                 }
@@ -910,6 +938,10 @@ fn prove_historical_at_idx(
         snapshot.batch_append(nullifiers.iter().copied());
     }
     let smt_root = snapshot.get_root();
+    // Sanity in debug; fails *closed* in release: if a rebuild bug made
+    // `smt_root` disagree with the recorded leaf, `history_leaf(height, smt_root)`
+    // simply won't be the leaf committed at `ordinal`, so the resulting tile is
+    // unverifiable (a liveness failure) rather than a false accept.
     debug_assert_eq!(
         history.retrieve(&ordinal),
         Some(history_leaf(*height, &smt_root)),
@@ -1336,6 +1368,117 @@ mod tests {
         // …but the archive still tiles the whole gap.
         let range = archive.range_non_inclusion(&fresh, 1, leaves).unwrap();
         assert!(range.verify(&archive.root().smt_history.unwrap(), &fresh, 2));
+    }
+
+    #[test]
+    fn range_non_inclusion_with_unit_window_needs_one_tile_per_block() {
+        // B = 1: every tile covers exactly one ordinal, so the range must carry
+        // one tile per block and coverage is the tightest (advance by exactly 1).
+        let mut node = archival_node(1);
+        for i in 1..=5u128 {
+            node.ingest_block(i as u32, [bundle(&[i])]);
+        }
+        let history_root = node.root().smt_history.unwrap();
+        let leaves = node.history_leaf_count(); // 5
+        let fresh = sigil(99).nullifier();
+
+        let range = node.range_non_inclusion(&fresh, 1, leaves).unwrap();
+        assert_eq!(range.tiles.len(), 5, "B=1 tiles one per block");
+        assert!(range.verify(&history_root, &fresh, 1));
+        // Removing any single tile opens a one-block gap the coverage rejects.
+        let mut gapped = range.clone();
+        gapped.tiles.remove(2);
+        assert!(!gapped.verify(&history_root, &fresh, 1));
+    }
+
+    #[test]
+    fn range_non_inclusion_covers_a_single_ordinal_range() {
+        // anchor == tip (from_leaves == to_leaves): a one-ordinal span is a
+        // single tile and still verifies.
+        let mut node = archival_node(2);
+        for i in 1..=4u128 {
+            node.ingest_block(i as u32, [bundle(&[i])]);
+        }
+        let history_root = node.root().smt_history.unwrap();
+        let leaves = node.history_leaf_count(); // 4
+        let fresh = sigil(99).nullifier();
+
+        let range = node.range_non_inclusion(&fresh, leaves, leaves).unwrap();
+        assert_eq!(range.tiles.len(), 1);
+        assert_eq!(range.anchor_leaves, range.tip_leaves);
+        assert!(range.verify(&history_root, &fresh, 2));
+    }
+
+    #[test]
+    fn range_non_inclusion_verify_rejects_malformed_shapes() {
+        // The early-return guards need no real tiles/root to exercise.
+        let root = [0u8; 32];
+        let n = sigil(1).nullifier();
+        let tile = || RangeNonInclusion {
+            anchor_leaves: 1,
+            tip_leaves: 2,
+            tiles: Vec::new(),
+        };
+        // Empty tiles.
+        assert!(!tile().verify(&root, &n, 2));
+        // Anchor at zero leaves (unanchored — no chainable history).
+        assert!(
+            !RangeNonInclusion {
+                anchor_leaves: 0,
+                tip_leaves: 2,
+                tiles: Vec::new(),
+            }
+            .verify(&root, &n, 2)
+        );
+        // Anchor after the tip.
+        assert!(
+            !RangeNonInclusion {
+                anchor_leaves: 5,
+                tip_leaves: 2,
+                tiles: Vec::new(),
+            }
+            .verify(&root, &n, 2)
+        );
+    }
+
+    #[test]
+    fn range_non_inclusion_verify_trusts_the_callers_window() {
+        // Tiles built for B=2. A caller passing a *larger* B still accepts them
+        // (the looseness the response layer must guard against by binding B);
+        // a *smaller* B rejects them (the 2-spaced tiles now look gapped). This
+        // is why the range's soundness rests on the true consensus B.
+        let mut node = archival_node(2);
+        for i in 1..=6u128 {
+            node.ingest_block(i as u32, [bundle(&[i])]);
+        }
+        let history_root = node.root().smt_history.unwrap();
+        let leaves = node.history_leaf_count();
+        let fresh = sigil(99).nullifier();
+        let range = node.range_non_inclusion(&fresh, 1, leaves).unwrap();
+
+        assert!(range.verify(&history_root, &fresh, 2)); // true B
+        assert!(range.verify(&history_root, &fresh, 3)); // larger B over-accepts
+        assert!(!range.verify(&history_root, &fresh, 1)); // smaller B sees gaps
+    }
+
+    #[test]
+    fn range_non_inclusion_verify_does_not_panic_on_saturating_inputs() {
+        // A decoded proof with adversarial u64::MAX leaf/ordinal fields must be
+        // rejected, not panic (overflow-checks are on under `cargo test`).
+        let mut node = archival_node(2);
+        for i in 1..=4u128 {
+            node.ingest_block(i as u32, [bundle(&[i])]);
+        }
+        let history_root = node.root().smt_history.unwrap();
+        let leaves = node.history_leaf_count();
+        let fresh = sigil(99).nullifier();
+        let mut range = node.range_non_inclusion(&fresh, 1, leaves).unwrap();
+
+        // Blow up every wire field the coverage arithmetic touches.
+        range.anchor_leaves = u64::MAX;
+        range.tip_leaves = u64::MAX;
+        range.tiles[0].ordinal = u64::MAX;
+        assert!(!range.verify(&history_root, &fresh, 2));
     }
 
     #[test]

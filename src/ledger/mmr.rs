@@ -308,7 +308,7 @@ impl Accumulator for MmrAccumulator {
         if self.mmr_size == 0 {
             return ZERO_DIGEST;
         }
-        self.mmr().get_root().expect("non-empty in-memory MMR")
+        self.mmr().get_root().expect("non-empty MMR")
     }
 }
 
@@ -335,10 +335,12 @@ impl InclusionAccumulator for MmrAccumulator {
     }
 }
 
-/// An append-only *consistency* proof between two states of this MMR: that
-/// the root at `prev_leaves` leaves is a genuine ancestor of the current
-/// root, extended by exactly `incremental` leaves. Plain data (serialises for
-/// the wire) verified standalone with [`MmrAccumulator::verify_consistency`].
+/// An append-only *consistency* proof between two states of this MMR: that a
+/// prior root is a genuine ancestor of the current root, extended by exactly
+/// the appended `incremental` leaves. The prior size is implicit (recovered
+/// from the peaks + `incremental`), so there is no `prev_leaves` field. Plain
+/// data (serialises for the wire) verified standalone with
+/// [`MmrAccumulator::verify_consistency`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MmrConsistencyProof {
     /// MMR size the proof was generated against (the current size).
@@ -395,6 +397,14 @@ impl MmrAccumulator {
         leaf_index: u64,
         proof: &MmrInclusionProof,
     ) -> bool {
+        // `leaf_index` is an attacker-controlled wire field; `leaf_index_to_pos`
+        // computes ~`2 * leaf_index`, which overflows near `u64::MAX` (a panic
+        // under overflow-checks). A genuine leaf index is astronomically below
+        // this bound, and a wrong-but-in-bounds index still fails the position/
+        // root check below.
+        if leaf_index >= u64::MAX / 2 {
+            return false;
+        }
         proof.pos == leaf_index_to_pos(leaf_index)
             && <Self as InclusionAccumulator>::verify_inclusion(root, item, proof)
     }
@@ -458,6 +468,22 @@ mod tests {
             &prev_root,
             &proof
         ));
+        // ...and a tampered `incremental` body (a wrong appended leaf value, or
+        // an extra element) breaks the extension.
+        let mut wrong_leaf = proof.clone();
+        wrong_leaf.incremental[0] = item(123);
+        assert!(!MmrAccumulator::verify_consistency(
+            &new_root,
+            &prev_root,
+            &wrong_leaf
+        ));
+        let mut extra_leaf = proof.clone();
+        extra_leaf.incremental.push(item(200));
+        assert!(!MmrAccumulator::verify_consistency(
+            &new_root,
+            &prev_root,
+            &extra_leaf
+        ));
 
         // An unchanged root is trivially consistent (no blocks since).
         let same = acc.consistency_proof_between(7, 7);
@@ -503,6 +529,44 @@ mod tests {
     }
 
     #[test]
+    fn verify_inclusion_at_binds_the_leaf_index() {
+        let mut acc = MmrAccumulator::new();
+        acc.batch_append((0..7).map(item));
+        let root = acc.get_root();
+
+        let proof = acc.get_inclusion_proof(&2).unwrap();
+        // The right tree, right item, right index verifies…
+        assert!(MmrAccumulator::verify_inclusion_at(
+            &root,
+            &item(2),
+            2,
+            &proof
+        ));
+        // …but the same proof must not pass for a *different* claimed index
+        // (this is what a range's coverage math relies on).
+        assert!(!MmrAccumulator::verify_inclusion_at(
+            &root,
+            &item(2),
+            3,
+            &proof
+        ));
+        assert!(!MmrAccumulator::verify_inclusion_at(
+            &root,
+            &item(2),
+            0,
+            &proof
+        ));
+        // An adversarial huge index is rejected, not a panic (the position map
+        // would overflow near u64::MAX under overflow-checks).
+        assert!(!MmrAccumulator::verify_inclusion_at(
+            &root,
+            &item(2),
+            u64::MAX,
+            &proof
+        ));
+    }
+
+    #[test]
     fn tampered_proofs_are_rejected() {
         let mut acc = MmrAccumulator::new();
         acc.batch_append((0..5).map(item));
@@ -511,6 +575,17 @@ mod tests {
         let proof = acc.get_inclusion_proof(&2).unwrap();
         // Wrong item under a valid proof.
         assert!(!MmrAccumulator::verify_inclusion(&root, &item(3), &proof));
+        // Tampered `pos`: the Merkle path is position-specific, so the same
+        // siblings against a different leaf position reconstruct a different
+        // root. (A tampered `mmr_size` that still reconstructs the same root is
+        // harmless — same root, same commitment — so it is not asserted here.)
+        let mut wrong_pos = proof.clone();
+        wrong_pos.pos += 1;
+        assert!(!MmrAccumulator::verify_inclusion(
+            &root,
+            &item(2),
+            &wrong_pos
+        ));
         // Wrong root.
         assert!(!MmrAccumulator::verify_inclusion(
             &ZERO_DIGEST,

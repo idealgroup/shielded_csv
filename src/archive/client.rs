@@ -174,6 +174,6 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(response.verify(&vpub, &fresh, 1, 2));
+        assert!(response.verify(&vpub, &fresh, 1, leaves, 2));
     }
 }

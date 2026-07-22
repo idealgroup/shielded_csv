@@ -257,7 +257,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(response.verify(&vpub, &fresh, 1, 4));
+        assert!(response.verify(&vpub, &fresh, 1, leaves, 4));
         // A range whose target runs past the tip is out of range → 404 (None).
         assert!(
             client
