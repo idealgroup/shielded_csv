@@ -5,12 +5,12 @@
 //! maintains are picked at the type level and unsupported queries are
 //! compile errors, mirroring the capability split of the accumulator traits:
 //!
-//! - [`InclusionOnly`]: MMR over the full nullifier history (archival).
-//!   Cannot enforce the uniqueness rule — it has no non-inclusion window.
 //! - [`NonInclusionOnly`]: SMT over the nullifiers of the last
-//!   [`LedgerConfig::window_blocks`] nullifier-bearing DA blocks; serves
-//!   non-inclusion proofs and enforces uniqueness (the pruned / vRPC shape).
-//! - [`FullState`]: both — a full node / validator.
+//!   [`LedgerConfig::window_blocks`] nullifier-bearing DA blocks (plus the
+//!   SMT-history MMR); serves non-inclusion proofs and enforces uniqueness
+//!   (the pruned / vRPC shape).
+//! - [`FullState`]: the SMT window *and* the full-history inclusion MMR — a
+//!   full node / validator, and (with unbounded retention) an archive.
 //!
 //! # Consensus rules applied per block
 //!
@@ -88,6 +88,14 @@ impl LedgerConfig {
             window_blocks,
             retention_blocks: retention_blocks.max(window_blocks),
         }
+    }
+
+    /// Retain *all* history (an archive: every SMT-history checkpoint and
+    /// window entry is kept, so non-inclusion is provable over any gap). The
+    /// window deque grows without bound — demo-grade; a production archive
+    /// would page it to disk.
+    pub fn unbounded_retention(window_blocks: u32) -> Self {
+        Self::with_retention(window_blocks, u32::MAX)
     }
 }
 
@@ -260,73 +268,6 @@ pub fn history_leaf(height: u32, smt_root: &Digest) -> Digest {
     preimage[..4].copy_from_slice(&height.to_le_bytes());
     preimage[4..].copy_from_slice(smt_root);
     crate::poseidon::hash_bytes(&preimage)
-}
-
-/// MMR over the full nullifier history (archival), plus a set of the last
-/// `B` blocks' nullifiers. The MMR is append-only — it never expires — while
-/// the set slides with the consensus window so [`LedgerState::is_spent`]
-/// rejects replays within `B`, exactly as a full node does. Without it an
-/// archive would append a re-published sigil that a full node rejects,
-/// diverging its inclusion root; the set costs no proofs (the archive serves
-/// inclusion from the MMR) so a plain `HashSet` suffices.
-#[derive(Default)]
-pub struct InclusionOnly {
-    pub mmr: MmrAccumulator,
-    /// Nullifiers of the last `B` nullifier-bearing blocks (replay guard).
-    recent: std::collections::HashSet<Digest>,
-}
-
-impl LedgerState for InclusionOnly {
-    fn apply(&mut self, nullifiers: &[Digest]) {
-        self.mmr.batch_append(nullifiers.iter().copied());
-        self.recent.extend(nullifiers.iter().copied());
-    }
-
-    fn expire(&mut self, nullifiers: &[Digest]) {
-        // The MMR keeps history; only the replay-guard set slides.
-        for nullifier in nullifiers {
-            self.recent.remove(nullifier);
-        }
-    }
-
-    fn is_spent(&self, nullifier: &Digest) -> bool {
-        self.recent.contains(nullifier)
-    }
-
-    fn root(&self) -> StateRoot {
-        StateRoot {
-            inclusion: Some(self.mmr.get_root()),
-            non_inclusion: None,
-            smt_history: None,
-        }
-    }
-
-    fn open(dir: &Path) -> io::Result<Self> {
-        Ok(Self {
-            mmr: MmrAccumulator::open(dir)?,
-            recent: std::collections::HashSet::new(),
-        })
-    }
-
-    fn rebuild_window(&mut self, nullifiers: &[Digest]) {
-        self.recent.extend(nullifiers.iter().copied());
-    }
-
-    fn mmr_counts(&self) -> Option<(u64, u64)> {
-        Some((self.mmr.leaf_count(), self.mmr.node_count()))
-    }
-
-    fn truncate_mmr(&mut self, leaves: u64, nodes: u64) {
-        self.mmr.truncate(leaves, nodes);
-    }
-
-    fn record_history(&mut self, _height: u32) {}
-
-    fn history_counts(&self) -> Option<(u64, u64)> {
-        None
-    }
-
-    fn truncate_history(&mut self, _leaves: u64, _nodes: u64) {}
 }
 
 /// Subdirectory holding the SMT-history MMR's files.
@@ -891,12 +832,6 @@ fn compiled_non_inclusion(smt: &SmtAccumulator, nullifier: &Digest) -> CompiledN
     smt.get_non_inclusion_proof(&key).compile(&key)
 }
 
-impl HistoryQueries for Ledger<InclusionOnly> {
-    fn prove_nullifier(&self, nullifier: &Digest) -> Option<MmrInclusionProof> {
-        prove_in_mmr(&self.state.mmr, nullifier)
-    }
-}
-
 impl WindowQueries for Ledger<NonInclusionOnly> {
     fn compiled_non_inclusion_proof(&self, nullifier: &Digest) -> CompiledNonInclusionProof {
         compiled_non_inclusion(&self.state.smt, nullifier)
@@ -966,12 +901,6 @@ impl WindowQueries for Ledger<FullState> {
 impl HistoryQueries for Ledger<FullState> {
     fn prove_nullifier(&self, nullifier: &Digest) -> Option<MmrInclusionProof> {
         prove_in_mmr(&self.state.mmr, nullifier)
-    }
-}
-
-impl Ledger<InclusionOnly> {
-    pub fn inclusion_proof(&self, leaf_index: u64) -> Option<MmrInclusionProof> {
-        self.state.mmr.get_inclusion_proof(&leaf_index)
     }
 }
 
@@ -1127,31 +1056,6 @@ mod tests {
         ));
         // The MMR still commits to the full history.
         assert_eq!(node.state().mmr.leaf_count(), 3);
-    }
-
-    #[test]
-    fn inclusion_only_node_rejects_replays_within_the_window() {
-        // The archive shape publishes no SMT root, but still enforces the
-        // consensus window for replay rejection so its MMR matches a full
-        // node's.
-        let mut node: Ledger<InclusionOnly> = Ledger::new(LedgerConfig::new(2));
-        node.ingest_block(1, [bundle(&[1])]);
-
-        // Within the B=2 window, a replay of nullifier 1 is rejected — no
-        // double-append — and the node commits no non-inclusion root.
-        let outcome = node.ingest_block(2, [bundle(&[1])]);
-        assert_eq!(outcome.accepted, 0);
-        assert_eq!(node.state().mmr.leaf_count(), 1);
-        assert!(outcome.root.non_inclusion.is_none());
-
-        // Once nullifier 1 has slid out of the B=2 window (two later
-        // nullifier-bearing blocks), it is unique again and is accepted —
-        // exactly as a full node's expired SMT would treat it.
-        node.ingest_block(3, [bundle(&[2])]);
-        node.ingest_block(4, [bundle(&[3])]);
-        let outcome = node.ingest_block(5, [bundle(&[1])]);
-        assert_eq!(outcome.accepted, 1);
-        assert_eq!(node.state().mmr.leaf_count(), 4);
     }
 
     #[test]

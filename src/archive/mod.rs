@@ -1,18 +1,21 @@
-//! The archival node: a read-only service over the *entire* nullifier history.
+//! The archival node: a read-only service that "stores everything" (per the
+//! spec: "maintains all sigils … since the history of time").
 //!
-//! Where the vRPC ([`crate::vrpc`]) answers "is this nullifier absent from the
-//! recent window?", the archive answers the complementary long-range question:
-//! "was this nullifier ever accepted?" — an MMR inclusion proof against the
-//! full history, however old the sigil. It runs a [`Ledger<InclusionOnly>`]
-//! (per the spec: "maintains all sigils … since the history of time"), which
-//! keeps its history on disk when opened with a data dir.
+//! Where a pruned vRPC only retains the last `B'` blocks, the archive runs a
+//! [`Ledger<FullState>`] with *unbounded* retention, so it answers the
+//! long-range questions no pruned node can:
+//! - full-history **inclusion** — "was this nullifier *ever* accepted?" (an
+//!   MMR proof, however old the sigil), and
+//! - **non-inclusion over any gap** — the client root-update path once an
+//!   anchor is older than the vRPC's retention `B'`
+//!   ([`Archive::historical_non_inclusion`]).
 //!
 //! # Trust
 //!
 //! Same model as the vRPC: the archive is untrusted, so responses are
-//! self-verifying — the MMR proof verifies against a validator-signed root
-//! ([`SignedRoot`], inclusion side), and the client pins the validator's
-//! public key. See [`ArchiveInclusionResponse::verify`].
+//! self-verifying — a proof verifies against a validator-signed root
+//! ([`SignedRoot`]), and the client pins the validator's public key. See
+//! [`ArchiveInclusionResponse::verify`].
 
 use std::io;
 use std::path::PathBuf;
@@ -22,38 +25,42 @@ use serde::{Deserialize, Serialize};
 
 use crate::ledger::mmr::{MmrAccumulator, MmrInclusionProof};
 use crate::ledger::{
-    BlockOutcome, Cursor, HistoryQueries, InclusionOnly, Ledger, LedgerConfig, SignedRoot,
-    ValidatorKey, accumulator::InclusionAccumulator,
+    BlockOutcome, Cursor, FullState, HistoryQueries, Ledger, LedgerConfig, SignedRoot,
+    ValidatorKey, WindowQueries, accumulator::InclusionAccumulator,
 };
 use crate::poseidon::Digest;
+use crate::vrpc::HistoricalNonInclusionResponse;
 
 pub mod client;
 pub mod server;
 
-/// An archival-node service over the append-only inclusion ledger.
+/// An archival node: a [`Ledger<FullState>`] run with *unbounded* retention,
+/// so it "stores everything" — the full-history inclusion MMR **and** every
+/// SMT-history checkpoint. That lets it answer the long-range questions no
+/// pruned node can: full-history inclusion (was this nullifier *ever*
+/// accepted?) and non-inclusion over an arbitrarily old gap (the client
+/// root-update path once an anchor is older than the vRPC's retention `B'`).
 pub struct Archive {
-    ledger: Ledger<InclusionOnly>,
+    ledger: Ledger<FullState>,
     validator: ValidatorKey,
 }
 
 impl Archive {
     /// An in-memory archive (loses its history on exit). `window_blocks` is
-    /// the consensus window `B`: the archive keeps the full MMR but must run
-    /// the same `B` as every node so it rejects replays within the window and
-    /// its inclusion root matches a full node's (retention beyond `B` is
-    /// pointless — the archive never prunes the MMR).
+    /// the consensus window `B` — the archive runs the same `B` as every node
+    /// (so its SMT root and replay behaviour match), but retains all history.
     pub fn new(window_blocks: u32, validator: ValidatorKey) -> Self {
         Self {
-            ledger: Ledger::new(LedgerConfig::new(window_blocks)),
+            ledger: Ledger::new(LedgerConfig::unbounded_retention(window_blocks)),
             validator,
         }
     }
 
-    /// An archive whose MMR + scan cursor persist to (and reload from) `dir`,
-    /// keeping the full history on disk rather than in RAM.
+    /// An archive whose state persists to (and reloads from) `dir`, keeping
+    /// the full history on disk rather than in RAM.
     pub fn open(window_blocks: u32, validator: ValidatorKey, dir: PathBuf) -> io::Result<Self> {
         Ok(Self {
-            ledger: Ledger::open(LedgerConfig::new(window_blocks), dir)?,
+            ledger: Ledger::open(LedgerConfig::unbounded_retention(window_blocks), dir)?,
             validator,
         })
     }
@@ -97,6 +104,26 @@ impl Archive {
     /// The current state root, signed by the validator.
     pub fn signed_root(&self) -> SignedRoot {
         self.validator.sign(self.ledger.root())
+    }
+
+    /// A complete, self-verifying *historical* non-inclusion response:
+    /// `nullifier` was absent from the consensus window as of nullifier-bearing
+    /// block `height`. Because the archive retains all history, it serves this
+    /// for *any* past block — the client root-update path when an anchor is
+    /// older than the vRPC's retention `B'`. `None` if `height` bears no
+    /// nullifiers. (Reuses the vRPC's response type — the archive is a
+    /// superset node.)
+    pub fn historical_non_inclusion(
+        &self,
+        nullifier: Digest,
+        height: u32,
+    ) -> Option<HistoricalNonInclusionResponse> {
+        Some(HistoricalNonInclusionResponse {
+            nullifier,
+            historical: self.ledger.historical_non_inclusion(&nullifier, height)?,
+            signed_root: self.signed_root(),
+            tip_height: self.ledger.last_height(),
+        })
     }
 
     /// A complete, self-verifying inclusion response for `nullifier` against
@@ -222,8 +249,8 @@ mod tests {
     #[test]
     fn rejects_replays_within_the_window_like_a_full_node() {
         // A re-published sigil within the window B must not be appended a
-        // second time, so the archive-only inclusion root matches a full
-        // node's (which rejects the replay via its SMT).
+        // second time, so the archive's inclusion root matches a full node's
+        // (the archive IS a full-state node — it rejects via its own SMT).
         let mut archive = archive(); // B = 4
         let mut full = crate::ledger::Ledger::<crate::ledger::FullState>::new(
             crate::ledger::LedgerConfig::new(4),
@@ -266,6 +293,36 @@ mod tests {
         assert!(!wire.verify(&other.public(), &sigil(1).nullifier()));
         // ...or as an answer for a nullifier other than the one it proves.
         assert!(!wire.verify(&validator, &sigil(2).nullifier()));
+    }
+
+    #[test]
+    fn serves_historical_non_inclusion_over_an_unbounded_gap() {
+        // The archive retains everything, so it proves non-inclusion as of a
+        // block far older than any vRPC retention B' would keep — the
+        // >B' client root-update path.
+        let mut archive = Archive::new(
+            2, // consensus window B = 2
+            ValidatorKey::new(SecretKey::from_slice(&[7u8; 32]).unwrap()),
+        );
+        let validator = archive.validator_pubkey();
+        for i in 1..=20u128 {
+            archive.ingest_block(i as u32, [encode_bundle(&[sigil(i)])]);
+        }
+
+        // As of block 1 (19 blocks / many windows ago), a never-seen nullifier
+        // was absent — provable against the current signed root.
+        let fresh = sigil(999).nullifier();
+        let response = archive.historical_non_inclusion(fresh, 1).unwrap();
+        assert!(response.verify(&validator, &fresh, 1));
+        // But sigil(1) WAS present at block 1, so its historical non-inclusion
+        // there must not verify.
+        let n1 = sigil(1).nullifier();
+        assert!(
+            !archive
+                .historical_non_inclusion(n1, 1)
+                .unwrap()
+                .verify(&validator, &n1, 1)
+        );
     }
 
     #[test]

@@ -11,8 +11,8 @@
 //! Every enabled role reads and commits to **one shared ledger** of the most
 //! capable shape they require (`build_services` picks it): a publisher and/or
 //! vRPC share a pruned non-inclusion ledger; adding the archive upgrades it to
-//! a full ledger (the archive needs the history MMR); an archive-only node
-//! runs the inclusion-only shape. Exactly one committer (the publisher when
+//! a full ledger with unbounded retention (the archive needs the history MMR
+//! and every SMT checkpoint). Exactly one committer (the publisher when
 //! enabled, else the vRPC, else the archive) ingests each scanned block, so
 //! there is a single cursor and no cross-service divergence.
 //!
@@ -38,7 +38,7 @@ use shielded_csv::config::Config;
 use shielded_csv::da::memory::MemoryDa;
 use shielded_csv::da::{NullifierDa, NullifierScanner};
 use shielded_csv::ledger::{
-    Cursor, FullState, Ledger, NonInclusionOnly, SharedLedger, ValidatorKey, share,
+    Cursor, FullState, Ledger, LedgerConfig, NonInclusionOnly, SharedLedger, ValidatorKey, share,
 };
 use shielded_csv::publisher::server as publisher_server;
 use shielded_csv::publisher::{Publisher, PublisherConfig, server::SharedPublisher};
@@ -346,13 +346,19 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         });
     }
 
-    // Every other combination: ONE shared ledger. Retention comes from the
-    // vRPC when enabled, else consensus-only.
+    // Every other combination: ONE shared ledger. The vRPC's advertised
+    // retention `B'` sets the deque size, EXCEPT when the archive is also on —
+    // then the shared ledger retains everything (the archive "stores
+    // everything"), and the vRPC served from it can prove over any gap too.
     let vrpc_config = VrpcConfig {
         window_blocks: settings.window,
         retention_blocks: v_cfg.map_or(settings.window, |v| v.retention),
     };
-    let ledger_config = Vrpc::ledger_config(vrpc_config);
+    let ledger_config = if a_cfg.is_some() {
+        LedgerConfig::unbounded_retention(settings.window)
+    } else {
+        Vrpc::ledger_config(vrpc_config)
+    };
     let data_dir = a_cfg
         .and_then(|a| a.data_dir.clone())
         .or_else(|| v_cfg.and_then(|v| v.data_dir.clone()))
@@ -363,14 +369,19 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         trusted_validator: settings.trusted_validator,
     };
     println!(
-        "services [{label}] share one {} ledger (B={}, retention B'={})",
+        "services [{label}] share one {} ledger (B={}, retention {})",
         if a_cfg.is_some() { "full" } else { "pruned" },
         settings.window,
-        vrpc_config.retention_blocks,
+        if a_cfg.is_some() {
+            "unbounded".to_string()
+        } else {
+            format!("B'={}", vrpc_config.retention_blocks)
+        },
     );
 
     if a_cfg.is_some() {
-        // The archive needs the MMR: the shared ledger is FullState.
+        // The archive needs the MMR + all history: the shared ledger is
+        // FullState with unbounded retention.
         let ledger: SharedLedger<FullState> = share(match &data_dir {
             Some(dir) => {
                 Ledger::open(ledger_config, dir.clone()).context("opening shared ledger state")?
