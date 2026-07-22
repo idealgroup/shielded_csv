@@ -1114,18 +1114,9 @@ impl Ledger<FullState> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::claim::sigil::{AccountStateCommitment, encode_bundle};
+    use crate::claim::sigil::encode_bundle;
     use crate::ledger::smt::SmtAccumulator;
-    use crate::resource::id::IDSeed;
-
-    /// A distinct, validly-signed sigil per `i`.
-    fn sigil(i: u128) -> Sigil {
-        let mut bytes = [0u8; 32];
-        bytes[..16].copy_from_slice(&i.to_le_bytes());
-        let seed = IDSeed(bytes);
-        seed.derive_privkey()
-            .sign_account_state(&AccountStateCommitment::dummy(i))
-    }
+    use crate::testing::sigil;
 
     fn bundle(indices: &[u128]) -> Vec<u8> {
         encode_bundle(&indices.iter().map(|i| sigil(*i)).collect::<Vec<_>>())

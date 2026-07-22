@@ -54,3 +54,6 @@ pub mod vrpc;
 pub mod wire;
 
 pub mod wallet;
+
+#[cfg(test)]
+mod testing;

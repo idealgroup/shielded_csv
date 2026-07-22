@@ -324,9 +324,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::claim::sigil::{AccountStateCommitment, decode_bundle};
+    use crate::claim::sigil::decode_bundle;
     use crate::da::{Handle, NullifierScanner};
-    use crate::resource::id::IDSeed;
+    use crate::testing::sigil;
 
     /// In-memory DA backend recording published payloads.
     #[derive(Clone, Default)]
@@ -364,15 +364,6 @@ mod tests {
         fn scanner(&self, _from_height: u32) -> MockScanner {
             MockScanner
         }
-    }
-
-    /// A distinct, validly-signed sigil per `i`.
-    fn sigil(i: u128) -> Sigil {
-        let mut bytes = [0u8; 32];
-        bytes[..16].copy_from_slice(&i.to_le_bytes());
-        let seed = IDSeed(bytes);
-        seed.derive_privkey()
-            .sign_account_state(&AccountStateCommitment::dummy(i))
     }
 
     fn publisher(max_bundle_size: usize) -> Publisher<MockDa> {

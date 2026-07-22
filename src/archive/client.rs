@@ -101,17 +101,9 @@ mod tests {
 
     use super::*;
     use crate::archive::{Archive, server};
-    use crate::claim::sigil::{AccountStateCommitment, Sigil, encode_bundle};
+    use crate::claim::sigil::encode_bundle;
     use crate::ledger::ValidatorKey;
-    use crate::resource::id::IDSeed;
-
-    fn sigil(i: u128) -> Sigil {
-        let mut bytes = [0u8; 32];
-        bytes[..16].copy_from_slice(&i.to_le_bytes());
-        let seed = IDSeed(bytes);
-        seed.derive_privkey()
-            .sign_account_state(&AccountStateCommitment::dummy(i))
-    }
+    use crate::testing::sigil;
 
     /// Spin up a real archive server on an ephemeral port and return its base
     /// URL and validator key.

@@ -463,15 +463,7 @@ mod tests {
     fn anchor_advances_only_on_a_valid_consistency_proof() {
         use crate::claim::sigil::encode_bundle;
         use crate::ledger::{FullState, Ledger, LedgerConfig, WindowQueries};
-        use crate::resource::id::IDSeed;
-
-        fn sigil(i: u128) -> crate::claim::sigil::Sigil {
-            let mut b = [0u8; 32];
-            b[..16].copy_from_slice(&i.to_le_bytes());
-            IDSeed(b)
-                .derive_privkey()
-                .sign_account_state(&crate::claim::sigil::AccountStateCommitment::dummy(i))
-        }
+        use crate::testing::sigil;
 
         // A ledger produces the roots + consistency proofs a client chains on.
         let mut ledger = Ledger::<FullState>::new(LedgerConfig::new(4));

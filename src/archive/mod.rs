@@ -313,17 +313,8 @@ mod tests {
     use secp256k1::SecretKey;
 
     use super::*;
-    use crate::claim::sigil::{AccountStateCommitment, Sigil, encode_bundle};
-    use crate::resource::id::IDSeed;
-
-    /// A distinct, validly-signed sigil per `i`.
-    fn sigil(i: u128) -> Sigil {
-        let mut bytes = [0u8; 32];
-        bytes[..16].copy_from_slice(&i.to_le_bytes());
-        let seed = IDSeed(bytes);
-        seed.derive_privkey()
-            .sign_account_state(&AccountStateCommitment::dummy(i))
-    }
+    use crate::claim::sigil::encode_bundle;
+    use crate::testing::sigil;
 
     fn archive() -> Archive {
         Archive::new(
