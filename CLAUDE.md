@@ -78,8 +78,13 @@ recursive `verify()` is a no-op.
 ## Lifetime uniqueness (range non-inclusion)
 
 The publisher enforces uniqueness only within the **window B**. Full **lifetime**
-uniqueness is non-inclusion over the whole range `[anchor, now]`, where `anchor` is
-the account's finalization point (when the current key became spendable). The spec's
+uniqueness is non-inclusion over the whole range `[anchor, now]`, where `anchor`
+*should be* the account's finalization point (when the current key became spendable) —
+the spec's `finalisedLedgerAccumulator`. Note the demo doesn't yet track that: the
+wallet keeps a *single* anchor (`ledger_state`) that it advances to the latest root,
+i.e. `latestLedgerAccumulator`, so there is no persisted finalization point to key a
+range on — the range is served with a client-supplied `from_leaves`, and pinning it to
+a real finalization anchor is part of the account-chain PCD work below. The spec's
 construction ("extend range given overlapping non-incl proof") tiles the range with
 **B-wide hops**: a window SMT root as of ordinal `o` proves non-inclusion over the B
 blocks `[o-B+1, o]`, so tiles spaced ≤ B apart cover `[anchor, now]` contiguously —
@@ -106,6 +111,24 @@ stubbed. Wire enforcement in once that exists.
 **Later (with PCD):** replace the growing `Vec` with a **fixed-size** proof that folds
 one B-hop at a time into a single constant-size object, produced by the archival node's
 recursive prover. The `Vec` can't enter a circuit; the fold is what makes it bounded.
+
+## Known divergences from the spec (account/coin side)
+
+The consensus layer is faithful; these account-model gaps are all PCD-blocked and
+tracked together:
+
+- **No `finalisedOutgoingCoins` / `incomingCoinAccumulator` / `outgoingCoins`.**
+  `AccountState` holds flat `Vec<CoinId>` hashed inline in `commit()`, so a coin has no
+  Merkle inclusion surface. The spec proves coin validity as inclusion in the account's
+  `finalisedOutgoingCoins` accumulator.
+- **No finalization / coin `time`.** `StateTransitionProof::finalise` doesn't move coins
+  to a finalised set or set coin times; the spec's "time is set on account finalization"
+  is unmodeled, so a coin's valid non-inclusion range can't be derived from its time.
+- **Inclusion MMR leaf is the bare nullifier**, not the spec's `(sigil, publisher)`
+  tuple — it drops publisher identity and the account-state commitment `H(sig, cm(σ))`
+  the PCD will need.
+- **Single advancing anchor** (see Lifetime uniqueness above): `latestLedgerAccumulator`
+  only, no pinned `finalisedLedgerAccumulator`.
 
 ## Conventions
 
