@@ -1,87 +1,41 @@
 //! HTTP client for a vRPC's REST API (see [`crate::vrpc::server`]).
 //!
-//! The vRPC is untrusted, so responses are self-verifying: [`VrpcClient::root`]
+//! A thin wrapper over the shared [`HttpClient`](crate::rpc::HttpClient): the
+//! vRPC is untrusted, so responses are self-verifying — [`VrpcClient::root`]
 //! returns a validator-signed root and [`VrpcClient::non_inclusion`] a proof
 //! that verifies against it. A caller pins the validator's public key and
 //! checks it — see [`NonInclusionResponse::verify`].
-
-use std::time::Duration;
 
 use secp256k1::XOnlyPublicKey;
 
 use crate::ledger::SignedRoot;
 use crate::poseidon::Digest;
+use crate::rpc::HttpClient;
 use crate::vrpc::{
     HistoricalNonInclusionResponse, InclusionResponse, NonInclusionResponse,
     RangeNonInclusionResponse, RootConsistencyResponse,
 };
 
-/// Overall deadline for a vRPC request.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// Deadline for establishing the TCP/TLS connection.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub use crate::rpc::ClientError;
 
 /// A thin HTTP client for a vRPC endpoint.
 #[derive(Debug, Clone)]
 pub struct VrpcClient {
-    base_url: String,
-    http: reqwest::Client,
-}
-
-/// Errors talking to a vRPC.
-#[derive(Debug)]
-pub enum ClientError {
-    /// The HTTP request failed to send or the response could not be read.
-    Http(reqwest::Error),
-    /// The vRPC returned a non-success status.
-    Status(u16),
-    /// The response body was not a decodable vRPC response.
-    Malformed,
-}
-
-impl std::fmt::Display for ClientError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ClientError::Http(e) => write!(f, "vRPC request failed: {e}"),
-            ClientError::Status(code) => write!(f, "vRPC returned status {code}"),
-            ClientError::Malformed => write!(f, "vRPC returned a malformed response"),
-        }
-    }
-}
-
-impl std::error::Error for ClientError {}
-
-impl From<reqwest::Error> for ClientError {
-    fn from(e: reqwest::Error) -> Self {
-        ClientError::Http(e)
-    }
+    http: HttpClient,
 }
 
 impl VrpcClient {
     /// A client targeting `base_url`, e.g. `http://127.0.0.1:8090`.
     pub fn new(base_url: impl Into<String>) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .build()
-            .expect("reqwest client builds with valid timeouts");
         Self {
-            base_url: base_url.into().trim_end_matches('/').to_string(),
-            http,
+            http: HttpClient::new(base_url),
         }
     }
 
     /// Fetch the current validator-signed state root (`GET /root`). The caller
     /// should check [`SignedRoot::verify`] and that the validator is expected.
     pub async fn root(&self) -> Result<SignedRoot, ClientError> {
-        let bytes = self.get_bytes("root").await?;
-        let (signed, read): (SignedRoot, usize) =
-            bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
-                .map_err(|_| ClientError::Malformed)?;
-        if read != bytes.len() {
-            return Err(ClientError::Malformed);
-        }
-        Ok(signed)
+        self.http.root().await
     }
 
     /// Fetch a non-inclusion proof for `nullifier`
@@ -91,10 +45,9 @@ impl VrpcClient {
         &self,
         nullifier: &Digest,
     ) -> Result<NonInclusionResponse, ClientError> {
-        let bytes = self
-            .get_bytes(&format!("non-inclusion/{}", hex::encode(nullifier)))
-            .await?;
-        NonInclusionResponse::from_bytes(&bytes).ok_or(ClientError::Malformed)
+        self.http
+            .get_one(&format!("non-inclusion/{}", hex::encode(nullifier)))
+            .await
     }
 
     /// Fetch a historical non-inclusion proof: `nullifier` was absent from
@@ -106,19 +59,12 @@ impl VrpcClient {
         nullifier: &Digest,
         height: u32,
     ) -> Result<Option<HistoricalNonInclusionResponse>, ClientError> {
-        match self
-            .get_bytes(&format!(
+        self.http
+            .get_optional(&format!(
                 "non-inclusion/{}/{height}",
                 hex::encode(nullifier)
             ))
             .await
-        {
-            Ok(bytes) => HistoricalNonInclusionResponse::from_bytes(&bytes)
-                .map(Some)
-                .ok_or(ClientError::Malformed),
-            Err(ClientError::Status(404)) => Ok(None),
-            Err(e) => Err(e),
-        }
     }
 
     /// Fetch a range non-inclusion proof: `nullifier` was absent across every
@@ -133,19 +79,12 @@ impl VrpcClient {
         from_leaves: u64,
         to_leaves: u64,
     ) -> Result<Option<RangeNonInclusionResponse>, ClientError> {
-        match self
-            .get_bytes(&format!(
+        self.http
+            .get_optional(&format!(
                 "non-inclusion-range/{}/{from_leaves}/{to_leaves}",
                 hex::encode(nullifier)
             ))
             .await
-        {
-            Ok(bytes) => RangeNonInclusionResponse::from_bytes(&bytes)
-                .map(Some)
-                .ok_or(ClientError::Malformed),
-            Err(ClientError::Status(404)) => Ok(None),
-            Err(e) => Err(e),
-        }
     }
 
     /// Fetch a membership proof that `nullifier` IS in the window
@@ -156,16 +95,9 @@ impl VrpcClient {
         &self,
         nullifier: &Digest,
     ) -> Result<Option<InclusionResponse>, ClientError> {
-        match self
-            .get_bytes(&format!("inclusion/{}", hex::encode(nullifier)))
+        self.http
+            .get_optional(&format!("inclusion/{}", hex::encode(nullifier)))
             .await
-        {
-            Ok(bytes) => InclusionResponse::from_bytes(&bytes)
-                .map(Some)
-                .ok_or(ClientError::Malformed),
-            Err(ClientError::Status(404)) => Ok(None),
-            Err(e) => Err(e),
-        }
     }
 
     /// Fetch a root-consistency proof advancing the client's anchor from
@@ -177,16 +109,9 @@ impl VrpcClient {
         from_leaves: u64,
         to_leaves: u64,
     ) -> Result<Option<RootConsistencyResponse>, ClientError> {
-        match self
-            .get_bytes(&format!("consistency/{from_leaves}/{to_leaves}"))
+        self.http
+            .get_optional(&format!("consistency/{from_leaves}/{to_leaves}"))
             .await
-        {
-            Ok(bytes) => RootConsistencyResponse::from_bytes(&bytes)
-                .map(Some)
-                .ok_or(ClientError::Malformed),
-            Err(ClientError::Status(404)) => Ok(None),
-            Err(e) => Err(e),
-        }
     }
 
     /// Fetch a verified non-inclusion proof: like [`Self::non_inclusion`], but
@@ -200,18 +125,6 @@ impl VrpcClient {
             .non_inclusion(nullifier)
             .await?
             .verify(validator, nullifier))
-    }
-
-    async fn get_bytes(&self, path: &str) -> Result<Vec<u8>, ClientError> {
-        let res = self
-            .http
-            .get(format!("{}/{}", self.base_url, path))
-            .send()
-            .await?;
-        if !res.status().is_success() {
-            return Err(ClientError::Status(res.status().as_u16()));
-        }
-        Ok(res.bytes().await?.to_vec())
     }
 }
 

@@ -45,6 +45,8 @@ pub mod poseidon;
 
 pub mod publisher;
 
+pub mod rpc;
+
 pub mod transaction;
 
 pub mod vrpc;

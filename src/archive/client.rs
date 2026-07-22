@@ -1,56 +1,36 @@
 //! HTTP client for an archive's REST API (see [`crate::archive::server`]).
 //!
-//! The archive is untrusted, so responses are self-verifying: the inclusion
-//! proof verifies against a validator-signed root, and the caller pins the
+//! A thin wrapper over the shared [`HttpClient`](crate::rpc::HttpClient): the
+//! archive is untrusted, so responses are self-verifying — the inclusion proof
+//! verifies against a validator-signed root, and the caller pins the
 //! validator's public key — see [`ArchiveInclusionResponse::verify`].
-
-use std::time::Duration;
 
 use crate::archive::ArchiveInclusionResponse;
 use crate::ledger::SignedRoot;
 use crate::poseidon::Digest;
-use crate::vrpc::client::ClientError;
+use crate::rpc::{ClientError, HttpClient};
 use crate::vrpc::{
     HistoricalNonInclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse,
 };
 
-/// Overall deadline for an archive request.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// Deadline for establishing the TCP/TLS connection.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// A thin HTTP client for an archive endpoint.
 #[derive(Debug, Clone)]
 pub struct ArchiveClient {
-    base_url: String,
-    http: reqwest::Client,
+    http: HttpClient,
 }
 
 impl ArchiveClient {
     /// A client targeting `base_url`, e.g. `http://127.0.0.1:8100`.
     pub fn new(base_url: impl Into<String>) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .build()
-            .expect("reqwest client builds with valid timeouts");
         Self {
-            base_url: base_url.into().trim_end_matches('/').to_string(),
-            http,
+            http: HttpClient::new(base_url),
         }
     }
 
     /// Fetch the current validator-signed state root (`GET /root`). The caller
     /// should check [`SignedRoot::verify`] and that the validator is expected.
     pub async fn root(&self) -> Result<SignedRoot, ClientError> {
-        let bytes = self.get_bytes("root").await?;
-        let (signed, read): (SignedRoot, usize) =
-            bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
-                .map_err(|_| ClientError::Malformed)?;
-        if read != bytes.len() {
-            return Err(ClientError::Malformed);
-        }
-        Ok(signed)
+        self.http.root().await
     }
 
     /// Fetch a full-history inclusion proof for `nullifier`
@@ -61,16 +41,9 @@ impl ArchiveClient {
         &self,
         nullifier: &Digest,
     ) -> Result<Option<ArchiveInclusionResponse>, ClientError> {
-        match self
-            .get_bytes(&format!("inclusion/{}", hex::encode(nullifier)))
+        self.http
+            .get_optional(&format!("inclusion/{}", hex::encode(nullifier)))
             .await
-        {
-            Ok(bytes) => ArchiveInclusionResponse::from_bytes(&bytes)
-                .map(Some)
-                .ok_or(ClientError::Malformed),
-            Err(ClientError::Status(404)) => Ok(None),
-            Err(e) => Err(e),
-        }
     }
 
     /// Fetch a historical non-inclusion proof over any past block
@@ -81,19 +54,12 @@ impl ArchiveClient {
         nullifier: &Digest,
         height: u32,
     ) -> Result<Option<HistoricalNonInclusionResponse>, ClientError> {
-        match self
-            .get_bytes(&format!(
+        self.http
+            .get_optional(&format!(
                 "non-inclusion/{}/{height}",
                 hex::encode(nullifier)
             ))
             .await
-        {
-            Ok(bytes) => HistoricalNonInclusionResponse::from_bytes(&bytes)
-                .map(Some)
-                .ok_or(ClientError::Malformed),
-            Err(ClientError::Status(404)) => Ok(None),
-            Err(e) => Err(e),
-        }
     }
 
     /// Fetch a range non-inclusion proof over any gap
@@ -106,19 +72,12 @@ impl ArchiveClient {
         from_leaves: u64,
         to_leaves: u64,
     ) -> Result<Option<RangeNonInclusionResponse>, ClientError> {
-        match self
-            .get_bytes(&format!(
+        self.http
+            .get_optional(&format!(
                 "non-inclusion-range/{}/{from_leaves}/{to_leaves}",
                 hex::encode(nullifier)
             ))
             .await
-        {
-            Ok(bytes) => RangeNonInclusionResponse::from_bytes(&bytes)
-                .map(Some)
-                .ok_or(ClientError::Malformed),
-            Err(ClientError::Status(404)) => Ok(None),
-            Err(e) => Err(e),
-        }
     }
 
     /// Fetch a root-consistency proof over any gap (`GET /consistency/{from}/{to}`).
@@ -127,28 +86,9 @@ impl ArchiveClient {
         from_leaves: u64,
         to_leaves: u64,
     ) -> Result<Option<RootConsistencyResponse>, ClientError> {
-        match self
-            .get_bytes(&format!("consistency/{from_leaves}/{to_leaves}"))
+        self.http
+            .get_optional(&format!("consistency/{from_leaves}/{to_leaves}"))
             .await
-        {
-            Ok(bytes) => RootConsistencyResponse::from_bytes(&bytes)
-                .map(Some)
-                .ok_or(ClientError::Malformed),
-            Err(ClientError::Status(404)) => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    async fn get_bytes(&self, path: &str) -> Result<Vec<u8>, ClientError> {
-        let res = self
-            .http
-            .get(format!("{}/{}", self.base_url, path))
-            .send()
-            .await?;
-        if !res.status().is_success() {
-            return Err(ClientError::Status(res.status().as_u16()));
-        }
-        Ok(res.bytes().await?.to_vec())
     }
 }
 
