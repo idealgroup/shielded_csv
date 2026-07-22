@@ -109,7 +109,7 @@ mod tests {
     async fn spawn_archive() -> (String, secp256k1::XOnlyPublicKey) {
         let validator = ValidatorKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap());
         let pubkey = validator.public();
-        let mut archive = Archive::new(validator);
+        let mut archive = Archive::new(4, validator);
         archive.ingest_block(1, [encode_bundle(&[sigil(1)])]);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -133,7 +133,7 @@ mod tests {
 
         // An archived nullifier proves inclusion; an unknown one 404s.
         let included = client.inclusion(&sigil(1).nullifier()).await.unwrap();
-        assert!(included.unwrap().verify(&validator));
+        assert!(included.unwrap().verify(&validator, &sigil(1).nullifier()));
         assert!(
             client
                 .inclusion(&sigil(2).nullifier())

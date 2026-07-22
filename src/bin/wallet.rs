@@ -8,7 +8,8 @@
 //! wallet send --to <addr-hex> --amount 3        # pay: debit, publish the sigil, emit a coin
 //! wallet receive --coin <code>                  # ingest a coin someone sent you
 //!   (with --vrpc/--validator, verifies the sender's spend landed first;
-//!    --archive adds a full-history fallback for coins older than B')
+//!    --archive adds a full-history fallback once a spend has left the
+//!    vRPC's window B)
 //! wallet confirm                                # prove the last payment landed
 //! wallet balance
 //! wallet status                                 # query the publisher
@@ -239,7 +240,7 @@ async fn send(
             let validator = parse_validator(validator)?;
             let nullifier = wallet.next_nullifier();
             let proof = VrpcClient::new(vrpc).non_inclusion(&nullifier).await?;
-            if !proof.verify(&validator) {
+            if !proof.verify(&validator, &nullifier) {
                 anyhow::bail!(
                     "vRPC returned an invalid or already-spent non-inclusion proof for this \
                      nullifier — not publishing"
@@ -372,7 +373,7 @@ async fn verified_inclusion(
     nullifier: &[u8; 32],
 ) -> anyhow::Result<Option<(StateRoot, String)>> {
     if let Some(proof) = VrpcClient::new(vrpc).inclusion(nullifier).await? {
-        if !proof.verify(validator) {
+        if !proof.verify(validator, nullifier) {
             anyhow::bail!("vRPC returned an invalid inclusion proof");
         }
         return Ok(Some((
@@ -390,7 +391,7 @@ async fn verified_inclusion(
     let Some(proof) = ArchiveClient::new(archive).inclusion(nullifier).await? else {
         return Ok(None);
     };
-    if !proof.verify(validator) {
+    if !proof.verify(validator, nullifier) {
         anyhow::bail!("archive returned an invalid inclusion proof");
     }
     Ok(Some((

@@ -1,8 +1,8 @@
 //! The vRPC's read-only REST API.
 //!
-//! Ingesting scanned DA blocks into the pruned ledger is driven separately (see
-//! the `vrpc` binary), so the API layer only needs shared read access to the
-//! [`Vrpc`].
+//! Ingesting scanned DA blocks into the ledger is driven separately (by the
+//! `node` binary), so the API layer only needs shared read access to the
+//! [`VrpcService`].
 //!
 //! Routes:
 //! - `GET /health`                 — liveness probe.
@@ -29,14 +29,11 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use crate::ledger::{Ledger, LedgerState, WindowQueries};
-use crate::vrpc::{Vrpc, VrpcService};
-
-/// Shared handle to the (pruned) vRPC backing the API.
-pub type SharedVrpc = Arc<Mutex<Vrpc>>;
+use crate::vrpc::VrpcService;
 
 #[derive(Serialize)]
 struct StatusResponse {
-    /// The non-inclusion window `B'` served, in nullifier-bearing blocks.
+    /// The consensus uniqueness window `B`, in nullifier-bearing blocks.
     window_blocks: u32,
     /// Last ingested DA height, or `null` before the first block.
     tip_height: Option<u32>,
@@ -45,7 +42,7 @@ struct StatusResponse {
 }
 
 /// Build the vRPC API router over a shared [`VrpcService`] of either ledger
-/// shape (pruned [`Vrpc`] or [`FullVrpc`](crate::vrpc::FullVrpc)).
+/// shape (pruned `Vrpc` or `FullVrpc`).
 pub fn router<S>(vrpc: Arc<Mutex<VrpcService<S>>>) -> Router
 where
     S: LedgerState + Send + 'static,

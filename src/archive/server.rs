@@ -1,12 +1,12 @@
 //! The archive's read-only REST API.
 //!
 //! Ingesting scanned DA blocks into the archival ledger is driven separately
-//! (see the `archive` binary), so the API layer only needs shared read access
-//! to the [`Archive`].
+//! (by the `node` binary), so the API layer only needs shared read access to
+//! an [`ArchiveApi`] provider.
 //!
 //! Routes:
 //! - `GET /health`          — liveness probe.
-//! - `GET /status`          — tip height, history size, validator key (JSON).
+//! - `GET /status`          — tip height and validator key (JSON).
 //! - `GET /root`            — the validator-signed [`SignedRoot`](crate::ledger::SignedRoot) (bincode).
 //! - `GET /inclusion/{hex}` — an [`ArchiveInclusionResponse`](crate::archive::ArchiveInclusionResponse)
 //!   for a nullifier given as 64 hex chars (bincode); 404 if never accepted.

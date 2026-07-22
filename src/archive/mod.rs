@@ -36,25 +36,24 @@ pub struct Archive {
     validator: ValidatorKey,
 }
 
-/// The archive keeps everything, so the uniqueness window is irrelevant to it;
-/// the MMR ignores expiry. A window of 1 keeps the ledger's internal
-/// window queue (which exists regardless) from retaining history in RAM.
-const ARCHIVE_LEDGER_CONFIG: LedgerConfig = LedgerConfig::new(1);
-
 impl Archive {
-    /// An in-memory archive (loses its history on exit).
-    pub fn new(validator: ValidatorKey) -> Self {
+    /// An in-memory archive (loses its history on exit). `window_blocks` is
+    /// the consensus window `B`: the archive keeps the full MMR but must run
+    /// the same `B` as every node so it rejects replays within the window and
+    /// its inclusion root matches a full node's (retention beyond `B` is
+    /// pointless — the archive never prunes the MMR).
+    pub fn new(window_blocks: u32, validator: ValidatorKey) -> Self {
         Self {
-            ledger: Ledger::new(ARCHIVE_LEDGER_CONFIG),
+            ledger: Ledger::new(LedgerConfig::new(window_blocks)),
             validator,
         }
     }
 
     /// An archive whose MMR + scan cursor persist to (and reload from) `dir`,
     /// keeping the full history on disk rather than in RAM.
-    pub fn open(validator: ValidatorKey, dir: PathBuf) -> io::Result<Self> {
+    pub fn open(window_blocks: u32, validator: ValidatorKey, dir: PathBuf) -> io::Result<Self> {
         Ok(Self {
-            ledger: Ledger::open(ARCHIVE_LEDGER_CONFIG, dir)?,
+            ledger: Ledger::open(LedgerConfig::new(window_blocks), dir)?,
             validator,
         })
     }
@@ -113,7 +112,7 @@ impl Archive {
 }
 
 /// The archive's query API — what its HTTP server serves. Implemented by the
-/// standalone [`Archive`] and by a [`FullVrpc`]: a full ledger carries the
+/// standalone [`Archive`] and by a `FullVrpc`: a full ledger carries the
 /// same MMR the archive would maintain, so a node running both services
 /// answers vRPC *and* archive queries from one shared ledger.
 pub trait ArchiveApi {
@@ -178,10 +177,14 @@ impl ArchiveInclusionResponse {
         (read == bytes.len()).then_some(response)
     }
 
-    /// Verify this response proves `nullifier` is in the archived history,
-    /// against a root signed by *exactly* `expected_validator` (same pinning
-    /// rules as the vRPC responses).
-    pub fn verify(&self, expected_validator: &XOnlyPublicKey) -> bool {
+    /// Verify this response proves `expected_nullifier` is in the archived
+    /// history, against a root signed by *exactly* `expected_validator` (same
+    /// pinning rules as the vRPC responses, including the request-binding
+    /// check that the response answers the nullifier asked about).
+    pub fn verify(&self, expected_validator: &XOnlyPublicKey, expected_nullifier: &Digest) -> bool {
+        if &self.nullifier != expected_nullifier {
+            return false;
+        }
         if &self.signed_root.validator != expected_validator || !self.signed_root.verify() {
             return false;
         }
@@ -210,9 +213,38 @@ mod tests {
     }
 
     fn archive() -> Archive {
-        Archive::new(ValidatorKey::new(
-            SecretKey::from_slice(&[7u8; 32]).unwrap(),
-        ))
+        Archive::new(
+            4,
+            ValidatorKey::new(SecretKey::from_slice(&[7u8; 32]).unwrap()),
+        )
+    }
+
+    #[test]
+    fn rejects_replays_within_the_window_like_a_full_node() {
+        // A re-published sigil within the window B must not be appended a
+        // second time, so the archive-only inclusion root matches a full
+        // node's (which rejects the replay via its SMT).
+        let mut archive = archive(); // B = 4
+        let mut full = crate::ledger::Ledger::<crate::ledger::FullState>::new(
+            crate::ledger::LedgerConfig::new(4),
+        );
+
+        let block = |i: u128| encode_bundle(&[sigil(i)]);
+        for i in 1..=3u128 {
+            archive.ingest_block(i as u32, [block(i)]);
+            full.ingest_block(i as u32, [block(i)]);
+        }
+        // Replay sigil(1) in a later block, still inside B=4.
+        let replay = archive.ingest_block(4, [block(1)]);
+        assert_eq!(replay.accepted, 0, "replay within the window is rejected");
+        full.ingest_block(4, [block(1)]);
+
+        // The archive's inclusion root equals the full node's.
+        assert_eq!(
+            archive.signed_root().root.inclusion,
+            full.root().inclusion,
+            "archive MMR must not diverge on a replay"
+        );
     }
 
     #[test]
@@ -227,11 +259,13 @@ mod tests {
         archive.ingest_block(1, [encode_bundle(&[sigil(1)])]);
         let response = archive.inclusion(sigil(1).nullifier()).unwrap();
         let wire = ArchiveInclusionResponse::from_bytes(&response.to_bytes()).unwrap();
-        assert!(wire.verify(&validator));
+        assert!(wire.verify(&validator, &sigil(1).nullifier()));
 
-        // A response is worthless against a different validator key.
+        // A response is worthless against a different validator key...
         let other = ValidatorKey::new(SecretKey::from_slice(&[8u8; 32]).unwrap());
-        assert!(!wire.verify(&other.public()));
+        assert!(!wire.verify(&other.public(), &sigil(1).nullifier()));
+        // ...or as an answer for a nullifier other than the one it proves.
+        assert!(!wire.verify(&validator, &sigil(2).nullifier()));
     }
 
     #[test]
@@ -245,10 +279,8 @@ mod tests {
         }
         // The very first sigil is still provable against the *current* root.
         let response = archive.inclusion(sigil(1).nullifier()).unwrap();
-        assert!(response.verify(&validator));
-        // A proof for one nullifier does not verify another.
-        let mut swapped = response;
-        swapped.nullifier = sigil(2).nullifier();
-        assert!(!swapped.verify(&validator));
+        assert!(response.verify(&validator, &sigil(1).nullifier()));
+        // A proof for one nullifier does not verify as an answer for another.
+        assert!(!response.verify(&validator, &sigil(2).nullifier()));
     }
 }

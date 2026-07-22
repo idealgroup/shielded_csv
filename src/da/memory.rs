@@ -5,7 +5,7 @@
 //! [`scanner`](NullifierDa::scanner) replays those blocks in order, awaiting
 //! new ones as they arrive. It lets the wallet → publisher → scan → validator
 //! loop run entirely in-process, with no Bitcoin backend or funded wallet —
-//! the default for the `publisher` binary and for tests.
+//! the default for the `node` binary and for tests.
 
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};

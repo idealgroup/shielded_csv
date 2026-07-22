@@ -3,7 +3,7 @@
 //! A wallet posts a wire-encoded [`Transaction`] to `POST /tx`; the handler
 //! decodes it, checks the placeholder proof, and hands the sigil to
 //! [`Publisher::submit`]. Publishing to the DA layer and ingesting scanned
-//! blocks are driven separately (see the `publisher` binary), so the API layer
+//! blocks are driven separately (by the `node` binary), so the API layer
 //! only needs shared access to the [`Publisher`].
 //!
 //! Routes:

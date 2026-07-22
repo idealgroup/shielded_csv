@@ -335,7 +335,7 @@ pub struct AnnexScanner {
 }
 
 impl AnnexScanner {
-    /// Override the tip poll interval (default [`DEFAULT_POLL_INTERVAL`]).
+    /// Override the tip poll interval (default 5s).
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
         self
@@ -448,7 +448,7 @@ pub enum DaError {
     MarkerNotFound,
     /// Esplora URL is not `https://`.
     InsecureEsploraUrl,
-    /// Payload exceeds [`MAX_DATA_LEN`].
+    /// Payload exceeds the annex size cap.
     DataTooLarge {
         len: usize,
         limit: usize,

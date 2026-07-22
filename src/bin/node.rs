@@ -1,23 +1,25 @@
 //! The shielded_csv node: one process running any combination of the three
-//! services, selected in the config (`enable = true` per section) —
+//! service roles, selected in the config (`enable = true` per section) —
 //! bitcoind-style.
 //!
 //! ```text
-//!               ┌── publisher (Ledger<FullState>,        [publisher] addr)
-//! DA --scan--┬--┼── vRPC      (Ledger<NonInclusionOnly>, [vrpc] addr)
-//!            │  └── archive   (Ledger<InclusionOnly>,    [archive] addr)
-//!            └── ONE scan loop feeds every enabled service
+//!                    ┌── publisher API  ([publisher] addr)
+//! DA --scan--> ONE --┼── vRPC API       ([vrpc] addr)
+//!            ledger  └── archive API    ([archive] addr)
 //! ```
 //!
-//! Compared to one process per service this shares the DA scanner (one
-//! esplora poll instead of three), the validator identity, and — with
-//! `da = "memory"` — the in-process DA log itself, so the whole verified
-//! payment loop works offline in a single process.
+//! Every enabled role reads and commits to **one shared ledger** of the most
+//! capable shape they require (`build_services` picks it): a publisher and/or
+//! vRPC share a pruned non-inclusion ledger; adding the archive upgrades it to
+//! a full ledger (the archive needs the history MMR); an archive-only node
+//! runs the inclusion-only shape. Exactly one committer (the publisher when
+//! enabled, else the vRPC, else the archive) ingests each scanned block, so
+//! there is a single cursor and no cross-service divergence.
 //!
-//! Each service keeps its own ledger state and cursor (they run different
-//! accumulators over different windows); a per-service guard skips blocks a
-//! service already ingested, so mixed cursors after a partial restart resume
-//! correctly.
+//! Compared to one process per role this shares the DA scanner (one esplora
+//! poll instead of three), the validator identity, the ledger state, and —
+//! with `da = "memory"` — the in-process DA log itself, so the whole verified
+//! payment loop works offline in a single process.
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -205,7 +207,7 @@ enum WindowHandle {
 }
 
 /// The archive handle: its own inclusion-only ledger (archive-only node), or
-/// the shared full ledger served through the internal [`FullVrpc`].
+/// the shared full ledger served through the internal `FullVrpc`.
 #[derive(Clone)]
 enum HistoryHandle {
     Own(SharedArchive),
@@ -303,10 +305,10 @@ impl<D: NullifierDa> Clone for Services<D> {
 }
 
 /// Build the enabled services over ONE shared ledger of the most capable
-/// shape they require: [`FullState`] when the archive runs (it needs the
-/// MMR), pruned [`NonInclusionOnly`] otherwise, and [`InclusionOnly`] (via a
-/// standalone [`Archive`]) for an archive-only node. Persistent state goes
-/// to the first configured `data_dir` ([archive] > [vrpc] > [publisher]).
+/// shape they require: `FullState` when the archive runs (it needs the
+/// MMR), pruned `NonInclusionOnly` otherwise, and `InclusionOnly` (via a
+/// standalone `Archive`) for an archive-only node. Persistent state goes
+/// to the first configured `data_dir` (`[archive]` > `[vrpc]` > `[publisher]`).
 fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<Services<D>> {
     let key = settings.validator_key.clone();
     let (p_cfg, v_cfg, a_cfg) = (
@@ -328,8 +330,10 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     if p_cfg.is_none() && v_cfg.is_none() {
         let a = a_cfg.expect("at least one service is enabled");
         let archive = match &a.data_dir {
-            Some(dir) => Archive::open(key, dir.clone()).context("opening archive state")?,
-            None => Archive::new(key),
+            Some(dir) => {
+                Archive::open(settings.window, key, dir.clone()).context("opening archive state")?
+            }
+            None => Archive::new(settings.window, key),
         };
         let archive = Arc::new(Mutex::new(archive));
         println!("services [{label}] use one inclusion-only ledger");

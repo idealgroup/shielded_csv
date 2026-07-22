@@ -262,42 +262,62 @@ pub fn history_leaf(height: u32, smt_root: &Digest) -> Digest {
     crate::poseidon::hash_bytes(&preimage)
 }
 
-/// MMR over the full nullifier history. Cannot enforce uniqueness on its
-/// own ([`LedgerState::is_spent`] is always `false`).
+/// MMR over the full nullifier history (archival), plus a set of the last
+/// `B` blocks' nullifiers. The MMR is append-only — it never expires — while
+/// the set slides with the consensus window so [`LedgerState::is_spent`]
+/// rejects replays within `B`, exactly as a full node does. Without it an
+/// archive would append a re-published sigil that a full node rejects,
+/// diverging its inclusion root; the set costs no proofs (the archive serves
+/// inclusion from the MMR) so a plain `HashSet` suffices.
 #[derive(Default)]
-pub struct InclusionOnly(pub MmrAccumulator);
+pub struct InclusionOnly {
+    pub mmr: MmrAccumulator,
+    /// Nullifiers of the last `B` nullifier-bearing blocks (replay guard).
+    recent: std::collections::HashSet<Digest>,
+}
 
 impl LedgerState for InclusionOnly {
     fn apply(&mut self, nullifiers: &[Digest]) {
-        self.0.batch_append(nullifiers.iter().copied());
+        self.mmr.batch_append(nullifiers.iter().copied());
+        self.recent.extend(nullifiers.iter().copied());
     }
 
-    fn expire(&mut self, _nullifiers: &[Digest]) {}
+    fn expire(&mut self, nullifiers: &[Digest]) {
+        // The MMR keeps history; only the replay-guard set slides.
+        for nullifier in nullifiers {
+            self.recent.remove(nullifier);
+        }
+    }
 
-    fn is_spent(&self, _nullifier: &Digest) -> bool {
-        false
+    fn is_spent(&self, nullifier: &Digest) -> bool {
+        self.recent.contains(nullifier)
     }
 
     fn root(&self) -> StateRoot {
         StateRoot {
-            inclusion: Some(self.0.get_root()),
+            inclusion: Some(self.mmr.get_root()),
             non_inclusion: None,
             smt_history: None,
         }
     }
 
     fn open(dir: &Path) -> io::Result<Self> {
-        Ok(Self(MmrAccumulator::open(dir)?))
+        Ok(Self {
+            mmr: MmrAccumulator::open(dir)?,
+            recent: std::collections::HashSet::new(),
+        })
     }
 
-    fn rebuild_window(&mut self, _nullifiers: &[Digest]) {}
+    fn rebuild_window(&mut self, nullifiers: &[Digest]) {
+        self.recent.extend(nullifiers.iter().copied());
+    }
 
     fn mmr_counts(&self) -> Option<(u64, u64)> {
-        Some((self.0.leaf_count(), self.0.node_count()))
+        Some((self.mmr.leaf_count(), self.mmr.node_count()))
     }
 
     fn truncate_mmr(&mut self, leaves: u64, nodes: u64) {
-        self.0.truncate(leaves, nodes);
+        self.mmr.truncate(leaves, nodes);
     }
 
     fn record_history(&mut self, _height: u32) {}
@@ -450,7 +470,6 @@ fn parse_bundle(data: &[u8]) -> Option<Vec<Sigil>> {
     (!sigils.is_empty()).then_some(sigils)
 }
 
-/// A full node generic over the accumulator state it maintains.
 /// The scan cursor: the last DA block a node ingested, for resume and reorg
 /// detection on restart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -513,6 +532,10 @@ pub fn share<S: LedgerState>(ledger: Ledger<S>) -> SharedLedger<S> {
     std::sync::Arc::new(std::sync::Mutex::new(ledger))
 }
 
+/// A ledger: the block-ingesting state machine, generic over the accumulator
+/// [`LedgerState`] it maintains. This is the shared core every service role
+/// runs — the publisher/vRPC/archive are views and query surfaces over one of
+/// these.
 pub struct Ledger<S: LedgerState> {
     config: LedgerConfig,
     state: S,
@@ -563,14 +586,15 @@ impl<S: LedgerState> Ledger<S> {
         let mut state = S::open(&dir)?;
         // Crash-consistency: truncate the MMRs back to the last checkpoint so
         // an append that outran its cursor is discarded before we resume (the
-        // same block is then re-ingested cleanly). A fresh dir has `None` and
-        // is left as-is.
-        if let Some((leaves, nodes)) = sidecar.mmr_counts {
-            state.truncate_mmr(leaves, nodes);
-        }
-        if let Some((leaves, nodes)) = sidecar.history_counts {
-            state.truncate_history(leaves, nodes);
-        }
+        // same block is then re-ingested cleanly). A missing count means no
+        // checkpoint has been written yet — including a crash during the very
+        // first commit_block, which can leave MMR files fsync'd but no sidecar
+        // — so truncate to empty rather than trusting the on-disk files, which
+        // would otherwise be re-ingested and double-appended.
+        let (mmr_leaves, mmr_nodes) = sidecar.mmr_counts.unwrap_or((0, 0));
+        state.truncate_mmr(mmr_leaves, mmr_nodes);
+        let (history_leaves, history_nodes) = sidecar.history_counts.unwrap_or((0, 0));
+        state.truncate_history(history_leaves, history_nodes);
         // Only the last `window_blocks` retained entries are live in the SMT;
         // older retained entries are history for rebuilding past windows.
         let expired_prefix = sidecar
@@ -851,7 +875,7 @@ fn compiled_non_inclusion(smt: &SmtAccumulator, nullifier: &Digest) -> CompiledN
 
 impl HistoryQueries for Ledger<InclusionOnly> {
     fn prove_nullifier(&self, nullifier: &Digest) -> Option<MmrInclusionProof> {
-        prove_in_mmr(&self.state.0, nullifier)
+        prove_in_mmr(&self.state.mmr, nullifier)
     }
 }
 
@@ -913,7 +937,7 @@ impl HistoryQueries for Ledger<FullState> {
 
 impl Ledger<InclusionOnly> {
     pub fn inclusion_proof(&self, leaf_index: u64) -> Option<MmrInclusionProof> {
-        self.state.0.get_inclusion_proof(&leaf_index)
+        self.state.mmr.get_inclusion_proof(&leaf_index)
     }
 }
 
@@ -1072,15 +1096,28 @@ mod tests {
     }
 
     #[test]
-    fn inclusion_only_node_has_no_window() {
+    fn inclusion_only_node_rejects_replays_within_the_window() {
+        // The archive shape publishes no SMT root, but still enforces the
+        // consensus window for replay rejection so its MMR matches a full
+        // node's.
         let mut node: Ledger<InclusionOnly> = Ledger::new(LedgerConfig::new(2));
         node.ingest_block(1, [bundle(&[1])]);
-        // No non-inclusion window → the repeat is accepted; history is
-        // append-only.
+
+        // Within the B=2 window, a replay of nullifier 1 is rejected — no
+        // double-append — and the node commits no non-inclusion root.
         let outcome = node.ingest_block(2, [bundle(&[1])]);
-        assert_eq!(outcome.accepted, 1);
-        assert_eq!(node.state().0.leaf_count(), 2);
+        assert_eq!(outcome.accepted, 0);
+        assert_eq!(node.state().mmr.leaf_count(), 1);
         assert!(outcome.root.non_inclusion.is_none());
+
+        // Once nullifier 1 has slid out of the B=2 window (two later
+        // nullifier-bearing blocks), it is unique again and is accepted —
+        // exactly as a full node's expired SMT would treat it.
+        node.ingest_block(3, [bundle(&[2])]);
+        node.ingest_block(4, [bundle(&[3])]);
+        let outcome = node.ingest_block(5, [bundle(&[1])]);
+        assert_eq!(outcome.accepted, 1);
+        assert_eq!(node.state().mmr.leaf_count(), 4);
     }
 
     #[test]
@@ -1142,6 +1179,35 @@ mod tests {
         let mut clean = Ledger::<FullState>::new(config);
         clean.ingest_block(1, [bundle(&[1])]);
         clean.ingest_block(2, [bundle(&[2])]);
+        assert_eq!(reopened.root(), clean.root());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_discards_mmr_appends_from_a_crash_before_the_first_checkpoint() {
+        // A crash during the very FIRST commit_block can leave the MMR files
+        // fsync'd but no sidecar written. Reopen must not trust those files.
+        let dir = std::env::temp_dir().join("scsv_ledger_first_crash_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = LedgerConfig::new(8);
+
+        // Ingest block 1 into the MMR/history files WITHOUT ever checkpointing
+        // (no sidecar is written) — i.e. a crash before the first save.
+        {
+            let mut ledger = Ledger::<FullState>::open(config, dir.clone()).unwrap();
+            ledger.ingest_block(1, [bundle(&[1])]);
+        }
+
+        // Reopen: with no sidecar, the un-checkpointed appends are discarded,
+        // so the node resumes from an empty ledger and re-scans block 1 once.
+        let mut reopened = Ledger::<FullState>::open(config, dir.clone()).unwrap();
+        assert_eq!(reopened.root(), Ledger::<FullState>::new(config).root());
+        assert_eq!(reopened.cursor(), None);
+
+        reopened.commit_block(1, [1u8; 32], [bundle(&[1])]).unwrap();
+        let mut clean = Ledger::<FullState>::new(config);
+        clean.ingest_block(1, [bundle(&[1])]);
         assert_eq!(reopened.root(), clean.root());
 
         std::fs::remove_dir_all(&dir).unwrap();

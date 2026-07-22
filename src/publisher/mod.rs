@@ -170,7 +170,9 @@ where
         let Some(proof) = &tx.uniqueness else {
             return Err(SubmitError::MissingUniquenessProof);
         };
-        if proof.nullifier != tx.sigil.nullifier() || !proof.verify(&validator) {
+        // `verify` binds the proof to this sigil's own nullifier, so a proof
+        // minted for some other nullifier cannot be replayed here.
+        if !proof.verify(&validator, &tx.sigil.nullifier()) {
             return Err(SubmitError::InvalidUniquenessProof);
         }
         Ok(())

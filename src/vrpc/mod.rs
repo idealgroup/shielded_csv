@@ -71,7 +71,7 @@ pub struct VrpcService<S: LedgerState> {
 pub type Vrpc = VrpcService<NonInclusionOnly>;
 
 /// A vRPC over a full ledger: serves the same window queries *plus* — via
-/// [`ArchiveApi`](crate::archive::ArchiveApi) — full-history inclusion
+/// [`ArchiveApi`] — full-history inclusion
 /// proofs, from one shared state.
 pub type FullVrpc = VrpcService<FullState>;
 
@@ -284,14 +284,20 @@ impl NonInclusionResponse {
         (read == bytes.len()).then_some(response)
     }
 
-    /// Verify this response proves `nullifier` is absent from the window,
-    /// against a root signed by `expected_validator`. In order:
+    /// Verify this response proves `expected_nullifier` is absent from the
+    /// window, against a root signed by `expected_validator`. In order:
     ///
-    /// 1. the root is signed by *exactly* `expected_validator` (a valid
+    /// 1. the response answers the nullifier the caller asked about (an
+    ///    untrusted server must not be able to substitute a proof for a
+    ///    *different* nullifier that happens to be absent),
+    /// 2. the root is signed by *exactly* `expected_validator` (a valid
     ///    signature by any other key proves nothing),
-    /// 2. that root carries a non-inclusion (SMT) commitment,
-    /// 3. the compiled proof shows the nullifier's key maps to the zero value.
-    pub fn verify(&self, expected_validator: &XOnlyPublicKey) -> bool {
+    /// 3. that root carries a non-inclusion (SMT) commitment,
+    /// 4. the compiled proof shows the nullifier's key maps to the zero value.
+    pub fn verify(&self, expected_validator: &XOnlyPublicKey, expected_nullifier: &Digest) -> bool {
+        if &self.nullifier != expected_nullifier {
+            return false;
+        }
         if &self.signed_root.validator != expected_validator || !self.signed_root.verify() {
             return false;
         }
@@ -334,9 +340,19 @@ impl HistoricalNonInclusionResponse {
     }
 
     /// Verify against `expected_validator` (same pinning rules as
-    /// [`NonInclusionResponse::verify`]): signed current root, historical
-    /// root committed in its SMT-history MMR, nullifier absent from it.
-    pub fn verify(&self, expected_validator: &XOnlyPublicKey) -> bool {
+    /// [`NonInclusionResponse::verify`]): the response answers the
+    /// `expected_nullifier` *and* the `expected_height` the caller asked
+    /// about, the current root is signed, the historical root is committed in
+    /// its SMT-history MMR, and the nullifier is absent from it.
+    pub fn verify(
+        &self,
+        expected_validator: &XOnlyPublicKey,
+        expected_nullifier: &Digest,
+        expected_height: u32,
+    ) -> bool {
+        if &self.nullifier != expected_nullifier || self.historical.height != expected_height {
+            return false;
+        }
         if &self.signed_root.validator != expected_validator || !self.signed_root.verify() {
             return false;
         }
@@ -358,7 +374,7 @@ pub struct InclusionResponse {
     pub proof: CompiledInclusionProof,
     /// The validator-signed root the proof verifies against.
     pub signed_root: SignedRoot,
-    /// The window `B'` the serving vRPC covers.
+    /// The consensus uniqueness window `B`.
     pub window_blocks: u32,
     /// The vRPC's last ingested DA height (freshness), or `None`.
     pub tip_height: Option<u32>,
@@ -378,10 +394,14 @@ impl InclusionResponse {
         (read == bytes.len()).then_some(response)
     }
 
-    /// Verify this response proves `nullifier` is present in the window,
-    /// against a root signed by `expected_validator` (same pinning rules as
-    /// [`NonInclusionResponse::verify`]).
-    pub fn verify(&self, expected_validator: &XOnlyPublicKey) -> bool {
+    /// Verify this response proves `expected_nullifier` is present in the
+    /// window, against a root signed by `expected_validator` (same pinning
+    /// rules as [`NonInclusionResponse::verify`], including the request-binding
+    /// check that the response answers the nullifier asked about).
+    pub fn verify(&self, expected_validator: &XOnlyPublicKey, expected_nullifier: &Digest) -> bool {
+        if &self.nullifier != expected_nullifier {
+            return false;
+        }
         if &self.signed_root.validator != expected_validator || !self.signed_root.verify() {
             return false;
         }
@@ -433,15 +453,18 @@ mod tests {
         // self-verifies against the validator's key across a wire round-trip.
         let response = vrpc.non_inclusion(sigil(2).nullifier());
         let wire = NonInclusionResponse::from_bytes(&response.to_bytes()).unwrap();
-        assert!(wire.verify(&validator));
+        assert!(wire.verify(&validator, &sigil(2).nullifier()));
 
         // A nullifier in the window must NOT prove non-inclusion.
         let spent = vrpc.non_inclusion(sigil(1).nullifier());
-        assert!(!spent.verify(&validator));
+        assert!(!spent.verify(&validator, &sigil(1).nullifier()));
 
-        // A response is worthless against a different validator key.
+        // A response is worthless against a different validator key...
         let other = ValidatorKey::new(SecretKey::from_slice(&[8u8; 32]).unwrap());
-        assert!(!response.verify(&other.public()));
+        assert!(!response.verify(&other.public(), &sigil(2).nullifier()));
+        // ...or when re-purposed as an answer for a different nullifier (an
+        // untrusted server must not substitute a proof for another nullifier).
+        assert!(!response.verify(&validator, &sigil(3).nullifier()));
     }
 
     #[test]
@@ -456,21 +479,27 @@ mod tests {
 
         // Consensus-honest: sigil(1) has expired from the B=2 window, so its
         // CURRENT non-inclusion verifies (that is what consensus says).
-        assert!(vrpc.non_inclusion(sigil(1).nullifier()).verify(&validator));
+        assert!(
+            vrpc.non_inclusion(sigil(1).nullifier())
+                .verify(&validator, &sigil(1).nullifier())
+        );
 
         // The historical window as of block 1 still proves what mattered at
         // publication time: a fresh nullifier was absent...
         let fresh = sigil(9).nullifier();
         let response = vrpc.historical_non_inclusion(fresh, 1).unwrap();
         let wire = HistoricalNonInclusionResponse::from_bytes(&response.to_bytes()).unwrap();
-        assert!(wire.verify(&validator));
+        assert!(wire.verify(&validator, &fresh, 1));
+        // ...bound to the height asked about: the same proof must not pass as
+        // an answer for a different height.
+        assert!(!wire.verify(&validator, &fresh, 2));
 
         // ...while sigil(1) itself was PRESENT at block 1, so its historical
         // "non-inclusion" must not verify.
         let spent = vrpc
             .historical_non_inclusion(sigil(1).nullifier(), 1)
             .unwrap();
-        assert!(!spent.verify(&validator));
+        assert!(!spent.verify(&validator, &sigil(1).nullifier(), 1));
 
         // A height bearing no nullifiers is not provable, and neither is one
         // beyond retention.
@@ -492,11 +521,11 @@ mod tests {
         vrpc.ingest_block(1, [encode_bundle(&[sigil(1)])]);
         let response = vrpc.inclusion(sigil(1).nullifier()).unwrap();
         let wire = InclusionResponse::from_bytes(&response.to_bytes()).unwrap();
-        assert!(wire.verify(&validator));
+        assert!(wire.verify(&validator, &sigil(1).nullifier()));
 
         // ...but is worthless against a different validator key.
         let other = ValidatorKey::new(SecretKey::from_slice(&[8u8; 32]).unwrap());
-        assert!(!wire.verify(&other.public()));
+        assert!(!wire.verify(&other.public(), &sigil(1).nullifier()));
 
         // Expired out of the window: membership is no longer provable.
         vrpc.ingest_block(2, [encode_bundle(&[sigil(2)])]);
@@ -521,26 +550,30 @@ mod tests {
         vrpc.ingest_block(1, [encode_bundle(&[sigil(1)])]);
 
         // Window side (SMT): spent, so no non-inclusion, and membership holds.
-        assert!(!vrpc.non_inclusion(nullifier).verify(&validator));
-        assert!(vrpc.inclusion(nullifier).unwrap().verify(&validator));
+        assert!(!vrpc.non_inclusion(nullifier).verify(&validator, &nullifier));
+        assert!(
+            vrpc.inclusion(nullifier)
+                .unwrap()
+                .verify(&validator, &nullifier)
+        );
         // History side (MMR, via the archive API) — same ledger, same ingest.
         assert!(
             ArchiveApi::inclusion(&vrpc, nullifier)
                 .unwrap()
-                .verify(&validator)
+                .verify(&validator, &nullifier)
         );
 
-        // Two more blocks expire the spend from the B'=2 window: the window
+        // Two more blocks expire the spend from the B=2 window: the window
         // truthfully forgets it...
         vrpc.ingest_block(2, [encode_bundle(&[sigil(2)])]);
         vrpc.ingest_block(3, [encode_bundle(&[sigil(3)])]);
-        assert!(vrpc.non_inclusion(nullifier).verify(&validator));
+        assert!(vrpc.non_inclusion(nullifier).verify(&validator, &nullifier));
         assert!(vrpc.inclusion(nullifier).is_none());
         // ...while the SAME service still proves the full history.
         assert!(
             ArchiveApi::inclusion(&vrpc, nullifier)
                 .unwrap()
-                .verify(&validator)
+                .verify(&validator, &nullifier)
         );
     }
 

@@ -38,6 +38,11 @@ impl AccountState {
 /// roots. Every [`State`] transition returns a fresh [`SignedRoot`]
 /// attestation, and each update requires the previous one — so the validity
 /// proofs chain from root to root.
+///
+/// This is the *exploratory* `Claim`/`State`-trait wiring, not a running
+/// service: the node's services attest roots with [`ValidatorKey`] directly
+/// (see the `vrpc`/`archive`/`publisher` modules). Kept to prototype the
+/// account-state transition abstraction.
 pub struct Validator {
     ledger: Ledger<FullState>,
     key: ValidatorKey,

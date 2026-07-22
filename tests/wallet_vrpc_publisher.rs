@@ -26,18 +26,18 @@ async fn wallet_fetches_proof_from_vrpc_and_publisher_verifies_it() {
     let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
     let vpub = validator.public();
 
-    // The vRPC: a pruned non-inclusion ledger over a wide window (B'=16),
-    // signing roots with `validator`.
+    // The vRPC and the publisher run the SAME consensus window B=8 (as every
+    // node must); the vRPC additionally retains B'=16 blocks of history.
     let mut vrpc = Vrpc::new(
         VrpcConfig {
-            window_blocks: 16,
-            retention_blocks: 32,
+            window_blocks: 8,
+            retention_blocks: 16,
         },
         validator,
     );
 
-    // The publisher: consensus window B=8, and it REQUIRES every submission to
-    // carry a non-inclusion proof signed by the vRPC's validator.
+    // The publisher REQUIRES every submission to carry a non-inclusion proof
+    // signed by the vRPC's validator.
     let mut publisher = Publisher::new(
         da.clone(),
         PublisherConfig {
@@ -60,7 +60,7 @@ async fn wallet_fetches_proof_from_vrpc_and_publisher_verifies_it() {
     // sigil's commitment binds the anchor.
     let nullifier = wallet.next_nullifier();
     let proof = vrpc.non_inclusion(nullifier);
-    assert!(proof.verify(&vpub));
+    assert!(proof.verify(&vpub, &nullifier));
     wallet.anchor_ledger_state(proof.signed_root.root);
     let (coin, tx) = wallet.send(recipient, Value(3)).unwrap();
     assert_eq!(tx.sigil.nullifier(), nullifier);
@@ -106,7 +106,7 @@ async fn wallet_fetches_proof_from_vrpc_and_publisher_verifies_it() {
 
     // The nullifier is now spent within the window: the vRPC no longer proves
     // its non-inclusion, and the publisher's own ledger rejects a re-spend.
-    assert!(!vrpc.non_inclusion(nullifier).verify(&vpub));
+    assert!(!vrpc.non_inclusion(nullifier).verify(&vpub, &nullifier));
     assert_eq!(publisher.submit(tx.sigil), Err(SubmitError::Spent));
 
     // Receive-side: before crediting the coin, the recipient asks the vRPC to
@@ -115,7 +115,7 @@ async fn wallet_fetches_proof_from_vrpc_and_publisher_verifies_it() {
     let landed = vrpc
         .inclusion(nullifier)
         .expect("the spend is in the window");
-    assert!(landed.verify(&vpub));
+    assert!(landed.verify(&vpub, &nullifier));
     recipient_wallet.receive(&coin).unwrap();
     assert_eq!(recipient_wallet.balance(), Value(3));
 
@@ -141,8 +141,8 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     let key = || ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
     let vpub = key().public();
 
-    // A deliberately tiny vRPC window (B'=2) so history expires quickly; the
-    // archive keeps everything.
+    // A deliberately tiny consensus window B=2 so history expires from the SMT
+    // quickly; the vRPC retains B'=4 and the archive keeps everything.
     let mut vrpc = Vrpc::new(
         VrpcConfig {
             window_blocks: 2,
@@ -150,7 +150,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
         },
         key(),
     );
-    let mut archive = Archive::new(key());
+    let mut archive = Archive::new(2, key());
     let mut publisher = Publisher::new(
         da.clone(),
         PublisherConfig {
@@ -168,7 +168,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     // Alice pays Bob, anchored to the verified root, and hands over one code.
     let nullifier = alice.next_nullifier();
     let proof = vrpc.non_inclusion(nullifier);
-    assert!(proof.verify(&vpub));
+    assert!(proof.verify(&vpub, &nullifier));
     alice.anchor_ledger_state(proof.signed_root.root);
     let (coin, tx) = alice.send(bob.address(), Value(3)).unwrap();
     assert_eq!(alice.last_nullifier(), Some(nullifier));
@@ -199,10 +199,15 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
 
     // Fresh: Alice's `confirm` succeeds against the vRPC window, and the
     // archive agrees.
-    assert!(vrpc.inclusion(nullifier).unwrap().verify(&vpub));
-    assert!(archive.inclusion(nullifier).unwrap().verify(&vpub));
+    assert!(vrpc.inclusion(nullifier).unwrap().verify(&vpub, &nullifier));
+    assert!(
+        archive
+            .inclusion(nullifier)
+            .unwrap()
+            .verify(&vpub, &nullifier)
+    );
 
-    // Two more nullifier-bearing blocks push the spend out of B'=2.
+    // Two more nullifier-bearing blocks push the spend out of the B=2 window.
     for _ in 0..2 {
         let mut w = Wallet::generate(&mut rng);
         w.mint(Value(2)).unwrap();
@@ -226,12 +231,12 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     // truthfully attests the nullifier's NON-inclusion over its window, which
     // read alone would suggest the coin was never paid for.
     assert!(vrpc.inclusion(nullifier).is_none());
-    assert!(vrpc.non_inclusion(nullifier).verify(&vpub));
+    assert!(vrpc.non_inclusion(nullifier).verify(&vpub, &nullifier));
 
     // The archive fallback: the spend is still provable against the *current*
     // signed root, so Bob verifies the old coin and credits it.
     let landed = archive.inclusion(code.nullifier).unwrap();
-    assert!(landed.verify(&vpub));
+    assert!(landed.verify(&vpub, &code.nullifier));
     bob.anchor_ledger_state(landed.signed_root.root);
     bob.receive(&Coin {
         identifier: code.identifier,

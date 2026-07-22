@@ -145,7 +145,10 @@ impl VrpcClient {
         nullifier: &Digest,
         validator: &XOnlyPublicKey,
     ) -> Result<bool, ClientError> {
-        Ok(self.non_inclusion(nullifier).await?.verify(validator))
+        Ok(self
+            .non_inclusion(nullifier)
+            .await?
+            .verify(validator, nullifier))
     }
 
     async fn get_bytes(&self, path: &str) -> Result<Vec<u8>, ClientError> {
@@ -244,7 +247,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(historical.verify(&validator));
+        assert!(historical.verify(&validator, &sigil(2).nullifier(), 1));
         assert!(
             client
                 .historical_non_inclusion(&sigil(2).nullifier(), 42)
@@ -255,7 +258,7 @@ mod tests {
 
         // Inclusion: the spent nullifier proves membership; an unseen one 404s.
         let included = client.inclusion(&sigil(1).nullifier()).await.unwrap();
-        assert!(included.unwrap().verify(&validator));
+        assert!(included.unwrap().verify(&validator, &sigil(1).nullifier()));
         assert!(
             client
                 .inclusion(&sigil(2).nullifier())

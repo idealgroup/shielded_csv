@@ -1,10 +1,12 @@
-//! One config file for every binary, `bitcoin.conf`-style.
+//! One config file for both binaries, `bitcoin.conf`-style.
 //!
-//! All four services read the *same* `shielded_csv.toml`: shared settings
-//! (the DA backend, the funded key, the validator identity) live at the top
-//! level, per-service settings in `[publisher]` / `[vrpc]` / `[archive]` /
-//! `[wallet]` sections. A binary reads the top level plus its own section and
-//! ignores the others — so one file describes a whole deployment.
+//! The `node` and `wallet` binaries read the *same* `shielded_csv.toml`:
+//! shared settings (the DA backend, the consensus window, the funded key, the
+//! validator identity) live at the top level, per-role settings in
+//! `[publisher]` / `[vrpc]` / `[archive]` / `[wallet]` sections. The node
+//! reads the top level plus whichever service sections it runs; the wallet
+//! reads the top level plus `[wallet]` — so one file describes a whole
+//! deployment.
 //!
 //! The wallet additionally *derives* its service endpoints from the sections
 //! the services bind to ([`Config::wallet_publisher`] etc.): set

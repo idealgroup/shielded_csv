@@ -212,6 +212,10 @@ impl AccountState {
 #[derive(Debug, Clone)]
 pub struct Account {
     id: ID,
+    // Held for the exploratory State-trait account model (signing transitions
+    // via [`crate::state::ledger::Validator`]); the shipping wallet
+    // ([`crate::wallet::Wallet`]) derives its keys from a BIP32 seed instead.
+    #[allow(dead_code)]
     privkey: PrivateKey,
     /// Blinding factor opening the account's address.
     blind: u128,

@@ -27,18 +27,12 @@
 //!     - stateValidityRelation: all sigils are valid
 //!     - stateValidityProof: consensus signature
 
-#[allow(dead_code)]
-#[allow(unused_variables)]
 pub mod resource;
 
-#[allow(dead_code)]
-#[allow(unused_variables)]
 pub mod claim;
 
 pub mod config;
 
-#[allow(dead_code)]
-#[allow(unused_variables)]
 pub mod state;
 
 pub mod archive;
