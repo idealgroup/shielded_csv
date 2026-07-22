@@ -245,6 +245,7 @@ where
             proof: ledger.compiled_inclusion_proof(&nullifier)?,
             signed_root: self.validator.sign(ledger.root()),
             window_blocks: self.config.window_blocks,
+            history_leaves: ledger.history_leaf_count(),
             tip_height: ledger.last_height(),
         })
     }
@@ -257,6 +258,7 @@ impl ArchiveApi for FullVrpc {
             nullifier,
             proof: ledger.prove_nullifier(&nullifier)?,
             signed_root: self.validator.sign(ledger.root()),
+            history_leaves: ledger.history_leaf_count(),
             tip_height: ledger.last_height(),
         })
     }
@@ -450,6 +452,9 @@ pub struct InclusionResponse {
     pub signed_root: SignedRoot,
     /// The consensus uniqueness window `B`.
     pub window_blocks: u32,
+    /// The SMT-history leaf count at `signed_root` — the target a recipient
+    /// requests a consistency proof up to when advancing its anchor.
+    pub history_leaves: u64,
     /// The vRPC's last ingested DA height (freshness), or `None`.
     pub tip_height: Option<u32>,
 }

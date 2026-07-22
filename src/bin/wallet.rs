@@ -345,15 +345,18 @@ async fn receive(
                 "the sender's nullifier is required to verify their transaction \
                  (pass --coin or --nullifier; the sender's `send` prints both)",
             )?;
-            let (root, provenance) = verified_inclusion(vrpc, archive, &validator, &nullifier)
-                .await?
-                .context(
-                    "the sender's transaction is not on the ledger (not in the vRPC window, \
-                     nor the archive if one is configured) — not crediting",
-                )?;
+            let (root, leaves, provenance) =
+                verified_inclusion(vrpc, archive, &validator, &nullifier)
+                    .await?
+                    .context(
+                        "the sender's transaction is not on the ledger (not in the vRPC window, \
+                         nor the archive if one is configured) — not crediting",
+                    )?;
             println!("  verified: sender's nullifier is on the ledger ({provenance})");
-            // Advance the account's ledger anchor to the verified root.
-            wallet.anchor_ledger_state(root);
+            // Advance the account's trusted anchor to that root (the spec's
+            // "update accumulator" relation), verifying the append-only chain —
+            // the coin's inclusion was checked against this same root.
+            advance_anchor(&mut wallet, vrpc, archive, root, leaves).await?;
         }
         (Some(_), None) | (None, Some(_)) => {
             anyhow::bail!("--vrpc and --validator must be set together");
@@ -439,13 +442,14 @@ async fn verified_inclusion(
     archive: Option<&str>,
     validator: &XOnlyPublicKey,
     nullifier: &[u8; 32],
-) -> anyhow::Result<Option<(StateRoot, String)>> {
+) -> anyhow::Result<Option<(StateRoot, u64, String)>> {
     if let Some(proof) = VrpcClient::new(vrpc).inclusion(nullifier).await? {
         if !proof.verify(validator, nullifier) {
             anyhow::bail!("vRPC returned an invalid inclusion proof");
         }
         return Ok(Some((
             proof.signed_root.root,
+            proof.history_leaves,
             format!(
                 "vRPC window B={}, tip {}",
                 proof.window_blocks,
@@ -464,6 +468,7 @@ async fn verified_inclusion(
     }
     Ok(Some((
         proof.signed_root.root,
+        proof.history_leaves,
         format!(
             "archive full history, tip {}",
             proof.tip_height.map_or("none".into(), |h| h.to_string()),
@@ -487,7 +492,7 @@ async fn confirm(
     let validator = parse_validator(validator)?;
     println!("confirming nullifier {}", hex::encode(nullifier));
     match verified_inclusion(vrpc, archive, &validator, &nullifier).await? {
-        Some((_, provenance)) => {
+        Some((_, _, provenance)) => {
             println!("confirmed: the last payment is on the ledger ({provenance})");
             Ok(())
         }

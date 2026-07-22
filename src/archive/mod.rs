@@ -151,6 +151,7 @@ impl Archive {
             nullifier,
             proof: self.ledger.prove_nullifier(&nullifier)?,
             signed_root: self.signed_root(),
+            history_leaves: self.ledger.history_leaf_count(),
             tip_height: self.ledger.last_height(),
         })
     }
@@ -228,6 +229,9 @@ pub struct ArchiveInclusionResponse {
     pub proof: MmrInclusionProof,
     /// The validator-signed root the proof verifies against.
     pub signed_root: SignedRoot,
+    /// The SMT-history leaf count at `signed_root` — the consistency target a
+    /// recipient advances its anchor up to.
+    pub history_leaves: u64,
     /// The archive's last ingested DA height (freshness), or `None`.
     pub tip_height: Option<u32>,
 }
