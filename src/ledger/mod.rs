@@ -47,7 +47,7 @@ use crate::claim::sigil::{Sigil, decode_bundle};
 use crate::ledger::accumulator::{
     Accumulator, InclusionAccumulator, NonInclusionAccumulator, RemovableAccumulator,
 };
-use crate::ledger::mmr::{MmrAccumulator, MmrInclusionProof};
+use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof, MmrInclusionProof};
 use crate::ledger::smt::{
     CompiledInclusionProof, CompiledNonInclusionProof, SmtAccumulator, SmtNonInclusionProof, key_of,
 };
@@ -808,6 +808,24 @@ pub trait WindowQueries {
         nullifier: &Digest,
         height: u32,
     ) -> Option<HistoricalNonInclusion>;
+
+    /// The number of leaves in the SMT-history MMR — one per nullifier-bearing
+    /// block ever ingested. Identifies the [`StateRoot::smt_history`] root's
+    /// position in the append-only log, so a client can request a consistency
+    /// proof from its anchored count to this one.
+    fn history_leaf_count(&self) -> u64;
+
+    /// An append-only consistency proof for the SMT-history MMR from
+    /// `from_leaves` to `to_leaves` — that the signed root at `to_leaves` is a
+    /// genuine extension of the client's anchored root at `from_leaves`. Lets
+    /// a light client verify a new root is a real successor of one it already
+    /// trusts, rather than a stale or forged root (see
+    /// [`MmrAccumulator::verify_consistency`]).
+    fn history_consistency_proof(
+        &self,
+        from_leaves: u64,
+        to_leaves: u64,
+    ) -> Option<MmrConsistencyProof>;
 }
 
 /// Rebuild the window SMT as of the retained entry at `height` and prove
@@ -901,6 +919,14 @@ impl WindowQueries for Ledger<NonInclusionOnly> {
             height,
         )
     }
+
+    fn history_leaf_count(&self) -> u64 {
+        self.state.history.leaf_count()
+    }
+
+    fn history_consistency_proof(&self, from: u64, to: u64) -> Option<MmrConsistencyProof> {
+        self.state.history.consistency_proof_between(from, to)
+    }
 }
 
 // A full ledger answers both: window queries from its SMT and history
@@ -926,6 +952,14 @@ impl WindowQueries for Ledger<FullState> {
             nullifier,
             height,
         )
+    }
+
+    fn history_leaf_count(&self) -> u64 {
+        self.state.history.leaf_count()
+    }
+
+    fn history_consistency_proof(&self, from: u64, to: u64) -> Option<MmrConsistencyProof> {
+        self.state.history.consistency_proof_between(from, to)
     }
 }
 

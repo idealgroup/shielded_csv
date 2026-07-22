@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::claim::coin::Coin;
 use crate::claim::sigil::AccountStateCommitment;
 use crate::ledger::StateRoot;
+use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
 use crate::resource::id::{Address, IDSeed, PrivateKey};
 use crate::resource::value::Value;
 use crate::state::account::{AccountState, BalanceError};
@@ -43,6 +44,10 @@ pub struct Wallet {
     /// The nullifier of the last published transition, if any — what a
     /// `confirm` checks landed on the ledger.
     last_nullifier: Option<[u8; 32]>,
+    /// The SMT-history leaf count at the anchored `ledger_state` — the
+    /// position the anchor's `smt_history` root commits to. A new root is
+    /// only trusted if it proves an append-only extension from here.
+    anchor_history_leaves: u64,
     state: AccountState,
 }
 
@@ -61,6 +66,9 @@ struct Persisted {
     ledger_state: StateRoot,
     /// The nullifier of the last published transition, if any.
     last_nullifier: Option<[u8; 32]>,
+    /// SMT-history leaf count at the anchored ledger root.
+    #[serde(default)]
+    anchor_history_leaves: u64,
 }
 
 impl Wallet {
@@ -75,6 +83,7 @@ impl Wallet {
             Vec::new(),
             StateRoot::empty(),
             None,
+            0,
         )
     }
 
@@ -88,6 +97,7 @@ impl Wallet {
         sent_coins: Vec<[u8; 32]>,
         ledger_state: StateRoot,
         last_nullifier: Option<[u8; 32]>,
+        anchor_history_leaves: u64,
     ) -> Self {
         let master = IDSeed(seed).master_xpriv();
         let owner = Address::derive(
@@ -108,6 +118,7 @@ impl Wallet {
             index,
             blind,
             last_nullifier,
+            anchor_history_leaves,
             state,
         }
     }
@@ -134,12 +145,53 @@ impl Wallet {
         self.ephemeral_privkey().derive_pubkey().to_bytes()
     }
 
-    /// Anchor the account state to a ledger root (e.g. a verified
-    /// [`SignedRoot`](crate::ledger::SignedRoot)'s root from a vRPC). The
-    /// anchor is part of the committed state, so call this *before* the send
-    /// that should bind it.
+    /// The SMT-history leaf count the current anchor commits to (0 before the
+    /// wallet has ever anchored to a real root).
+    pub fn anchor_history_leaves(&self) -> u64 {
+        self.anchor_history_leaves
+    }
+
+    /// Set the anchor root directly, without a consistency check (the caller
+    /// vouches for it). Trust-on-first-use / pre-consistency path; prefer
+    /// [`Self::try_advance_anchor`] once a consistency proof is available.
     pub fn anchor_ledger_state(&mut self, root: StateRoot) {
         self.state.ledger_state = root;
+    }
+
+    /// Advance the account's trusted anchor to `new_root` (at
+    /// `new_history_leaves` SMT-history leaves), but only if it is a genuine
+    /// append-only successor of the current anchor — so an untrusted server
+    /// cannot feed the wallet a stale or forged root.
+    ///
+    /// - First anchor (no prior `smt_history`): trust-on-first-use, accepted
+    ///   on the caller's signature check alone.
+    /// - Same root: a no-op success (no new blocks since).
+    /// - Otherwise: `consistency` must prove `new_root.smt_history` extends the
+    ///   anchor's `smt_history` (see [`MmrAccumulator::verify_consistency`]).
+    ///
+    /// The caller must have already verified `new_root` is validator-signed;
+    /// this only establishes it succeeds the root the wallet already trusts.
+    pub fn try_advance_anchor(
+        &mut self,
+        new_root: StateRoot,
+        new_history_leaves: u64,
+        consistency: Option<&MmrConsistencyProof>,
+    ) -> Result<(), WalletError> {
+        match (self.state.ledger_state.smt_history, new_root.smt_history) {
+            (None, _) => {} // trust-on-first-use
+            (Some(_), None) => return Err(WalletError::UnchainableRoot),
+            (Some(prev), Some(new)) if prev != new => {
+                let ok = consistency
+                    .is_some_and(|proof| MmrAccumulator::verify_consistency(&new, &prev, proof));
+                if !ok {
+                    return Err(WalletError::UnchainableRoot);
+                }
+            }
+            (Some(_), Some(_)) => {} // unchanged root
+        }
+        self.state.ledger_state = new_root;
+        self.anchor_history_leaves = new_history_leaves;
+        Ok(())
     }
 
     /// Credit `amount` to the balance (bootstrap mint — no bridge yet).
@@ -195,6 +247,7 @@ impl Wallet {
             sent_coins: self.state.sent_coins.clone(),
             ledger_state: self.state.ledger_state,
             last_nullifier: self.last_nullifier,
+            anchor_history_leaves: self.anchor_history_leaves,
         };
         bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
             .expect("wallet serialises")
@@ -214,6 +267,7 @@ impl Wallet {
             p.sent_coins,
             p.ledger_state,
             p.last_nullifier,
+            p.anchor_history_leaves,
         ))
     }
 }
@@ -260,6 +314,9 @@ pub enum WalletError {
     BadKeyfile,
     /// The string was not a valid coin handoff code.
     BadCoinCode,
+    /// A new ledger root could not be proven to extend the wallet's trusted
+    /// anchor (stale, forged, or missing consistency proof).
+    UnchainableRoot,
 }
 
 impl std::fmt::Display for WalletError {
@@ -267,6 +324,10 @@ impl std::fmt::Display for WalletError {
         match self {
             WalletError::BadKeyfile => write!(f, "keyfile is not a valid wallet"),
             WalletError::BadCoinCode => write!(f, "not a valid coin code"),
+            WalletError::UnchainableRoot => write!(
+                f,
+                "the ledger root does not provably extend the wallet's trusted anchor"
+            ),
         }
     }
 }
@@ -287,6 +348,7 @@ mod tests {
             Vec::new(),
             StateRoot::empty(),
             None,
+            0,
         )
     }
 
@@ -383,6 +445,57 @@ mod tests {
         assert!("not hex".parse::<CoinCode>().is_err());
         // Trailing data must not decode.
         assert!(format!("{code}00").parse::<CoinCode>().is_err());
+    }
+
+    #[test]
+    fn anchor_advances_only_on_a_valid_consistency_proof() {
+        use crate::claim::sigil::encode_bundle;
+        use crate::ledger::{FullState, Ledger, LedgerConfig, WindowQueries};
+        use crate::resource::id::IDSeed;
+
+        fn sigil(i: u128) -> crate::claim::sigil::Sigil {
+            let mut b = [0u8; 32];
+            b[..16].copy_from_slice(&i.to_le_bytes());
+            IDSeed(b)
+                .derive_privkey()
+                .sign_account_state(&crate::claim::sigil::AccountStateCommitment::dummy(i))
+        }
+
+        // A ledger produces the roots + consistency proofs a client chains on.
+        let mut ledger = Ledger::<FullState>::new(LedgerConfig::new(4));
+        ledger.ingest_block(1, [encode_bundle(&[sigil(1)])]);
+        let root1 = ledger.root();
+        let leaves1 = ledger.history_leaf_count();
+
+        let mut w = wallet(1);
+        // First anchor: trust-on-first-use, no proof needed.
+        w.try_advance_anchor(root1, leaves1, None).unwrap();
+        assert_eq!(w.state.ledger_state, root1);
+        assert_eq!(w.anchor_history_leaves(), leaves1);
+
+        // Ledger advances two blocks.
+        ledger.ingest_block(2, [encode_bundle(&[sigil(2)])]);
+        ledger.ingest_block(3, [encode_bundle(&[sigil(3)])]);
+        let root3 = ledger.root();
+        let leaves3 = ledger.history_leaf_count();
+        let proof = ledger.history_consistency_proof(leaves1, leaves3).unwrap();
+
+        // Without the proof (or with a wrong one), the new root is refused.
+        assert_eq!(
+            w.clone().try_advance_anchor(root3, leaves3, None),
+            Err(WalletError::UnchainableRoot)
+        );
+        // A forged root that the proof does not attest is refused.
+        let mut forged = root3;
+        forged.smt_history = Some([9u8; 32]);
+        assert_eq!(
+            w.clone().try_advance_anchor(forged, leaves3, Some(&proof)),
+            Err(WalletError::UnchainableRoot)
+        );
+        // The genuine successor, with its proof, advances the anchor.
+        w.try_advance_anchor(root3, leaves3, Some(&proof)).unwrap();
+        assert_eq!(w.state.ledger_state, root3);
+        assert_eq!(w.anchor_history_leaves(), leaves3);
     }
 
     #[test]

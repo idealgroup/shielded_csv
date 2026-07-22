@@ -20,7 +20,7 @@ use std::path::Path;
 
 use ckb_merkle_mountain_range::{
     Error as MmrError, MMR, MMRStoreReadOps, MMRStoreWriteOps, Merge, MerkleProof,
-    Result as MmrResult, leaf_index_to_pos, util::MemStore,
+    Result as MmrResult, leaf_index_to_mmr_size, leaf_index_to_pos, util::MemStore,
 };
 use serde::{Deserialize, Serialize};
 
@@ -335,6 +335,70 @@ impl InclusionAccumulator for MmrAccumulator {
     }
 }
 
+/// An append-only *consistency* proof between two states of this MMR: that
+/// the root at `prev_leaves` leaves is a genuine ancestor of the current
+/// root, extended by exactly `incremental` leaves. Plain data (serialises for
+/// the wire) verified standalone with [`MmrAccumulator::verify_consistency`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MmrConsistencyProof {
+    /// MMR size the proof was generated against (the current size).
+    mmr_size: u64,
+    /// Sibling/peak hashes proving the prior peaks live in the current MMR.
+    items: Vec<Digest>,
+    /// The leaf *node values* appended since `prev_leaves` (as stored in the
+    /// MMR, i.e. `hash_bytes(item)`), oldest first.
+    incremental: Vec<Digest>,
+}
+
+impl MmrAccumulator {
+    /// Prove the MMR at `to_leaves` leaves is an append-only extension of its
+    /// state at `from_leaves` leaves. Proving to a *specific* (possibly
+    /// historical) `to_leaves` — rather than always the current tip — lets a
+    /// client pin the target to a root it already trusts (e.g. the one a
+    /// response is signed against), so a concurrently advancing ledger cannot
+    /// race the check. `None` if the range is empty or out of the retained
+    /// history (`from_leaves >= to_leaves`, or `to_leaves` beyond the tip).
+    pub fn consistency_proof_between(
+        &self,
+        from_leaves: u64,
+        to_leaves: u64,
+    ) -> Option<MmrConsistencyProof> {
+        if from_leaves >= to_leaves || to_leaves > self.leaf_count() {
+            return None;
+        }
+        let positions: Vec<u64> = (from_leaves..to_leaves).map(leaf_index_to_pos).collect();
+        let incremental: Vec<Digest> = (from_leaves..to_leaves)
+            .map(|index| hash_bytes(&self.retrieve(&index).expect("retained leaf")))
+            .collect();
+        // A view of the MMR at the historical `to_leaves` size: the store
+        // holds every node, so a smaller size simply ignores later ones.
+        let to_size = leaf_index_to_mmr_size(to_leaves - 1);
+        let view: MMR<Digest, PoseidonMerge, &NodeStore> = MMR::new(to_size, &self.store);
+        let proof = view.gen_proof(positions).expect("valid positions");
+        Some(MmrConsistencyProof {
+            mmr_size: proof.mmr_size(),
+            items: proof.proof_items().to_vec(),
+            incremental,
+        })
+    }
+
+    /// Verify a [`MmrConsistencyProof`]: that `new_root` (the current,
+    /// trusted root) extends `prev_root` by an append-only sequence.
+    pub fn verify_consistency(
+        new_root: &Digest,
+        prev_root: &Digest,
+        proof: &MmrConsistencyProof,
+    ) -> bool {
+        // An unchanged root is trivially consistent (no blocks since).
+        if new_root == prev_root {
+            return proof.incremental.is_empty();
+        }
+        MerkleProof::<Digest, PoseidonMerge>::new(proof.mmr_size, proof.items.clone())
+            .verify_incremental(*new_root, *prev_root, proof.incremental.clone())
+            .unwrap_or(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,6 +410,58 @@ mod tests {
     #[test]
     fn empty_root_is_zero() {
         assert_eq!(MmrAccumulator::new().get_root(), ZERO_DIGEST);
+    }
+
+    #[test]
+    fn consistency_proofs_bind_append_only_extension() {
+        let mut acc = MmrAccumulator::new();
+        acc.batch_append((0..4).map(item));
+        let prev_root = acc.get_root();
+
+        // Extend by three leaves; the proof shows prev_root is an ancestor.
+        acc.batch_append((4..7).map(item));
+        let new_root = acc.get_root();
+        let proof = acc.consistency_proof_between(4, 7).unwrap();
+        assert!(MmrAccumulator::verify_consistency(
+            &new_root, &prev_root, &proof
+        ));
+
+        // A forged prior root (a different history) is rejected...
+        assert!(!MmrAccumulator::verify_consistency(
+            &new_root,
+            &item(99),
+            &proof
+        ));
+        // ...as is a stale "new" root that does not actually extend prev
+        // (regression: prev is not an ancestor of an *older* root).
+        let mut older = MmrAccumulator::new();
+        older.batch_append((0..2).map(item));
+        assert!(!MmrAccumulator::verify_consistency(
+            &older.get_root(),
+            &prev_root,
+            &proof
+        ));
+
+        // An unchanged root is trivially consistent (no blocks since).
+        let same = acc.consistency_proof_between(7, 7);
+        assert!(same.is_none());
+        assert!(MmrAccumulator::verify_consistency(
+            &new_root,
+            &new_root,
+            &MmrConsistencyProof {
+                mmr_size: 0,
+                items: vec![],
+                incremental: vec![]
+            }
+        ));
+
+        // Survives a serde round-trip (the wire path).
+        let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
+        let (wire, _): (MmrConsistencyProof, _) =
+            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert!(MmrAccumulator::verify_consistency(
+            &new_root, &prev_root, &wire
+        ));
     }
 
     #[test]
