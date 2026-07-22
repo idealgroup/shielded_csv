@@ -15,13 +15,13 @@
 use rand::{RngExt, rngs::StdRng};
 use serde::{Deserialize, Serialize};
 
+use crate::account::{AccountState, BalanceError};
 use crate::claim::coin::Coin;
 use crate::claim::sigil::AccountStateCommitment;
 use crate::ledger::StateRoot;
 use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
 use crate::resource::id::{Address, IDSeed, PrivateKey};
 use crate::resource::value::Value;
-use crate::state::account::{AccountState, BalanceError};
 use crate::transaction::{Transaction, TxProof};
 
 pub mod client;

@@ -8,9 +8,9 @@
 use bitcoin::hashes::{Hash, sha256};
 
 use crate::{
+    account::AccountState,
     claim::Claim,
     resource::{id::Address, value::Value},
-    state::account::AccountState,
 };
 
 /// A coin's unique identifier (a 32-byte hash).

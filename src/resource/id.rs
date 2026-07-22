@@ -1,6 +1,4 @@
-use crate::{
-    claim::sigil::Sigil, ledger::BlockHeight, resource::Resource, state::account::AccountState,
-};
+use crate::{account::AccountState, claim::sigil::Sigil, ledger::BlockHeight, resource::Resource};
 use bitcoin::Network;
 use bitcoin::bip32::{ChildNumber, Xpriv};
 use bitcoin::hashes::{Hash, sha256};

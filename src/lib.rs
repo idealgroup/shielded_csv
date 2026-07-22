@@ -33,6 +33,8 @@ pub mod claim;
 
 pub mod config;
 
+pub mod account;
+
 pub mod state;
 
 pub mod archive;

@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// A Poseidon commitment to an account state (see
-/// [`AccountState::commit`](crate::state::account::AccountState::commit)):
+/// [`AccountState::commit`](crate::account::AccountState::commit)):
 /// binds the owner, the current public key, the balance, both coin lists, and
 /// the ledger anchor, hidden by the account's blinding factor.
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]

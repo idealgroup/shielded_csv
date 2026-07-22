@@ -8,6 +8,7 @@
 //! real inclusion (MMR) / non-inclusion (SMT) proofs against its roots.
 
 use crate::{
+    account::AccountState,
     claim::sigil::{self, Sigil, Signature},
     ledger::{
         BlockHeight, FullState, Ledger, SignedRoot, StateRoot, ValidatorKey,
@@ -15,10 +16,7 @@ use crate::{
         smt::key_of,
     },
     resource::id::PublicKey,
-    state::{
-        State,
-        account::{AccountState, StateTransitionProof},
-    },
+    state::{State, account::StateTransitionProof},
 };
 
 impl AccountState {

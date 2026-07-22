@@ -1,9 +1,9 @@
 use std::ops::{AddAssign, SubAssign};
 
 use crate::{
+    account::AccountState,
     claim::coin::Coin,
     resource::{Resource, id::ID},
-    state::account::AccountState,
 };
 
 #[derive(Debug, PartialEq, Eq, Default, Clone, Copy, PartialOrd, Ord)]
