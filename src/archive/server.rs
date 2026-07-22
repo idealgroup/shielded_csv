@@ -10,6 +10,10 @@
 //! - `GET /root`            — the validator-signed [`SignedRoot`](crate::ledger::SignedRoot) (bincode).
 //! - `GET /inclusion/{hex}` — an [`ArchiveInclusionResponse`](crate::archive::ArchiveInclusionResponse)
 //!   for a nullifier given as 64 hex chars (bincode); 404 if never accepted.
+//! - `GET /non-inclusion/{hex}/{height}` — a historical non-inclusion proof.
+//! - `GET /non-inclusion-range/{hex}/{from}/{to}` — a range non-inclusion proof
+//!   tiling the SMT-history leaf range `[from, to]` (bincode).
+//! - `GET /consistency/{from}/{to}` — a root-consistency proof over any gap.
 
 use std::sync::Arc;
 
@@ -47,6 +51,10 @@ pub fn router<A: ArchiveApi + Send + 'static>(archive: Arc<Mutex<A>>) -> Router 
         .route(
             "/non-inclusion/{nullifier}/{height}",
             get(historical_non_inclusion::<A>),
+        )
+        .route(
+            "/non-inclusion-range/{nullifier}/{from}/{to}",
+            get(range_non_inclusion::<A>),
         )
         .route("/consistency/{from}/{to}", get(consistency::<A>))
         .with_state(archive)
@@ -136,6 +144,30 @@ async fn historical_non_inclusion<A: ArchiveApi + Send + 'static>(
             "no nullifier-bearing block at that height",
         )
             .into_response(),
+    }
+}
+
+async fn range_non_inclusion<A: ArchiveApi + Send + 'static>(
+    State(archive): State<Arc<Mutex<A>>>,
+    Path((nullifier, from, to)): Path<(String, u64, u64)>,
+) -> impl IntoResponse {
+    let nullifier = match parse_nullifier(&nullifier) {
+        Some(n) => n,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "nullifier must be 64 hex chars (32 bytes)",
+            )
+                .into_response();
+        }
+    };
+    match archive
+        .lock()
+        .await
+        .range_non_inclusion(nullifier, from, to)
+    {
+        Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
+        None => (StatusCode::NOT_FOUND, "range is empty or out of range").into_response(),
     }
 }
 

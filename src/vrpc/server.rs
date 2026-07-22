@@ -13,6 +13,9 @@
 //! - `GET /non-inclusion/{hex}/{height}` — a
 //!   [`HistoricalNonInclusionResponse`](crate::vrpc::HistoricalNonInclusionResponse) as of a past
 //!   nullifier-bearing block (bincode); 404 if unavailable.
+//! - `GET /non-inclusion-range/{hex}/{from}/{to}` — a
+//!   [`RangeNonInclusionResponse`](crate::vrpc::RangeNonInclusionResponse) tiling
+//!   the SMT-history leaf range `[from, to]` (bincode); 404 if pruned.
 //! - `GET /inclusion/{hex}`        — an [`InclusionResponse`](crate::vrpc::InclusionResponse) proving the
 //!   nullifier IS in the window (bincode); 404 if it is not.
 
@@ -56,6 +59,10 @@ where
         .route(
             "/non-inclusion/{nullifier}/{height}",
             get(historical_non_inclusion::<S>),
+        )
+        .route(
+            "/non-inclusion-range/{nullifier}/{from}/{to}",
+            get(range_non_inclusion::<S>),
         )
         .route("/inclusion/{nullifier}", get(inclusion::<S>))
         .route("/consistency/{from}/{to}", get(consistency::<S>))
@@ -152,6 +159,34 @@ where
         None => (
             StatusCode::NOT_FOUND,
             "no nullifier-bearing block at that height within retention",
+        )
+            .into_response(),
+    }
+}
+
+async fn range_non_inclusion<S>(
+    State(vrpc): State<Arc<Mutex<VrpcService<S>>>>,
+    Path((nullifier, from, to)): Path<(String, u64, u64)>,
+) -> impl IntoResponse
+where
+    S: LedgerState + Send + 'static,
+    Ledger<S>: WindowQueries,
+{
+    let nullifier = match parse_nullifier(&nullifier) {
+        Some(nullifier) => nullifier,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "nullifier must be 64 hex chars (32 bytes)",
+            )
+                .into_response();
+        }
+    };
+    match vrpc.lock().await.range_non_inclusion(nullifier, from, to) {
+        Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            "range is empty or an older hop is pruned beyond retention (try an archive)",
         )
             .into_response(),
     }

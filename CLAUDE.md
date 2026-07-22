@@ -1,0 +1,113 @@
+# shielded_csv
+
+A demo of the **Shielded CSV / Sheaf** protocol: a privacy ledger whose state lives
+in the Taproot **annex** of Bitcoin transactions (the DA layer), not in a separate
+chain. Spec: https://hackmd.io/0m_lNUfnTju2dciJCg9ZUA
+
+## What a client posts
+
+A **sigil** is the unit written to DA. It carries a **nullifier** (an x-only
+pubkey), a Poseidon **account-state commitment**, and a BIP340 Schnorr signature.
+Two claim kinds share this shape (`src/lib.rs`):
+
+- **Coins** — nullifier = the coin identifier; uniqueness is proven *relative to an
+  account*.
+- **Accounts** — nullifier = the current pubkey; uniqueness is proven *relative to
+  the ledger*. Rotating the key (a transition) nullifies the old pubkey and commits
+  the next account state.
+
+Validity is a client-side PCD proof; on the ledger side, validity is just the
+validator's signature over the state root.
+
+## Consensus state (three accumulators)
+
+Maintained per DA block; the demo lives in `src/ledger`. Only **nullifier-bearing**
+blocks advance the window. `StateRoot { inclusion, non_inclusion, smt_history }`
+(`ledger/mod.rs`) is what the validator signs.
+
+1. **Inclusion MMR** — insertion-order MMR of *every* valid nullifier, whole
+   history, append-only. Answers "was this ever accepted?" → **finality**.
+2. **Non-inclusion SMT** — sorted, merklized set of the nullifiers in the last
+   `window_blocks` (**B**). Answers "is this unspent right now?" → **uniqueness**
+   within the window.
+3. **Tree of old states** (`smt_history`) — an MMR over each block's non-inclusion
+   SMT root. Authenticates historical SMT roots so old non-inclusion proofs can be
+   checked against the current signed root.
+
+### Two windows
+
+- **B = `window_blocks`** — the uniqueness window. An SMT entry expires after B
+  nullifier-bearing blocks. Same value everywhere.
+- **B' = `retention_blocks` ≥ B** — how far back a server will *serve* historical
+  proofs. Retention does **not** change the root; it only bounds reach.
+
+## Services (one binary, `src/bin/node.rs`)
+
+`node` runs one shared `Ledger<S>`, one DA scan loop, one committer. Config sections
+toggle roles (`[publisher] enable = true`, `[vrpc]`, `[archive]`), bitcoin.conf
+style. The ledger takes the most capable shape any enabled role needs:
+
+- **Publisher** (`src/publisher`) — ingests sigils, enforces uniqueness, signs/commits
+  roots. Rejects a uniqueness proof whose SMT root isn't among the last B.
+- **vRPC** (`src/vrpc`) — serves non-inclusion / inclusion / consistency proofs.
+  `Vrpc` = `NonInclusionOnly` (window only); `FullVrpc` = `FullState`.
+- **Archive** (`src/archive`) — `Ledger<FullState>` with unbounded retention; keeps
+  all sigils and serves full-history inclusion + historical non-inclusion. `ArchiveApi`.
+
+Config: one `shielded_csv.toml`, CLI > file > default, `deny_unknown_fields`. See
+`config/shielded_csv.example.toml` and `config/mutinynet.toml`.
+`config/mutinynet.toml` references a **test-only** key that must only ever be funded
+on Mutinynet.
+
+## Client root-update
+
+A stateless client anchors to a signed root. To use a newer root it advances its
+anchor with an MMR **consistency proof** (old root is an ancestor of the new one),
+paired with non-inclusion of its next nullifier. Sourced by anchor age: vRPC within
+B', archive beyond. Wallet: `src/wallet`, `src/bin/wallet.rs` (`advance_anchor`,
+`try_advance_anchor`, `anchor_history_leaves`).
+
+## What is real vs. stubbed
+
+The demo implements the three accumulators, real Poseidon/SMT/MMR proofs, crash-
+consistent persistence, and the live annex DA path. **Stubbed:** the client-side PCD
+circuits (`TxProof` / `StateTransitionProof` are no-ops) — everything is modeled "as
+if the PCD would exist," so the data flows carry the right witnesses and only the
+recursive `verify()` is a no-op.
+
+## Lifetime uniqueness (range non-inclusion)
+
+The publisher enforces uniqueness only within the **window B**. Full **lifetime**
+uniqueness is non-inclusion over the whole range `[anchor, now]`, where `anchor` is
+the account's finalization point (when the current key became spendable). The spec's
+construction ("extend range given overlapping non-incl proof") tiles the range with
+**B-wide hops**: a window SMT root as of ordinal `o` proves non-inclusion over the B
+blocks `[o-B+1, o]`, so tiles spaced ≤ B apart cover `[anchor, now]` contiguously —
+`⌈(now − anchor)/B⌉` hops, each a `HistoricalNonInclusion` authenticated through the
+tree of old states.
+
+**Built (interim, no PCD):** `RangeNonInclusion { anchor_leaves, tip_leaves, tiles:
+Vec<HistoricalNonInclusion> }` in `ledger/mod.rs` — the unbounded `Vec` of window
+tiles, `verify` walking every tile and checking overlap coverage of the ordinal range
+(the tile ordinal is bound via `MmrAccumulator::verify_inclusion_at`). Produced by
+`WindowQueries::range_non_inclusion` on both ledger shapes; served by the vRPC (within
+B') and the archive (any gap — the dormant-client fallback) as `RangeNonInclusionResponse`
+over `GET /non-inclusion-range/{hex}/{from}/{to}`, with clients on both. Fully sound in
+the demo — the verifier re-checks every tile — it just doesn't fit a circuit.
+
+**Served, not yet consumed by a spend:** the range is a first-class served capability
+(vRPC/archive endpoints + clients), for a client to fetch when updating its root or
+verifying over a long gap. It is deliberately *not* wired into the transaction/publisher
+or coin path: making a spend prove its range means binding `anchor_leaves` to the
+account (the client picks it, so an unbound anchor could be set to `now` and trivialise
+the range), and that binding is the account-chain PCD (`StateTransitionProof`), still
+stubbed. Wire enforcement in once that exists.
+
+**Later (with PCD):** replace the growing `Vec` with a **fixed-size** proof that folds
+one B-hop at a time into a single constant-size object, produced by the archival node's
+recursive prover. The `Vec` can't enter a circuit; the fold is what makes it bounded.
+
+## Conventions
+
+- `cargo fmt` / `cargo clippy` clean before review.
+- e2e tests in `tests/` (e.g. `tests/wallet_vrpc_publisher.rs`).

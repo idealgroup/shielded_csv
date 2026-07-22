@@ -13,7 +13,7 @@ use crate::ledger::SignedRoot;
 use crate::poseidon::Digest;
 use crate::vrpc::{
     HistoricalNonInclusionResponse, InclusionResponse, NonInclusionResponse,
-    RootConsistencyResponse,
+    RangeNonInclusionResponse, RootConsistencyResponse,
 };
 
 /// Overall deadline for a vRPC request.
@@ -114,6 +114,33 @@ impl VrpcClient {
             .await
         {
             Ok(bytes) => HistoricalNonInclusionResponse::from_bytes(&bytes)
+                .map(Some)
+                .ok_or(ClientError::Malformed),
+            Err(ClientError::Status(404)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Fetch a range non-inclusion proof: `nullifier` was absent across every
+    /// nullifier-bearing block from SMT-history leaf `from_leaves` to
+    /// `to_leaves` (`GET /non-inclusion-range/{hex}/{from}/{to}`). `Ok(None)`
+    /// if the range is empty or an older hop is pruned beyond the vRPC's
+    /// retention (HTTP 404) — the caller falls back to an archive. The response
+    /// self-verifies via [`RangeNonInclusionResponse::verify`].
+    pub async fn range_non_inclusion(
+        &self,
+        nullifier: &Digest,
+        from_leaves: u64,
+        to_leaves: u64,
+    ) -> Result<Option<RangeNonInclusionResponse>, ClientError> {
+        match self
+            .get_bytes(&format!(
+                "non-inclusion-range/{}/{from_leaves}/{to_leaves}",
+                hex::encode(nullifier)
+            ))
+            .await
+        {
+            Ok(bytes) => RangeNonInclusionResponse::from_bytes(&bytes)
                 .map(Some)
                 .ok_or(ClientError::Malformed),
             Err(ClientError::Status(404)) => Ok(None),
@@ -286,6 +313,50 @@ mod tests {
         assert!(
             client
                 .inclusion(&sigil(2).nullifier())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn range_non_inclusion_round_trips_over_http() {
+        // A vRPC at several nullifier-bearing blocks (B = 4, ample retention).
+        let validator = ValidatorKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap());
+        let vpub = validator.public();
+        let mut vrpc = Vrpc::new(
+            VrpcConfig {
+                window_blocks: 4,
+                retention_blocks: 64,
+            },
+            validator,
+        );
+        for i in 1..=6u128 {
+            vrpc.ingest_block(i as u32, [encode_bundle(&[sigil(i)])]);
+        }
+        let fresh = sigil(99).nullifier();
+        let leaves = vrpc.non_inclusion(fresh).history_leaves;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared = Arc::new(Mutex::new(vrpc));
+        tokio::spawn(async move {
+            axum::serve(listener, server::router(shared)).await.unwrap();
+        });
+        let client = VrpcClient::new(format!("http://{addr}"));
+
+        // The range over [anchor=1, tip] round-trips and self-verifies for the
+        // caller's known window B = 4.
+        let response = client
+            .range_non_inclusion(&fresh, 1, leaves)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.verify(&vpub, &fresh, 1, 4));
+        // A range whose target runs past the tip is out of range → 404 (None).
+        assert!(
+            client
+                .range_non_inclusion(&fresh, 1, leaves + 1)
                 .await
                 .unwrap()
                 .is_none()

@@ -10,7 +10,9 @@ use crate::archive::ArchiveInclusionResponse;
 use crate::ledger::SignedRoot;
 use crate::poseidon::Digest;
 use crate::vrpc::client::ClientError;
-use crate::vrpc::{HistoricalNonInclusionResponse, RootConsistencyResponse};
+use crate::vrpc::{
+    HistoricalNonInclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse,
+};
 
 /// Overall deadline for an archive request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -87,6 +89,31 @@ impl ArchiveClient {
             .await
         {
             Ok(bytes) => HistoricalNonInclusionResponse::from_bytes(&bytes)
+                .map(Some)
+                .ok_or(ClientError::Malformed),
+            Err(ClientError::Status(404)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Fetch a range non-inclusion proof over any gap
+    /// (`GET /non-inclusion-range/{hex}/{from}/{to}`). Because the archive
+    /// retains everything, this covers a client dormant longer than a vRPC's
+    /// retention `B'`. `Ok(None)` if the range is empty/out of range (HTTP 404).
+    pub async fn range_non_inclusion(
+        &self,
+        nullifier: &Digest,
+        from_leaves: u64,
+        to_leaves: u64,
+    ) -> Result<Option<RangeNonInclusionResponse>, ClientError> {
+        match self
+            .get_bytes(&format!(
+                "non-inclusion-range/{}/{from_leaves}/{to_leaves}",
+                hex::encode(nullifier)
+            ))
+            .await
+        {
+            Ok(bytes) => RangeNonInclusionResponse::from_bytes(&bytes)
                 .map(Some)
                 .ok_or(ClientError::Malformed),
             Err(ClientError::Status(404)) => Ok(None),
@@ -183,5 +210,38 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn range_non_inclusion_round_trips_over_http() {
+        // An archive at ten nullifier-bearing blocks (B = 2, retains all).
+        let validator = ValidatorKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap());
+        let vpub = validator.public();
+        let mut archive = Archive::new(2, validator);
+        for i in 1..=10u128 {
+            archive.ingest_block(i as u32, [encode_bundle(&[sigil(i)])]);
+        }
+        let fresh = sigil(99).nullifier();
+        let leaves = archive
+            .inclusion(sigil(1).nullifier())
+            .unwrap()
+            .history_leaves; // 10
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared = Arc::new(Mutex::new(archive));
+        tokio::spawn(async move {
+            axum::serve(listener, server::router(shared)).await.unwrap();
+        });
+        let client = ArchiveClient::new(format!("http://{addr}"));
+
+        // The archive tiles the whole gap from the very first leaf to the tip
+        // — the dormant-client (> B') path — and it self-verifies for B = 2.
+        let response = client
+            .range_non_inclusion(&fresh, 1, leaves)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.verify(&vpub, &fresh, 1, 2));
     }
 }

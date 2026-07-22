@@ -41,7 +41,8 @@ use crate::ledger::smt::{
 };
 use crate::ledger::{
     BlockOutcome, Cursor, FullState, HistoricalNonInclusion, HistoryQueries, Ledger, LedgerConfig,
-    LedgerState, NonInclusionOnly, SharedLedger, SignedRoot, ValidatorKey, WindowQueries, share,
+    LedgerState, NonInclusionOnly, RangeNonInclusion, SharedLedger, SignedRoot, ValidatorKey,
+    WindowQueries, share,
 };
 use crate::poseidon::Digest;
 
@@ -235,6 +236,28 @@ where
         })
     }
 
+    /// A complete, self-verifying *range* non-inclusion response: `nullifier`
+    /// was absent from the consensus window across every nullifier-bearing
+    /// block from SMT-history leaf `from_leaves` to `to_leaves` — the
+    /// lifetime-uniqueness proof, tiled from window snapshots. `None` if the
+    /// range is empty/out of range or an older hop has been pruned beyond this
+    /// vRPC's retention (the caller falls back to an archive).
+    pub fn range_non_inclusion(
+        &self,
+        nullifier: Digest,
+        from_leaves: u64,
+        to_leaves: u64,
+    ) -> Option<RangeNonInclusionResponse> {
+        let ledger = self.ledger.lock().unwrap();
+        Some(RangeNonInclusionResponse {
+            nullifier,
+            range: ledger.range_non_inclusion(&nullifier, from_leaves, to_leaves)?,
+            signed_root: self.validator.sign(ledger.root()),
+            window_blocks: self.config.window_blocks,
+            tip_height: ledger.last_height(),
+        })
+    }
+
     /// A complete, self-verifying *inclusion* response for `nullifier`, or
     /// `None` if it is not in the retained window (never spent, or expired).
     /// This is what a payment recipient checks: the sender's transition landed.
@@ -269,6 +292,15 @@ impl ArchiveApi for FullVrpc {
         height: u32,
     ) -> Option<HistoricalNonInclusionResponse> {
         FullVrpc::historical_non_inclusion(self, nullifier, height)
+    }
+
+    fn range_non_inclusion(
+        &self,
+        nullifier: Digest,
+        from_leaves: u64,
+        to_leaves: u64,
+    ) -> Option<RangeNonInclusionResponse> {
+        FullVrpc::range_non_inclusion(self, nullifier, from_leaves, to_leaves)
     }
 
     fn root_consistency(&self, from: u64, to: u64) -> Option<RootConsistencyResponse> {
@@ -439,6 +471,73 @@ impl HistoricalNonInclusionResponse {
     }
 }
 
+/// A [`RangeNonInclusion`] bundled with the signed current root it verifies
+/// against: `nullifier` was absent from the consensus window across every
+/// nullifier-bearing block from the account's anchor to the tip — provable
+/// however long ago the anchor was, because each tile's historical SMT root is
+/// committed in the signed root's SMT-history MMR.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RangeNonInclusionResponse {
+    /// The nullifier this proves was absent across the range.
+    pub nullifier: Digest,
+    /// The tiled range non-inclusion proof.
+    pub range: RangeNonInclusion,
+    /// The validator-signed *current* root the proof verifies against.
+    pub signed_root: SignedRoot,
+    /// The consensus uniqueness window `B` the range was tiled for.
+    pub window_blocks: u32,
+    /// The vRPC's last ingested DA height (freshness), or `None`.
+    pub tip_height: Option<u32>,
+}
+
+impl RangeNonInclusionResponse {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        bincode::serde::encode_to_vec(self, bincode::config::standard())
+            .expect("response serialises")
+    }
+
+    /// Decode a response; `None` unless `bytes` is exactly one bincode-encoded
+    /// response with no trailing data.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (response, read): (Self, usize) =
+            bincode::serde::decode_from_slice(bytes, bincode::config::standard()).ok()?;
+        (read == bytes.len()).then_some(response)
+    }
+
+    /// Verify the range proves `expected_nullifier` absent across the whole
+    /// span from `expected_anchor_leaves` to the tip, against a root signed by
+    /// *exactly* `expected_validator`. In order: the response answers the
+    /// nullifier *and* the anchor the caller asked about (a server must not
+    /// silently shrink the range by moving the anchor forward); the response's
+    /// tiling window matches the caller's own known `window_blocks` (an
+    /// untrusted server cannot weaken coverage by claiming a smaller `B`); the
+    /// current root is signed and carries an SMT-history commitment; and the
+    /// tiles cover the range against it. Freshness of the tip (that the range
+    /// reaches a *recent* root) is the caller's separate check.
+    pub fn verify(
+        &self,
+        expected_validator: &XOnlyPublicKey,
+        expected_nullifier: &Digest,
+        expected_anchor_leaves: u64,
+        window_blocks: u32,
+    ) -> bool {
+        if &self.nullifier != expected_nullifier
+            || self.range.anchor_leaves != expected_anchor_leaves
+            || self.window_blocks != window_blocks
+        {
+            return false;
+        }
+        if &self.signed_root.validator != expected_validator || !self.signed_root.verify() {
+            return false;
+        }
+        let Some(history_root) = self.signed_root.root.smt_history else {
+            return false;
+        };
+        self.range
+            .verify(&history_root, &self.nullifier, window_blocks)
+    }
+}
+
 /// An SMT membership proof that a nullifier IS in the window — the recipient's
 /// counterpart to [`NonInclusionResponse`]: it shows the sender's transition
 /// landed on the ledger before the recipient credits the coin.
@@ -588,6 +687,68 @@ mod tests {
         }
         assert!(vrpc.historical_non_inclusion(fresh, 1).is_none());
     }
+    #[test]
+    fn serves_range_non_inclusion_and_binds_its_terms() {
+        // B = 2, generous retention. Six nullifier-bearing blocks.
+        let mut vrpc = vrpc(2, 100);
+        let validator = vrpc.validator_pubkey();
+        for i in 1..=6u128 {
+            vrpc.ingest_block(i as u32, [encode_bundle(&[sigil(i)])]);
+        }
+        let fresh = sigil(99).nullifier();
+        let leaves = vrpc.non_inclusion(fresh).history_leaves; // 6
+
+        // A fresh nullifier's range over [anchor=1, tip] self-verifies across a
+        // wire round-trip, for the caller's own known window B = 2.
+        let response = vrpc.range_non_inclusion(fresh, 1, leaves).unwrap();
+        let wire = RangeNonInclusionResponse::from_bytes(&response.to_bytes()).unwrap();
+        assert!(wire.verify(&validator, &fresh, 1, 2));
+
+        // It is bound to every term the caller asked about: the nullifier, the
+        // anchor (a server must not shrink the range by moving it forward), the
+        // window B, and the validator.
+        assert!(!wire.verify(&validator, &sigil(98).nullifier(), 1, 2));
+        assert!(!wire.verify(&validator, &fresh, 2, 2));
+        assert!(!wire.verify(&validator, &fresh, 1, 3));
+        let other = ValidatorKey::new(SecretKey::from_slice(&[8u8; 32]).unwrap()).public();
+        assert!(!wire.verify(&other, &fresh, 1, 2));
+
+        // A nullifier spent within the range does not get a valid range proof.
+        let spent = sigil(3).nullifier();
+        let spent_range = vrpc.range_non_inclusion(spent, 1, leaves).unwrap();
+        assert!(!spent_range.verify(&validator, &spent, 1, 2));
+    }
+
+    #[test]
+    fn range_non_inclusion_falls_back_to_the_archive_beyond_retention() {
+        use crate::archive::Archive;
+
+        // A vRPC (B = 2, retention B' = 4) and an archive share the validator
+        // and the same blocks, so a client can use either.
+        let validator = validator_key();
+        let vpub = validator.public();
+        let mut vrpc = Vrpc::new(
+            VrpcConfig {
+                window_blocks: 2,
+                retention_blocks: 4,
+            },
+            validator.clone(),
+        );
+        let mut archive = Archive::new(2, validator);
+        for i in 1..=10u128 {
+            vrpc.ingest_block(i as u32, [encode_bundle(&[sigil(i)])]);
+            archive.ingest_block(i as u32, [encode_bundle(&[sigil(i)])]);
+        }
+        let fresh = sigil(99).nullifier();
+        let leaves = vrpc.non_inclusion(fresh).history_leaves; // 10
+
+        // The anchor is older than the vRPC retains, so the vRPC cannot tile it…
+        assert!(vrpc.range_non_inclusion(fresh, 1, leaves).is_none());
+        // …but the archive tiles the whole gap, and it self-verifies.
+        let response = archive.range_non_inclusion(fresh, 1, leaves).unwrap();
+        assert!(response.verify(&vpub, &fresh, 1, 2));
+    }
+
     #[test]
     fn serves_verifiable_inclusion_for_spent_nullifiers() {
         let mut vrpc = vrpc(2, 8);

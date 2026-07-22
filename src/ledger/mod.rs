@@ -707,27 +707,104 @@ impl<S: LedgerState> Ledger<S> {
 pub struct HistoricalNonInclusion {
     /// The nullifier-bearing block this window snapshot belongs to.
     pub height: u32,
+    /// The 0-based ordinal of this snapshot among all nullifier-bearing blocks
+    /// — its leaf index in the SMT-history MMR. Bound by `history_proof` (see
+    /// [`MmrAccumulator::verify_inclusion_at`]); [`RangeNonInclusion`] uses it
+    /// to check that a range's tiles overlap with no gap.
+    pub ordinal: u64,
     /// The SMT root as of `height` (covering the `B` blocks up to it).
     pub smt_root: Digest,
     /// Non-inclusion of the nullifier against `smt_root`.
     pub smt_proof: CompiledNonInclusionProof,
-    /// Inclusion of `history_leaf(height, smt_root)` in the history MMR.
+    /// Inclusion of `history_leaf(height, smt_root)` at leaf `ordinal` of the
+    /// history MMR.
     pub history_proof: MmrInclusionProof,
 }
 
 impl HistoricalNonInclusion {
     /// Verify against the (signed) current `smt_history` root: the snapshot
-    /// root is genuine for `height`, and the nullifier is absent from it.
+    /// root is genuine for `height` at `ordinal`, and the nullifier is absent
+    /// from it.
     pub fn verify(&self, history_root: &Digest, nullifier: &Digest) -> bool {
-        MmrAccumulator::verify_inclusion(
+        MmrAccumulator::verify_inclusion_at(
             history_root,
             &history_leaf(self.height, &self.smt_root),
+            self.ordinal,
             &self.history_proof,
         ) && SmtAccumulator::verify_compiled_non_inclusion(
             &self.smt_root,
             &key_of(nullifier),
             &self.smt_proof,
         )
+    }
+}
+
+/// A range non-inclusion proof: `nullifier` was absent from the consensus
+/// window across *every* nullifier-bearing block from an account's anchor up
+/// to the tip — the lifetime-uniqueness statement, composed from overlapping
+/// window snapshots ("tiles").
+///
+/// A window as of ordinal `o` covers ordinals `[o-B+1, o]`, so tiles spaced at
+/// most `B` apart cover a contiguous range with no gap (see
+/// [`RangeNonInclusion::verify`]). This is the unbounded-`Vec` (demo) form of
+/// the spec's range proof; the eventual PCD folds the tiles into one
+/// fixed-size recursive proof — see the repo `CLAUDE.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RangeNonInclusion {
+    /// SMT-history leaf count at the account's anchor. The anchor ordinal is
+    /// `anchor_leaves - 1` — the first ordinal the range must cover.
+    pub anchor_leaves: u64,
+    /// SMT-history leaf count at the tip the range reaches. The tip ordinal is
+    /// `tip_leaves - 1` — the last ordinal the range must cover.
+    pub tip_leaves: u64,
+    /// The window tiles, oldest first.
+    pub tiles: Vec<HistoricalNonInclusion>,
+}
+
+impl RangeNonInclusion {
+    /// Verify the tiles prove `nullifier` absent across the whole ordinal range
+    /// `[anchor_leaves-1, tip_leaves-1]`, against the signed current
+    /// `history_root`, for consensus window `window_blocks` (`B`). In order: a
+    /// non-empty range and tile list; every tile verifies against `history_root`
+    /// for `nullifier`; the first tile's window reaches back to the anchor;
+    /// consecutive tiles advance by at most `B` (overlap — no block skipped);
+    /// and the last tile's window reaches the tip.
+    ///
+    /// The caller passes its *own* known `window_blocks`, so an untrusted server
+    /// cannot weaken coverage by claiming a smaller window.
+    pub fn verify(&self, history_root: &Digest, nullifier: &Digest, window_blocks: u32) -> bool {
+        if self.anchor_leaves == 0 || self.anchor_leaves > self.tip_leaves || self.tiles.is_empty()
+        {
+            return false;
+        }
+        let b = window_blocks as u64;
+        let anchor = self.anchor_leaves - 1;
+        let tip = self.tip_leaves - 1;
+        let mut prev: Option<u64> = None;
+        for tile in &self.tiles {
+            if !tile.verify(history_root, nullifier) {
+                return false;
+            }
+            let o = tile.ordinal;
+            match prev {
+                // First tile must cover the anchor: anchor ∈ [o-B+1, o].
+                None => {
+                    if o < anchor || o >= anchor + b {
+                        return false;
+                    }
+                }
+                // Strictly forward, and no gap (advance by at most B).
+                Some(p) => {
+                    if o <= p || o > p + b {
+                        return false;
+                    }
+                }
+            }
+            prev = Some(o);
+        }
+        // Coverage runs contiguously from the anchor, so reaching the tip
+        // ordinal is enough to have covered the whole range.
+        prev.is_some_and(|last| last >= tip)
     }
 }
 
@@ -749,6 +826,18 @@ pub trait WindowQueries {
         nullifier: &Digest,
         height: u32,
     ) -> Option<HistoricalNonInclusion>;
+
+    /// A [`RangeNonInclusion`] for `nullifier` over the SMT-history leaf range
+    /// `[from_leaves, to_leaves]` — the lifetime-uniqueness proof, tiled from
+    /// window snapshots one `B`-block hop at a time. `None` if the range is
+    /// empty/out of range, or an older hop has been pruned beyond retention
+    /// (the caller falls back to an archive).
+    fn range_non_inclusion(
+        &self,
+        nullifier: &Digest,
+        from_leaves: u64,
+        to_leaves: u64,
+    ) -> Option<RangeNonInclusion>;
 
     /// The number of leaves in the SMT-history MMR — one per nullifier-bearing
     /// block ever ingested. Identifies the [`StateRoot::smt_history`] root's
@@ -781,14 +870,28 @@ fn prove_historical(
     height: u32,
 ) -> Option<HistoricalNonInclusion> {
     let idx = window.iter().position(|(h, _)| *h == height)?;
+    prove_historical_at_idx(window, history, window_blocks, nullifier, idx)
+}
+
+/// The core of [`prove_historical`], addressing the window snapshot by its
+/// position `idx` in the retained deque rather than by height — what
+/// [`prove_range`] walks.
+fn prove_historical_at_idx(
+    window: &VecDeque<(u32, Vec<Digest>)>,
+    history: &MmrAccumulator,
+    window_blocks: u32,
+    nullifier: &Digest,
+    idx: usize,
+) -> Option<HistoricalNonInclusion> {
+    let (height, _) = window.get(idx)?;
     // Global ordinal of this entry among all checkpoints ever recorded: one
     // history leaf is appended per nullifier-bearing block, so the deque's
     // last entry has ordinal `leaf_count - 1`.
-    let ordinal = history.leaf_count() - window.len() as u64 + idx as u64;
+    let deque_start_global = history.leaf_count() - window.len() as u64;
+    let ordinal = deque_start_global + idx as u64;
     // The window at that time covered ordinals (ordinal-B, ordinal]; all of
     // them must still be retained to rebuild the snapshot.
     let start_ordinal = ordinal.saturating_sub(window_blocks as u64 - 1);
-    let deque_start_global = history.leaf_count() - window.len() as u64;
     if start_ordinal < deque_start_global {
         return None;
     }
@@ -801,15 +904,63 @@ fn prove_historical(
     let smt_root = snapshot.get_root();
     debug_assert_eq!(
         history.retrieve(&ordinal),
-        Some(history_leaf(height, &smt_root)),
+        Some(history_leaf(*height, &smt_root)),
         "rebuilt snapshot must match the recorded history leaf"
     );
     let key = key_of(nullifier);
     Some(HistoricalNonInclusion {
-        height,
+        height: *height,
+        ordinal,
         smt_root,
         smt_proof: snapshot.get_non_inclusion_proof(&key).compile(&key),
         history_proof: history.get_inclusion_proof(&ordinal)?,
+    })
+}
+
+/// Assemble a [`RangeNonInclusion`] proving `nullifier` absent over the
+/// SMT-history ordinal range `[from_leaves-1, to_leaves-1]` — one window tile
+/// per `B`-block hop, spaced so the windows tile the range with no gap. `None`
+/// if the range is empty/invalid, or if an older hop's window is no longer
+/// retained (the caller falls back to an archive, which retains everything).
+fn prove_range(
+    window: &VecDeque<(u32, Vec<Digest>)>,
+    history: &MmrAccumulator,
+    window_blocks: u32,
+    nullifier: &Digest,
+    from_leaves: u64,
+    to_leaves: u64,
+) -> Option<RangeNonInclusion> {
+    if from_leaves == 0 || from_leaves > to_leaves || to_leaves > history.leaf_count() {
+        return None;
+    }
+    let b = window_blocks as u64;
+    let anchor = from_leaves - 1;
+    let tip = to_leaves - 1;
+    let deque_start = history.leaf_count() - window.len() as u64;
+
+    let mut tiles = Vec::new();
+    // Start with the furthest-forward window that still covers the anchor
+    // (ordinal `anchor + B - 1`), capped at the tip, then advance by `B` until
+    // a tile's window reaches the tip.
+    let mut o = (anchor + b - 1).min(tip);
+    loop {
+        let idx = o.checked_sub(deque_start)?; // hop older than retention → None
+        tiles.push(prove_historical_at_idx(
+            window,
+            history,
+            window_blocks,
+            nullifier,
+            idx as usize,
+        )?);
+        if o >= tip {
+            break;
+        }
+        o = (o + b).min(tip);
+    }
+    Some(RangeNonInclusion {
+        anchor_leaves: from_leaves,
+        tip_leaves: to_leaves,
+        tiles,
     })
 }
 
@@ -855,6 +1006,22 @@ impl WindowQueries for Ledger<NonInclusionOnly> {
         )
     }
 
+    fn range_non_inclusion(
+        &self,
+        nullifier: &Digest,
+        from_leaves: u64,
+        to_leaves: u64,
+    ) -> Option<RangeNonInclusion> {
+        prove_range(
+            &self.window,
+            &self.state.history,
+            self.config.window_blocks,
+            nullifier,
+            from_leaves,
+            to_leaves,
+        )
+    }
+
     fn history_leaf_count(&self) -> u64 {
         self.state.history.leaf_count()
     }
@@ -886,6 +1053,22 @@ impl WindowQueries for Ledger<FullState> {
             self.config.window_blocks,
             nullifier,
             height,
+        )
+    }
+
+    fn range_non_inclusion(
+        &self,
+        nullifier: &Digest,
+        from_leaves: u64,
+        to_leaves: u64,
+    ) -> Option<RangeNonInclusion> {
+        prove_range(
+            &self.window,
+            &self.state.history,
+            self.config.window_blocks,
+            nullifier,
+            from_leaves,
+            to_leaves,
         )
     }
 
@@ -1056,6 +1239,104 @@ mod tests {
         ));
         // The MMR still commits to the full history.
         assert_eq!(node.state().mmr.leaf_count(), 3);
+    }
+
+    /// A ledger with unbounded retention (so every historical window is
+    /// rebuildable), like an archive.
+    fn archival_node(window_blocks: u32) -> Ledger<FullState> {
+        Ledger::new(LedgerConfig::unbounded_retention(window_blocks))
+    }
+
+    #[test]
+    fn range_non_inclusion_tiles_the_whole_span_across_windows() {
+        // B = 2, six nullifier-bearing blocks. A fresh nullifier is absent from
+        // every window, so a range from the first leaf to the tip verifies —
+        // and it spans three windows, so it genuinely needs multiple tiles.
+        let mut node = archival_node(2);
+        for i in 1..=6u128 {
+            node.ingest_block(i as u32, [bundle(&[i])]);
+        }
+        let history_root = node.root().smt_history.unwrap();
+        let leaves = node.history_leaf_count(); // 6
+        let fresh = sigil(99).nullifier();
+
+        let range = node.range_non_inclusion(&fresh, 1, leaves).unwrap();
+        assert_eq!(
+            range.tiles.len(),
+            3,
+            "six blocks at B=2 tile into three hops"
+        );
+        assert!(range.verify(&history_root, &fresh, 2));
+
+        // An anchor within one window of the tip collapses to a single tile
+        // (the active-client case — no tiling needed).
+        let recent = node
+            .range_non_inclusion(&fresh, leaves - 1, leaves)
+            .unwrap();
+        assert_eq!(recent.tiles.len(), 1);
+        assert!(recent.verify(&history_root, &fresh, 2));
+    }
+
+    #[test]
+    fn range_non_inclusion_fails_for_a_nullifier_spent_mid_range() {
+        // sigil(3) lands in block 3, inside the [1, tip] range — the tile whose
+        // window covers that block carries it, so its non-inclusion fails and
+        // the whole range is rejected.
+        let mut node = archival_node(2);
+        for i in 1..=6u128 {
+            node.ingest_block(i as u32, [bundle(&[i])]);
+        }
+        let history_root = node.root().smt_history.unwrap();
+        let leaves = node.history_leaf_count();
+        let spent = sigil(3).nullifier();
+
+        let range = node.range_non_inclusion(&spent, 1, leaves).unwrap();
+        assert!(!range.verify(&history_root, &spent, 2));
+    }
+
+    #[test]
+    fn range_non_inclusion_rejects_a_gap_and_a_tampered_ordinal() {
+        let mut node = archival_node(2);
+        for i in 1..=6u128 {
+            node.ingest_block(i as u32, [bundle(&[i])]);
+        }
+        let history_root = node.root().smt_history.unwrap();
+        let leaves = node.history_leaf_count();
+        let fresh = sigil(99).nullifier();
+
+        // Dropping a middle tile leaves an uncovered stretch: the coverage
+        // (overlap) check must reject it, even though the surviving tiles still
+        // individually verify.
+        let mut gapped = node.range_non_inclusion(&fresh, 1, leaves).unwrap();
+        gapped.tiles.remove(1);
+        assert!(!gapped.verify(&history_root, &fresh, 2));
+
+        // A tile whose claimed ordinal is moved (to fake coverage) fails,
+        // because the ordinal is bound into its history-MMR proof.
+        let mut forged = node.range_non_inclusion(&fresh, 1, leaves).unwrap();
+        forged.tiles[0].ordinal += 1;
+        assert!(!forged.verify(&history_root, &fresh, 2));
+    }
+
+    #[test]
+    fn range_non_inclusion_is_none_when_an_older_hop_is_pruned() {
+        // A pruned node (retention just past the window) cannot reach back to an
+        // old anchor: the first hop's window is gone, so it returns None and a
+        // client must fall back to an archive.
+        let mut pruned = Ledger::<FullState>::new(LedgerConfig::with_retention(2, 4));
+        let mut archive = archival_node(2);
+        for i in 1..=10u128 {
+            pruned.ingest_block(i as u32, [bundle(&[i])]);
+            archive.ingest_block(i as u32, [bundle(&[i])]);
+        }
+        let leaves = pruned.history_leaf_count(); // 10
+        let fresh = sigil(99).nullifier();
+
+        // Anchor at the very first leaf is beyond the pruned node's retention…
+        assert!(pruned.range_non_inclusion(&fresh, 1, leaves).is_none());
+        // …but the archive still tiles the whole gap.
+        let range = archive.range_non_inclusion(&fresh, 1, leaves).unwrap();
+        assert!(range.verify(&archive.root().smt_history.unwrap(), &fresh, 2));
     }
 
     #[test]

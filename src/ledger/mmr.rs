@@ -382,6 +382,23 @@ impl MmrAccumulator {
         })
     }
 
+    /// Like [`InclusionAccumulator::verify_inclusion`], but additionally binds
+    /// the proof to a specific `leaf_index`: the item must sit at exactly that
+    /// insertion-order position, not merely somewhere in the tree. Used where
+    /// the position itself carries meaning — an SMT-history ordinal a
+    /// [`RangeNonInclusion`](super::RangeNonInclusion)'s coverage math depends
+    /// on — so an untrusted server cannot pass off a proof for a leaf at a
+    /// different position.
+    pub fn verify_inclusion_at(
+        root: &Digest,
+        item: &Digest,
+        leaf_index: u64,
+        proof: &MmrInclusionProof,
+    ) -> bool {
+        proof.pos == leaf_index_to_pos(leaf_index)
+            && <Self as InclusionAccumulator>::verify_inclusion(root, item, proof)
+    }
+
     /// Verify a [`MmrConsistencyProof`]: that `new_root` (the current,
     /// trusted root) extends `prev_root` by an append-only sequence.
     pub fn verify_consistency(
