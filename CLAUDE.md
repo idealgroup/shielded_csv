@@ -69,6 +69,8 @@ style. The ledger takes the most capable shape any enabled role needs:
   all sigils and serves full-history inclusion + historical/range non-inclusion.
   `ArchiveApi`.
 
+HTTP endpoints for all three services are listed in `API.md`.
+
 Config: one `shielded_csv.toml`, CLI > file > default, `deny_unknown_fields`. See
 `config/shielded_csv.example.toml` and `config/mutinynet.toml`.
 `config/mutinynet.toml` references a **test-only** key that must only ever be funded
@@ -155,6 +157,13 @@ tracked together:
 - **Inclusion MMR leaf is the bare nullifier**, not the spec's `(sigil, publisher)`
   tuple — it drops publisher identity and the account-state commitment `H(sig, cm(σ))`
   the PCD will need.
+- **Pruned nodes drop the inclusion MMR entirely** (`NonInclusionOnly` signs
+  `inclusion: None`), but the spec has *every* full node/validator maintain the
+  append-only MMR — only proof *service* is archival. Appending needs just the
+  peaks (O(log n) digests), so the fix is a peaks-only `MmrAccumulator` mode for
+  the pruned shape: every signed root then commits to all three accumulators,
+  while `/inclusion` proof serving stays on `FullState`/archive. Deliberately
+  deferred (not PCD-blocked).
 - **Single advancing anchor** (see Lifetime uniqueness above): `latestLedgerAccumulator`
   only, no pinned `finalisedLedgerAccumulator`.
 

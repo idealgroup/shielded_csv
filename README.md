@@ -24,7 +24,7 @@ cargo test
 
 Example configs live in `config/`, including one for
 [Mutinynet](https://mutinynet.com/), where the publishing path has been tested
-end-to-end.
+end-to-end. The services' HTTP endpoints are documented in [API.md](API.md).
 
 ## Status
 
