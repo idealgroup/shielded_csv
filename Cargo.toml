@@ -2,6 +2,9 @@
 name = "shielded-csv"
 version = "0.1.0"
 edition = "2024"
+# Bounded by the dependency graph (enum-ordinalize); the crate itself needs
+# 1.88+ (edition-2024 let chains).
+rust-version = "1.89"
 
 [dependencies]
 rand = { version = "0.10.0", features = ["std_rng", "sys_rng"] }
