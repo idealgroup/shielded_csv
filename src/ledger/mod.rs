@@ -39,7 +39,6 @@ use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use bitcoin::hashes::{Hash, sha256};
 use secp256k1::{Keypair, Message, SECP256K1, SecretKey, XOnlyPublicKey, schnorr};
 use serde::{Deserialize, Serialize};
 
@@ -154,9 +153,9 @@ impl StateRoot {
     }
 
     /// The BIP340 message a validator signs to attest this root: a 32-byte
-    /// SHA-256 digest over [`Self::commitment_bytes`].
+    /// Poseidon digest over [`Self::commitment_bytes`].
     pub fn signing_message(&self) -> Message {
-        Message::from_digest(sha256::Hash::hash(&self.commitment_bytes()).to_byte_array())
+        Message::from_digest(crate::poseidon::hash_bytes(&self.commitment_bytes()))
     }
 }
 

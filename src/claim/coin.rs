@@ -5,29 +5,24 @@
 //! account-side balance mechanics live on [`AccountState`]; the proofs here are
 //! placeholders for the eventual client-side circuit.
 
-use bitcoin::hashes::{Hash, sha256};
-
 use crate::{
     account::AccountState,
     claim::Claim,
+    poseidon::{Digest, hash_bytes},
     resource::{id::Address, value::Value},
 };
 
-/// A coin's unique identifier (a 32-byte hash).
-// Open question (maintainer): alias this to `Digest`? Entangled with the
-// sha256→Poseidon migration below — today it is a sha256 output.
-pub type CoinId = [u8; 32];
+/// A coin's unique identifier (a 32-byte Poseidon digest).
+pub type CoinId = Digest;
 
 /// Derive a coin's identifier from the sending account-state hash and the
 /// coin's index within that state's outgoing coins (ZKCoins construction:
 /// `hash(account_state_hash || index)`).
-pub fn coin_identifier(account_state_hash: [u8; 32], index: u32) -> CoinId {
+pub fn coin_identifier(account_state_hash: Digest, index: u32) -> CoinId {
     let mut preimage = [0u8; 36];
     preimage[..32].copy_from_slice(&account_state_hash);
     preimage[32..].copy_from_slice(&index.to_be_bytes());
-    // Pending migration (maintainer): the crate should use Poseidon only, but
-    // switching changes every coin id — see the crate-wide sha256 survey.
-    sha256::Hash::hash(&preimage).to_byte_array()
+    hash_bytes(&preimage)
 }
 
 /// A coin: `amount` sent to `recipient`, identified by `identifier`.

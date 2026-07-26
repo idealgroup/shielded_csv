@@ -1,7 +1,12 @@
-use crate::{account::AccountState, claim::sigil::Sigil, ledger::BlockHeight, resource::Resource};
+use crate::{
+    account::AccountState,
+    claim::sigil::Sigil,
+    ledger::BlockHeight,
+    poseidon::{Digest, hash_bytes},
+    resource::Resource,
+};
 use bitcoin::Network;
 use bitcoin::bip32::{ChildNumber, Xpriv};
-use bitcoin::hashes::{Hash, sha256};
 use rand::{RngExt, rngs::StdRng};
 use secp256k1::{Keypair, SECP256K1, SecretKey, XOnlyPublicKey};
 use serde::{Deserialize, Serialize};
@@ -97,10 +102,8 @@ impl PublicKey {
 /// Derived by hashing the account's public key with a blinding factor, so the
 /// address can't be linked to the pubkeys the account publishes on-chain
 /// (following ZKCoins). An account can expose several diversified addresses.
-// A 32-byte hash. Not aliased to `Digest` while `derive` still uses sha256 —
-// see the CoinId/sha256->Poseidon decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Address(pub [u8; 32]);
+pub struct Address(pub Digest);
 
 impl Address {
     /// Derive an address from `pubkey` blinded by `blind`.
@@ -108,10 +111,10 @@ impl Address {
         let mut preimage = [0u8; 48];
         preimage[..32].copy_from_slice(&pubkey.to_bytes());
         preimage[32..].copy_from_slice(&blind.to_le_bytes());
-        Self(sha256::Hash::hash(&preimage).to_byte_array())
+        Self(hash_bytes(&preimage))
     }
 
-    pub fn to_bytes(self) -> [u8; 32] {
+    pub fn to_bytes(self) -> Digest {
         self.0
     }
 }

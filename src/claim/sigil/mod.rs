@@ -1,4 +1,3 @@
-use bitcoin::hashes::{Hash, sha256};
 use secp256k1::{Message, SECP256K1, schnorr};
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +9,7 @@ use crate::{
         mmr::{MmrAccumulator, MmrInclusionProof},
         smt::{SmtAccumulator, SmtNonInclusionProof, key_of},
     },
-    poseidon::Digest,
+    poseidon::{Digest, hash_bytes},
     resource::id::{ID, PrivateKey, PublicKey},
     state::ledger::Validator,
 };
@@ -36,12 +35,11 @@ impl AccountStateCommitment {
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
 pub struct Signature(pub schnorr::Signature);
 
-/// The BIP340 message signed by / verified against a sigil: a 32-byte SHA-256
+/// The BIP340 message signed by / verified against a sigil: a 32-byte Poseidon
 /// digest of the account-state commitment (hashed rather than signed raw, to
 /// domain-separate sigil signatures from any other signature over a digest).
 fn signing_message(commitment: &AccountStateCommitment) -> Message {
-    let digest = sha256::Hash::hash(&commitment.0);
-    Message::from_digest(digest.to_byte_array())
+    Message::from_digest(hash_bytes(&commitment.0))
 }
 
 /// An object that atomically:

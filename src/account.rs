@@ -10,8 +10,6 @@
 //! [`Validator`](crate::state::ledger::Validator), and the genesis/transition
 //! stubs — lives in [`crate::state`], the seam for the future PCD circuits.
 
-use bitcoin::hashes::{Hash, sha256};
-
 use crate::claim::coin::{Coin, CoinId, coin_identifier};
 use crate::claim::sigil::AccountStateCommitment;
 use crate::ledger::StateRoot;
@@ -100,7 +98,7 @@ impl AccountState {
         preimage.extend_from_slice(&self.owner.to_bytes());
         preimage.extend_from_slice(&self.balance.0.to_le_bytes());
         preimage.extend_from_slice(&self.public_key.to_bytes());
-        sha256::Hash::hash(&preimage).to_byte_array()
+        hash_bytes(&preimage)
     }
 
     /// Credit `amount` to the balance out of thin air — a bootstrap for the demo
