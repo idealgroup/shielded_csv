@@ -173,7 +173,7 @@ impl Archive {
     pub fn inclusion(&self, nullifier: Digest) -> Option<ArchiveInclusionResponse> {
         Some(ArchiveInclusionResponse {
             nullifier,
-            proof: self.ledger.prove_nullifier(&nullifier)?,
+            proof: self.ledger.prove_nullifier_inclusion(&nullifier)?,
             signed_root: self.signed_root(),
             history_leaves: self.ledger.history_leaf_count(),
             tip_height: self.ledger.last_height(),

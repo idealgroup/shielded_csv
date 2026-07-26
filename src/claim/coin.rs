@@ -14,6 +14,8 @@ use crate::{
 };
 
 /// A coin's unique identifier (a 32-byte hash).
+// Open question (maintainer): alias this to `Digest`? Entangled with the
+// sha256→Poseidon migration below — today it is a sha256 output.
 pub type CoinId = [u8; 32];
 
 /// Derive a coin's identifier from the sending account-state hash and the
@@ -23,6 +25,8 @@ pub fn coin_identifier(account_state_hash: [u8; 32], index: u32) -> CoinId {
     let mut preimage = [0u8; 36];
     preimage[..32].copy_from_slice(&account_state_hash);
     preimage[32..].copy_from_slice(&index.to_be_bytes());
+    // Pending migration (maintainer): the crate should use Poseidon only, but
+    // switching changes every coin id — see the crate-wide sha256 survey.
     sha256::Hash::hash(&preimage).to_byte_array()
 }
 
@@ -40,6 +44,9 @@ impl Coin {
     }
 }
 
+// Seam-only (maintainer): this proof appears just in `ValidityProof::Receive`
+// and as `Coin`'s `Claim::InclusionProof` assoc type; the shipping binaries
+// never construct it. Kept for the future PCD circuits built on the seam.
 #[derive(Debug, Clone, Copy)]
 pub struct InclusionProof(pub u128);
 
@@ -52,7 +59,9 @@ impl InclusionProof {
 
 #[derive(Debug, Clone, Copy)]
 pub enum NonInclusionProof {
-    Dummy,
+    /// Not implemented yet: still a `u128` placeholder. Eventually this should
+    /// be an SMT Merkle non-inclusion proof against the account's coin-history
+    /// SMT.
     Proof(u128),
 }
 
@@ -86,6 +95,8 @@ impl ValidityProof {
     }
 }
 
+// Open question (maintainer): whether `Claim::InclusionProof` is really
+// applicable to a coin — part of the deliberately kept trait seam.
 impl Claim for Coin {
     type Resource = Value;
     type State = AccountState;

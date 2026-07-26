@@ -1010,7 +1010,7 @@ pub trait HistoryQueries {
     /// Locate `nullifier` anywhere in the full history and prove its
     /// inclusion, or `None` if it was never accepted. Linear scan over the
     /// leaf store — demo grade; an index would replace this.
-    fn prove_nullifier(&self, nullifier: &Digest) -> Option<MmrInclusionProof>;
+    fn prove_nullifier_inclusion(&self, nullifier: &Digest) -> Option<MmrInclusionProof>;
 }
 
 fn prove_in_mmr(mmr: &MmrAccumulator, nullifier: &Digest) -> Option<MmrInclusionProof> {
@@ -1101,7 +1101,7 @@ impl<S: LedgerState + HasWindow> WindowQueries for Ledger<S> {
 }
 
 impl HistoryQueries for Ledger<FullState> {
-    fn prove_nullifier(&self, nullifier: &Digest) -> Option<MmrInclusionProof> {
+    fn prove_nullifier_inclusion(&self, nullifier: &Digest) -> Option<MmrInclusionProof> {
         prove_in_mmr(&self.state.mmr, nullifier)
     }
 }

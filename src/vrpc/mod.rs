@@ -268,7 +268,7 @@ impl ArchiveApi for FullVrpc {
         let ledger = self.ledger.lock().unwrap();
         Some(ArchiveInclusionResponse {
             nullifier,
-            proof: ledger.prove_nullifier(&nullifier)?,
+            proof: ledger.prove_nullifier_inclusion(&nullifier)?,
             signed_root: self.validator.sign(ledger.root()),
             history_leaves: ledger.history_leaf_count(),
             tip_height: ledger.last_height(),

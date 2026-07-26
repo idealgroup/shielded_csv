@@ -105,6 +105,8 @@ impl InclusionProof {
 
 impl Claim for Sigil {
     type Resource = ID;
+    // Open question (maintainer): `Validator` as the sigil's `State` may be
+    // the wrong fit — part of the deliberately kept trait seam, revisit there.
     type State = Validator;
 
     type UniquenessProof = NonInclusionProof;
@@ -123,6 +125,8 @@ impl Claim for Sigil {
 pub struct NonInclusionProof {
     pub t0: BlockHeight,
     pub t1: BlockHeight,
+    // The nullifier IS the x-only pubkey — serialized to its 32 bytes, i.e.
+    // its `Digest` representation, which is what the accumulators key on.
     pub nullifier: Digest,
     pub proof: SmtNonInclusionProof,
     pub root: StateRoot,

@@ -97,6 +97,8 @@ impl PublicKey {
 /// Derived by hashing the account's public key with a blinding factor, so the
 /// address can't be linked to the pubkeys the account publishes on-chain
 /// (following ZKCoins). An account can expose several diversified addresses.
+// A 32-byte hash. Not aliased to `Digest` while `derive` still uses sha256 —
+// see the CoinId/sha256->Poseidon decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Address(pub [u8; 32]);
 

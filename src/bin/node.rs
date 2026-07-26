@@ -301,6 +301,8 @@ impl<D: NullifierDa> Clone for Services<D> {
 /// runs a standalone [`Archive`] (itself a `FullState` ledger with unbounded
 /// retention). Persistent state goes to the first configured `data_dir`
 /// (`[archive]` > `[vrpc]` > `[publisher]`).
+// Later (maintainer): one node-level shared data dir for all services, so an
+// enabled-later role can reuse existing state and resync only what it lacks.
 fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<Services<D>> {
     let key = settings.validator_key.clone();
     let (p_cfg, v_cfg, a_cfg) = (

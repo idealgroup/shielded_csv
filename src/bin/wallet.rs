@@ -10,7 +10,8 @@
 //!   (with --vrpc/--validator, verifies the sender's spend landed first;
 //!    --archive adds a full-history fallback once a spend has left the
 //!    vRPC's window B)
-//! wallet confirm                                # prove the last payment landed
+//! wallet confirm                                # check the last payment landed
+//!   (via a verified inclusion proof for its nullifier)
 //! wallet balance
 //! wallet status                                 # query the publisher
 //! ```
@@ -313,6 +314,10 @@ async fn send(
 }
 
 #[allow(clippy::too_many_arguments)]
+// Open question (maintainer): should the wallet own its service endpoints
+// (vrpc/validator/archive), possibly persisted in the keyfile, instead of
+// threading them per-call? And should the `--coin` vs individual-flag handoff
+// be resolved into one `CoinCode` before this function is called?
 async fn receive(
     vrpc: Option<&str>,
     validator: Option<&str>,
@@ -540,6 +545,10 @@ fn load_wallet(keyfile: &Path) -> anyhow::Result<Wallet> {
 
 /// Write the wallet keyfile with owner-only permissions (0600), creating the
 /// parent directory (0700) if needed. The seed is sensitive.
+///
+/// Note (maintainer): the latest `AccountState` is equally sensitive and must
+/// stay persisted here too — the next pubkey and the balance feed the next
+/// (currently stubbed) PCD call.
 fn write_keyfile(keyfile: &Path, contents: &[u8]) -> anyhow::Result<()> {
     if let Some(parent) = keyfile.parent()
         && !parent.as_os_str().is_empty()
