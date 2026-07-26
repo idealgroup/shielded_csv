@@ -70,12 +70,19 @@ impl HttpClient {
         }
     }
 
+    /// The underlying reqwest client, for callers whose request shape is beyond
+    /// the GET helpers (e.g. the publisher's `POST /tx`).
+    pub fn client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// The absolute URL for `path` under this client's base.
+    pub fn url(&self, path: &str) -> String {
+        format!("{}/{}", self.base_url, path)
+    }
+
     async fn get_bytes(&self, path: &str) -> Result<Vec<u8>, ClientError> {
-        let res = self
-            .http
-            .get(format!("{}/{}", self.base_url, path))
-            .send()
-            .await?;
+        let res = self.http.get(self.url(path)).send().await?;
         if !res.status().is_success() {
             return Err(ClientError::Status(res.status().as_u16()));
         }

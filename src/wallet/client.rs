@@ -1,21 +1,15 @@
 //! HTTP client the wallet uses to reach a publisher's REST API (see
 //! [`crate::publisher::server`]).
 
-use std::time::Duration;
-
+use crate::rpc::HttpClient;
 use crate::transaction::Transaction;
 
-/// Overall deadline for a publisher request; a hung publisher fails here rather
-/// than blocking the CLI forever.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// Deadline for establishing the TCP/TLS connection.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// A thin HTTP client for a publisher endpoint.
+/// A thin HTTP client for a publisher endpoint. Wraps the shared
+/// [`HttpClient`] for construction/base-URL, but keeps its own request shapes
+/// (`POST /tx`, JSON `/status`) and reject-with-body error.
 #[derive(Debug, Clone)]
 pub struct PublisherClient {
-    base_url: String,
-    http: reqwest::Client,
+    http: HttpClient,
 }
 
 /// Status reported by a publisher's `/status` endpoint.
@@ -68,14 +62,8 @@ impl From<reqwest::Error> for ClientError {
 impl PublisherClient {
     /// A client targeting `base_url`, e.g. `http://127.0.0.1:8080`.
     pub fn new(base_url: impl Into<String>) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .build()
-            .expect("reqwest client builds with valid timeouts");
         Self {
-            base_url: base_url.into().trim_end_matches('/').to_string(),
-            http,
+            http: HttpClient::new(base_url),
         }
     }
 
@@ -83,7 +71,8 @@ impl PublisherClient {
     pub async fn submit(&self, tx: &Transaction) -> Result<(), ClientError> {
         let res = self
             .http
-            .post(format!("{}/tx", self.base_url))
+            .client()
+            .post(self.http.url("tx"))
             .header("content-type", "application/octet-stream")
             .body(tx.to_bytes())
             .send()
@@ -103,7 +92,8 @@ impl PublisherClient {
     pub async fn status(&self) -> Result<PublisherStatus, ClientError> {
         let status = self
             .http
-            .get(format!("{}/status", self.base_url))
+            .client()
+            .get(self.http.url("status"))
             .send()
             .await?
             .error_for_status()?
