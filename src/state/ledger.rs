@@ -151,17 +151,10 @@ mod tests {
     use secp256k1::SecretKey;
 
     use super::*;
-    use crate::claim::sigil::AccountStateCommitment;
     use crate::ledger::LedgerConfig;
-    use crate::resource::id::IDSeed;
 
     fn signed_sigil(i: u128) -> (Sigil, Signature) {
-        let mut bytes = [0u8; 32];
-        bytes[..16].copy_from_slice(&i.to_le_bytes());
-        let seed = IDSeed(bytes);
-        let sigil = seed
-            .derive_privkey()
-            .sign_account_state(&AccountStateCommitment::dummy(i));
+        let sigil = crate::testing::sigil(i);
         let sig = sigil.sig;
         (sigil, sig)
     }

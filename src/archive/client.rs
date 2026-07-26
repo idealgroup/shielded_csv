@@ -96,30 +96,23 @@ impl ArchiveClient {
 mod tests {
     use std::sync::Arc;
 
-    use secp256k1::SecretKey;
     use tokio::sync::Mutex;
 
     use super::*;
     use crate::archive::{Archive, server};
     use crate::claim::sigil::encode_bundle;
-    use crate::ledger::ValidatorKey;
-    use crate::testing::sigil;
+    use crate::testing::{sigil, spawn_router, validator_key};
 
     /// Spin up a real archive server on an ephemeral port and return its base
     /// URL and validator key.
     async fn spawn_archive() -> (String, secp256k1::XOnlyPublicKey) {
-        let validator = ValidatorKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap());
+        let validator = validator_key(3);
         let pubkey = validator.public();
         let mut archive = Archive::new(4, validator);
         archive.ingest_block(1, [encode_bundle(&[sigil(1)])]);
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let shared = Arc::new(Mutex::new(archive));
-        tokio::spawn(async move {
-            axum::serve(listener, server::router(shared)).await.unwrap();
-        });
-        (format!("http://{addr}"), pubkey)
+        let base = spawn_router(server::router(Arc::new(Mutex::new(archive)))).await;
+        (base, pubkey)
     }
 
     #[tokio::test]
@@ -147,7 +140,7 @@ mod tests {
     #[tokio::test]
     async fn range_non_inclusion_round_trips_over_http() {
         // An archive at ten nullifier-bearing blocks (B = 2, retains all).
-        let validator = ValidatorKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap());
+        let validator = validator_key(3);
         let vpub = validator.public();
         let mut archive = Archive::new(2, validator);
         for i in 1..=10u128 {
@@ -159,13 +152,8 @@ mod tests {
             .unwrap()
             .history_leaves; // 10
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let shared = Arc::new(Mutex::new(archive));
-        tokio::spawn(async move {
-            axum::serve(listener, server::router(shared)).await.unwrap();
-        });
-        let client = ArchiveClient::new(format!("http://{addr}"));
+        let base = spawn_router(server::router(Arc::new(Mutex::new(archive)))).await;
+        let client = ArchiveClient::new(base);
 
         // The archive tiles the whole gap from the very first leaf to the tip
         // — the dormant-client (> B') path — and it self-verifies for B = 2.

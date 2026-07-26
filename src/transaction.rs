@@ -90,17 +90,9 @@ impl Transaction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::claim::sigil::AccountStateCommitment;
-    use crate::resource::id::IDSeed;
 
     fn sample_tx(secret: u128) -> Transaction {
-        let mut bytes = [0u8; 32];
-        bytes[..16].copy_from_slice(&secret.to_le_bytes());
-        let seed = IDSeed(bytes);
-        let sigil = seed
-            .derive_privkey()
-            .sign_account_state(&AccountStateCommitment::dummy(secret));
-        Transaction::new(sigil, TxProof)
+        Transaction::new(crate::testing::sigil(secret), TxProof)
     }
 
     #[test]

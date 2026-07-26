@@ -132,18 +132,16 @@ impl VrpcClient {
 mod tests {
     use super::*;
     use crate::claim::sigil::encode_bundle;
-    use crate::ledger::ValidatorKey;
-    use crate::testing::sigil;
+    use crate::testing::{sigil, spawn_router, validator_key};
     use crate::vrpc::server;
     use crate::vrpc::{Vrpc, VrpcConfig};
-    use secp256k1::SecretKey;
     use std::sync::Arc;
     use tokio::sync::Mutex;
 
     /// Spin up a real vRPC server on an ephemeral port and return its base URL
     /// and validator key.
     async fn spawn_vrpc() -> (String, XOnlyPublicKey) {
-        let validator = ValidatorKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap());
+        let validator = validator_key(3);
         let pubkey = validator.public();
         let mut vrpc = Vrpc::new(
             VrpcConfig {
@@ -154,13 +152,8 @@ mod tests {
         );
         vrpc.ingest_block(1, [encode_bundle(&[sigil(1)])]);
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let shared = Arc::new(Mutex::new(vrpc));
-        tokio::spawn(async move {
-            axum::serve(listener, server::router(shared)).await.unwrap();
-        });
-        (format!("http://{addr}"), pubkey)
+        let base = spawn_router(server::router(Arc::new(Mutex::new(vrpc)))).await;
+        (base, pubkey)
     }
 
     #[tokio::test]
@@ -188,7 +181,7 @@ mod tests {
         );
 
         // A proof is worthless pinned to the wrong validator key.
-        let other = ValidatorKey::new(SecretKey::from_slice(&[4u8; 32]).unwrap()).public();
+        let other = validator_key(4).public();
         assert!(
             !client
                 .verify_non_inclusion(&sigil(2).nullifier(), &other)
@@ -227,7 +220,7 @@ mod tests {
     #[tokio::test]
     async fn range_non_inclusion_round_trips_over_http() {
         // A vRPC at several nullifier-bearing blocks (B = 4, ample retention).
-        let validator = ValidatorKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap());
+        let validator = validator_key(3);
         let vpub = validator.public();
         let mut vrpc = Vrpc::new(
             VrpcConfig {
@@ -242,13 +235,8 @@ mod tests {
         let fresh = sigil(99).nullifier();
         let leaves = vrpc.non_inclusion(fresh).history_leaves;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let shared = Arc::new(Mutex::new(vrpc));
-        tokio::spawn(async move {
-            axum::serve(listener, server::router(shared)).await.unwrap();
-        });
-        let client = VrpcClient::new(format!("http://{addr}"));
+        let base = spawn_router(server::router(Arc::new(Mutex::new(vrpc)))).await;
+        let client = VrpcClient::new(base);
 
         // The range over [anchor=1, tip] round-trips and self-verifies for the
         // caller's known window B = 4.
@@ -274,7 +262,7 @@ mod tests {
 
         // A vRPC at 3 nullifier-bearing blocks, and a wallet anchored to the
         // root as of block 1.
-        let validator = ValidatorKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap());
+        let validator = validator_key(3);
         let vpub = validator.public();
         let mut vrpc = Vrpc::new(
             VrpcConfig {
@@ -297,13 +285,8 @@ mod tests {
             .try_advance_anchor(root_at_1, leaves_at_1, None)
             .unwrap();
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let shared = Arc::new(Mutex::new(vrpc));
-        tokio::spawn(async move {
-            axum::serve(listener, server::router(shared)).await.unwrap();
-        });
-        let client = VrpcClient::new(format!("http://{addr}"));
+        let base = spawn_router(server::router(Arc::new(Mutex::new(vrpc)))).await;
+        let client = VrpcClient::new(base);
 
         // Fetch the consistency proof over HTTP and advance the wallet's anchor
         // to the block-3 root — a genuine append-only successor.

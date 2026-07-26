@@ -581,7 +581,7 @@ mod tests {
     use secp256k1::SecretKey;
 
     fn validator_key() -> ValidatorKey {
-        ValidatorKey::new(SecretKey::from_slice(&[7u8; 32]).unwrap())
+        crate::testing::validator_key(7)
     }
 
     fn vrpc(window_blocks: u32, retention_blocks: u32) -> Vrpc {
