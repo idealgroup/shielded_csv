@@ -691,9 +691,9 @@ impl<S: LedgerState> Ledger<S> {
             // Consensus expiry: entries sliding past B leave the SMT (but stay
             // retained in the deque, marked by `expired_prefix`).
             while self.window.len() - self.expired_prefix > self.config.window_blocks as usize {
-                let (_, expired) = &self.window[self.expired_prefix];
-                let expired = expired.clone();
-                self.state.expire(&expired);
+                // `window` and `state` are disjoint fields, so the SMT can drop
+                // the expiring block's nullifiers without cloning them out.
+                self.state.expire(&self.window[self.expired_prefix].1);
                 self.expired_prefix += 1;
             }
             // Retention: drop history-only entries beyond `retention_blocks`.

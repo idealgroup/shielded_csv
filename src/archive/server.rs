@@ -88,9 +88,7 @@ async fn root<A: ArchiveApi + Send + 'static>(
     State(archive): State<Arc<Mutex<A>>>,
 ) -> impl IntoResponse {
     let signed = archive.lock().await.signed_root();
-    let bytes = bincode::serde::encode_to_vec(signed, bincode::config::standard())
-        .expect("signed root serialises");
-    ([OCTET_STREAM], bytes)
+    ([OCTET_STREAM], crate::wire::encode(&signed))
 }
 
 async fn inclusion<A: ArchiveApi + Send + 'static>(

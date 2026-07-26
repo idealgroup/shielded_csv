@@ -276,9 +276,7 @@ impl Wallet {
 
     /// Parse a wallet from its keyfile bytes.
     pub fn from_keyfile(bytes: &[u8]) -> Result<Self, WalletError> {
-        let (p, _): (Persisted, usize) =
-            bincode::serde::decode_from_slice(bytes, bincode::config::standard())
-                .map_err(|_| WalletError::BadKeyfile)?;
+        let p: Persisted = crate::wire::decode_exact(bytes).ok_or(WalletError::BadKeyfile)?;
         Ok(Self::build(
             p.seed,
             p.index,

@@ -103,9 +103,7 @@ where
     Ledger<S>: WindowQueries,
 {
     let signed = vrpc.lock().await.signed_root();
-    let bytes = bincode::serde::encode_to_vec(signed, bincode::config::standard())
-        .expect("signed root serialises");
-    ([OCTET_STREAM], bytes)
+    ([OCTET_STREAM], crate::wire::encode(&signed))
 }
 
 async fn non_inclusion<S>(

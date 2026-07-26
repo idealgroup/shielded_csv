@@ -305,10 +305,11 @@ impl<D: NullifierDa> Clone for Services<D> {
 }
 
 /// Build the enabled services over ONE shared ledger of the most capable
-/// shape they require: `FullState` when the archive runs (it needs the
-/// MMR), pruned `NonInclusionOnly` otherwise, and `InclusionOnly` (via a
-/// standalone `Archive`) for an archive-only node. Persistent state goes
-/// to the first configured `data_dir` (`[archive]` > `[vrpc]` > `[publisher]`).
+/// shape they require: `FullState` when the archive runs (it needs the full
+/// inclusion MMR), pruned `NonInclusionOnly` otherwise. An archive-only node
+/// runs a standalone [`Archive`] (itself a `FullState` ledger with unbounded
+/// retention). Persistent state goes to the first configured `data_dir`
+/// (`[archive]` > `[vrpc]` > `[publisher]`).
 fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<Services<D>> {
     let key = settings.validator_key.clone();
     let (p_cfg, v_cfg, a_cfg) = (
@@ -326,7 +327,8 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     .collect::<Vec<_>>()
     .join("+");
 
-    // Archive-only: no SMT needed anywhere — the cheapest shape suffices.
+    // Archive-only: a standalone Archive (full history, unbounded retention),
+    // serving history without a live uniqueness window to publish/attest.
     if p_cfg.is_none() && v_cfg.is_none() {
         let a = a_cfg.expect("at least one service is enabled");
         let archive = match &a.data_dir {
@@ -336,7 +338,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             None => Archive::new(settings.window, key),
         };
         let archive = Arc::new(Mutex::new(archive));
-        println!("services [{label}] use one inclusion-only ledger");
+        println!("services [{label}] use one standalone archive ledger");
         return Ok(Services {
             publisher: None,
             vrpc: None,
