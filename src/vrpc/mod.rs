@@ -160,11 +160,6 @@ where
         self.config.window_blocks
     }
 
-    /// The retention `B'`: how far back historical proofs are served.
-    pub fn retention_blocks(&self) -> u32 {
-        self.config.retention_blocks
-    }
-
     /// The height of the last ingested DA block, or `None`.
     pub fn tip_height(&self) -> Option<u32> {
         self.ledger.lock().unwrap().last_height()
@@ -173,11 +168,6 @@ where
     /// The validator's public key — the identity clients pin roots against.
     pub fn validator_pubkey(&self) -> XOnlyPublicKey {
         self.validator.public()
-    }
-
-    /// The shared handle to the underlying ledger.
-    pub fn ledger(&self) -> &SharedLedger<S> {
-        &self.ledger
     }
 
     /// The current state root, signed by the validator.

@@ -2,7 +2,7 @@
 
 A demo of the **Shielded CSV / Sheaf** protocol: a privacy ledger whose state lives
 in the Taproot **annex** of Bitcoin transactions (the DA layer), not in a separate
-chain. Spec: https://hackmd.io/0m_lNUfnTju2dciJCg9ZUA
+chain. Spec: https://hackmd.io/0m_lNUfnTju2dciJCg9ZUA and https://hackmd.io/H7BO61ART0CazAh752K2eQ
 
 ## What a client posts
 

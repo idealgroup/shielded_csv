@@ -68,14 +68,6 @@ pub struct AccountState {
 }
 
 impl AccountState {
-    pub fn owner(&self) -> Address {
-        self.owner
-    }
-
-    pub fn balance(&self) -> Value {
-        self.balance
-    }
-
     /// Commitment to this account state, hidden by `blind`: a Poseidon hash
     /// binding every committed field — the owner, the current (post-transition)
     /// public key, the balance, both coin lists, and the ledger anchor. This is

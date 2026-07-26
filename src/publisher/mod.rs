@@ -267,11 +267,6 @@ where
         }
     }
 
-    /// Encode a set of sigils as a DA bundle payload.
-    pub fn encode_bundle(sigils: &[Sigil]) -> Vec<u8> {
-        encode_bundle(sigils)
-    }
-
     /// Feed a scanned DA block to the internal validator and prune queued
     /// sigils whose nullifier is now spent on-chain. Pure in-memory core; use
     /// [`Publisher::commit_block`] to also persist a disk-backed validator.
@@ -325,7 +320,7 @@ mod tests {
 
     use super::*;
     use crate::claim::sigil::decode_bundle;
-    use crate::da::{Handle, NullifierScanner};
+    use crate::da::NullifierScanner;
     use crate::testing::sigil;
 
     /// In-memory DA backend recording published payloads.
@@ -336,8 +331,6 @@ mod tests {
 
     #[derive(Clone, Debug)]
     struct MockHandle(usize);
-
-    impl Handle for MockHandle {}
 
     struct MockScanner;
 

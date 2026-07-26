@@ -11,7 +11,7 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::{Handle, NullifierDa, NullifierScanner};
+use super::{NullifierDa, NullifierScanner};
 
 /// Interval the scanner waits before re-checking for a newly published block.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -26,8 +26,6 @@ pub struct MemoryDa {
 /// Handle to an in-memory publication: its block index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryHandle(pub usize);
-
-impl Handle for MemoryHandle {}
 
 /// A scanned in-memory block: one publication's payload at its height.
 #[derive(Debug, Clone)]

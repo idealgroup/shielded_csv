@@ -10,13 +10,11 @@ pub mod network;
 use std::fmt::Debug;
 use std::future::Future;
 
-/// A handle to a publication on the underlying backend, used to locate the
-/// data again.
-pub trait Handle: Clone + Debug {}
-
 /// Publish nullifier data on a backend and read it back.
 pub trait NullifierDa {
-    type Handle: Handle;
+    /// A handle to a publication on the underlying backend, used to locate the
+    /// data again.
+    type Handle: Clone + Debug;
     type Error: Debug;
     /// Pull-based block scanner this backend produces; see [`scanner`].
     ///

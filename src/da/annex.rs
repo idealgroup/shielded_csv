@@ -27,7 +27,7 @@
 //! [annex]: https://github.com/bitcoin/bips/blob/master/bip-0341.mediawiki
 
 use super::network::BitcoinNetwork;
-use super::{Handle, NullifierDa, NullifierScanner};
+use super::{NullifierDa, NullifierScanner};
 use ::bitcoin::{
     Address, Amount, BlockHash, OutPoint, ScriptBuf, Sequence, TapSighashType, Transaction, TxIn,
     TxOut, Txid, Weight, Witness,
@@ -60,8 +60,6 @@ const KEY_SPEND_WITNESS_WEIGHT: Weight = Weight::from_wu(66);
 /// Identifies an annex publication by the transaction that carries it.
 #[derive(Clone, Debug)]
 pub struct AnnexId(pub Txid);
-
-impl Handle for AnnexId {}
 
 impl core::fmt::Display for AnnexId {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -332,23 +330,6 @@ pub struct AnnexScanner {
     marker_prefix: Vec<u8>,
     next_height: u32,
     poll_interval: Duration,
-}
-
-impl AnnexScanner {
-    /// Override the tip poll interval (default 5s).
-    pub fn with_poll_interval(mut self, interval: Duration) -> Self {
-        self.poll_interval = interval;
-        self
-    }
-
-    /// The next height the scanner will examine. [`next_block`] may scan past
-    /// this (and several further heights) before returning, since it skips
-    /// blocks that carry none of our data.
-    ///
-    /// [`next_block`]: AnnexScanner::next_block
-    pub fn next_height(&self) -> u32 {
-        self.next_height
-    }
 }
 
 impl NullifierScanner for AnnexScanner {

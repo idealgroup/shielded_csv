@@ -559,7 +559,7 @@ where
                     publisher.next_bundle()
                 };
                 let Some(sigils) = sigils else { break };
-                let bundle = Publisher::<D, S>::encode_bundle(&sigils);
+                let bundle = shielded_csv::claim::sigil::encode_bundle(&sigils);
                 match da.publish(&bundle).await {
                     Ok(_) => println!("flushed 1 bundle to the DA layer"),
                     Err(e) => {
