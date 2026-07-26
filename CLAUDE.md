@@ -148,5 +148,10 @@ tracked together:
 
 ## Conventions
 
+- **Hashing is Poseidon (BN254, via `light-poseidon`) everywhere** — `src/poseidon.rs`
+  (`hash_bytes` / `hash_pair`). There is no sha256 in the crate: every commitment,
+  coin id, address, accumulator node, and BIP340 signing message is Poseidon. The only
+  hashing that isn't ours is Bitcoin's own (txids in the DA layer, from the `bitcoin`
+  crate).
 - `cargo fmt` / `cargo clippy` clean before review.
 - e2e tests in `tests/` (e.g. `tests/wallet_vrpc_publisher.rs`).
