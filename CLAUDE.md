@@ -105,7 +105,19 @@ construction ("extend range given overlapping non-incl proof") tiles the range w
 **B-wide hops**: a window SMT root as of ordinal `o` proves non-inclusion over the B
 blocks `[o-B+1, o]`, so tiles spaced ≤ B apart cover `[anchor, now]` contiguously —
 `⌈(now − anchor)/B⌉` hops, each a `HistoricalNonInclusion` authenticated through the
-tree of old states.
+tree of old states. The server pins tiles to a **fixed B-grid** (ordinals ≡ B−1
+mod B, plus one tile at the tip): the verifier only needs ≤ B spacing, so grid
+tiles cover any anchor, and every client's range then addresses the *same*
+snapshots. Serving tiers (`tile_at_ordinal`): the live SMT (tip tile), a small
+in-`Ledger` RAM cache (LRU, newest ordinals protected from eviction), a
+**write-once disk store** (`<dir>/snapshots/<ordinal>.smt`, saved at commit time
+when the live SMT *is* the grid snapshot — serialization only, no re-hashing;
+loads authenticated against the SMT-history MMR), and last an O(B) deque rebuild.
+The disk store is **archive-only** (`LedgerConfig::persist_snapshots`, set by
+`unbounded_retention`, operator-tunable via `[archive] persist_snapshots` for
+disk-constrained archives) — it grows without bound, so a vRPC persists nothing
+and stays B′-bounded. Rebuilds are ~2 ms/nullifier (software Poseidon), reloads
+effectively free.
 
 **Built (interim, no PCD):** `RangeNonInclusion { anchor_leaves, tip_leaves, tiles:
 Vec<HistoricalNonInclusion> }` in `ledger/mod.rs` — the unbounded `Vec` of window

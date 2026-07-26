@@ -50,6 +50,10 @@ enable = true
 addr = "127.0.0.1:8100"
 # Full-history directory; comment out to run in memory
 data_dir = ".data/archive"
+# Persist materialized grid window snapshots under data_dir (default true).
+# They make historical/range proofs cheap to serve but grow with the full
+# nullifier history; set false to save disk (cold queries then rebuild).
+persist_snapshots = true
 
 [wallet]
 # Wallet keyfile path

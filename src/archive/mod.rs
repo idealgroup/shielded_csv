@@ -59,10 +59,23 @@ impl Archive {
     }
 
     /// An archive whose state persists to (and reloads from) `dir`, keeping
-    /// the full history on disk rather than in RAM.
-    pub fn open(window_blocks: u32, validator: ValidatorKey, dir: PathBuf) -> io::Result<Self> {
+    /// the full history on disk rather than in RAM. `persist_snapshots`
+    /// additionally stores materialized grid window snapshots under `dir`
+    /// (cheap historical/range serving; grows with the full nullifier
+    /// history) — disable to save disk at the cost of O(window) snapshot
+    /// rebuilds on cold queries.
+    pub fn open(
+        window_blocks: u32,
+        validator: ValidatorKey,
+        dir: PathBuf,
+        persist_snapshots: bool,
+    ) -> io::Result<Self> {
+        let config = LedgerConfig {
+            persist_snapshots,
+            ..LedgerConfig::unbounded_retention(window_blocks)
+        };
         Ok(Self {
-            ledger: Ledger::open(LedgerConfig::unbounded_retention(window_blocks), dir)?,
+            ledger: Ledger::open(config, dir)?,
             validator,
         })
     }

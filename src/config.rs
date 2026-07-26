@@ -95,6 +95,11 @@ pub struct ArchiveSection {
     pub addr: Option<String>,
     /// Directory to persist the MMR + scan cursor in.
     pub data_dir: Option<PathBuf>,
+    /// Whether to persist materialized grid window snapshots under `data_dir`
+    /// (default `true`). They make historical/range proofs cheap to serve but
+    /// grow with the full nullifier history — disable to save disk at the cost
+    /// of O(window) snapshot rebuilds on cold queries.
+    pub persist_snapshots: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]

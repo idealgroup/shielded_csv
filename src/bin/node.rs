@@ -109,6 +109,7 @@ struct VrpcSettings {
 struct ArchiveSettings {
     addr: String,
     data_dir: Option<std::path::PathBuf>,
+    persist_snapshots: bool,
 }
 
 #[tokio::main]
@@ -153,6 +154,7 @@ async fn main() -> anyhow::Result<()> {
             .then(|| ArchiveSettings {
                 addr: file.archive.addr.unwrap_or_else(|| "127.0.0.1:8100".into()),
                 data_dir: file.archive.data_dir,
+                persist_snapshots: file.archive.persist_snapshots.unwrap_or(true),
             }),
         validator_key,
     };
@@ -325,9 +327,8 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     if p_cfg.is_none() && v_cfg.is_none() {
         let a = a_cfg.expect("at least one service is enabled");
         let archive = match &a.data_dir {
-            Some(dir) => {
-                Archive::open(settings.window, key, dir.clone()).context("opening archive state")?
-            }
+            Some(dir) => Archive::open(settings.window, key, dir.clone(), a.persist_snapshots)
+                .context("opening archive state")?,
             None => Archive::new(settings.window, key),
         };
         let archive = Arc::new(Mutex::new(archive));
@@ -349,10 +350,12 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         window_blocks: settings.window,
         retention_blocks: v_cfg.map_or(settings.window, |v| v.retention),
     };
-    let ledger_config = if a_cfg.is_some() {
-        LedgerConfig::unbounded_retention(settings.window)
-    } else {
-        Vrpc::ledger_config(vrpc_config)
+    let ledger_config = match a_cfg {
+        Some(a) => LedgerConfig {
+            persist_snapshots: a.persist_snapshots,
+            ..LedgerConfig::unbounded_retention(settings.window)
+        },
+        None => Vrpc::ledger_config(vrpc_config),
     };
     let data_dir = a_cfg
         .and_then(|a| a.data_dir.clone())

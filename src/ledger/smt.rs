@@ -17,7 +17,8 @@
 
 use serde::{Deserialize, Serialize};
 use sparse_merkle_tree::{
-    CompiledMerkleProof, H256, MerkleProof, SparseMerkleTree, default_store::DefaultStore,
+    BranchKey, BranchNode, CompiledMerkleProof, H256, MerkleProof, SparseMerkleTree,
+    default_store::DefaultStore, merge::MergeValue, traits::StoreWriteOps,
 };
 
 use super::accumulator::{Accumulator, NonInclusionAccumulator, RemovableAccumulator};
@@ -127,6 +128,129 @@ impl SmtAccumulator {
                 vec![(to_h256(&key_of(item)), to_h256(item))],
             )
             .unwrap_or(false)
+    }
+}
+
+/// Serde mirror of the crate's [`MergeValue`] (which carries no serde impls),
+/// for snapshot files.
+#[derive(Serialize, Deserialize)]
+enum MergeValueRepr {
+    Value([u8; 32]),
+    MergeWithZero {
+        base_node: [u8; 32],
+        zero_bits: [u8; 32],
+        zero_count: u8,
+    },
+}
+
+impl From<&MergeValue> for MergeValueRepr {
+    fn from(value: &MergeValue) -> Self {
+        match value {
+            MergeValue::Value(v) => Self::Value(to_digest(v)),
+            MergeValue::MergeWithZero {
+                base_node,
+                zero_bits,
+                zero_count,
+            } => Self::MergeWithZero {
+                base_node: to_digest(base_node),
+                zero_bits: to_digest(zero_bits),
+                zero_count: *zero_count,
+            },
+        }
+    }
+}
+
+impl From<&MergeValueRepr> for MergeValue {
+    fn from(repr: &MergeValueRepr) -> Self {
+        match repr {
+            MergeValueRepr::Value(v) => Self::Value(to_h256(v)),
+            MergeValueRepr::MergeWithZero {
+                base_node,
+                zero_bits,
+                zero_count,
+            } => Self::MergeWithZero {
+                base_node: to_h256(base_node),
+                zero_bits: to_h256(zero_bits),
+                zero_count: *zero_count,
+            },
+        }
+    }
+}
+
+/// The snapshot file body: the root plus every stored tree node, so a
+/// materialized SMT can be reloaded without re-hashing anything. Node order is
+/// sorted for deterministic bytes (the in-memory store is a hash map).
+#[derive(Serialize, Deserialize)]
+struct SnapshotRepr {
+    root: [u8; 32],
+    /// `(key, value)` leaves.
+    leaves: Vec<([u8; 32], [u8; 32])>,
+    /// `(height, node_key, left, right)` branch nodes.
+    branches: Vec<(u8, [u8; 32], MergeValueRepr, MergeValueRepr)>,
+}
+
+impl SmtAccumulator {
+    /// Serialize the materialized tree — root and every stored node — so a
+    /// snapshot can be persisted and later reloaded via
+    /// [`Self::from_snapshot_bytes`] without re-inserting (and re-Poseidon-
+    /// hashing) its items. Reloading is orders of magnitude cheaper than a
+    /// rebuild: inserts cost dozens of Poseidon hashes each; a reload hashes
+    /// nothing.
+    pub fn to_snapshot_bytes(&self) -> Vec<u8> {
+        let store = self.tree.store();
+        let mut leaves: Vec<([u8; 32], [u8; 32])> = store
+            .leaves_map()
+            .iter()
+            .map(|(key, value)| (to_digest(key), to_digest(value)))
+            .collect();
+        leaves.sort_unstable_by_key(|(key, _)| *key);
+        let mut branches: Vec<(u8, [u8; 32], MergeValueRepr, MergeValueRepr)> = store
+            .branches_map()
+            .iter()
+            .map(|(key, node)| {
+                (
+                    key.height,
+                    to_digest(&key.node_key),
+                    (&node.left).into(),
+                    (&node.right).into(),
+                )
+            })
+            .collect();
+        branches.sort_unstable_by_key(|(height, node_key, ..)| (*height, *node_key));
+        crate::wire::encode(&SnapshotRepr {
+            root: self.get_root(),
+            leaves,
+            branches,
+        })
+    }
+
+    /// Reconstruct a materialized tree from [`Self::to_snapshot_bytes`] bytes,
+    /// or `None` if they don't decode. The claimed root is *not* re-derived
+    /// from the nodes — the caller must authenticate it externally (against a
+    /// recorded history leaf); undetected node corruption only yields proofs
+    /// that fail to verify client-side.
+    pub fn from_snapshot_bytes(bytes: &[u8]) -> Option<Self> {
+        let repr: SnapshotRepr = crate::wire::decode_exact(bytes)?;
+        let mut store = DefaultStore::default();
+        for (key, value) in &repr.leaves {
+            store
+                .insert_leaf(to_h256(key), to_h256(value))
+                .expect("in-memory store");
+        }
+        for (height, node_key, left, right) in &repr.branches {
+            store
+                .insert_branch(
+                    BranchKey::new(*height, to_h256(node_key)),
+                    BranchNode {
+                        left: left.into(),
+                        right: right.into(),
+                    },
+                )
+                .expect("in-memory store");
+        }
+        Some(Self {
+            tree: Smt::new(to_h256(&repr.root), store),
+        })
     }
 }
 
@@ -315,6 +439,42 @@ mod tests {
         assert!(acc.compiled_inclusion_proof(&item(42)).is_none());
         acc.remove(&key_of(&item(3)));
         assert!(acc.compiled_inclusion_proof(&item(3)).is_none());
+    }
+
+    #[test]
+    fn snapshot_bytes_round_trip_without_rehashing() {
+        let mut acc = SmtAccumulator::new();
+        acc.batch_append((0..5).map(item));
+        let root = acc.get_root();
+
+        let bytes = acc.to_snapshot_bytes();
+        // Deterministic encoding (the store is a hash map; the snapshot sorts).
+        assert_eq!(bytes, acc.to_snapshot_bytes());
+
+        // The restored tree carries the same root and serves both proof kinds.
+        let restored = SmtAccumulator::from_snapshot_bytes(&bytes).unwrap();
+        assert_eq!(restored.get_root(), root);
+        let absent = key_of(&item(42));
+        let proof = restored.get_non_inclusion_proof(&absent).compile(&absent);
+        assert!(SmtAccumulator::verify_compiled_non_inclusion(
+            &root, &absent, &proof
+        ));
+        let membership = restored.compiled_inclusion_proof(&item(3)).unwrap();
+        assert!(SmtAccumulator::verify_compiled_inclusion(
+            &root,
+            &item(3),
+            &membership
+        ));
+
+        // And it stays a live accumulator: appending on top matches the
+        // original tree evolved the same way.
+        let mut evolved = SmtAccumulator::from_snapshot_bytes(&bytes).unwrap();
+        evolved.append(item(9));
+        acc.append(item(9));
+        assert_eq!(evolved.get_root(), acc.get_root());
+
+        // Garbage does not decode.
+        assert!(SmtAccumulator::from_snapshot_bytes(&[0xde, 0xad]).is_none());
     }
 
     #[test]
