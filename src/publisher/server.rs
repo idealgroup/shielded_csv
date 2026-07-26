@@ -116,11 +116,6 @@ where
     }
 
     let mut publisher = state.publisher.lock().await;
-    // Check the attached vRPC uniqueness proof (a no-op unless a trusted
-    // validator is configured) before queuing.
-    if let Err(e) = publisher.verify_uniqueness(&tx) {
-        return (submit_error_status(e), submit_error_message(e)).into_response();
-    }
     match publisher.submit(tx.sigil) {
         Ok(()) => (StatusCode::OK, "accepted").into_response(),
         Err(e) => (submit_error_status(e), submit_error_message(e)).into_response(),
@@ -130,10 +125,7 @@ where
 /// HTTP status for a rejected submission.
 fn submit_error_status(e: SubmitError) -> StatusCode {
     match e {
-        SubmitError::InvalidSignature
-        | SubmitError::MissingUniquenessProof
-        | SubmitError::InvalidUniquenessProof
-        | SubmitError::StaleUniquenessProof => StatusCode::BAD_REQUEST,
+        SubmitError::InvalidSignature => StatusCode::BAD_REQUEST,
         SubmitError::Spent | SubmitError::AlreadyQueued => StatusCode::CONFLICT,
     }
 }
@@ -144,10 +136,5 @@ fn submit_error_message(e: SubmitError) -> &'static str {
         SubmitError::InvalidSignature => "invalid sigil signature",
         SubmitError::Spent => "nullifier already spent within the uniqueness window",
         SubmitError::AlreadyQueued => "nullifier already waiting in the publisher queue",
-        SubmitError::MissingUniquenessProof => "missing required vRPC uniqueness proof",
-        SubmitError::InvalidUniquenessProof => "invalid vRPC uniqueness proof",
-        SubmitError::StaleUniquenessProof => {
-            "uniqueness proof is against a root older than the window; refresh the anchor"
-        }
     }
 }

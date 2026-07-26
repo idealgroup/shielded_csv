@@ -243,6 +243,12 @@ async fn send(
         (Some(vrpc), Some(validator)) => {
             let validator = parse_validator(validator)?;
             let nullifier = wallet.next_nullifier();
+            // Consult the vRPC to (a) sanity-check the upcoming nullifier is
+            // unspent and (b) advance the wallet's trusted anchor to the root
+            // the proof is signed against. The proof itself is NOT attached to
+            // the transaction — in the real protocol its uniqueness is folded
+            // into the client PCD, and the publisher enforces uniqueness from
+            // its own consensus view.
             let proof = VrpcClient::new(vrpc).non_inclusion(&nullifier).await?;
             if !proof.verify(&validator, &nullifier) {
                 anyhow::bail!(
@@ -251,7 +257,7 @@ async fn send(
                 );
             }
             println!(
-                "  uniqueness: proof over the consensus window B={} (vRPC tip {})",
+                "  uniqueness: nullifier unspent over the consensus window B={} (vRPC tip {})",
                 proof.window_blocks,
                 proof.tip_height.map_or("none".into(), |h| h.to_string()),
             );
@@ -263,10 +269,9 @@ async fn send(
                 proof.history_leaves,
             )
             .await?;
-            let (coin, tx) = wallet
+            wallet
                 .send(recipient, Value(amount))
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            (coin, tx.with_uniqueness(proof))
+                .map_err(|e| anyhow::anyhow!("{e}"))?
         }
         (Some(_), None) | (None, Some(_)) => {
             anyhow::bail!("--vrpc and --validator must be set together");

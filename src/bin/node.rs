@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
-use secp256k1::{SecretKey, XOnlyPublicKey};
+use secp256k1::SecretKey;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
@@ -90,7 +90,6 @@ struct Settings {
     vrpc: Option<VrpcSettings>,
     archive: Option<ArchiveSettings>,
     validator_key: ValidatorKey,
-    trusted_validator: Option<XOnlyPublicKey>,
 }
 
 struct PublisherSettings {
@@ -123,13 +122,6 @@ async fn main() -> anyhow::Result<()> {
         None => SecretKey::from_slice(&[0x11; 32]).expect("fixed demo key is valid"),
     };
     let validator_key = ValidatorKey::new(validator_secret);
-    let trusted_validator = opts
-        .validator
-        .or(file.validator)
-        .as_deref()
-        .map(XOnlyPublicKey::from_str)
-        .transpose()
-        .context("parsing validator as a 32-byte hex x-only pubkey")?;
 
     let settings = Settings {
         da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
@@ -163,7 +155,6 @@ async fn main() -> anyhow::Result<()> {
                 data_dir: file.archive.data_dir,
             }),
         validator_key,
-        trusted_validator,
     };
 
     if settings.publisher.is_none() && settings.vrpc.is_none() && settings.archive.is_none() {
@@ -368,7 +359,6 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     let publisher_config = |p: &PublisherSettings| PublisherConfig {
         max_bundle_size: p.bundle,
         window_blocks: settings.window,
-        trusted_validator: settings.trusted_validator,
     };
     println!(
         "services [{label}] share one {} ledger (B={}, retention {})",

@@ -12,14 +12,15 @@
 use serde::{Deserialize, Serialize};
 
 use crate::claim::sigil::Sigil;
-use crate::vrpc::NonInclusionResponse;
 
 /// Placeholder validity proof carried alongside a sigil.
 ///
-/// Real transactions will carry the client-side proof that the new
-/// account-state commitment is a valid transition from the nullified one;
-/// today it is an empty stub whose [`verify`](TxProof::verify) is always true,
-/// mirroring the other `verify() -> true` proof stubs in the crate.
+/// Real transactions will carry the client-side PCD proof that the new
+/// account-state commitment is a valid transition from the nullified one —
+/// including the nullifier's uniqueness, which the PCD proves internally rather
+/// than shipping alongside. Today it is an empty stub whose
+/// [`verify`](TxProof::verify) is always true, mirroring the other
+/// `verify() -> true` proof stubs in the crate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxProof;
 
@@ -31,39 +32,27 @@ impl TxProof {
     }
 }
 
-/// A transaction submitted by a wallet to a publisher: the sigil that
-/// nullifies the old account state and commits to the new one, plus its
-/// validity proof and (optionally) a uniqueness proof.
+/// A transaction submitted by a wallet to a publisher: the sigil that nullifies
+/// the old account state and commits to the new one, plus its validity proof.
+///
+/// The wallet still consults a vRPC before publishing — to advance its trusted
+/// anchor and check its nullifier is unspent — but that non-inclusion proof is
+/// *not* carried here: in the real protocol it is folded into the PCD, and the
+/// publisher enforces uniqueness from its own consensus view
+/// ([`Publisher::submit`]'s `is_spent` check), not from a transported proof.
+///
+/// [`Publisher::submit`]: crate::publisher::Publisher::submit
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Transaction {
     /// The account-state transition being published.
     pub sigil: Sigil,
     /// Proof that the transition is valid (placeholder).
     pub proof: TxProof,
-    /// A vRPC non-inclusion proof that the sigil's nullifier is unspent in the
-    /// served window, signed by the validator. `None` when the wallet did not
-    /// consult a vRPC; a publisher configured with a trusted validator key
-    /// requires and re-checks it (see [`Publisher::submit`]).
-    ///
-    /// [`Publisher::submit`]: crate::publisher::Publisher::submit
-    pub uniqueness: Option<NonInclusionResponse>,
 }
 
 impl Transaction {
-    /// A transaction with no uniqueness proof (the wallet did not consult a
-    /// vRPC). Use [`Transaction::with_uniqueness`] to attach one.
     pub fn new(sigil: Sigil, proof: TxProof) -> Self {
-        Self {
-            sigil,
-            proof,
-            uniqueness: None,
-        }
-    }
-
-    /// Attach a vRPC uniqueness proof to this transaction.
-    pub fn with_uniqueness(mut self, uniqueness: NonInclusionResponse) -> Self {
-        self.uniqueness = Some(uniqueness);
-        self
+        Self { sigil, proof }
     }
 
     /// Serialise for transport to a publisher (bincode).

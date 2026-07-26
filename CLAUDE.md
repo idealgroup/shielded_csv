@@ -6,15 +6,25 @@ chain. Spec: https://hackmd.io/0m_lNUfnTju2dciJCg9ZUA and https://hackmd.io/H7BO
 
 ## What a client posts
 
-A **sigil** is the unit written to DA. It carries a **nullifier** (an x-only
-pubkey), a Poseidon **account-state commitment**, and a BIP340 Schnorr signature.
-Two claim kinds share this shape (`src/lib.rs`):
+The only unit written to DA is a **sigil**: an **account-state transition**
+(`src/claim/sigil/mod.rs`). It carries the **nullifier** of the state it spends —
+the old ephemeral x-only pubkey `P` — a Poseidon **commitment to the new account
+state** `σ`, and a BIP340 Schnorr signature by `P` over that commitment. Publishing
+it atomically nullifies the old state (by exposing `P`) and commits to the next one;
+the publisher bundles sigils onto the DA layer and consensus tracks their nullifiers.
+A sigil's nullifier is therefore *always* an x-only pubkey.
 
-- **Coins** — nullifier = the coin identifier; uniqueness is proven *relative to an
-  account*.
-- **Accounts** — nullifier = the current pubkey; uniqueness is proven *relative to
-  the ledger*. Rotating the key (a transition) nullifies the old pubkey and commits
-  the next account state.
+**Coins are not posted to DA.** A coin is the value object that moves between
+accounts: `send` emits one, it is transmitted off-chain to the recipient as a
+`CoinCode`, and `receive` credits it after checking the sender's sigil landed. A
+coin's validity/uniqueness lives in the account's client-side PCD (stubbed here),
+not in a DA publication.
+
+The abstract `Claim`/`Resource`/`State` model in `src/lib.rs` (the seam in
+`src/state`) frames *both* as "claims" — **coins** (serial number = coin id, unique
+relative to the receiving account) and **accounts** (serial number = pubkey, unique
+relative to the ledger) — but that is the theory the seam is shaped for; concretely
+only account-transition sigils reach the DA layer.
 
 Validity is a client-side PCD proof; on the ledger side, validity is just the
 validator's signature over the state root.
@@ -47,12 +57,17 @@ blocks advance the window. `StateRoot { inclusion, non_inclusion, smt_history }`
 toggle roles (`[publisher] enable = true`, `[vrpc]`, `[archive]`), bitcoin.conf
 style. The ledger takes the most capable shape any enabled role needs:
 
-- **Publisher** (`src/publisher`) — ingests sigils, enforces uniqueness, signs/commits
-  roots. Rejects a uniqueness proof whose SMT root isn't among the last B.
-- **vRPC** (`src/vrpc`) — serves non-inclusion / inclusion / consistency proofs.
-  `Vrpc` = `NonInclusionOnly` (window only); `FullVrpc` = `FullState`.
+- **Publisher** (`src/publisher`) — accepts client transactions, enforces uniqueness,
+  bundles sigils to DA, and commits scanned blocks into its ledger view. Rejects a
+  uniqueness proof whose SMT root isn't among the last B. It holds **no signing key** —
+  the `ValidatorKey` that signs roots for clients lives on the vRPC/archive; `node`
+  mints one key and shares it across the enabled serving services.
+- **vRPC** (`src/vrpc`) — signs the state root and serves non-inclusion / inclusion /
+  range / consistency proofs. `Vrpc` = `NonInclusionOnly` (window only); `FullVrpc` =
+  `FullState`.
 - **Archive** (`src/archive`) — `Ledger<FullState>` with unbounded retention; keeps
-  all sigils and serves full-history inclusion + historical non-inclusion. `ArchiveApi`.
+  all sigils and serves full-history inclusion + historical/range non-inclusion.
+  `ArchiveApi`.
 
 Config: one `shielded_csv.toml`, CLI > file > default, `deny_unknown_fields`. See
 `config/shielded_csv.example.toml` and `config/mutinynet.toml`.
@@ -62,10 +77,12 @@ on Mutinynet.
 ## Client root-update
 
 A stateless client anchors to a signed root. To use a newer root it advances its
-anchor with an MMR **consistency proof** (old root is an ancestor of the new one),
-paired with non-inclusion of its next nullifier. Sourced by anchor age: vRPC within
-B', archive beyond. Wallet: `src/wallet`, `src/bin/wallet.rs` (`advance_anchor`,
-`try_advance_anchor`, `anchor_history_leaves`).
+anchor with an MMR **consistency proof** (old root is an ancestor of the new one).
+Each flow pairs the advance with the proof it needs: a `send` with non-inclusion of
+its next nullifier, a `receive`/`confirm` with inclusion of the sender's spend.
+The consistency proof is sourced by anchor age: vRPC within B', archive beyond.
+Wallet: `src/wallet`, `src/bin/wallet.rs` (`advance_anchor`, `try_advance_anchor`,
+`anchor_history_leaves`).
 
 ## What is real vs. stubbed
 

@@ -40,8 +40,9 @@ pub struct Config {
     pub secret: Option<String>,
     /// txid marker prefix (hex); empty disables it.
     pub marker: Option<String>,
-    /// The validator's x-only *public* key (hex) — what clients (wallet,
-    /// publisher) pin proofs to.
+    /// The validator's x-only *public* key (hex) — what the wallet pins served
+    /// proofs to (the publisher enforces uniqueness from its own view, not a
+    /// pinned proof).
     pub validator: Option<String>,
     /// The validator's *signing* key (hex) — what root-signing services
     /// (vRPC, archive) attest with. Unset means the fixed demo key.
