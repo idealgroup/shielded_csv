@@ -77,12 +77,11 @@ on Mutinynet.
 ## Client root-update
 
 A stateless client anchors to a signed root. To use a newer root it advances its
-anchor with an MMR **consistency proof** (old root is an ancestor of the new one).
-Each flow pairs the advance with the proof it needs: a `send` with non-inclusion of
-its next nullifier, a `receive`/`confirm` with inclusion of the sender's spend.
-The consistency proof is sourced by anchor age: vRPC within B', archive beyond.
-Wallet: `src/wallet`, `src/bin/wallet.rs` (`advance_anchor`, `try_advance_anchor`,
-`anchor_history_leaves`).
+anchor with an MMR **consistency proof** (old root is an ancestor of the new one),
+served by any node over any gap. Each flow also fetches the proof it needs — a
+`send` non-inclusion of its next nullifier, a `receive`/`confirm` inclusion of the
+sender's spend — sourced vRPC within B', archive beyond. Wallet: `src/wallet`,
+`src/bin/wallet.rs` (`advance_anchor`, `try_advance_anchor`, `anchor_history_leaves`).
 
 ## What is real vs. stubbed
 

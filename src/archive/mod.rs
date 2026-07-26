@@ -152,9 +152,8 @@ impl Archive {
     }
 
     /// A root-consistency proof advancing a client's anchor from `from_leaves`
-    /// to `to_leaves` SMT-history leaves. Because the archive retains all
-    /// history, it serves this for *any* gap — the fallback when a vRPC has
-    /// pruned the range. `None` only if the range is empty/out of range.
+    /// to `to_leaves` SMT-history leaves, over any gap. `None` only if the range
+    /// is empty/out of range.
     pub fn root_consistency(
         &self,
         from_leaves: u64,

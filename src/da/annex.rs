@@ -337,13 +337,11 @@ impl NullifierScanner for AnnexScanner {
     type Block = BlockPublications;
 
     /// Return the next block that carries at least one of our publications,
-    /// waiting (polling the tip every [`poll_interval`]) until such a block is
-    /// mined. Blocks containing none of our data are skipped — the cursor
-    /// advances past them silently — so the returned [`BlockPublications`] always
-    /// has a non-empty `publications` vec. The cursor advances only past
-    /// successfully scanned blocks, so a transient error leaves it in place.
-    ///
-    /// [`poll_interval`]: AnnexScanner::with_poll_interval
+    /// polling the tip until such a block is mined. Blocks containing none of
+    /// our data are skipped — the cursor advances past them silently — so the
+    /// returned [`BlockPublications`] always has a non-empty `publications` vec.
+    /// The cursor advances only past successfully scanned blocks, so a transient
+    /// error leaves it in place.
     async fn next_block(&mut self) -> Result<BlockPublications, DaError> {
         loop {
             let tip = self.backend.tip_height().await?;

@@ -190,11 +190,10 @@ where
 
     /// A consistency proof that the current signed root extends the client's
     /// anchor at `from_leaves` SMT-history leaves — how a client refreshes its
-    /// trusted root (see [`crate::wallet::Wallet::try_advance_anchor`]). `None`
-    /// if `from_leaves` is not strictly in the past, or its history has been
-    /// pruned beyond this vRPC's retention (the client must fall back to an
-    /// archive). Pins the target to `to_leaves` so a concurrently advancing
-    /// ledger cannot race the check.
+    /// trusted root (see [`crate::wallet::Wallet::try_advance_anchor`]). Served
+    /// over any gap. `None` only if the range is empty/out of range
+    /// (`from_leaves >= to_leaves`, or `to_leaves` past the tip). Pins the target
+    /// to `to_leaves` so a concurrently advancing ledger cannot race the check.
     pub fn root_consistency(
         &self,
         from_leaves: u64,
