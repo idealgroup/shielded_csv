@@ -204,13 +204,26 @@ recursive `verify()` is a no-op.
 ## Lifetime uniqueness (range non-inclusion)
 
 The publisher enforces uniqueness only within the **window B**. Full **lifetime**
-uniqueness is non-inclusion over the whole range `[anchor, now]`, where `anchor`
-*should be* the account's finalization point (when the current key became spendable) —
-the spec's `finalisedLedgerAccumulator`. Note the demo doesn't yet track that: the
-wallet keeps a *single* anchor (`ledger_state`) that it advances to the latest root,
-i.e. `latestLedgerAccumulator`, so there is no persisted finalization point to key a
-range on — the range is served with a client-supplied `from_leaves`, and pinning it to
-a real finalization anchor is part of the account-chain PCD work below. The spec's
+uniqueness is non-inclusion over the whole range `[anchor, now]`, where `anchor` is
+the point the account's current key became spendable — the spec's
+`finalisedLedgerAccumulator`. The wallet now tracks that as
+**`Wallet::key_anchor_leaves`**: the SMT-history leaf count at which the current
+ephemeral key came into existence — the leaf count of the root whose **inclusion
+MMR root** the **ID** bound at `generate` for the genesis key (which per spec *is*
+`H(seed, com(ledger))`, so it cannot predate that root), and the root the
+committing sigil was signed against for every later key (a sigil cannot land
+before its own anchor). It is a sound *lower
+bound* on the key's real point of origin, so `[key_anchor_leaves, tip]` covers
+everything from the moment the key became spendable. A cold-generated account bound
+the *empty* accumulator, so its count is `0` and
+`Wallet::range_anchor_leaves()` widens to `1` — the full-history fallback, still a
+real lower bound, just the weakest one. Exact-ordinal anchoring — the previous nullifier's actual inclusion
+ordinal — additionally needs that *ordinal* to be authenticated (bound into the leaf
+alongside the sigil and publisher, or served as a historical window-*membership*
+proof through the SMT-history MMR, which binds ordinals via
+`verify_inclusion_at`); the lower bound needs no server trust at all. The wallet still keeps one advancing `ledger_state`
+(`latestLedgerAccumulator`) for root freshness; `key_anchor_leaves` is the separate,
+pinned finalization-side coordinate. The spec's
 construction ("extend range given overlapping non-incl proof") tiles the range with
 **B-wide hops**: a window SMT root as of ordinal `o` proves non-inclusion over the B
 blocks `[o-B+1, o]`, so tiles spaced ≤ B apart cover `[anchor, now]` contiguously —
@@ -239,13 +252,19 @@ B') and the archive (any gap — the dormant-client fallback) as `RangeNonInclus
 over `GET /non-inclusion-range/{hex}/{from}/{to}`, with clients on both. Fully sound in
 the demo — the verifier re-checks every tile — it just doesn't fit a circuit.
 
-**Served, not yet consumed by a spend:** the range is a first-class served capability
-(vRPC/archive endpoints + clients), for a client to fetch when updating its root or
-verifying over a long gap. It is deliberately *not* wired into the transaction/publisher
-or coin path: making a spend prove its range means binding `anchor_leaves` to the
-account (the client picks it, so an unbound anchor could be set to `now` and trivialise
-the range), and that binding is the account-chain PCD (`StateTransitionProof`), still
-stubbed. Wire enforcement in once that exists.
+**Consumed client-side by a spend:** `Wallet::verify_lifetime_uniqueness` checks a
+`RangeNonInclusionResponse` for the wallet's next nullifier against the wallet's *own*
+`key_anchor_leaves` and its own known `B` — the anchor is never read out of the
+response, which is what stops a server shrinking the range (to `[now, now]` or to a
+short tip) to trivialise it. `src/bin/wallet.rs`'s `send` runs it before publishing,
+tiles from the vRPC within B' and the archive beyond.
+
+**Still not enforced by the publisher.** Consensus keeps enforcing uniqueness over `B`
+only. A publisher-side check would mean trusting a *client-supplied* anchor, which is
+exactly the trivialisable case: the wallet's anchor is trustworthy to the wallet
+because it is its own verified key history, but nothing transported alongside a sigil
+binds an anchor to the account. That binding is the account-chain PCD
+(`StateTransitionProof`), still stubbed — wire enforcement in once it exists.
 
 **Later (with PCD):** replace the growing `Vec` with a **fixed-size** proof that folds
 one B-hop at a time into a single constant-size object, produced by the archival node's
@@ -263,17 +282,14 @@ tracked together:
 - **No finalization / coin `time`.** `StateTransitionProof::finalise` doesn't move coins
   to a finalised set or set coin times; the spec's "time is set on account finalization"
   is unmodeled, so a coin's valid non-inclusion range can't be derived from its time.
-- **No authenticated inclusion *ordinal*.** The leaf binds the sigil and its
-  publisher, but not *where in history* it landed, so a client cannot prove the
-  block ordinal of a past spend (see Lifetime uniqueness — this is what keeps the
-  range anchor a lower bound rather than the exact ordinal). Not PCD-blocked.
 - ~~Pruned nodes drop the inclusion MMR entirely~~ **Resolved**: `NonInclusionOnly`
   now maintains a peaks-only inclusion MMR (`PeakMmr` in `ledger/mmr.rs`), so every
   signed root commits to all three accumulators and all node shapes sign identical
   roots; `/inclusion` proof *service* stays on `FullState`/archive, per spec.
-- **Single advancing anchor** (see Lifetime uniqueness above): `latestLedgerAccumulator`
-  only, no pinned `finalisedLedgerAccumulator`.
-
+- **No authenticated inclusion *ordinal*.** The leaf binds the sigil and its
+  publisher, but not *where in history* it landed, so a client cannot prove the
+  block ordinal of a past spend (see Lifetime uniqueness — this is what keeps the
+  range anchor a lower bound rather than the exact ordinal). Not PCD-blocked.
 - **Key rotation after genesis is BIP32-deterministic** (child `index + 1`), where the
   spec picks each finalised state's next key at random and carries it in the account
   state. Genesis itself now follows the spec (`H(seed, com(ledger))` — see Account
