@@ -34,9 +34,30 @@ needs fork handling the demo does not have (`prds/02-…`).
 
 **Coins are not posted to DA.** A coin is the value object that moves between
 accounts: `send` emits one, it is transmitted off-chain to the recipient as a
-`CoinCode`, and `receive` credits it after checking the sender's sigil landed. A
-coin's validity/uniqueness lives in the account's client-side PCD (stubbed here),
-not in a DA publication.
+`CoinCode { identifier, recipient, amount, nullifier }`, and `receive` credits it
+after checking the sender's sigil landed. A coin's validity/uniqueness lives in
+the account's client-side PCD (stubbed here), not in a DA publication.
+
+The code names its **payee**, and the receiver checks that against its own
+identity (`BalanceError::WrongRecipient`) rather than asserting it — a receiver
+that stamped itself in would make any leaked code claimable by whoever holds it.
+The check is the spec's transition 4 ("verify recipient: Address belongs to current
+account") as an **identity-equality opening**: `coin.recipient` must equal
+`H(identity ‖ blind)` for the identity pinned in the state *being credited*, with
+only the blind free. Knowing another account's identity digest and blinds therefore
+does not let you credit a coin addressed to them — knowledge is not the credential,
+the account being mutated is. (`Wallet::receive` finds the blind by scanning its
+issued indices.) Receiving the *same* coin twice stays a separate check, unaffected
+by which address was used.
+The code itself is plaintext and unsigned, so an interceptor can rewrite fields;
+what a rewrite cannot survive is the `identifier`, which is
+`H(account_state_hash ‖ index_be ‖ recipient ‖ amount_le)`
+(`claim::coin::coin_identifier`, protocol format). The identifier lands in the
+sender's `sent_coins`, which `cm(σ)` commits to and the sigil signs onto DA — so
+the published sigil transitively commits to payee and amount, and the eventual
+coin proof enforces both. Deriving the identifier is a deliberate departure from
+the spec's "coinID is a random string whose construction the circuit need not
+check": it is what carries that binding.
 
 The abstract `Claim`/`Resource`/`State` model in `src/lib.rs` (the seam in
 `src/state`) frames *both* as "claims" — **coins** (serial number = coin id, unique
@@ -117,6 +138,45 @@ served by any node over any gap. Each flow also fetches the proof it needs — a
 `send` non-inclusion of its next nullifier, a `receive`/`confirm` inclusion of the
 sender's spend — sourced vRPC within B', archive beyond. Wallet: `src/wallet`,
 `src/bin/wallet.rs` (`advance_anchor`, `try_advance_anchor`, `anchor_history_leaves`).
+
+## Account ID, addresses, and keys
+
+Everything account-side hangs off the spec's **ID** — `(randomSeed,
+ledgerAccumulator)` — fixed once at `Wallet::generate` and never moved. Four
+preimages derive from it, domain-separated by a leading tag byte and all
+**protocol format** (`src/resource/id.rs`, documented side by side there):
+
+| quantity | preimage | role |
+|---|---|---|
+| identity | `H(0x01 ‖ seed ‖ accumulator)` | what addresses commit to |
+| genesis key | `H(0x02 ‖ seed ‖ accumulator)` | nullifies the first transition |
+| address blind | `H(0x03 ‖ seed ‖ i_le)` | per-index, so blinds are re-derivable |
+| address | `H(0x04 ‖ identity ‖ blind_i)` | a diversified address |
+
+The tags matter: identity and genesis key hash the *same two inputs*, and nothing
+else keeps the digest and the key scalar apart.
+
+**Addresses commit to the ID, not to a key** — the spec's "commitment to an
+account ID, blinded for recipient privacy". Varying `i` gives **diversified
+addresses**: many valid at once, mutually unlinkable, so a payer holding one cannot
+link it to payments made to another. Blinds derive from the seed, so the keyfile
+persists only an issued counter (`addresses_issued`) and a seed-plus-counter
+recovery restores every address. `AccountState.identity` pins the one identity;
+`Wallet::new_address` issues; `wallet address --new` on the CLI.
+
+**The accumulator is a creation lower bound, not a freshness requirement**, so
+`generate` never needs connectivity. `Wallet::generate_at` binds the best root the
+device knows; `Wallet::generate` falls back to the empty one. A stale or empty root
+is sound — it only lengthens the genesis lifetime-uniqueness range, and the empty
+root degenerates to the full-history range (`range_anchor_leaves() == 1`) that is
+the defined fallback. Consequently `next_nullifier()` is **stable from birth**:
+later anchoring never moves it, so an address handed out at creation stays valid.
+
+Keys after genesis keep the demo's BIP32 rotation (child `index + 1`) — the spec's
+freshly-random per-finalisation key is a separate, unaddressed divergence. As with
+everything PCD-shaped here, nothing *enforces* these derivations (`Sigil::verify`
+only checks a signature by whatever key signed); this makes the data flow carry the
+right witnesses for a real circuit.
 
 ## What is real vs. stubbed
 
@@ -202,6 +262,10 @@ tracked together:
 - **Single advancing anchor** (see Lifetime uniqueness above): `latestLedgerAccumulator`
   only, no pinned `finalisedLedgerAccumulator`.
 
+- **Key rotation after genesis is BIP32-deterministic** (child `index + 1`), where the
+  spec picks each finalised state's next key at random and carries it in the account
+  state. Genesis itself now follows the spec (`H(seed, com(ledger))` — see Account
+  keys); the rotation scheme is a separate, larger change.
 - **The sigil `anchor` is signed but unchecked** — no fork handling exists to check it
   against (`prds/02-sigil-anchor-fork-enforcement.md`).
 

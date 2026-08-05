@@ -11,12 +11,64 @@ use rand::{RngExt, rngs::StdRng};
 use secp256k1::{Keypair, SECP256K1, SecretKey, XOnlyPublicKey};
 use serde::{Deserialize, Serialize};
 
+/// An account identifier: the spec's `id = (seed, com(ledger))`.
+///
+/// Everything account-side hangs off this pair — the [`Self::identity`] digest
+/// an [`Address`] commits to, and the genesis key ([`Self::genesis_privkey`]).
+/// Both are fixed when the account is created and never move.
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub struct ID {
     pub randomness: IDSeed,
+    /// The ledger accumulator ([`StateRoot::digest`](crate::ledger::StateRoot::digest))
+    /// the account was created against — `com(ledger)` in the spec's `id`, and
+    /// per the spec what "ensures the account cannot have been created earlier
+    /// than this point". It is what makes both the identity and the genesis key
+    /// unforgeably *later* than a known point of ledger history; see
+    /// [`IDSeed::genesis_privkey`].
+    pub ledger_accumulator: Digest,
     /// Since consensus is unable to check the global uniqueness of an ID, the
     /// block height is included in the definition of ID to ensure uniqueness.
     pub genesis_block_height: BlockHeight,
+}
+
+impl ID {
+    /// This ID's identity digest — what its addresses commit to.
+    pub fn identity(&self) -> Digest {
+        self.randomness.identity(&self.ledger_accumulator)
+    }
+
+    /// The genesis ephemeral private key this ID derives — `gen_privkey = H(id)`.
+    pub fn genesis_privkey(&self) -> PrivateKey {
+        self.randomness.genesis_privkey(&self.ledger_accumulator)
+    }
+
+    /// This ID's diversified address at `index` (see [`Address::derive`]).
+    pub fn address(&self, index: u32) -> Address {
+        Address::derive(&self.identity(), &self.randomness.address_blind(index))
+    }
+}
+
+/// Domain-separation tags for the four account-side preimages below. Every one
+/// of them hashes some subset of `(seed, ledger_accumulator, index)`, so without
+/// distinct tags two different quantities could collide — in particular the
+/// identity *digest* and the genesis-key *scalar*, which are both a hash over
+/// `seed ‖ ledger_accumulator` and must never be the same value.
+///
+/// **These tags are protocol format.** They are inside the byte string that
+/// [`hash_bytes`] absorbs, which itself carries the hash-level tag separating a
+/// byte-string hash from an accumulator node merge (see [`crate::hash`]).
+mod tag {
+    /// [`IDSeed::identity`] — the ID commitment addresses are built on.
+    pub const IDENTITY: u8 = 0x01;
+    /// [`IDSeed::genesis_privkey`] — the genesis nullifying key.
+    pub const GENESIS_KEY: u8 = 0x02;
+    /// [`IDSeed::address_blind`] — a per-index address blinding factor.
+    pub const ADDRESS_BLIND: u8 = 0x03;
+    /// [`Address::derive`] — a diversified address.
+    pub const ADDRESS: u8 = 0x04;
+    /// The re-hash step of the digest→scalar mapping in
+    /// [`IDSeed::genesis_privkey`].
+    pub const KEY_RETRY: u8 = 0x05;
 }
 
 impl Resource for ID {
@@ -39,9 +91,104 @@ impl IDSeed {
         Xpriv::new_master(Network::Bitcoin, &self.0).expect("a 32-byte seed is a valid master key")
     }
 
-    /// The account's genesis (index 0) private key.
-    pub fn derive_privkey(&self) -> PrivateKey {
-        PrivateKey::derive(&self.master_xpriv(), 0)
+    /// The account's **identity**: a commitment to its ID, and the value every
+    /// one of its addresses is built on.
+    ///
+    /// ```text
+    /// identity = H(0x01 ‖ seed ‖ ledger_accumulator)
+    /// ```
+    ///
+    /// This is the spec's `id = (randomSeed, ledgerAccumulator)` reduced to a
+    /// digest. Binding the accumulator is what carries the ID's creation lower
+    /// bound into the address: the same seed instantiated against a different
+    /// ledger state yields a *different* identity, so an address is no longer
+    /// ambiguous about which account it belongs to.
+    ///
+    /// **Layout is protocol format** — the transition-4 circuit ("verify
+    /// recipient: Address belongs to current account") must recompute it. Note
+    /// the tag: this and [`Self::genesis_privkey`] hash the same two inputs and
+    /// are kept apart by nothing else.
+    pub fn identity(&self, ledger_accumulator: &Digest) -> Digest {
+        hash_bytes(&Self::tagged(tag::IDENTITY, &self.0, ledger_accumulator))
+    }
+
+    /// The blinding factor for the account's address at `index`:
+    ///
+    /// ```text
+    /// blind_i = H(0x03 ‖ seed ‖ i_le)
+    /// ```
+    ///
+    /// Deriving blinds from the seed (rather than storing them) is what makes
+    /// **seed-only recovery** restore every address the wallet ever issued: the
+    /// keyfile needs to remember only how many were issued, not what they were.
+    ///
+    /// **Layout is protocol format** (same circuit as [`Self::identity`]).
+    pub fn address_blind(&self, index: u32) -> Digest {
+        let mut preimage = [0u8; 37];
+        preimage[0] = tag::ADDRESS_BLIND;
+        preimage[1..33].copy_from_slice(&self.0);
+        preimage[33..].copy_from_slice(&index.to_le_bytes());
+        hash_bytes(&preimage)
+    }
+
+    /// `tag ‖ seed ‖ accumulator`, the shared shape of the two ID preimages.
+    fn tagged(tag: u8, seed: &[u8; 32], accumulator: &Digest) -> [u8; 65] {
+        let mut preimage = [0u8; 65];
+        preimage[0] = tag;
+        preimage[1..33].copy_from_slice(seed);
+        preimage[33..].copy_from_slice(accumulator);
+        preimage
+    }
+
+    /// The account's **genesis** ephemeral (nullifying) private key, bound to
+    /// the ledger accumulator the account was created against:
+    ///
+    /// ```text
+    /// gen_privkey = H(0x02 ‖ seed ‖ ledger_accumulator)
+    /// ```
+    ///
+    /// — the spec's `id = (seed, com(ledger))`, `gen_privkey = H(id)`. **The
+    /// layout is protocol format**, so a future Genesis circuit and this wallet
+    /// agree on the scalar; the tag is what keeps it distinct from
+    /// [`Self::identity`], which hashes the same two inputs.
+    ///
+    /// Binding the accumulator in is what gives the key a hard, externally
+    /// verifiable lower bound in time: it cannot be computed — let alone have
+    /// signed a sigil — before `ledger_accumulator` existed. That is what lets
+    /// a genesis spend anchor its lifetime non-inclusion range at that point
+    /// instead of at the start of history (see [`crate::wallet::Wallet`]).
+    ///
+    /// # Caveat
+    ///
+    /// Nothing enforces this derivation, and nothing in this demo can: the
+    /// client-side PCD circuits are stubs, and `Sigil::verify` only checks a
+    /// signature by *whatever* key produced it. This makes the wallet's data
+    /// flow match the spec so a real circuit would have the right witnesses —
+    /// it is not a check.
+    ///
+    /// # Digest → secp256k1 scalar
+    ///
+    /// A SHA-256 digest is a uniform 256-bit string, while secp256k1's group
+    /// order `n` is slightly below `2^256`, so a digest can land outside
+    /// `[1, n)` — with probability about `2^-128`, but the mapping still has to
+    /// be total. Re-randomising is not an option (the derivation must stay
+    /// deterministic), so a rejected candidate is re-hashed with an appended
+    /// counter byte until one is valid. The counter is part of the format for
+    /// the same reason the preimage ordering is.
+    pub fn genesis_privkey(&self, ledger_accumulator: &Digest) -> PrivateKey {
+        let mut candidate =
+            hash_bytes(&Self::tagged(tag::GENESIS_KEY, &self.0, ledger_accumulator));
+        for counter in 0u8..=u8::MAX {
+            if let Ok(secret) = SecretKey::from_slice(&candidate) {
+                return PrivateKey(secret);
+            }
+            let mut retry = [0u8; 34];
+            retry[0] = tag::KEY_RETRY;
+            retry[1..33].copy_from_slice(&candidate);
+            retry[33] = counter;
+            candidate = hash_bytes(&retry);
+        }
+        unreachable!("256 consecutive digests outside the secp256k1 group order")
     }
 }
 
@@ -97,20 +244,37 @@ impl PublicKey {
     }
 }
 
-/// A payment address: a commitment to an account that coins are sent to.
+/// A payment address: a **blinded commitment to an account ID**, which coins
+/// can be sent to (the spec's Address).
 ///
-/// Derived by hashing the account's public key with a blinding factor, so the
-/// address can't be linked to the pubkeys the account publishes on-chain
-/// (following ZKCoins). An account can expose several diversified addresses.
+/// ```text
+/// address_i = H(0x04 ‖ identity ‖ blind_i)
+/// ```
+///
+/// where `identity` is [`IDSeed::identity`] and `blind_i` is
+/// [`IDSeed::address_blind`]. The blind hides *which* account an address
+/// belongs to; varying `i` gives **diversified addresses** — many
+/// simultaneously valid, mutually unlinkable addresses for one ID, so a payer
+/// holding one cannot link it to payments made to another. That is the
+/// recipient-privacy property a single lifetime address cannot have.
+///
+/// **Layout is protocol format**: the receiving side re-derives it to check the
+/// spec's transition-4 condition, "Address belongs to current account". Note
+/// what is *pinned* in that check and what is free — see
+/// [`AccountState::receive`](crate::account::AccountState::receive).
+///
+/// It commits to the ID, deliberately not to any *key*: an account's ephemeral
+/// keys rotate on every spend, so an address built on one could not outlive it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Address(pub Digest);
 
 impl Address {
-    /// Derive an address from `pubkey` blinded by `blind`.
-    pub fn derive(pubkey: PublicKey, blind: u128) -> Self {
-        let mut preimage = [0u8; 48];
-        preimage[..32].copy_from_slice(&pubkey.to_bytes());
-        preimage[32..].copy_from_slice(&blind.to_le_bytes());
+    /// Derive the address opening to `identity` under `blind`.
+    pub fn derive(identity: &Digest, blind: &Digest) -> Self {
+        let mut preimage = [0u8; 65];
+        preimage[0] = tag::ADDRESS;
+        preimage[1..33].copy_from_slice(identity);
+        preimage[33..].copy_from_slice(blind);
         Self(hash_bytes(&preimage))
     }
 

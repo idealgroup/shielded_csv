@@ -16,7 +16,7 @@ pub fn sigil(i: u128) -> Sigil {
     let mut bytes = [0u8; 32];
     bytes[..16].copy_from_slice(&i.to_le_bytes());
     IDSeed(bytes)
-        .derive_privkey()
+        .genesis_privkey(&ZERO_DIGEST)
         .sign_account_state(&AccountStateCommitment::dummy(i), ZERO_DIGEST)
 }
 

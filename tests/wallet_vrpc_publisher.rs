@@ -14,7 +14,6 @@
 use secp256k1::SecretKey;
 
 use shielded_csv::archive::Archive;
-use shielded_csv::claim::coin::Coin;
 use shielded_csv::claim::sigil::{decode_bundle, encode_bundle};
 use shielded_csv::da::memory::MemoryDa;
 use shielded_csv::da::{NullifierDa, NullifierScanner};
@@ -150,14 +149,9 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     let (coin, tx) = alice.send(bob.address(), Value(3)).unwrap();
     assert_eq!(alice.last_nullifier(), Some(nullifier));
     assert_eq!(publisher.submit(tx.sigil), Ok(()));
-    let code: CoinCode = CoinCode {
-        identifier: coin.identifier,
-        amount: coin.amount.0,
-        nullifier,
-    }
-    .to_string()
-    .parse()
-    .unwrap();
+    // The handoff string is what actually travels from Alice to Bob.
+    let code: CoinCode = CoinCode::new(&coin, nullifier).to_string().parse().unwrap();
+    assert_eq!(code.recipient, bob.address().to_bytes());
 
     // Publish and scan the block into all three nodes.
     publisher.flush().await.unwrap();
@@ -213,12 +207,9 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     let landed = archive.inclusion(code.nullifier).unwrap();
     assert!(landed.verify(&vpub, &code.nullifier));
     bob.anchor_ledger_state(landed.signed_root.root);
-    bob.receive(&Coin {
-        identifier: code.identifier,
-        recipient: bob.address(),
-        amount: Value(code.amount),
-    })
-    .unwrap();
+    // Bob credits the coin *as Alice addressed it* — he does not stamp his own
+    // address in, so a code naming someone else would be refused here.
+    bob.receive(&code.coin()).unwrap();
     assert_eq!(bob.balance(), Value(3));
 }
 

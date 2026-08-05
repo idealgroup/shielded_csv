@@ -32,7 +32,7 @@ use crate::{
     hash::hash_bytes,
     ledger::StateRoot,
     resource::{
-        id::{Address, ID, IDSeed, PrivateKey, PublicKey},
+        id::{Address, ID, IDSeed, PrivateKey},
         value::Value,
     },
     state::{State, ledger::Validator},
@@ -84,12 +84,12 @@ pub struct Account {
 }
 
 impl Account {
-    /// A fresh, zero-balance account for `id`/`privkey`, with its address
-    /// blinded by `blind`.
+    /// A fresh, zero-balance account for `id`/`privkey`, with its state
+    /// commitment hidden by `blind`.
     pub fn new(id: ID, privkey: PrivateKey, blind: u128, ledger_state: StateRoot) -> Self {
         let public_key = privkey.derive_pubkey();
         let state = AccountState {
-            owner: Self::address(public_key, blind),
+            identity: id.identity(),
             public_key,
             balance: Value::default(),
             received_coins: Vec::new(),
@@ -104,24 +104,23 @@ impl Account {
         }
     }
 
-    /// Derive the payment address for `public_key` blinded by `blind`.
+    /// This account's diversified address at blind index `index`.
     ///
-    // TODO(review): not sure this address construction is in line with the
-    // HackMD spec or correct in the Tachyon-style nullifier scheme. The spec's
-    // Address is a (blindable) commitment to the account ID, and the nullifier
-    // must be derived from the account state in a second-preimage-resistant way
-    // to prevent Faerie-Gold — revisit whether hashing pubkey||blind here is the
-    // right binding.
-    pub fn address(public_key: PublicKey, blind: u128) -> Address {
-        Address::derive(public_key, blind)
+    /// Follows the same construction as the shipping wallet: a blinded
+    /// commitment to the account **ID** (see [`Address`]), not to any key —
+    /// which is what the spec asks for, and what lets an address outlive the
+    /// ephemeral keys that rotate under it.
+    pub fn address(&self, index: u32) -> Address {
+        self.id.address(index)
     }
 
     pub fn id(&self) -> ID {
         self.id
     }
 
-    pub fn owner(&self) -> Address {
-        self.state.owner
+    /// The account's identity digest — what its addresses open to.
+    pub fn identity(&self) -> crate::hash::Digest {
+        self.state.identity
     }
 
     pub fn balance(&self) -> Value {
@@ -148,9 +147,14 @@ impl Account {
         self.state.send(recipient, amount)
     }
 
-    /// Receive a coin addressed to this account.
-    pub fn receive(&mut self, coin: &Coin) -> Result<(), BalanceError> {
-        self.state.receive(coin)
+    /// Receive a coin addressed to one of this account's issued addresses,
+    /// scanning blind indices `0..issued` for the opening.
+    pub fn receive(&mut self, coin: &Coin, issued: u32) -> Result<(), BalanceError> {
+        let blind = (0..issued)
+            .map(|index| self.id.randomness.address_blind(index))
+            .find(|blind| Address::derive(&self.state.identity, blind) == coin.recipient)
+            .ok_or(BalanceError::WrongRecipient)?;
+        self.state.receive(coin, &blind)
     }
 }
 
@@ -206,15 +210,20 @@ impl State for AccountState {
         // Check genesis state commitment is consistent with sigil
         assert_eq!(genesis_state.commit(*blind), sigil.msg);
 
-        // The account state must commit to the genesis key.
+        // The account state must commit to the genesis key and to the identity
+        // — both per spec functions of `id = (seed, com(ledger))`, so both are
+        // bound to the very ledger accumulator the state is anchored to, not to
+        // the seed alone.
+        let accumulator = account_state.ledger_state.digest();
+        let genesis_key = genesis_state
+            .seed
+            .genesis_privkey(&accumulator)
+            .derive_pubkey();
+        assert_eq!(account_state.public_key, genesis_key);
+        assert_eq!(sigil.pubkey, genesis_key);
         assert_eq!(
-            account_state.public_key,
-            genesis_state.seed.derive_privkey().derive_pubkey()
-        );
-
-        assert_eq!(
-            sigil.pubkey,
-            genesis_state.seed.derive_privkey().derive_pubkey()
+            account_state.identity,
+            genesis_state.seed.identity(&accumulator)
         );
 
         assert!(sigil_inclusion_proof.verify());
@@ -233,10 +242,14 @@ impl State for AccountState {
     ) -> Self::ValidityProof {
         assert!(state_transition_proof.verify());
 
-        if claim.recipient() == self.owner {
+        // Which transition this is comes from the proof the caller brings, not
+        // from guessing at the payee: an incoming coin arrives with the blind
+        // opening its address as ours (the transition-4 witness). `receive`
+        // still pins the identity, so a wrong blind is rejected there.
+        if let coin::ValidityProof::Receive(.., blind) = coin_validity_proof {
             // Incoming coin
             assert!(coin_validity_proof.verify());
-            self.receive(claim).expect("valid incoming coin");
+            self.receive(claim, blind).expect("valid incoming coin");
 
             // TODO:
             // Advance account.ledger_state to max(account.ledger_state, coin.ledger_state)
@@ -276,11 +289,13 @@ mod tests {
         let mut seed = [0u8; 32];
         seed[..16].copy_from_slice(&secret.to_le_bytes());
         let seed = IDSeed(seed);
+        let ledger_state = StateRoot::empty();
         let id = ID {
             randomness: seed,
+            ledger_accumulator: ledger_state.digest(),
             genesis_block_height: crate::ledger::BlockHeight(0),
         };
-        Account::new(id, seed.derive_privkey(), blind, StateRoot::empty())
+        Account::new(id, id.genesis_privkey(), blind, ledger_state)
     }
 
     #[test]
@@ -291,12 +306,12 @@ mod tests {
         alice.mint(Value(10)).unwrap();
         assert_eq!(alice.balance(), Value(10));
 
-        let coin = alice.send(bob.owner(), Value(3)).unwrap();
+        let coin = alice.send(bob.address(0), Value(3)).unwrap();
         assert_eq!(alice.balance(), Value(7));
         assert_eq!(coin.amount, Value(3));
-        assert_eq!(coin.recipient(), bob.owner());
+        assert_eq!(coin.recipient(), bob.address(0));
 
-        bob.receive(&coin).unwrap();
+        bob.receive(&coin, 1).unwrap();
         assert_eq!(bob.balance(), Value(3));
     }
 
@@ -306,7 +321,7 @@ mod tests {
         let bob = account(2, 200);
         alice.mint(Value(5)).unwrap();
         assert_eq!(
-            alice.send(bob.owner(), Value(6)),
+            alice.send(bob.address(0), Value(6)),
             Err(BalanceError::InsufficientBalance)
         );
         // Balance is unchanged after a failed send.
@@ -319,14 +334,14 @@ mod tests {
         let mut bob = account(2, 200);
         let mut mallory = account(3, 300);
         alice.mint(Value(10)).unwrap();
-        let coin = alice.send(bob.owner(), Value(4)).unwrap();
+        let coin = alice.send(bob.address(0), Value(4)).unwrap();
 
         // A coin for Bob cannot be received by Mallory.
-        assert_eq!(mallory.receive(&coin), Err(BalanceError::WrongRecipient));
+        assert_eq!(mallory.receive(&coin, 1), Err(BalanceError::WrongRecipient));
         // Bob receives it once...
-        bob.receive(&coin).unwrap();
+        bob.receive(&coin, 1).unwrap();
         // ...but not twice.
-        assert_eq!(bob.receive(&coin), Err(BalanceError::AlreadyReceived));
+        assert_eq!(bob.receive(&coin, 1), Err(BalanceError::AlreadyReceived));
         assert_eq!(bob.balance(), Value(4));
     }
 
@@ -362,8 +377,8 @@ mod tests {
         let mut alice = account(1, 100);
         let bob = account(2, 200);
         alice.mint(Value(10)).unwrap();
-        let a = alice.send(bob.owner(), Value(1)).unwrap();
-        let b = alice.send(bob.owner(), Value(1)).unwrap();
+        let a = alice.send(bob.address(0), Value(1)).unwrap();
+        let b = alice.send(bob.address(0), Value(1)).unwrap();
         assert_ne!(a.identifier, b.identifier);
     }
 }
