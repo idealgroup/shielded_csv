@@ -28,7 +28,7 @@ end-to-end. The services' HTTP endpoints are documented in [API.md](API.md).
 
 ## Status
 
-Experimental. The nullifier accumulators, Poseidon/Merkle proofs, persistence, and
+Experimental. The nullifier accumulators, Merkle proofs, persistence, and
 the live annex publishing path are real; the client-side recursive proofs (PCD)
 are stubbed, so the demo models the data flows without enforcing them
 cryptographically.

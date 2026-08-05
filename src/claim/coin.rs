@@ -8,11 +8,11 @@
 use crate::{
     account::AccountState,
     claim::Claim,
-    poseidon::{Digest, hash_bytes},
+    hash::{Digest, hash_bytes},
     resource::{id::Address, value::Value},
 };
 
-/// A coin's unique identifier (a 32-byte Poseidon digest).
+/// A coin's unique identifier (a 32-byte digest).
 pub type CoinId = Digest;
 
 /// Derive a coin's identifier from the sending account-state hash and the

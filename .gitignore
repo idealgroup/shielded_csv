@@ -1,3 +1,6 @@
 /target
 /book/html/
 .data/
+
+# Local PRD/spec working notes
+prds/

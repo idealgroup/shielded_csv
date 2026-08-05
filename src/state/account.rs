@@ -29,8 +29,8 @@ use crate::{
         coin::{self, Coin, CoinId},
         sigil::{self, AccountStateCommitment, Sigil},
     },
+    hash::hash_bytes,
     ledger::StateRoot,
-    poseidon::hash_bytes,
     resource::{
         id::{Address, ID, IDSeed, PrivateKey, PublicKey},
         value::Value,
@@ -343,7 +343,7 @@ mod tests {
         assert_ne!(base, s.commit(100));
 
         let mut s = alice.state().clone();
-        s.ledger_state.non_inclusion = Some(crate::poseidon::ZERO_DIGEST);
+        s.ledger_state.non_inclusion = Some(crate::hash::ZERO_DIGEST);
         assert_ne!(base, s.commit(100));
 
         // The received/sent boundary is unambiguous: the same coin id lands in

@@ -12,8 +12,8 @@
 
 use crate::claim::coin::{Coin, CoinId, coin_identifier};
 use crate::claim::sigil::AccountStateCommitment;
+use crate::hash::hash_bytes;
 use crate::ledger::StateRoot;
-use crate::poseidon::hash_bytes;
 use crate::resource::id::{Address, PublicKey};
 use crate::resource::value::Value;
 
@@ -66,7 +66,7 @@ pub struct AccountState {
 }
 
 impl AccountState {
-    /// Commitment to this account state, hidden by `blind`: a Poseidon hash
+    /// Commitment to this account state, hidden by `blind`: a SHA-256 hash
     /// binding every committed field — the owner, the current (post-transition)
     /// public key, the balance, both coin lists, and the ledger anchor. This is
     /// the value a [`Sigil`](crate::claim::sigil::Sigil) signs, and the value a

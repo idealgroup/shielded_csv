@@ -35,6 +35,7 @@ use secp256k1::XOnlyPublicKey;
 use serde::{Deserialize, Serialize};
 
 use crate::archive::{ArchiveApi, ArchiveInclusionResponse};
+use crate::hash::Digest;
 use crate::ledger::mmr::MmrConsistencyProof;
 use crate::ledger::smt::{
     CompiledInclusionProof, CompiledNonInclusionProof, SmtAccumulator, key_of,
@@ -44,7 +45,6 @@ use crate::ledger::{
     LedgerState, NonInclusionOnly, RangeNonInclusion, SharedLedger, SignedRoot, ValidatorKey,
     WindowQueries, share,
 };
-use crate::poseidon::Digest;
 
 pub mod client;
 pub mod server;

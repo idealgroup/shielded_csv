@@ -1,8 +1,8 @@
 use crate::{
     account::AccountState,
     claim::sigil::Sigil,
+    hash::{Digest, hash_bytes},
     ledger::BlockHeight,
-    poseidon::{Digest, hash_bytes},
     resource::Resource,
 };
 use bitcoin::Network;
