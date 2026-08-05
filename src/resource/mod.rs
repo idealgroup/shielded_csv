@@ -1,7 +1,7 @@
 //! A resource must be conserved relative to a state:
 //! - value: account.balance, note.value
 //! - identity: account.id, persistent id across account states,
-//!             can only have one per ledger
+//!   can only have one per ledger
 //!
 
 pub mod id;

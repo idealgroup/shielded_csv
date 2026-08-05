@@ -12,7 +12,7 @@
 //!     - state validity proof: signature using pubkey
 //!
 
-pub mod note;
+pub mod coin;
 pub mod sigil;
 
 use crate::{resource::Resource, state::State};

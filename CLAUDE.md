@@ -1,0 +1,178 @@
+# shielded_csv
+
+A demo of the **Shielded CSV / Sheaf** protocol: a privacy ledger whose state lives
+in the Taproot **annex** of Bitcoin transactions (the DA layer), not in a separate
+chain. Spec: https://hackmd.io/0m_lNUfnTju2dciJCg9ZUA and https://hackmd.io/H7BO61ART0CazAh752K2eQ
+
+## What a client posts
+
+The only unit written to DA is a **sigil**: an **account-state transition**
+(`src/claim/sigil/mod.rs`). It carries the **nullifier** of the state it spends —
+the old ephemeral x-only pubkey `P` — a Poseidon **commitment to the new account
+state** `σ`, and a BIP340 Schnorr signature by `P` over that commitment. Publishing
+it atomically nullifies the old state (by exposing `P`) and commits to the next one;
+the publisher bundles sigils onto the DA layer and consensus tracks their nullifiers.
+A sigil's nullifier is therefore *always* an x-only pubkey.
+
+**Coins are not posted to DA.** A coin is the value object that moves between
+accounts: `send` emits one, it is transmitted off-chain to the recipient as a
+`CoinCode`, and `receive` credits it after checking the sender's sigil landed. A
+coin's validity/uniqueness lives in the account's client-side PCD (stubbed here),
+not in a DA publication.
+
+The abstract `Claim`/`Resource`/`State` model in `src/lib.rs` (the seam in
+`src/state`) frames *both* as "claims" — **coins** (serial number = coin id, unique
+relative to the receiving account) and **accounts** (serial number = pubkey, unique
+relative to the ledger) — but that is the theory the seam is shaped for; concretely
+only account-transition sigils reach the DA layer.
+
+Validity is a client-side PCD proof; on the ledger side, validity is just the
+validator's signature over the state root.
+
+## Consensus state (three accumulators)
+
+Maintained per DA block; the demo lives in `src/ledger`. Only **nullifier-bearing**
+blocks advance the window. `StateRoot { inclusion, non_inclusion, smt_history }`
+(`ledger/mod.rs`) is what the validator signs.
+
+1. **Inclusion MMR** — insertion-order MMR of *every* valid nullifier, whole
+   history, append-only. Answers "was this ever accepted?" → **finality**.
+2. **Non-inclusion SMT** — sorted, merklized set of the nullifiers in the last
+   `window_blocks` (**B**). Answers "is this unspent right now?" → **uniqueness**
+   within the window.
+3. **Tree of old states** (`smt_history`) — an MMR over each block's non-inclusion
+   SMT root. Authenticates historical SMT roots so old non-inclusion proofs can be
+   checked against the current signed root.
+
+### Two windows
+
+- **B = `window_blocks`** — the uniqueness window. An SMT entry expires after B
+  nullifier-bearing blocks. Same value everywhere.
+- **B' = `retention_blocks` ≥ B** — how far back a server will *serve* historical
+  proofs. Retention does **not** change the root; it only bounds reach.
+
+## Services (one binary, `src/bin/node.rs`)
+
+`node` runs one shared `Ledger<S>`, one DA scan loop, one committer. Config sections
+toggle roles (`[publisher] enable = true`, `[vrpc]`, `[archive]`), bitcoin.conf
+style. The ledger takes the most capable shape any enabled role needs:
+
+- **Publisher** (`src/publisher`) — accepts client transactions, enforces uniqueness,
+  bundles sigils to DA, and commits scanned blocks into its ledger view. Rejects a
+  uniqueness proof whose SMT root isn't among the last B. It holds **no signing key** —
+  the `ValidatorKey` that signs roots for clients lives on the vRPC/archive; `node`
+  mints one key and shares it across the enabled serving services.
+- **vRPC** (`src/vrpc`) — signs the state root and serves non-inclusion / inclusion /
+  range / consistency proofs. `Vrpc` = `NonInclusionOnly` (window only); `FullVrpc` =
+  `FullState`.
+- **Archive** (`src/archive`) — `Ledger<FullState>` with unbounded retention; keeps
+  all sigils and serves full-history inclusion + historical/range non-inclusion.
+  `ArchiveApi`.
+
+HTTP endpoints for all three services are listed in `API.md`.
+
+Config: one `shielded_csv.toml`, CLI > file > default, `deny_unknown_fields`. See
+`config/shielded_csv.example.toml` and `config/mutinynet.toml`.
+`config/mutinynet.toml` references a **test-only** key that must only ever be funded
+on Mutinynet.
+
+## Client root-update
+
+A stateless client anchors to a signed root. To use a newer root it advances its
+anchor with an MMR **consistency proof** (old root is an ancestor of the new one),
+served by any node over any gap. Each flow also fetches the proof it needs — a
+`send` non-inclusion of its next nullifier, a `receive`/`confirm` inclusion of the
+sender's spend — sourced vRPC within B', archive beyond. Wallet: `src/wallet`,
+`src/bin/wallet.rs` (`advance_anchor`, `try_advance_anchor`, `anchor_history_leaves`).
+
+## What is real vs. stubbed
+
+The demo implements the three accumulators, real Poseidon/SMT/MMR proofs, crash-
+consistent persistence, and the live annex DA path. **Stubbed:** the client-side PCD
+circuits (`TxProof` / `StateTransitionProof` are no-ops) — everything is modeled "as
+if the PCD would exist," so the data flows carry the right witnesses and only the
+recursive `verify()` is a no-op.
+
+## Lifetime uniqueness (range non-inclusion)
+
+The publisher enforces uniqueness only within the **window B**. Full **lifetime**
+uniqueness is non-inclusion over the whole range `[anchor, now]`, where `anchor`
+*should be* the account's finalization point (when the current key became spendable) —
+the spec's `finalisedLedgerAccumulator`. Note the demo doesn't yet track that: the
+wallet keeps a *single* anchor (`ledger_state`) that it advances to the latest root,
+i.e. `latestLedgerAccumulator`, so there is no persisted finalization point to key a
+range on — the range is served with a client-supplied `from_leaves`, and pinning it to
+a real finalization anchor is part of the account-chain PCD work below. The spec's
+construction ("extend range given overlapping non-incl proof") tiles the range with
+**B-wide hops**: a window SMT root as of ordinal `o` proves non-inclusion over the B
+blocks `[o-B+1, o]`, so tiles spaced ≤ B apart cover `[anchor, now]` contiguously —
+`⌈(now − anchor)/B⌉` hops, each a `HistoricalNonInclusion` authenticated through the
+tree of old states. The server pins tiles to a **fixed B-grid** (ordinals ≡ B−1
+mod B, plus one tile at the tip): the verifier only needs ≤ B spacing, so grid
+tiles cover any anchor, and every client's range then addresses the *same*
+snapshots. Serving tiers (`tile_at_ordinal`): the live SMT (tip tile), a small
+in-`Ledger` RAM cache (LRU, newest ordinals protected from eviction), a
+**write-once disk store** (`<dir>/snapshots/<ordinal>.smt`, saved at commit time
+when the live SMT *is* the grid snapshot — serialization only, no re-hashing;
+loads authenticated against the SMT-history MMR), and last an O(B) deque rebuild.
+The disk store is **archive-only** (`LedgerConfig::persist_snapshots`, set by
+`unbounded_retention`, operator-tunable via `[archive] persist_snapshots` for
+disk-constrained archives) — it grows without bound, so a vRPC persists nothing
+and stays B′-bounded. Rebuilds are ~2 ms/nullifier (software Poseidon), reloads
+effectively free.
+
+**Built (interim, no PCD):** `RangeNonInclusion { anchor_leaves, tip_leaves, tiles:
+Vec<HistoricalNonInclusion> }` in `ledger/mod.rs` — the unbounded `Vec` of window
+tiles, `verify` walking every tile and checking overlap coverage of the ordinal range
+(the tile ordinal is bound via `MmrAccumulator::verify_inclusion_at`). Produced by
+`WindowQueries::range_non_inclusion` on both ledger shapes; served by the vRPC (within
+B') and the archive (any gap — the dormant-client fallback) as `RangeNonInclusionResponse`
+over `GET /non-inclusion-range/{hex}/{from}/{to}`, with clients on both. Fully sound in
+the demo — the verifier re-checks every tile — it just doesn't fit a circuit.
+
+**Served, not yet consumed by a spend:** the range is a first-class served capability
+(vRPC/archive endpoints + clients), for a client to fetch when updating its root or
+verifying over a long gap. It is deliberately *not* wired into the transaction/publisher
+or coin path: making a spend prove its range means binding `anchor_leaves` to the
+account (the client picks it, so an unbound anchor could be set to `now` and trivialise
+the range), and that binding is the account-chain PCD (`StateTransitionProof`), still
+stubbed. Wire enforcement in once that exists.
+
+**Later (with PCD):** replace the growing `Vec` with a **fixed-size** proof that folds
+one B-hop at a time into a single constant-size object, produced by the archival node's
+recursive prover. The `Vec` can't enter a circuit; the fold is what makes it bounded.
+
+## Known divergences from the spec (account/coin side)
+
+The consensus layer is faithful; these account-model gaps are all PCD-blocked and
+tracked together:
+
+- **No `finalisedOutgoingCoins` / `incomingCoinAccumulator` / `outgoingCoins`.**
+  `AccountState` holds flat `Vec<CoinId>` hashed inline in `commit()`, so a coin has no
+  Merkle inclusion surface. The spec proves coin validity as inclusion in the account's
+  `finalisedOutgoingCoins` accumulator.
+- **No finalization / coin `time`.** `StateTransitionProof::finalise` doesn't move coins
+  to a finalised set or set coin times; the spec's "time is set on account finalization"
+  is unmodeled, so a coin's valid non-inclusion range can't be derived from its time.
+- **Inclusion MMR leaf is the bare nullifier**, not the spec's `(sigil, publisher)`
+  tuple — it drops publisher identity and the account-state commitment `H(sig, cm(σ))`
+  the PCD will need.
+- **Pruned nodes drop the inclusion MMR entirely** (`NonInclusionOnly` signs
+  `inclusion: None`), but the spec has *every* full node/validator maintain the
+  append-only MMR — only proof *service* is archival. Appending needs just the
+  peaks (O(log n) digests), so the fix is a peaks-only `MmrAccumulator` mode for
+  the pruned shape: every signed root then commits to all three accumulators,
+  while `/inclusion` proof serving stays on `FullState`/archive. Deliberately
+  deferred (not PCD-blocked).
+- **Single advancing anchor** (see Lifetime uniqueness above): `latestLedgerAccumulator`
+  only, no pinned `finalisedLedgerAccumulator`.
+
+## Conventions
+
+- **Hashing is Poseidon (BN254, via `light-poseidon`) everywhere** — `src/poseidon.rs`
+  (`hash_bytes` / `hash_pair`). There is no sha256 in the crate: every commitment,
+  coin id, address, accumulator node, and BIP340 signing message is Poseidon. The only
+  hashing that isn't ours is Bitcoin's own (txids in the DA layer, from the `bitcoin`
+  crate).
+- `cargo fmt` / `cargo clippy` clean before review.
+- e2e tests in `tests/` (e.g. `tests/wallet_vrpc_publisher.rs`).

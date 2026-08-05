@@ -24,19 +24,29 @@
 use rand::rngs::StdRng;
 
 use crate::{
+    account::{AccountState, BalanceError},
     claim::{
-        note::{self, Note},
+        coin::{self, Coin, CoinId},
         sigil::{self, AccountStateCommitment, Sigil},
     },
+    ledger::StateRoot,
+    poseidon::hash_bytes,
     resource::{
-        id::{ID, IDSeed, PrivateKey},
+        id::{Address, ID, IDSeed, PrivateKey, PublicKey},
         value::Value,
     },
-    state::{
-        State,
-        ledger::{self, Accumulator, Ledger},
-    },
+    state::{State, ledger::Validator},
 };
+
+/// The commitment to a *genesis* account state: before the first transition
+/// the state is nothing but its ephemeral key, so the commitment binds that
+/// key, hidden by `blind`.
+fn commit_genesis_state(privkey: &PrivateKey, blind: u128) -> AccountStateCommitment {
+    let mut preimage = [0u8; 48];
+    preimage[..32].copy_from_slice(&privkey.derive_pubkey().to_bytes());
+    preimage[32..].copy_from_slice(&blind.to_le_bytes());
+    AccountStateCommitment(hash_bytes(&preimage))
+}
 
 pub struct GenesisAccount {
     seed: IDSeed,
@@ -45,7 +55,7 @@ pub struct GenesisAccount {
 
 impl GenesisAccount {
     pub fn commit(&self, blind: u128) -> AccountStateCommitment {
-        AccountStateCommitment(self.privkey.0 ^ blind)
+        commit_genesis_state(&self.privkey, blind)
     }
 
     pub fn from_seed(seed: IDSeed, rng: &mut StdRng) -> Self {
@@ -56,36 +66,91 @@ impl GenesisAccount {
     }
 }
 
+/// A client's account: the wallet-side wrapper that owns the private key, the
+/// account ID, and the committed [`AccountState`]. Mirrors ZKCoins'
+/// `ClientAccount`: the key and ID are not part of the proven state, so they
+/// live here rather than on [`AccountState`].
 #[derive(Debug, Clone)]
-pub struct AccountState {
-    /// Persistent account ID.
-    pub id: ID,
-    /// Ephemeral private key for the current account state.
-    pub privkey: PrivateKey,
-    /// Account balance in the current account state.
-    pub balance: Value,
-    /// All the notes received by this account.
-    pub incoming_notes: Vec<note::SerialNumber>,
-    /// All the notes sent by this account.
-    pub outgoing_notes: Vec<note::SerialNumber>,
-    /// Ledger state
-    pub ledger_state: ledger::Accumulator,
+pub struct Account {
+    id: ID,
+    // Held for the exploratory State-trait account model (signing transitions
+    // via [`crate::state::ledger::Validator`]); the shipping wallet
+    // ([`crate::wallet::Wallet`]) derives its keys from a BIP32 seed instead.
+    #[allow(dead_code)]
+    privkey: PrivateKey,
+    /// Blinding factor opening the account's address.
+    blind: u128,
+    state: AccountState,
 }
 
-impl AccountState {
+impl Account {
+    /// A fresh, zero-balance account for `id`/`privkey`, with its address
+    /// blinded by `blind`.
+    pub fn new(id: ID, privkey: PrivateKey, blind: u128, ledger_state: StateRoot) -> Self {
+        let public_key = privkey.derive_pubkey();
+        let state = AccountState {
+            owner: Self::address(public_key, blind),
+            public_key,
+            balance: Value::default(),
+            received_coins: Vec::new(),
+            sent_coins: Vec::new(),
+            ledger_state,
+        };
+        Self {
+            id,
+            privkey,
+            blind,
+            state,
+        }
+    }
+
+    /// Derive the payment address for `public_key` blinded by `blind`.
+    ///
+    // TODO(review): not sure this address construction is in line with the
+    // HackMD spec or correct in the Tachyon-style nullifier scheme. The spec's
+    // Address is a (blindable) commitment to the account ID, and the nullifier
+    // must be derived from the account state in a second-preimage-resistant way
+    // to prevent Faerie-Gold — revisit whether hashing pubkey||blind here is the
+    // right binding.
+    pub fn address(public_key: PublicKey, blind: u128) -> Address {
+        Address::derive(public_key, blind)
+    }
+
     pub fn id(&self) -> ID {
         self.id
     }
 
-    pub fn new_privkey(&self, privkey: PrivateKey) -> Self {
-        let mut new_state = self.clone();
-        new_state.privkey = privkey;
-
-        new_state
+    pub fn owner(&self) -> Address {
+        self.state.owner
     }
 
-    pub fn commit(&self, blind: u128) -> AccountStateCommitment {
-        AccountStateCommitment(self.privkey.0 ^ blind)
+    pub fn balance(&self) -> Value {
+        self.state.balance
+    }
+
+    /// The committed state — the part that is persisted and proven.
+    pub fn state(&self) -> &AccountState {
+        &self.state
+    }
+
+    /// Commitment to the current account state, blinded by the account's blind.
+    pub fn commit(&self) -> AccountStateCommitment {
+        self.state.commit(self.blind)
+    }
+
+    /// Credit `amount` to the balance (bootstrap mint).
+    pub fn mint(&mut self, amount: Value) -> Result<(), BalanceError> {
+        self.state.mint(amount)
+    }
+
+    /// Spend `amount` to `recipient`, returning the coin.
+    pub fn send(&mut self, recipient: Address, amount: Value) -> Result<Coin, BalanceError> {
+        self.state.send(recipient, amount)
+    }
+
+    /// Receive a coin addressed to this account.
+    pub fn receive(&mut self, coin: &Coin) -> Result<(), BalanceError> {
+        self.state.receive(coin)
     }
 }
 
@@ -94,8 +159,8 @@ pub enum StateTransitionProof {
     Genesis,
     Finalise,
     UpdateLedgerState,
-    IncomingNote,
-    OutgoingNote,
+    IncomingCoin,
+    OutgoingCoin,
 }
 
 impl StateTransitionProof {
@@ -109,25 +174,25 @@ impl StateTransitionProof {
         &self,
         old_sigil: &Sigil,
         sigil: &Sigil,
-        ledger: &Ledger,
-    ) -> (StateTransitionProof, Accumulator) {
+        validator: &Validator,
+    ) -> (StateTransitionProof, StateRoot) {
         assert!(self.verify());
 
-        let sigil_inclusion_proof = ledger.prove_claim_inclusion(sigil);
+        let sigil_inclusion_proof = validator.prove_claim_inclusion(sigil);
         assert!(sigil_inclusion_proof.verify());
 
         let sigil_uniqueness_proof =
-            ledger.prove_claim_uniqueness(&sigil.pubkey, &old_sigil.pubkey);
+            validator.prove_claim_uniqueness(&sigil.pubkey, &old_sigil.pubkey);
         assert!(sigil_uniqueness_proof.verify());
 
-        (StateTransitionProof::Finalise, ledger.accumulator())
+        (StateTransitionProof::Finalise, validator.ledger().root())
     }
 }
 
 impl State for AccountState {
     type Genesis = GenesisAccount;
     type GenesisClaim = (Sigil, sigil::InclusionProof, u128);
-    type Claim = Note;
+    type Claim = Coin;
     type ValidityProof = StateTransitionProof;
 
     /// Initialise an account_state given a genesis_state.
@@ -141,7 +206,11 @@ impl State for AccountState {
         // Check genesis state commitment is consistent with sigil
         assert_eq!(genesis_state.commit(*blind), sigil.msg);
 
-        assert_eq!(genesis_state.seed, account_state.id().randomness);
+        // The account state must commit to the genesis key.
+        assert_eq!(
+            account_state.public_key,
+            genesis_state.seed.derive_privkey().derive_pubkey()
+        );
 
         assert_eq!(
             sigil.pubkey,
@@ -153,51 +222,148 @@ impl State for AccountState {
         StateTransitionProof::Genesis
     }
 
-    /// Add note to account state, and produce validity proof for new state.
-    /// This can be an incoming or outgoing note.
+    /// Add a coin to the account state, producing a validity proof for the new
+    /// state. A coin addressed to this account is credited (incoming); anything
+    /// else is debited (outgoing).
     fn update(
         &mut self,
-        note: &Note,
-        note_validity_proof: &note::ValidityProof,
+        claim: &Coin,
+        coin_validity_proof: &coin::ValidityProof,
         state_transition_proof: &StateTransitionProof,
     ) -> Self::ValidityProof {
         assert!(state_transition_proof.verify());
-        let old_state = self.clone();
 
-        if note.owner() == self.id() {
-            // Incoming note
-            assert!(note_validity_proof.verify());
-            self.incoming_notes.push(note.serial_number);
-            self.balance += note.value;
+        if claim.recipient() == self.owner {
+            // Incoming coin
+            assert!(coin_validity_proof.verify());
+            self.receive(claim).expect("valid incoming coin");
 
             // TODO:
-            // Advance account.ledger_state to max(account.ledger_state, note.ledger_state)
+            // Advance account.ledger_state to max(account.ledger_state, coin.ledger_state)
             // and assert that they are in the same fork
 
-            StateTransitionProof::IncomingNote
+            StateTransitionProof::IncomingCoin
         } else {
-            // Outgoing note
-            self.outgoing_notes.push(note.serial_number);
-            self.balance -= note.value;
-
-            StateTransitionProof::OutgoingNote
+            // Outgoing coin
+            self.sent_coins.push(claim.identifier);
+            self.balance = self
+                .balance
+                .checked_sub(claim.amount)
+                .expect("sufficient balance for outgoing coin");
+            StateTransitionProof::OutgoingCoin
         }
     }
 
-    fn prove_claim_inclusion(&self, note: &Note) -> note::InclusionProof {
-        assert!(self.balance >= note.value);
+    fn prove_claim_inclusion(&self, claim: &Coin) -> coin::InclusionProof {
+        assert!(self.balance >= claim.amount);
 
-        note::InclusionProof(0)
+        coin::InclusionProof(0)
     }
 
-    /// The receiver account must not have claimed this note before.
-    fn prove_claim_uniqueness(
-        &self,
-        note_sn: &note::SerialNumber,
-        _aux: &(),
-    ) -> note::NonInclusionProof {
-        // Incoming note
-        assert!(!self.incoming_notes.contains(&note_sn));
-        note::NonInclusionProof::Proof(0)
+    /// The receiver account must not have claimed this coin before.
+    fn prove_claim_uniqueness(&self, identifier: &CoinId, _aux: &()) -> coin::NonInclusionProof {
+        // Incoming coin
+        assert!(!self.received_coins.contains(identifier));
+        coin::NonInclusionProof::Proof(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account(secret: u128, blind: u128) -> Account {
+        let mut seed = [0u8; 32];
+        seed[..16].copy_from_slice(&secret.to_le_bytes());
+        let seed = IDSeed(seed);
+        let id = ID {
+            randomness: seed,
+            genesis_block_height: crate::ledger::BlockHeight(0),
+        };
+        Account::new(id, seed.derive_privkey(), blind, StateRoot::empty())
+    }
+
+    #[test]
+    fn mint_send_receive_moves_balance() {
+        let mut alice = account(1, 100);
+        let mut bob = account(2, 200);
+
+        alice.mint(Value(10)).unwrap();
+        assert_eq!(alice.balance(), Value(10));
+
+        let coin = alice.send(bob.owner(), Value(3)).unwrap();
+        assert_eq!(alice.balance(), Value(7));
+        assert_eq!(coin.amount, Value(3));
+        assert_eq!(coin.recipient(), bob.owner());
+
+        bob.receive(&coin).unwrap();
+        assert_eq!(bob.balance(), Value(3));
+    }
+
+    #[test]
+    fn send_rejects_overspend() {
+        let mut alice = account(1, 100);
+        let bob = account(2, 200);
+        alice.mint(Value(5)).unwrap();
+        assert_eq!(
+            alice.send(bob.owner(), Value(6)),
+            Err(BalanceError::InsufficientBalance)
+        );
+        // Balance is unchanged after a failed send.
+        assert_eq!(alice.balance(), Value(5));
+    }
+
+    #[test]
+    fn receive_rejects_wrong_recipient_and_replay() {
+        let mut alice = account(1, 100);
+        let mut bob = account(2, 200);
+        let mut mallory = account(3, 300);
+        alice.mint(Value(10)).unwrap();
+        let coin = alice.send(bob.owner(), Value(4)).unwrap();
+
+        // A coin for Bob cannot be received by Mallory.
+        assert_eq!(mallory.receive(&coin), Err(BalanceError::WrongRecipient));
+        // Bob receives it once...
+        bob.receive(&coin).unwrap();
+        // ...but not twice.
+        assert_eq!(bob.receive(&coin), Err(BalanceError::AlreadyReceived));
+        assert_eq!(bob.balance(), Value(4));
+    }
+
+    #[test]
+    fn commitment_binds_the_full_state_and_the_blind() {
+        let alice = account(1, 100);
+        let base = alice.state().commit(100);
+
+        // The blind hides: same state, different blind, different commitment.
+        assert_ne!(base, alice.state().commit(101));
+
+        let mut s = alice.state().clone();
+        s.balance = Value(1);
+        assert_ne!(base, s.commit(100));
+
+        let mut s = alice.state().clone();
+        s.ledger_state.non_inclusion = Some(crate::poseidon::ZERO_DIGEST);
+        assert_ne!(base, s.commit(100));
+
+        // The received/sent boundary is unambiguous: the same coin id lands in
+        // different commitments depending on which list holds it.
+        let mut received = alice.state().clone();
+        received.received_coins.push([9u8; 32]);
+        let mut sent = alice.state().clone();
+        sent.sent_coins.push([9u8; 32]);
+        assert_ne!(base, received.commit(100));
+        assert_ne!(base, sent.commit(100));
+        assert_ne!(received.commit(100), sent.commit(100));
+    }
+
+    #[test]
+    fn distinct_sends_have_distinct_coin_ids() {
+        let mut alice = account(1, 100);
+        let bob = account(2, 200);
+        alice.mint(Value(10)).unwrap();
+        let a = alice.send(bob.owner(), Value(1)).unwrap();
+        let b = alice.send(bob.owner(), Value(1)).unwrap();
+        assert_ne!(a.identifier, b.identifier);
     }
 }

@@ -1,13 +1,27 @@
 use std::ops::{AddAssign, SubAssign};
 
 use crate::{
-    claim::note::Note,
+    account::AccountState,
+    claim::coin::Coin,
     resource::{Resource, id::ID},
-    state::account::AccountState,
 };
 
-#[derive(Debug, PartialEq, Default, Clone, Copy, PartialOrd)]
+#[derive(Debug, PartialEq, Eq, Default, Clone, Copy, PartialOrd, Ord)]
 pub struct Value(pub u64);
+
+impl Value {
+    /// Add `rhs`, returning `None` on overflow (a coin can never mint value out
+    /// of an overflow).
+    pub fn checked_add(self, rhs: Value) -> Option<Value> {
+        self.0.checked_add(rhs.0).map(Value)
+    }
+
+    /// Subtract `rhs`, returning `None` if the balance is too small — the guard
+    /// that prevents spending more than you hold.
+    pub fn checked_sub(self, rhs: Value) -> Option<Value> {
+        self.0.checked_sub(rhs.0).map(Value)
+    }
+}
 
 impl From<u64> for Value {
     fn from(value: u64) -> Self {
@@ -28,7 +42,7 @@ impl SubAssign for Value {
 }
 
 impl Resource for Value {
-    type Claim = Note;
+    type Claim = Coin;
     type State = AccountState;
     type Owner = ID;
 }

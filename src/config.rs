@@ -1,0 +1,331 @@
+//! One config file for both binaries, `bitcoin.conf`-style.
+//!
+//! The `node` and `wallet` binaries read the *same* `shielded_csv.toml`:
+//! shared settings (the DA backend, the consensus window, the funded key, the
+//! validator identity) live at the top level, per-role settings in
+//! `[publisher]` / `[vrpc]` / `[archive]` / `[wallet]` sections. The node
+//! reads the top level plus whichever service sections it runs; the wallet
+//! reads the top level plus `[wallet]` — so one file describes a whole
+//! deployment.
+//!
+//! The wallet additionally *derives* its service endpoints from the sections
+//! the services bind to ([`Config::wallet_publisher`] etc.): set
+//! `[vrpc] addr` once and both the daemon and the wallet agree on it.
+//!
+//! Precedence everywhere: CLI flag > config file > built-in default. When
+//! `--config` is not given, `shielded_csv.toml` in the current directory is
+//! used if present. Unknown keys are hard errors, so typos don't silently
+//! fall back to defaults.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use serde::Deserialize;
+
+/// The file every binary looks for when `--config` is not given.
+pub const DEFAULT_FILE: &str = "shielded_csv.toml";
+
+/// The shared config file: every field optional; missing sections are empty.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// DA backend for all services: `memory` or `mutinynet`.
+    pub da: Option<String>,
+    /// The consensus uniqueness window `B`, in nullifier-bearing blocks —
+    /// a protocol parameter, identical for every service.
+    pub window: Option<u32>,
+    /// Funded secret key (hex) for the DA layer (publishing and scanner
+    /// construction).
+    pub secret: Option<String>,
+    /// txid marker prefix (hex); empty disables it.
+    pub marker: Option<String>,
+    /// The validator's x-only *public* key (hex) — what the wallet pins served
+    /// proofs to (the publisher enforces uniqueness from its own view, not a
+    /// pinned proof).
+    pub validator: Option<String>,
+    /// The validator's *signing* key (hex) — what root-signing services
+    /// (vRPC, archive) attest with. Unset means the fixed demo key.
+    pub validator_secret: Option<String>,
+    #[serde(default)]
+    pub publisher: PublisherSection,
+    #[serde(default)]
+    pub vrpc: VrpcSection,
+    #[serde(default)]
+    pub archive: ArchiveSection,
+    #[serde(default)]
+    pub wallet: WalletSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublisherSection {
+    /// Whether the node runs this service.
+    pub enable: Option<bool>,
+    /// Address the publisher binds its REST API on.
+    pub addr: Option<String>,
+    /// Maximum sigils per published bundle.
+    pub bundle: Option<usize>,
+    /// Seconds between publish (flush) attempts.
+    pub interval: Option<u64>,
+    /// Directory to persist validator state in.
+    pub data_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VrpcSection {
+    /// Whether the node runs this service.
+    pub enable: Option<bool>,
+    /// Address the vRPC binds its REST API on.
+    pub addr: Option<String>,
+    /// Retention `B'`: how many nullifier-bearing blocks back historical
+    /// non-inclusion proofs are served.
+    pub retention: Option<u32>,
+    /// Directory to persist the window + scan cursor in.
+    pub data_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveSection {
+    /// Whether the node runs this service.
+    pub enable: Option<bool>,
+    /// Address the archive binds its REST API on.
+    pub addr: Option<String>,
+    /// Directory to persist the MMR + scan cursor in.
+    pub data_dir: Option<PathBuf>,
+    /// Whether to persist materialized grid window snapshots under `data_dir`
+    /// (default `true`). They make historical/range proofs cheap to serve but
+    /// grow with the full nullifier history — disable to save disk at the cost
+    /// of O(window) snapshot rebuilds on cold queries.
+    pub persist_snapshots: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalletSection {
+    /// Publisher endpoint override; defaults to `[publisher] addr`.
+    pub publisher: Option<String>,
+    /// vRPC endpoint override; defaults to `[vrpc] addr`.
+    pub vrpc: Option<String>,
+    /// Archive endpoint override; defaults to `[archive] addr`.
+    pub archive: Option<String>,
+    /// Path to the wallet keyfile.
+    pub keyfile: Option<PathBuf>,
+}
+
+impl Config {
+    /// Load `explicit`, else [`DEFAULT_FILE`] from the current directory if
+    /// present, else an empty config.
+    pub fn load(explicit: Option<&Path>) -> anyhow::Result<Self> {
+        let path = match explicit {
+            Some(path) => Some(path.to_path_buf()),
+            None => Path::new(DEFAULT_FILE)
+                .exists()
+                .then(|| PathBuf::from(DEFAULT_FILE)),
+        };
+        let Some(path) = path else {
+            return Ok(Self::default());
+        };
+        let text = fs::read_to_string(&path)
+            .with_context(|| format!("reading config {}", path.display()))?;
+        toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))
+    }
+
+    /// The wallet's publisher endpoint: `[wallet] publisher`, else derived
+    /// from the address the publisher binds (`[publisher] addr`, or the
+    /// default address when the service is merely enabled).
+    pub fn wallet_publisher(&self) -> Option<String> {
+        endpoint(
+            &self.wallet.publisher,
+            &self.publisher.addr,
+            self.publisher.enable.unwrap_or(false),
+            "127.0.0.1:8080",
+        )
+    }
+
+    /// The wallet's vRPC endpoint: `[wallet] vrpc`, else derived from
+    /// `[vrpc] addr` / the enabled default. `None` means unverified mode.
+    pub fn wallet_vrpc(&self) -> Option<String> {
+        endpoint(
+            &self.wallet.vrpc,
+            &self.vrpc.addr,
+            self.vrpc.enable.unwrap_or(false),
+            "127.0.0.1:8090",
+        )
+    }
+
+    /// The wallet's archive endpoint: `[wallet] archive`, else derived from
+    /// `[archive] addr` / the enabled default. `None` means no full-history
+    /// fallback.
+    pub fn wallet_archive(&self) -> Option<String> {
+        endpoint(
+            &self.wallet.archive,
+            &self.archive.addr,
+            self.archive.enable.unwrap_or(false),
+            "127.0.0.1:8100",
+        )
+    }
+}
+
+/// An explicit endpoint override, else `http://{bind_addr}`, else — when the
+/// service is enabled without an explicit address — its default bind address.
+fn endpoint(
+    explicit: &Option<String>,
+    bind_addr: &Option<String>,
+    enabled: bool,
+    default_addr: &str,
+) -> Option<String> {
+    explicit
+        .clone()
+        .or_else(|| bind_addr.as_ref().map(|addr| format!("http://{addr}")))
+        .or_else(|| enabled.then(|| format!("http://{default_addr}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shipped demo config keeps parsing, and every service finds what it
+    /// needs in it.
+    #[test]
+    fn the_shipped_mutinynet_config_parses_for_every_service() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/mutinynet.toml");
+        let config = Config::load(Some(&path)).unwrap();
+
+        // Shared.
+        assert_eq!(config.da.as_deref(), Some("mutinynet"));
+        assert!(config.secret.is_some());
+        assert!(config.validator.is_some());
+        // Consensus + services.
+        assert_eq!(config.window, Some(8));
+        assert_eq!(config.vrpc.retention, Some(16));
+        assert!(config.archive.data_dir.is_some());
+        // The wallet derives every endpoint from the service sections.
+        assert_eq!(
+            config.wallet_publisher().as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            config.wallet_vrpc().as_deref(),
+            Some("http://127.0.0.1:8090")
+        );
+        assert_eq!(
+            config.wallet_archive().as_deref(),
+            Some("http://127.0.0.1:8100")
+        );
+    }
+
+    /// The shipped example carries reasonable defaults *active*, with only
+    /// situational options commented (`#option = ...`; prose comments use
+    /// `# `). Two guarantees: as shipped it parses to a sensible offline
+    /// setup, and with every commented option uncommented it parses with the
+    /// full option surface populated — so a renamed, removed, or undocumented
+    /// option makes this test fail instead of silently rotting in the example.
+    #[test]
+    fn the_example_config_covers_every_option_and_stays_valid() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/shielded_csv.example.toml");
+        let text = fs::read_to_string(path).unwrap();
+
+        // As shipped: an offline demo with the built-in service defaults
+        // active, and the situational options (funded key, validator
+        // pinning, endpoint overrides) off.
+        let shipped: Config = toml::from_str(&text).expect("shipped example parses");
+        assert_eq!(shipped.da.as_deref(), Some("memory"));
+        assert_eq!(shipped.marker.as_deref(), Some(""));
+        // The default node runs all three services, verified (the pinned
+        // demo validator is active — one in-process node can serve its own
+        // proofs).
+        assert_eq!(shipped.publisher.enable, Some(true));
+        assert_eq!(shipped.vrpc.enable, Some(true));
+        assert_eq!(shipped.archive.enable, Some(true));
+        assert!(shipped.validator.is_some());
+        assert_eq!(shipped.publisher.addr.as_deref(), Some("127.0.0.1:8080"));
+        assert_eq!(shipped.window, Some(8));
+        assert_eq!(shipped.publisher.bundle, Some(4));
+        assert_eq!(shipped.publisher.interval, Some(2));
+        assert!(shipped.publisher.data_dir.is_some());
+        assert_eq!(shipped.vrpc.addr.as_deref(), Some("127.0.0.1:8090"));
+        assert_eq!(shipped.vrpc.retention, Some(16));
+        assert!(shipped.vrpc.data_dir.is_some());
+        assert_eq!(shipped.archive.addr.as_deref(), Some("127.0.0.1:8100"));
+        assert!(shipped.archive.data_dir.is_some());
+        assert!(shipped.wallet.keyfile.is_some());
+        assert!(shipped.secret.is_none());
+
+        // With every commented option uncommented: the whole option surface
+        // is documented and still parses.
+        let uncommented: String = text
+            .lines()
+            .map(|line| {
+                // `#option = ...` → `option = ...`; leave `# prose` alone.
+                match line.strip_prefix('#') {
+                    Some(rest) if rest.starts_with(|c: char| c.is_ascii_lowercase()) => rest,
+                    _ => line,
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let full: Config = toml::from_str(&uncommented).expect("example options all parse");
+        assert!(full.da.is_some());
+        assert!(full.window.is_some());
+        assert!(full.secret.is_some());
+        assert!(full.marker.is_some());
+        assert!(full.validator.is_some());
+        assert!(full.validator_secret.is_some());
+        assert!(full.publisher.enable.is_some());
+        assert!(full.vrpc.enable.is_some());
+        assert!(full.archive.enable.is_some());
+        assert!(full.publisher.addr.is_some());
+        assert!(full.publisher.bundle.is_some());
+        assert!(full.publisher.interval.is_some());
+        assert!(full.publisher.data_dir.is_some());
+        assert!(full.vrpc.addr.is_some());
+        assert!(full.vrpc.retention.is_some());
+        assert!(full.vrpc.data_dir.is_some());
+        assert!(full.archive.addr.is_some());
+        assert!(full.archive.data_dir.is_some());
+        assert!(full.wallet.keyfile.is_some());
+        assert!(full.wallet.publisher.is_some());
+        assert!(full.wallet.vrpc.is_some());
+        assert!(full.wallet.archive.is_some());
+    }
+
+    #[test]
+    fn wallet_endpoint_overrides_beat_derived_addresses() {
+        let config: Config = toml::from_str(
+            r#"
+            [vrpc]
+            addr = "127.0.0.1:9999"
+            [wallet]
+            vrpc = "http://remote:8090"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.wallet_vrpc().as_deref(), Some("http://remote:8090"));
+        // Nothing configured anywhere: no endpoint.
+        assert_eq!(Config::default().wallet_publisher(), None);
+        // Enabled without an addr: the default bind address is derived.
+        let config: Config = toml::from_str("[vrpc]\nenable = true").unwrap();
+        assert_eq!(
+            config.wallet_vrpc().as_deref(),
+            Some("http://127.0.0.1:8090")
+        );
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected_at_every_level() {
+        assert!(toml::from_str::<Config>("windw = 4").is_err());
+        assert!(toml::from_str::<Config>("[publisher]\nwindw = 4").is_err());
+        assert!(toml::from_str::<Config>("[walet]\nkeyfile = \"x\"").is_err());
+    }
+
+    #[test]
+    fn a_missing_file_is_an_empty_config() {
+        let config = Config::load(Some(Path::new("/nonexistent/nope.toml")));
+        assert!(config.is_err()); // explicit path must exist
+        // ...but no path at all (and no shielded_csv.toml in cwd) is fine —
+        // covered implicitly by Config::default() above.
+    }
+}

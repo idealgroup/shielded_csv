@@ -3,9 +3,14 @@ use crate::claim::Claim;
 pub mod account;
 pub mod ledger;
 
-// TODO: Do we abstract the ledger state as a State now? I remember that being the original goal at
-// first and me and robin being against that but now as far as i can see there wouldn't be an issue
-// with implementing the state trait for it in order to later derive chain proofs.
+// This `State`/`Claim`/`Resource` trait triangle is the intended seam for the
+// future client-side PCD circuits (deriving chain/transition proofs): a state
+// is updated by a claim and emits a validity proof. It is intentionally kept
+// even though the shipping binaries (`node`, `wallet`) don't drive it yet — the
+// recursive circuits will be built against it. The live account struct
+// ([`crate::account::AccountState`]) lives outside this module; only its
+// trait-model wiring (`impl State`, [`crate::state::ledger::Validator`], the
+// stub proofs) lives here.
 pub trait State {
     type Genesis;
     type GenesisClaim;
