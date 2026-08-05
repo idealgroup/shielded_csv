@@ -39,7 +39,7 @@ Full history, any gap. Standalone `Archive` or co-located `FullVrpc`.
 | `GET /health` | `OK` |
 | `GET /status` | `{ tip_height, validator }` |
 | `GET /root` | `SignedRoot` |
-| `GET /inclusion/{nullifier}` | Full-history MMR inclusion (ever accepted — finality). Unlike the vRPC's `/inclusion`, which is current-window membership. |
+| `GET /inclusion/{nullifier}` | Full-history MMR inclusion of the *sigil* (ever accepted — finality). Carries the account-state commitment, signature, and publisher the leaf `H(nullifier ‖ cm(σ) ‖ sig ‖ publisher)` is recomputed from, so it attests which transition landed and who published it. Unlike the vRPC's `/inclusion`, which is current-window membership of the bare nullifier. |
 | `GET /non-inclusion/{nullifier}/{height}` | Historical window non-inclusion, any gap. |
 | `GET /non-inclusion-range/{nullifier}/{from}/{to}` | Range non-inclusion, any gap. |
 | `GET /consistency/{from}/{to}` | SMT-history consistency, any gap. |

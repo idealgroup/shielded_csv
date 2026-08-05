@@ -28,12 +28,42 @@
 use std::io;
 use std::path::PathBuf;
 
-use crate::claim::sigil::{Sigil, encode_bundle};
+use secp256k1::{Keypair, SECP256K1, SecretKey, XOnlyPublicKey};
+
+use crate::claim::sigil::{Bundle, Sigil, encode_bundle};
 use crate::da::NullifierDa;
 use crate::ledger::{
     BlockOutcome, Cursor, Ledger, LedgerConfig, LedgerState, NonInclusionOnly, SharedLedger,
     WindowQueries, share,
 };
+use crate::resource::id::PublicKey;
+
+/// A publisher's **protocol identity**: the BIP340 key it signs published
+/// bundles with (see [`Bundle`]).
+///
+/// Distinct from both of the other keys in play — the DA layer's *funding* key
+/// (which signs the Bitcoin transaction and is pure plumbing) and the
+/// [`ValidatorKey`](crate::ledger::ValidatorKey) (which signs state roots for
+/// clients). A node may hold all three.
+#[derive(Clone)]
+pub struct PublisherKey(Keypair);
+
+impl PublisherKey {
+    pub fn new(secret: SecretKey) -> Self {
+        Self(Keypair::from_secret_key(SECP256K1, &secret))
+    }
+
+    /// The x-only public key that identifies this publisher on the DA layer —
+    /// what ingest attributes accepted sigils to.
+    pub fn public(&self) -> PublicKey {
+        PublicKey(XOnlyPublicKey::from_keypair(&self.0).0)
+    }
+
+    /// Sign `sigils` into a publishable [`Bundle`].
+    pub fn sign(&self, sigils: Vec<Sigil>) -> Bundle {
+        Bundle::signed(&self.0, sigils)
+    }
+}
 
 pub mod server;
 
@@ -64,6 +94,8 @@ pub enum SubmitError {
 pub struct Publisher<D: NullifierDa, S: LedgerState = NonInclusionOnly> {
     config: PublisherConfig,
     da: D,
+    /// The identity this publisher signs its bundles with.
+    key: PublisherKey,
     /// Sigils accepted but not yet published, in submission order.
     queue: Vec<Sigil>,
     /// The publisher's view of the ledger (publisher = validator in the
@@ -72,20 +104,27 @@ pub struct Publisher<D: NullifierDa, S: LedgerState = NonInclusionOnly> {
 }
 
 impl<D: NullifierDa> Publisher<D, NonInclusionOnly> {
-    pub fn new(da: D, config: PublisherConfig) -> Self {
+    pub fn new(da: D, config: PublisherConfig, key: PublisherKey) -> Self {
         Self::with_ledger(
             da,
             config,
+            key,
             share(Ledger::new(Self::validator_config(config))),
         )
     }
 
     /// A publisher whose validator persists to (and reloads from) `dir`, so it
     /// resumes with its accumulators, window, and scan cursor after a restart.
-    pub fn open(da: D, config: PublisherConfig, dir: PathBuf) -> io::Result<Self> {
+    pub fn open(
+        da: D,
+        config: PublisherConfig,
+        key: PublisherKey,
+        dir: PathBuf,
+    ) -> io::Result<Self> {
         Ok(Self::with_ledger(
             da,
             config,
+            key,
             share(Ledger::open(Self::validator_config(config), dir)?),
         ))
     }
@@ -102,7 +141,12 @@ where
     /// A publisher over an externally owned (shared) ledger — how the node
     /// runs one ledger under several services. The caller is responsible for
     /// the ledger's window matching `config.window_blocks`.
-    pub fn with_ledger(da: D, config: PublisherConfig, validator: SharedLedger<S>) -> Self {
+    pub fn with_ledger(
+        da: D,
+        config: PublisherConfig,
+        key: PublisherKey,
+        validator: SharedLedger<S>,
+    ) -> Self {
         assert!(
             config.max_bundle_size > 0,
             "bundles must hold at least one sigil"
@@ -110,9 +154,16 @@ where
         Self {
             config,
             da,
+            key,
             queue: Vec::new(),
             validator,
         }
+    }
+
+    /// This publisher's identity — what its bundles are signed by and what
+    /// ingest attributes its sigils to.
+    pub fn publisher_pubkey(&self) -> PublicKey {
+        self.key.public()
     }
 
     /// The validator's resume cursor (last ingested block), or `None` if it has
@@ -164,11 +215,17 @@ where
     /// the queue still holds exactly the unpublished sigils.
     pub async fn flush(&mut self) -> Result<Vec<D::Handle>, D::Error> {
         let mut handles = Vec::new();
-        while !self.queue.is_empty() {
-            let take = self.queue.len().min(self.config.max_bundle_size);
-            let bundle = encode_bundle(&self.queue[..take]);
-            handles.push(self.da.publish(&bundle).await?);
-            self.queue.drain(..take);
+        while let Some(bundle) = self.next_bundle() {
+            let payload = encode_bundle(&bundle);
+            match self.da.publish(&payload).await {
+                Ok(handle) => handles.push(handle),
+                Err(e) => {
+                    // The bundle was drained but never published; put it back
+                    // so the queue still holds exactly the unpublished sigils.
+                    self.requeue(bundle.sigils);
+                    return Err(e);
+                }
+            }
         }
         Ok(handles)
     }
@@ -180,12 +237,12 @@ where
     /// holding a lock on the whole publisher: drain a bundle under the lock,
     /// release it, publish, and on failure return the bundle via
     /// [`Publisher::requeue`].
-    pub fn next_bundle(&mut self) -> Option<Vec<Sigil>> {
+    pub fn next_bundle(&mut self) -> Option<Bundle> {
         if self.queue.is_empty() {
             return None;
         }
         let take = self.queue.len().min(self.config.max_bundle_size);
-        Some(self.queue.drain(..take).collect())
+        Some(self.key.sign(self.queue.drain(..take).collect()))
     }
 
     /// Return a drained-but-unpublished bundle to the front of the queue, in
@@ -248,7 +305,7 @@ mod tests {
     use super::*;
     use crate::claim::sigil::decode_bundle;
     use crate::da::NullifierScanner;
-    use crate::testing::sigil;
+    use crate::testing::{bundle, sigil};
 
     /// In-memory DA backend recording published payloads.
     #[derive(Clone, Default)]
@@ -293,6 +350,7 @@ mod tests {
                 max_bundle_size,
                 window_blocks: 2,
             },
+            crate::testing::test_publisher(),
         )
     }
 
@@ -307,7 +365,7 @@ mod tests {
     #[test]
     fn submit_rejects_nullifiers_spent_in_window() {
         let mut publisher = publisher(8);
-        publisher.ingest_block(1, [encode_bundle(&[sigil(1)])]);
+        publisher.ingest_block(1, [bundle(&[sigil(1)])]);
         assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Spent));
 
         // Empty blocks do not advance the window (it counts
@@ -316,8 +374,8 @@ mod tests {
         assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Spent));
 
         // After two nullifier-bearing blocks (B = 2) it is submittable again.
-        publisher.ingest_block(3, [encode_bundle(&[sigil(2)])]);
-        publisher.ingest_block(4, [encode_bundle(&[sigil(3)])]);
+        publisher.ingest_block(3, [bundle(&[sigil(2)])]);
+        publisher.ingest_block(4, [bundle(&[sigil(3)])]);
         assert_eq!(publisher.submit(sigil(1)), Ok(()));
     }
 
@@ -339,7 +397,7 @@ mod tests {
         assert_eq!(
             published
                 .iter()
-                .map(|bundle| decode_bundle(bundle).unwrap().len())
+                .map(|payload| decode_bundle(payload).unwrap().sigils.len())
                 .collect::<Vec<_>>(),
             vec![2, 2, 1]
         );
@@ -375,7 +433,7 @@ mod tests {
         publisher.submit(sigil(2)).unwrap();
 
         // Another publisher lands sigil 1 on the DA layer first.
-        publisher.ingest_block(1, [encode_bundle(&[sigil(1)])]);
+        publisher.ingest_block(1, [bundle(&[sigil(1)])]);
 
         assert_eq!(publisher.pending(), 1);
         assert_eq!(
@@ -449,6 +507,7 @@ mod tests {
                         max_bundle_size: 2,
                         window_blocks: 8,
                     },
+                    crate::testing::test_publisher(),
                 );
                 for sigil in &sigils {
                     publisher.submit(*sigil).expect("submit");

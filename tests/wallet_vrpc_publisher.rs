@@ -15,10 +15,11 @@ use secp256k1::SecretKey;
 
 use shielded_csv::archive::Archive;
 use shielded_csv::claim::coin::Coin;
+use shielded_csv::claim::sigil::{decode_bundle, encode_bundle};
 use shielded_csv::da::memory::MemoryDa;
 use shielded_csv::da::{NullifierDa, NullifierScanner};
 use shielded_csv::ledger::ValidatorKey;
-use shielded_csv::publisher::{Publisher, PublisherConfig, SubmitError};
+use shielded_csv::publisher::{Publisher, PublisherConfig, PublisherKey, SubmitError};
 use shielded_csv::resource::value::Value;
 use shielded_csv::vrpc::{Vrpc, VrpcConfig};
 use shielded_csv::wallet::{CoinCode, Wallet};
@@ -44,6 +45,7 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
             max_bundle_size: 4,
             window_blocks: 8,
         },
+        PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
     );
 
     // A funded wallet and a recipient.
@@ -131,6 +133,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
             max_bundle_size: 4,
             window_blocks: 2,
         },
+        PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
     );
 
     let mut rng: rand::rngs::StdRng = rand::make_rng();
@@ -217,4 +220,72 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     })
     .unwrap();
     assert_eq!(bob.balance(), Value(3));
+}
+
+/// Publisher identity end to end: what the publisher signs on the DA layer is
+/// what consensus attributes the sigil to, and an inclusion proof carries that
+/// attribution all the way back to a client.
+#[tokio::test]
+async fn publish_scan_ingest_attributes_the_configured_publisher() {
+    let da = MemoryDa::default();
+    let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
+    let vpub = validator.public();
+    let publisher_key = PublisherKey::new(SecretKey::from_slice(&[0x33; 32]).unwrap());
+    let identity = publisher_key.public();
+
+    let mut archive = Archive::new(8, validator);
+    let mut publisher = Publisher::new(
+        da.clone(),
+        PublisherConfig {
+            max_bundle_size: 4,
+            window_blocks: 8,
+        },
+        publisher_key,
+    );
+    assert_eq!(publisher.publisher_pubkey(), identity);
+
+    let mut rng: rand::rngs::StdRng = rand::make_rng();
+    let mut alice = Wallet::generate(&mut rng);
+    alice.mint(Value(10)).unwrap();
+    alice.anchor_ledger_state(archive.signed_root().root);
+    let nullifier = alice.next_nullifier();
+    let (_coin, tx) = alice
+        .send(Wallet::generate(&mut rng).address(), Value(3))
+        .unwrap();
+    assert_eq!(publisher.submit(tx.sigil), Ok(()));
+
+    // Flush to DA and scan the block back, as an operator's loop would.
+    publisher.flush().await.unwrap();
+    let mut scanner = da.scanner(0);
+    let block = scanner.next_block().await.unwrap();
+
+    // The payload on the wire is a signed bundle naming this publisher.
+    let bundle = decode_bundle(&block.payloads[0]).expect("a signed bundle");
+    assert_eq!(bundle.publisher, identity);
+    assert!(bundle.verify());
+
+    // Consensus attributes the accepted sigil to it...
+    let outcome = archive
+        .commit_block(block.height, [0u8; 32], block.payloads.clone())
+        .unwrap();
+    assert_eq!(outcome.accepted, 1);
+    assert_eq!(outcome.publishers, vec![identity]);
+
+    // ...and an inclusion proof carries that attribution to the client, bound
+    // into the MMR leaf: re-labelling it breaks verification.
+    let response = archive.inclusion(nullifier).unwrap();
+    assert!(response.verify(&vpub, &nullifier));
+    assert_eq!(response.publisher, identity);
+    let mut relabelled = response.clone();
+    relabelled.publisher = PublisherKey::new(SecretKey::from_slice(&[0x44; 32]).unwrap()).public();
+    assert!(!relabelled.verify(&vpub, &nullifier));
+
+    // A bundle nobody signed for is dropped whole — its sigils never land.
+    let mut forged = bundle.clone();
+    forged.sigils[0].msg.0[0] ^= 1;
+    let outcome = archive
+        .commit_block(block.height + 1, [1u8; 32], [encode_bundle(&forged)])
+        .unwrap();
+    assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
+    assert!(outcome.publishers.is_empty());
 }

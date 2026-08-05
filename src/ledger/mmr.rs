@@ -13,9 +13,7 @@
 //! The store is in-memory; demo grade. Storage errors are impossible with
 //! [`MemStore`], so the infallible trait surface is honest here.
 
-use std::cell::RefCell;
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io;
 use std::path::Path;
 
 use ckb_merkle_mountain_range::{
@@ -25,6 +23,7 @@ use ckb_merkle_mountain_range::{
 use serde::{Deserialize, Serialize};
 
 use super::accumulator::{Accumulator, InclusionAccumulator};
+use super::store::FileStore;
 use crate::hash::{Digest, ZERO_DIGEST, hash_bytes, hash_pair};
 
 /// SHA-256 arity-2 node merge for the MMR.
@@ -38,84 +37,21 @@ impl Merge for Sha256Merge {
     }
 }
 
-/// Bytes per stored element (a [`Digest`]).
-const ELEM_LEN: u64 = 32;
-
-/// A flat-file store of 32-byte elements at dense `u64` positions: the element
-/// at position `pos` is the 32 bytes at byte offset `pos * 32`. Reads past the
-/// end return `None`; the file length divided by 32 is the element count.
-/// Interior mutability (like ckb's [`MemStore`]) so the ckb store ops, which
-/// take `&Store`, can read and append.
-#[derive(Debug)]
-struct FileStore {
-    file: RefCell<File>,
-}
-
-impl FileStore {
-    fn open(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        Ok(Self {
-            file: RefCell::new(file),
-        })
-    }
-
-    /// Number of 32-byte elements currently stored.
-    fn count(&self) -> u64 {
-        self.file
-            .borrow()
-            .metadata()
-            .map(|m| m.len() / ELEM_LEN)
-            .unwrap_or(0)
-    }
-
-    fn read_at(&self, index: u64) -> io::Result<Option<Digest>> {
-        let mut file = self.file.borrow_mut();
-        let offset = index * ELEM_LEN;
-        if offset + ELEM_LEN > file.metadata()?.len() {
-            return Ok(None);
-        }
-        file.seek(SeekFrom::Start(offset))?;
-        let mut buf = [0u8; 32];
-        file.read_exact(&mut buf)?;
-        Ok(Some(buf))
-    }
-
-    fn write_at(&self, index: u64, elems: &[Digest]) -> io::Result<()> {
-        let mut file = self.file.borrow_mut();
-        file.seek(SeekFrom::Start(index * ELEM_LEN))?;
-        for elem in elems {
-            file.write_all(elem)?;
-        }
-        // Durability: the sidecar checkpoint's crash-consistency guarantee
-        // relies on appended MMR bytes actually reaching disk.
-        file.sync_data()?;
-        Ok(())
-    }
-
-    /// Truncate to `elems` 32-byte elements.
-    fn truncate(&self, elems: u64) -> io::Result<()> {
-        let file = self.file.borrow();
-        file.set_len(elems * ELEM_LEN)?;
-        file.sync_data()
-    }
-}
+/// A flat file of 32-byte [`Digest`]s — the disk backing for both the MMR's
+/// node store and its leaf store.
+type DigestFile = FileStore<32>;
 
 fn io_to_mmr(e: io::Error) -> MmrError {
     MmrError::StoreError(e.to_string())
 }
 
-impl MMRStoreReadOps<Digest> for &FileStore {
+impl MMRStoreReadOps<Digest> for &DigestFile {
     fn get_elem(&self, pos: u64) -> MmrResult<Option<Digest>> {
         self.read_at(pos).map_err(io_to_mmr)
     }
 }
 
-impl MMRStoreWriteOps<Digest> for &FileStore {
+impl MMRStoreWriteOps<Digest> for &DigestFile {
     fn append(&mut self, pos: u64, elems: Vec<Digest>) -> MmrResult<()> {
         self.write_at(pos, &elems).map_err(io_to_mmr)
     }
@@ -124,7 +60,7 @@ impl MMRStoreWriteOps<Digest> for &FileStore {
 /// The MMR node store: in-memory (default) or a flat file (archival).
 enum NodeStore {
     Mem(MemStore<Digest>),
-    File(FileStore),
+    File(DigestFile),
 }
 
 impl MMRStoreReadOps<Digest> for &NodeStore {
@@ -166,7 +102,7 @@ impl NodeStore {
 #[derive(Debug)]
 enum LeafStore {
     Mem(Vec<Digest>),
-    File(FileStore),
+    File(DigestFile),
 }
 
 impl LeafStore {
@@ -244,8 +180,8 @@ impl MmrAccumulator {
     /// archival nodes to keep the full history on disk rather than in RAM.
     pub fn open(dir: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        let store = FileStore::open(&dir.join("mmr_nodes"))?;
-        let leaves = FileStore::open(&dir.join("mmr_leaves"))?;
+        let store = DigestFile::open(&dir.join("mmr_nodes"))?;
+        let leaves = DigestFile::open(&dir.join("mmr_leaves"))?;
         let mmr_size = store.count();
         Ok(Self {
             store: NodeStore::File(store),

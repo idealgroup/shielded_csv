@@ -23,12 +23,15 @@ use std::path::PathBuf;
 use secp256k1::XOnlyPublicKey;
 use serde::{Deserialize, Serialize};
 
+use crate::claim::sigil::{AccountStateCommitment, Signature, inclusion_leaf};
 use crate::hash::Digest;
 use crate::ledger::mmr::{MmrAccumulator, MmrInclusionProof};
+use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::{
     BlockOutcome, Cursor, FullState, HistoryQueries, Ledger, LedgerConfig, SignedRoot,
     ValidatorKey, WindowQueries, accumulator::InclusionAccumulator,
 };
+use crate::resource::id::PublicKey;
 use crate::vrpc::{
     HistoricalNonInclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse,
 };
@@ -184,9 +187,13 @@ impl Archive {
     /// A complete, self-verifying inclusion response for `nullifier` against
     /// the full history, or `None` if it was never accepted.
     pub fn inclusion(&self, nullifier: Digest) -> Option<ArchiveInclusionResponse> {
+        let (record, proof) = self.ledger.prove_nullifier_inclusion(&nullifier)?;
         Some(ArchiveInclusionResponse {
             nullifier,
-            proof: self.ledger.prove_nullifier_inclusion(&nullifier)?,
+            commitment: record.commitment,
+            signature: record.signature,
+            publisher: record.publisher,
+            proof,
             signed_root: self.signed_root(),
             history_leaves: self.ledger.history_leaf_count(),
             tip_height: self.ledger.last_height(),
@@ -273,13 +280,25 @@ impl ArchiveApi for Archive {
     }
 }
 
-/// An MMR inclusion proof that a nullifier is in the full history, bundled
-/// with the validator-signed root it verifies against. Unlike the vRPC's
+/// An MMR inclusion proof that a *sigil* is in the full history, bundled with
+/// the validator-signed root it verifies against. Unlike the vRPC's
 /// window-bound proofs, this never expires — only the root advances.
+///
+/// The MMR leaf is `H(nullifier ‖ cm(σ) ‖ sig ‖ publisher)`
+/// ([`inclusion_leaf`](crate::claim::sigil::inclusion_leaf)), so the response
+/// carries all three of those alongside the nullifier: this proves *which
+/// transition* was accepted and *who published it*, not merely that some
+/// nullifier appeared.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveInclusionResponse {
     /// The nullifier this proves was accepted.
     pub nullifier: Digest,
+    /// The account-state commitment the accepted sigil produced.
+    pub commitment: AccountStateCommitment,
+    /// The signature that authorised it.
+    pub signature: Signature,
+    /// The publisher whose signed bundle carried it onto the DA layer.
+    pub publisher: PublicKey,
     /// The MMR inclusion proof (Merkle path to the bagged root).
     pub proof: MmrInclusionProof,
     /// The validator-signed root the proof verifies against.
@@ -306,6 +325,10 @@ impl ArchiveInclusionResponse {
     /// history, against a root signed by *exactly* `expected_validator` (same
     /// pinning rules as the vRPC responses, including the request-binding
     /// check that the response answers the nullifier asked about).
+    ///
+    /// The Merkle path is checked against the leaf recomputed from all three
+    /// components, so a server cannot pair a genuine path with a different
+    /// account-state commitment or signature.
     pub fn verify(&self, expected_validator: &XOnlyPublicKey, expected_nullifier: &Digest) -> bool {
         if &self.nullifier != expected_nullifier {
             return false;
@@ -316,7 +339,25 @@ impl ArchiveInclusionResponse {
         let Some(root) = state_root.inclusion else {
             return false;
         };
-        MmrAccumulator::verify_inclusion(&root, &self.nullifier, &self.proof)
+        let leaf = inclusion_leaf(
+            &self.nullifier,
+            &self.commitment,
+            &self.signature,
+            &self.publisher,
+        );
+        MmrAccumulator::verify_inclusion(&root, &leaf, &self.proof)
+    }
+
+    /// The account-state transition this proves was accepted, as a
+    /// [`SigilRecord`] — the leaf preimage, for a caller that wants to chain it
+    /// (what the account-chain PCD will consume).
+    pub fn record(&self) -> SigilRecord {
+        SigilRecord {
+            nullifier: self.nullifier,
+            commitment: self.commitment,
+            signature: self.signature,
+            publisher: self.publisher,
+        }
     }
 }
 
@@ -325,8 +366,7 @@ mod tests {
     use secp256k1::SecretKey;
 
     use super::*;
-    use crate::claim::sigil::encode_bundle;
-    use crate::testing::sigil;
+    use crate::testing::{bundle, sigil};
 
     fn archive() -> Archive {
         Archive::new(
@@ -345,7 +385,7 @@ mod tests {
             crate::ledger::LedgerConfig::new(4),
         );
 
-        let block = |i: u128| encode_bundle(&[sigil(i)]);
+        let block = |i: u128| bundle(&[sigil(i)]);
         for i in 1..=3u128 {
             archive.ingest_block(i as u32, [block(i)]);
             full.ingest_block(i as u32, [block(i)]);
@@ -372,7 +412,7 @@ mod tests {
         assert!(archive.inclusion(sigil(1).nullifier()).is_none());
 
         // Accepted: the response self-verifies across a wire round-trip.
-        archive.ingest_block(1, [encode_bundle(&[sigil(1)])]);
+        archive.ingest_block(1, [bundle(&[sigil(1)])]);
         let response = archive.inclusion(sigil(1).nullifier()).unwrap();
         let wire = ArchiveInclusionResponse::from_bytes(&response.to_bytes()).unwrap();
         assert!(wire.verify(&validator, &sigil(1).nullifier()));
@@ -382,6 +422,37 @@ mod tests {
         assert!(!wire.verify(&other.public(), &sigil(1).nullifier()));
         // ...or as an answer for a nullifier other than the one it proves.
         assert!(!wire.verify(&validator, &sigil(2).nullifier()));
+    }
+
+    #[test]
+    fn inclusion_binds_the_sigil_not_just_the_nullifier() {
+        let mut archive = archive();
+        let validator = archive.validator_pubkey();
+        archive.ingest_block(1, [bundle(&[sigil(1)])]);
+
+        let response = archive.inclusion(sigil(1).nullifier()).unwrap();
+        assert!(response.verify(&validator, &sigil(1).nullifier()));
+        // The response opens the leaf the ledger actually appended.
+        assert_eq!(
+            response.record().inclusion_leaf(),
+            sigil(1).inclusion_leaf(&crate::testing::test_publisher().public())
+        );
+
+        // A server cannot pair the genuine nullifier + Merkle path with a
+        // different account-state commitment or signature: the leaf it
+        // recomputes no longer matches the one under the signed root.
+        let mut tampered = response.clone();
+        tampered.commitment = sigil(2).msg;
+        assert!(!tampered.verify(&validator, &sigil(1).nullifier()));
+
+        let mut tampered = response.clone();
+        tampered.signature = sigil(2).sig;
+        assert!(!tampered.verify(&validator, &sigil(1).nullifier()));
+
+        // The tampering survives a wire round-trip as a *failure*, not as a
+        // decode error — the binding is what rejects it, not the codec.
+        let wire = ArchiveInclusionResponse::from_bytes(&tampered.to_bytes()).unwrap();
+        assert!(!wire.verify(&validator, &sigil(1).nullifier()));
     }
 
     #[test]
@@ -395,7 +466,7 @@ mod tests {
         );
         let validator = archive.validator_pubkey();
         for i in 1..=20u128 {
-            archive.ingest_block(i as u32, [encode_bundle(&[sigil(i)])]);
+            archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
 
         // As of block 1 (19 blocks / many windows ago), a never-seen nullifier
@@ -421,7 +492,7 @@ mod tests {
         let mut archive = archive();
         let validator = archive.validator_pubkey();
         for i in 1..=10u128 {
-            archive.ingest_block(i as u32, [encode_bundle(&[sigil(i)])]);
+            archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
         // The very first sigil is still provable against the *current* root.
         let response = archive.inclusion(sigil(1).nullifier()).unwrap();

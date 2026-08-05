@@ -9,12 +9,13 @@
 
 use crate::{
     account::AccountState,
-    claim::sigil::{self, Sigil, Signature},
+    claim::sigil::{self, Sigil, Signature, encode_bundle},
     ledger::{
         BlockHeight, FullState, Ledger, SignedRoot, StateRoot, ValidatorKey,
         accumulator::{Accumulator, InclusionAccumulator, NonInclusionAccumulator},
         smt::key_of,
     },
+    publisher::PublisherKey,
     resource::id::PublicKey,
     state::{State, account::StateTransitionProof},
 };
@@ -44,11 +45,24 @@ impl AccountState {
 pub struct Validator {
     ledger: Ledger<FullState>,
     key: ValidatorKey,
+    /// In the permissioned iteration the validator *is* the publisher, so it
+    /// signs the single-sigil bundles it ingests — ingest verifies them like
+    /// any other, and the resulting sigils are attributed to this key.
+    publisher: PublisherKey,
 }
 
 impl Validator {
-    pub fn new(ledger: Ledger<FullState>, key: ValidatorKey) -> Self {
-        Self { ledger, key }
+    pub fn new(ledger: Ledger<FullState>, key: ValidatorKey, publisher: PublisherKey) -> Self {
+        Self {
+            ledger,
+            key,
+            publisher,
+        }
+    }
+
+    /// The publishing identity this validator attributes its sigils to.
+    pub fn publisher(&self) -> PublicKey {
+        self.publisher.public()
     }
 
     /// The underlying accumulator state machine.
@@ -92,9 +106,8 @@ impl State for Validator {
         assert!(ledger_validity_proof.verify());
         assert!(sigil.verify(signature));
         let height = self.ledger.last_height().map_or(0, |h| h + 1);
-        let outcome = self
-            .ledger
-            .ingest_block(height, [sigil::encode_bundle(&[*sigil])]);
+        let bundle = self.publisher.sign(vec![*sigil]);
+        let outcome = self.ledger.ingest_block(height, [encode_bundle(&bundle)]);
         // The ledger silently drops rejected sigils (double spend within the
         // window, etc.); refuse to attest a transition that did not happen —
         // otherwise a later prove_claim_inclusion would panic on the absent
@@ -106,18 +119,25 @@ impl State for Validator {
         self.attest()
     }
 
-    /// Prove the sigil's nullifier is included in the ledger's MMR.
+    /// Prove the sigil itself is included in the ledger's MMR — the leaf binds
+    /// the nullifier, the account-state commitment, the signature, and the
+    /// publisher, so this attests the whole transition and who submitted it
+    /// (see [`inclusion_leaf`](sigil::inclusion_leaf)).
     fn prove_claim_inclusion(&self, sigil: &Sigil) -> sigil::InclusionProof {
-        let nullifier = sigil.nullifier();
         let mmr = &self.ledger.state().mmr;
-        let leaf = (0..mmr.leaf_count())
-            .find(|index| mmr.retrieve(index) == Some(nullifier))
-            .expect("the sigil's nullifier is in the ledger");
+        let publisher = self.publisher.public();
+        let leaf = sigil.inclusion_leaf(&publisher);
+        let index = (0..mmr.leaf_count())
+            .find(|index| mmr.retrieve(index) == Some(leaf))
+            .expect("the sigil is in the ledger");
         let proof = mmr
-            .get_inclusion_proof(&leaf)
+            .get_inclusion_proof(&index)
             .expect("the leaf is retained");
         sigil::InclusionProof {
-            nullifier,
+            nullifier: sigil.nullifier(),
+            commitment: sigil.msg,
+            signature: sigil.sig,
+            publisher,
             proof,
             root: self.ledger.root(),
         }
@@ -163,6 +183,7 @@ mod tests {
         Validator::new(
             Ledger::new(LedgerConfig::new(8)),
             ValidatorKey::new(SecretKey::from_slice(&[7u8; 32]).unwrap()),
+            crate::testing::test_publisher(),
         )
     }
 
@@ -197,6 +218,36 @@ mod tests {
                 .prove_claim_uniqueness(&spent.pubkey, &spent.pubkey)
                 .verify()
         );
+    }
+
+    #[test]
+    fn inclusion_proof_binds_the_commitment_and_the_signature() {
+        let mut validator = validator();
+        let genesis = Validator::genesis(&(), &(), &validator);
+        let (spent, sig) = signed_sigil(1);
+        validator.update(&spent, &sig, &genesis);
+
+        let proof = validator.prove_claim_inclusion(&spent);
+        assert!(proof.verify());
+
+        // The MMR leaf commits to the whole sigil, so swapping in a *different*
+        // account-state commitment breaks the proof even though the nullifier
+        // and the Merkle path are untouched — an inclusion proof now attests
+        // which transition was accepted, not merely that a nullifier appeared.
+        let other = signed_sigil(2).0;
+        let mut tampered = proof.clone();
+        tampered.commitment = other.msg;
+        assert!(!tampered.verify());
+
+        // Same for the signature that authorised it...
+        let mut tampered = proof.clone();
+        tampered.signature = other.sig;
+        assert!(!tampered.verify());
+
+        // ...and for the nullifier itself.
+        let mut tampered = proof;
+        tampered.nullifier = other.nullifier();
+        assert!(!tampered.verify());
     }
 
     #[test]

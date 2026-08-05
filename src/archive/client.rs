@@ -100,8 +100,7 @@ mod tests {
 
     use super::*;
     use crate::archive::{Archive, server};
-    use crate::claim::sigil::encode_bundle;
-    use crate::testing::{sigil, spawn_router, validator_key};
+    use crate::testing::{bundle, sigil, spawn_router, validator_key};
 
     /// Spin up a real archive server on an ephemeral port and return its base
     /// URL and validator key.
@@ -109,7 +108,7 @@ mod tests {
         let validator = validator_key(3);
         let pubkey = validator.public();
         let mut archive = Archive::new(4, validator);
-        archive.ingest_block(1, [encode_bundle(&[sigil(1)])]);
+        archive.ingest_block(1, [bundle(&[sigil(1)])]);
 
         let base = spawn_router(server::router(Arc::new(Mutex::new(archive)))).await;
         (base, pubkey)
@@ -144,7 +143,7 @@ mod tests {
         let vpub = validator.public();
         let mut archive = Archive::new(2, validator);
         for i in 1..=10u128 {
-            archive.ingest_block(i as u32, [encode_bundle(&[sigil(i)])]);
+            archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
         let fresh = sigil(99).nullifier();
         let leaves = archive

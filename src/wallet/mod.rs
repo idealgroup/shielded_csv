@@ -239,8 +239,10 @@ impl Wallet {
         let nullified_key = self.ephemeral_privkey();
         self.index += 1;
         self.state.public_key = self.ephemeral_privkey().derive_pubkey();
-        // Sign the new account state's commitment with the nullified key.
-        let sigil = nullified_key.sign_account_state(&self.commitment());
+        // Sign the new account state's commitment with the nullified key,
+        // anchored to the wallet's current ledger anchor.
+        let sigil =
+            nullified_key.sign_account_state(&self.commitment(), self.state.ledger_state.digest());
         self.last_nullifier = Some(sigil.nullifier());
         let tx = Transaction::new(sigil, TxProof);
         Ok((coin, tx))
@@ -468,13 +470,12 @@ mod tests {
 
     #[test]
     fn anchor_advances_only_on_a_valid_consistency_proof() {
-        use crate::claim::sigil::encode_bundle;
         use crate::ledger::{FullState, Ledger, LedgerConfig, WindowQueries};
-        use crate::testing::sigil;
+        use crate::testing::{bundle, sigil};
 
         // A ledger produces the roots + consistency proofs a client chains on.
         let mut ledger = Ledger::<FullState>::new(LedgerConfig::new(4));
-        ledger.ingest_block(1, [encode_bundle(&[sigil(1)])]);
+        ledger.ingest_block(1, [bundle(&[sigil(1)])]);
         let root1 = ledger.root();
         let leaves1 = ledger.history_leaf_count();
 
@@ -485,8 +486,8 @@ mod tests {
         assert_eq!(w.anchor_history_leaves(), leaves1);
 
         // Ledger advances two blocks.
-        ledger.ingest_block(2, [encode_bundle(&[sigil(2)])]);
-        ledger.ingest_block(3, [encode_bundle(&[sigil(3)])]);
+        ledger.ingest_block(2, [bundle(&[sigil(2)])]);
+        ledger.ingest_block(3, [bundle(&[sigil(3)])]);
         let root3 = ledger.root();
         let leaves3 = ledger.history_leaf_count();
         let proof = ledger.history_consistency_proof(leaves1, leaves3).unwrap();

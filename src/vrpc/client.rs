@@ -131,8 +131,7 @@ impl VrpcClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::claim::sigil::encode_bundle;
-    use crate::testing::{sigil, spawn_router, validator_key};
+    use crate::testing::{bundle, sigil, spawn_router, validator_key};
     use crate::vrpc::server;
     use crate::vrpc::{Vrpc, VrpcConfig};
     use std::sync::Arc;
@@ -150,7 +149,7 @@ mod tests {
             },
             validator,
         );
-        vrpc.ingest_block(1, [encode_bundle(&[sigil(1)])]);
+        vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
 
         let base = spawn_router(server::router(Arc::new(Mutex::new(vrpc)))).await;
         (base, pubkey)
@@ -230,7 +229,7 @@ mod tests {
             validator,
         );
         for i in 1..=6u128 {
-            vrpc.ingest_block(i as u32, [encode_bundle(&[sigil(i)])]);
+            vrpc.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
         let fresh = sigil(99).nullifier();
         let leaves = vrpc.non_inclusion(fresh).history_leaves;
@@ -271,11 +270,11 @@ mod tests {
             },
             validator,
         );
-        vrpc.ingest_block(1, [encode_bundle(&[sigil(1)])]);
+        vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
         let root1 = vrpc.non_inclusion(sigil(99).nullifier());
         let (root_at_1, leaves_at_1) = (root1.signed_root.root, root1.history_leaves);
-        vrpc.ingest_block(2, [encode_bundle(&[sigil(2)])]);
-        vrpc.ingest_block(3, [encode_bundle(&[sigil(3)])]);
+        vrpc.ingest_block(2, [bundle(&[sigil(2)])]);
+        vrpc.ingest_block(3, [bundle(&[sigil(3)])]);
         let root3 = vrpc.non_inclusion(sigil(99).nullifier());
         let (root_at_3, leaves_at_3) = (root3.signed_root.root, root3.history_leaves);
 

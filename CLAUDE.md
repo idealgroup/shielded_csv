@@ -6,13 +6,31 @@ chain. Spec: https://hackmd.io/0m_lNUfnTju2dciJCg9ZUA and https://hackmd.io/H7BO
 
 ## What a client posts
 
-The only unit written to DA is a **sigil**: an **account-state transition**
+The unit written to DA is a **bundle**: `Bundle { publisher, sigils, sig }`
+(`claim::sigil`) — the sigils a publisher collected, annotated with its x-only
+identity and BIP340-signed over a fixed canonical preimage
+(`bundle_signing_message`, protocol format: `publisher ‖ count_le ‖ sigil…`, each
+sigil in its 160-byte `canonical_bytes` form including the anchor). Ingest verifies
+the signature under the key the bundle *names* and rejects the whole payload if it
+fails, exactly like an undecodable one. There is deliberately **no allowlist** —
+the DA layer is open, so consensus cannot stop foreign publications; what the
+signature buys is that every accepted sigil has a cryptographically attributable
+submitter, which is what the `(sigil, publisher)` leaf, fee attribution, and future
+preconfirmation accountability need. `BlockOutcome::publishers` reports the
+attribution per block; the sigil log records it per sigil. The DA format is
+versioned by the txid **marker prefix** (`marker = "5c02"` = bundle v2), so a v1
+scanner never sees v2 publications and vice versa.
+
+The payload inside a bundle is a **sigil**: an **account-state transition**
 (`src/claim/sigil/mod.rs`). It carries the **nullifier** of the state it spends —
 the old ephemeral x-only pubkey `P` — a **commitment to the new account
-state** `σ`, and a BIP340 Schnorr signature by `P` over that commitment. Publishing
-it atomically nullifies the old state (by exposing `P`) and commits to the next one;
-the publisher bundles sigils onto the DA layer and consensus tracks their nullifiers.
-A sigil's nullifier is therefore *always* an x-only pubkey.
+state** `σ`, an **anchor** (the signer's most recent `StateRoot::digest()`), and a
+BIP340 Schnorr signature by `P` over commitment + anchor. Publishing it atomically
+nullifies the old state (by exposing `P`) and commits to the next one; the publisher
+bundles sigils onto the DA layer and consensus tracks their nullifiers. A sigil's
+nullifier is therefore *always* an x-only pubkey. The anchor is carried and signed
+but **not yet checked** — it is there for a future cross-fork replay check, which
+needs fork handling the demo does not have (`prds/02-…`).
 
 **Coins are not posted to DA.** A coin is the value object that moves between
 accounts: `send` emits one, it is transmitted off-chain to the recipient as a
@@ -35,8 +53,18 @@ Maintained per DA block; the demo lives in `src/ledger`. Only **nullifier-bearin
 blocks advance the window. `StateRoot { inclusion, non_inclusion, smt_history }`
 (`ledger/mod.rs`) is what the validator signs.
 
-1. **Inclusion MMR** — insertion-order MMR of *every* valid nullifier, whole
-   history, append-only. Answers "was this ever accepted?" → **finality**.
+1. **Inclusion MMR** — insertion-order MMR of *every* valid sigil, whole history,
+   append-only. Answers "was this ever accepted?" → **finality**. The leaf is the
+   spec's `(sigil, publisher)` tuple: `H(nullifier ‖ cm(σ) ‖ sig ‖ publisher)` —
+   one flat, tagged `hash_bytes` (`claim::sigil::inclusion_leaf`) over fixed-width
+   components. An inclusion proof therefore attests *which transition* landed and
+   *who submitted it*, not just that a nullifier appeared — what the account-chain
+   PCD and fee attribution need. Full nodes also keep a **sigil log**
+   (`ledger/sigil_log.rs`, one 160-byte record per MMR leaf) holding the leaf
+   preimages, so `/inclusion` can hand back the commitment, signature, and
+   publisher a verifier recomputes the leaf from. It truncates with the MMR at the
+   crash-consistency checkpoint, and `Ledger::open` refuses a data directory
+   where the two counts disagree.
 2. **Non-inclusion SMT** — sorted, merklized set of the nullifiers in the last
    `window_blocks` (**B**). Answers "is this unspent right now?" → **uniqueness**
    within the window.
@@ -59,9 +87,14 @@ style. The ledger takes the most capable shape any enabled role needs:
 
 - **Publisher** (`src/publisher`) — accepts client transactions, enforces uniqueness,
   bundles sigils to DA, and commits scanned blocks into its ledger view. Rejects a
-  uniqueness proof whose SMT root isn't among the last B. It holds **no signing key** —
-  the `ValidatorKey` that signs roots for clients lives on the vRPC/archive; `node`
-  mints one key and shares it across the enabled serving services.
+  uniqueness proof whose SMT root isn't among the last B. It holds a `PublisherKey`
+  — its **protocol identity**, which signs the bundles it publishes — but **no
+  root-signing key**: the `ValidatorKey` that attests roots for clients lives on the
+  vRPC/archive, and `node` mints one of those and shares it across the enabled
+  serving services. Three distinct keys are in play: the DA *funding* key (`secret`,
+  signs the Bitcoin tx — pure plumbing), the publisher identity
+  (`[publisher] secret`), and the validator's root-signing key
+  (`validator_secret`).
 - **vRPC** (`src/vrpc`) — signs the state root and serves non-inclusion / inclusion /
   range / consistency proofs. `Vrpc` = `NonInclusionOnly` (window only); `FullVrpc` =
   `FullState`.
@@ -155,9 +188,10 @@ tracked together:
 - **No finalization / coin `time`.** `StateTransitionProof::finalise` doesn't move coins
   to a finalised set or set coin times; the spec's "time is set on account finalization"
   is unmodeled, so a coin's valid non-inclusion range can't be derived from its time.
-- **Inclusion MMR leaf is the bare nullifier**, not the spec's `(sigil, publisher)`
-  tuple — it drops publisher identity and the account-state commitment `H(sig, cm(σ))`
-  the PCD will need.
+- **No authenticated inclusion *ordinal*.** The leaf binds the sigil and its
+  publisher, but not *where in history* it landed, so a client cannot prove the
+  block ordinal of a past spend (see Lifetime uniqueness — this is what keeps the
+  range anchor a lower bound rather than the exact ordinal). Not PCD-blocked.
 - **Pruned nodes drop the inclusion MMR entirely** (`NonInclusionOnly` signs
   `inclusion: None`), but the spec has *every* full node/validator maintain the
   append-only MMR — only proof *service* is archival. Appending needs just the
@@ -167,6 +201,9 @@ tracked together:
   deferred (not PCD-blocked).
 - **Single advancing anchor** (see Lifetime uniqueness above): `latestLedgerAccumulator`
   only, no pinned `finalisedLedgerAccumulator`.
+
+- **The sigil `anchor` is signed but unchecked** — no fork handling exists to check it
+  against (`prds/02-sigil-anchor-fork-enforcement.md`).
 
 ## Conventions
 

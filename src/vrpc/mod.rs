@@ -266,9 +266,13 @@ where
 impl ArchiveApi for FullVrpc {
     fn inclusion(&self, nullifier: Digest) -> Option<ArchiveInclusionResponse> {
         let ledger = self.ledger.lock().unwrap();
+        let (record, proof) = ledger.prove_nullifier_inclusion(&nullifier)?;
         Some(ArchiveInclusionResponse {
             nullifier,
-            proof: ledger.prove_nullifier_inclusion(&nullifier)?,
+            commitment: record.commitment,
+            signature: record.signature,
+            publisher: record.publisher,
+            proof,
             signed_root: self.validator.sign(ledger.root()),
             history_leaves: ledger.history_leaf_count(),
             tip_height: ledger.last_height(),
@@ -575,8 +579,7 @@ impl InclusionResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::claim::sigil::encode_bundle;
-    use crate::testing::sigil;
+    use crate::testing::{bundle, sigil};
     use secp256k1::SecretKey;
 
     fn validator_key() -> ValidatorKey {
@@ -598,7 +601,7 @@ mod tests {
         let mut vrpc = vrpc(4, 8);
         let validator = vrpc.validator_pubkey();
 
-        vrpc.ingest_block(1, [encode_bundle(&[sigil(1)])]);
+        vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
 
         // An unseen nullifier proves non-inclusion, and the response
         // self-verifies against the validator's key across a wire round-trip.
@@ -625,7 +628,7 @@ mod tests {
         let mut vrpc = vrpc(2, 4);
         let validator = vrpc.validator_pubkey();
         for i in 1..=4u128 {
-            vrpc.ingest_block(i as u32, [encode_bundle(&[sigil(i)])]);
+            vrpc.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
 
         // Consensus-honest: sigil(1) has expired from the B=2 window, so its
@@ -656,7 +659,7 @@ mod tests {
         // beyond retention.
         assert!(vrpc.historical_non_inclusion(fresh, 99).is_none());
         for i in 5..=9u128 {
-            vrpc.ingest_block(i as u32, [encode_bundle(&[sigil(i)])]);
+            vrpc.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
         assert!(vrpc.historical_non_inclusion(fresh, 1).is_none());
     }
@@ -666,7 +669,7 @@ mod tests {
         let mut vrpc = vrpc(2, 100);
         let validator = vrpc.validator_pubkey();
         for i in 1..=6u128 {
-            vrpc.ingest_block(i as u32, [encode_bundle(&[sigil(i)])]);
+            vrpc.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
         let fresh = sigil(99).nullifier();
         let leaves = vrpc.non_inclusion(fresh).history_leaves; // 6
@@ -711,8 +714,8 @@ mod tests {
         );
         let mut archive = Archive::new(2, validator);
         for i in 1..=10u128 {
-            vrpc.ingest_block(i as u32, [encode_bundle(&[sigil(i)])]);
-            archive.ingest_block(i as u32, [encode_bundle(&[sigil(i)])]);
+            vrpc.ingest_block(i as u32, [bundle(&[sigil(i)])]);
+            archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
         let fresh = sigil(99).nullifier();
         let leaves = vrpc.non_inclusion(fresh).history_leaves; // 10
@@ -733,7 +736,7 @@ mod tests {
         assert!(vrpc.inclusion(sigil(1).nullifier()).is_none());
 
         // Spent: the response self-verifies across a wire round-trip...
-        vrpc.ingest_block(1, [encode_bundle(&[sigil(1)])]);
+        vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
         let response = vrpc.inclusion(sigil(1).nullifier()).unwrap();
         let wire = InclusionResponse::from_bytes(&response.to_bytes()).unwrap();
         assert!(wire.verify(&validator, &sigil(1).nullifier()));
@@ -743,8 +746,8 @@ mod tests {
         assert!(!wire.verify(&other.public(), &sigil(1).nullifier()));
 
         // Expired out of the window: membership is no longer provable.
-        vrpc.ingest_block(2, [encode_bundle(&[sigil(2)])]);
-        vrpc.ingest_block(3, [encode_bundle(&[sigil(3)])]);
+        vrpc.ingest_block(2, [bundle(&[sigil(2)])]);
+        vrpc.ingest_block(3, [bundle(&[sigil(3)])]);
         assert!(vrpc.inclusion(sigil(1).nullifier()).is_none());
     }
 
@@ -762,7 +765,7 @@ mod tests {
         let validator = vrpc.validator_pubkey();
         let nullifier = sigil(1).nullifier();
 
-        vrpc.ingest_block(1, [encode_bundle(&[sigil(1)])]);
+        vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
 
         // Window side (SMT): spent, so no non-inclusion, and membership holds.
         assert!(!vrpc.non_inclusion(nullifier).verify(&validator, &nullifier));
@@ -780,8 +783,8 @@ mod tests {
 
         // Two more blocks expire the spend from the B=2 window: the window
         // truthfully forgets it...
-        vrpc.ingest_block(2, [encode_bundle(&[sigil(2)])]);
-        vrpc.ingest_block(3, [encode_bundle(&[sigil(3)])]);
+        vrpc.ingest_block(2, [bundle(&[sigil(2)])]);
+        vrpc.ingest_block(3, [bundle(&[sigil(3)])]);
         assert!(vrpc.non_inclusion(nullifier).verify(&validator, &nullifier));
         assert!(vrpc.inclusion(nullifier).is_none());
         // ...while the SAME service still proves the full history.

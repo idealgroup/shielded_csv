@@ -41,7 +41,7 @@ use shielded_csv::ledger::{
     Cursor, FullState, Ledger, LedgerConfig, NonInclusionOnly, SharedLedger, ValidatorKey, share,
 };
 use shielded_csv::publisher::server as publisher_server;
-use shielded_csv::publisher::{Publisher, PublisherConfig, server::SharedPublisher};
+use shielded_csv::publisher::{Publisher, PublisherConfig, PublisherKey, server::SharedPublisher};
 use shielded_csv::vrpc::server as vrpc_server;
 use shielded_csv::vrpc::{FullVrpc, Vrpc, VrpcConfig};
 
@@ -97,6 +97,8 @@ struct PublisherSettings {
     bundle: usize,
     interval: u64,
     data_dir: Option<std::path::PathBuf>,
+    /// The identity this publisher signs its DA bundles with.
+    key: PublisherKey,
 }
 
 struct VrpcSettings {
@@ -124,6 +126,16 @@ async fn main() -> anyhow::Result<()> {
     };
     let validator_key = ValidatorKey::new(validator_secret);
 
+    // The publisher's protocol identity: what it signs bundles with, and what
+    // ingest attributes accepted sigils to. Separate from both the DA funding
+    // key (`secret`) and the root-signing `validator_secret`.
+    let publisher_secret = match file.publisher.secret.clone() {
+        Some(hex) => {
+            SecretKey::from_str(&hex).context("parsing [publisher] secret as a hex key")?
+        }
+        None => SecretKey::from_slice(&[0x22; 32]).expect("fixed demo key is valid"),
+    };
+
     let settings = Settings {
         da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
         window: opts.window.or(file.window).unwrap_or(8),
@@ -141,6 +153,7 @@ async fn main() -> anyhow::Result<()> {
                 bundle: file.publisher.bundle.unwrap_or(4),
                 interval: file.publisher.interval.unwrap_or(2),
                 data_dir: file.publisher.data_dir,
+                key: PublisherKey::new(publisher_secret),
             }),
         vrpc: file.vrpc.enable.unwrap_or(false).then(|| VrpcSettings {
             addr: file.vrpc.addr.unwrap_or_else(|| "127.0.0.1:8090".into()),
@@ -394,6 +407,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             Arc::new(Mutex::new(Publisher::with_ledger(
                 da,
                 publisher_config(p),
+                p.key.clone(),
                 ledger.clone(),
             )))
         });
@@ -425,6 +439,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             Arc::new(Mutex::new(Publisher::with_ledger(
                 da,
                 publisher_config(p),
+                p.key.clone(),
                 ledger.clone(),
             )))
         });
@@ -551,16 +566,19 @@ where
         loop {
             tokio::time::sleep(Duration::from_secs(interval)).await;
             loop {
-                let sigils = {
+                let next = {
                     let mut publisher = publisher.lock().await;
                     publisher.next_bundle()
                 };
-                let Some(sigils) = sigils else { break };
-                let bundle = shielded_csv::claim::sigil::encode_bundle(&sigils);
-                match da.publish(&bundle).await {
-                    Ok(_) => println!("flushed 1 bundle to the DA layer"),
+                let Some(bundle) = next else { break };
+                let payload = shielded_csv::claim::sigil::encode_bundle(&bundle);
+                match da.publish(&payload).await {
+                    Ok(_) => println!(
+                        "flushed 1 bundle ({} sigils) to the DA layer",
+                        bundle.sigils.len()
+                    ),
                     Err(e) => {
-                        publisher.lock().await.requeue(sigils);
+                        publisher.lock().await.requeue(bundle.sigils);
                         eprintln!("flush error: {e:?}");
                         break;
                     }
