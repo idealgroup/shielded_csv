@@ -20,7 +20,9 @@
 //! - the **genesis ephemeral key** `H(seed ‖ ledgerAccumulator)`
 //!   ([`IDSeed::genesis_privkey`]), which nullifies the first transition.
 //!
-//! Because the ID's accumulator is a creation *lower bound* rather than a
+//! The ID's accumulator is the **inclusion MMR root** at creation — the one
+//! append-only, consistency-provable commitment every node shape signs (see
+//! [`Wallet::generate_at`]). Because it is a creation *lower bound* rather than a
 //! freshness requirement, `generate` never needs connectivity: it takes the best
 //! root the device knows ([`Wallet::generate_at`]) or falls back to the empty
 //! one ([`Wallet::generate`]). A stale or empty root is sound — it only lengthens
@@ -40,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use crate::account::{AccountState, BalanceError};
 use crate::claim::coin::Coin;
 use crate::claim::sigil::AccountStateCommitment;
-use crate::hash::Digest;
+use crate::hash::{Digest, ZERO_DIGEST};
 use crate::ledger::StateRoot;
 use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
 use crate::resource::id::{Address, IDSeed, PrivateKey};
@@ -61,8 +63,9 @@ pub struct Wallet {
     /// per-index address blinds, which derive from the seed.
     state_blind: u128,
     /// The ledger accumulator the account's ID is bound to — the `com(ledger)`
-    /// half of the spec's `id`. Fixed at `generate`, never changed: both the
-    /// identity and the genesis key derive from it.
+    /// half of the spec's `id`: the **inclusion MMR root** at creation (the
+    /// empty-MMR [`ZERO_DIGEST`] for a cold wallet). Fixed at `generate`,
+    /// never changed: both the identity and the genesis key derive from it.
     id_accumulator: Digest,
     /// The nullifier of the last published transition, if any — what a
     /// `confirm` checks landed on the ledger.
@@ -128,13 +131,28 @@ impl Wallet {
     }
 
     /// A **warm** wallet: as [`Self::generate`], but with its ID bound to
-    /// `root` (at `root_leaves` SMT-history leaves) — the best accumulator the
-    /// device knows, cached from a prior sync or fetched now.
+    /// `root`'s **inclusion MMR root** (at `root_leaves` SMT-history leaves) —
+    /// the best accumulator the device knows, cached from a prior sync or
+    /// fetched now.
+    ///
+    /// The ID binds the inclusion root specifically, not the whole
+    /// [`StateRoot`] digest: the MMR is append-only, so "this accumulator is
+    /// in the history of the current one" stays provable forever by a
+    /// consistency proof against any later signed root, with no archival
+    /// replay — the check the spec's *Update Global Accumulator* transition
+    /// needs, and one a flat three-root digest cannot support. Every node
+    /// shape signs it (the pruned shape via its peaks-only MMR).
     ///
     /// Any real root is sound; a stale one only lengthens the genesis range.
-    /// Nothing here needs connectivity — the caller resolves where `root` came
-    /// from.
+    /// A root *without* an inclusion commitment degrades to the cold binding
+    /// (empty accumulator, anchor `0`) rather than pinning an anchor the bound
+    /// accumulator could not back. Nothing here needs connectivity — the
+    /// caller resolves where `root` came from.
     pub fn generate_at(rng: &mut StdRng, root: StateRoot, root_leaves: u64) -> Self {
+        let (id_accumulator, key_anchor_leaves) = match root.inclusion {
+            Some(mmr_root) => (mmr_root, root_leaves),
+            None => (ZERO_DIGEST, 0),
+        };
         Self::build(Persisted {
             seed: rng.random(),
             index: 0,
@@ -145,8 +163,8 @@ impl Wallet {
             ledger_state: StateRoot::empty(),
             last_nullifier: None,
             anchor_history_leaves: 0,
-            id_accumulator: root.digest(),
-            key_anchor_leaves: root_leaves,
+            id_accumulator,
+            key_anchor_leaves,
             addresses_issued: 1,
         })
     }
@@ -560,7 +578,7 @@ mod tests {
             ledger_state: StateRoot::empty(),
             last_nullifier: None,
             anchor_history_leaves: 0,
-            id_accumulator: StateRoot::empty().digest(),
+            id_accumulator: ZERO_DIGEST,
             key_anchor_leaves: 0,
             addresses_issued: 1,
         })
@@ -650,7 +668,7 @@ mod tests {
 
     fn root(byte: u8) -> StateRoot {
         StateRoot {
-            inclusion: None,
+            inclusion: Some([byte; 32]),
             non_inclusion: Some([byte; 32]),
             smt_history: Some([byte; 32]),
         }
@@ -682,7 +700,10 @@ mod tests {
         // Same seed, different accumulator → a different account entirely:
         // different identity, different addresses, different genesis nullifier.
         // That is the ambiguity the spec's ID section exists to remove.
-        let (a, b) = (build_at(root(1).digest()), build_at(root(2).digest()));
+        let (a, b) = (
+            build_at(root(1).inclusion.unwrap()),
+            build_at(root(2).inclusion.unwrap()),
+        );
         assert_ne!(a.identity(), b.identity());
         assert_ne!(a.address(), b.address());
         assert_ne!(a.next_nullifier(), b.next_nullifier());
@@ -771,16 +792,27 @@ mod tests {
     fn cold_and_warm_generate_both_bind_an_id() {
         let mut rng: StdRng = rand::make_rng();
 
-        // Cold: no root at all. Still a usable account with issuable addresses.
+        // Cold: no root at all. Still a usable account with issuable addresses;
+        // the bound accumulator is the empty inclusion MMR's root.
         let cold = Wallet::generate(&mut rng);
-        assert_eq!(cold.id_accumulator(), StateRoot::empty().digest());
+        assert_eq!(cold.id_accumulator(), ZERO_DIGEST);
         assert_eq!(cold.key_anchor_leaves(), 0);
         assert_ne!(cold.address(), cold.address_at(1));
 
-        // Warm: bound to a real root at a real leaf count.
+        // Warm: bound to a real root's inclusion MMR root, at a real leaf count.
         let warm = Wallet::generate_at(&mut rng, root(4), 7);
-        assert_eq!(warm.id_accumulator(), root(4).digest());
+        assert_eq!(warm.id_accumulator(), root(4).inclusion.unwrap());
         assert_eq!(warm.key_anchor_leaves(), 7);
+
+        // A root with no inclusion commitment cannot back an anchor, so it
+        // degrades to the cold binding rather than pinning `root_leaves`.
+        let no_inclusion = StateRoot {
+            inclusion: None,
+            ..root(4)
+        };
+        let degraded = Wallet::generate_at(&mut rng, no_inclusion, 7);
+        assert_eq!(degraded.id_accumulator(), ZERO_DIGEST);
+        assert_eq!(degraded.key_anchor_leaves(), 0);
 
         // Different accumulators mean different accounts, even here.
         assert_ne!(cold.identity(), warm.identity());

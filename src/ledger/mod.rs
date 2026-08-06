@@ -6,9 +6,10 @@
 //! compile errors, mirroring the capability split of the accumulator traits:
 //!
 //! - [`NonInclusionOnly`]: SMT over the nullifiers of the last
-//!   [`LedgerConfig::window_blocks`] nullifier-bearing DA blocks (plus the
-//!   SMT-history MMR); serves non-inclusion proofs and enforces uniqueness
-//!   (the pruned / vRPC shape).
+//!   [`LedgerConfig::window_blocks`] nullifier-bearing DA blocks, the
+//!   SMT-history MMR, and a **peaks-only** inclusion MMR ([`PeakMmr`] — the
+//!   root without the nodes); serves non-inclusion proofs and enforces
+//!   uniqueness (the pruned / vRPC shape).
 //! - [`FullState`]: the SMT window *and* the full-history inclusion MMR — a
 //!   full node / validator, and (with unbounded retention) an archive.
 //!
@@ -49,7 +50,7 @@ use crate::hash::Digest;
 use crate::ledger::accumulator::{
     Accumulator, InclusionAccumulator, NonInclusionAccumulator, RemovableAccumulator,
 };
-use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof, MmrInclusionProof};
+use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof, MmrInclusionProof, PeakMmr};
 use crate::ledger::sigil_log::{SigilLog, SigilRecord};
 use crate::ledger::smt::{
     CompiledInclusionProof, CompiledNonInclusionProof, SmtAccumulator, SmtNonInclusionProof, key_of,
@@ -325,6 +326,19 @@ pub trait LedgerState: Default {
     fn window_smt(&self) -> Option<&SmtAccumulator> {
         None
     }
+
+    /// The peaks-only inclusion MMR, for states that keep the inclusion root
+    /// without its nodes. Checkpointed in the sidecar — atomically with the
+    /// scan cursor, so a crash can never leave peaks ahead of (or behind) the
+    /// blocks the cursor says were ingested. `None` for states whose full MMR
+    /// persists itself ([`FullState`]).
+    fn inclusion_peaks(&self) -> Option<&PeakMmr> {
+        None
+    }
+
+    /// Restore the peaks-only inclusion MMR from a sidecar checkpoint (a
+    /// no-op for states without one).
+    fn restore_inclusion_peaks(&mut self, _peaks: PeakMmr) {}
 }
 
 /// The SMT-history MMR leaf item for (`height`, `smt_root`): the height is
@@ -340,17 +354,30 @@ pub fn history_leaf(height: u32, smt_root: &Digest) -> Digest {
 /// Subdirectory holding the SMT-history MMR's files.
 const HISTORY_DIR: &str = "smt_history";
 
-/// SMT over the nullifiers of the last `B` nullifier-bearing blocks, plus
-/// the MMR of historical per-block SMT roots.
+/// SMT over the nullifiers of the last `B` nullifier-bearing blocks, the MMR
+/// of historical per-block SMT roots, and the **peaks** of the full-history
+/// inclusion MMR.
+///
+/// The peaks are what make this shape's signed root commit to all three
+/// accumulators, like a full node's: appending needs only the O(log n) peak
+/// digests, so a pruned node can maintain the inclusion *root* — the spec has
+/// every full node do so — while inclusion proof *service* stays with
+/// [`FullState`] / the archive (proofs need the discarded nodes).
 #[derive(Default)]
 pub struct NonInclusionOnly {
     pub smt: SmtAccumulator,
     pub history: MmrAccumulator,
+    pub inclusion_peaks: PeakMmr,
 }
 
 impl LedgerState for NonInclusionOnly {
     fn apply(&mut self, nullifiers: &[Digest]) {
         self.smt.batch_append(nullifiers.iter().copied());
+    }
+
+    fn apply_inclusion(&mut self, sigils: &[SigilRecord]) {
+        self.inclusion_peaks
+            .batch_append(sigils.iter().map(SigilRecord::inclusion_leaf));
     }
 
     fn expire(&mut self, nullifiers: &[Digest]) {
@@ -365,7 +392,7 @@ impl LedgerState for NonInclusionOnly {
 
     fn root(&self) -> StateRoot {
         StateRoot {
-            inclusion: None,
+            inclusion: Some(self.inclusion_peaks.get_root()),
             non_inclusion: Some(self.smt.get_root()),
             smt_history: Some(self.history.get_root()),
         }
@@ -373,10 +400,14 @@ impl LedgerState for NonInclusionOnly {
 
     fn open(dir: &Path) -> io::Result<Self> {
         // The SMT is bounded (last B blocks) and reconstructed from the window,
-        // so a pruned node keeps it in RAM; the root history persists.
+        // so a pruned node keeps it in RAM; the root history persists. The
+        // inclusion peaks are restored from the sidecar checkpoint (see
+        // [`LedgerState::restore_inclusion_peaks`]) — they cannot be rebuilt
+        // from the window, which reaches only `retention_blocks` back.
         Ok(Self {
             smt: SmtAccumulator::new(),
             history: MmrAccumulator::open(&dir.join(HISTORY_DIR))?,
+            inclusion_peaks: PeakMmr::new(),
         })
     }
 
@@ -405,6 +436,14 @@ impl LedgerState for NonInclusionOnly {
 
     fn window_smt(&self) -> Option<&SmtAccumulator> {
         Some(&self.smt)
+    }
+
+    fn inclusion_peaks(&self) -> Option<&PeakMmr> {
+        Some(&self.inclusion_peaks)
+    }
+
+    fn restore_inclusion_peaks(&mut self, peaks: PeakMmr) {
+        self.inclusion_peaks = peaks;
     }
 }
 
@@ -566,6 +605,12 @@ struct Sidecar {
     /// diverges from consensus, so [`Ledger::open`] rejects a mismatch.
     /// `None` only in a freshly defaulted (never saved) sidecar.
     window_blocks: Option<u32>,
+    /// The peaks-only inclusion MMR of a pruned state, or `None` for states
+    /// with a self-persisting full MMR. Living in the sidecar keeps it atomic
+    /// with the cursor: a crash between an append and a checkpoint reopens at
+    /// the old peaks *and* the old cursor, so re-ingesting the block cannot
+    /// double-append.
+    inclusion_peaks: Option<PeakMmr>,
 }
 
 impl Sidecar {
@@ -662,7 +707,7 @@ impl<S: LedgerState> Ledger<S> {
             config.retention_blocks >= config.window_blocks,
             "retention must cover at least the consensus window"
         );
-        let sidecar = Sidecar::load(&dir)?;
+        let mut sidecar = Sidecar::load(&dir)?;
         if let Some(saved) = sidecar.window_blocks
             && saved != config.window_blocks
         {
@@ -689,6 +734,11 @@ impl<S: LedgerState> Ledger<S> {
         state.truncate_mmr(mmr_leaves, mmr_nodes);
         let (history_leaves, history_nodes) = sidecar.history_counts.unwrap_or((0, 0));
         state.truncate_history(history_leaves, history_nodes);
+        // A pruned state's inclusion peaks come straight from the checkpoint
+        // (nothing to truncate — the sidecar is atomic with the cursor).
+        if let Some(peaks) = sidecar.inclusion_peaks.take() {
+            state.restore_inclusion_peaks(peaks);
+        }
         // Only the last `window_blocks` retained entries are live in the SMT;
         // older retained entries are history for rebuilding past windows.
         let expired_prefix = sidecar
@@ -785,6 +835,7 @@ impl<S: LedgerState> Ledger<S> {
             mmr_counts: self.state.mmr_counts(),
             history_counts: self.state.history_counts(),
             window_blocks: Some(self.config.window_blocks),
+            inclusion_peaks: self.state.inclusion_peaks().cloned(),
         }
         .save(dir)
     }
@@ -2043,6 +2094,54 @@ mod tests {
             &record.inclusion_leaf(),
             &proof
         ));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every node shape signs the *same* root over the same history: the
+    /// pruned shape's peaks-only inclusion MMR must reproduce the full MMR's
+    /// root exactly, or a wallet's ID / anchor would depend on which node
+    /// shape it happened to ask.
+    #[test]
+    fn pruned_and_full_shapes_sign_identical_roots() {
+        let mut pruned = Ledger::<NonInclusionOnly>::new(LedgerConfig::new(2));
+        let mut full = full_state_node(2);
+        // Enough blocks to slide the window (B = 2), so expiry is covered too.
+        for (height, indices) in [(1, vec![1, 2]), (2, vec![3]), (4, vec![4, 5]), (7, vec![6])] {
+            let payload = block(&indices);
+            let pruned_root = pruned.ingest_block(height, [payload.clone()]).root;
+            let full_root = full.ingest_block(height, [payload]).root;
+            assert_eq!(pruned_root, full_root);
+            assert!(pruned_root.inclusion.is_some());
+        }
+        assert_eq!(pruned.root().digest(), full.root().digest());
+    }
+
+    /// A disk-backed pruned node's inclusion peaks are checkpointed with the
+    /// cursor: a reopen resumes with the same signed root and keeps matching
+    /// the full shape as further blocks land.
+    #[test]
+    fn pruned_disk_node_restores_inclusion_peaks_on_reopen() {
+        let dir = std::env::temp_dir().join("scsv_pruned_peaks_persist_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = LedgerConfig::new(4);
+
+        let mut full = full_state_node(4);
+        let root = {
+            let mut node = Ledger::<NonInclusionOnly>::open(config, dir.clone()).unwrap();
+            node.commit_block(1, [1u8; 32], [block(&[1, 2])]).unwrap();
+            node.commit_block(2, [2u8; 32], [block(&[3])]).unwrap();
+            node.root()
+        };
+        full.ingest_block(1, [block(&[1, 2])]);
+        full.ingest_block(2, [block(&[3])]);
+        assert_eq!(root, full.root());
+
+        let mut node = Ledger::<NonInclusionOnly>::open(config, dir.clone()).unwrap();
+        assert_eq!(node.root(), root);
+        node.commit_block(3, [3u8; 32], [block(&[4])]).unwrap();
+        full.ingest_block(3, [block(&[4])]);
+        assert_eq!(node.root(), full.root());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -362,12 +362,107 @@ impl MmrAccumulator {
     }
 }
 
+/// The inclusion MMR reduced to its **peaks**: the O(log n) state that is
+/// sufficient to keep appending and to produce the same root as a full
+/// [`MmrAccumulator`], without storing any interior node or leaf.
+///
+/// This is what lets a *pruned* node (the vRPC shape) maintain the spec's
+/// "every full node maintains the append-only MMR" without archival storage:
+/// its signed [`StateRoot`](super::StateRoot) then commits to the inclusion
+/// accumulator like everyone else's, and only proof *service* stays archival.
+/// It deliberately cannot produce inclusion or consistency proofs — those need
+/// the discarded nodes — so it implements neither accumulator trait.
+///
+/// Append is the binary-counter carry: a new leaf is a height-0 peak, and
+/// equal-height neighbours merge until heights are strictly decreasing —
+/// exactly the peaks the full MMR would have, so the bagged root matches
+/// (asserted leaf-for-leaf in the tests). Bagging follows the wrapped
+/// library's order: fold the peaks right to left, merged peak as the *left*
+/// operand.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeakMmr {
+    /// Peak digests, leftmost (highest) first, strictly decreasing height.
+    /// The heights themselves are implicit in `leaf_count`'s binary digits.
+    peaks: Vec<Digest>,
+    leaf_count: u64,
+}
+
+impl PeakMmr {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of leaves appended so far.
+    pub fn leaf_count(&self) -> u64 {
+        self.leaf_count
+    }
+
+    /// Append one item (the leaf node is `hash_bytes(item)`, as in
+    /// [`MmrAccumulator`]'s `append`).
+    pub fn append(&mut self, item: Digest) {
+        let mut node = hash_bytes(&item);
+        // One merge per trailing 1-bit of the leaf count: each is an existing
+        // peak of the same height as the subtree grown so far.
+        let mut count = self.leaf_count;
+        while count & 1 == 1 {
+            let left = self.peaks.pop().expect("a trailing 1-bit implies a peak");
+            node = hash_pair(&left, &node);
+            count >>= 1;
+        }
+        self.peaks.push(node);
+        self.leaf_count += 1;
+    }
+
+    pub fn batch_append<I: IntoIterator<Item = Digest>>(&mut self, items: I) {
+        for item in items {
+            self.append(item);
+        }
+    }
+
+    /// The bagged root; [`ZERO_DIGEST`] when empty. Equals
+    /// [`MmrAccumulator::get_root`] over the same appends.
+    pub fn get_root(&self) -> Digest {
+        let mut peaks = self.peaks.iter().rev();
+        let Some(&rightmost) = peaks.next() else {
+            return ZERO_DIGEST;
+        };
+        peaks.fold(rightmost, |bagged, left| hash_pair(&bagged, left))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn item(i: u8) -> Digest {
         hash_bytes(&[i])
+    }
+
+    #[test]
+    fn peaks_only_mmr_matches_the_full_mmr_root_at_every_size() {
+        let mut full = MmrAccumulator::new();
+        let mut peaks = PeakMmr::new();
+        assert_eq!(peaks.get_root(), full.get_root());
+        // Every size up to a few complete-tree boundaries (128 = 2^7), so
+        // single-peak, two-peak, and maximal-peak-count shapes are all hit.
+        for i in 0..=130u8 {
+            full.append(item(i));
+            peaks.append(item(i));
+            assert_eq!(peaks.leaf_count(), full.leaf_count());
+            assert_eq!(
+                peaks.get_root(),
+                full.get_root(),
+                "roots diverged at {} leaves",
+                i as u64 + 1
+            );
+        }
+
+        // The peaks state survives a serde round-trip (the sidecar path).
+        let bytes = bincode::serde::encode_to_vec(&peaks, bincode::config::standard()).unwrap();
+        let (reloaded, _): (PeakMmr, _) =
+            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(reloaded, peaks);
+        assert_eq!(reloaded.get_root(), full.get_root());
     }
 
     #[test]

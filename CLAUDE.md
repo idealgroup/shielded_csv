@@ -156,6 +156,21 @@ preimages derive from it, domain-separated by a leading tag byte and all
 The tags matter: identity and genesis key hash the *same two inputs*, and nothing
 else keeps the digest and the key scalar apart.
 
+**The `accumulator` in those preimages is the inclusion MMR root** (the empty
+MMR's all-zero root for a cold account) — not the window SMT root, the SMT-history
+root, or the flat `StateRoot::digest()` over all three. The bound value has to
+keep its meaning forever, and the inclusion MMR is the one accumulator that can:
+it is append-only, so "the bound root is an ancestor of the current one" stays
+provable by an MMR consistency proof against any later signed root (the spec's
+*Update Global Accumulator* check — a flat three-root digest has no such
+ancestry relation), it is the ledger's own content commitment rather than a
+derived index, and **every node shape signs it**: the pruned/vRPC shape
+maintains a peaks-only inclusion MMR (`PeakMmr`, O(log n) digests, checkpointed
+in the sidecar atomically with the scan cursor), so `NonInclusionOnly` and
+`FullState` produce identical `StateRoot`s over the same history. A root
+without an inclusion commitment degrades `generate_at` to the cold binding
+rather than pinning an anchor its accumulator could not back.
+
 **Addresses commit to the ID, not to a key** — the spec's "commitment to an
 account ID, blinded for recipient privacy". Varying `i` gives **diversified
 addresses**: many valid at once, mutually unlinkable, so a payer holding one cannot
@@ -252,13 +267,10 @@ tracked together:
   publisher, but not *where in history* it landed, so a client cannot prove the
   block ordinal of a past spend (see Lifetime uniqueness — this is what keeps the
   range anchor a lower bound rather than the exact ordinal). Not PCD-blocked.
-- **Pruned nodes drop the inclusion MMR entirely** (`NonInclusionOnly` signs
-  `inclusion: None`), but the spec has *every* full node/validator maintain the
-  append-only MMR — only proof *service* is archival. Appending needs just the
-  peaks (O(log n) digests), so the fix is a peaks-only `MmrAccumulator` mode for
-  the pruned shape: every signed root then commits to all three accumulators,
-  while `/inclusion` proof serving stays on `FullState`/archive. Deliberately
-  deferred (not PCD-blocked).
+- ~~Pruned nodes drop the inclusion MMR entirely~~ **Resolved**: `NonInclusionOnly`
+  now maintains a peaks-only inclusion MMR (`PeakMmr` in `ledger/mmr.rs`), so every
+  signed root commits to all three accumulators and all node shapes sign identical
+  roots; `/inclusion` proof *service* stays on `FullState`/archive, per spec.
 - **Single advancing anchor** (see Lifetime uniqueness above): `latestLedgerAccumulator`
   only, no pinned `finalisedLedgerAccumulator`.
 

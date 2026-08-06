@@ -418,7 +418,9 @@ mod tests {
         let payloads = publisher.da.published.lock().unwrap().clone();
         let outcome = publisher.ingest_block(1, payloads);
         assert_eq!((outcome.accepted, outcome.rejected), (5, 0));
-        assert!(outcome.root.inclusion.is_none());
+        // The pruned shape commits all three accumulators — the inclusion root
+        // comes from its peaks-only MMR.
+        assert!(outcome.root.inclusion.is_some());
         assert!(outcome.root.non_inclusion.is_some());
         assert!(outcome.root.smt_history.is_some());
 
