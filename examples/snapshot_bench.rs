@@ -4,12 +4,12 @@
 
 use std::time::Instant;
 
+use shielded_csv::hash::hash_bytes;
 use shielded_csv::ledger::accumulator::{Accumulator, NonInclusionAccumulator};
 use shielded_csv::ledger::smt::{SmtAccumulator, key_of};
-use shielded_csv::poseidon::hash_bytes;
 
 fn main() {
-    // Raw Poseidon throughput, the primitive everything else is built from.
+    // Raw hash throughput, the primitive everything else is built from.
     let n_hashes = 10_000u64;
     let start = Instant::now();
     let mut acc = [0u8; 32];
@@ -17,7 +17,7 @@ fn main() {
         acc = hash_bytes(&i.to_le_bytes());
     }
     let per_hash = start.elapsed() / n_hashes as u32;
-    println!("poseidon hash_bytes: {per_hash:?}/hash ({acc:02x?}...)\n");
+    println!("hash_bytes: {per_hash:?}/hash ({acc:02x?}...)\n");
 
     for &n in &[100usize, 1_000, 10_000, 100_000] {
         let items: Vec<[u8; 32]> = (0..n as u64)

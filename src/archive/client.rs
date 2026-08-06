@@ -6,8 +6,8 @@
 //! validator's public key — see [`ArchiveInclusionResponse::verify`].
 
 use crate::archive::ArchiveInclusionResponse;
+use crate::hash::Digest;
 use crate::ledger::SignedRoot;
-use crate::poseidon::Digest;
 use crate::rpc::{ClientError, HttpClient};
 use crate::vrpc::{
     HistoricalNonInclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse,

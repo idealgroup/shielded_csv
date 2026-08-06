@@ -43,6 +43,7 @@ use secp256k1::{Keypair, Message, SECP256K1, SecretKey, XOnlyPublicKey, schnorr}
 use serde::{Deserialize, Serialize};
 
 use crate::claim::sigil::{Sigil, decode_bundle};
+use crate::hash::Digest;
 use crate::ledger::accumulator::{
     Accumulator, InclusionAccumulator, NonInclusionAccumulator, RemovableAccumulator,
 };
@@ -50,7 +51,6 @@ use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof, MmrInclusionProof}
 use crate::ledger::smt::{
     CompiledInclusionProof, CompiledNonInclusionProof, SmtAccumulator, SmtNonInclusionProof, key_of,
 };
-use crate::poseidon::Digest;
 
 #[derive(Debug, Clone, Copy)]
 pub struct LedgerConfig {
@@ -165,9 +165,9 @@ impl StateRoot {
     }
 
     /// The BIP340 message a validator signs to attest this root: a 32-byte
-    /// Poseidon digest over [`Self::commitment_bytes`].
+    /// digest over [`Self::commitment_bytes`].
     pub fn signing_message(&self) -> Message {
-        Message::from_digest(crate::poseidon::hash_bytes(&self.commitment_bytes()))
+        Message::from_digest(crate::hash::hash_bytes(&self.commitment_bytes()))
     }
 }
 
@@ -301,7 +301,7 @@ pub fn history_leaf(height: u32, smt_root: &Digest) -> Digest {
     let mut preimage = [0u8; 36];
     preimage[..4].copy_from_slice(&height.to_le_bytes());
     preimage[4..].copy_from_slice(smt_root);
-    crate::poseidon::hash_bytes(&preimage)
+    crate::hash::hash_bytes(&preimage)
 }
 
 /// Subdirectory holding the SMT-history MMR's files.
@@ -994,7 +994,7 @@ const SNAPSHOTS_DIR: &str = "snapshots";
 /// [`prove_range`]). Saved at commit time, when the live SMT *is* the newest
 /// snapshot — persisting costs serialization only, no hashing — and loaded on
 /// a RAM-cache miss, which beats an O(B) rebuild by orders of magnitude (each
-/// SMT insert is dozens of software Poseidon hashes; a reload hashes nothing).
+/// SMT insert is dozens of hashes; a reload hashes nothing).
 ///
 /// Files are immutable once written: a snapshot's content is a pure function
 /// of its ordinal on the deterministic consensus history, so a re-ingest after

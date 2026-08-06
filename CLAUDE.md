@@ -8,7 +8,7 @@ chain. Spec: https://hackmd.io/0m_lNUfnTju2dciJCg9ZUA and https://hackmd.io/H7BO
 
 The only unit written to DA is a **sigil**: an **account-state transition**
 (`src/claim/sigil/mod.rs`). It carries the **nullifier** of the state it spends —
-the old ephemeral x-only pubkey `P` — a Poseidon **commitment to the new account
+the old ephemeral x-only pubkey `P` — a **commitment to the new account
 state** `σ`, and a BIP340 Schnorr signature by `P` over that commitment. Publishing
 it atomically nullifies the old state (by exposing `P`) and commits to the next one;
 the publisher bundles sigils onto the DA layer and consensus tracks their nullifiers.
@@ -87,7 +87,7 @@ sender's spend — sourced vRPC within B', archive beyond. Wallet: `src/wallet`,
 
 ## What is real vs. stubbed
 
-The demo implements the three accumulators, real Poseidon/SMT/MMR proofs, crash-
+The demo implements the three accumulators, real SHA-256/SMT/MMR proofs, crash-
 consistent persistence, and the live annex DA path. **Stubbed:** the client-side PCD
 circuits (`TxProof` / `StateTransitionProof` are no-ops) — everything is modeled "as
 if the PCD would exist," so the data flows carry the right witnesses and only the
@@ -118,8 +118,9 @@ loads authenticated against the SMT-history MMR), and last an O(B) deque rebuild
 The disk store is **archive-only** (`LedgerConfig::persist_snapshots`, set by
 `unbounded_retention`, operator-tunable via `[archive] persist_snapshots` for
 disk-constrained archives) — it grows without bound, so a vRPC persists nothing
-and stays B′-bounded. Rebuilds are ~2 ms/nullifier (software Poseidon), reloads
-effectively free.
+and stays B′-bounded. Rebuilds are ~0.2 ms/nullifier (measured via
+`examples/snapshot_bench.rs`; the SMT library, not the hash, dominates that),
+reloads effectively free.
 
 **Built (interim, no PCD):** `RangeNonInclusion { anchor_leaves, tip_leaves, tiles:
 Vec<HistoricalNonInclusion> }` in `ledger/mod.rs` — the unbounded `Vec` of window
@@ -169,10 +170,17 @@ tracked together:
 
 ## Conventions
 
-- **Hashing is Poseidon (BN254, via `light-poseidon`) everywhere** — `src/poseidon.rs`
-  (`hash_bytes` / `hash_pair`). There is no sha256 in the crate: every commitment,
-  coin id, address, accumulator node, and BIP340 signing message is Poseidon. The only
-  hashing that isn't ours is Bitcoin's own (txids in the DA layer, from the `bitcoin`
-  crate).
+- **Hashing is SHA-256 everywhere** — `src/hash.rs` (`hash_bytes` / `hash_pair`),
+  over `bitcoin::hashes`, so no hashing dependency beyond the one the DA layer
+  already pulls in. Every commitment, coin id, address, accumulator node, and
+  BIP340 signing message goes through those two functions, which are **domain
+  separated by a leading tag byte**: `hash_bytes` is `SHA256(0x00 ‖ len_le ‖ data)`
+  and `hash_pair` is `SHA256(0x01 ‖ l ‖ r)`, so a node merge can never collide with
+  a byte-string hash. Both layouts are consensus format.
+  SHA-256 is **not** SNARK-friendly (tens of thousands of constraints per
+  compression, vs. a few hundred for an algebraic hash) — irrelevant while the PCD
+  circuits are stubs, but a real recursive prover would want to swap it back. The
+  swap is confined to `src/hash.rs`; nothing downstream sees more than a 32-byte
+  digest.
 - `cargo fmt` / `cargo clippy` clean before review.
 - e2e tests in `tests/` (e.g. `tests/wallet_vrpc_publisher.rs`).

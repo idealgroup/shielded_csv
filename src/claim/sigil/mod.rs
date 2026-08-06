@@ -3,18 +3,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     claim::Claim,
+    hash::{Digest, hash_bytes},
     ledger::{
         BlockHeight, StateRoot,
         accumulator::{InclusionAccumulator, NonInclusionAccumulator},
         mmr::{MmrAccumulator, MmrInclusionProof},
         smt::{SmtAccumulator, SmtNonInclusionProof, key_of},
     },
-    poseidon::{Digest, hash_bytes},
     resource::id::{ID, PrivateKey, PublicKey},
     state::ledger::Validator,
 };
 
-/// A Poseidon commitment to an account state (see
+/// A commitment to an account state (see
 /// [`AccountState::commit`](crate::account::AccountState::commit)):
 /// binds the owner, the current public key, the balance, both coin lists, and
 /// the ledger anchor, hidden by the account's blinding factor.
@@ -26,7 +26,7 @@ impl AccountStateCommitment {
     /// account-state binding.
     #[cfg(test)]
     pub(crate) fn dummy(i: u128) -> Self {
-        Self(crate::poseidon::hash_bytes(&i.to_le_bytes()))
+        Self(crate::hash::hash_bytes(&i.to_le_bytes()))
     }
 }
 
@@ -35,7 +35,7 @@ impl AccountStateCommitment {
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
 pub struct Signature(pub schnorr::Signature);
 
-/// The BIP340 message signed by / verified against a sigil: a 32-byte Poseidon
+/// The BIP340 message signed by / verified against a sigil: a 32-byte
 /// digest of the account-state commitment (hashed rather than signed raw, to
 /// domain-separate sigil signatures from any other signature over a digest).
 fn signing_message(commitment: &AccountStateCommitment) -> Message {

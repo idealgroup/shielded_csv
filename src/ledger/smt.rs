@@ -1,13 +1,13 @@
 //! SMT-backed non-inclusion accumulator.
 //!
-//! Wraps [`sparse_merkle_tree`] with the Poseidon hasher and implements
+//! Wraps [`sparse_merkle_tree`] with the crate's SHA-256 hasher and implements
 //! [`Accumulator`] + [`NonInclusionAccumulator`] + [`RemovableAccumulator`].
 //! This is the structure a full node / validator maintains over the
 //! nullifiers of the last `B` DA blocks: new nullifiers are appended as
 //! blocks arrive, and nullifiers of blocks that age out of the window are
 //! removed again (removal = updating the key back to the zero value).
 //!
-//! Items are addressed by `key_of(item)`, the Poseidon hash of the item,
+//! Items are addressed by `key_of(item)`, the hash of the item,
 //! which uniformises tree paths regardless of the item encoding and lets a
 //! client derive the lookup key from the nullifier alone.
 //!
@@ -22,9 +22,9 @@ use sparse_merkle_tree::{
 };
 
 use super::accumulator::{Accumulator, NonInclusionAccumulator, RemovableAccumulator};
-use crate::poseidon::{Digest, PoseidonSmtHasher, hash_bytes};
+use crate::hash::{Digest, Sha256SmtHasher, hash_bytes};
 
-type Smt = SparseMerkleTree<PoseidonSmtHasher, H256, DefaultStore<H256>>;
+type Smt = SparseMerkleTree<Sha256SmtHasher, H256, DefaultStore<H256>>;
 
 /// Derive the SMT key under which `item` is stored.
 pub fn key_of(item: &Digest) -> Digest {
@@ -95,7 +95,7 @@ impl SmtAccumulator {
         proof: &CompiledNonInclusionProof,
     ) -> bool {
         CompiledMerkleProof(proof.0.clone())
-            .verify::<PoseidonSmtHasher>(&to_h256(root), vec![(to_h256(key), H256::zero())])
+            .verify::<Sha256SmtHasher>(&to_h256(root), vec![(to_h256(key), H256::zero())])
             .unwrap_or(false)
     }
 
@@ -123,7 +123,7 @@ impl SmtAccumulator {
         proof: &CompiledInclusionProof,
     ) -> bool {
         CompiledMerkleProof(proof.0.clone())
-            .verify::<PoseidonSmtHasher>(
+            .verify::<Sha256SmtHasher>(
                 &to_h256(root),
                 vec![(to_h256(&key_of(item)), to_h256(item))],
             )
@@ -192,9 +192,9 @@ struct SnapshotRepr {
 impl SmtAccumulator {
     /// Serialize the materialized tree — root and every stored node — so a
     /// snapshot can be persisted and later reloaded via
-    /// [`Self::from_snapshot_bytes`] without re-inserting (and re-Poseidon-
+    /// [`Self::from_snapshot_bytes`] without re-inserting (and re-
     /// hashing) its items. Reloading is orders of magnitude cheaper than a
-    /// rebuild: inserts cost dozens of Poseidon hashes each; a reload hashes
+    /// rebuild: inserts cost dozens of hashes each; a reload hashes
     /// nothing.
     pub fn to_snapshot_bytes(&self) -> Vec<u8> {
         let store = self.tree.store();
@@ -256,7 +256,7 @@ impl SmtAccumulator {
 
 impl Accumulator for SmtAccumulator {
     type Item = Digest;
-    /// Poseidon hash of the item; see [`key_of`].
+    /// hash of the item; see [`key_of`].
     type Key = Digest;
     type Root = Digest;
 
@@ -313,7 +313,7 @@ impl NonInclusionAccumulator for SmtAccumulator {
         proof
             .proof
             .clone()
-            .verify::<PoseidonSmtHasher>(&to_h256(root), vec![(to_h256(key), H256::zero())])
+            .verify::<Sha256SmtHasher>(&to_h256(root), vec![(to_h256(key), H256::zero())])
             .unwrap_or(false)
     }
 }
@@ -321,7 +321,7 @@ impl NonInclusionAccumulator for SmtAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::poseidon::ZERO_DIGEST;
+    use crate::hash::ZERO_DIGEST;
 
     fn item(i: u8) -> Digest {
         hash_bytes(&[i])

@@ -8,8 +8,8 @@
 
 use secp256k1::XOnlyPublicKey;
 
+use crate::hash::Digest;
 use crate::ledger::SignedRoot;
-use crate::poseidon::Digest;
 use crate::rpc::HttpClient;
 use crate::vrpc::{
     HistoricalNonInclusionResponse, InclusionResponse, NonInclusionResponse,

@@ -23,12 +23,12 @@ use std::path::PathBuf;
 use secp256k1::XOnlyPublicKey;
 use serde::{Deserialize, Serialize};
 
+use crate::hash::Digest;
 use crate::ledger::mmr::{MmrAccumulator, MmrInclusionProof};
 use crate::ledger::{
     BlockOutcome, Cursor, FullState, HistoryQueries, Ledger, LedgerConfig, SignedRoot,
     ValidatorKey, WindowQueries, accumulator::InclusionAccumulator,
 };
-use crate::poseidon::Digest;
 use crate::vrpc::{
     HistoricalNonInclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse,
 };

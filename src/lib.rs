@@ -41,7 +41,7 @@ pub mod archive;
 pub mod da;
 pub mod ledger;
 
-pub mod poseidon;
+pub mod hash;
 
 pub mod publisher;
 
