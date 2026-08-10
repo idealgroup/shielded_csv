@@ -366,10 +366,6 @@ impl MmrAccumulator {
 /// to keep appending and to produce the same root as a full
 /// [`MmrAccumulator`].
 ///
-/// Lets a pruned node (the vRPC shape) maintain the spec's "every full node
-/// maintains the append-only MMR" without archival storage; proof *service*
-/// needs the discarded nodes and stays with [`MmrAccumulator`].
-///
 /// Append is the binary-counter carry: a new leaf is a height-0 peak, and
 /// equal-height neighbours merge until heights are strictly decreasing.
 /// Bagging folds the peaks right to left with the merged peak as the left
