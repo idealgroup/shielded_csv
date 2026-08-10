@@ -308,11 +308,6 @@ tracked together:
   separated by a leading tag byte**: `hash_bytes` is `SHA256(0x00 ‖ len_le ‖ data)`
   and `hash_pair` is `SHA256(0x01 ‖ l ‖ r)`, so a node merge can never collide with
   a byte-string hash. Both layouts are consensus format.
-  SHA-256 is **not** SNARK-friendly (tens of thousands of constraints per
-  compression, vs. a few hundred for an algebraic hash) — irrelevant while the PCD
-  circuits are stubs, but a real recursive prover would want to swap it back. The
-  swap is confined to `src/hash.rs`; nothing downstream sees more than a 32-byte
-  digest.
 - `cargo fmt` / `cargo clippy` clean before review.
 - e2e tests in `tests/` (e.g. `tests/wallet_vrpc_publisher.rs`).
 - **Comments describe what the code is and does, succinctly.** No "this is not
