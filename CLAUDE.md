@@ -219,11 +219,11 @@ origin, so `[key_anchor, tip]` covers everything from the moment the key became
 spendable. A cold-generated account bound the *empty* accumulator, so its anchor
 is `HistoryPoint::GENESIS` and `Wallet::range_anchor()` widens it to the first
 leaf — the full-history fallback, still a real lower bound, just the weakest
-one. Exact-ordinal anchoring — the previous nullifier's actual inclusion
-ordinal — additionally needs that *ordinal* to be authenticated (bound into the leaf
-alongside the sigil and publisher, or served as a historical window-*membership*
-proof through the SMT-history MMR, which binds ordinals via
-`verify_inclusion_at`); the lower bound needs no server trust at all. The wallet still keeps one advancing `ledger_state`
+one. Anchoring at the signed-against root is the design, not an approximation:
+it is the point the account's *own* proof chain attests — the ID binding for
+genesis, the previous transition's anchor after that — so successive range
+proofs stay consistent with the account's history and need no server trust.
+The wallet still keeps one advancing `ledger_state`
 (`latestLedgerAccumulator`) for root freshness; `key_anchor` is the separate,
 pinned finalization-side coordinate. The spec's
 construction ("extend range given overlapping non-incl proof") tiles the range with
@@ -291,8 +291,7 @@ tracked together:
   roots; `/inclusion` proof *service* stays on `FullState`/archive, per spec.
 - **No authenticated inclusion *ordinal*.** The leaf binds the sigil and its
   publisher, but not *where in history* it landed, so a client cannot prove the
-  block ordinal of a past spend (see Lifetime uniqueness — this is what keeps the
-  range anchor a lower bound rather than the exact ordinal). Not PCD-blocked.
+  block ordinal of a past spend. Not PCD-blocked.
 - **Key rotation after genesis is BIP32-deterministic** (child `index + 1`), where the
   spec picks each finalised state's next key at random and carries it in the account
   state. Genesis itself now follows the spec (`H(seed, com(ledger))` — see Account
