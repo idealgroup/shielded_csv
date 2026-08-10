@@ -25,15 +25,13 @@ pub struct ID {
     /// MMR root** ([`StateRoot::inclusion`](crate::ledger::StateRoot::inclusion));
     /// the empty MMR's root for a cold-created account.
     ///
-    /// The inclusion MMR — not the window SMT, its history tree, or the flat
-    /// digest over all three — because the bound value must keep its meaning
-    /// forever: the MMR is append-only, so "this accumulator is an ancestor of
-    /// the current one" stays provable by a consistency proof against any
-    /// later signed root (the spec's *Update Global Accumulator* check), it is
-    /// the ledger's own content commitment rather than a derived index, and
-    /// every node shape signs it (the pruned shape keeps its peaks). That is
-    /// what makes both the identity and the genesis key unforgeably *later*
-    /// than a known point of ledger history; see [`IDSeed::genesis_privkey`].
+    /// The inclusion MMR is append-only — the bound root stays provable as an
+    /// ancestor of any later signed root by a consistency proof, the spec's
+    /// *Update Global Accumulator* check — is the ledger's own content
+    /// commitment, and is signed by every node shape (the pruned shape keeps
+    /// its peaks). That makes both the identity and the genesis key
+    /// unforgeably *later* than a known point of ledger history; see
+    /// [`IDSeed::genesis_privkey`].
     pub ledger_accumulator: Digest,
     /// Since consensus is unable to check the global uniqueness of an ID, the
     /// block height is included in the definition of ID to ensure uniqueness.

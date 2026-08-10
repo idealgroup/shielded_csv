@@ -128,28 +128,18 @@ impl LedgerConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 pub struct BlockHeight(pub u32);
 
-/// A moment in ledger history, identified by how many SMT-history leaves (one
-/// per nullifier-bearing block) existed at that moment.
+/// A moment in ledger history: the number of SMT-history leaves (one per
+/// nullifier-bearing block) that existed at that moment.
 ///
-/// This is the coordinate lifetime-uniqueness ranges are anchored in — "the
-/// ledger as of when it had N leaves" names a prefix of the append-only
-/// history, the same way a consistency proof does. It is a *count*, not an
-/// index: [`HistoryPoint::GENESIS`] (zero leaves, "before any history") is a
-/// valid point that contains no leaf, and the newest leaf at a non-genesis
-/// point has the 0-based **ordinal** `leaf_count - 1`
-/// ([`Self::tip_ordinal`] — the coordinate
-/// [`HistoricalNonInclusion::ordinal`] and the tile-coverage arithmetic work
-/// in). Keeping the ±1 conversion here, in one place, is the point of the
-/// type.
-///
-/// Serializes transparently as the bare leaf count, so it is
-/// wire-compatible with a `u64` field.
+/// The coordinate lifetime-uniqueness ranges are anchored in. Tile coverage
+/// is checked in 0-based leaf ordinals; [`Self::tip_ordinal`] converts.
+/// Serializes transparently as the bare leaf count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct HistoryPoint(u64);
 
 impl HistoryPoint {
-    /// Before any history: the empty ledger, zero leaves.
+    /// The empty ledger: zero leaves.
     pub const GENESIS: Self = Self(0);
 
     /// The point at which the SMT-history MMR had `leaves` leaves.
@@ -162,8 +152,8 @@ impl HistoryPoint {
         self.0
     }
 
-    /// The 0-based ordinal of the newest leaf at this point, or `None` at
-    /// [`Self::GENESIS`] (no leaf exists to have an ordinal).
+    /// The 0-based ordinal of the newest leaf at this point; `None` at
+    /// [`Self::GENESIS`].
     pub const fn tip_ordinal(self) -> Option<u64> {
         self.0.checked_sub(1)
     }
@@ -1058,9 +1048,8 @@ impl HistoricalNonInclusion {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RangeNonInclusion {
     /// The account's anchor point; its [`tip_ordinal`](HistoryPoint::tip_ordinal)
-    /// is the first ordinal the range must cover. [`HistoryPoint::GENESIS`] is
-    /// not a valid anchor (there is no ordinal before the first leaf — a
-    /// from-birth range anchors at leaf count 1 instead).
+    /// is the first ordinal the range must cover. A from-birth range anchors
+    /// at leaf count 1.
     pub anchor: HistoryPoint,
     /// The tip point the range reaches; its ordinal is the last one the range
     /// must cover.
@@ -1088,8 +1077,7 @@ impl RangeNonInclusion {
     /// the genuine consensus `B`, never a server-advertised one. A `B` *smaller*
     /// than consensus only over-rejects honest ranges (a liveness cost).
     pub fn verify(&self, history_root: &Digest, nullifier: &Digest, window_blocks: u32) -> bool {
-        // A genesis anchor is unexpressible (no ordinal exists before the
-        // first leaf), so it is rejected here like the empty range it is.
+        // A genesis endpoint has no ordinal to cover: an empty range.
         let (Some(anchor), Some(tip)) = (self.anchor.tip_ordinal(), self.tip.tip_ordinal()) else {
             return false;
         };

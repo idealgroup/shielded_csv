@@ -145,19 +145,15 @@ impl Wallet {
     /// `root`'s **inclusion MMR root** (the [`HistoryPoint`] `at`) — the best
     /// accumulator the device knows, cached from a prior sync or fetched now.
     ///
-    /// The ID binds the inclusion root specifically, not the whole
-    /// [`StateRoot`] digest: the MMR is append-only, so "this accumulator is
-    /// in the history of the current one" stays provable forever by a
-    /// consistency proof against any later signed root, with no archival
-    /// replay — the check the spec's *Update Global Accumulator* transition
-    /// needs, and one a flat three-root digest cannot support. Every node
-    /// shape signs it (the pruned shape via its peaks-only MMR).
+    /// The ID binds the inclusion MMR root: it is append-only, so the bound
+    /// root stays provable as an ancestor of any later signed root by a
+    /// consistency proof — the spec's *Update Global Accumulator* check — and
+    /// every node shape signs it (the pruned shape via its peaks-only MMR).
     ///
-    /// Any real root is sound; a stale one only lengthens the genesis range.
-    /// A root *without* an inclusion commitment degrades to the cold binding
-    /// (empty accumulator, [`HistoryPoint::GENESIS`]) rather than pinning an
-    /// anchor the bound accumulator could not back. Nothing here needs
-    /// connectivity — the caller resolves where `root` came from.
+    /// Any real root is sound; a stale one only lengthens the genesis range,
+    /// and a root carrying no inclusion commitment degrades to the cold
+    /// binding (empty accumulator, [`HistoryPoint::GENESIS`]). Nothing here
+    /// needs connectivity — the caller resolves where `root` came from.
     pub fn generate_at(rng: &mut StdRng, root: StateRoot, at: HistoryPoint) -> Self {
         let (id_accumulator, key_anchor) = match root.inclusion {
             Some(mmr_root) => (mmr_root, at),
@@ -309,18 +305,16 @@ impl Wallet {
     /// [`Self::range_anchor`]) — sound, just longer, and the price of issuing
     /// an address with no connectivity.
     ///
-    /// It is deliberately *not* caller-supplied: it is the wallet's own record
-    /// of its own key history, advanced only by anchors it verified. A server
-    /// cannot move it forward to trivialise the range.
+    /// It is the wallet's own record of its own key history, advanced only by
+    /// anchors it verified — a server cannot move it forward to trivialise
+    /// the range.
     pub fn key_anchor(&self) -> HistoryPoint {
         self.key_anchor
     }
 
-    /// The point a lifetime-uniqueness range must start at: normally
-    /// [`Self::key_anchor`], except that a cold account's
-    /// [`HistoryPoint::GENESIS`] is not an expressible range anchor (no
-    /// ordinal precedes the first leaf), so it widens to the first leaf — the
-    /// full-history range.
+    /// The point a lifetime-uniqueness range starts at: [`Self::key_anchor`],
+    /// with a cold account's [`HistoryPoint::GENESIS`] widened to the first
+    /// leaf — the full-history range.
     pub fn range_anchor(&self) -> HistoryPoint {
         HistoryPoint::at_leaf_count(self.key_anchor.leaf_count().max(1))
     }
