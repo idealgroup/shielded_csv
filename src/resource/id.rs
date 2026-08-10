@@ -20,18 +20,11 @@ use serde::{Deserialize, Serialize};
 pub struct ID {
     pub randomness: IDSeed,
     /// The ledger accumulator the account was created against — `com(ledger)`
-    /// in the spec's `id`, and per the spec what "ensures the account cannot
-    /// have been created earlier than this point". Concretely the **inclusion
-    /// MMR root** ([`StateRoot::inclusion`](crate::ledger::StateRoot::inclusion));
-    /// the empty MMR's root for a cold-created account.
-    ///
-    /// The inclusion MMR is append-only — the bound root stays provable as an
-    /// ancestor of any later signed root by a consistency proof, the spec's
-    /// *Update Global Accumulator* check — is the ledger's own content
-    /// commitment, and is signed by every node shape (the pruned shape keeps
-    /// its peaks). That makes both the identity and the genesis key
-    /// unforgeably *later* than a known point of ledger history; see
-    /// [`IDSeed::genesis_privkey`].
+    /// in the spec's `id`. The **inclusion MMR root**
+    /// ([`StateRoot::inclusion`](crate::ledger::StateRoot::inclusion)) at that
+    /// point: the peaks of the append-only MMR over every accepted sigil,
+    /// bagged into one digest, or
+    /// [`ZERO_DIGEST`](crate::hash::ZERO_DIGEST) for a cold-created account.
     pub ledger_accumulator: Digest,
     /// Since consensus is unable to check the global uniqueness of an ID, the
     /// block height is included in the definition of ID to ensure uniqueness.
