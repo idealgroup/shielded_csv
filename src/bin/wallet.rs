@@ -373,8 +373,8 @@ async fn send(
                 proof.window_blocks,
                 proof.tip_height.map_or("none".into(), |h| h.to_string()),
             );
-            // Note `window` is the wallet operator's own configured `B`, never
-            // `proof.window_blocks` — a server-advertised (larger) `B` would
+            // `window` is the wallet's own copy of the protocol constant `B`.
+            // `proof.window_blocks` is wire data: a larger value there would
             // make a *gapped* tiling look contiguous.
             check_lifetime_uniqueness(&wallet, vrpc, archive, &validator, history_leaves, window)
                 .await?;
@@ -560,10 +560,11 @@ async fn advance_anchor(
 /// from the vRPC while the span is inside its retention `B'`, else from the
 /// archive, which retains everything.
 ///
-/// `window_blocks` must be the operator's **own** consensus `B` (`--window` /
-/// the config's `window`), never a server-advertised one: tiles are only
-/// gap-free at the true `B`, so a larger value would accept a range with holes
-/// in it. Without it configured the check is skipped rather than run unsoundly.
+/// `window_blocks` is the caller's **own** copy of the protocol constant `B`
+/// (`--window` / the config's `window`), never the width echoed in a response:
+/// tiles are only gap-free at the true `B`, so a larger value would accept a
+/// range with holes in it. Without it configured the check is skipped rather
+/// than run unsoundly.
 ///
 /// Only a genuinely empty ledger has no lifetime to range over; that is
 /// reported, not treated as a failure. Note the guard is on the *ledger*, not on

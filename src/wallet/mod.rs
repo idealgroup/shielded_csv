@@ -448,8 +448,8 @@ impl Wallet {
     /// *not* read out of the response — which is exactly what stops it being
     /// trivialised: a server that shrinks the range (say to `[tip, tip]`)
     /// produces a response whose `anchor` no longer matches, and the
-    /// check fails. `window_blocks` must likewise be the caller's own known
-    /// consensus `B`, never a server-advertised one (see
+    /// check fails. `window_blocks` is likewise the caller's own copy of the
+    /// protocol constant `B`, never the width carried in the response (see
     /// [`RangeNonInclusion::verify`](crate::ledger::RangeNonInclusion::verify)).
     ///
     /// A cold-generated account ranges over all history rather than failing —

@@ -492,7 +492,7 @@ impl RangeNonInclusionResponse {
     /// requested — a server must not silently shrink the
     /// range at either end (moving the anchor forward, or stopping at an older
     /// tip where the nullifier happened to still be absent); the response's
-    /// tiling window matches the caller's own known `window_blocks` (see the
+    /// tiling window matches the caller's own `window_blocks` (see the
     /// soundness precondition on [`RangeNonInclusion::verify`]); the current
     /// root is signed and carries an SMT-history commitment; and the tiles cover
     /// the range against it.

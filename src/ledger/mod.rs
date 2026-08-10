@@ -1069,13 +1069,13 @@ impl RangeNonInclusion {
     ///
     /// # Precondition (soundness)
     ///
-    /// `window_blocks` **must be the true consensus `B`**. A snapshot's SMT root
-    /// does not reveal how many blocks it aggregated, so `verify` trusts the
-    /// caller for that width: passing a `B` *larger* than consensus accepts a
-    /// gapped range (tiles spaced by the larger `B` while each covers only the
-    /// true, smaller window — leaving uncovered blocks). Callers must hardcode
-    /// the genuine consensus `B`, never a server-advertised one. A `B` *smaller*
-    /// than consensus only over-rejects honest ranges (a liveness cost).
+    /// `window_blocks` **must be the protocol constant `B`**, held by the caller
+    /// as a consensus rule rather than taken from wire data. A snapshot's SMT
+    /// root does not reveal how many blocks it aggregated, so `verify` trusts the
+    /// caller for that width: a `B` *larger* than consensus accepts a gapped
+    /// range (tiles spaced by the larger `B` while each covers only the true,
+    /// smaller window — leaving uncovered blocks); a `B` *smaller* than consensus
+    /// only over-rejects honest ranges (a liveness cost).
     pub fn verify(&self, history_root: &Digest, nullifier: &Digest, window_blocks: u32) -> bool {
         // A genesis endpoint has no ordinal to cover: an empty range.
         let (Some(anchor), Some(tip)) = (self.anchor.tip_ordinal(), self.tip.tip_ordinal()) else {
