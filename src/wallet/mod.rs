@@ -427,10 +427,8 @@ impl Wallet {
     /// Check a [`RangeNonInclusionResponse`] proves the wallet's *next*
     /// nullifier unspent from [`Self::range_anchor`] up to `tip`.
     ///
-    /// The anchor and `window_blocks` are the wallet's own, never read out of
-    /// the response: a shrunk range or a widened `B` would otherwise trivialise
-    /// the check (see
-    /// [`RangeNonInclusion::verify`](crate::ledger::RangeNonInclusion::verify)).
+    /// The anchor is the wallet's own, so a response covering a shorter range
+    /// than the wallet's key history fails the check.
     pub fn verify_lifetime_uniqueness(
         &self,
         response: &RangeNonInclusionResponse,

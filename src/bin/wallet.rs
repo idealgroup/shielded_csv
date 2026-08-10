@@ -556,8 +556,7 @@ async fn advance_anchor(
 /// current ephemeral key — [`Wallet::range_anchor`] up to `tip_leaves`.
 ///
 /// Tiles come from the vRPC while the span is within its retention `B'`, else
-/// from the archive. `window_blocks` and the anchor are the wallet's own (see
-/// [`Wallet::verify_lifetime_uniqueness`]).
+/// from the archive.
 ///
 /// A ledger with no nullifier-bearing block yet has no range to tile, which
 /// `signed_root` attests: at size 0 the SMT-history MMR roots to `ZERO_DIGEST`.
