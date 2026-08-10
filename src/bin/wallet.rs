@@ -559,10 +559,9 @@ async fn advance_anchor(
 /// from the archive. `window_blocks` and the anchor are the wallet's own (see
 /// [`Wallet::verify_lifetime_uniqueness`]).
 ///
-/// A ledger with no nullifier-bearing block yet has no range to tile. That case
-/// is read off `signed_root`, whose empty SMT-history root the validator
-/// attests, never off the served leaf count — which no signature covers, so a
-/// server claiming `0` would otherwise skip the check outright.
+/// A ledger with no nullifier-bearing block yet has no range to tile, which
+/// `signed_root` attests: at size 0 the SMT-history MMR roots to `ZERO_DIGEST`.
+/// The served leaf count carries no signature.
 async fn check_lifetime_uniqueness(
     wallet: &Wallet,
     vrpc: &str,
