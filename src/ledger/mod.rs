@@ -57,6 +57,11 @@ use crate::ledger::smt::{
 };
 use crate::resource::id::PublicKey;
 
+/// The uniqueness window `B`, in nullifier-bearing blocks. A consensus rule:
+/// every service on a network runs this value, and a config `window` overrides
+/// it only to stand up a separate network (tests, devnets).
+pub const WINDOW_BLOCKS: u32 = 8;
+
 #[derive(Debug, Clone, Copy)]
 pub struct LedgerConfig {
     /// The *consensus* uniqueness window `B`: nullifiers must be unique among

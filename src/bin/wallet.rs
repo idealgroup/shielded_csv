@@ -34,7 +34,8 @@ use secp256k1::XOnlyPublicKey;
 
 use shielded_csv::archive::client::ArchiveClient;
 use shielded_csv::config::Config;
-use shielded_csv::ledger::{HistoryPoint, StateRoot};
+use shielded_csv::hash::ZERO_DIGEST;
+use shielded_csv::ledger::{HistoryPoint, StateRoot, WINDOW_BLOCKS};
 use shielded_csv::resource::{id::Address, value::Value};
 use shielded_csv::vrpc::client::VrpcClient;
 use shielded_csv::wallet::{CoinCode, PublisherClient, Wallet};
@@ -59,8 +60,8 @@ struct Cli {
     /// The vRPC validator's x-only pubkey (hex, 32 bytes) to pin proofs to.
     #[arg(long)]
     validator: Option<String>,
-    /// The protocol's uniqueness window `B`, defaulting to `window` in the
-    /// config file. `send` needs it to check lifetime uniqueness.
+    /// The uniqueness window `B`, overriding `window` in the config file. Only
+    /// set this to talk to a network running a different `B`.
     #[arg(long)]
     window: Option<u32>,
     /// Archive REST endpoint. Optional fallback for inclusion lookups
@@ -166,7 +167,7 @@ fn main() -> anyhow::Result<()> {
     let vrpc = vrpc.or(file.wallet_vrpc());
     let archive = archive.or(file.wallet_archive());
     let validator = validator.or(file.validator);
-    let window = window.or(file.window);
+    let window = window.or(file.window).unwrap_or(WINDOW_BLOCKS);
     let keyfile = keyfile
         .or(file.wallet.keyfile)
         .unwrap_or_else(|| PathBuf::from(".data/wallet.bin"));
@@ -318,7 +319,7 @@ async fn send(
     vrpc: Option<&str>,
     validator: Option<&str>,
     archive: Option<&str>,
-    window: Option<u32>,
+    window: u32,
     keyfile: &Path,
     to: &str,
     amount: u64,
@@ -371,8 +372,16 @@ async fn send(
                 proof.window_blocks,
                 proof.tip_height.map_or("none".into(), |h| h.to_string()),
             );
-            check_lifetime_uniqueness(&wallet, vrpc, archive, &validator, history_leaves, window)
-                .await?;
+            check_lifetime_uniqueness(
+                &wallet,
+                vrpc,
+                archive,
+                &validator,
+                &root,
+                history_leaves,
+                window,
+            )
+            .await?;
             wallet
                 .send(recipient, Value(amount))
                 .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -548,31 +557,34 @@ async fn advance_anchor(
 ///
 /// Tiles come from the vRPC while the span is within its retention `B'`, else
 /// from the archive. `window_blocks` and the anchor are the wallet's own (see
-/// [`Wallet::verify_lifetime_uniqueness`]); an unconfigured `B` or a ledger with
-/// no history yet skips the check rather than running it unsoundly.
+/// [`Wallet::verify_lifetime_uniqueness`]).
+///
+/// A ledger with no nullifier-bearing block yet has no range to tile. That case
+/// is read off `signed_root`, whose empty SMT-history root the validator
+/// attests, never off the served leaf count — which no signature covers, so a
+/// server claiming `0` would otherwise skip the check outright.
 async fn check_lifetime_uniqueness(
     wallet: &Wallet,
     vrpc: &str,
     archive: Option<&str>,
     validator: &XOnlyPublicKey,
+    signed_root: &StateRoot,
     tip_leaves: u64,
-    window_blocks: Option<u32>,
+    window_blocks: u32,
 ) -> anyhow::Result<()> {
     let tip = HistoryPoint::at_leaf_count(tip_leaves);
-    let Some(window_blocks) = window_blocks else {
-        println!(
-            "  lifetime:   skipped — set `window` (the consensus B) in the config or --window \
-             to check uniqueness beyond the window"
-        );
-        return Ok(());
-    };
     let from = wallet.range_anchor();
-    if tip < from {
+    if signed_root.smt_history.is_none_or(|h| h == ZERO_DIGEST) {
         println!(
-            "  lifetime:   skipped — the ledger has no history to range over yet \
-             (window B={window_blocks} uniqueness only)"
+            "  lifetime:   no history to range over — the signed root attests an empty ledger"
         );
         return Ok(());
+    }
+    if tip < from {
+        anyhow::bail!(
+            "the vRPC served tip {tip_leaves} behind this wallet's own key anchor {from} on a \
+             non-empty ledger — not publishing"
+        );
     }
     let nullifier = wallet.next_nullifier();
     let (range, source) = match VrpcClient::new(vrpc)
