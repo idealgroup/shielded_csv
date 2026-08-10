@@ -319,7 +319,8 @@ tracked together:
 - **Comments describe what the code is and does, succinctly.** No "this is not
   X" contrasts, no design-history narration; state rationale only where a
   constraint is invisible in the code itself.
-- **`prds/` is a gitignored local scratchpad** — invisible to readers of the
-  repository. Tracked content (code, docs, commit messages, PR bodies) must be
-  self-contained: restate a decision's reasoning in place; never cite a PRD
-  file or a decision label like "D1".
+- **Tracked content is self-contained.** Comments, docs, commit messages, and
+  PR bodies must be understandable from the repository alone: restate a
+  decision's reasoning in place, and never reference anything a reader cannot
+  see — the gitignored `prds/` scratchpad, its decision labels ("D1"), or the
+  conversations the work came out of.
