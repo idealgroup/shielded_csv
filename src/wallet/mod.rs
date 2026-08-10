@@ -425,9 +425,7 @@ impl Wallet {
     }
 
     /// Check a [`RangeNonInclusionResponse`] proves the wallet's *next*
-    /// nullifier unspent from [`Self::range_anchor`] up to `tip` — the
-    /// uniqueness consensus cannot enforce, since a spend older than the window
-    /// `B` is invisible to it.
+    /// nullifier unspent from [`Self::range_anchor`] up to `tip`.
     ///
     /// The anchor and `window_blocks` are the wallet's own, never read out of
     /// the response: a shrunk range or a widened `B` would otherwise trivialise

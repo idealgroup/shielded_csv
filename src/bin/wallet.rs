@@ -544,8 +544,7 @@ async fn advance_anchor(
 }
 
 /// Prove the upcoming nullifier unspent over the whole lifetime of the wallet's
-/// current ephemeral key — [`Wallet::range_anchor`] up to `tip_leaves` — the
-/// span the publisher's window-`B` check cannot cover.
+/// current ephemeral key — [`Wallet::range_anchor`] up to `tip_leaves`.
 ///
 /// Tiles come from the vRPC while the span is within its retention `B'`, else
 /// from the archive. `window_blocks` and the anchor are the wallet's own (see
