@@ -34,7 +34,7 @@ use secp256k1::XOnlyPublicKey;
 
 use shielded_csv::archive::client::ArchiveClient;
 use shielded_csv::config::Config;
-use shielded_csv::ledger::StateRoot;
+use shielded_csv::ledger::{HistoryPoint, StateRoot};
 use shielded_csv::resource::{id::Address, value::Value};
 use shielded_csv::vrpc::client::VrpcClient;
 use shielded_csv::wallet::{CoinCode, PublisherClient, Wallet};
@@ -251,7 +251,9 @@ async fn init(vrpc: Option<&str>, validator: Option<&str>, keyfile: &Path) -> an
         _ => None,
     };
     let wallet = match bound {
-        Some((root, leaves)) => Wallet::generate_at(&mut rng, root, leaves),
+        Some((root, leaves)) => {
+            Wallet::generate_at(&mut rng, root, HistoryPoint::at_leaf_count(leaves))
+        }
         None => Wallet::generate(&mut rng),
     };
     write_keyfile(keyfile, &wallet.to_keyfile())?;
@@ -575,6 +577,7 @@ async fn check_lifetime_uniqueness(
     tip_leaves: u64,
     window_blocks: Option<u32>,
 ) -> anyhow::Result<()> {
+    let tip = HistoryPoint::at_leaf_count(tip_leaves);
     let Some(window_blocks) = window_blocks else {
         println!(
             "  lifetime:   skipped — set `window` (the consensus B) in the config or --window \
@@ -582,8 +585,8 @@ async fn check_lifetime_uniqueness(
         );
         return Ok(());
     };
-    let from = wallet.range_anchor_leaves();
-    if tip_leaves < from {
+    let from = wallet.range_anchor();
+    if tip < from {
         println!(
             "  lifetime:   skipped — the ledger has no history to range over yet \
              (window B={window_blocks} uniqueness only)"
@@ -592,7 +595,7 @@ async fn check_lifetime_uniqueness(
     }
     let nullifier = wallet.next_nullifier();
     let (range, source) = match VrpcClient::new(vrpc)
-        .range_non_inclusion(&nullifier, from, tip_leaves)
+        .range_non_inclusion(&nullifier, from, tip)
         .await?
     {
         Some(range) => (range, "vRPC"),
@@ -602,17 +605,17 @@ async fn check_lifetime_uniqueness(
                  --archive for the full-history fallback",
             )?;
             let range = ArchiveClient::new(archive)
-                .range_non_inclusion(&nullifier, from, tip_leaves)
+                .range_non_inclusion(&nullifier, from, tip)
                 .await?
                 .context("the archive could not tile the lifetime range for this nullifier")?;
             (range, "archive")
         }
     };
     wallet
-        .verify_lifetime_uniqueness(&range, validator, tip_leaves, window_blocks)
+        .verify_lifetime_uniqueness(&range, validator, tip, window_blocks)
         .map_err(|e| anyhow::anyhow!("{e} — not publishing"))?;
     println!(
-        "  lifetime:   nullifier unspent across leaves {from}..={tip_leaves} \
+        "  lifetime:   nullifier unspent across leaves {from}..={tip} \
          ({} tiles, via {source})",
         range.range.tiles.len(),
     );

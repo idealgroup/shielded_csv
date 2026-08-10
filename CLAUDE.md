@@ -183,8 +183,8 @@ recovery restores every address. `AccountState.identity` pins the one identity;
 `generate` never needs connectivity. `Wallet::generate_at` binds the best root the
 device knows; `Wallet::generate` falls back to the empty one. A stale or empty root
 is sound — it only lengthens the genesis lifetime-uniqueness range, and the empty
-root degenerates to the full-history range (`range_anchor_leaves() == 1`) that is
-the defined fallback. Consequently `next_nullifier()` is **stable from birth**:
+root degenerates to the full-history range (`Wallet::range_anchor()` widens
+`HistoryPoint::GENESIS` to the first leaf) that is the defined fallback. Consequently `next_nullifier()` is **stable from birth**:
 later anchoring never moves it, so an address handed out at creation stays valid.
 
 Keys after genesis keep the demo's BIP32 rotation (child `index + 1`) — the spec's
@@ -207,22 +207,24 @@ The publisher enforces uniqueness only within the **window B**. Full **lifetime*
 uniqueness is non-inclusion over the whole range `[anchor, now]`, where `anchor` is
 the point the account's current key became spendable — the spec's
 `finalisedLedgerAccumulator`. The wallet now tracks that as
-**`Wallet::key_anchor_leaves`**: the SMT-history leaf count at which the current
-ephemeral key came into existence — the leaf count of the root whose **inclusion
-MMR root** the **ID** bound at `generate` for the genesis key (which per spec *is*
+**`Wallet::key_anchor`**, a **`HistoryPoint`** — the newtype (`ledger/mod.rs`,
+beside `BlockHeight`) naming a moment in ledger history by its SMT-history leaf
+count, with `tip_ordinal()` as the one place the 1-based-count ↔ 0-based-ordinal
+conversion lives. The key anchor is the point of the root whose **inclusion MMR
+root** the **ID** bound at `generate` for the genesis key (which per spec *is*
 `H(seed, com(ledger))`, so it cannot predate that root), and the root the
 committing sigil was signed against for every later key (a sigil cannot land
-before its own anchor). It is a sound *lower
-bound* on the key's real point of origin, so `[key_anchor_leaves, tip]` covers
-everything from the moment the key became spendable. A cold-generated account bound
-the *empty* accumulator, so its count is `0` and
-`Wallet::range_anchor_leaves()` widens to `1` — the full-history fallback, still a
-real lower bound, just the weakest one. Exact-ordinal anchoring — the previous nullifier's actual inclusion
+before its own anchor). It is a sound *lower bound* on the key's real point of
+origin, so `[key_anchor, tip]` covers everything from the moment the key became
+spendable. A cold-generated account bound the *empty* accumulator, so its anchor
+is `HistoryPoint::GENESIS` and `Wallet::range_anchor()` widens it to the first
+leaf — the full-history fallback, still a real lower bound, just the weakest
+one. Exact-ordinal anchoring — the previous nullifier's actual inclusion
 ordinal — additionally needs that *ordinal* to be authenticated (bound into the leaf
 alongside the sigil and publisher, or served as a historical window-*membership*
 proof through the SMT-history MMR, which binds ordinals via
 `verify_inclusion_at`); the lower bound needs no server trust at all. The wallet still keeps one advancing `ledger_state`
-(`latestLedgerAccumulator`) for root freshness; `key_anchor_leaves` is the separate,
+(`latestLedgerAccumulator`) for root freshness; `key_anchor` is the separate,
 pinned finalization-side coordinate. The spec's
 construction ("extend range given overlapping non-incl proof") tiles the range with
 **B-wide hops**: a window SMT root as of ordinal `o` proves non-inclusion over the B
@@ -243,8 +245,9 @@ and stays B′-bounded. Rebuilds are ~0.2 ms/nullifier (measured via
 `examples/snapshot_bench.rs`; the SMT library, not the hash, dominates that),
 reloads effectively free.
 
-**Built (interim, no PCD):** `RangeNonInclusion { anchor_leaves, tip_leaves, tiles:
-Vec<HistoricalNonInclusion> }` in `ledger/mod.rs` — the unbounded `Vec` of window
+**Built (interim, no PCD):** `RangeNonInclusion { anchor, tip, tiles:
+Vec<HistoricalNonInclusion> }` in `ledger/mod.rs` (endpoints are `HistoryPoint`s)
+— the unbounded `Vec` of window
 tiles, `verify` walking every tile and checking overlap coverage of the ordinal range
 (the tile ordinal is bound via `MmrAccumulator::verify_inclusion_at`). Produced by
 `WindowQueries::range_non_inclusion` on both ledger shapes; served by the vRPC (within
@@ -254,7 +257,7 @@ the demo — the verifier re-checks every tile — it just doesn't fit a circuit
 
 **Consumed client-side by a spend:** `Wallet::verify_lifetime_uniqueness` checks a
 `RangeNonInclusionResponse` for the wallet's next nullifier against the wallet's *own*
-`key_anchor_leaves` and its own known `B` — the anchor is never read out of the
+`key_anchor` and its own known `B` — the anchor is never read out of the
 response, which is what stops a server shrinking the range (to `[now, now]` or to a
 short tip) to trivialise it. `src/bin/wallet.rs`'s `send` runs it before publishing,
 tiles from the vRPC within B' and the archive beyond.

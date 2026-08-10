@@ -7,7 +7,7 @@
 
 use crate::archive::ArchiveInclusionResponse;
 use crate::hash::Digest;
-use crate::ledger::SignedRoot;
+use crate::ledger::{HistoryPoint, SignedRoot};
 use crate::rpc::{ClientError, HttpClient};
 use crate::vrpc::{
     HistoricalNonInclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse,
@@ -69,12 +69,12 @@ impl ArchiveClient {
     pub async fn range_non_inclusion(
         &self,
         nullifier: &Digest,
-        from_leaves: u64,
-        to_leaves: u64,
+        from: HistoryPoint,
+        to: HistoryPoint,
     ) -> Result<Option<RangeNonInclusionResponse>, ClientError> {
         self.http
             .get_optional(&format!(
-                "non-inclusion-range/{}/{from_leaves}/{to_leaves}",
+                "non-inclusion-range/{}/{from}/{to}",
                 hex::encode(nullifier)
             ))
             .await
@@ -94,6 +94,11 @@ impl ArchiveClient {
 
 #[cfg(test)]
 mod tests {
+    /// Shorthand for [`HistoryPoint::at_leaf_count`].
+    fn at(leaves: u64) -> HistoryPoint {
+        HistoryPoint::at_leaf_count(leaves)
+    }
+
     use std::sync::Arc;
 
     use tokio::sync::Mutex;
@@ -157,10 +162,10 @@ mod tests {
         // The archive tiles the whole gap from the very first leaf to the tip
         // — the dormant-client (> B') path — and it self-verifies for B = 2.
         let response = client
-            .range_non_inclusion(&fresh, 1, leaves)
+            .range_non_inclusion(&fresh, at(1), at(leaves))
             .await
             .unwrap()
             .unwrap();
-        assert!(response.verify(&vpub, &fresh, 1, leaves, 2));
+        assert!(response.verify(&vpub, &fresh, at(1), at(leaves), 2));
     }
 }

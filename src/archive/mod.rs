@@ -28,8 +28,8 @@ use crate::hash::Digest;
 use crate::ledger::mmr::{MmrAccumulator, MmrInclusionProof};
 use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::{
-    BlockOutcome, Cursor, FullState, HistoryQueries, Ledger, LedgerConfig, SignedRoot,
-    ValidatorKey, WindowQueries, accumulator::InclusionAccumulator,
+    BlockOutcome, Cursor, FullState, HistoryPoint, HistoryQueries, Ledger, LedgerConfig,
+    SignedRoot, ValidatorKey, WindowQueries, accumulator::InclusionAccumulator,
 };
 use crate::resource::id::PublicKey;
 use crate::vrpc::{
@@ -146,21 +146,19 @@ impl Archive {
 
     /// A complete, self-verifying *range* non-inclusion response: `nullifier`
     /// was absent from the consensus window across every nullifier-bearing
-    /// block from SMT-history leaf `from_leaves` to `to_leaves`. Because the
+    /// block over the history range `[from, to]`. Because the
     /// archive retains all history, it tiles a range over *any* gap — the
     /// fallback when a client has been dormant longer than a vRPC's retention
     /// `B'`. `None` only if the range is empty/out of range.
     pub fn range_non_inclusion(
         &self,
         nullifier: Digest,
-        from_leaves: u64,
-        to_leaves: u64,
+        from: HistoryPoint,
+        to: HistoryPoint,
     ) -> Option<RangeNonInclusionResponse> {
         Some(RangeNonInclusionResponse {
             nullifier,
-            range: self
-                .ledger
-                .range_non_inclusion(&nullifier, from_leaves, to_leaves)?,
+            range: self.ledger.range_non_inclusion(&nullifier, from, to)?,
             signed_root: self.signed_root(),
             window_blocks: self.ledger.config().window_blocks,
             tip_height: self.ledger.last_height(),
@@ -223,8 +221,8 @@ pub trait ArchiveApi {
     fn range_non_inclusion(
         &self,
         nullifier: Digest,
-        from_leaves: u64,
-        to_leaves: u64,
+        from: HistoryPoint,
+        to: HistoryPoint,
     ) -> Option<RangeNonInclusionResponse>;
 
     /// A root-consistency proof over any gap (see
@@ -257,10 +255,10 @@ impl ArchiveApi for Archive {
     fn range_non_inclusion(
         &self,
         nullifier: Digest,
-        from_leaves: u64,
-        to_leaves: u64,
+        from: HistoryPoint,
+        to: HistoryPoint,
     ) -> Option<RangeNonInclusionResponse> {
-        Archive::range_non_inclusion(self, nullifier, from_leaves, to_leaves)
+        Archive::range_non_inclusion(self, nullifier, from, to)
     }
 
     fn root_consistency(&self, from: u64, to: u64) -> Option<RootConsistencyResponse> {

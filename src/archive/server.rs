@@ -28,6 +28,7 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use crate::archive::{Archive, ArchiveApi};
+use crate::ledger::HistoryPoint;
 use crate::rpc::server::{OCTET_STREAM, parse_nullifier};
 
 /// Shared handle to the (standalone) archive backing the API.
@@ -139,11 +140,11 @@ async fn range_non_inclusion<A: ArchiveApi + Send + 'static>(
         Ok(n) => n,
         Err(response) => return response,
     };
-    match archive
-        .lock()
-        .await
-        .range_non_inclusion(nullifier, from, to)
-    {
+    match archive.lock().await.range_non_inclusion(
+        nullifier,
+        HistoryPoint::at_leaf_count(from),
+        HistoryPoint::at_leaf_count(to),
+    ) {
         Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
         None => (StatusCode::NOT_FOUND, "range is empty or out of range").into_response(),
     }

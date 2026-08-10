@@ -17,7 +17,7 @@ use shielded_csv::archive::Archive;
 use shielded_csv::claim::sigil::{decode_bundle, encode_bundle};
 use shielded_csv::da::memory::{MemoryDa, MemoryScanner};
 use shielded_csv::da::{NullifierDa, NullifierScanner};
-use shielded_csv::ledger::ValidatorKey;
+use shielded_csv::ledger::{HistoryPoint, ValidatorKey};
 use shielded_csv::publisher::{Publisher, PublisherConfig, PublisherKey, SubmitError};
 use shielded_csv::resource::value::Value;
 use shielded_csv::vrpc::{Vrpc, VrpcConfig};
@@ -148,14 +148,22 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
     // Alice's account is created against that root, so her ID — and with it her
     // genesis key — cannot predate leaf 1. She then spends it.
     let root = vrpc.non_inclusion([0u8; 32]);
-    let mut alice = Wallet::generate_at(&mut rng, root.signed_root.root, root.history_leaves);
+    let mut alice = Wallet::generate_at(
+        &mut rng,
+        root.signed_root.root,
+        HistoryPoint::at_leaf_count(root.history_leaves),
+    );
     alice.mint(Value(10)).unwrap();
     let probe = vrpc.non_inclusion(alice.next_nullifier());
     alice
         .try_advance_anchor(probe.signed_root.root, probe.history_leaves, None)
         .unwrap();
-    let key_origin = alice.key_anchor_leaves();
-    assert_eq!(key_origin, 1, "the ID bound the ledger at leaf 1");
+    let key_origin = alice.key_anchor();
+    assert_eq!(
+        key_origin,
+        HistoryPoint::at_leaf_count(1),
+        "the ID bound the ledger at leaf 1"
+    );
     // A copy that keeps pointing at the genesis key after it is spent.
     let stale = alice.clone();
     let (_coin, tx) = alice
@@ -168,15 +176,15 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
     for _ in 0..2 {
         filler_block(&mut publisher, &mut vrpc, &mut scanner, &mut rng).await;
     }
-    let tip = vrpc.non_inclusion([0u8; 32]).history_leaves;
+    let tip = HistoryPoint::at_leaf_count(vrpc.non_inclusion([0u8; 32]).history_leaves);
 
     // Alice's *next* key was committed by the sigil she just published, which
     // could not land before the root it was signed against — so its lifetime
     // range starts there, unchanged by the anchor moving on since.
-    assert_eq!(alice.key_anchor_leaves(), key_origin);
+    assert_eq!(alice.key_anchor(), key_origin);
     let nullifier = alice.next_nullifier();
     let range = vrpc
-        .range_non_inclusion(nullifier, alice.key_anchor_leaves(), tip)
+        .range_non_inclusion(nullifier, alice.key_anchor(), tip)
         .expect("the vRPC retains the whole span");
     assert_eq!(
         alice.verify_lifetime_uniqueness(&range, &vpub, tip, B),
@@ -189,7 +197,7 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
     let spent = stale.next_nullifier();
     assert!(vrpc.non_inclusion(spent).verify(&vpub, &spent));
     let range = vrpc
-        .range_non_inclusion(spent, stale.key_anchor_leaves(), tip)
+        .range_non_inclusion(spent, stale.key_anchor(), tip)
         .unwrap();
     assert_eq!(
         stale.verify_lifetime_uniqueness(&range, &vpub, tip, B),
