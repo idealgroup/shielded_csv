@@ -82,14 +82,8 @@ impl Validator {
 }
 
 impl State for Validator {
-    type Genesis = ();
-    type GenesisClaim = ();
     type Claim = Sigil;
     type ValidityProof = SignedRoot;
-
-    fn genesis(_genesis: &(), _claim: &(), initial: &Self) -> SignedRoot {
-        initial.attest()
-    }
 
     /// Ingest a signed sigil as a single-sigil block, appending its nullifier
     /// to the accumulators and attesting the new root.
@@ -190,7 +184,7 @@ mod tests {
     #[test]
     fn validator_serves_real_inclusion_and_non_inclusion_proofs() {
         let mut validator = validator();
-        let genesis = Validator::genesis(&(), &(), &validator);
+        let genesis = validator.attest();
         assert!(genesis.verify());
 
         let (spent, sig) = signed_sigil(1);
@@ -223,7 +217,7 @@ mod tests {
     #[test]
     fn inclusion_proof_binds_the_commitment_and_the_signature() {
         let mut validator = validator();
-        let genesis = Validator::genesis(&(), &(), &validator);
+        let genesis = validator.attest();
         let (spent, sig) = signed_sigil(1);
         validator.update(&spent, &sig, &genesis);
 
@@ -254,7 +248,7 @@ mod tests {
     #[should_panic(expected = "assertion")]
     fn update_rejects_a_stale_attestation() {
         let mut validator = validator();
-        let genesis = Validator::genesis(&(), &(), &validator);
+        let genesis = validator.attest();
         let (a, sig_a) = signed_sigil(1);
         validator.update(&a, &sig_a, &genesis);
         // Reusing the genesis attestation after the root moved must panic —
