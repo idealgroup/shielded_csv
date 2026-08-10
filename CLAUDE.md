@@ -30,7 +30,7 @@ nullifies the old state (by exposing `P`) and commits to the next one; the publi
 bundles sigils onto the DA layer and consensus tracks their nullifiers. A sigil's
 nullifier is therefore *always* an x-only pubkey. The anchor is carried and signed
 but **not yet checked** — it is there for a future cross-fork replay check, which
-needs fork handling the demo does not have (`prds/02-…`).
+needs fork handling the demo does not have.
 
 **Coins are not posted to DA.** A coin is the value object that moves between
 accounts: `send` emits one, it is transmitted off-chain to the recipient as a
@@ -298,7 +298,7 @@ tracked together:
   state. Genesis itself now follows the spec (`H(seed, com(ledger))` — see Account
   keys); the rotation scheme is a separate, larger change.
 - **The sigil `anchor` is signed but unchecked** — no fork handling exists to check it
-  against (`prds/02-sigil-anchor-fork-enforcement.md`).
+  against; enforcement waits on fork handling the demo does not have.
 
 ## Conventions
 

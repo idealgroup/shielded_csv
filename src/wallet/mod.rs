@@ -858,9 +858,10 @@ mod tests {
         assert_eq!(bob.receive(&coin), Err(BalanceError::AlreadyReceived));
     }
 
-    /// D1's two generate paths: cold (no connectivity, empty accumulator) ranges
-    /// over all history; warm (a known root) ranges from that root's leaves.
-    /// Both are sound; both issue addresses offline.
+    /// The ID's accumulator is a creation lower bound, not a freshness
+    /// requirement, so both generate paths are sound and issue addresses
+    /// offline: cold (no connectivity, empty accumulator) ranges over all
+    /// history; warm (a known root) ranges from that root's point.
     #[test]
     fn cold_and_warm_generate_both_yield_a_sound_range_anchor() {
         use crate::archive::Archive;
