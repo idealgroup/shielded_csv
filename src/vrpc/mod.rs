@@ -485,22 +485,14 @@ impl RangeNonInclusionResponse {
         crate::wire::decode_exact(bytes)
     }
 
-    /// Verify the range proves `expected_nullifier` absent across the whole
-    /// span the caller asked about, against a root signed by *exactly*
-    /// `expected_validator`. In order: the response answers the nullifier, the
-    /// **anchor** (`expected_anchor`) *and* the **tip** (`expected_tip`)
-    /// requested — a server must not silently shrink the
-    /// range at either end (moving the anchor forward, or stopping at an older
-    /// tip where the nullifier happened to still be absent); the response's
-    /// tiling window matches the caller's own `window_blocks` (see the
-    /// soundness precondition on [`RangeNonInclusion::verify`]); the current
-    /// root is signed and carries an SMT-history commitment; and the tiles cover
-    /// the range against it.
-    ///
-    /// `expected_tip` is the history point the caller believes is current (it
-    /// requested the range up to it); binding it here is what makes the proof
-    /// mean "absent up to *now*" rather than "up to some root the server
-    /// chose".
+    /// Verify the range proves `expected_nullifier` absent across the span the
+    /// caller asked about, against a root signed by *exactly*
+    /// `expected_validator`. In order: the response answers the nullifier and
+    /// both requested endpoints (`expected_anchor`, `expected_tip`), so a server
+    /// can shrink the range at neither end; its tiling window matches
+    /// `window_blocks` (see the soundness precondition on
+    /// [`RangeNonInclusion::verify`]); the current root is signed and carries an
+    /// SMT-history commitment; and the tiles cover the range against it.
     pub fn verify(
         &self,
         expected_validator: &XOnlyPublicKey,

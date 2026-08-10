@@ -129,11 +129,11 @@ impl LedgerConfig {
 pub struct BlockHeight(pub u32);
 
 /// A moment in ledger history: the number of SMT-history leaves (one per
-/// nullifier-bearing block) that existed at that moment.
+/// nullifier-bearing block) that existed at that moment. Serializes as the bare
+/// count.
 ///
-/// The coordinate lifetime-uniqueness ranges are anchored in. Tile coverage
-/// is checked in 0-based leaf ordinals; [`Self::tip_ordinal`] converts.
-/// Serializes transparently as the bare leaf count.
+/// The coordinate lifetime-uniqueness ranges are anchored in; tile coverage is
+/// checked in 0-based ordinals, which [`Self::tip_ordinal`] converts to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct HistoryPoint(u64);
@@ -1041,10 +1041,10 @@ impl HistoricalNonInclusion {
 ///
 /// # Coordinates
 ///
-/// Range endpoints are [`HistoryPoint`]s (leaf counts, 1-based); a window
-/// snapshot's **ordinal** ([`HistoricalNonInclusion::ordinal`]) is its 0-based
-/// leaf index. Ranges are requested in points and checked in ordinals;
-/// [`HistoryPoint::tip_ordinal`] is the one conversion between them.
+/// Endpoints are [`HistoryPoint`]s; a tile's
+/// [`ordinal`](HistoricalNonInclusion::ordinal) is a 0-based leaf index. Ranges
+/// are requested in points and checked in ordinals, with
+/// [`HistoryPoint::tip_ordinal`] the one conversion between them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RangeNonInclusion {
     /// The account's anchor point; its [`tip_ordinal`](HistoryPoint::tip_ordinal)
@@ -1069,13 +1069,10 @@ impl RangeNonInclusion {
     ///
     /// # Precondition (soundness)
     ///
-    /// `window_blocks` **must be the protocol constant `B`**, held by the caller
-    /// as a consensus rule rather than taken from wire data. A snapshot's SMT
-    /// root does not reveal how many blocks it aggregated, so `verify` trusts the
-    /// caller for that width: a `B` *larger* than consensus accepts a gapped
-    /// range (tiles spaced by the larger `B` while each covers only the true,
-    /// smaller window — leaving uncovered blocks); a `B` *smaller* than consensus
-    /// only over-rejects honest ranges (a liveness cost).
+    /// `window_blocks` **must be the protocol's `B`**, held by the caller as a
+    /// consensus rule rather than taken from wire data: an SMT root does not
+    /// reveal how many blocks it aggregated, so a `B` larger than consensus
+    /// accepts a gapped range. A smaller one only over-rejects.
     pub fn verify(&self, history_root: &Digest, nullifier: &Digest, window_blocks: u32) -> bool {
         // A genesis endpoint has no ordinal to cover: an empty range.
         let (Some(anchor), Some(tip)) = (self.anchor.tip_ordinal(), self.tip.tip_ordinal()) else {

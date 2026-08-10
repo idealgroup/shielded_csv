@@ -59,10 +59,8 @@ struct Cli {
     /// The vRPC validator's x-only pubkey (hex, 32 bytes) to pin proofs to.
     #[arg(long)]
     validator: Option<String>,
-    /// The consensus uniqueness window `B` — the protocol parameter every node
-    /// runs, from `window` in the config file unless given here. `send` needs
-    /// it to check a lifetime-uniqueness range: a range's tile spacing is only
-    /// gap-free for the *true* `B`, so it must never be taken from a server.
+    /// The protocol's uniqueness window `B`, defaulting to `window` in the
+    /// config file. `send` needs it to check lifetime uniqueness.
     #[arg(long)]
     window: Option<u32>,
     /// Archive REST endpoint. Optional fallback for inclusion lookups
@@ -373,9 +371,6 @@ async fn send(
                 proof.window_blocks,
                 proof.tip_height.map_or("none".into(), |h| h.to_string()),
             );
-            // `window` is the wallet's own copy of the protocol constant `B`.
-            // `proof.window_blocks` is wire data: a larger value there would
-            // make a *gapped* tiling look contiguous.
             check_lifetime_uniqueness(&wallet, vrpc, archive, &validator, history_leaves, window)
                 .await?;
             wallet
@@ -548,28 +543,14 @@ async fn advance_anchor(
         })
 }
 
-/// Prove the upcoming nullifier has never been spent over the *whole lifetime*
-/// of the wallet's current ephemeral key, not just over the consensus window
-/// `B` the publisher enforces.
+/// Prove the upcoming nullifier unspent over the whole lifetime of the wallet's
+/// current ephemeral key — [`Wallet::range_anchor`] up to `tip_leaves` — the
+/// span the publisher's window-`B` check cannot cover.
 ///
-/// The range runs from [`Wallet::range_anchor_leaves`] — the point that key came
-/// into existence, which the wallet knows from its own verified anchor history,
-/// widened to the first leaf for a cold-generated account — to `tip_leaves`. The
-/// anchor is never taken from a server: that is what stops the range being
-/// shrunk to nothing (see [`Wallet::verify_lifetime_uniqueness`]). Tiles come
-/// from the vRPC while the span is inside its retention `B'`, else from the
-/// archive, which retains everything.
-///
-/// `window_blocks` is the caller's **own** copy of the protocol constant `B`
-/// (`--window` / the config's `window`), never the width echoed in a response:
-/// tiles are only gap-free at the true `B`, so a larger value would accept a
-/// range with holes in it. Without it configured the check is skipped rather
-/// than run unsoundly.
-///
-/// Only a genuinely empty ledger has no lifetime to range over; that is
-/// reported, not treated as a failure. Note the guard is on the *ledger*, not on
-/// the wallet's anchor: a cold-generated account ranges over all history rather
-/// than skipping the check.
+/// Tiles come from the vRPC while the span is within its retention `B'`, else
+/// from the archive. `window_blocks` and the anchor are the wallet's own (see
+/// [`Wallet::verify_lifetime_uniqueness`]); an unconfigured `B` or a ledger with
+/// no history yet skips the check rather than running it unsoundly.
 async fn check_lifetime_uniqueness(
     wallet: &Wallet,
     vrpc: &str,
