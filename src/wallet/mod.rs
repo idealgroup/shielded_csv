@@ -441,9 +441,8 @@ impl Wallet {
     /// ([`Self::key_anchor`]) up to `tip`.
     ///
     /// This is the lifetime-uniqueness check the publisher cannot do: consensus
-    /// only enforces uniqueness within the window `B` (see the repo
-    /// `CLAUDE.md`), so a nullifier spent longer than `B` blocks ago is
-    /// invisible to it.
+    /// only enforces uniqueness within the window `B`, so a nullifier spent
+    /// longer than `B` blocks ago is invisible to it.
     ///
     /// The anchor is the wallet's own ([`Self::range_anchor`]) — it is
     /// *not* read out of the response — which is exactly what stops it being

@@ -320,7 +320,7 @@ tracked together:
   X" contrasts, no design-history narration; state rationale only where a
   constraint is invisible in the code itself.
 - **Tracked content is self-contained.** Comments, docs, commit messages, and
-  PR bodies must be understandable from the repository alone: restate a
-  decision's reasoning in place, and never reference anything a reader cannot
-  see — the gitignored `prds/` scratchpad, its decision labels ("D1"), or the
-  conversations the work came out of.
+  PR bodies must be understandable in place: never reference the gitignored
+  `prds/` scratchpad, its decision labels ("D1"), the conversations the work
+  came out of, or this `CLAUDE.md` file (it may be removed) — restate the
+  reasoning where it is needed.

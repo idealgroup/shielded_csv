@@ -1037,7 +1037,7 @@ impl HistoricalNonInclusion {
 /// most `B` apart cover a contiguous range with no gap (see
 /// [`RangeNonInclusion::verify`]). This is the unbounded-`Vec` (demo) form of
 /// the spec's range proof; the eventual PCD folds the tiles into one
-/// fixed-size recursive proof — see the repo `CLAUDE.md`.
+/// fixed-size recursive proof.
 ///
 /// # Coordinates
 ///
