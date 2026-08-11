@@ -137,7 +137,7 @@ anchor with an MMR **consistency proof** (old root is an ancestor of the new one
 served by any node over any gap. Each flow also fetches the proof it needs — a
 `send` non-inclusion of its next nullifier, a `receive`/`confirm` inclusion of the
 sender's spend — sourced vRPC within B', archive beyond. Wallet: `src/wallet`,
-`src/bin/wallet.rs` (`advance_anchor`, `try_advance_anchor`, `anchor_history_leaves`).
+`src/bin/wallet.rs` (`advance_anchor`, `try_advance_anchor`, `anchor_point`).
 
 ## Account ID, addresses, and keys
 
@@ -183,8 +183,8 @@ recovery restores every address. `AccountState.identity` pins the one identity;
 `generate` never needs connectivity. `Wallet::generate_at` binds the best root the
 device knows; `Wallet::generate` falls back to the empty one. A stale or empty root
 is sound — it only lengthens the genesis lifetime-uniqueness range, and the empty
-root degenerates to the full-history range (`Wallet::range_anchor()` widens
-`HistoryPoint::GENESIS` to the first leaf) that is the defined fallback. Consequently `next_nullifier()` is **stable from birth**:
+root degenerates to the full-history range (`Wallet::range_anchor()` starts an
+unanchored account at `HistoryPoint::FIRST`) that is the defined fallback. Consequently `next_nullifier()` is **stable from birth**:
 later anchoring never moves it, so an address handed out at creation stays valid.
 
 Keys after genesis keep the demo's BIP32 rotation (child `index + 1`) — the spec's
@@ -207,19 +207,22 @@ The publisher enforces uniqueness only within the **window B**. Full **lifetime*
 uniqueness is non-inclusion over the whole range `[anchor, now]`, where `anchor` is
 the point the account's current key became spendable — the spec's
 `finalisedLedgerAccumulator`. The wallet now tracks that as
-**`Wallet::key_anchor`**, a **`HistoryPoint`** — the newtype (`ledger/mod.rs`,
-beside `BlockHeight`) naming a moment in ledger history by its SMT-history leaf
-count, with `tip_ordinal()` as the one place the 1-based-count ↔ 0-based-ordinal
-conversion lives. The key anchor is the point of the root whose **inclusion MMR
+**`Wallet::key_anchor`**, an `Option<HistoryPoint>` — the newtype
+(`ledger/mod.rs`, beside `BlockHeight`) naming a point in ledger history by its
+0-based **SMT-history leaf index**, one leaf per nullifier-bearing block. It is
+the coordinate range endpoints, window snapshots, and tile coverage all use, so
+there is no second coordinate to convert to; `leaf_count()` (`index + 1`) exists
+only for the MMR's size-based APIs. A ledger with no nullifier-bearing block yet
+has no point at all — `None`, not a sentinel — and `BlockHeight` stays separate,
+since a block with no accepted nullifier appends no leaf. The key anchor is the point of the root whose **inclusion MMR
 root** the **ID** bound at `generate` for the genesis key (which per spec *is*
 `H(seed, com(ledger))`, so it cannot predate that root), and the root the
 committing sigil was signed against for every later key (a sigil cannot land
 before its own anchor). It is a sound *lower bound* on the key's real point of
 origin, so `[key_anchor, tip]` covers everything from the moment the key became
-spendable. A cold-generated account bound the *empty* accumulator, so its anchor
-is `HistoryPoint::GENESIS` and `Wallet::range_anchor()` widens it to the first
-leaf — the full-history fallback, still a real lower bound, just the weakest
-one. Anchoring at the signed-against root is the design, not an approximation:
+spendable. A cold-generated account bound the *empty* accumulator, so it has no
+key anchor and `Wallet::range_anchor()` starts at `HistoryPoint::FIRST` — the
+full-history fallback, still a real lower bound, just the weakest one. Anchoring at the signed-against root is the design, not an approximation:
 it is the point the account's *own* proof chain attests — the ID binding for
 genesis, the previous transition's anchor after that — so successive range
 proofs stay consistent with the account's history and need no server trust.

@@ -15,7 +15,7 @@
 //!   nullifier-bearing block (bincode); 404 if unavailable.
 //! - `GET /non-inclusion-range/{hex}/{from}/{to}` — a
 //!   [`RangeNonInclusionResponse`](crate::vrpc::RangeNonInclusionResponse) tiling
-//!   the SMT-history leaf range `[from, to]` (bincode); 404 if pruned.
+//!   the history range `[from, to]` (0-based leaf indices, bincode); 404 if pruned.
 //! - `GET /inclusion/{hex}`        — an [`InclusionResponse`](crate::vrpc::InclusionResponse) proving the
 //!   nullifier IS in the window (bincode); 404 if it is not.
 
@@ -162,8 +162,8 @@ where
     };
     match vrpc.lock().await.range_non_inclusion(
         nullifier,
-        HistoryPoint::at_leaf_count(from),
-        HistoryPoint::at_leaf_count(to),
+        HistoryPoint::at_leaf(from),
+        HistoryPoint::at_leaf(to),
     ) {
         Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
         None => (
@@ -204,7 +204,11 @@ where
     S: LedgerState + Send + 'static,
     Ledger<S>: WindowQueries,
 {
-    match vrpc.lock().await.root_consistency(from, to) {
+    match vrpc
+        .lock()
+        .await
+        .root_consistency(HistoryPoint::at_leaf(from), HistoryPoint::at_leaf(to))
+    {
         Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
         None => (
             StatusCode::NOT_FOUND,

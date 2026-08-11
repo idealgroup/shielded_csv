@@ -101,16 +101,16 @@ impl VrpcClient {
     }
 
     /// Fetch a root-consistency proof advancing the client's anchor from
-    /// `from_leaves` to `to_leaves` SMT-history leaves
+    /// `from` to `to`
     /// (`GET /consistency/{from}/{to}`). `Ok(None)` if the range is out of the
     /// vRPC's retention (HTTP 404) — the caller falls back to an archive.
     pub async fn root_consistency(
         &self,
-        from_leaves: u64,
-        to_leaves: u64,
+        from: HistoryPoint,
+        to: HistoryPoint,
     ) -> Result<Option<RootConsistencyResponse>, ClientError> {
         self.http
-            .get_optional(&format!("consistency/{from_leaves}/{to_leaves}"))
+            .get_optional(&format!("consistency/{from}/{to}"))
             .await
     }
 
@@ -130,9 +130,9 @@ impl VrpcClient {
 
 #[cfg(test)]
 mod tests {
-    /// Shorthand for [`HistoryPoint::at_leaf_count`].
-    fn at(leaves: u64) -> HistoryPoint {
-        HistoryPoint::at_leaf_count(leaves)
+    /// Shorthand for [`HistoryPoint::at_leaf`].
+    fn at(index: u64) -> HistoryPoint {
+        HistoryPoint::at_leaf(index)
     }
 
     use super::*;
@@ -237,23 +237,23 @@ mod tests {
             vrpc.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
         let fresh = sigil(99).nullifier();
-        let leaves = vrpc.non_inclusion(fresh).history_leaves;
+        let tip = vrpc.non_inclusion(fresh).history_tip.unwrap();
 
         let base = spawn_router(server::router(Arc::new(Mutex::new(vrpc)))).await;
         let client = VrpcClient::new(base);
 
-        // The range over [anchor=1, tip] round-trips and self-verifies for the
+        // The range over [first leaf, tip] round-trips and self-verifies for the
         // caller's known window B = 4.
         let response = client
-            .range_non_inclusion(&fresh, at(1), at(leaves))
+            .range_non_inclusion(&fresh, at(0), tip)
             .await
             .unwrap()
             .unwrap();
-        assert!(response.verify(&vpub, &fresh, at(1), at(leaves), 4));
+        assert!(response.verify(&vpub, &fresh, at(0), tip, 4));
         // A range whose target runs past the tip is out of range → 404 (None).
         assert!(
             client
-                .range_non_inclusion(&fresh, at(1), at(leaves + 1))
+                .range_non_inclusion(&fresh, at(0), at(tip.index() + 1))
                 .await
                 .unwrap()
                 .is_none()
@@ -277,11 +277,11 @@ mod tests {
         );
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
         let root1 = vrpc.non_inclusion(sigil(99).nullifier());
-        let (root_at_1, leaves_at_1) = (root1.signed_root.root, root1.history_leaves);
+        let (root_at_1, leaves_at_1) = (root1.signed_root.root, root1.history_tip.unwrap());
         vrpc.ingest_block(2, [bundle(&[sigil(2)])]);
         vrpc.ingest_block(3, [bundle(&[sigil(3)])]);
         let root3 = vrpc.non_inclusion(sigil(99).nullifier());
-        let (root_at_3, leaves_at_3) = (root3.signed_root.root, root3.history_leaves);
+        let (root_at_3, leaves_at_3) = (root3.signed_root.root, root3.history_tip.unwrap());
 
         let mut rng: rand::rngs::StdRng = rand::make_rng();
         let mut wallet = Wallet::generate(&mut rng);
@@ -303,7 +303,7 @@ mod tests {
         wallet
             .try_advance_anchor(root_at_3, leaves_at_3, Some(&consistency.proof))
             .unwrap();
-        assert_eq!(wallet.anchor_history_leaves(), leaves_at_3);
+        assert_eq!(wallet.anchor_point(), Some(leaves_at_3));
 
         // A forged target root the proof does not attest is refused.
         let mut forged = root_at_3;

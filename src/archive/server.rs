@@ -12,7 +12,7 @@
 //!   for a nullifier given as 64 hex chars (bincode); 404 if never accepted.
 //! - `GET /non-inclusion/{hex}/{height}` — a historical non-inclusion proof.
 //! - `GET /non-inclusion-range/{hex}/{from}/{to}` — a range non-inclusion proof
-//!   tiling the SMT-history leaf range `[from, to]` (bincode).
+//!   tiling the history range `[from, to]` (0-based leaf indices, bincode).
 //! - `GET /consistency/{from}/{to}` — a root-consistency proof over any gap.
 
 use std::sync::Arc;
@@ -142,8 +142,8 @@ async fn range_non_inclusion<A: ArchiveApi + Send + 'static>(
     };
     match archive.lock().await.range_non_inclusion(
         nullifier,
-        HistoryPoint::at_leaf_count(from),
-        HistoryPoint::at_leaf_count(to),
+        HistoryPoint::at_leaf(from),
+        HistoryPoint::at_leaf(to),
     ) {
         Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
         None => (StatusCode::NOT_FOUND, "range is empty or out of range").into_response(),
@@ -154,7 +154,11 @@ async fn consistency<A: ArchiveApi + Send + 'static>(
     State(archive): State<Arc<Mutex<A>>>,
     Path((from, to)): Path<(u64, u64)>,
 ) -> impl IntoResponse {
-    match archive.lock().await.root_consistency(from, to) {
+    match archive
+        .lock()
+        .await
+        .root_consistency(HistoryPoint::at_leaf(from), HistoryPoint::at_leaf(to))
+    {
         Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
         None => (StatusCode::NOT_FOUND, "consistency range is empty").into_response(),
     }

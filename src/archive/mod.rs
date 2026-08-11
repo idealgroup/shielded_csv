@@ -165,19 +165,16 @@ impl Archive {
         })
     }
 
-    /// A root-consistency proof advancing a client's anchor from `from_leaves`
-    /// to `to_leaves` SMT-history leaves, over any gap. `None` only if the range
-    /// is empty/out of range.
+    /// A root-consistency proof advancing a client's anchor from `from` to
+    /// `to`, over any gap. `None` only if the range is empty/out of range.
     pub fn root_consistency(
         &self,
-        from_leaves: u64,
-        to_leaves: u64,
+        from: HistoryPoint,
+        to: HistoryPoint,
     ) -> Option<RootConsistencyResponse> {
         Some(RootConsistencyResponse {
-            proof: self
-                .ledger
-                .history_consistency_proof(from_leaves, to_leaves)?,
-            to_history_leaves: to_leaves,
+            proof: self.ledger.history_consistency_proof(from, to)?,
+            to,
             signed_root: self.signed_root(),
         })
     }
@@ -193,7 +190,7 @@ impl Archive {
             publisher: record.publisher,
             proof,
             signed_root: self.signed_root(),
-            history_leaves: self.ledger.history_leaf_count(),
+            history_tip: self.ledger.history_tip(),
             tip_height: self.ledger.last_height(),
         })
     }
@@ -227,7 +224,11 @@ pub trait ArchiveApi {
 
     /// A root-consistency proof over any gap (see
     /// [`Archive::root_consistency`]).
-    fn root_consistency(&self, from: u64, to: u64) -> Option<RootConsistencyResponse>;
+    fn root_consistency(
+        &self,
+        from: HistoryPoint,
+        to: HistoryPoint,
+    ) -> Option<RootConsistencyResponse>;
 
     /// The current state root, signed by the validator.
     fn signed_root(&self) -> SignedRoot;
@@ -261,7 +262,11 @@ impl ArchiveApi for Archive {
         Archive::range_non_inclusion(self, nullifier, from, to)
     }
 
-    fn root_consistency(&self, from: u64, to: u64) -> Option<RootConsistencyResponse> {
+    fn root_consistency(
+        &self,
+        from: HistoryPoint,
+        to: HistoryPoint,
+    ) -> Option<RootConsistencyResponse> {
         Archive::root_consistency(self, from, to)
     }
 
@@ -301,9 +306,9 @@ pub struct ArchiveInclusionResponse {
     pub proof: MmrInclusionProof,
     /// The validator-signed root the proof verifies against.
     pub signed_root: SignedRoot,
-    /// The SMT-history leaf count at `signed_root` — the consistency target a
+    /// The history point at `signed_root` — the consistency target a
     /// recipient advances its anchor up to.
-    pub history_leaves: u64,
+    pub history_tip: Option<HistoryPoint>,
     /// The archive's last ingested DA height (freshness), or `None`.
     pub tip_height: Option<u32>,
 }

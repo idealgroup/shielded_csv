@@ -235,7 +235,7 @@ async fn init(vrpc: Option<&str>, validator: Option<&str>, keyfile: &Path) -> an
             let validator = parse_validator(validator)?;
             match VrpcClient::new(vrpc).non_inclusion(&[0u8; 32]).await {
                 Ok(probe) if probe.signed_root.checked_root(&validator).is_some() => {
-                    Some((probe.signed_root.root, probe.history_leaves))
+                    Some((probe.signed_root.root, probe.history_tip))
                 }
                 Ok(_) => {
                     eprintln!("note: vRPC root is not signed by the pinned validator; ignoring it");
@@ -250,9 +250,7 @@ async fn init(vrpc: Option<&str>, validator: Option<&str>, keyfile: &Path) -> an
         _ => None,
     };
     let wallet = match bound {
-        Some((root, leaves)) => {
-            Wallet::generate_at(&mut rng, root, HistoryPoint::at_leaf_count(leaves))
-        }
+        Some((root, point)) => Wallet::generate_at(&mut rng, root, point),
         None => Wallet::generate(&mut rng),
     };
     write_keyfile(keyfile, &wallet.to_keyfile())?;
@@ -261,11 +259,11 @@ async fn init(vrpc: Option<&str>, validator: Option<&str>, keyfile: &Path) -> an
     println!("  identity: {}", hex::encode(wallet.identity()));
     match bound {
         // A real root, but an empty ledger: bound, yet with no history behind it.
-        Some((_, 0)) => println!(
+        Some((_, None)) => println!(
             "  ledger:   bound at the empty ledger — a first spend proves uniqueness over all \
              history"
         ),
-        Some((_, leaves)) => println!("  ledger:   bound at {leaves} history leaves"),
+        Some((_, Some(point))) => println!("  ledger:   bound at history point {point}"),
         None => println!(
             "  ledger:   none (created offline) — a first spend proves uniqueness over all history"
         ),
@@ -340,15 +338,15 @@ async fn send(
             let validator = parse_validator(validator)?;
             let client = VrpcClient::new(vrpc);
 
-            // Any non-inclusion query serves as the root/leaf-count source; the
+            // Any non-inclusion query serves as the root/history-point source; the
             // upcoming nullifier is the natural one to ask about, and stays
             // correct unless binding the genesis anchor rotates it below.
             let root_probe = client.non_inclusion(&wallet.next_nullifier()).await?;
             if root_probe.signed_root.checked_root(&validator).is_none() {
                 anyhow::bail!("vRPC returned a root not signed by the pinned validator");
             }
-            let (root, history_leaves) = (root_probe.signed_root.root, root_probe.history_leaves);
-            advance_anchor(&mut wallet, vrpc, archive, root, history_leaves).await?;
+            let (root, history_tip) = (root_probe.signed_root.root, root_probe.history_tip);
+            advance_anchor(&mut wallet, vrpc, archive, root, history_tip).await?;
 
             // Consult the vRPC to sanity-check the (now final) nullifier is
             // unspent. The proof is NOT attached to the transaction — in the
@@ -378,7 +376,7 @@ async fn send(
                 archive,
                 &validator,
                 &root,
-                history_leaves,
+                history_tip,
                 window,
             )
             .await?;
@@ -466,7 +464,7 @@ async fn receive(
     match (vrpc, validator) {
         (Some(vrpc), Some(validator)) => {
             let validator = parse_validator(validator)?;
-            let (root, leaves, provenance) =
+            let (root, point, provenance) =
                 verified_inclusion(vrpc, archive, &validator, &nullifier)
                     .await?
                     .context(
@@ -477,7 +475,7 @@ async fn receive(
             // Advance the account's trusted anchor to that root (the spec's
             // "update accumulator" relation), verifying the append-only chain —
             // the coin's inclusion was checked against this same root.
-            advance_anchor(&mut wallet, vrpc, archive, root, leaves).await?;
+            advance_anchor(&mut wallet, vrpc, archive, root, point).await?;
         }
         (Some(_), None) | (None, Some(_)) => {
             anyhow::bail!("--vrpc and --validator must be set together");
@@ -495,8 +493,8 @@ async fn receive(
     Ok(())
 }
 
-/// Advance the wallet's trusted anchor to `new_root` (at `new_leaves`
-/// SMT-history leaves), verifying it is an append-only successor of the
+/// Advance the wallet's trusted anchor to `new_root` (at `new_point`),
+/// verifying it is an append-only successor of the
 /// wallet's current anchor. On the first anchor (or an unchanged root) no
 /// proof is needed; otherwise a root-consistency proof is fetched — from the
 /// vRPC while the gap is within its retention `B'`, else from the archive
@@ -506,24 +504,33 @@ async fn advance_anchor(
     vrpc: &str,
     archive: Option<&str>,
     new_root: StateRoot,
-    new_leaves: u64,
+    new_point: Option<HistoryPoint>,
 ) -> anyhow::Result<()> {
-    let from = wallet.anchor_history_leaves();
+    // No nullifier-bearing block yet: no point to chain from or to, so pin the
+    // root and leave the wallet unanchored.
+    let Some(new_point) = new_point else {
+        wallet.anchor_ledger_state(new_root);
+        return Ok(());
+    };
+    let from = wallet.anchor_point();
     // No prior anchor (trust-on-first-use) or no new blocks: nothing to chain.
-    if !wallet.is_anchored() || from >= new_leaves {
+    let Some(from) = from.filter(|from| *from < new_point) else {
         return wallet
-            .try_advance_anchor(new_root, new_leaves, None)
+            .try_advance_anchor(new_root, new_point, None)
             .map_err(|e| anyhow::anyhow!("{e}"));
-    }
+    };
 
     // Fetch the consistency proof: vRPC first, then the archive if the vRPC
     // has pruned the range.
     let consistency = match VrpcClient::new(vrpc)
-        .root_consistency(from, new_leaves)
+        .root_consistency(from, new_point)
         .await?
     {
         Some(response) => {
-            println!("  anchor: +{} blocks, chained via vRPC", new_leaves - from);
+            println!(
+                "  anchor: +{} blocks, chained via vRPC",
+                new_point.index() - from.index()
+            );
             response
         }
         None => {
@@ -532,18 +539,18 @@ async fn advance_anchor(
                  configure --archive for the full-history fallback",
             )?;
             let response = ArchiveClient::new(archive)
-                .root_consistency(from, new_leaves)
+                .root_consistency(from, new_point)
                 .await?
                 .context("the archive could not produce a consistency proof for the anchor")?;
             println!(
                 "  anchor: +{} blocks, chained via archive (beyond vRPC retention)",
-                new_leaves - from
+                new_point.index() - from.index()
             );
             response
         }
     };
     wallet
-        .try_advance_anchor(new_root, new_leaves, Some(&consistency.proof))
+        .try_advance_anchor(new_root, new_point, Some(&consistency.proof))
         .map_err(|e| {
             anyhow::anyhow!(
                 "{e} — the server's root does not provably extend this wallet's last-trusted \
@@ -553,24 +560,23 @@ async fn advance_anchor(
 }
 
 /// Prove the upcoming nullifier unspent over the whole lifetime of the wallet's
-/// current ephemeral key — [`Wallet::range_anchor`] up to `tip_leaves`.
+/// current ephemeral key — [`Wallet::range_anchor`] up to `tip`.
 ///
 /// Tiles come from the vRPC while the span is within its retention `B'`, else
 /// from the archive.
 ///
 /// A ledger with no nullifier-bearing block yet has no range to tile, which
 /// `signed_root` attests: at size 0 the SMT-history MMR roots to `ZERO_DIGEST`.
-/// The served leaf count carries no signature.
+/// The served `tip` carries no signature, so the two must agree.
 async fn check_lifetime_uniqueness(
     wallet: &Wallet,
     vrpc: &str,
     archive: Option<&str>,
     validator: &XOnlyPublicKey,
     signed_root: &StateRoot,
-    tip_leaves: u64,
+    tip: Option<HistoryPoint>,
     window_blocks: u32,
 ) -> anyhow::Result<()> {
-    let tip = HistoryPoint::at_leaf_count(tip_leaves);
     let from = wallet.range_anchor();
     if signed_root.smt_history.is_none_or(|h| h == ZERO_DIGEST) {
         println!(
@@ -578,12 +584,12 @@ async fn check_lifetime_uniqueness(
         );
         return Ok(());
     }
-    if tip < from {
+    let Some(tip) = tip.filter(|tip| *tip >= from) else {
         anyhow::bail!(
-            "the vRPC served tip {tip_leaves} behind this wallet's own key anchor {from} on a \
-             non-empty ledger — not publishing"
+            "the vRPC served a tip behind this wallet's own key anchor {from} on a non-empty \
+             ledger — not publishing"
         );
-    }
+    };
     let nullifier = wallet.next_nullifier();
     let (range, source) = match VrpcClient::new(vrpc)
         .range_non_inclusion(&nullifier, from, tip)
@@ -623,14 +629,14 @@ async fn verified_inclusion(
     archive: Option<&str>,
     validator: &XOnlyPublicKey,
     nullifier: &[u8; 32],
-) -> anyhow::Result<Option<(StateRoot, u64, String)>> {
+) -> anyhow::Result<Option<(StateRoot, Option<HistoryPoint>, String)>> {
     if let Some(proof) = VrpcClient::new(vrpc).inclusion(nullifier).await? {
         if !proof.verify(validator, nullifier) {
             anyhow::bail!("vRPC returned an invalid inclusion proof");
         }
         return Ok(Some((
             proof.signed_root.root,
-            proof.history_leaves,
+            proof.history_tip,
             format!(
                 "vRPC window B={}, tip {}",
                 proof.window_blocks,
@@ -649,7 +655,7 @@ async fn verified_inclusion(
     }
     Ok(Some((
         proof.signed_root.root,
-        proof.history_leaves,
+        proof.history_tip,
         format!(
             "archive full history, tip {}",
             proof.tip_height.map_or("none".into(), |h| h.to_string()),

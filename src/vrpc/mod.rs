@@ -183,26 +183,26 @@ where
             proof: ledger.compiled_non_inclusion_proof(&nullifier),
             signed_root: self.validator.sign(ledger.root()),
             window_blocks: self.config.window_blocks,
-            history_leaves: ledger.history_leaf_count(),
+            history_tip: ledger.history_tip(),
             tip_height: ledger.last_height(),
         }
     }
 
     /// A consistency proof that the current signed root extends the client's
-    /// anchor at `from_leaves` SMT-history leaves — how a client refreshes its
-    /// trusted root (see [`crate::wallet::Wallet::try_advance_anchor`]). Served
-    /// over any gap. `None` only if the range is empty/out of range
-    /// (`from_leaves >= to_leaves`, or `to_leaves` past the tip). Pins the target
-    /// to `to_leaves` so a concurrently advancing ledger cannot race the check.
+    /// anchor at `from` — how a client refreshes its trusted root (see
+    /// [`crate::wallet::Wallet::try_advance_anchor`]). Served over any gap.
+    /// `None` only if the range is empty/out of range (`from >= to`, or `to`
+    /// past the tip). Pins the target to `to` so a concurrently advancing
+    /// ledger cannot race the check.
     pub fn root_consistency(
         &self,
-        from_leaves: u64,
-        to_leaves: u64,
+        from: HistoryPoint,
+        to: HistoryPoint,
     ) -> Option<RootConsistencyResponse> {
         let ledger = self.ledger.lock().unwrap();
         Some(RootConsistencyResponse {
-            proof: ledger.history_consistency_proof(from_leaves, to_leaves)?,
-            to_history_leaves: to_leaves,
+            proof: ledger.history_consistency_proof(from, to)?,
+            to,
             signed_root: self.validator.sign(ledger.root()),
         })
     }
@@ -257,7 +257,7 @@ where
             proof: ledger.compiled_inclusion_proof(&nullifier)?,
             signed_root: self.validator.sign(ledger.root()),
             window_blocks: self.config.window_blocks,
-            history_leaves: ledger.history_leaf_count(),
+            history_tip: ledger.history_tip(),
             tip_height: ledger.last_height(),
         })
     }
@@ -274,7 +274,7 @@ impl ArchiveApi for FullVrpc {
             publisher: record.publisher,
             proof,
             signed_root: self.validator.sign(ledger.root()),
-            history_leaves: ledger.history_leaf_count(),
+            history_tip: ledger.history_tip(),
             tip_height: ledger.last_height(),
         })
     }
@@ -296,7 +296,11 @@ impl ArchiveApi for FullVrpc {
         FullVrpc::range_non_inclusion(self, nullifier, from, to)
     }
 
-    fn root_consistency(&self, from: u64, to: u64) -> Option<RootConsistencyResponse> {
+    fn root_consistency(
+        &self,
+        from: HistoryPoint,
+        to: HistoryPoint,
+    ) -> Option<RootConsistencyResponse> {
         FullVrpc::root_consistency(self, from, to)
     }
 
@@ -327,9 +331,10 @@ pub struct NonInclusionResponse {
     pub signed_root: SignedRoot,
     /// The consensus uniqueness window `B`.
     pub window_blocks: u32,
-    /// The SMT-history leaf count at `signed_root` — the target a client
-    /// requests a root-consistency proof up to when advancing its anchor.
-    pub history_leaves: u64,
+    /// The history point at `signed_root` — the target a client requests a
+    /// root-consistency proof up to when advancing its anchor. `None` on a
+    /// ledger with no nullifier-bearing block yet.
+    pub history_tip: Option<HistoryPoint>,
     /// The vRPC's last ingested DA height (freshness), or `None`.
     pub tip_height: Option<u32>,
 }
@@ -340,9 +345,9 @@ pub struct NonInclusionResponse {
 pub struct RootConsistencyResponse {
     /// The proof that `signed_root` extends the client's anchor.
     pub proof: MmrConsistencyProof,
-    /// The SMT-history leaf count at `signed_root` (the client's new anchor
-    /// count on success).
-    pub to_history_leaves: u64,
+    /// The history point at `signed_root` (the client's new anchor on
+    /// success).
+    pub to: HistoryPoint,
     /// The validator-signed root the proof advances to.
     pub signed_root: SignedRoot,
 }
@@ -358,7 +363,7 @@ impl RootConsistencyResponse {
     }
 
     /// Verify the signed root is by `expected_validator`, and return its
-    /// [`StateRoot`](crate::ledger::StateRoot) and history-leaf count so the
+    /// [`StateRoot`](crate::ledger::StateRoot) and history point so the
     /// caller can pass them to
     /// [`Wallet::try_advance_anchor`](crate::wallet::Wallet::try_advance_anchor)
     /// with `self.proof`. (The consistency proof itself is checked there,
@@ -532,9 +537,9 @@ pub struct InclusionResponse {
     pub signed_root: SignedRoot,
     /// The consensus uniqueness window `B`.
     pub window_blocks: u32,
-    /// The SMT-history leaf count at `signed_root` — the target a recipient
+    /// The history point at `signed_root` — the target a recipient
     /// requests a consistency proof up to when advancing its anchor.
-    pub history_leaves: u64,
+    pub history_tip: Option<HistoryPoint>,
     /// The vRPC's last ingested DA height (freshness), or `None`.
     pub tip_height: Option<u32>,
 }
@@ -570,9 +575,9 @@ impl InclusionResponse {
 
 #[cfg(test)]
 mod tests {
-    /// Shorthand for [`HistoryPoint::at_leaf_count`].
-    fn at(leaves: u64) -> HistoryPoint {
-        HistoryPoint::at_leaf_count(leaves)
+    /// Shorthand for [`HistoryPoint::at_leaf`].
+    fn at(index: u64) -> HistoryPoint {
+        HistoryPoint::at_leaf(index)
     }
 
     use super::*;
@@ -669,29 +674,29 @@ mod tests {
             vrpc.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
         let fresh = sigil(99).nullifier();
-        let leaves = vrpc.non_inclusion(fresh).history_leaves; // 6
+        let tip = vrpc.non_inclusion(fresh).history_tip.unwrap(); // index 5
 
-        // A fresh nullifier's range over [anchor=1, tip] self-verifies across a
+        // A fresh nullifier's range over [first leaf, tip] self-verifies across a
         // wire round-trip, for the caller's own known window B = 2.
-        let response = vrpc.range_non_inclusion(fresh, at(1), at(leaves)).unwrap();
+        let response = vrpc.range_non_inclusion(fresh, at(0), tip).unwrap();
         let wire = RangeNonInclusionResponse::from_bytes(&response.to_bytes()).unwrap();
-        assert!(wire.verify(&validator, &fresh, at(1), at(leaves), 2));
+        assert!(wire.verify(&validator, &fresh, at(0), tip, 2));
 
         // It is bound to every term the caller asked about: the nullifier, the
         // anchor (a server must not shrink the range by moving it forward), the
         // tip (nor shrink it by stopping at an older tip), the window B, and the
         // validator.
-        assert!(!wire.verify(&validator, &sigil(98).nullifier(), at(1), at(leaves), 2));
-        assert!(!wire.verify(&validator, &fresh, at(2), at(leaves), 2));
-        assert!(!wire.verify(&validator, &fresh, at(1), at(leaves - 1), 2));
-        assert!(!wire.verify(&validator, &fresh, at(1), at(leaves), 3));
+        assert!(!wire.verify(&validator, &sigil(98).nullifier(), at(0), tip, 2));
+        assert!(!wire.verify(&validator, &fresh, at(1), tip, 2));
+        assert!(!wire.verify(&validator, &fresh, at(0), at(tip.index() - 1), 2));
+        assert!(!wire.verify(&validator, &fresh, at(0), tip, 3));
         let other = ValidatorKey::new(SecretKey::from_slice(&[8u8; 32]).unwrap()).public();
-        assert!(!wire.verify(&other, &fresh, at(1), at(leaves), 2));
+        assert!(!wire.verify(&other, &fresh, at(0), tip, 2));
 
         // A nullifier spent within the range does not get a valid range proof.
         let spent = sigil(3).nullifier();
-        let spent_range = vrpc.range_non_inclusion(spent, at(1), at(leaves)).unwrap();
-        assert!(!spent_range.verify(&validator, &spent, at(1), at(leaves), 2));
+        let spent_range = vrpc.range_non_inclusion(spent, at(0), tip).unwrap();
+        assert!(!spent_range.verify(&validator, &spent, at(0), tip, 2));
     }
 
     #[test]
@@ -715,15 +720,13 @@ mod tests {
             archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
         let fresh = sigil(99).nullifier();
-        let leaves = vrpc.non_inclusion(fresh).history_leaves; // 10
+        let tip = vrpc.non_inclusion(fresh).history_tip.unwrap(); // index 9
 
         // The anchor is older than the vRPC retains, so the vRPC cannot tile it…
-        assert!(vrpc.range_non_inclusion(fresh, at(1), at(leaves)).is_none());
+        assert!(vrpc.range_non_inclusion(fresh, at(0), tip).is_none());
         // …but the archive tiles the whole gap, and it self-verifies.
-        let response = archive
-            .range_non_inclusion(fresh, at(1), at(leaves))
-            .unwrap();
-        assert!(response.verify(&vpub, &fresh, at(1), at(leaves), 2));
+        let response = archive.range_non_inclusion(fresh, at(0), tip).unwrap();
+        assert!(response.verify(&vpub, &fresh, at(0), tip, 2));
     }
 
     #[test]
