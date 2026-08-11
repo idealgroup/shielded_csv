@@ -19,14 +19,6 @@
 //!
 //! Both tags and both layouts are consensus format: every node must compute the
 //! same digest for the same input.
-//!
-//! # Note on circuit cost
-//!
-//! SHA-256 is *not* SNARK-friendly — a compression function is tens of
-//! thousands of constraints, against a few hundred for an algebraic hash like
-//! Poseidon. This crate's PCD circuits are stubs (see the repo `CLAUDE.md`), so
-//! nothing pays that cost today, but a real recursive prover would want an
-//! algebraic hash here instead. Swapping it back is confined to this module.
 
 use bitcoin::hashes::{Hash, HashEngine, sha256};
 use sparse_merkle_tree::{H256, traits::Hasher};

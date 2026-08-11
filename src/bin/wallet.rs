@@ -8,8 +8,9 @@
 //!    each payer its own)
 //! wallet mint --amount 10                       # bootstrap a balance (no bridge yet)
 //! wallet send --to <addr-hex> --amount 3        # pay: debit, publish the sigil, emit a coin
-//!   (with --vrpc/--validator, advances the anchor and checks the nullifier is
-//!    unspent over the consensus window B)
+//!   (with --vrpc/--validator, advances the anchor, checks the nullifier is
+//!    unspent over the window B, and proves it unspent over the whole lifetime
+//!    of the current key; --archive covers spans past the vRPC's retention)
 //! wallet receive --coin <code>                  # ingest a coin someone sent you
 //!   (the code names its payee; a coin addressed to another wallet is refused.
 //!    With --vrpc/--validator, verifies the sender's spend landed first;
@@ -33,7 +34,8 @@ use secp256k1::XOnlyPublicKey;
 
 use shielded_csv::archive::client::ArchiveClient;
 use shielded_csv::config::Config;
-use shielded_csv::ledger::StateRoot;
+use shielded_csv::hash::ZERO_DIGEST;
+use shielded_csv::ledger::{HistoryPoint, StateRoot, WINDOW_BLOCKS};
 use shielded_csv::resource::{id::Address, value::Value};
 use shielded_csv::vrpc::client::VrpcClient;
 use shielded_csv::wallet::{CoinCode, PublisherClient, Wallet};
@@ -58,6 +60,10 @@ struct Cli {
     /// The vRPC validator's x-only pubkey (hex, 32 bytes) to pin proofs to.
     #[arg(long)]
     validator: Option<String>,
+    /// The uniqueness window `B`, overriding `window` in the config file. Only
+    /// set this to talk to a network running a different `B`.
+    #[arg(long)]
+    window: Option<u32>,
     /// Archive REST endpoint. Optional fallback for inclusion lookups
     /// (`receive`, `confirm`) when a nullifier has expired from the vRPC's
     /// window: the archive proves inclusion over the full history.
@@ -147,6 +153,7 @@ fn main() -> anyhow::Result<()> {
         publisher,
         vrpc,
         validator,
+        window,
         archive,
         keyfile,
         command,
@@ -160,6 +167,7 @@ fn main() -> anyhow::Result<()> {
     let vrpc = vrpc.or(file.wallet_vrpc());
     let archive = archive.or(file.wallet_archive());
     let validator = validator.or(file.validator);
+    let window = window.or(file.window).unwrap_or(WINDOW_BLOCKS);
     let keyfile = keyfile
         .or(file.wallet.keyfile)
         .unwrap_or_else(|| PathBuf::from(".data/wallet.bin"));
@@ -173,6 +181,7 @@ fn main() -> anyhow::Result<()> {
             vrpc.as_deref(),
             validator.as_deref(),
             archive.as_deref(),
+            window,
             &keyfile,
             &to,
             amount,
@@ -241,7 +250,9 @@ async fn init(vrpc: Option<&str>, validator: Option<&str>, keyfile: &Path) -> an
         _ => None,
     };
     let wallet = match bound {
-        Some((root, leaves)) => Wallet::generate_at(&mut rng, root, leaves),
+        Some((root, leaves)) => {
+            Wallet::generate_at(&mut rng, root, HistoryPoint::at_leaf_count(leaves))
+        }
         None => Wallet::generate(&mut rng),
     };
     write_keyfile(keyfile, &wallet.to_keyfile())?;
@@ -308,6 +319,7 @@ async fn send(
     vrpc: Option<&str>,
     validator: Option<&str>,
     archive: Option<&str>,
+    window: u32,
     keyfile: &Path,
     to: &str,
     amount: u64,
@@ -360,6 +372,16 @@ async fn send(
                 proof.window_blocks,
                 proof.tip_height.map_or("none".into(), |h| h.to_string()),
             );
+            check_lifetime_uniqueness(
+                &wallet,
+                vrpc,
+                archive,
+                &validator,
+                &root,
+                history_leaves,
+                window,
+            )
+            .await?;
             wallet
                 .send(recipient, Value(amount))
                 .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -528,6 +550,67 @@ async fn advance_anchor(
                  root; refusing to publish"
             )
         })
+}
+
+/// Prove the upcoming nullifier unspent over the whole lifetime of the wallet's
+/// current ephemeral key — [`Wallet::range_anchor`] up to `tip_leaves`.
+///
+/// Tiles come from the vRPC while the span is within its retention `B'`, else
+/// from the archive.
+///
+/// A ledger with no nullifier-bearing block yet has no range to tile, which
+/// `signed_root` attests: at size 0 the SMT-history MMR roots to `ZERO_DIGEST`.
+/// The served leaf count carries no signature.
+async fn check_lifetime_uniqueness(
+    wallet: &Wallet,
+    vrpc: &str,
+    archive: Option<&str>,
+    validator: &XOnlyPublicKey,
+    signed_root: &StateRoot,
+    tip_leaves: u64,
+    window_blocks: u32,
+) -> anyhow::Result<()> {
+    let tip = HistoryPoint::at_leaf_count(tip_leaves);
+    let from = wallet.range_anchor();
+    if signed_root.smt_history.is_none_or(|h| h == ZERO_DIGEST) {
+        println!(
+            "  lifetime:   no history to range over — the signed root attests an empty ledger"
+        );
+        return Ok(());
+    }
+    if tip < from {
+        anyhow::bail!(
+            "the vRPC served tip {tip_leaves} behind this wallet's own key anchor {from} on a \
+             non-empty ledger — not publishing"
+        );
+    }
+    let nullifier = wallet.next_nullifier();
+    let (range, source) = match VrpcClient::new(vrpc)
+        .range_non_inclusion(&nullifier, from, tip)
+        .await?
+    {
+        Some(range) => (range, "vRPC"),
+        None => {
+            let archive = archive.context(
+                "the vRPC has pruned the range needed to prove lifetime uniqueness; configure \
+                 --archive for the full-history fallback",
+            )?;
+            let range = ArchiveClient::new(archive)
+                .range_non_inclusion(&nullifier, from, tip)
+                .await?
+                .context("the archive could not tile the lifetime range for this nullifier")?;
+            (range, "archive")
+        }
+    };
+    wallet
+        .verify_lifetime_uniqueness(&range, validator, tip, window_blocks)
+        .map_err(|e| anyhow::anyhow!("{e} — not publishing"))?;
+    println!(
+        "  lifetime:   nullifier unspent across leaves {from}..={tip} \
+         ({} tiles, via {source})",
+        range.range.tiles.len(),
+    );
+    Ok(())
 }
 
 /// Look up a *verified* inclusion proof for `nullifier`: the vRPC's window

@@ -31,7 +31,7 @@ use axum::{
 use serde::Serialize;
 use tokio::sync::Mutex;
 
-use crate::ledger::{Ledger, LedgerState, WindowQueries};
+use crate::ledger::{HistoryPoint, Ledger, LedgerState, WindowQueries};
 use crate::rpc::server::{OCTET_STREAM, parse_nullifier};
 use crate::vrpc::VrpcService;
 
@@ -160,7 +160,11 @@ where
         Ok(nullifier) => nullifier,
         Err(response) => return response,
     };
-    match vrpc.lock().await.range_non_inclusion(nullifier, from, to) {
+    match vrpc.lock().await.range_non_inclusion(
+        nullifier,
+        HistoryPoint::at_leaf_count(from),
+        HistoryPoint::at_leaf_count(to),
+    ) {
         Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
         None => (
             StatusCode::NOT_FOUND,

@@ -38,7 +38,8 @@ use shielded_csv::config::Config;
 use shielded_csv::da::memory::MemoryDa;
 use shielded_csv::da::{NullifierDa, NullifierScanner};
 use shielded_csv::ledger::{
-    Cursor, FullState, Ledger, LedgerConfig, NonInclusionOnly, SharedLedger, ValidatorKey, share,
+    Cursor, FullState, Ledger, LedgerConfig, NonInclusionOnly, SharedLedger, ValidatorKey,
+    WINDOW_BLOCKS, share,
 };
 use shielded_csv::publisher::server as publisher_server;
 use shielded_csv::publisher::{Publisher, PublisherConfig, PublisherKey, server::SharedPublisher};
@@ -138,7 +139,7 @@ async fn main() -> anyhow::Result<()> {
 
     let settings = Settings {
         da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
-        window: opts.window.or(file.window).unwrap_or(8),
+        window: opts.window.or(file.window).unwrap_or(WINDOW_BLOCKS),
         secret: opts.secret.or(file.secret),
         marker: opts.marker.or(file.marker).unwrap_or_default(),
         publisher: file

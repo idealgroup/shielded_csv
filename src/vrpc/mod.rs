@@ -41,9 +41,9 @@ use crate::ledger::smt::{
     CompiledInclusionProof, CompiledNonInclusionProof, SmtAccumulator, key_of,
 };
 use crate::ledger::{
-    BlockOutcome, Cursor, FullState, HistoricalNonInclusion, HistoryQueries, Ledger, LedgerConfig,
-    LedgerState, NonInclusionOnly, RangeNonInclusion, SharedLedger, SignedRoot, ValidatorKey,
-    WindowQueries, share,
+    BlockOutcome, Cursor, FullState, HistoricalNonInclusion, HistoryPoint, HistoryQueries, Ledger,
+    LedgerConfig, LedgerState, NonInclusionOnly, RangeNonInclusion, SharedLedger, SignedRoot,
+    ValidatorKey, WindowQueries, share,
 };
 
 pub mod client;
@@ -227,20 +227,20 @@ where
 
     /// A complete, self-verifying *range* non-inclusion response: `nullifier`
     /// was absent from the consensus window across every nullifier-bearing
-    /// block from SMT-history leaf `from_leaves` to `to_leaves` — the
-    /// lifetime-uniqueness proof, tiled from window snapshots. `None` if the
-    /// range is empty/out of range or an older hop has been pruned beyond this
-    /// vRPC's retention (the caller falls back to an archive).
+    /// block over the history range `[from, to]` — the lifetime-uniqueness
+    /// proof, tiled from window snapshots. `None` if the range is empty/out of
+    /// range or an older hop has been pruned beyond this vRPC's retention (the
+    /// caller falls back to an archive).
     pub fn range_non_inclusion(
         &self,
         nullifier: Digest,
-        from_leaves: u64,
-        to_leaves: u64,
+        from: HistoryPoint,
+        to: HistoryPoint,
     ) -> Option<RangeNonInclusionResponse> {
         let ledger = self.ledger.lock().unwrap();
         Some(RangeNonInclusionResponse {
             nullifier,
-            range: ledger.range_non_inclusion(&nullifier, from_leaves, to_leaves)?,
+            range: ledger.range_non_inclusion(&nullifier, from, to)?,
             signed_root: self.validator.sign(ledger.root()),
             window_blocks: self.config.window_blocks,
             tip_height: ledger.last_height(),
@@ -290,10 +290,10 @@ impl ArchiveApi for FullVrpc {
     fn range_non_inclusion(
         &self,
         nullifier: Digest,
-        from_leaves: u64,
-        to_leaves: u64,
+        from: HistoryPoint,
+        to: HistoryPoint,
     ) -> Option<RangeNonInclusionResponse> {
-        FullVrpc::range_non_inclusion(self, nullifier, from_leaves, to_leaves)
+        FullVrpc::range_non_inclusion(self, nullifier, from, to)
     }
 
     fn root_consistency(&self, from: u64, to: u64) -> Option<RootConsistencyResponse> {
@@ -485,33 +485,25 @@ impl RangeNonInclusionResponse {
         crate::wire::decode_exact(bytes)
     }
 
-    /// Verify the range proves `expected_nullifier` absent across the whole
-    /// span the caller asked about, against a root signed by *exactly*
-    /// `expected_validator`. In order: the response answers the nullifier, the
-    /// **anchor** (`expected_anchor_leaves`) *and* the **tip**
-    /// (`expected_tip_leaves`) requested — a server must not silently shrink the
-    /// range at either end (moving the anchor forward, or stopping at an older
-    /// tip where the nullifier happened to still be absent); the response's
-    /// tiling window matches the caller's own known `window_blocks` (see the
-    /// soundness precondition on [`RangeNonInclusion::verify`]); the current
-    /// root is signed and carries an SMT-history commitment; and the tiles cover
-    /// the range against it.
-    ///
-    /// `expected_tip_leaves` is the leaf count the caller believes is current
-    /// (it requested the range up to it); binding it here is what makes the
-    /// proof mean "absent up to *now*" rather than "up to some root the server
-    /// chose".
+    /// Verify the range proves `expected_nullifier` absent across the span the
+    /// caller asked about, against a root signed by *exactly*
+    /// `expected_validator`. In order: the response answers the nullifier and
+    /// both requested endpoints (`expected_anchor`, `expected_tip`), so a server
+    /// can shrink the range at neither end; its tiling window matches
+    /// `window_blocks` (see the soundness precondition on
+    /// [`RangeNonInclusion::verify`]); the current root is signed and carries an
+    /// SMT-history commitment; and the tiles cover the range against it.
     pub fn verify(
         &self,
         expected_validator: &XOnlyPublicKey,
         expected_nullifier: &Digest,
-        expected_anchor_leaves: u64,
-        expected_tip_leaves: u64,
+        expected_anchor: HistoryPoint,
+        expected_tip: HistoryPoint,
         window_blocks: u32,
     ) -> bool {
         if &self.nullifier != expected_nullifier
-            || self.range.anchor_leaves != expected_anchor_leaves
-            || self.range.tip_leaves != expected_tip_leaves
+            || self.range.anchor != expected_anchor
+            || self.range.tip != expected_tip
             || self.window_blocks != window_blocks
         {
             return false;
@@ -578,6 +570,11 @@ impl InclusionResponse {
 
 #[cfg(test)]
 mod tests {
+    /// Shorthand for [`HistoryPoint::at_leaf_count`].
+    fn at(leaves: u64) -> HistoryPoint {
+        HistoryPoint::at_leaf_count(leaves)
+    }
+
     use super::*;
     use crate::testing::{bundle, sigil};
     use secp256k1::SecretKey;
@@ -676,25 +673,25 @@ mod tests {
 
         // A fresh nullifier's range over [anchor=1, tip] self-verifies across a
         // wire round-trip, for the caller's own known window B = 2.
-        let response = vrpc.range_non_inclusion(fresh, 1, leaves).unwrap();
+        let response = vrpc.range_non_inclusion(fresh, at(1), at(leaves)).unwrap();
         let wire = RangeNonInclusionResponse::from_bytes(&response.to_bytes()).unwrap();
-        assert!(wire.verify(&validator, &fresh, 1, leaves, 2));
+        assert!(wire.verify(&validator, &fresh, at(1), at(leaves), 2));
 
         // It is bound to every term the caller asked about: the nullifier, the
         // anchor (a server must not shrink the range by moving it forward), the
         // tip (nor shrink it by stopping at an older tip), the window B, and the
         // validator.
-        assert!(!wire.verify(&validator, &sigil(98).nullifier(), 1, leaves, 2));
-        assert!(!wire.verify(&validator, &fresh, 2, leaves, 2));
-        assert!(!wire.verify(&validator, &fresh, 1, leaves - 1, 2));
-        assert!(!wire.verify(&validator, &fresh, 1, leaves, 3));
+        assert!(!wire.verify(&validator, &sigil(98).nullifier(), at(1), at(leaves), 2));
+        assert!(!wire.verify(&validator, &fresh, at(2), at(leaves), 2));
+        assert!(!wire.verify(&validator, &fresh, at(1), at(leaves - 1), 2));
+        assert!(!wire.verify(&validator, &fresh, at(1), at(leaves), 3));
         let other = ValidatorKey::new(SecretKey::from_slice(&[8u8; 32]).unwrap()).public();
-        assert!(!wire.verify(&other, &fresh, 1, leaves, 2));
+        assert!(!wire.verify(&other, &fresh, at(1), at(leaves), 2));
 
         // A nullifier spent within the range does not get a valid range proof.
         let spent = sigil(3).nullifier();
-        let spent_range = vrpc.range_non_inclusion(spent, 1, leaves).unwrap();
-        assert!(!spent_range.verify(&validator, &spent, 1, leaves, 2));
+        let spent_range = vrpc.range_non_inclusion(spent, at(1), at(leaves)).unwrap();
+        assert!(!spent_range.verify(&validator, &spent, at(1), at(leaves), 2));
     }
 
     #[test]
@@ -721,10 +718,12 @@ mod tests {
         let leaves = vrpc.non_inclusion(fresh).history_leaves; // 10
 
         // The anchor is older than the vRPC retains, so the vRPC cannot tile it…
-        assert!(vrpc.range_non_inclusion(fresh, 1, leaves).is_none());
+        assert!(vrpc.range_non_inclusion(fresh, at(1), at(leaves)).is_none());
         // …but the archive tiles the whole gap, and it self-verifies.
-        let response = archive.range_non_inclusion(fresh, 1, leaves).unwrap();
-        assert!(response.verify(&vpub, &fresh, 1, leaves, 2));
+        let response = archive
+            .range_non_inclusion(fresh, at(1), at(leaves))
+            .unwrap();
+        assert!(response.verify(&vpub, &fresh, at(1), at(leaves), 2));
     }
 
     #[test]

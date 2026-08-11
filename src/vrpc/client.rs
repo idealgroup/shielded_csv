@@ -9,7 +9,7 @@
 use secp256k1::XOnlyPublicKey;
 
 use crate::hash::Digest;
-use crate::ledger::SignedRoot;
+use crate::ledger::{HistoryPoint, SignedRoot};
 use crate::rpc::HttpClient;
 use crate::vrpc::{
     HistoricalNonInclusionResponse, InclusionResponse, NonInclusionResponse,
@@ -68,20 +68,20 @@ impl VrpcClient {
     }
 
     /// Fetch a range non-inclusion proof: `nullifier` was absent across every
-    /// nullifier-bearing block from SMT-history leaf `from_leaves` to
-    /// `to_leaves` (`GET /non-inclusion-range/{hex}/{from}/{to}`). `Ok(None)`
+    /// nullifier-bearing block over the history range `[from, to]`
+    /// (`GET /non-inclusion-range/{hex}/{from}/{to}`). `Ok(None)`
     /// if the range is empty or an older hop is pruned beyond the vRPC's
     /// retention (HTTP 404) — the caller falls back to an archive. The response
     /// self-verifies via [`RangeNonInclusionResponse::verify`].
     pub async fn range_non_inclusion(
         &self,
         nullifier: &Digest,
-        from_leaves: u64,
-        to_leaves: u64,
+        from: HistoryPoint,
+        to: HistoryPoint,
     ) -> Result<Option<RangeNonInclusionResponse>, ClientError> {
         self.http
             .get_optional(&format!(
-                "non-inclusion-range/{}/{from_leaves}/{to_leaves}",
+                "non-inclusion-range/{}/{from}/{to}",
                 hex::encode(nullifier)
             ))
             .await
@@ -130,6 +130,11 @@ impl VrpcClient {
 
 #[cfg(test)]
 mod tests {
+    /// Shorthand for [`HistoryPoint::at_leaf_count`].
+    fn at(leaves: u64) -> HistoryPoint {
+        HistoryPoint::at_leaf_count(leaves)
+    }
+
     use super::*;
     use crate::testing::{bundle, sigil, spawn_router, validator_key};
     use crate::vrpc::server;
@@ -240,15 +245,15 @@ mod tests {
         // The range over [anchor=1, tip] round-trips and self-verifies for the
         // caller's known window B = 4.
         let response = client
-            .range_non_inclusion(&fresh, 1, leaves)
+            .range_non_inclusion(&fresh, at(1), at(leaves))
             .await
             .unwrap()
             .unwrap();
-        assert!(response.verify(&vpub, &fresh, 1, leaves, 4));
+        assert!(response.verify(&vpub, &fresh, at(1), at(leaves), 4));
         // A range whose target runs past the tip is out of range → 404 (None).
         assert!(
             client
-                .range_non_inclusion(&fresh, 1, leaves + 1)
+                .range_non_inclusion(&fresh, at(1), at(leaves + 1))
                 .await
                 .unwrap()
                 .is_none()

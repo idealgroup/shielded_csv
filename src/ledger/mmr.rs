@@ -362,23 +362,14 @@ impl MmrAccumulator {
     }
 }
 
-/// The inclusion MMR reduced to its **peaks**: the O(log n) state that is
-/// sufficient to keep appending and to produce the same root as a full
-/// [`MmrAccumulator`], without storing any interior node or leaf.
-///
-/// This is what lets a *pruned* node (the vRPC shape) maintain the spec's
-/// "every full node maintains the append-only MMR" without archival storage:
-/// its signed [`StateRoot`](super::StateRoot) then commits to the inclusion
-/// accumulator like everyone else's, and only proof *service* stays archival.
-/// It deliberately cannot produce inclusion or consistency proofs — those need
-/// the discarded nodes — so it implements neither accumulator trait.
+/// The inclusion MMR reduced to its **peaks**: the O(log n) state sufficient
+/// to keep appending and to produce the same root as a full
+/// [`MmrAccumulator`].
 ///
 /// Append is the binary-counter carry: a new leaf is a height-0 peak, and
-/// equal-height neighbours merge until heights are strictly decreasing —
-/// exactly the peaks the full MMR would have, so the bagged root matches
-/// (asserted leaf-for-leaf in the tests). Bagging follows the wrapped
-/// library's order: fold the peaks right to left, merged peak as the *left*
-/// operand.
+/// equal-height neighbours merge until heights are strictly decreasing.
+/// Bagging folds the peaks right to left with the merged peak as the left
+/// operand, matching the wrapped library (asserted leaf-for-leaf in tests).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeakMmr {
     /// Peak digests, leftmost (highest) first, strictly decreasing height.

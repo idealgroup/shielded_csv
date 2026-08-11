@@ -32,8 +32,9 @@ pub const DEFAULT_FILE: &str = "shielded_csv.toml";
 pub struct Config {
     /// DA backend for all services: `memory` or `mutinynet`.
     pub da: Option<String>,
-    /// The consensus uniqueness window `B`, in nullifier-bearing blocks —
-    /// a protocol parameter, identical for every service.
+    /// The consensus uniqueness window `B`, in nullifier-bearing blocks — a
+    /// protocol parameter, identical for every service and every wallet.
+    /// Unset means [`WINDOW_BLOCKS`](crate::ledger::WINDOW_BLOCKS).
     pub window: Option<u32>,
     /// Funded secret key (hex) for the DA layer (publishing and scanner
     /// construction).

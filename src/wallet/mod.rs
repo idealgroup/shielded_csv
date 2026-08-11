@@ -35,19 +35,27 @@
 //! sending bumps the index. Addresses never change with it. State is persisted
 //! as a bincode keyfile, but every address is re-derivable from the seed plus the
 //! issued-address counter, so a seed-only recovery restores them all.
+//!
+//! # Lifetime-uniqueness anchor
+//!
+//! [`Wallet::key_anchor`] is the [`HistoryPoint`] at which the current ephemeral
+//! key came into existence — the start of the range a lifetime non-inclusion
+//! proof must cover ([`Wallet::verify_lifetime_uniqueness`]).
 
 use rand::{RngExt, rngs::StdRng};
+use secp256k1::XOnlyPublicKey;
 use serde::{Deserialize, Serialize};
 
 use crate::account::{AccountState, BalanceError};
 use crate::claim::coin::Coin;
 use crate::claim::sigil::AccountStateCommitment;
 use crate::hash::{Digest, ZERO_DIGEST};
-use crate::ledger::StateRoot;
 use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
+use crate::ledger::{HistoryPoint, StateRoot};
 use crate::resource::id::{Address, IDSeed, PrivateKey};
 use crate::resource::value::Value;
 use crate::transaction::{Transaction, TxProof};
+use crate::vrpc::RangeNonInclusionResponse;
 
 pub mod client;
 
@@ -74,10 +82,10 @@ pub struct Wallet {
     /// position the anchor's `smt_history` root commits to. A new root is
     /// only trusted if it proves an append-only extension from here.
     anchor_history_leaves: u64,
-    /// SMT-history leaf count at which the *current* ephemeral key came into
-    /// existence — the start of its lifetime-uniqueness range. See
-    /// [`Wallet::key_anchor_leaves`].
-    key_anchor_leaves: u64,
+    /// The point in ledger history at which the *current* ephemeral key came
+    /// into existence — the start of its lifetime-uniqueness range. See
+    /// [`Wallet::key_anchor`].
+    key_anchor: HistoryPoint,
     /// How many diversified addresses have been issued; blind indices
     /// `0..addresses_issued` are this account's.
     addresses_issued: u32,
@@ -108,9 +116,9 @@ struct Persisted {
     /// identity, with the seed: losing it would derive a different account.
     #[serde(default)]
     id_accumulator: Digest,
-    /// SMT-history leaf count at which the current ephemeral key was created.
+    /// The history point at which the current ephemeral key was created.
     #[serde(default)]
-    key_anchor_leaves: u64,
+    key_anchor: HistoryPoint,
     /// How many diversified addresses have been issued. The only address state
     /// worth persisting — the blinds themselves re-derive from the seed, so a
     /// seed-plus-counter recovery restores every address.
@@ -123,35 +131,31 @@ impl Wallet {
     /// ledger accumulator. Fully offline and always available.
     ///
     /// The empty root is the sound fallback (see the module docs): it costs only
-    /// a longer genesis lifetime-uniqueness range — `key_anchor_leaves` is `0`,
-    /// so that range spans all history — and never blocks address issuance.
+    /// a longer genesis lifetime-uniqueness range — `key_anchor` is
+    /// [`HistoryPoint::GENESIS`], so that range spans all history — and never
+    /// blocks address issuance.
     /// Prefer [`Self::generate_at`] when a root is already known.
     pub fn generate(rng: &mut StdRng) -> Self {
-        Self::generate_at(rng, StateRoot::empty(), 0)
+        Self::generate_at(rng, StateRoot::empty(), HistoryPoint::GENESIS)
     }
 
     /// A **warm** wallet: as [`Self::generate`], but with its ID bound to
-    /// `root`'s **inclusion MMR root** (at `root_leaves` SMT-history leaves) —
-    /// the best accumulator the device knows, cached from a prior sync or
-    /// fetched now.
+    /// `root`'s **inclusion MMR root** (the [`HistoryPoint`] `at`) — the best
+    /// accumulator the device knows, cached from a prior sync or fetched now.
     ///
-    /// The ID binds the inclusion root specifically, not the whole
-    /// [`StateRoot`] digest: the MMR is append-only, so "this accumulator is
-    /// in the history of the current one" stays provable forever by a
-    /// consistency proof against any later signed root, with no archival
-    /// replay — the check the spec's *Update Global Accumulator* transition
-    /// needs, and one a flat three-root digest cannot support. Every node
-    /// shape signs it (the pruned shape via its peaks-only MMR).
+    /// The ID binds the inclusion MMR root: it is append-only, so the bound
+    /// root stays provable as an ancestor of any later signed root by a
+    /// consistency proof — the spec's *Update Global Accumulator* check — and
+    /// every node shape signs it (the pruned shape via its peaks-only MMR).
     ///
-    /// Any real root is sound; a stale one only lengthens the genesis range.
-    /// A root *without* an inclusion commitment degrades to the cold binding
-    /// (empty accumulator, anchor `0`) rather than pinning an anchor the bound
-    /// accumulator could not back. Nothing here needs connectivity — the
-    /// caller resolves where `root` came from.
-    pub fn generate_at(rng: &mut StdRng, root: StateRoot, root_leaves: u64) -> Self {
-        let (id_accumulator, key_anchor_leaves) = match root.inclusion {
-            Some(mmr_root) => (mmr_root, root_leaves),
-            None => (ZERO_DIGEST, 0),
+    /// Any real root is sound; a stale one only lengthens the genesis range,
+    /// and a root carrying no inclusion commitment degrades to the cold
+    /// binding (empty accumulator, [`HistoryPoint::GENESIS`]). Nothing here
+    /// needs connectivity — the caller resolves where `root` came from.
+    pub fn generate_at(rng: &mut StdRng, root: StateRoot, at: HistoryPoint) -> Self {
+        let (id_accumulator, key_anchor) = match root.inclusion {
+            Some(mmr_root) => (mmr_root, at),
+            None => (ZERO_DIGEST, HistoryPoint::GENESIS),
         };
         Self::build(Persisted {
             seed: rng.random(),
@@ -164,7 +168,7 @@ impl Wallet {
             last_nullifier: None,
             anchor_history_leaves: 0,
             id_accumulator,
-            key_anchor_leaves,
+            key_anchor,
             addresses_issued: 1,
         })
     }
@@ -178,7 +182,7 @@ impl Wallet {
             id_accumulator: p.id_accumulator,
             last_nullifier: p.last_nullifier,
             anchor_history_leaves: p.anchor_history_leaves,
-            key_anchor_leaves: p.key_anchor_leaves,
+            key_anchor: p.key_anchor,
             addresses_issued: p.addresses_issued.max(1),
             state: AccountState {
                 identity,
@@ -281,28 +285,28 @@ impl Wallet {
         self.ephemeral_privkey().derive_pubkey().to_bytes()
     }
 
-    /// The SMT-history leaf count at which the current ephemeral key came into
-    /// existence — the anchor of its lifetime-uniqueness range:
+    /// The point at which the current ephemeral key came into existence — the
+    /// anchor of its lifetime-uniqueness range, and a lower bound on any spend
+    /// of that key:
     ///
-    /// - **genesis key**: the leaf count of the root it was bound to. Per spec
-    ///   `gen_privkey = H(seed, com(ledger))`, so the key could not exist
-    ///   before that root and nothing earlier can be a spend of it.
-    /// - **every later key**: the leaf count the previous sigil — the one that
-    ///   committed to this key — was signed against. That sigil could not be
-    ///   published before its own anchor, so its landing ordinal is at or after
-    ///   this count, and a range starting here covers everything from the
-    ///   moment the key became spendable.
+    /// - **genesis key**: the point of the root the ID bound. Per spec
+    ///   `gen_privkey = H(seed, com(ledger))`, so the key postdates that root.
+    /// - **every later key**: the point the sigil committing to it was signed
+    ///   against, which is at or before that sigil's landing ordinal.
     ///
-    /// `0` means a **cold-generated** account, whose ID bound the empty ledger
-    /// accumulator: there is no ledger point to start from, so the range spans
-    /// all history instead (see [`Self::range_anchor_leaves`]) — sound, just
-    /// longer, and the price of issuing an address with no connectivity.
+    /// [`HistoryPoint::GENESIS`] marks a cold-generated account, whose ID bound
+    /// the empty accumulator; [`Self::range_anchor`] widens it to all history.
     ///
-    /// It is deliberately *not* caller-supplied: it is the wallet's own record
-    /// of its own key history, advanced only by anchors it verified. A server
-    /// cannot move it forward to trivialise the range.
-    pub fn key_anchor_leaves(&self) -> u64 {
-        self.key_anchor_leaves
+    /// Advanced only by anchors the wallet verified itself.
+    pub fn key_anchor(&self) -> HistoryPoint {
+        self.key_anchor
+    }
+
+    /// The point a lifetime-uniqueness range starts at: [`Self::key_anchor`],
+    /// with a cold account's [`HistoryPoint::GENESIS`] widened to the first
+    /// leaf — the full-history range.
+    pub fn range_anchor(&self) -> HistoryPoint {
+        HistoryPoint::at_leaf_count(self.key_anchor.leaf_count().max(1))
     }
 
     /// The SMT-history leaf count the current anchor commits to (0 before the
@@ -413,12 +417,35 @@ impl Wallet {
         let sigil =
             nullified_key.sign_account_state(&self.commitment(), self.state.ledger_state.digest());
         self.last_nullifier = Some(sigil.nullifier());
-        // The key just rotated into `public_key` comes into existence with this
-        // sigil, which cannot land before the root it is anchored to — so that
-        // root's leaf count anchors the new key's lifetime-uniqueness range.
-        self.key_anchor_leaves = self.anchor_history_leaves;
+        // The key rotated in here is committed by this sigil, which cannot land
+        // before the root it is anchored to: that root anchors its lifetime.
+        self.key_anchor = HistoryPoint::at_leaf_count(self.anchor_history_leaves);
         let tx = Transaction::new(sigil, TxProof);
         Ok((coin, tx))
+    }
+
+    /// Check a [`RangeNonInclusionResponse`] proves the wallet's *next*
+    /// nullifier unspent from [`Self::range_anchor`] up to `tip`.
+    ///
+    /// The anchor is the wallet's own, so a response covering a shorter range
+    /// than the wallet's key history fails the check.
+    pub fn verify_lifetime_uniqueness(
+        &self,
+        response: &RangeNonInclusionResponse,
+        validator: &XOnlyPublicKey,
+        tip: HistoryPoint,
+        window_blocks: u32,
+    ) -> Result<(), WalletError> {
+        response
+            .verify(
+                validator,
+                &self.next_nullifier(),
+                self.range_anchor(),
+                tip,
+                window_blocks,
+            )
+            .then_some(())
+            .ok_or(WalletError::NotLifetimeUnique)
     }
 
     /// The nullifier of the last published transition, if any — what a
@@ -445,7 +472,7 @@ impl Wallet {
             last_nullifier: self.last_nullifier,
             anchor_history_leaves: self.anchor_history_leaves,
             id_accumulator: self.id_accumulator,
-            key_anchor_leaves: self.key_anchor_leaves,
+            key_anchor: self.key_anchor,
             addresses_issued: self.addresses_issued,
         };
         bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
@@ -546,6 +573,9 @@ pub enum WalletError {
     /// A new ledger root could not be proven to extend the wallet's trusted
     /// anchor (stale, forged, or missing consistency proof).
     UnchainableRoot,
+    /// A range proof did not show the next nullifier unspent over the whole
+    /// lifetime of the current key.
+    NotLifetimeUnique,
 }
 
 impl std::fmt::Display for WalletError {
@@ -556,6 +586,11 @@ impl std::fmt::Display for WalletError {
             WalletError::UnchainableRoot => write!(
                 f,
                 "the ledger root does not provably extend the wallet's trusted anchor"
+            ),
+            WalletError::NotLifetimeUnique => write!(
+                f,
+                "the range proof does not show this nullifier unspent since the current key was \
+                 created"
             ),
         }
     }
@@ -579,7 +614,7 @@ mod tests {
             last_nullifier: None,
             anchor_history_leaves: 0,
             id_accumulator: ZERO_DIGEST,
-            key_anchor_leaves: 0,
+            key_anchor: HistoryPoint::GENESIS,
             addresses_issued: 1,
         })
     }
@@ -666,6 +701,11 @@ mod tests {
         assert_eq!(reloaded.state.ledger_state, root);
     }
 
+    /// Shorthand for [`HistoryPoint::at_leaf_count`] in test assertions.
+    fn at(leaves: u64) -> HistoryPoint {
+        HistoryPoint::at_leaf_count(leaves)
+    }
+
     fn root(byte: u8) -> StateRoot {
         StateRoot {
             inclusion: Some([byte; 32]),
@@ -692,7 +732,7 @@ mod tests {
                 last_nullifier: None,
                 anchor_history_leaves: 0,
                 id_accumulator: accumulator,
-                key_anchor_leaves: 0,
+                key_anchor: HistoryPoint::GENESIS,
                 addresses_issued: 1,
             })
         };
@@ -785,39 +825,82 @@ mod tests {
         assert_eq!(bob.receive(&coin), Err(BalanceError::AlreadyReceived));
     }
 
-    /// The two `generate` paths: cold (no connectivity — the empty accumulator)
-    /// and warm (a known root). Both bind an ID and both issue addresses
-    /// offline; they differ only in where the account's history starts.
+    /// Both generate paths yield a sound range anchor: cold (empty accumulator)
+    /// ranges over all history, warm (a known root) from that root's point.
     #[test]
-    fn cold_and_warm_generate_both_bind_an_id() {
+    fn cold_and_warm_generate_both_yield_a_sound_range_anchor() {
+        use crate::archive::Archive;
+        use crate::testing::{bundle, sigil, validator_key};
+
+        const B: u32 = 2;
+        let key = validator_key(5);
+        let vpub = key.public();
+        let mut archive = Archive::new(B, key);
+        for i in 1..=4u128 {
+            archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
+        }
+        let tip = archive
+            .inclusion(sigil(1).nullifier())
+            .unwrap()
+            .history_leaves; // 4
         let mut rng: StdRng = rand::make_rng();
 
-        // Cold: no root at all. Still a usable account with issuable addresses;
-        // the bound accumulator is the empty inclusion MMR's root.
+        // Cold: generated with no root at all — the bound accumulator is the
+        // empty inclusion MMR's root, and the range starts at the first leaf.
         let cold = Wallet::generate(&mut rng);
         assert_eq!(cold.id_accumulator(), ZERO_DIGEST);
-        assert_eq!(cold.key_anchor_leaves(), 0);
+        assert_eq!(cold.key_anchor(), HistoryPoint::GENESIS);
+        assert_eq!(cold.range_anchor(), at(1));
         assert_ne!(cold.address(), cold.address_at(1));
+        let range = archive
+            .range_non_inclusion(cold.next_nullifier(), at(1), at(tip))
+            .unwrap();
+        assert_eq!(
+            cold.verify_lifetime_uniqueness(&range, &vpub, at(tip), B),
+            Ok(())
+        );
+        // A range skipping the early history the cold anchor demands is refused.
+        let short = archive
+            .range_non_inclusion(cold.next_nullifier(), at(2), at(tip))
+            .unwrap();
+        assert_eq!(
+            cold.verify_lifetime_uniqueness(&short, &vpub, at(tip), B),
+            Err(WalletError::NotLifetimeUnique)
+        );
 
-        // Warm: bound to a real root's inclusion MMR root, at a real leaf count.
-        let warm = Wallet::generate_at(&mut rng, root(4), 7);
-        assert_eq!(warm.id_accumulator(), root(4).inclusion.unwrap());
-        assert_eq!(warm.key_anchor_leaves(), 7);
+        // Warm: generated against the tip, whose inclusion MMR root the ID
+        // binds, so the range is short.
+        let tip_root = archive.signed_root().root;
+        let warm = Wallet::generate_at(&mut rng, tip_root, at(tip));
+        assert_eq!(warm.id_accumulator(), tip_root.inclusion.unwrap());
+        assert_eq!(warm.range_anchor(), at(tip));
+        let range = archive
+            .range_non_inclusion(warm.next_nullifier(), at(tip), at(tip))
+            .unwrap();
+        assert_eq!(
+            warm.verify_lifetime_uniqueness(&range, &vpub, at(tip), B),
+            Ok(())
+        );
 
         // A root with no inclusion commitment cannot back an anchor, so it
         // degrades to the cold binding rather than pinning `root_leaves`.
-        let no_inclusion = StateRoot {
-            inclusion: None,
-            ..root(4)
-        };
-        let degraded = Wallet::generate_at(&mut rng, no_inclusion, 7);
+        let degraded = Wallet::generate_at(
+            &mut rng,
+            StateRoot {
+                inclusion: None,
+                ..tip_root
+            },
+            at(tip),
+        );
         assert_eq!(degraded.id_accumulator(), ZERO_DIGEST);
-        assert_eq!(degraded.key_anchor_leaves(), 0);
+        assert_eq!(degraded.key_anchor(), HistoryPoint::GENESIS);
 
-        // Different accumulators mean different accounts, even here.
+        // Different accumulators mean different accounts.
         assert_ne!(cold.identity(), warm.identity());
     }
 
+    /// Seed-only recovery: the blinds are derived, so the keyfile needs to
+    /// remember only how many addresses were issued.
     #[test]
     fn seed_and_counter_recover_every_issued_address() {
         let mut w = wallet(1);
@@ -833,6 +916,180 @@ mod tests {
             assert_eq!(reloaded.address_at(index as u32), *address);
         }
     }
+
+    /// The lifetime-uniqueness range is anchored at the point the wallet's
+    /// current key came into existence, taken from the wallet's own verified
+    /// anchor history.
+    #[test]
+    fn lifetime_range_is_anchored_at_the_key_and_cannot_be_trivialised() {
+        use crate::archive::Archive;
+        use crate::testing::{bundle, sigil, validator_key};
+
+        // A tiny window, so the range has to cover uniqueness beyond it.
+        const B: u32 = 2;
+        let key = validator_key(5);
+        let vpub = key.public();
+        let mut archive = Archive::new(B, key);
+        let leaves = |archive: &Archive| {
+            archive
+                .inclusion(sigil(1).nullifier())
+                .expect("block 1 was ingested")
+                .history_leaves
+        };
+        for i in 1..=3u128 {
+            archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
+        }
+
+        // Generated warm against the archive's current root: the ID, and so the
+        // genesis key, cannot predate that point, where the range starts.
+        let anchor = leaves(&archive); // 3
+        let mut rng: StdRng = rand::make_rng();
+        let mut w = Wallet::generate_at(&mut rng, archive.signed_root().root, at(anchor));
+        w.mint(Value(10)).unwrap();
+        assert_eq!(w.key_anchor(), at(anchor));
+        assert_eq!(w.range_anchor(), at(anchor));
+
+        // History moves on well past the window B.
+        for i in 4..=8u128 {
+            archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
+        }
+        let tip = leaves(&archive); // 8
+        let nullifier = w.next_nullifier();
+
+        // Unspent since the key existed: the range over [3, 8] verifies.
+        let range = archive
+            .range_non_inclusion(nullifier, w.key_anchor(), at(tip))
+            .unwrap();
+        assert_eq!(
+            w.verify_lifetime_uniqueness(&range, &vpub, at(tip), B),
+            Ok(())
+        );
+
+        // A server shrinking the range to nothing is rejected: the wallet checks
+        // against its own anchor, which the response no longer matches.
+        let trivial = archive
+            .range_non_inclusion(nullifier, at(tip), at(tip))
+            .unwrap();
+        assert_eq!(
+            w.verify_lifetime_uniqueness(&trivial, &vpub, at(tip), B),
+            Err(WalletError::NotLifetimeUnique)
+        );
+        // Likewise a genuine range that stops short of the tip.
+        let short = archive
+            .range_non_inclusion(nullifier, w.key_anchor(), at(tip - 1))
+            .unwrap();
+        assert_eq!(
+            w.verify_lifetime_uniqueness(&short, &vpub, at(tip), B),
+            Err(WalletError::NotLifetimeUnique)
+        );
+        // ...and a range for the right span pinned to a different validator.
+        let other = validator_key(6).public();
+        assert_eq!(
+            w.verify_lifetime_uniqueness(&range, &other, at(tip), B),
+            Err(WalletError::NotLifetimeUnique)
+        );
+    }
+
+    #[test]
+    fn the_key_anchor_advances_with_each_spend() {
+        use crate::ledger::{FullState, Ledger, LedgerConfig, WindowQueries};
+        use crate::testing::{bundle, sigil};
+
+        let mut ledger = Ledger::<FullState>::new(LedgerConfig::new(4));
+        ledger.ingest_block(1, [bundle(&[sigil(1)])]);
+
+        // Generated warm: the genesis key's origin is the root the ID bound,
+        // fixed at generate and unmoved by a later anchor.
+        let (root1, leaves1) = (ledger.root(), ledger.history_leaf_count());
+        let mut rng: StdRng = rand::make_rng();
+        let mut w = Wallet::generate_at(&mut rng, root1, at(leaves1));
+        w.mint(Value(10)).unwrap();
+        assert_eq!(w.key_anchor(), at(leaves1));
+        w.try_advance_anchor(root1, leaves1, None).unwrap();
+        assert_eq!(w.key_anchor(), at(leaves1));
+
+        // Spending rotates in the next key, committed by a sigil anchored to
+        // `root1`, so its lifetime also starts at `leaves1`.
+        w.send(wallet(2).address(), Value(1)).unwrap();
+        assert_eq!(w.key_anchor(), at(leaves1));
+
+        // Advance the anchor over two more blocks, then spend again: the key
+        // that spend rotates in only becomes spendable from the new root.
+        ledger.ingest_block(2, [bundle(&[sigil(2)])]);
+        ledger.ingest_block(3, [bundle(&[sigil(3)])]);
+        let (root3, leaves3) = (ledger.root(), ledger.history_leaf_count());
+        let proof = ledger.history_consistency_proof(leaves1, leaves3).unwrap();
+        w.try_advance_anchor(root3, leaves3, Some(&proof)).unwrap();
+        // Advancing the anchor alone does not move a key that already exists.
+        assert_eq!(w.key_anchor(), at(leaves1));
+        w.send(wallet(2).address(), Value(1)).unwrap();
+        assert_eq!(w.key_anchor(), at(leaves3));
+
+        // The anchor is part of the wallet's own key history, so it persists.
+        assert_eq!(
+            Wallet::from_keyfile(&w.to_keyfile()).unwrap().key_anchor(),
+            at(leaves3)
+        );
+    }
+
+    /// The range catches exactly what the window `B` cannot: a spend of this
+    /// key that happened longer than `B` blocks ago.
+    #[test]
+    fn lifetime_range_rejects_a_key_already_spent_outside_the_window() {
+        use crate::archive::Archive;
+        use crate::testing::{bundle, sigil, validator_key};
+
+        const B: u32 = 2;
+        let key = validator_key(5);
+        let vpub = key.public();
+        let mut archive = Archive::new(B, key);
+        archive.ingest_block(1, [bundle(&[sigil(1)])]);
+
+        let anchor = archive
+            .inclusion(sigil(1).nullifier())
+            .unwrap()
+            .history_leaves;
+        let mut rng: StdRng = rand::make_rng();
+        let mut w = Wallet::generate_at(&mut rng, archive.signed_root().root, at(anchor));
+        w.mint(Value(10)).unwrap();
+        w.try_advance_anchor(archive.signed_root().root, anchor, None)
+            .unwrap();
+
+        // The genesis key gets spent; `stale` is a copy that has not noticed.
+        let stale = w.clone();
+        let (_coin, tx) = w.send(wallet(2).address(), Value(3)).unwrap();
+        assert_eq!(tx.sigil.nullifier(), stale.next_nullifier());
+        archive.ingest_block(2, [bundle(&[tx.sigil])]);
+
+        // Push the spend past the consensus window, so window-B uniqueness no
+        // longer sees it at all...
+        for i in 3..=6u128 {
+            archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
+        }
+        let tip = archive
+            .inclusion(sigil(1).nullifier())
+            .unwrap()
+            .history_leaves;
+        let nullifier = stale.next_nullifier();
+        assert!(
+            archive
+                .range_non_inclusion(nullifier, at(tip), at(tip))
+                .unwrap()
+                .verify(&vpub, &nullifier, at(tip), at(tip), B),
+            "the window has forgotten the spend — this is the gap the range closes"
+        );
+
+        // ...but the lifetime range, anchored where the key was created, still
+        // sees it and refuses.
+        let range = archive
+            .range_non_inclusion(nullifier, stale.key_anchor(), at(tip))
+            .unwrap();
+        assert_eq!(
+            stale.verify_lifetime_uniqueness(&range, &vpub, at(tip), B),
+            Err(WalletError::NotLifetimeUnique)
+        );
+    }
+
     /// A coin code names its payee, so only that payee can credit it. Before
     /// the recipient was carried on the wire the receiving side stamped in its
     /// *own* address, which made a leaked code claimable by whoever held it.
