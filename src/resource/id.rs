@@ -26,9 +26,6 @@ pub struct ID {
     /// bagged into one digest, or
     /// [`ZERO_DIGEST`](crate::hash::ZERO_DIGEST) for a cold-created account.
     pub ledger_accumulator: Digest,
-    /// Since consensus is unable to check the global uniqueness of an ID, the
-    /// block height is included in the definition of ID to ensure uniqueness.
-    pub genesis_block_height: BlockHeight,
 }
 
 impl ID {

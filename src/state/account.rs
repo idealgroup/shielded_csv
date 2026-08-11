@@ -21,6 +21,8 @@
 //! - Phase 2: construct inclusion proof of sigil in ledger
 //!
 
+use rand::rngs::StdRng;
+
 use crate::{
     account::{AccountState, BalanceError},
     claim::{
@@ -52,12 +54,41 @@ pub struct GenesisAccount {
 }
 
 impl GenesisAccount {
+    pub fn random(rng: &mut StdRng) -> Self {
+        let seed = IDSeed::random(rng);
+        let privkey = PrivateKey::random(rng);
+
+        Self { seed, privkey }
+    }
+
     pub fn seed(&self) -> IDSeed {
         self.seed
     }
 
     pub fn privkey(&self) -> PrivateKey {
         self.privkey
+    }
+
+    pub fn initialise_account(
+        &self,
+        ledger_state: StateRoot,
+    ) -> AccountState {
+        let id = ID {
+            randomness: self.seed(),
+            // FIXME we only want the MMR root
+            ledger_accumulator: ledger_state.digest(),
+        };
+
+        let account = AccountState {
+            identity: id.identity(),
+            public_key: self.privkey.derive_pubkey(),
+            balance: Value::default(),
+            received_coins: vec![],
+            sent_coins: vec![],
+            ledger_state,
+        };
+
+        account
     }
 
     pub fn commit(&self, blind: u128) -> AccountStateCommitment {
@@ -69,15 +100,23 @@ impl GenesisAccount {
 /// account ID, and the committed [`AccountState`]. Mirrors ZKCoins'
 /// `ClientAccount`: the key and ID are not part of the proven state, so they
 /// live here rather than on [`AccountState`].
+/// YT FIXME: Perhaps store running account validity proof here as well?
 #[derive(Debug, Clone)]
 pub struct Account {
     id: ID,
-    // Held for the exploratory State-trait account model (signing transitions
-    // via [`crate::state::ledger::Validator`]); the shipping wallet
-    // ([`crate::wallet::Wallet`]) derives its keys from a BIP32 seed instead.
+    /// Privkey used in committing to the current account state.
+    prev_privkey: PrivateKey,
+    /// Held for the exploratory State-trait account model (signing transitions
+    /// via [`crate::state::ledger::Validator`]); the shipping wallet
+    /// ([`crate::wallet::Wallet`]) derives its keys from a BIP32 seed instead.
+    /// Privkey that will be used in the next finalisation.
     #[allow(dead_code)]
     privkey: PrivateKey,
+    /// Privkey that will be used after the next finalisation.
+    next_privkey: PrivateKey,
     /// Blinding factor opening the account's address.
+    /// YT FIXME: should we store the blind used to commit to the account,
+    /// as well?
     blind: u128,
     state: AccountState,
 }
