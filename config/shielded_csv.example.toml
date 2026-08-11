@@ -5,11 +5,14 @@
 da = "memory"
 
 # Consensus uniqueness window B, in nullifier-bearing blocks (a protocol
-# parameter — identical on every node)
+# parameter — identical on every node and every wallet; default 8)
 window = 8
 
-# txid marker prefix (hex); empty disables marker mining
-marker = ""
+# txid marker prefix (hex); empty disables marker mining. This is the protocol
+# version marker: a breaking DA-format change picks a new prefix, so old and new
+# scanners never see each other's publications. "5c02" = sigil-bundle v2
+# (publisher-annotated + signed); v1 bundles were bare sigil lists.
+marker = "5c02"
 
 # Funded secret key (hex, 32 bytes); required for da = "mutinynet". Testnet keys only!
 #secret = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
@@ -23,6 +26,10 @@ validator = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 [publisher]
 # Run this service: true | false
 enable = true
+# The publisher's protocol identity (hex, 32 bytes): the key its DA bundles are
+# signed with, which is what accepted sigils are attributed to. Distinct from
+# the DA funding `secret` and from `validator_secret`; unset uses the demo key.
+#secret = "3333333333333333333333333333333333333333333333333333333333333333"
 # REST API bind address
 addr = "127.0.0.1:8080"
 # Max sigils per published bundle

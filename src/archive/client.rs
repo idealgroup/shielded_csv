@@ -7,7 +7,7 @@
 
 use crate::archive::ArchiveInclusionResponse;
 use crate::hash::Digest;
-use crate::ledger::SignedRoot;
+use crate::ledger::{HistoryPoint, SignedRoot};
 use crate::rpc::{ClientError, HttpClient};
 use crate::vrpc::{
     HistoricalNonInclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse,
@@ -69,12 +69,12 @@ impl ArchiveClient {
     pub async fn range_non_inclusion(
         &self,
         nullifier: &Digest,
-        from_leaves: u64,
-        to_leaves: u64,
+        from: HistoryPoint,
+        to: HistoryPoint,
     ) -> Result<Option<RangeNonInclusionResponse>, ClientError> {
         self.http
             .get_optional(&format!(
-                "non-inclusion-range/{}/{from_leaves}/{to_leaves}",
+                "non-inclusion-range/{}/{from}/{to}",
                 hex::encode(nullifier)
             ))
             .await
@@ -94,14 +94,18 @@ impl ArchiveClient {
 
 #[cfg(test)]
 mod tests {
+    /// Shorthand for [`HistoryPoint::at_leaf_count`].
+    fn at(leaves: u64) -> HistoryPoint {
+        HistoryPoint::at_leaf_count(leaves)
+    }
+
     use std::sync::Arc;
 
     use tokio::sync::Mutex;
 
     use super::*;
     use crate::archive::{Archive, server};
-    use crate::claim::sigil::encode_bundle;
-    use crate::testing::{sigil, spawn_router, validator_key};
+    use crate::testing::{bundle, sigil, spawn_router, validator_key};
 
     /// Spin up a real archive server on an ephemeral port and return its base
     /// URL and validator key.
@@ -109,7 +113,7 @@ mod tests {
         let validator = validator_key(3);
         let pubkey = validator.public();
         let mut archive = Archive::new(4, validator);
-        archive.ingest_block(1, [encode_bundle(&[sigil(1)])]);
+        archive.ingest_block(1, [bundle(&[sigil(1)])]);
 
         let base = spawn_router(server::router(Arc::new(Mutex::new(archive)))).await;
         (base, pubkey)
@@ -144,7 +148,7 @@ mod tests {
         let vpub = validator.public();
         let mut archive = Archive::new(2, validator);
         for i in 1..=10u128 {
-            archive.ingest_block(i as u32, [encode_bundle(&[sigil(i)])]);
+            archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
         let fresh = sigil(99).nullifier();
         let leaves = archive
@@ -158,10 +162,10 @@ mod tests {
         // The archive tiles the whole gap from the very first leaf to the tip
         // — the dormant-client (> B') path — and it self-verifies for B = 2.
         let response = client
-            .range_non_inclusion(&fresh, 1, leaves)
+            .range_non_inclusion(&fresh, at(1), at(leaves))
             .await
             .unwrap()
             .unwrap();
-        assert!(response.verify(&vpub, &fresh, 1, leaves, 2));
+        assert!(response.verify(&vpub, &fresh, at(1), at(leaves), 2));
     }
 }

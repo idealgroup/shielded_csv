@@ -15,13 +15,43 @@ use crate::{
 /// A coin's unique identifier (a 32-byte digest).
 pub type CoinId = Digest;
 
-/// Derive a coin's identifier from the sending account-state hash and the
-/// coin's index within that state's outgoing coins (ZKCoins construction:
-/// `hash(account_state_hash || index)`).
-pub fn coin_identifier(account_state_hash: Digest, index: u32) -> CoinId {
-    let mut preimage = [0u8; 36];
+/// Derive a coin's identifier from the sending account state, the coin's index
+/// within that state's outgoing coins, and **the payee and amount**:
+///
+/// ```text
+/// identifier = H(account_state_hash ‖ index_be ‖ recipient ‖ amount_le)
+///            //  32                 ‖ 4        ‖ 32        ‖ 8
+/// ```
+///
+/// **This preimage and its ordering are protocol format** — a future circuit
+/// must recompute it — so it is documented here rather than left implicit.
+///
+/// # Why recipient and amount are in the preimage
+///
+/// The identifier is what lands in the sender's `sent_coins`, which
+/// [`AccountState::commit`] binds into `cm(σ)` and the sigil signs onto the DA
+/// layer. Folding the payee and amount in therefore makes the *published*
+/// sigil transitively commit to them, so the eventual coin proof (inclusion of
+/// the coin in the sender's outgoing set, opened against `cm(σ)`) enforces both
+/// for free. Without it a future circuit would have nothing to check them
+/// against: the recipient and amount would remain purely receiver-asserted.
+///
+/// The base construction is ZKCoins' (`hash(account_state_hash ‖ index)`),
+/// extended here. Note the spec instead calls a coinID a "random string" whose
+/// "construction does not need to be checked by the circuit"; deriving it is a
+/// deliberate departure — it is what carries the payee binding, and the
+/// per-state `index` keeps identifiers distinct within one account state.
+pub fn coin_identifier(
+    account_state_hash: Digest,
+    index: u32,
+    recipient: Address,
+    amount: Value,
+) -> CoinId {
+    let mut preimage = [0u8; 76];
     preimage[..32].copy_from_slice(&account_state_hash);
-    preimage[32..].copy_from_slice(&index.to_be_bytes());
+    preimage[32..36].copy_from_slice(&index.to_be_bytes());
+    preimage[36..68].copy_from_slice(&recipient.to_bytes());
+    preimage[68..].copy_from_slice(&amount.0.to_le_bytes());
     hash_bytes(&preimage)
 }
 
@@ -73,11 +103,20 @@ pub enum ValidityProof {
     /// this account.
     Mint(NonInclusionProof),
     /// Proof that a coin came from a valid account's outgoing coins and has not
-    /// been received before by this account.
+    /// been received before by this account, plus the **blind opening its
+    /// address** as the receiving account's own — the spec's transition-4
+    /// witness ("verify recipient: Address belongs to current account").
+    ///
+    /// Carrying the blind here rather than inferring the payee is what makes the
+    /// check an identity equality against the account being credited: the
+    /// identity half comes from that account's own state, so a caller supplying
+    /// someone else's blind proves nothing. See
+    /// [`AccountState::receive`](crate::account::AccountState::receive).
     Receive(
         crate::state::account::StateTransitionProof,
         InclusionProof,
         NonInclusionProof,
+        Digest,
     ),
     /// Dummy proof for spending a coin held by this account.
     Spend,

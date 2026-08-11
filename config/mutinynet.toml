@@ -8,12 +8,20 @@ window = 8
 # Shared TEST-ONLY key (public in this repo); fund via https://faucet.mutinynet.com/
 secret = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
 
+# Protocol version marker: "5c02" = sigil-bundle v2 (publisher-annotated +
+# signed). Publications are mined to this txid prefix, so a v1 scanner never
+# sees them and this scanner never sees v1's.
+marker = "5c02"
+
 # Demo validator pubkey; services sign with the matching demo key
 validator = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 
 [publisher]
 enable = true
 addr = "127.0.0.1:8080"
+# TEST-ONLY publisher identity: signs the DA bundles, so accepted sigils are
+# attributable to it. Distinct from the funding `secret` above.
+secret = "3333333333333333333333333333333333333333333333333333333333333333"
 interval = 5
 data_dir = ".data/publisher"
 

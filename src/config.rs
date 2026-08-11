@@ -32,8 +32,9 @@ pub const DEFAULT_FILE: &str = "shielded_csv.toml";
 pub struct Config {
     /// DA backend for all services: `memory` or `mutinynet`.
     pub da: Option<String>,
-    /// The consensus uniqueness window `B`, in nullifier-bearing blocks —
-    /// a protocol parameter, identical for every service.
+    /// The consensus uniqueness window `B`, in nullifier-bearing blocks — a
+    /// protocol parameter, identical for every service and every wallet.
+    /// Unset means [`WINDOW_BLOCKS`](crate::ledger::WINDOW_BLOCKS).
     pub window: Option<u32>,
     /// Funded secret key (hex) for the DA layer (publishing and scanner
     /// construction).
@@ -62,6 +63,11 @@ pub struct Config {
 pub struct PublisherSection {
     /// Whether the node runs this service.
     pub enable: Option<bool>,
+    /// The publisher's *protocol identity* signing key (hex, 32 bytes) — what
+    /// its DA bundles are signed with, and what accepted sigils are attributed
+    /// to. Distinct from the DA funding `secret` and from `validator_secret`;
+    /// unset uses the fixed demo key.
+    pub secret: Option<String>,
     /// Address the publisher binds its REST API on.
     pub addr: Option<String>,
     /// Maximum sigils per published bundle.
@@ -233,7 +239,7 @@ mod tests {
         // pinning, endpoint overrides) off.
         let shipped: Config = toml::from_str(&text).expect("shipped example parses");
         assert_eq!(shipped.da.as_deref(), Some("memory"));
-        assert_eq!(shipped.marker.as_deref(), Some(""));
+        assert_eq!(shipped.marker.as_deref(), Some("5c02"));
         // The default node runs all three services, verified (the pinned
         // demo validator is active — one in-process node can serve its own
         // proofs).
@@ -253,6 +259,8 @@ mod tests {
         assert!(shipped.archive.data_dir.is_some());
         assert!(shipped.wallet.keyfile.is_some());
         assert!(shipped.secret.is_none());
+        // The publisher identity defaults to the built-in demo key.
+        assert!(shipped.publisher.secret.is_none());
 
         // With every commented option uncommented: the whole option surface
         // is documented and still parses.
@@ -278,6 +286,7 @@ mod tests {
         assert!(full.vrpc.enable.is_some());
         assert!(full.archive.enable.is_some());
         assert!(full.publisher.addr.is_some());
+        assert!(full.publisher.secret.is_some());
         assert!(full.publisher.bundle.is_some());
         assert!(full.publisher.interval.is_some());
         assert!(full.publisher.data_dir.is_some());

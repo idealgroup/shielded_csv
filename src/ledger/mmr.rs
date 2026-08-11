@@ -13,9 +13,7 @@
 //! The store is in-memory; demo grade. Storage errors are impossible with
 //! [`MemStore`], so the infallible trait surface is honest here.
 
-use std::cell::RefCell;
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io;
 use std::path::Path;
 
 use ckb_merkle_mountain_range::{
@@ -25,6 +23,7 @@ use ckb_merkle_mountain_range::{
 use serde::{Deserialize, Serialize};
 
 use super::accumulator::{Accumulator, InclusionAccumulator};
+use super::store::FileStore;
 use crate::hash::{Digest, ZERO_DIGEST, hash_bytes, hash_pair};
 
 /// SHA-256 arity-2 node merge for the MMR.
@@ -38,84 +37,21 @@ impl Merge for Sha256Merge {
     }
 }
 
-/// Bytes per stored element (a [`Digest`]).
-const ELEM_LEN: u64 = 32;
-
-/// A flat-file store of 32-byte elements at dense `u64` positions: the element
-/// at position `pos` is the 32 bytes at byte offset `pos * 32`. Reads past the
-/// end return `None`; the file length divided by 32 is the element count.
-/// Interior mutability (like ckb's [`MemStore`]) so the ckb store ops, which
-/// take `&Store`, can read and append.
-#[derive(Debug)]
-struct FileStore {
-    file: RefCell<File>,
-}
-
-impl FileStore {
-    fn open(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        Ok(Self {
-            file: RefCell::new(file),
-        })
-    }
-
-    /// Number of 32-byte elements currently stored.
-    fn count(&self) -> u64 {
-        self.file
-            .borrow()
-            .metadata()
-            .map(|m| m.len() / ELEM_LEN)
-            .unwrap_or(0)
-    }
-
-    fn read_at(&self, index: u64) -> io::Result<Option<Digest>> {
-        let mut file = self.file.borrow_mut();
-        let offset = index * ELEM_LEN;
-        if offset + ELEM_LEN > file.metadata()?.len() {
-            return Ok(None);
-        }
-        file.seek(SeekFrom::Start(offset))?;
-        let mut buf = [0u8; 32];
-        file.read_exact(&mut buf)?;
-        Ok(Some(buf))
-    }
-
-    fn write_at(&self, index: u64, elems: &[Digest]) -> io::Result<()> {
-        let mut file = self.file.borrow_mut();
-        file.seek(SeekFrom::Start(index * ELEM_LEN))?;
-        for elem in elems {
-            file.write_all(elem)?;
-        }
-        // Durability: the sidecar checkpoint's crash-consistency guarantee
-        // relies on appended MMR bytes actually reaching disk.
-        file.sync_data()?;
-        Ok(())
-    }
-
-    /// Truncate to `elems` 32-byte elements.
-    fn truncate(&self, elems: u64) -> io::Result<()> {
-        let file = self.file.borrow();
-        file.set_len(elems * ELEM_LEN)?;
-        file.sync_data()
-    }
-}
+/// A flat file of 32-byte [`Digest`]s — the disk backing for both the MMR's
+/// node store and its leaf store.
+type DigestFile = FileStore<32>;
 
 fn io_to_mmr(e: io::Error) -> MmrError {
     MmrError::StoreError(e.to_string())
 }
 
-impl MMRStoreReadOps<Digest> for &FileStore {
+impl MMRStoreReadOps<Digest> for &DigestFile {
     fn get_elem(&self, pos: u64) -> MmrResult<Option<Digest>> {
         self.read_at(pos).map_err(io_to_mmr)
     }
 }
 
-impl MMRStoreWriteOps<Digest> for &FileStore {
+impl MMRStoreWriteOps<Digest> for &DigestFile {
     fn append(&mut self, pos: u64, elems: Vec<Digest>) -> MmrResult<()> {
         self.write_at(pos, &elems).map_err(io_to_mmr)
     }
@@ -124,7 +60,7 @@ impl MMRStoreWriteOps<Digest> for &FileStore {
 /// The MMR node store: in-memory (default) or a flat file (archival).
 enum NodeStore {
     Mem(MemStore<Digest>),
-    File(FileStore),
+    File(DigestFile),
 }
 
 impl MMRStoreReadOps<Digest> for &NodeStore {
@@ -166,7 +102,7 @@ impl NodeStore {
 #[derive(Debug)]
 enum LeafStore {
     Mem(Vec<Digest>),
-    File(FileStore),
+    File(DigestFile),
 }
 
 impl LeafStore {
@@ -244,8 +180,8 @@ impl MmrAccumulator {
     /// archival nodes to keep the full history on disk rather than in RAM.
     pub fn open(dir: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        let store = FileStore::open(&dir.join("mmr_nodes"))?;
-        let leaves = FileStore::open(&dir.join("mmr_leaves"))?;
+        let store = DigestFile::open(&dir.join("mmr_nodes"))?;
+        let leaves = DigestFile::open(&dir.join("mmr_leaves"))?;
         let mmr_size = store.count();
         Ok(Self {
             store: NodeStore::File(store),
@@ -426,12 +362,98 @@ impl MmrAccumulator {
     }
 }
 
+/// The inclusion MMR reduced to its **peaks**: the O(log n) state sufficient
+/// to keep appending and to produce the same root as a full
+/// [`MmrAccumulator`].
+///
+/// Append is the binary-counter carry: a new leaf is a height-0 peak, and
+/// equal-height neighbours merge until heights are strictly decreasing.
+/// Bagging folds the peaks right to left with the merged peak as the left
+/// operand, matching the wrapped library (asserted leaf-for-leaf in tests).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeakMmr {
+    /// Peak digests, leftmost (highest) first, strictly decreasing height.
+    /// The heights themselves are implicit in `leaf_count`'s binary digits.
+    peaks: Vec<Digest>,
+    leaf_count: u64,
+}
+
+impl PeakMmr {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of leaves appended so far.
+    pub fn leaf_count(&self) -> u64 {
+        self.leaf_count
+    }
+
+    /// Append one item (the leaf node is `hash_bytes(item)`, as in
+    /// [`MmrAccumulator`]'s `append`).
+    pub fn append(&mut self, item: Digest) {
+        let mut node = hash_bytes(&item);
+        // One merge per trailing 1-bit of the leaf count: each is an existing
+        // peak of the same height as the subtree grown so far.
+        let mut count = self.leaf_count;
+        while count & 1 == 1 {
+            let left = self.peaks.pop().expect("a trailing 1-bit implies a peak");
+            node = hash_pair(&left, &node);
+            count >>= 1;
+        }
+        self.peaks.push(node);
+        self.leaf_count += 1;
+    }
+
+    pub fn batch_append<I: IntoIterator<Item = Digest>>(&mut self, items: I) {
+        for item in items {
+            self.append(item);
+        }
+    }
+
+    /// The bagged root; [`ZERO_DIGEST`] when empty. Equals
+    /// [`MmrAccumulator::get_root`] over the same appends.
+    pub fn get_root(&self) -> Digest {
+        let mut peaks = self.peaks.iter().rev();
+        let Some(&rightmost) = peaks.next() else {
+            return ZERO_DIGEST;
+        };
+        peaks.fold(rightmost, |bagged, left| hash_pair(&bagged, left))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn item(i: u8) -> Digest {
         hash_bytes(&[i])
+    }
+
+    #[test]
+    fn peaks_only_mmr_matches_the_full_mmr_root_at_every_size() {
+        let mut full = MmrAccumulator::new();
+        let mut peaks = PeakMmr::new();
+        assert_eq!(peaks.get_root(), full.get_root());
+        // Every size up to a few complete-tree boundaries (128 = 2^7), so
+        // single-peak, two-peak, and maximal-peak-count shapes are all hit.
+        for i in 0..=130u8 {
+            full.append(item(i));
+            peaks.append(item(i));
+            assert_eq!(peaks.leaf_count(), full.leaf_count());
+            assert_eq!(
+                peaks.get_root(),
+                full.get_root(),
+                "roots diverged at {} leaves",
+                i as u64 + 1
+            );
+        }
+
+        // The peaks state survives a serde round-trip (the sidecar path).
+        let bytes = bincode::serde::encode_to_vec(&peaks, bincode::config::standard()).unwrap();
+        let (reloaded, _): (PeakMmr, _) =
+            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(reloaded, peaks);
+        assert_eq!(reloaded.get_root(), full.get_root());
     }
 
     #[test]
