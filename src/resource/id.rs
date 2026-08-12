@@ -2,7 +2,6 @@ use crate::{
     account::AccountState,
     claim::sigil::Sigil,
     hash::{Digest, hash_bytes},
-    ledger::BlockHeight,
     resource::Resource,
 };
 use bitcoin::Network;
@@ -16,6 +15,12 @@ use serde::{Deserialize, Serialize};
 /// Everything account-side hangs off this pair — the [`Self::identity`] digest
 /// an [`Address`] commits to, and the genesis key ([`Self::genesis_privkey`]).
 /// Both are fixed when the account is created and never move.
+///
+/// The pair must be unique per account, and nothing in this demo establishes
+/// that: consensus never observes an account, so one seed instantiated against
+/// a different accumulator yields a second, equally valid account. Proving an
+/// identity unique with respect to a single point in the chain is the account
+/// PCD's job, and those circuits are stubs.
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub struct ID {
     pub randomness: IDSeed,
@@ -26,9 +31,6 @@ pub struct ID {
     /// bagged into one digest, or
     /// [`ZERO_DIGEST`](crate::hash::ZERO_DIGEST) for a cold-created account.
     pub ledger_accumulator: Digest,
-    /// Since consensus is unable to check the global uniqueness of an ID, the
-    /// block height is included in the definition of ID to ensure uniqueness.
-    pub genesis_block_height: BlockHeight,
 }
 
 impl ID {
@@ -58,7 +60,7 @@ impl ID {
 /// [`hash_bytes`] absorbs, which itself carries the hash-level tag separating a
 /// byte-string hash from an accumulator node merge (see [`crate::hash`]).
 mod tag {
-    /// [`IDSeed::identity`] — the ID commitment addresses are built on.
+    /// [`IDSeed::identity`] — the hashed ID addresses are built on.
     pub const IDENTITY: u8 = 0x01;
     /// [`IDSeed::genesis_privkey`] — the genesis nullifying key.
     pub const GENESIS_KEY: u8 = 0x02;
@@ -91,18 +93,22 @@ impl IDSeed {
         Xpriv::new_master(Network::Bitcoin, &self.0).expect("a 32-byte seed is a valid master key")
     }
 
-    /// The account's **identity**: a commitment to its ID, and the value every
-    /// one of its addresses is built on.
+    /// The account's **identity**: the ID hashed — the spec's
+    /// `id = (randomSeed, ledgerAccumulator)` pair as a single digest, and the
+    /// value every one of its addresses is built on.
     ///
     /// ```text
     /// identity = H(0x01 ‖ seed ‖ ledger_accumulator)
     /// ```
     ///
-    /// This is the spec's `id = (randomSeed, ledgerAccumulator)` reduced to a
-    /// digest. Binding the accumulator is what carries the ID's creation lower
-    /// bound into the address: the same seed instantiated against a different
-    /// ledger state yields a *different* identity, so an address is no longer
-    /// ambiguous about which account it belongs to.
+    /// The digest hides the ID by the seed's entropy alone — a guessed
+    /// candidate ID is confirmed by recomputing this. The blind that makes an
+    /// address unlinkable enters at [`Address::derive`].
+    ///
+    /// Binding the accumulator carries the ID's creation lower bound into the
+    /// address: the same seed instantiated against a different ledger state
+    /// yields a *different* identity, so an address is no longer ambiguous
+    /// about which account it belongs to.
     ///
     /// **Layout is protocol format** — the transition-4 circuit ("verify
     /// recipient: Address belongs to current account") must recompute it. Note

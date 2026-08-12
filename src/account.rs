@@ -51,7 +51,7 @@ impl std::error::Error for BalanceError {}
 /// these (the same split as ZKCoins' `AccountState` vs `ClientAccount`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountState {
-    /// The account's **identity**: the digest committing to its ID
+    /// The account's **identity**: its ID hashed
     /// ([`IDSeed::identity`](crate::resource::id::IDSeed::identity)), which all
     /// of its addresses open to.
     ///

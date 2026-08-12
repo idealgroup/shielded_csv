@@ -298,6 +298,11 @@ tracked together:
   keys); the rotation scheme is a separate, larger change.
 - **The sigil `anchor` is signed but unchecked** — no fork handling exists to check it
   against; enforcement waits on fork handling the demo does not have.
+- **ID uniqueness is unproven.** The spec requires an identity be *proven* unique with
+  respect to a point in the chain, since consensus never observes an account and cannot
+  check it: one seed instantiated against a different accumulator yields a second,
+  equally valid account. The `ID` carries the accumulator that pins its creation point,
+  but nothing proves the pair is used once — that is the account PCD's job.
 
 ## Conventions
 
