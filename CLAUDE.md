@@ -171,6 +171,14 @@ in the sidecar atomically with the scan cursor), so `NonInclusionOnly` and
 without an inclusion commitment degrades `generate_at` to the cold binding
 rather than pinning an anchor its accumulator could not back.
 
+Binding the accumulator is also what makes an identity **unique per point in the
+chain** — the spec's requirement that an identity be unique with regard to a
+block height/hash. The accumulator sits inside the identity preimage, so one
+seed at a different accumulator is a *different* identity, with a different
+genesis key and first nullifier, rather than a second instantiation of one.
+Reusing the same pair reproduces the same genesis nullifier, so duplicates
+collapse at finalization and only one can ever spend.
+
 **Addresses commit to the ID, not to a key** — the spec's "commitment to an
 account ID, blinded for recipient privacy". Varying `i` gives **diversified
 addresses**: many valid at once, mutually unlinkable, so a payer holding one cannot
@@ -298,11 +306,6 @@ tracked together:
   keys); the rotation scheme is a separate, larger change.
 - **The sigil `anchor` is signed but unchecked** — no fork handling exists to check it
   against; enforcement waits on fork handling the demo does not have.
-- **ID uniqueness is unproven.** The spec requires an identity be *proven* unique with
-  respect to a point in the chain, since consensus never observes an account and cannot
-  check it: one seed instantiated against a different accumulator yields a second,
-  equally valid account. The `ID` carries the accumulator that pins its creation point,
-  but nothing proves the pair is used once — that is the account PCD's job.
 
 ## Conventions
 

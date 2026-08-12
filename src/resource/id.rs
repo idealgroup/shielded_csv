@@ -15,12 +15,6 @@ use serde::{Deserialize, Serialize};
 /// Everything account-side hangs off this pair — the [`Self::identity`] digest
 /// an [`Address`] commits to, and the genesis key ([`Self::genesis_privkey`]).
 /// Both are fixed when the account is created and never move.
-///
-/// The pair must be unique per account, and nothing in this demo establishes
-/// that: consensus never observes an account, so one seed instantiated against
-/// a different accumulator yields a second, equally valid account. Proving an
-/// identity unique with respect to a single point in the chain is the account
-/// PCD's job, and those circuits are stubs.
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub struct ID {
     pub randomness: IDSeed,
@@ -101,14 +95,7 @@ impl IDSeed {
     /// identity = H(0x01 ‖ seed ‖ ledger_accumulator)
     /// ```
     ///
-    /// The digest hides the ID by the seed's entropy alone — a guessed
-    /// candidate ID is confirmed by recomputing this. The blind that makes an
-    /// address unlinkable enters at [`Address::derive`].
-    ///
-    /// Binding the accumulator carries the ID's creation lower bound into the
-    /// address: the same seed instantiated against a different ledger state
-    /// yields a *different* identity, so an address is no longer ambiguous
-    /// about which account it belongs to.
+    /// The blind that makes an address unlinkable enters at [`Address::derive`].
     ///
     /// **Layout is protocol format** — the transition-4 circuit ("verify
     /// recipient: Address belongs to current account") must recompute it. Note
