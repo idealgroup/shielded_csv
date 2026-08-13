@@ -149,13 +149,16 @@ impl Wallet {
     /// every node shape signs it (the pruned shape via its peaks-only MMR).
     ///
     /// Any real root is sound; a stale one only lengthens the genesis range,
-    /// and a root carrying no inclusion commitment degrades to the cold
-    /// binding (empty accumulator, [`HistoryPoint::GENESIS`]). Nothing here
+    /// and a root whose inclusion accumulator is still empty degrades to the
+    /// cold binding ([`ZERO_DIGEST`], [`HistoryPoint::GENESIS`]). Nothing here
     /// needs connectivity — the caller resolves where `root` came from.
     pub fn generate_at(rng: &mut StdRng, root: StateRoot, at: HistoryPoint) -> Self {
-        let (id_accumulator, key_anchor) = match root.inclusion {
-            Some(mmr_root) => (mmr_root, at),
-            None => (ZERO_DIGEST, HistoryPoint::GENESIS),
+        // An empty inclusion accumulator carries no history to anchor in, so it
+        // degrades to the cold binding whatever point the caller named.
+        let (id_accumulator, key_anchor) = if root.inclusion == ZERO_DIGEST {
+            (ZERO_DIGEST, HistoryPoint::GENESIS)
+        } else {
+            (root.inclusion, at)
         };
         Self::build(Persisted {
             seed: rng.random(),
@@ -358,20 +361,13 @@ impl Wallet {
         new_history_leaves: u64,
         consistency: Option<&MmrConsistencyProof>,
     ) -> Result<(), WalletError> {
-        if self.is_anchored() {
-            match (self.state.ledger_state.smt_history, new_root.smt_history) {
-                (Some(prev), Some(new)) if prev != new => {
-                    let ok = consistency.is_some_and(|proof| {
-                        MmrAccumulator::verify_consistency(&new, &prev, proof)
-                    });
-                    if !ok {
-                        return Err(WalletError::UnchainableRoot);
-                    }
-                }
-                (Some(_), Some(_)) => {} // unchanged root
-                // Anchored means the prior root had `smt_history`; a new root
-                // that dropped it cannot be chained.
-                _ => return Err(WalletError::UnchainableRoot),
+        let (prev, new) = (self.state.ledger_state.smt_history, new_root.smt_history);
+        // An unchanged root means no new blocks since — nothing to chain.
+        if self.is_anchored() && prev != new {
+            let ok = consistency
+                .is_some_and(|proof| MmrAccumulator::verify_consistency(&new, &prev, proof));
+            if !ok {
+                return Err(WalletError::UnchainableRoot);
             }
         }
         self.state.ledger_state = new_root;
@@ -675,9 +671,9 @@ mod tests {
         let mut w = wallet(1);
         w.mint(Value(10)).unwrap();
         let root = StateRoot {
-            inclusion: None,
-            non_inclusion: Some([9u8; 32]),
-            smt_history: None,
+            inclusion: ZERO_DIGEST,
+            non_inclusion: [9u8; 32],
+            smt_history: ZERO_DIGEST,
         };
         w.anchor_ledger_state(root);
 
@@ -708,9 +704,9 @@ mod tests {
 
     fn root(byte: u8) -> StateRoot {
         StateRoot {
-            inclusion: Some([byte; 32]),
-            non_inclusion: Some([byte; 32]),
-            smt_history: Some([byte; 32]),
+            inclusion: [byte; 32],
+            non_inclusion: [byte; 32],
+            smt_history: [byte; 32],
         }
     }
 
@@ -740,10 +736,7 @@ mod tests {
         // Same seed, different accumulator → a different account entirely:
         // different identity, different addresses, different genesis nullifier.
         // That is the ambiguity the spec's ID section exists to remove.
-        let (a, b) = (
-            build_at(root(1).inclusion.unwrap()),
-            build_at(root(2).inclusion.unwrap()),
-        );
+        let (a, b) = (build_at(root(1).inclusion), build_at(root(2).inclusion));
         assert_ne!(a.identity(), b.identity());
         assert_ne!(a.address(), b.address());
         assert_ne!(a.next_nullifier(), b.next_nullifier());
@@ -872,7 +865,7 @@ mod tests {
         // binds, so the range is short.
         let tip_root = archive.signed_root().root;
         let warm = Wallet::generate_at(&mut rng, tip_root, at(tip));
-        assert_eq!(warm.id_accumulator(), tip_root.inclusion.unwrap());
+        assert_eq!(warm.id_accumulator(), tip_root.inclusion);
         assert_eq!(warm.range_anchor(), at(tip));
         let range = archive
             .range_non_inclusion(warm.next_nullifier(), at(tip), at(tip))
@@ -882,12 +875,12 @@ mod tests {
             Ok(())
         );
 
-        // A root with no inclusion commitment cannot back an anchor, so it
-        // degrades to the cold binding rather than pinning `root_leaves`.
+        // An empty inclusion accumulator cannot back an anchor, so it degrades
+        // to the cold binding rather than pinning `root_leaves`.
         let degraded = Wallet::generate_at(
             &mut rng,
             StateRoot {
-                inclusion: None,
+                inclusion: ZERO_DIGEST,
                 ..tip_root
             },
             at(tip),
@@ -992,10 +985,10 @@ mod tests {
 
     #[test]
     fn the_key_anchor_advances_with_each_spend() {
-        use crate::ledger::{FullState, Ledger, LedgerConfig, WindowQueries};
+        use crate::ledger::{Archival, Ledger, LedgerConfig};
         use crate::testing::{bundle, sigil};
 
-        let mut ledger = Ledger::<FullState>::new(LedgerConfig::new(4));
+        let mut ledger = Ledger::<Archival>::new(LedgerConfig::new(4));
         ledger.ingest_block(1, [bundle(&[sigil(1)])]);
 
         // Generated warm: the genesis key's origin is the root the ID bound,
@@ -1172,11 +1165,11 @@ mod tests {
 
     #[test]
     fn anchor_advances_only_on_a_valid_consistency_proof() {
-        use crate::ledger::{FullState, Ledger, LedgerConfig, WindowQueries};
+        use crate::ledger::{Archival, Ledger, LedgerConfig};
         use crate::testing::{bundle, sigil};
 
         // A ledger produces the roots + consistency proofs a client chains on.
-        let mut ledger = Ledger::<FullState>::new(LedgerConfig::new(4));
+        let mut ledger = Ledger::<Archival>::new(LedgerConfig::new(4));
         ledger.ingest_block(1, [bundle(&[sigil(1)])]);
         let root1 = ledger.root();
         let leaves1 = ledger.history_leaf_count();
@@ -1201,7 +1194,7 @@ mod tests {
         );
         // A forged root that the proof does not attest is refused.
         let mut forged = root3;
-        forged.smt_history = Some([9u8; 32]);
+        forged.smt_history = [9u8; 32];
         assert_eq!(
             w.clone().try_advance_anchor(forged, leaves3, Some(&proof)),
             Err(WalletError::UnchainableRoot)

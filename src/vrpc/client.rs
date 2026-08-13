@@ -307,7 +307,7 @@ mod tests {
 
         // A forged target root the proof does not attest is refused.
         let mut forged = root_at_3;
-        forged.smt_history = Some([9u8; 32]);
+        forged.smt_history = [9u8; 32];
         assert!(
             wallet
                 .clone()

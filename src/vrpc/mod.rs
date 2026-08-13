@@ -4,7 +4,7 @@
 //!
 //! A wallet building a transaction must show its nullifier has not already
 //! been spent — a non-inclusion proof against the ledger's sliding SMT
-//! window. The vRPC runs a pruned [`Ledger<NonInclusionOnly>`]: it scans the
+//! window. The vRPC runs a pruned [`Ledger<PeaksOnly>`]: it scans the
 //! DA layer (like the publisher) but keeps only the non-inclusion side, so it
 //! is cheap to run and can be replicated.
 //!
@@ -41,9 +41,8 @@ use crate::ledger::smt::{
     CompiledInclusionProof, CompiledNonInclusionProof, SmtAccumulator, key_of,
 };
 use crate::ledger::{
-    BlockOutcome, Cursor, FullState, HistoricalNonInclusion, HistoryPoint, HistoryQueries, Ledger,
-    LedgerConfig, LedgerState, NonInclusionOnly, RangeNonInclusion, SharedLedger, SignedRoot,
-    ValidatorKey, WindowQueries, share,
+    Archival, BlockOutcome, Cursor, HistoricalNonInclusion, HistoryPoint, InclusionState, Ledger,
+    LedgerConfig, PeaksOnly, RangeNonInclusion, SharedLedger, SignedRoot, ValidatorKey, share,
 };
 
 pub mod client;
@@ -63,24 +62,21 @@ pub struct VrpcConfig {
 /// A verifiable-RPC service, generic over its ledger shape: pruned
 /// ([`Vrpc`], the common standalone form) or full ([`FullVrpc`], sharing one
 /// ledger with an archive — the MMR history rides along in the same state).
-pub struct VrpcService<S: LedgerState> {
+pub struct VrpcService<S: InclusionState> {
     config: VrpcConfig,
     ledger: SharedLedger<S>,
     validator: ValidatorKey,
 }
 
 /// The pruned vRPC: non-inclusion window only (cheap to run, replicable).
-pub type Vrpc = VrpcService<NonInclusionOnly>;
+pub type Vrpc = VrpcService<PeaksOnly>;
 
 /// A vRPC over a full ledger: serves the same window queries *plus* — via
 /// [`ArchiveApi`] — full-history inclusion
 /// proofs, from one shared state.
-pub type FullVrpc = VrpcService<FullState>;
+pub type FullVrpc = VrpcService<Archival>;
 
-impl<S: LedgerState> VrpcService<S>
-where
-    Ledger<S>: WindowQueries,
-{
+impl<S: InclusionState> VrpcService<S> {
     /// An in-memory vRPC (loses its window on exit).
     pub fn new(config: VrpcConfig, validator: ValidatorKey) -> Self {
         Self::with_ledger(
@@ -396,10 +392,11 @@ impl NonInclusionResponse {
         let Some(state_root) = self.signed_root.checked_root(expected_validator) else {
             return false;
         };
-        let Some(root) = state_root.non_inclusion else {
-            return false;
-        };
-        SmtAccumulator::verify_compiled_non_inclusion(&root, &key_of(&self.nullifier), &self.proof)
+        SmtAccumulator::verify_compiled_non_inclusion(
+            &state_root.non_inclusion,
+            &key_of(&self.nullifier),
+            &self.proof,
+        )
     }
 }
 
@@ -448,10 +445,8 @@ impl HistoricalNonInclusionResponse {
         let Some(state_root) = self.signed_root.checked_root(expected_validator) else {
             return false;
         };
-        let Some(history_root) = state_root.smt_history else {
-            return false;
-        };
-        self.historical.verify(&history_root, &self.nullifier)
+        self.historical
+            .verify(&state_root.smt_history, &self.nullifier)
     }
 }
 
@@ -511,11 +506,8 @@ impl RangeNonInclusionResponse {
         let Some(state_root) = self.signed_root.checked_root(expected_validator) else {
             return false;
         };
-        let Some(history_root) = state_root.smt_history else {
-            return false;
-        };
         self.range
-            .verify(&history_root, &self.nullifier, window_blocks)
+            .verify(&state_root.smt_history, &self.nullifier, window_blocks)
     }
 }
 
@@ -561,10 +553,11 @@ impl InclusionResponse {
         let Some(state_root) = self.signed_root.checked_root(expected_validator) else {
             return false;
         };
-        let Some(root) = state_root.non_inclusion else {
-            return false;
-        };
-        SmtAccumulator::verify_compiled_inclusion(&root, &self.nullifier, &self.proof)
+        SmtAccumulator::verify_compiled_inclusion(
+            &state_root.non_inclusion,
+            &self.nullifier,
+            &self.proof,
+        )
     }
 }
 

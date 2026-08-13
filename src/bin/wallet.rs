@@ -572,7 +572,7 @@ async fn check_lifetime_uniqueness(
 ) -> anyhow::Result<()> {
     let tip = HistoryPoint::at_leaf_count(tip_leaves);
     let from = wallet.range_anchor();
-    if signed_root.smt_history.is_none_or(|h| h == ZERO_DIGEST) {
+    if signed_root.smt_history == ZERO_DIGEST {
         println!(
             "  lifetime:   no history to range over — the signed root attests an empty ledger"
         );

@@ -270,9 +270,7 @@ impl InclusionProof {
             &self.signature,
             &self.publisher,
         );
-        self.root
-            .inclusion
-            .is_some_and(|root| MmrAccumulator::verify_inclusion(&root, &leaf, &self.proof))
+        MmrAccumulator::verify_inclusion(&self.root.inclusion, &leaf, &self.proof)
     }
 }
 
@@ -307,9 +305,11 @@ pub struct NonInclusionProof {
 
 impl NonInclusionProof {
     pub fn verify(&self) -> bool {
-        self.root.non_inclusion.is_some_and(|root| {
-            SmtAccumulator::verify_non_inclusion(&root, &key_of(&self.nullifier), &self.proof)
-        })
+        SmtAccumulator::verify_non_inclusion(
+            &self.root.non_inclusion,
+            &key_of(&self.nullifier),
+            &self.proof,
+        )
     }
 }
 

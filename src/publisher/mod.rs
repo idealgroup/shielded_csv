@@ -3,7 +3,7 @@
 //!
 //! In the first (permissioned) iteration of the protocol the publisher and
 //! validator are the same party, so the publisher owns a pruned
-//! [`Ledger<NonInclusionOnly>`] view of the ledger (the consensus window is
+//! [`Ledger<PeaksOnly>`] view of the ledger (the consensus window is
 //! all it needs for its checks): submissions are pre-checked
 //! against the current uniqueness window and the operator drives a single DA
 //! scan loop for both roles via [`Publisher::ingest_block`].
@@ -33,8 +33,7 @@ use secp256k1::{Keypair, SECP256K1, SecretKey, XOnlyPublicKey};
 use crate::claim::sigil::{Bundle, Sigil, encode_bundle};
 use crate::da::NullifierDa;
 use crate::ledger::{
-    BlockOutcome, Cursor, Ledger, LedgerConfig, LedgerState, NonInclusionOnly, SharedLedger,
-    WindowQueries, share,
+    BlockOutcome, Cursor, InclusionState, Ledger, LedgerConfig, PeaksOnly, SharedLedger, share,
 };
 use crate::resource::id::PublicKey;
 
@@ -88,10 +87,10 @@ pub enum SubmitError {
 
 /// A publisher backed by the DA layer `D`, over any ledger shape carrying
 /// the consensus window (its `is_spent` checks only need the SMT). The
-/// default shape is the pruned [`NonInclusionOnly`]; a node sharing one
-/// ledger across services hands in e.g. a [`FullState`](crate::ledger::FullState)
+/// default shape is the pruned [`PeaksOnly`]; a node sharing one
+/// ledger across services hands in e.g. a [`Archival`](crate::ledger::Archival)
 /// handle via [`Publisher::with_ledger`].
-pub struct Publisher<D: NullifierDa, S: LedgerState = NonInclusionOnly> {
+pub struct Publisher<D: NullifierDa, S: InclusionState = PeaksOnly> {
     config: PublisherConfig,
     da: D,
     /// The identity this publisher signs its bundles with.
@@ -103,7 +102,7 @@ pub struct Publisher<D: NullifierDa, S: LedgerState = NonInclusionOnly> {
     validator: SharedLedger<S>,
 }
 
-impl<D: NullifierDa> Publisher<D, NonInclusionOnly> {
+impl<D: NullifierDa> Publisher<D, PeaksOnly> {
     pub fn new(da: D, config: PublisherConfig, key: PublisherKey) -> Self {
         Self::with_ledger(
             da,
@@ -134,10 +133,7 @@ impl<D: NullifierDa> Publisher<D, NonInclusionOnly> {
     }
 }
 
-impl<D: NullifierDa, S: LedgerState> Publisher<D, S>
-where
-    Ledger<S>: WindowQueries,
-{
+impl<D: NullifierDa, S: InclusionState> Publisher<D, S> {
     /// A publisher over an externally owned (shared) ledger — how the node
     /// runs one ledger under several services. The caller is responsible for
     /// the ledger's window matching `config.window_blocks`.
@@ -189,7 +185,7 @@ where
     /// Accept a client's sigil into the publication queue.
     ///
     /// Uniqueness is enforced from the publisher's own consensus view (the
-    /// [`is_spent`](LedgerState::is_spent) check below over its window `B`), not
+    /// [`is_spent`](crate::ledger::WindowState::is_spent) check below over its window `B`), not
     /// from a client-supplied proof: in the real protocol the nullifier's
     /// uniqueness is proven inside the client PCD, so nothing about it is
     /// transported alongside the sigil.
@@ -198,7 +194,7 @@ where
             return Err(SubmitError::InvalidSignature);
         }
         let nullifier = sigil.nullifier();
-        if self.validator.lock().unwrap().state().is_spent(&nullifier) {
+        if self.validator.lock().unwrap().window().is_spent(&nullifier) {
             return Err(SubmitError::Spent);
         }
         if self.queue.iter().any(|t| t.nullifier() == nullifier) {
@@ -293,7 +289,7 @@ where
     fn prune_queue(&mut self) {
         let validator = self.validator.lock().unwrap();
         self.queue
-            .retain(|sigil| !validator.state().is_spent(&sigil.nullifier()));
+            .retain(|sigil| !validator.window().is_spent(&sigil.nullifier()));
     }
 }
 
@@ -420,9 +416,9 @@ mod tests {
         assert_eq!((outcome.accepted, outcome.rejected), (5, 0));
         // The pruned shape commits all three accumulators — the inclusion root
         // comes from its peaks-only MMR.
-        assert!(outcome.root.inclusion.is_some());
-        assert!(outcome.root.non_inclusion.is_some());
-        assert!(outcome.root.smt_history.is_some());
+        assert_ne!(outcome.root.inclusion, crate::hash::ZERO_DIGEST);
+        assert_ne!(outcome.root.non_inclusion, crate::hash::ZERO_DIGEST);
+        assert_ne!(outcome.root.smt_history, crate::hash::ZERO_DIGEST);
 
         // All five are now spent in the window.
         assert_eq!(publisher.submit(sigil(3)), Err(SubmitError::Spent));
@@ -564,16 +560,17 @@ mod tests {
                 );
             }
 
-            // The scanned publications landed in the window SMT (the pruned
-            // publisher keeps no MMR): each nullifier's non-inclusion proof
-            // must fail against the SMT root.
+            // The scanned publications landed in the window SMT: each
+            // nullifier's non-inclusion proof must fail against the SMT root.
+            // A pruned publisher keeps the inclusion MMR's peaks but not its
+            // nodes, so it still commits to an inclusion root.
             let validator = publisher.validator().lock().unwrap();
-            let (state, root) = (validator.state(), validator.root());
-            assert!(root.inclusion.is_none(), "a pruned publisher has no MMR");
-            let non_inclusion_root = root.non_inclusion.expect("window SMT root");
+            let (window, root) = (validator.window(), validator.root());
+            assert_ne!(root.inclusion, crate::hash::ZERO_DIGEST);
+            let non_inclusion_root = root.non_inclusion;
             for sigil in &sigils {
                 let key = key_of(&sigil.nullifier());
-                let proof = state.smt.get_non_inclusion_proof(&key);
+                let proof = window.smt().get_non_inclusion_proof(&key);
                 assert!(
                     !SmtAccumulator::verify_non_inclusion(&non_inclusion_root, &key, &proof),
                     "spent nullifier must not have a valid non-inclusion proof"
@@ -584,7 +581,7 @@ mod tests {
             // against the same on-chain-derived root.
             let unseen = sigil(base + 999).nullifier();
             let key = key_of(&unseen);
-            let proof = state.smt.get_non_inclusion_proof(&key);
+            let proof = window.smt().get_non_inclusion_proof(&key);
             assert!(
                 SmtAccumulator::verify_non_inclusion(&non_inclusion_root, &key, &proof),
                 "unseen nullifier must prove non-inclusion"

@@ -2,7 +2,7 @@
 //!
 //! The ledger itself is [`crate::ledger::Ledger`] (the accumulator state
 //! machine) and deliberately holds no signing key. A [`Validator`] pairs a
-//! [`Ledger<FullState>`] with the [`ValidatorKey`] that attests its roots, and
+//! [`Ledger<Archival>`] with the [`ValidatorKey`] that attests its roots, and
 //! wires the pair into the `Claim`/`State` abstraction: it implements
 //! [`State`] for [`Sigil`] claims with real [`SignedRoot`] validity proofs and
 //! real inclusion (MMR) / non-inclusion (SMT) proofs against its roots.
@@ -11,7 +11,7 @@ use crate::{
     account::AccountState,
     claim::sigil::{self, Sigil, Signature, encode_bundle},
     ledger::{
-        BlockHeight, FullState, Ledger, SignedRoot, StateRoot, ValidatorKey,
+        Archival, BlockHeight, Ledger, SignedRoot, StateRoot, ValidatorKey,
         accumulator::{Accumulator, InclusionAccumulator, NonInclusionAccumulator},
         smt::key_of,
     },
@@ -43,7 +43,7 @@ impl AccountState {
 /// (see the `vrpc`/`archive`/`publisher` modules). Kept to prototype the
 /// account-state transition abstraction.
 pub struct Validator {
-    ledger: Ledger<FullState>,
+    ledger: Ledger<Archival>,
     key: ValidatorKey,
     /// In the permissioned iteration the validator *is* the publisher, so it
     /// signs the single-sigil bundles it ingests — ingest verifies them like
@@ -52,7 +52,7 @@ pub struct Validator {
 }
 
 impl Validator {
-    pub fn new(ledger: Ledger<FullState>, key: ValidatorKey, publisher: PublisherKey) -> Self {
+    pub fn new(ledger: Ledger<Archival>, key: ValidatorKey, publisher: PublisherKey) -> Self {
         Self {
             ledger,
             key,
@@ -66,7 +66,7 @@ impl Validator {
     }
 
     /// The underlying accumulator state machine.
-    pub fn ledger(&self) -> &Ledger<FullState> {
+    pub fn ledger(&self) -> &Ledger<Archival> {
         &self.ledger
     }
 
@@ -124,7 +124,7 @@ impl State for Validator {
     /// publisher, so this attests the whole transition and who submitted it
     /// (see [`inclusion_leaf`](sigil::inclusion_leaf)).
     fn prove_claim_inclusion(&self, sigil: &Sigil) -> sigil::InclusionProof {
-        let mmr = &self.ledger.state().mmr;
+        let mmr = self.ledger.inclusion().mmr();
         let publisher = self.publisher.public();
         let leaf = sigil.inclusion_leaf(&publisher);
         let index = (0..mmr.leaf_count())
@@ -153,8 +153,8 @@ impl State for Validator {
         let nullifier = pubkey.to_bytes();
         let proof = self
             .ledger
-            .state()
-            .smt
+            .window()
+            .smt()
             .get_non_inclusion_proof(&key_of(&nullifier));
         sigil::NonInclusionProof {
             t0: BlockHeight(0),

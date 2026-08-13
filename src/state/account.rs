@@ -357,7 +357,7 @@ mod tests {
         assert_ne!(base, s.commit(100));
 
         let mut s = alice.state().clone();
-        s.ledger_state.non_inclusion = Some(crate::hash::ZERO_DIGEST);
+        s.ledger_state.non_inclusion = [9u8; 32];
         assert_ne!(base, s.commit(100));
 
         // The received/sent boundary is unambiguous: the same coin id lands in

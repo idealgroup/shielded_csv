@@ -2,7 +2,7 @@
 //! spec: "maintains all sigils … since the history of time").
 //!
 //! Where a pruned vRPC only retains the last `B'` blocks, the archive runs a
-//! [`Ledger<FullState>`] with *unbounded* retention, so it answers the
+//! [`Ledger<Archival>`] with *unbounded* retention, so it answers the
 //! long-range questions no pruned node can:
 //! - full-history **inclusion** — "was this nullifier *ever* accepted?" (an
 //!   MMR proof, however old the sigil), and
@@ -28,8 +28,8 @@ use crate::hash::Digest;
 use crate::ledger::mmr::{MmrAccumulator, MmrInclusionProof};
 use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::{
-    BlockOutcome, Cursor, FullState, HistoryPoint, HistoryQueries, Ledger, LedgerConfig,
-    SignedRoot, ValidatorKey, WindowQueries, accumulator::InclusionAccumulator,
+    Archival, BlockOutcome, Cursor, HistoryPoint, Ledger, LedgerConfig, SignedRoot, ValidatorKey,
+    accumulator::InclusionAccumulator,
 };
 use crate::resource::id::PublicKey;
 use crate::vrpc::{
@@ -39,14 +39,14 @@ use crate::vrpc::{
 pub mod client;
 pub mod server;
 
-/// An archival node: a [`Ledger<FullState>`] run with *unbounded* retention,
+/// An archival node: a [`Ledger<Archival>`] run with *unbounded* retention,
 /// so it "stores everything" — the full-history inclusion MMR **and** every
 /// SMT-history checkpoint. That lets it answer the long-range questions no
 /// pruned node can: full-history inclusion (was this nullifier *ever*
 /// accepted?) and non-inclusion over an arbitrarily old gap (the client
 /// root-update path once an anchor is older than the vRPC's retention `B'`).
 pub struct Archive {
-    ledger: Ledger<FullState>,
+    ledger: Ledger<Archival>,
     validator: ValidatorKey,
 }
 
@@ -334,16 +334,13 @@ impl ArchiveInclusionResponse {
         let Some(state_root) = self.signed_root.checked_root(expected_validator) else {
             return false;
         };
-        let Some(root) = state_root.inclusion else {
-            return false;
-        };
         let leaf = inclusion_leaf(
             &self.nullifier,
             &self.commitment,
             &self.signature,
             &self.publisher,
         );
-        MmrAccumulator::verify_inclusion(&root, &leaf, &self.proof)
+        MmrAccumulator::verify_inclusion(&state_root.inclusion, &leaf, &self.proof)
     }
 
     /// The account-state transition this proves was accepted, as a
@@ -379,7 +376,7 @@ mod tests {
         // second time, so the archive's inclusion root matches a full node's
         // (the archive IS a full-state node — it rejects via its own SMT).
         let mut archive = archive(); // B = 4
-        let mut full = crate::ledger::Ledger::<crate::ledger::FullState>::new(
+        let mut full = crate::ledger::Ledger::<crate::ledger::Archival>::new(
             crate::ledger::LedgerConfig::new(4),
         );
 

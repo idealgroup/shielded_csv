@@ -72,7 +72,19 @@ validator's signature over the state root.
 
 Maintained per DA block; the demo lives in `src/ledger`. Only **nullifier-bearing**
 blocks advance the window. `StateRoot { inclusion, non_inclusion, smt_history }`
-(`ledger/mod.rs`) is what the validator signs.
+(`ledger/mod.rs`) is what the validator signs — three plain `Digest`s, since every
+node shape maintains all three and signs an identical root.
+
+Node shapes differ along exactly one axis, which `ledger/state.rs` makes
+type-level. The window side (`WindowState`: the non-inclusion SMT and the
+SMT-history MMR) is a plain struct every `Ledger` owns. The `InclusionState`
+parameter decides how much of the inclusion MMR a node keeps: `PeaksOnly` keeps
+the peaks, so it maintains the inclusion *root* without the nodes a Merkle path
+needs; `Archival` keeps the whole MMR plus the sigil log behind its leaves and so
+gains `Ledger::prove_nullifier_inclusion`. Asking a pruned ledger for a
+full-history inclusion proof is a compile error, not a runtime `None`. The two
+shapes' on-disk checkpoints are not interchangeable, and `Ledger::open` refuses a
+data directory written by the other shape.
 
 1. **Inclusion MMR** — insertion-order MMR of *every* valid sigil, whole history,
    append-only. Answers "was this ever accepted?" → **finality**. The leaf is the
@@ -117,9 +129,9 @@ style. The ledger takes the most capable shape any enabled role needs:
   (`[publisher] secret`), and the validator's root-signing key
   (`validator_secret`).
 - **vRPC** (`src/vrpc`) — signs the state root and serves non-inclusion / inclusion /
-  range / consistency proofs. `Vrpc` = `NonInclusionOnly` (window only); `FullVrpc` =
-  `FullState`.
-- **Archive** (`src/archive`) — `Ledger<FullState>` with unbounded retention; keeps
+  range / consistency proofs. `Vrpc` = `PeaksOnly` (window queries only);
+  `FullVrpc` = `Archival`.
+- **Archive** (`src/archive`) — `Ledger<Archival>` with unbounded retention; keeps
   all sigils and serves full-history inclusion + historical/range non-inclusion.
   `ArchiveApi`.
 
@@ -166,10 +178,10 @@ provable by an MMR consistency proof against any later signed root (the spec's
 ancestry relation), it is the ledger's own content commitment rather than a
 derived index, and **every node shape signs it**: the pruned/vRPC shape
 maintains a peaks-only inclusion MMR (`PeakMmr`, O(log n) digests, checkpointed
-in the sidecar atomically with the scan cursor), so `NonInclusionOnly` and
-`FullState` produce identical `StateRoot`s over the same history. A root
-without an inclusion commitment degrades `generate_at` to the cold binding
-rather than pinning an anchor its accumulator could not back.
+in the sidecar atomically with the scan cursor), so `PeaksOnly` and `Archival`
+produce identical `StateRoot`s over the same history. An *empty* inclusion
+accumulator degrades `generate_at` to the cold binding rather than pinning an
+anchor its accumulator could not back.
 
 Binding the accumulator is also what makes an identity **unique per point in the
 chain** — the spec's requirement that an identity be unique with regard to a
@@ -258,7 +270,7 @@ Vec<HistoricalNonInclusion> }` in `ledger/mod.rs` (endpoints are `HistoryPoint`s
 — the unbounded `Vec` of window
 tiles, `verify` walking every tile and checking overlap coverage of the ordinal range
 (the tile ordinal is bound via `MmrAccumulator::verify_inclusion_at`). Produced by
-`WindowQueries::range_non_inclusion` on both ledger shapes; served by the vRPC (within
+`Ledger::range_non_inclusion` on every ledger shape; served by the vRPC (within
 B') and the archive (any gap — the dormant-client fallback) as `RangeNonInclusionResponse`
 over `GET /non-inclusion-range/{hex}/{from}/{to}`, with clients on both. Fully sound in
 the demo — the verifier re-checks every tile — it just doesn't fit a circuit.
@@ -293,10 +305,10 @@ tracked together:
 - **No finalization / coin `time`.** `StateTransitionProof::finalise` doesn't move coins
   to a finalised set or set coin times; the spec's "time is set on account finalization"
   is unmodeled, so a coin's valid non-inclusion range can't be derived from its time.
-- ~~Pruned nodes drop the inclusion MMR entirely~~ **Resolved**: `NonInclusionOnly`
-  now maintains a peaks-only inclusion MMR (`PeakMmr` in `ledger/mmr.rs`), so every
+- ~~Pruned nodes drop the inclusion MMR entirely~~ **Resolved**: `PeaksOnly`
+  maintains a peaks-only inclusion MMR (`PeakMmr` in `ledger/mmr.rs`), so every
   signed root commits to all three accumulators and all node shapes sign identical
-  roots; `/inclusion` proof *service* stays on `FullState`/archive, per spec.
+  roots; `/inclusion` proof *service* stays on `Archival`/archive, per spec.
 - **No authenticated inclusion *ordinal*.** The leaf binds the sigil and its
   publisher, but not *where in history* it landed, so a client cannot prove the
   block ordinal of a past spend. Not PCD-blocked.

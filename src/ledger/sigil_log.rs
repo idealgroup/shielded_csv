@@ -10,11 +10,11 @@
 //! `GET /inclusion/{nullifier}` answer with the account-state commitment and
 //! signature a verifier needs to recompute the leaf.
 //!
-//! Only [`FullState`](super::FullState) keeps one — a pruned node maintains no
-//! inclusion accumulator at all. It grows with the MMR and is truncated with it
-//! at the crash-consistency checkpoint (see
-//! [`LedgerState::truncate_mmr`](super::LedgerState::truncate_mmr)), so the two
-//! can never disagree about how many sigils were accepted.
+//! Only [`Archival`](super::Archival) keeps one — a pruned node keeps the
+//! inclusion MMR's peaks, which commit to a root but open no leaf. It grows
+//! with the MMR and is truncated with it at the crash-consistency checkpoint
+//! (see [`InclusionState::restore`](super::InclusionState::restore)), so the
+//! two can never disagree about how many sigils were accepted.
 
 use std::io;
 use std::path::Path;
