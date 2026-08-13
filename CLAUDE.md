@@ -171,6 +171,14 @@ in the sidecar atomically with the scan cursor), so `NonInclusionOnly` and
 without an inclusion commitment degrades `generate_at` to the cold binding
 rather than pinning an anchor its accumulator could not back.
 
+Binding the accumulator is also what makes an identity **unique per point in the
+chain** — the spec's requirement that an identity be unique with regard to a
+block height/hash. The accumulator sits inside the identity preimage, so one
+seed at a different accumulator is a *different* identity, with a different
+genesis key and first nullifier, rather than a second instantiation of one.
+Reusing the same pair reproduces the same genesis nullifier, so duplicates
+collapse at finalization and only one can ever spend.
+
 **Addresses commit to the ID, not to a key** — the spec's "commitment to an
 account ID, blinded for recipient privacy". Varying `i` gives **diversified
 addresses**: many valid at once, mutually unlinkable, so a payer holding one cannot

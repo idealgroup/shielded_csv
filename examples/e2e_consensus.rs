@@ -7,7 +7,7 @@
 
 use rand::{RngExt, rngs::StdRng};
 use shielded_csv::{
-    ledger::{BlockHeight, StateRoot},
+    ledger::StateRoot,
     resource::{
         id::{ID, IDSeed},
         value::Value,
@@ -23,7 +23,6 @@ fn account(rng: &mut StdRng) -> Account {
     let id = ID {
         randomness: IDSeed::random(rng),
         ledger_accumulator: ledger_state.digest(),
-        genesis_block_height: BlockHeight(0),
     };
     let blind: u128 = rng.random();
     Account::new(id, id.genesis_privkey(), blind, ledger_state)

@@ -293,7 +293,6 @@ mod tests {
         let id = ID {
             randomness: seed,
             ledger_accumulator: ledger_state.digest(),
-            genesis_block_height: crate::ledger::BlockHeight(0),
         };
         Account::new(id, id.genesis_privkey(), blind, ledger_state)
     }
