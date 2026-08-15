@@ -9,9 +9,7 @@ use crate::archive::ArchiveInclusionResponse;
 use crate::hash::Digest;
 use crate::ledger::{HistoryPoint, SignedRoot};
 use crate::rpc::{ClientError, HttpClient};
-use crate::vrpc::{
-    HistoricalNonInclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse,
-};
+use crate::vrpc::{RangeNonInclusionResponse, RootConsistencyResponse};
 
 /// A thin HTTP client for an archive endpoint.
 #[derive(Debug, Clone)]
@@ -46,25 +44,6 @@ impl ArchiveClient {
             .await
     }
 
-    /// Fetch a historical non-inclusion proof over any past block
-    /// (`GET /non-inclusion/{hex}/{height}`). `Ok(None)` if that height bears
-    /// no nullifiers (HTTP 404).
-    pub async fn historical_non_inclusion(
-        &self,
-        nullifier: &Digest,
-        height: u32,
-    ) -> Result<Option<HistoricalNonInclusionResponse>, ClientError> {
-        self.http
-            .get_optional(&format!(
-                "non-inclusion/{}/{height}",
-                hex::encode(nullifier)
-            ))
-            .await
-    }
-
-    /// Fetch a range non-inclusion proof over any gap
-    /// (`GET /non-inclusion-range/{hex}/{from}/{to}`). Because the archive
-    /// retains everything, this covers a client dormant longer than a vRPC's
     /// retention `B'`. `Ok(None)` if the range is empty/out of range (HTTP 404).
     pub async fn range_non_inclusion(
         &self,

@@ -1101,31 +1101,6 @@ struct ProofContext<'a> {
     window_blocks: u32,
 }
 
-/// Prove `nullifier`'s non-inclusion in the window snapshot as of the retained
-/// entry at `height`, plus the history-MMR inclusion of that snapshot root.
-/// The height is resolved through the retained deque, so this reaches at most
-/// `retention_blocks` back (unlike a grid tile, which [`tile_at_ordinal`] can
-/// also serve from the disk store).
-fn prove_historical(
-    ctx: &ProofContext<'_>,
-    cache: &mut SnapshotCache,
-    nullifier: &Digest,
-    height: u32,
-) -> Option<HistoricalNonInclusion> {
-    let idx = ctx.blocks.iter().position(|entry| entry.height == height)?;
-    // Global ordinal of this entry among all checkpoints ever recorded: one
-    // history leaf is appended per nullifier-bearing block, so the deque's
-    // last entry has ordinal `leaf_count - 1`.
-    let deque_start = ctx.history.leaf_count() - ctx.blocks.len() as u64;
-    tile_at_ordinal(ctx, cache, nullifier, deque_start + idx as u64)
-}
-
-/// Prove `nullifier`'s non-inclusion in the window snapshot at history
-/// `ordinal`, plus the history-MMR inclusion of that snapshot root. The
-/// snapshot comes from the cheapest tier that can produce it: the live SMT
-/// (tip ordinal), the RAM cache, the disk store (grid ordinals), or an O(B)
-/// rebuild from the retained deque. `None` when no tier reaches `ordinal`
-/// (pruned beyond retention with no persisted grid file).
 fn tile_at_ordinal(
     ctx: &ProofContext<'_>,
     cache: &mut SnapshotCache,
@@ -1348,21 +1323,6 @@ impl<I: SigilStore> Ledger<I> {
     ) -> Option<(BlockCommitment, CompiledInclusionProof)> {
         let proof = self.window.smt().compiled_inclusion_proof(nullifier)?;
         Some((self.tip_block_commitment()?, proof))
-    }
-
-    /// A [`HistoricalNonInclusion`] as of nullifier-bearing block `height`,
-    /// or `None` if `height` bears no nullifiers or is out of retention.
-    pub fn historical_non_inclusion(
-        &self,
-        nullifier: &Digest,
-        height: u32,
-    ) -> Option<HistoricalNonInclusion> {
-        prove_historical(
-            &self.proof_context(),
-            &mut self.snapshots.lock().unwrap(),
-            nullifier,
-            height,
-        )
     }
 
     /// A [`RangeNonInclusion`] for `nullifier` over the history range
@@ -1782,14 +1742,6 @@ mod tests {
         let second = node.range_non_inclusion(&fresh, at(1), at(leaves)).unwrap();
         assert_eq!(first, second);
         assert!(first.verify(&history_root, &fresh, 1));
-
-        // Single-height queries through the same cache agree with the tiles.
-        for tile in &first.tiles {
-            let single = node
-                .historical_non_inclusion(&fresh, tile.block.height)
-                .unwrap();
-            assert_eq!(&single, tile);
-        }
     }
 
     #[test]
@@ -2288,7 +2240,14 @@ mod tests {
         let root = node.root().digest();
         let spent = sigil(3).nullifier();
 
-        let stale = node.historical_non_inclusion(&spent, 2).unwrap();
+        // A range ending at ordinal 1 tiles the window as of block 2.
+        let stale = node
+            .range_non_inclusion(&spent, at(1), at(2))
+            .unwrap()
+            .tiles
+            .pop()
+            .expect("a tile");
+        assert_eq!(stale.block.height, 2);
         assert!(stale.verify(&root, &spent), "absent as of block 2");
         assert!(
             !stale.verify_tip(&root, &spent),

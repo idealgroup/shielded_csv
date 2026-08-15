@@ -10,9 +10,6 @@
 //! - `GET /root`                   — the validator-signed [`SignedRoot`](crate::ledger::SignedRoot) (bincode).
 //! - `GET /non-inclusion/{hex}`    — a [`NonInclusionResponse`](crate::vrpc::NonInclusionResponse) for a nullifier
 //!   given as 64 hex chars (bincode).
-//! - `GET /non-inclusion/{hex}/{height}` — a
-//!   [`HistoricalNonInclusionResponse`](crate::vrpc::HistoricalNonInclusionResponse) as of a past
-//!   nullifier-bearing block (bincode); 404 if unavailable.
 //! - `GET /non-inclusion-range/{hex}/{from}/{to}` — a
 //!   [`RangeNonInclusionResponse`](crate::vrpc::RangeNonInclusionResponse) tiling
 //!   the history leaf range `[from, to]` (bincode); 404 if pruned.
@@ -56,10 +53,6 @@ where
         .route("/status", get(status::<S>))
         .route("/root", get(root::<S>))
         .route("/non-inclusion/{nullifier}", get(non_inclusion::<S>))
-        .route(
-            "/non-inclusion/{nullifier}/{height}",
-            get(historical_non_inclusion::<S>),
-        )
         .route(
             "/non-inclusion-range/{nullifier}/{from}/{to}",
             get(range_non_inclusion::<S>),
@@ -115,31 +108,6 @@ where
     };
     let response = vrpc.lock().await.non_inclusion(nullifier);
     ([OCTET_STREAM], response.to_bytes()).into_response()
-}
-
-async fn historical_non_inclusion<S>(
-    State(vrpc): State<Arc<Mutex<VrpcService<S>>>>,
-    Path((nullifier, height)): Path<(String, u32)>,
-) -> impl IntoResponse
-where
-    S: SigilStore + Send + 'static,
-{
-    let nullifier = match parse_nullifier(&nullifier) {
-        Ok(nullifier) => nullifier,
-        Err(response) => return response,
-    };
-    match vrpc
-        .lock()
-        .await
-        .historical_non_inclusion(nullifier, height)
-    {
-        Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            "no nullifier-bearing block at that height within retention",
-        )
-            .into_response(),
-    }
 }
 
 async fn range_non_inclusion<S>(

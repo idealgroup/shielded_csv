@@ -15,9 +15,9 @@
 //! so all nodes agree on the SMT root. What distinguishes a vRPC is
 //! *retention* `B'` ([`VrpcConfig::retention_blocks`]): it keeps the last
 //! `B'` per-block history leaves' worth of block data, enough to rebuild any
-//! of those historical windows — so it can serve a non-inclusion proof *as
-//! of* any nullifier-bearing block within `B'`, however long ago that window
-//! itself expired. See [`HistoricalNonInclusionResponse`].
+//! of those historical windows — so it can tile a lifetime-uniqueness range
+//! reaching `B'` back, however long ago those windows themselves expired. See
+//! [`RangeNonInclusionResponse`].
 //!
 //! # Trust
 //!
@@ -202,24 +202,6 @@ impl<S: SigilStore> VrpcService<S> {
         })
     }
 
-    /// A complete, self-verifying *historical* non-inclusion response:
-    /// `nullifier` was absent from the consensus window as of
-    /// nullifier-bearing block `height`. `None` if `height` bears no
-    /// nullifiers or is beyond retention.
-    pub fn historical_non_inclusion(
-        &self,
-        nullifier: Digest,
-        height: u32,
-    ) -> Option<HistoricalNonInclusionResponse> {
-        let ledger = self.ledger.lock().unwrap();
-        Some(HistoricalNonInclusionResponse {
-            nullifier,
-            historical: ledger.historical_non_inclusion(&nullifier, height)?,
-            signed_root: self.validator.sign(ledger.root()),
-            tip_height: ledger.last_height(),
-        })
-    }
-
     /// A complete, self-verifying *range* non-inclusion response: `nullifier`
     /// was absent from the consensus window across every nullifier-bearing
     /// block over the history range `[from, to]` — the lifetime-uniqueness
@@ -275,14 +257,6 @@ impl ArchiveApi for FullVrpc {
             history_leaves: ledger.history_leaf_count(),
             tip_height: ledger.last_height(),
         })
-    }
-
-    fn historical_non_inclusion(
-        &self,
-        nullifier: Digest,
-        height: u32,
-    ) -> Option<HistoricalNonInclusionResponse> {
-        FullVrpc::historical_non_inclusion(self, nullifier, height)
     }
 
     fn range_non_inclusion(
@@ -402,57 +376,6 @@ impl NonInclusionResponse {
             Some(tile) => tile.verify_tip(&state_root.digest(), &self.nullifier),
             None => state_root == StateRoot::empty(),
         }
-    }
-}
-
-/// A [`HistoricalNonInclusion`] bundled with the signed current root it
-/// verifies against: `nullifier` was absent from the consensus window as of
-/// the block in `historical.block` — provable long after that window expired,
-/// because the historical SMT root is committed in the signed root's history
-/// MMR.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HistoricalNonInclusionResponse {
-    /// The nullifier this proves was absent as of the historical block.
-    pub nullifier: Digest,
-    /// The historical window snapshot proof.
-    pub historical: HistoricalNonInclusion,
-    /// The validator-signed *current* root the proof verifies against.
-    pub signed_root: SignedRoot,
-    /// The vRPC's last ingested DA height (freshness), or `None`.
-    pub tip_height: Option<u32>,
-}
-
-impl HistoricalNonInclusionResponse {
-    pub fn to_bytes(&self) -> Vec<u8> {
-        crate::wire::encode(self)
-    }
-
-    /// Decode a response; `None` unless `bytes` is exactly one bincode-encoded
-    /// response with no trailing data.
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        crate::wire::decode_exact(bytes)
-    }
-
-    /// Verify against `expected_validator` (same pinning rules as
-    /// [`NonInclusionResponse::verify`]): the response answers the
-    /// `expected_nullifier` *and* the `expected_height` the caller asked
-    /// about, the current root is signed, the historical snapshot is committed
-    /// in its history MMR, and the nullifier is absent from it.
-    pub fn verify(
-        &self,
-        expected_validator: &XOnlyPublicKey,
-        expected_nullifier: &Digest,
-        expected_height: u32,
-    ) -> bool {
-        if &self.nullifier != expected_nullifier || self.historical.block.height != expected_height
-        {
-            return false;
-        }
-        let Some(state_root) = self.signed_root.checked_root(expected_validator) else {
-            return false;
-        };
-        self.historical
-            .verify(&state_root.digest(), &self.nullifier)
     }
 }
 
@@ -621,48 +544,6 @@ mod tests {
         assert!(!response.verify(&validator, &sigil(3).nullifier()));
     }
 
-    #[test]
-    fn serves_historical_non_inclusion_after_consensus_expiry() {
-        // Consensus window B = 2, retention B' = 4: the SMT expires like
-        // every node's, but historical windows stay provable.
-        let mut vrpc = vrpc(2, 4);
-        let validator = vrpc.validator_pubkey();
-        for i in 1..=4u128 {
-            vrpc.ingest_block(i as u32, [bundle(&[sigil(i)])]);
-        }
-
-        // Consensus-honest: sigil(1) has expired from the B=2 window, so its
-        // CURRENT non-inclusion verifies (that is what consensus says).
-        assert!(
-            vrpc.non_inclusion(sigil(1).nullifier())
-                .verify(&validator, &sigil(1).nullifier())
-        );
-
-        // The historical window as of block 1 still proves what mattered at
-        // publication time: a fresh nullifier was absent...
-        let fresh = sigil(9).nullifier();
-        let response = vrpc.historical_non_inclusion(fresh, 1).unwrap();
-        let wire = HistoricalNonInclusionResponse::from_bytes(&response.to_bytes()).unwrap();
-        assert!(wire.verify(&validator, &fresh, 1));
-        // ...bound to the height asked about: the same proof must not pass as
-        // an answer for a different height.
-        assert!(!wire.verify(&validator, &fresh, 2));
-
-        // ...while sigil(1) itself was PRESENT at block 1, so its historical
-        // "non-inclusion" must not verify.
-        let spent = vrpc
-            .historical_non_inclusion(sigil(1).nullifier(), 1)
-            .unwrap();
-        assert!(!spent.verify(&validator, &sigil(1).nullifier(), 1));
-
-        // A height bearing no nullifiers is not provable, and neither is one
-        // beyond retention.
-        assert!(vrpc.historical_non_inclusion(fresh, 99).is_none());
-        for i in 5..=9u128 {
-            vrpc.ingest_block(i as u32, [bundle(&[sigil(i)])]);
-        }
-        assert!(vrpc.historical_non_inclusion(fresh, 1).is_none());
-    }
     #[test]
     fn serves_range_non_inclusion_and_binds_its_terms() {
         // B = 2, generous retention. Six nullifier-bearing blocks.

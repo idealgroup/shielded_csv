@@ -8,7 +8,7 @@
 //!   block-tree path plus a history-MMR path, however old the sigil), and
 //! - **non-inclusion over any gap** — the client root-update path once an
 //!   anchor is older than the vRPC's retention `B'`
-//!   ([`Archive::historical_non_inclusion`]).
+//!   ([`Archive::range_non_inclusion`]).
 //!
 //! # Trust
 //!
@@ -32,9 +32,7 @@ use crate::ledger::{
     SignedRoot, ValidatorKey,
 };
 use crate::resource::id::PublicKey;
-use crate::vrpc::{
-    HistoricalNonInclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse,
-};
+use crate::vrpc::{RangeNonInclusionResponse, RootConsistencyResponse};
 
 pub mod client;
 pub mod server;
@@ -124,26 +122,6 @@ impl Archive {
         self.validator.sign(self.ledger.root())
     }
 
-    /// A complete, self-verifying *historical* non-inclusion response:
-    /// `nullifier` was absent from the consensus window as of nullifier-bearing
-    /// block `height`. Because the archive retains all history, it serves this
-    /// for *any* past block — the client root-update path when an anchor is
-    /// older than the vRPC's retention `B'`. `None` if `height` bears no
-    /// nullifiers. (Reuses the vRPC's response type — the archive is a
-    /// superset node.)
-    pub fn historical_non_inclusion(
-        &self,
-        nullifier: Digest,
-        height: u32,
-    ) -> Option<HistoricalNonInclusionResponse> {
-        Some(HistoricalNonInclusionResponse {
-            nullifier,
-            historical: self.ledger.historical_non_inclusion(&nullifier, height)?,
-            signed_root: self.signed_root(),
-            tip_height: self.ledger.last_height(),
-        })
-    }
-
     /// A complete, self-verifying *range* non-inclusion response: `nullifier`
     /// was absent from the consensus window across every nullifier-bearing
     /// block over the history range `[from, to]`. Because the
@@ -209,14 +187,6 @@ pub trait ArchiveApi {
     /// the full history, or `None` if it was never accepted.
     fn inclusion(&self, nullifier: Digest) -> Option<ArchiveInclusionResponse>;
 
-    /// Historical non-inclusion over any past block (see
-    /// [`Archive::historical_non_inclusion`]).
-    fn historical_non_inclusion(
-        &self,
-        nullifier: Digest,
-        height: u32,
-    ) -> Option<HistoricalNonInclusionResponse>;
-
     /// Range non-inclusion over any gap (see
     /// [`Archive::range_non_inclusion`]).
     fn range_non_inclusion(
@@ -243,14 +213,6 @@ pub trait ArchiveApi {
 impl ArchiveApi for Archive {
     fn inclusion(&self, nullifier: Digest) -> Option<ArchiveInclusionResponse> {
         Archive::inclusion(self, nullifier)
-    }
-
-    fn historical_non_inclusion(
-        &self,
-        nullifier: Digest,
-        height: u32,
-    ) -> Option<HistoricalNonInclusionResponse> {
-        Archive::historical_non_inclusion(self, nullifier, height)
     }
 
     fn range_non_inclusion(
@@ -454,36 +416,6 @@ mod tests {
         // decode error — the binding is what rejects it, not the codec.
         let wire = ArchiveInclusionResponse::from_bytes(&tampered.to_bytes()).unwrap();
         assert!(!wire.verify(&validator, &sigil(1).nullifier()));
-    }
-
-    #[test]
-    fn serves_historical_non_inclusion_over_an_unbounded_gap() {
-        // The archive retains everything, so it proves non-inclusion as of a
-        // block far older than any vRPC retention B' would keep — the
-        // >B' client root-update path.
-        let mut archive = Archive::new(
-            2, // consensus window B = 2
-            ValidatorKey::new(SecretKey::from_slice(&[7u8; 32]).unwrap()),
-        );
-        let validator = archive.validator_pubkey();
-        for i in 1..=20u128 {
-            archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
-        }
-
-        // As of block 1 (19 blocks / many windows ago), a never-seen nullifier
-        // was absent — provable against the current signed root.
-        let fresh = sigil(999).nullifier();
-        let response = archive.historical_non_inclusion(fresh, 1).unwrap();
-        assert!(response.verify(&validator, &fresh, 1));
-        // But sigil(1) WAS present at block 1, so its historical non-inclusion
-        // there must not verify.
-        let n1 = sigil(1).nullifier();
-        assert!(
-            !archive
-                .historical_non_inclusion(n1, 1)
-                .unwrap()
-                .verify(&validator, &n1, 1)
-        );
     }
 
     #[test]

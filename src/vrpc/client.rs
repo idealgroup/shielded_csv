@@ -12,8 +12,7 @@ use crate::hash::Digest;
 use crate::ledger::{HistoryPoint, SignedRoot};
 use crate::rpc::HttpClient;
 use crate::vrpc::{
-    HistoricalNonInclusionResponse, InclusionResponse, NonInclusionResponse,
-    RangeNonInclusionResponse, RootConsistencyResponse,
+    InclusionResponse, NonInclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse,
 };
 
 pub use crate::rpc::ClientError;
@@ -47,23 +46,6 @@ impl VrpcClient {
     ) -> Result<NonInclusionResponse, ClientError> {
         self.http
             .get_one(&format!("non-inclusion/{}", hex::encode(nullifier)))
-            .await
-    }
-
-    /// Fetch a historical non-inclusion proof: `nullifier` was absent from
-    /// the consensus window as of nullifier-bearing block `height`
-    /// (`GET /non-inclusion/{hex}/{height}`). `Ok(None)` if that height bears
-    /// no nullifiers or is beyond the vRPC's retention (HTTP 404).
-    pub async fn historical_non_inclusion(
-        &self,
-        nullifier: &Digest,
-        height: u32,
-    ) -> Result<Option<HistoricalNonInclusionResponse>, ClientError> {
-        self.http
-            .get_optional(&format!(
-                "non-inclusion/{}/{height}",
-                hex::encode(nullifier)
-            ))
             .await
     }
 
@@ -191,22 +173,6 @@ mod tests {
                 .verify_non_inclusion(&sigil(2).nullifier(), &other)
                 .await
                 .unwrap()
-        );
-
-        // Historical: block 1's window proves an unseen nullifier absent as
-        // of that block; a height with no nullifiers 404s.
-        let historical = client
-            .historical_non_inclusion(&sigil(2).nullifier(), 1)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(historical.verify(&validator, &sigil(2).nullifier(), 1));
-        assert!(
-            client
-                .historical_non_inclusion(&sigil(2).nullifier(), 42)
-                .await
-                .unwrap()
-                .is_none()
         );
 
         // Inclusion: the spent nullifier proves membership; an unseen one 404s.
