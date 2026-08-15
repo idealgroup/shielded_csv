@@ -2,9 +2,9 @@
 //! index `i` is the `N` bytes at byte offset `i * N`. Reads past the end return
 //! `None`; the file length divided by `N` is the record count.
 //!
-//! Two disk-backed structures share it — the inclusion MMR's node/leaf files
+//! Three disk-backed structures share it — the history MMR's node/leaf files
 //! (`N = 32`, see [`MmrAccumulator::open`](super::mmr::MmrAccumulator::open))
-//! and the sigil log behind those leaves (`N = 128`, see
+//! and the sigil log's record and block-meta files (see
 //! [`SigilLog`](super::sigil_log::SigilLog)) — so the seek/append/truncate
 //! logic has one home.
 //!

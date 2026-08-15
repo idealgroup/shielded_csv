@@ -4,9 +4,9 @@
 //!
 //! A wallet building a transaction must show its nullifier has not already
 //! been spent — a non-inclusion proof against the ledger's sliding SMT
-//! window. The vRPC runs a pruned [`Ledger<PeaksOnly>`]: it scans the
-//! DA layer (like the publisher) but keeps only the non-inclusion side, so it
-//! is cheap to run and can be replicated.
+//! window, anchored at the tip leaf of the signed history MMR. The vRPC runs
+//! a pruned [`Ledger<Pruned>`]: it scans the DA layer (like the publisher)
+//! but keeps no sigil records, so it is cheap to run and can be replicated.
 //!
 //! # Consensus window `B` vs. retention `B'`
 //!
@@ -14,11 +14,10 @@
 //! node expires nullifiers from the SMT after `B` nullifier-bearing blocks,
 //! so all nodes agree on the SMT root. What distinguishes a vRPC is
 //! *retention* `B'` ([`VrpcConfig::retention_blocks`]): it keeps the last
-//! `B'` per-block SMT roots (committed in the SMT-history MMR, part of the
-//! signed root) plus enough block data to rebuild any of those historical
-//! windows — so it can serve a non-inclusion proof *as of* any
-//! nullifier-bearing block within `B'`, however long ago that window itself
-//! expired. See [`HistoricalNonInclusionResponse`].
+//! `B'` per-block history leaves' worth of block data, enough to rebuild any
+//! of those historical windows — so it can serve a non-inclusion proof *as
+//! of* any nullifier-bearing block within `B'`, however long ago that window
+//! itself expired. See [`HistoricalNonInclusionResponse`].
 //!
 //! # Trust
 //!
@@ -37,12 +36,11 @@ use serde::{Deserialize, Serialize};
 use crate::archive::{ArchiveApi, ArchiveInclusionResponse};
 use crate::hash::Digest;
 use crate::ledger::mmr::MmrConsistencyProof;
-use crate::ledger::smt::{
-    CompiledInclusionProof, CompiledNonInclusionProof, SmtAccumulator, key_of,
-};
+use crate::ledger::smt::{CompiledInclusionProof, SmtAccumulator};
 use crate::ledger::{
-    Archival, BlockOutcome, Cursor, HistoricalNonInclusion, HistoryPoint, InclusionState, Ledger,
-    LedgerConfig, PeaksOnly, RangeNonInclusion, SharedLedger, SignedRoot, ValidatorKey, share,
+    Archival, BlockCommitment, BlockOutcome, Cursor, HistoricalNonInclusion, HistoryPoint, Ledger,
+    LedgerConfig, Pruned, RangeNonInclusion, SharedLedger, SigilStore, SignedRoot, StateRoot,
+    ValidatorKey, share,
 };
 
 pub mod client;
@@ -62,21 +60,22 @@ pub struct VrpcConfig {
 /// A verifiable-RPC service, generic over its ledger shape: pruned
 /// ([`Vrpc`], the common standalone form) or full ([`FullVrpc`], sharing one
 /// ledger with an archive — the MMR history rides along in the same state).
-pub struct VrpcService<S: InclusionState> {
+pub struct VrpcService<S: SigilStore> {
     config: VrpcConfig,
     ledger: SharedLedger<S>,
     validator: ValidatorKey,
 }
 
-/// The pruned vRPC: non-inclusion window only (cheap to run, replicable).
-pub type Vrpc = VrpcService<PeaksOnly>;
+/// The pruned vRPC: window/historical/range queries only (cheap to run,
+/// replicable).
+pub type Vrpc = VrpcService<Pruned>;
 
 /// A vRPC over a full ledger: serves the same window queries *plus* — via
 /// [`ArchiveApi`] — full-history inclusion
 /// proofs, from one shared state.
 pub type FullVrpc = VrpcService<Archival>;
 
-impl<S: InclusionState> VrpcService<S> {
+impl<S: SigilStore> VrpcService<S> {
     /// An in-memory vRPC (loses its window on exit).
     pub fn new(config: VrpcConfig, validator: ValidatorKey) -> Self {
         Self::with_ledger(
@@ -176,7 +175,7 @@ impl<S: InclusionState> VrpcService<S> {
         let ledger = self.ledger.lock().unwrap();
         NonInclusionResponse {
             nullifier,
-            proof: ledger.compiled_non_inclusion_proof(&nullifier),
+            proof: ledger.tip_non_inclusion(&nullifier),
             signed_root: self.validator.sign(ledger.root()),
             window_blocks: self.config.window_blocks,
             history_leaves: ledger.history_leaf_count(),
@@ -185,7 +184,7 @@ impl<S: InclusionState> VrpcService<S> {
     }
 
     /// A consistency proof that the current signed root extends the client's
-    /// anchor at `from_leaves` SMT-history leaves — how a client refreshes its
+    /// anchor at `from_leaves` history leaves — how a client refreshes its
     /// trusted root (see [`crate::wallet::Wallet::try_advance_anchor`]). Served
     /// over any gap. `None` only if the range is empty/out of range
     /// (`from_leaves >= to_leaves`, or `to_leaves` past the tip). Pins the target
@@ -244,13 +243,15 @@ impl<S: InclusionState> VrpcService<S> {
     }
 
     /// A complete, self-verifying *inclusion* response for `nullifier`, or
-    /// `None` if it is not in the retained window (never spent, or expired).
+    /// `None` if it is not in the current window (never spent, or expired).
     /// This is what a payment recipient checks: the sender's transition landed.
     pub fn inclusion(&self, nullifier: Digest) -> Option<InclusionResponse> {
         let ledger = self.ledger.lock().unwrap();
+        let (block, proof) = ledger.tip_inclusion(&nullifier)?;
         Some(InclusionResponse {
             nullifier,
-            proof: ledger.compiled_inclusion_proof(&nullifier)?,
+            block,
+            proof,
             signed_root: self.validator.sign(ledger.root()),
             window_blocks: self.config.window_blocks,
             history_leaves: ledger.history_leaf_count(),
@@ -262,13 +263,14 @@ impl<S: InclusionState> VrpcService<S> {
 impl ArchiveApi for FullVrpc {
     fn inclusion(&self, nullifier: Digest) -> Option<ArchiveInclusionResponse> {
         let ledger = self.ledger.lock().unwrap();
-        let (record, proof) = ledger.prove_nullifier_inclusion(&nullifier)?;
+        let (record, block_proof, block) = ledger.prove_nullifier_inclusion(&nullifier)?;
         Some(ArchiveInclusionResponse {
             nullifier,
             commitment: record.commitment,
             signature: record.signature,
             publisher: record.publisher,
-            proof,
+            block_proof,
+            block,
             signed_root: self.validator.sign(ledger.root()),
             history_leaves: ledger.history_leaf_count(),
             tip_height: ledger.last_height(),
@@ -311,20 +313,21 @@ impl ArchiveApi for FullVrpc {
 
 /// A non-inclusion proof for a nullifier, bundled with the signed root it
 /// verifies against and the window it covers. Serialised with bincode over the
-/// wire (see [`Self::to_bytes`]); also the uniqueness proof a wallet attaches
-/// to its [`Transaction`](crate::transaction::Transaction).
+/// wire (see [`Self::to_bytes`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NonInclusionResponse {
     /// The nullifier this proves is absent from the window.
     pub nullifier: Digest,
-    /// The compiled, self-verifying non-inclusion proof.
-    pub proof: CompiledNonInclusionProof,
+    /// The tip-anchored window tile, or `None` when the ledger has no history
+    /// yet — the signed root must then be the empty root, under which nothing
+    /// is spent.
+    pub proof: Option<HistoricalNonInclusion>,
     /// The validator-signed root the proof verifies against.
     pub signed_root: SignedRoot,
     /// The consensus uniqueness window `B`.
     pub window_blocks: u32,
-    /// The SMT-history leaf count at `signed_root` — the target a client
-    /// requests a root-consistency proof up to when advancing its anchor.
+    /// The history leaf count at `signed_root` — the target a client requests
+    /// a root-consistency proof up to when advancing its anchor.
     pub history_leaves: u64,
     /// The vRPC's last ingested DA height (freshness), or `None`.
     pub tip_height: Option<u32>,
@@ -336,7 +339,7 @@ pub struct NonInclusionResponse {
 pub struct RootConsistencyResponse {
     /// The proof that `signed_root` extends the client's anchor.
     pub proof: MmrConsistencyProof,
-    /// The SMT-history leaf count at `signed_root` (the client's new anchor
+    /// The history leaf count at `signed_root` (the client's new anchor
     /// count on success).
     pub to_history_leaves: u64,
     /// The validator-signed root the proof advances to.
@@ -376,15 +379,18 @@ impl NonInclusionResponse {
     }
 
     /// Verify this response proves `expected_nullifier` is absent from the
-    /// window, against a root signed by `expected_validator`. In order:
+    /// current window, against a root signed by `expected_validator`. In
+    /// order:
     ///
     /// 1. the response answers the nullifier the caller asked about (an
     ///    untrusted server must not be able to substitute a proof for a
     ///    *different* nullifier that happens to be absent),
     /// 2. the root is signed by *exactly* `expected_validator` (a valid
     ///    signature by any other key proves nothing),
-    /// 3. that root carries a non-inclusion (SMT) commitment,
-    /// 4. the compiled proof shows the nullifier's key maps to the zero value.
+    /// 3. the tile is anchored at the signed root's **tip** leaf (a stale
+    ///    snapshot from before a recent spend must not pass as current) and
+    ///    shows the nullifier absent from its window — or, with no tile, the
+    ///    signed root is the empty root, under which nothing is spent.
     pub fn verify(&self, expected_validator: &XOnlyPublicKey, expected_nullifier: &Digest) -> bool {
         if &self.nullifier != expected_nullifier {
             return false;
@@ -392,19 +398,18 @@ impl NonInclusionResponse {
         let Some(state_root) = self.signed_root.checked_root(expected_validator) else {
             return false;
         };
-        SmtAccumulator::verify_compiled_non_inclusion(
-            &state_root.non_inclusion,
-            &key_of(&self.nullifier),
-            &self.proof,
-        )
+        match &self.proof {
+            Some(tile) => tile.verify_tip(&state_root.digest(), &self.nullifier),
+            None => state_root == StateRoot::empty(),
+        }
     }
 }
 
 /// A [`HistoricalNonInclusion`] bundled with the signed current root it
 /// verifies against: `nullifier` was absent from the consensus window as of
-/// block `historical.height` — provable long after that window expired,
-/// because the historical SMT root is committed in the signed root's
-/// SMT-history MMR.
+/// the block in `historical.block` — provable long after that window expired,
+/// because the historical SMT root is committed in the signed root's history
+/// MMR.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoricalNonInclusionResponse {
     /// The nullifier this proves was absent as of the historical block.
@@ -431,22 +436,23 @@ impl HistoricalNonInclusionResponse {
     /// Verify against `expected_validator` (same pinning rules as
     /// [`NonInclusionResponse::verify`]): the response answers the
     /// `expected_nullifier` *and* the `expected_height` the caller asked
-    /// about, the current root is signed, the historical root is committed in
-    /// its SMT-history MMR, and the nullifier is absent from it.
+    /// about, the current root is signed, the historical snapshot is committed
+    /// in its history MMR, and the nullifier is absent from it.
     pub fn verify(
         &self,
         expected_validator: &XOnlyPublicKey,
         expected_nullifier: &Digest,
         expected_height: u32,
     ) -> bool {
-        if &self.nullifier != expected_nullifier || self.historical.height != expected_height {
+        if &self.nullifier != expected_nullifier || self.historical.block.height != expected_height
+        {
             return false;
         }
         let Some(state_root) = self.signed_root.checked_root(expected_validator) else {
             return false;
         };
         self.historical
-            .verify(&state_root.smt_history, &self.nullifier)
+            .verify(&state_root.digest(), &self.nullifier)
     }
 }
 
@@ -454,7 +460,7 @@ impl HistoricalNonInclusionResponse {
 /// against: `nullifier` was absent from the consensus window across every
 /// nullifier-bearing block from the account's anchor to the tip — provable
 /// however long ago the anchor was, because each tile's historical SMT root is
-/// committed in the signed root's SMT-history MMR.
+/// committed in the signed root's history MMR.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RangeNonInclusionResponse {
     /// The nullifier this proves was absent across the range.
@@ -487,7 +493,7 @@ impl RangeNonInclusionResponse {
     /// can shrink the range at neither end; its tiling window matches
     /// `window_blocks` (see the soundness precondition on
     /// [`RangeNonInclusion::verify`]); the current root is signed and carries an
-    /// SMT-history commitment; and the tiles cover the range against it.
+    /// history commitment; and the tiles cover the range against it.
     pub fn verify(
         &self,
         expected_validator: &XOnlyPublicKey,
@@ -507,7 +513,7 @@ impl RangeNonInclusionResponse {
             return false;
         };
         self.range
-            .verify(&state_root.smt_history, &self.nullifier, window_blocks)
+            .verify(&state_root.digest(), &self.nullifier, window_blocks)
     }
 }
 
@@ -518,13 +524,16 @@ impl RangeNonInclusionResponse {
 pub struct InclusionResponse {
     /// The nullifier this proves is present in the window.
     pub nullifier: Digest,
+    /// The tip block, whose `smt_root` the membership proof is checked
+    /// against.
+    pub block: BlockCommitment,
     /// The compiled, self-verifying membership proof.
     pub proof: CompiledInclusionProof,
     /// The validator-signed root the proof verifies against.
     pub signed_root: SignedRoot,
     /// The consensus uniqueness window `B`.
     pub window_blocks: u32,
-    /// The SMT-history leaf count at `signed_root` — the target a recipient
+    /// The history leaf count at `signed_root` — the target a recipient
     /// requests a consistency proof up to when advancing its anchor.
     pub history_leaves: u64,
     /// The vRPC's last ingested DA height (freshness), or `None`.
@@ -543,9 +552,9 @@ impl InclusionResponse {
     }
 
     /// Verify this response proves `expected_nullifier` is present in the
-    /// window, against a root signed by `expected_validator` (same pinning
-    /// rules as [`NonInclusionResponse::verify`], including the request-binding
-    /// check that the response answers the nullifier asked about).
+    /// current window, against a root signed by `expected_validator` (same
+    /// pinning rules as [`NonInclusionResponse::verify`], including the
+    /// request binding and the tip anchoring of the block).
     pub fn verify(&self, expected_validator: &XOnlyPublicKey, expected_nullifier: &Digest) -> bool {
         if &self.nullifier != expected_nullifier {
             return false;
@@ -553,11 +562,12 @@ impl InclusionResponse {
         let Some(state_root) = self.signed_root.checked_root(expected_validator) else {
             return false;
         };
-        SmtAccumulator::verify_compiled_inclusion(
-            &state_root.non_inclusion,
-            &self.nullifier,
-            &self.proof,
-        )
+        self.block.verify_tip(&state_root.digest())
+            && SmtAccumulator::verify_compiled_inclusion(
+                &self.block.smt_root,
+                &self.nullifier,
+                &self.proof,
+            )
     }
 }
 

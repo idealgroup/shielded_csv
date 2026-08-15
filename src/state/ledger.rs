@@ -10,11 +10,7 @@
 use crate::{
     account::AccountState,
     claim::sigil::{self, Sigil, Signature, encode_bundle},
-    ledger::{
-        Archival, BlockHeight, Ledger, SignedRoot, StateRoot, ValidatorKey,
-        accumulator::{Accumulator, InclusionAccumulator, NonInclusionAccumulator},
-        smt::key_of,
-    },
+    ledger::{Archival, HistoricalNonInclusion, Ledger, SignedRoot, StateRoot, ValidatorKey},
     publisher::PublisherKey,
     resource::id::PublicKey,
     state::{State, account::StateTransitionProof},
@@ -119,50 +115,37 @@ impl State for Validator {
         self.attest()
     }
 
-    /// Prove the sigil itself is included in the ledger's MMR — the leaf binds
-    /// the nullifier, the account-state commitment, the signature, and the
-    /// publisher, so this attests the whole transition and who submitted it
+    /// Prove the sigil itself is included in ledger history — the block-tree
+    /// leaf binds the nullifier, the account-state commitment, the signature,
+    /// and the publisher, and the block's history leaf binds its ordinal, so
+    /// this attests the whole transition, who submitted it, and in which block
     /// (see [`inclusion_leaf`](sigil::inclusion_leaf)).
     fn prove_claim_inclusion(&self, sigil: &Sigil) -> sigil::InclusionProof {
-        let mmr = self.ledger.inclusion().mmr();
-        let publisher = self.publisher.public();
-        let leaf = sigil.inclusion_leaf(&publisher);
-        let index = (0..mmr.leaf_count())
-            .find(|index| mmr.retrieve(index) == Some(leaf))
+        let (record, block_proof, block) = self
+            .ledger
+            .prove_nullifier_inclusion(&sigil.nullifier())
             .expect("the sigil is in the ledger");
-        let proof = mmr
-            .get_inclusion_proof(&index)
-            .expect("the leaf is retained");
         sigil::InclusionProof {
-            nullifier: sigil.nullifier(),
-            commitment: sigil.msg,
-            signature: sigil.sig,
-            publisher,
-            proof,
+            nullifier: record.nullifier,
+            commitment: record.commitment,
+            signature: record.signature,
+            publisher: record.publisher,
+            block_proof,
+            block,
             root: self.ledger.root(),
         }
     }
 
     /// Prove the sigil's nullifier is *not* included in the ledger's recent
-    /// window (SMT), i.e. it is unique.
+    /// window (SMT), i.e. it is unique — the tip window tile.
     fn prove_claim_uniqueness(
         &self,
         pubkey: &PublicKey,
         _old_pubkey: &PublicKey,
-    ) -> sigil::NonInclusionProof {
-        let nullifier = pubkey.to_bytes();
-        let proof = self
-            .ledger
-            .window()
-            .smt()
-            .get_non_inclusion_proof(&key_of(&nullifier));
-        sigil::NonInclusionProof {
-            t0: BlockHeight(0),
-            t1: BlockHeight(self.ledger.last_height().unwrap_or(0)),
-            nullifier,
-            proof,
-            root: self.ledger.root(),
-        }
+    ) -> HistoricalNonInclusion {
+        self.ledger
+            .tip_non_inclusion(&pubkey.to_bytes())
+            .expect("the ledger has history")
     }
 }
 
@@ -200,15 +183,16 @@ mod tests {
         assert_eq!(attestation.root, validator.ledger().root());
         assert_eq!(attestation.validator, validator.public().0);
 
-        // The ingested sigil's nullifier proves inclusion against the MMR root.
+        // The ingested sigil proves inclusion against the signed root.
         assert!(validator.prove_claim_inclusion(&spent).verify());
 
-        // A nullifier never spent proves non-inclusion against the SMT root.
+        // A nullifier never spent proves non-inclusion at the tip.
+        let root = validator.ledger().root().digest();
         let (unspent, _) = signed_sigil(2);
         assert!(
             validator
                 .prove_claim_uniqueness(&unspent.pubkey, &spent.pubkey)
-                .verify()
+                .verify_tip(&root, &unspent.nullifier())
         );
 
         // The spent nullifier's "non-inclusion" proof must NOT verify — it is
@@ -216,7 +200,7 @@ mod tests {
         assert!(
             !validator
                 .prove_claim_uniqueness(&spent.pubkey, &spent.pubkey)
-                .verify()
+                .verify_tip(&root, &spent.nullifier())
         );
     }
 

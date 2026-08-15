@@ -101,7 +101,7 @@ impl VrpcClient {
     }
 
     /// Fetch a root-consistency proof advancing the client's anchor from
-    /// `from_leaves` to `to_leaves` SMT-history leaves
+    /// `from_leaves` to `to_leaves` history leaves
     /// (`GET /consistency/{from}/{to}`). `Ok(None)` if the range is out of the
     /// vRPC's retention (HTTP 404) — the caller falls back to an archive.
     pub async fn root_consistency(
@@ -286,7 +286,7 @@ mod tests {
         let mut rng: rand::rngs::StdRng = rand::make_rng();
         let mut wallet = Wallet::generate(&mut rng);
         wallet
-            .try_advance_anchor(root_at_1, leaves_at_1, None)
+            .try_advance_anchor(root_at_1, at(leaves_at_1), None)
             .unwrap();
 
         let base = spawn_router(server::router(Arc::new(Mutex::new(vrpc)))).await;
@@ -301,17 +301,16 @@ mod tests {
             .unwrap();
         assert!(consistency.verify_signature(&vpub));
         wallet
-            .try_advance_anchor(root_at_3, leaves_at_3, Some(&consistency.proof))
+            .try_advance_anchor(root_at_3, at(leaves_at_3), Some(&consistency.proof))
             .unwrap();
-        assert_eq!(wallet.anchor_history_leaves(), leaves_at_3);
+        assert_eq!(wallet.anchor().leaf_count(), leaves_at_3);
 
         // A forged target root the proof does not attest is refused.
-        let mut forged = root_at_3;
-        forged.smt_history = [9u8; 32];
+        let forged = crate::ledger::StateRoot([9u8; 32]);
         assert!(
             wallet
                 .clone()
-                .try_advance_anchor(forged, leaves_at_3, Some(&consistency.proof))
+                .try_advance_anchor(forged, at(leaves_at_3), Some(&consistency.proof))
                 .is_err()
         );
     }

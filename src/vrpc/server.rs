@@ -15,7 +15,7 @@
 //!   nullifier-bearing block (bincode); 404 if unavailable.
 //! - `GET /non-inclusion-range/{hex}/{from}/{to}` — a
 //!   [`RangeNonInclusionResponse`](crate::vrpc::RangeNonInclusionResponse) tiling
-//!   the SMT-history leaf range `[from, to]` (bincode); 404 if pruned.
+//!   the history leaf range `[from, to]` (bincode); 404 if pruned.
 //! - `GET /inclusion/{hex}`        — an [`InclusionResponse`](crate::vrpc::InclusionResponse) proving the
 //!   nullifier IS in the window (bincode); 404 if it is not.
 
@@ -31,7 +31,7 @@ use axum::{
 use serde::Serialize;
 use tokio::sync::Mutex;
 
-use crate::ledger::{HistoryPoint, InclusionState};
+use crate::ledger::{HistoryPoint, SigilStore};
 use crate::rpc::server::{OCTET_STREAM, parse_nullifier};
 use crate::vrpc::VrpcService;
 
@@ -49,7 +49,7 @@ struct StatusResponse {
 /// shape (pruned `Vrpc` or `FullVrpc`).
 pub fn router<S>(vrpc: Arc<Mutex<VrpcService<S>>>) -> Router
 where
-    S: InclusionState + Send + 'static,
+    S: SigilStore + Send + 'static,
 {
     Router::new()
         .route("/health", get(health))
@@ -72,7 +72,7 @@ where
 /// Bind `addr` and serve the vRPC API until the process exits.
 pub async fn serve<S>(vrpc: Arc<Mutex<VrpcService<S>>>, addr: &str) -> std::io::Result<()>
 where
-    S: InclusionState + Send + 'static,
+    S: SigilStore + Send + 'static,
 {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, router(vrpc)).await
@@ -84,7 +84,7 @@ async fn health() -> &'static str {
 
 async fn status<S>(State(vrpc): State<Arc<Mutex<VrpcService<S>>>>) -> impl IntoResponse
 where
-    S: InclusionState + Send + 'static,
+    S: SigilStore + Send + 'static,
 {
     let vrpc = vrpc.lock().await;
     Json(StatusResponse {
@@ -96,7 +96,7 @@ where
 
 async fn root<S>(State(vrpc): State<Arc<Mutex<VrpcService<S>>>>) -> impl IntoResponse
 where
-    S: InclusionState + Send + 'static,
+    S: SigilStore + Send + 'static,
 {
     let signed = vrpc.lock().await.signed_root();
     ([OCTET_STREAM], crate::wire::encode(&signed))
@@ -107,7 +107,7 @@ async fn non_inclusion<S>(
     Path(nullifier): Path<String>,
 ) -> impl IntoResponse
 where
-    S: InclusionState + Send + 'static,
+    S: SigilStore + Send + 'static,
 {
     let nullifier = match parse_nullifier(&nullifier) {
         Ok(nullifier) => nullifier,
@@ -122,7 +122,7 @@ async fn historical_non_inclusion<S>(
     Path((nullifier, height)): Path<(String, u32)>,
 ) -> impl IntoResponse
 where
-    S: InclusionState + Send + 'static,
+    S: SigilStore + Send + 'static,
 {
     let nullifier = match parse_nullifier(&nullifier) {
         Ok(nullifier) => nullifier,
@@ -147,7 +147,7 @@ async fn range_non_inclusion<S>(
     Path((nullifier, from, to)): Path<(String, u64, u64)>,
 ) -> impl IntoResponse
 where
-    S: InclusionState + Send + 'static,
+    S: SigilStore + Send + 'static,
 {
     let nullifier = match parse_nullifier(&nullifier) {
         Ok(nullifier) => nullifier,
@@ -172,7 +172,7 @@ async fn inclusion<S>(
     Path(nullifier): Path<String>,
 ) -> impl IntoResponse
 where
-    S: InclusionState + Send + 'static,
+    S: SigilStore + Send + 'static,
 {
     let nullifier = match parse_nullifier(&nullifier) {
         Ok(nullifier) => nullifier,
@@ -193,7 +193,7 @@ async fn consistency<S>(
     Path((from, to)): Path<(u64, u64)>,
 ) -> impl IntoResponse
 where
-    S: InclusionState + Send + 'static,
+    S: SigilStore + Send + 'static,
 {
     match vrpc.lock().await.root_consistency(from, to) {
         Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),

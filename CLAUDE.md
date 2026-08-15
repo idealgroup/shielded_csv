@@ -68,42 +68,61 @@ only account-transition sigils reach the DA layer.
 Validity is a client-side PCD proof; on the ledger side, validity is just the
 validator's signature over the state root.
 
-## Consensus state (three accumulators)
+## Consensus state (one accumulator, block-structured)
 
 Maintained per DA block; the demo lives in `src/ledger`. Only **nullifier-bearing**
-blocks advance the window. `StateRoot { inclusion, non_inclusion, smt_history }`
-(`ledger/mod.rs`) is what the validator signs — three plain `Digest`s, since every
-node shape maintains all three and signs an identical root.
+blocks advance the window. `StateRoot(Digest)` (`ledger/mod.rs`) is what the
+validator signs — the **history MMR** root, and nothing else.
+
+The history MMR holds one leaf per nullifier-bearing block:
+
+```
+history_leaf = H(height ‖ smt_root ‖ sigil_root)
+```
+
+so it transitively commits to every accepted sigil *and* every historical window
+root. Being append-only, any older root is provably an ancestor of a newer one by
+an MMR consistency proof — which is what lets an account advance the accumulator
+it is bound to, and why the whole signed root (not one hand-picked field of it)
+can be the value an ID binds.
+
+Three structures hang off that one root:
+
+1. **Per-block sigil tree** (`ledger/block_tree.rs`) — a binary Merkle tree over
+   the block's accepted sigils, its root in that block's history leaf. The leaf is
+   the spec's `(sigil, publisher)` tuple: `H(nullifier ‖ cm(σ) ‖ sig ‖ publisher)`,
+   one flat tagged `hash_bytes` (`claim::sigil::inclusion_leaf`) over fixed-width
+   components. Odd levels **promote** the trailing node rather than duplicating it;
+   with `hash_bytes`/`hash_pair` tag separation that rules out the shape ambiguity
+   duplication admits. Answers "was this ever accepted?" → **finality**.
+2. **Non-inclusion SMT** — sorted, merklized set of the nullifiers in the last
+   `window_blocks` (**B**), its post-block root in that block's history leaf.
+   Answers "is this unspent right now?" → **uniqueness** within the window.
+3. **History MMR** itself — authenticates both of the above at a specific block
+   **ordinal**, so old proofs check against the current signed root.
+
+An inclusion proof is therefore two levels (`claim::sigil::InclusionProof`): a
+path from the sigil's leaf to its block's `sigil_root`, then the block's
+`BlockCommitment` — height, ordinal, both roots, and an MMR path bound at that
+ordinal via `MmrAccumulator::verify_inclusion_at`. It attests *which transition*
+landed, *who submitted it*, and *in which block* — the last of which is what the
+account-chain PCD needs and a flat all-sigils MMR cannot express.
+
+A current-window non-inclusion proof is just a tip-anchored historical one, so
+both share the `HistoricalNonInclusion` type; on an empty ledger there is no leaf
+to anchor to and the proof is `None`, under a signed root that is the empty root.
 
 Node shapes differ along exactly one axis, which `ledger/state.rs` makes
-type-level. The window side (`WindowState`: the non-inclusion SMT and the
-SMT-history MMR) is a plain struct every `Ledger` owns. The `InclusionState`
-parameter decides how much of the inclusion MMR a node keeps: `PeaksOnly` keeps
-the peaks, so it maintains the inclusion *root* without the nodes a Merkle path
-needs; `Archival` keeps the whole MMR plus the sigil log behind its leaves and so
-gains `Ledger::prove_nullifier_inclusion`. Asking a pruned ledger for a
-full-history inclusion proof is a compile error, not a runtime `None`. The two
-shapes' on-disk checkpoints are not interchangeable, and `Ledger::open` refuses a
-data directory written by the other shape.
-
-1. **Inclusion MMR** — insertion-order MMR of *every* valid sigil, whole history,
-   append-only. Answers "was this ever accepted?" → **finality**. The leaf is the
-   spec's `(sigil, publisher)` tuple: `H(nullifier ‖ cm(σ) ‖ sig ‖ publisher)` —
-   one flat, tagged `hash_bytes` (`claim::sigil::inclusion_leaf`) over fixed-width
-   components. An inclusion proof therefore attests *which transition* landed and
-   *who submitted it*, not just that a nullifier appeared — what the account-chain
-   PCD and fee attribution need. Full nodes also keep a **sigil log**
-   (`ledger/sigil_log.rs`, one 160-byte record per MMR leaf) holding the leaf
-   preimages, so `/inclusion` can hand back the commitment, signature, and
-   publisher a verifier recomputes the leaf from. It truncates with the MMR at the
-   crash-consistency checkpoint, and `Ledger::open` refuses a data directory
-   where the two counts disagree.
-2. **Non-inclusion SMT** — sorted, merklized set of the nullifiers in the last
-   `window_blocks` (**B**). Answers "is this unspent right now?" → **uniqueness**
-   within the window.
-3. **Tree of old states** (`smt_history`) — an MMR over each block's non-inclusion
-   SMT root. Authenticates historical SMT roots so old non-inclusion proofs can be
-   checked against the current signed root.
+type-level. Every `Ledger` owns the same `WindowState` (the SMT and the history
+MMR), so **all shapes sign identical roots**. The `SigilStore` parameter decides
+only whether a node can *serve* sigil inclusion proofs: `Pruned` keeps no sigil
+records; `Archival` keeps the block-structured **sigil log**
+(`ledger/sigil_log.rs`, fixed-width records plus block boundaries so per-block
+trees are rebuildable) and so gains `Ledger::prove_nullifier_inclusion`. Asking a
+pruned ledger for an inclusion proof is a compile error, not a runtime `None`.
+The two shapes' on-disk checkpoints are not interchangeable; the sidecar carries
+a format version and `Ledger::open` refuses a directory written by another shape
+or an incompatible version.
 
 ### Two windows
 
@@ -129,7 +148,7 @@ style. The ledger takes the most capable shape any enabled role needs:
   (`[publisher] secret`), and the validator's root-signing key
   (`validator_secret`).
 - **vRPC** (`src/vrpc`) — signs the state root and serves non-inclusion / inclusion /
-  range / consistency proofs. `Vrpc` = `PeaksOnly` (window queries only);
+  range / consistency proofs. `Vrpc` = `Pruned` (window queries only);
   `FullVrpc` = `Archival`.
 - **Archive** (`src/archive`) — `Ledger<Archival>` with unbounded retention; keeps
   all sigils and serves full-history inclusion + historical/range non-inclusion.
@@ -168,20 +187,16 @@ preimages derive from it, domain-separated by a leading tag byte and all
 The tags matter: identity and genesis key hash the *same two inputs*, and nothing
 else keeps the digest and the key scalar apart.
 
-**The `accumulator` in those preimages is the inclusion MMR root** (the empty
-MMR's all-zero root for a cold account) — not the window SMT root, the SMT-history
-root, or the flat `StateRoot::digest()` over all three. The bound value has to
-keep its meaning forever, and the inclusion MMR is the one accumulator that can:
-it is append-only, so "the bound root is an ancestor of the current one" stays
-provable by an MMR consistency proof against any later signed root (the spec's
-*Update Global Accumulator* check — a flat three-root digest has no such
-ancestry relation), it is the ledger's own content commitment rather than a
-derived index, and **every node shape signs it**: the pruned/vRPC shape
-maintains a peaks-only inclusion MMR (`PeakMmr`, O(log n) digests, checkpointed
-in the sidecar atomically with the scan cursor), so `PeaksOnly` and `Archival`
-produce identical `StateRoot`s over the same history. An *empty* inclusion
-accumulator degrades `generate_at` to the cold binding rather than pinning an
-anchor its accumulator could not back.
+**The `accumulator` in those preimages is `StateRoot::digest()`** — the history
+MMR root itself (the empty MMR's all-zero root for a cold account). The bound
+value has to keep its meaning forever, and that root can: it is append-only, so
+"the bound root is an ancestor of the current one" stays provable by an MMR
+consistency proof against any later signed root (the spec's *Update Global
+Accumulator* check), it is the ledger's own content commitment rather than a
+derived index, and **every node shape signs it** — `Pruned` and `Archival`
+maintain the same history MMR and produce identical `StateRoot`s over the same
+history. An *empty* accumulator degrades `generate_at` to the cold binding rather
+than pinning an anchor its accumulator could not back.
 
 Binding the accumulator is also what makes an identity **unique per point in the
 chain** — the spec's requirement that an identity be unique with regard to a
@@ -215,8 +230,8 @@ right witnesses for a real circuit.
 
 ## What is real vs. stubbed
 
-The demo implements the three accumulators, real SHA-256/SMT/MMR proofs, crash-
-consistent persistence, and the live annex DA path. **Stubbed:** the client-side PCD
+The demo implements the block-structured accumulator, real SHA-256/SMT/MMR
+proofs, crash-consistent persistence, and the live annex DA path. **Stubbed:** the client-side PCD
 circuits (`TxProof` / `StateTransitionProof` are no-ops) — everything is modeled "as
 if the PCD would exist," so the data flows carry the right witnesses and only the
 recursive `verify()` is a no-op.
@@ -228,10 +243,10 @@ uniqueness is non-inclusion over the whole range `[anchor, now]`, where `anchor`
 the point the account's current key became spendable — the spec's
 `finalisedLedgerAccumulator`. The wallet now tracks that as
 **`Wallet::key_anchor`**, a **`HistoryPoint`** — the newtype (`ledger/mod.rs`,
-beside `BlockHeight`) naming a moment in ledger history by its SMT-history leaf
+beside `BlockHeight`) naming a moment in ledger history by its history-MMR leaf
 count, with `tip_ordinal()` as the one place the 1-based-count ↔ 0-based-ordinal
-conversion lives. The key anchor is the point of the root whose **inclusion MMR
-root** the **ID** bound at `generate` for the genesis key (which per spec *is*
+conversion lives. The key anchor is the point of the root the **ID** bound at
+`generate` for the genesis key (which per spec *is*
 `H(seed, com(ledger))`, so it cannot predate that root), and the root the
 committing sigil was signed against for every later key (a sigil cannot land
 before its own anchor). It is a sound *lower bound* on the key's real point of
@@ -257,7 +272,7 @@ snapshots. Serving tiers (`tile_at_ordinal`): the live SMT (tip tile), a small
 in-`Ledger` RAM cache (LRU, newest ordinals protected from eviction), a
 **write-once disk store** (`<dir>/snapshots/<ordinal>.smt`, saved at commit time
 when the live SMT *is* the grid snapshot — serialization only, no re-hashing;
-loads authenticated against the SMT-history MMR), and last an O(B) deque rebuild.
+loads authenticated against the history MMR), and last an O(B) deque rebuild.
 The disk store is **archive-only** (`LedgerConfig::persist_snapshots`, set by
 `unbounded_retention`, operator-tunable via `[archive] persist_snapshots` for
 disk-constrained archives) — it grows without bound, so a vRPC persists nothing
@@ -305,13 +320,21 @@ tracked together:
 - **No finalization / coin `time`.** `StateTransitionProof::finalise` doesn't move coins
   to a finalised set or set coin times; the spec's "time is set on account finalization"
   is unmodeled, so a coin's valid non-inclusion range can't be derived from its time.
-- ~~Pruned nodes drop the inclusion MMR entirely~~ **Resolved**: `PeaksOnly`
-  maintains a peaks-only inclusion MMR (`PeakMmr` in `ledger/mmr.rs`), so every
-  signed root commits to all three accumulators and all node shapes sign identical
-  roots; `/inclusion` proof *service* stays on `Archival`/archive, per spec.
-- **No authenticated inclusion *ordinal*.** The leaf binds the sigil and its
-  publisher, but not *where in history* it landed, so a client cannot prove the
-  block ordinal of a past spend. Not PCD-blocked.
+- ~~Pruned nodes drop the inclusion accumulator~~ **Resolved**: every shape
+  maintains the same history MMR, so all node shapes sign identical roots;
+  `/inclusion` proof *service* stays on `Archival`/archive, per spec.
+- ~~No authenticated inclusion *ordinal*~~ **Resolved**: an inclusion proof
+  carries a `BlockCommitment` bound at its block's history ordinal, so a client
+  can prove *which block* a past spend landed in. This is the spec's "verify
+  sigil inclusion proof in the current block" constraint, which a flat
+  all-sigils MMR cannot express.
+- **The consensus accumulator is block-structured, not a flat sigil MMR.** The
+  spec describes an insertion-order MMR of `(sigil, publisher)` tuples over the
+  whole history; here each block trees its own sigils and the history MMR holds
+  one leaf per block. It proves the same predicates — ancestry for *Update
+  Global Accumulator*, inclusion for coin validity, neither of which references
+  a per-sigil MMR position — and additionally yields the block ordinal above.
+  The trade is a `(block, index)` coordinate in place of a global sigil index.
 - **Key rotation after genesis is BIP32-deterministic** (child `index + 1`), where the
   spec picks each finalised state's next key at random and carries it in the account
   state. Genesis itself now follows the spec (`H(seed, com(ledger))` — see Account

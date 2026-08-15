@@ -496,7 +496,7 @@ async fn receive(
 }
 
 /// Advance the wallet's trusted anchor to `new_root` (at `new_leaves`
-/// SMT-history leaves), verifying it is an append-only successor of the
+/// history leaves), verifying it is an append-only successor of the
 /// wallet's current anchor. On the first anchor (or an unchanged root) no
 /// proof is needed; otherwise a root-consistency proof is fetched — from the
 /// vRPC while the gap is within its retention `B'`, else from the archive
@@ -508,11 +508,11 @@ async fn advance_anchor(
     new_root: StateRoot,
     new_leaves: u64,
 ) -> anyhow::Result<()> {
-    let from = wallet.anchor_history_leaves();
+    let from = wallet.anchor().leaf_count();
     // No prior anchor (trust-on-first-use) or no new blocks: nothing to chain.
     if !wallet.is_anchored() || from >= new_leaves {
         return wallet
-            .try_advance_anchor(new_root, new_leaves, None)
+            .try_advance_anchor(new_root, HistoryPoint::at_leaf_count(new_leaves), None)
             .map_err(|e| anyhow::anyhow!("{e}"));
     }
 
@@ -543,7 +543,11 @@ async fn advance_anchor(
         }
     };
     wallet
-        .try_advance_anchor(new_root, new_leaves, Some(&consistency.proof))
+        .try_advance_anchor(
+            new_root,
+            HistoryPoint::at_leaf_count(new_leaves),
+            Some(&consistency.proof),
+        )
         .map_err(|e| {
             anyhow::anyhow!(
                 "{e} — the server's root does not provably extend this wallet's last-trusted \
@@ -559,7 +563,7 @@ async fn advance_anchor(
 /// from the archive.
 ///
 /// A ledger with no nullifier-bearing block yet has no range to tile, which
-/// `signed_root` attests: at size 0 the SMT-history MMR roots to `ZERO_DIGEST`.
+/// `signed_root` attests: at size 0 the history MMR roots to `ZERO_DIGEST`.
 /// The served leaf count carries no signature.
 async fn check_lifetime_uniqueness(
     wallet: &Wallet,
@@ -572,7 +576,7 @@ async fn check_lifetime_uniqueness(
 ) -> anyhow::Result<()> {
     let tip = HistoryPoint::at_leaf_count(tip_leaves);
     let from = wallet.range_anchor();
-    if signed_root.smt_history == ZERO_DIGEST {
+    if signed_root.digest() == ZERO_DIGEST {
         println!(
             "  lifetime:   no history to range over — the signed root attests an empty ledger"
         );

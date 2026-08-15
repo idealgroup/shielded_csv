@@ -152,7 +152,11 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
     alice.mint(Value(10)).unwrap();
     let probe = vrpc.non_inclusion(alice.next_nullifier());
     alice
-        .try_advance_anchor(probe.signed_root.root, probe.history_leaves, None)
+        .try_advance_anchor(
+            probe.signed_root.root,
+            HistoryPoint::at_leaf_count(probe.history_leaves),
+            None,
+        )
         .unwrap();
     let key_origin = alice.key_anchor();
     assert_eq!(

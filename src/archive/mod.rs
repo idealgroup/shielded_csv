@@ -4,8 +4,8 @@
 //! Where a pruned vRPC only retains the last `B'` blocks, the archive runs a
 //! [`Ledger<Archival>`] with *unbounded* retention, so it answers the
 //! long-range questions no pruned node can:
-//! - full-history **inclusion** — "was this nullifier *ever* accepted?" (an
-//!   MMR proof, however old the sigil), and
+//! - full-history **inclusion** — "was this nullifier *ever* accepted?" (a
+//!   block-tree path plus a history-MMR path, however old the sigil), and
 //! - **non-inclusion over any gap** — the client root-update path once an
 //!   anchor is older than the vRPC's retention `B'`
 //!   ([`Archive::historical_non_inclusion`]).
@@ -25,11 +25,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::claim::sigil::{AccountStateCommitment, Signature, inclusion_leaf};
 use crate::hash::Digest;
-use crate::ledger::mmr::{MmrAccumulator, MmrInclusionProof};
+use crate::ledger::block_tree::{self, BlockTreeProof};
 use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::{
-    Archival, BlockOutcome, Cursor, HistoryPoint, Ledger, LedgerConfig, SignedRoot, ValidatorKey,
-    accumulator::InclusionAccumulator,
+    Archival, BlockCommitment, BlockOutcome, Cursor, HistoryPoint, Ledger, LedgerConfig,
+    SignedRoot, ValidatorKey,
 };
 use crate::resource::id::PublicKey;
 use crate::vrpc::{
@@ -40,8 +40,8 @@ pub mod client;
 pub mod server;
 
 /// An archival node: a [`Ledger<Archival>`] run with *unbounded* retention,
-/// so it "stores everything" — the full-history inclusion MMR **and** every
-/// SMT-history checkpoint. That lets it answer the long-range questions no
+/// so it "stores everything" — every block's sigil records **and** every
+/// history checkpoint. That lets it answer the long-range questions no
 /// pruned node can: full-history inclusion (was this nullifier *ever*
 /// accepted?) and non-inclusion over an arbitrarily old gap (the client
 /// root-update path once an anchor is older than the vRPC's retention `B'`).
@@ -166,7 +166,7 @@ impl Archive {
     }
 
     /// A root-consistency proof advancing a client's anchor from `from_leaves`
-    /// to `to_leaves` SMT-history leaves, over any gap. `None` only if the range
+    /// to `to_leaves` history leaves, over any gap. `None` only if the range
     /// is empty/out of range.
     pub fn root_consistency(
         &self,
@@ -185,13 +185,14 @@ impl Archive {
     /// A complete, self-verifying inclusion response for `nullifier` against
     /// the full history, or `None` if it was never accepted.
     pub fn inclusion(&self, nullifier: Digest) -> Option<ArchiveInclusionResponse> {
-        let (record, proof) = self.ledger.prove_nullifier_inclusion(&nullifier)?;
+        let (record, block_proof, block) = self.ledger.prove_nullifier_inclusion(&nullifier)?;
         Some(ArchiveInclusionResponse {
             nullifier,
             commitment: record.commitment,
             signature: record.signature,
             publisher: record.publisher,
-            proof,
+            block_proof,
+            block,
             signed_root: self.signed_root(),
             history_leaves: self.ledger.history_leaf_count(),
             tip_height: self.ledger.last_height(),
@@ -278,15 +279,15 @@ impl ArchiveApi for Archive {
     }
 }
 
-/// An MMR inclusion proof that a *sigil* is in the full history, bundled with
-/// the validator-signed root it verifies against. Unlike the vRPC's
+/// A two-level inclusion proof that a *sigil* is in the full history, bundled
+/// with the validator-signed root it verifies against. Unlike the vRPC's
 /// window-bound proofs, this never expires — only the root advances.
 ///
-/// The MMR leaf is `H(nullifier ‖ cm(σ) ‖ sig ‖ publisher)`
+/// The block-tree leaf is `H(nullifier ‖ cm(σ) ‖ sig ‖ publisher)`
 /// ([`inclusion_leaf`](crate::claim::sigil::inclusion_leaf)), so the response
 /// carries all three of those alongside the nullifier: this proves *which
-/// transition* was accepted and *who published it*, not merely that some
-/// nullifier appeared.
+/// transition* was accepted and *who published it*. The block's history leaf
+/// binds its ordinal, so the response also proves *which block* accepted it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveInclusionResponse {
     /// The nullifier this proves was accepted.
@@ -297,11 +298,13 @@ pub struct ArchiveInclusionResponse {
     pub signature: Signature,
     /// The publisher whose signed bundle carried it onto the DA layer.
     pub publisher: PublicKey,
-    /// The MMR inclusion proof (Merkle path to the bagged root).
-    pub proof: MmrInclusionProof,
+    /// Path from the sigil's leaf to `block.sigil_root`.
+    pub block_proof: BlockTreeProof,
+    /// The accepting block, authenticated at its history ordinal.
+    pub block: BlockCommitment,
     /// The validator-signed root the proof verifies against.
     pub signed_root: SignedRoot,
-    /// The SMT-history leaf count at `signed_root` — the consistency target a
+    /// The history leaf count at `signed_root` — the consistency target a
     /// recipient advances its anchor up to.
     pub history_leaves: u64,
     /// The archive's last ingested DA height (freshness), or `None`.
@@ -324,9 +327,11 @@ impl ArchiveInclusionResponse {
     /// pinning rules as the vRPC responses, including the request-binding
     /// check that the response answers the nullifier asked about).
     ///
-    /// The Merkle path is checked against the leaf recomputed from all three
-    /// components, so a server cannot pair a genuine path with a different
-    /// account-state commitment or signature.
+    /// The block-tree path is checked against the leaf recomputed from all
+    /// three components, so a server cannot pair a genuine path with a
+    /// different account-state commitment or signature; the block's history
+    /// leaf is checked at its claimed ordinal, so it cannot relocate the
+    /// block in history either.
     pub fn verify(&self, expected_validator: &XOnlyPublicKey, expected_nullifier: &Digest) -> bool {
         if &self.nullifier != expected_nullifier {
             return false;
@@ -340,7 +345,8 @@ impl ArchiveInclusionResponse {
             &self.signature,
             &self.publisher,
         );
-        MmrAccumulator::verify_inclusion(&state_root.inclusion, &leaf, &self.proof)
+        block_tree::verify(&self.block.sigil_root, &leaf, &self.block_proof)
+            && self.block.verify(&state_root.digest())
     }
 
     /// The account-state transition this proves was accepted, as a
@@ -373,8 +379,8 @@ mod tests {
     #[test]
     fn rejects_replays_within_the_window_like_a_full_node() {
         // A re-published sigil within the window B must not be appended a
-        // second time, so the archive's inclusion root matches a full node's
-        // (the archive IS a full-state node — it rejects via its own SMT).
+        // second time, so the archive's root matches a full node's (the
+        // archive IS a full-state node — it rejects via its own SMT).
         let mut archive = archive(); // B = 4
         let mut full = crate::ledger::Ledger::<crate::ledger::Archival>::new(
             crate::ledger::LedgerConfig::new(4),
@@ -390,11 +396,11 @@ mod tests {
         assert_eq!(replay.accepted, 0, "replay within the window is rejected");
         full.ingest_block(4, [block(1)]);
 
-        // The archive's inclusion root equals the full node's.
+        // The archive's signed root equals the full node's.
         assert_eq!(
-            archive.signed_root().root.inclusion,
-            full.root().inclusion,
-            "archive MMR must not diverge on a replay"
+            archive.signed_root().root,
+            full.root(),
+            "archive history must not diverge on a replay"
         );
     }
 

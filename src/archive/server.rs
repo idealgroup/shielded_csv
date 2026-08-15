@@ -12,7 +12,7 @@
 //!   for a nullifier given as 64 hex chars (bincode); 404 if never accepted.
 //! - `GET /non-inclusion/{hex}/{height}` — a historical non-inclusion proof.
 //! - `GET /non-inclusion-range/{hex}/{from}/{to}` — a range non-inclusion proof
-//!   tiling the SMT-history leaf range `[from, to]` (bincode).
+//!   tiling the history leaf range `[from, to]` (bincode).
 //! - `GET /consistency/{from}/{to}` — a root-consistency proof over any gap.
 
 use std::sync::Arc;

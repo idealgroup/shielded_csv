@@ -20,12 +20,13 @@
 //! - the **genesis ephemeral key** `H(seed ‖ ledgerAccumulator)`
 //!   ([`IDSeed::genesis_privkey`]), which nullifies the first transition.
 //!
-//! The ID's accumulator is the **inclusion MMR root** at creation — the one
-//! append-only, consistency-provable commitment every node shape signs (see
-//! [`Wallet::generate_at`]). Because it is a creation *lower bound* rather than a
-//! freshness requirement, `generate` never needs connectivity: it takes the best
-//! root the device knows ([`Wallet::generate_at`]) or falls back to the empty
-//! one ([`Wallet::generate`]). A stale or empty root is sound — it only lengthens
+//! The ID's accumulator is the **ledger's [`StateRoot`] digest** at creation —
+//! the history MMR root, the one append-only, consistency-provable commitment
+//! every node shape signs (see [`Wallet::generate_at`]). Because it is a
+//! creation *lower bound* rather than a freshness requirement, `generate`
+//! never needs connectivity: it takes the best root the device knows
+//! ([`Wallet::generate_at`]) or falls back to the empty one
+//! ([`Wallet::generate`]). A stale or empty root is sound — it only lengthens
 //! the genesis lifetime-uniqueness range, and the empty root degenerates to the
 //! full-history range that is the defined fallback. Addresses are therefore
 //! issuable fully offline in every case, and [`Wallet::next_nullifier`] is stable
@@ -71,17 +72,17 @@ pub struct Wallet {
     /// per-index address blinds, which derive from the seed.
     state_blind: u128,
     /// The ledger accumulator the account's ID is bound to — the `com(ledger)`
-    /// half of the spec's `id`: the **inclusion MMR root** at creation (the
-    /// empty-MMR [`ZERO_DIGEST`] for a cold wallet). Fixed at `generate`,
+    /// half of the spec's `id`: the [`StateRoot`] digest at creation (the
+    /// empty ledger's [`ZERO_DIGEST`] for a cold wallet). Fixed at `generate`,
     /// never changed: both the identity and the genesis key derive from it.
     id_accumulator: Digest,
     /// The nullifier of the last published transition, if any — what a
     /// `confirm` checks landed on the ledger.
     last_nullifier: Option<[u8; 32]>,
-    /// The SMT-history leaf count at the anchored `ledger_state` — the
-    /// position the anchor's `smt_history` root commits to. A new root is
-    /// only trusted if it proves an append-only extension from here.
-    anchor_history_leaves: u64,
+    /// The point of the anchored `ledger_state` — the leaf count its root
+    /// commits to. A new root is only trusted if it proves an append-only
+    /// extension from here.
+    anchor: HistoryPoint,
     /// The point in ledger history at which the *current* ephemeral key came
     /// into existence — the start of its lifetime-uniqueness range. See
     /// [`Wallet::key_anchor`].
@@ -109,20 +110,16 @@ struct Persisted {
     ledger_state: StateRoot,
     /// The nullifier of the last published transition, if any.
     last_nullifier: Option<[u8; 32]>,
-    /// SMT-history leaf count at the anchored ledger root.
-    #[serde(default)]
-    anchor_history_leaves: u64,
+    /// The point of the anchored ledger root.
+    anchor: HistoryPoint,
     /// The ledger accumulator the account's ID is bound to. *Is* the account's
     /// identity, with the seed: losing it would derive a different account.
-    #[serde(default)]
     id_accumulator: Digest,
     /// The history point at which the current ephemeral key was created.
-    #[serde(default)]
     key_anchor: HistoryPoint,
     /// How many diversified addresses have been issued. The only address state
     /// worth persisting — the blinds themselves re-derive from the seed, so a
     /// seed-plus-counter recovery restores every address.
-    #[serde(default)]
     addresses_issued: u32,
 }
 
@@ -140,25 +137,25 @@ impl Wallet {
     }
 
     /// A **warm** wallet: as [`Self::generate`], but with its ID bound to
-    /// `root`'s **inclusion MMR root** (the [`HistoryPoint`] `at`) — the best
-    /// accumulator the device knows, cached from a prior sync or fetched now.
+    /// `root`'s digest (at the [`HistoryPoint`] `at`) — the best accumulator
+    /// the device knows, cached from a prior sync or fetched now.
     ///
-    /// The ID binds the inclusion MMR root: it is append-only, so the bound
-    /// root stays provable as an ancestor of any later signed root by a
-    /// consistency proof — the spec's *Update Global Accumulator* check — and
-    /// every node shape signs it (the pruned shape via its peaks-only MMR).
+    /// The ID binds the ledger accumulator (the history MMR root): it is
+    /// append-only, so the bound root stays provable as an ancestor of any
+    /// later signed root by a consistency proof — the spec's *Update Global
+    /// Accumulator* check — and every node shape signs it.
     ///
     /// Any real root is sound; a stale one only lengthens the genesis range,
-    /// and a root whose inclusion accumulator is still empty degrades to the
-    /// cold binding ([`ZERO_DIGEST`], [`HistoryPoint::GENESIS`]). Nothing here
-    /// needs connectivity — the caller resolves where `root` came from.
+    /// and the empty root degrades to the cold binding ([`ZERO_DIGEST`],
+    /// [`HistoryPoint::GENESIS`]). Nothing here needs connectivity — the
+    /// caller resolves where `root` came from.
     pub fn generate_at(rng: &mut StdRng, root: StateRoot, at: HistoryPoint) -> Self {
-        // An empty inclusion accumulator carries no history to anchor in, so it
-        // degrades to the cold binding whatever point the caller named.
-        let (id_accumulator, key_anchor) = if root.inclusion == ZERO_DIGEST {
+        // An empty accumulator carries no history to anchor in, so it degrades
+        // to the cold binding whatever point the caller named.
+        let (id_accumulator, key_anchor) = if root.digest() == ZERO_DIGEST {
             (ZERO_DIGEST, HistoryPoint::GENESIS)
         } else {
-            (root.inclusion, at)
+            (root.digest(), at)
         };
         Self::build(Persisted {
             seed: rng.random(),
@@ -169,7 +166,7 @@ impl Wallet {
             sent_coins: Vec::new(),
             ledger_state: StateRoot::empty(),
             last_nullifier: None,
-            anchor_history_leaves: 0,
+            anchor: HistoryPoint::GENESIS,
             id_accumulator,
             key_anchor,
             addresses_issued: 1,
@@ -184,7 +181,7 @@ impl Wallet {
             state_blind: p.state_blind,
             id_accumulator: p.id_accumulator,
             last_nullifier: p.last_nullifier,
-            anchor_history_leaves: p.anchor_history_leaves,
+            anchor: p.anchor,
             key_anchor: p.key_anchor,
             addresses_issued: p.addresses_issued.max(1),
             state: AccountState {
@@ -312,18 +309,18 @@ impl Wallet {
         HistoryPoint::at_leaf_count(self.key_anchor.leaf_count().max(1))
     }
 
-    /// The SMT-history leaf count the current anchor commits to (0 before the
-    /// wallet has ever anchored to a real root).
-    pub fn anchor_history_leaves(&self) -> u64 {
-        self.anchor_history_leaves
+    /// The point the current anchor commits to ([`HistoryPoint::GENESIS`]
+    /// before the wallet has ever anchored to a real root).
+    pub fn anchor(&self) -> HistoryPoint {
+        self.anchor
     }
 
     /// Whether the wallet has anchored to a root with real history yet — i.e.
     /// the next root it accepts must chain from it (vs. trust-on-first-use).
-    /// An anchor at zero SMT-history leaves (the empty ledger) is not yet a
+    /// An anchor at zero history leaves (the empty ledger) is not yet a
     /// chainable point — there is no history to extend from.
     pub fn is_anchored(&self) -> bool {
-        self.anchor_history_leaves > 0
+        self.anchor > HistoryPoint::GENESIS
     }
 
     /// Set the anchor root directly, without a consistency check (the caller
@@ -333,35 +330,34 @@ impl Wallet {
         self.state.ledger_state = root;
     }
 
-    /// Advance the account's trusted anchor to `new_root` (at
-    /// `new_history_leaves` SMT-history leaves), but only if it is a genuine
-    /// append-only successor of the current anchor — so an untrusted server
-    /// cannot feed the wallet a stale or forged root.
+    /// Advance the account's trusted anchor to `new_root` (at the point `at`),
+    /// but only if it is a genuine append-only successor of the current anchor
+    /// — so an untrusted server cannot feed the wallet a stale or forged root.
     ///
     /// - First anchor ([`Self::is_anchored`] is `false`): trust-on-first-use,
     ///   accepted on the caller's signature check alone.
-    /// - Same `smt_history` root: a no-op success (no new blocks since).
-    /// - Otherwise: `consistency` must prove `new_root.smt_history` extends the
-    ///   anchor's `smt_history` (see [`MmrAccumulator::verify_consistency`]).
+    /// - Same root: a no-op success (no new blocks since).
+    /// - Otherwise: `consistency` must prove `new_root` extends the anchored
+    ///   root (see [`MmrAccumulator::verify_consistency`]).
     ///
     /// The caller must have already verified `new_root` is validator-signed;
     /// this only establishes it succeeds the root the wallet already trusts.
     ///
-    /// Note `new_history_leaves` is a plain server-supplied count, not
-    /// cryptographically bound to `new_root` (an MMR root implies its size but
-    /// nothing here checks it). A wrong count is a *liveness* hazard, not a
-    /// forgery: the next advance's consistency proof is generated for that
-    /// count, so a wrong one simply fails to reconstruct this wallet's pinned
-    /// (true) anchor root and the chain stalls — it can never advance the wallet
-    /// to a root it hasn't re-verified. Binding the count (e.g. signing it into
-    /// the root) is future work.
+    /// Note `at` is a plain server-supplied count, not cryptographically bound
+    /// to `new_root` (an MMR root implies its size but nothing here checks
+    /// it). A wrong count is a *liveness* hazard, not a forgery: the next
+    /// advance's consistency proof is generated for that count, so a wrong one
+    /// simply fails to reconstruct this wallet's pinned (true) anchor root and
+    /// the chain stalls — it can never advance the wallet to a root it hasn't
+    /// re-verified. Binding the count (e.g. signing it into the root) is
+    /// future work.
     pub fn try_advance_anchor(
         &mut self,
         new_root: StateRoot,
-        new_history_leaves: u64,
+        at: HistoryPoint,
         consistency: Option<&MmrConsistencyProof>,
     ) -> Result<(), WalletError> {
-        let (prev, new) = (self.state.ledger_state.smt_history, new_root.smt_history);
+        let (prev, new) = (self.state.ledger_state.digest(), new_root.digest());
         // An unchanged root means no new blocks since — nothing to chain.
         if self.is_anchored() && prev != new {
             let ok = consistency
@@ -371,7 +367,7 @@ impl Wallet {
             }
         }
         self.state.ledger_state = new_root;
-        self.anchor_history_leaves = new_history_leaves;
+        self.anchor = at;
         Ok(())
     }
 
@@ -415,7 +411,7 @@ impl Wallet {
         self.last_nullifier = Some(sigil.nullifier());
         // The key rotated in here is committed by this sigil, which cannot land
         // before the root it is anchored to: that root anchors its lifetime.
-        self.key_anchor = HistoryPoint::at_leaf_count(self.anchor_history_leaves);
+        self.key_anchor = self.anchor;
         let tx = Transaction::new(sigil, TxProof);
         Ok((coin, tx))
     }
@@ -466,7 +462,7 @@ impl Wallet {
             sent_coins: self.state.sent_coins.clone(),
             ledger_state: self.state.ledger_state,
             last_nullifier: self.last_nullifier,
-            anchor_history_leaves: self.anchor_history_leaves,
+            anchor: self.anchor,
             id_accumulator: self.id_accumulator,
             key_anchor: self.key_anchor,
             addresses_issued: self.addresses_issued,
@@ -608,7 +604,7 @@ mod tests {
             sent_coins: Vec::new(),
             ledger_state: StateRoot::empty(),
             last_nullifier: None,
-            anchor_history_leaves: 0,
+            anchor: HistoryPoint::GENESIS,
             id_accumulator: ZERO_DIGEST,
             key_anchor: HistoryPoint::GENESIS,
             addresses_issued: 1,
@@ -670,11 +666,7 @@ mod tests {
     fn ledger_anchor_binds_the_commitment_and_persists() {
         let mut w = wallet(1);
         w.mint(Value(10)).unwrap();
-        let root = StateRoot {
-            inclusion: ZERO_DIGEST,
-            non_inclusion: [9u8; 32],
-            smt_history: ZERO_DIGEST,
-        };
+        let root = StateRoot([9u8; 32]);
         w.anchor_ledger_state(root);
 
         // The anchored send's nullifier is known in advance, and its sigil
@@ -703,11 +695,7 @@ mod tests {
     }
 
     fn root(byte: u8) -> StateRoot {
-        StateRoot {
-            inclusion: [byte; 32],
-            non_inclusion: [byte; 32],
-            smt_history: [byte; 32],
-        }
+        StateRoot([byte; 32])
     }
 
     /// The ID's accumulator is fixed at `generate` and feeds both halves of the
@@ -726,7 +714,7 @@ mod tests {
                 sent_coins: Vec::new(),
                 ledger_state: StateRoot::empty(),
                 last_nullifier: None,
-                anchor_history_leaves: 0,
+                anchor: HistoryPoint::GENESIS,
                 id_accumulator: accumulator,
                 key_anchor: HistoryPoint::GENESIS,
                 addresses_issued: 1,
@@ -736,7 +724,7 @@ mod tests {
         // Same seed, different accumulator → a different account entirely:
         // different identity, different addresses, different genesis nullifier.
         // That is the ambiguity the spec's ID section exists to remove.
-        let (a, b) = (build_at(root(1).inclusion), build_at(root(2).inclusion));
+        let (a, b) = (build_at(root(1).digest()), build_at(root(2).digest()));
         assert_ne!(a.identity(), b.identity());
         assert_ne!(a.address(), b.address());
         assert_ne!(a.next_nullifier(), b.next_nullifier());
@@ -758,7 +746,7 @@ mod tests {
         let mut w = Wallet::generate(&mut rng);
         let (nullifier, address, identity) = (w.next_nullifier(), w.address(), w.identity());
         w.anchor_ledger_state(root(9));
-        w.try_advance_anchor(root(9), 5, None).unwrap();
+        w.try_advance_anchor(root(9), at(5), None).unwrap();
         assert_eq!(w.next_nullifier(), nullifier);
         assert_eq!(w.address(), address);
         assert_eq!(w.identity(), identity);
@@ -839,7 +827,7 @@ mod tests {
         let mut rng: StdRng = rand::make_rng();
 
         // Cold: generated with no root at all — the bound accumulator is the
-        // empty inclusion MMR's root, and the range starts at the first leaf.
+        // empty ledger's root, and the range starts at the first leaf.
         let cold = Wallet::generate(&mut rng);
         assert_eq!(cold.id_accumulator(), ZERO_DIGEST);
         assert_eq!(cold.key_anchor(), HistoryPoint::GENESIS);
@@ -861,11 +849,11 @@ mod tests {
             Err(WalletError::NotLifetimeUnique)
         );
 
-        // Warm: generated against the tip, whose inclusion MMR root the ID
+        // Warm: generated against the tip, whose root digest the ID
         // binds, so the range is short.
         let tip_root = archive.signed_root().root;
         let warm = Wallet::generate_at(&mut rng, tip_root, at(tip));
-        assert_eq!(warm.id_accumulator(), tip_root.inclusion);
+        assert_eq!(warm.id_accumulator(), tip_root.digest());
         assert_eq!(warm.range_anchor(), at(tip));
         let range = archive
             .range_non_inclusion(warm.next_nullifier(), at(tip), at(tip))
@@ -875,16 +863,9 @@ mod tests {
             Ok(())
         );
 
-        // An empty inclusion accumulator cannot back an anchor, so it degrades
-        // to the cold binding rather than pinning `root_leaves`.
-        let degraded = Wallet::generate_at(
-            &mut rng,
-            StateRoot {
-                inclusion: ZERO_DIGEST,
-                ..tip_root
-            },
-            at(tip),
-        );
+        // The empty accumulator cannot back an anchor, so it degrades to the
+        // cold binding rather than pinning the named point.
+        let degraded = Wallet::generate_at(&mut rng, StateRoot::empty(), at(tip));
         assert_eq!(degraded.id_accumulator(), ZERO_DIGEST);
         assert_eq!(degraded.key_anchor(), HistoryPoint::GENESIS);
 
@@ -998,7 +979,7 @@ mod tests {
         let mut w = Wallet::generate_at(&mut rng, root1, at(leaves1));
         w.mint(Value(10)).unwrap();
         assert_eq!(w.key_anchor(), at(leaves1));
-        w.try_advance_anchor(root1, leaves1, None).unwrap();
+        w.try_advance_anchor(root1, at(leaves1), None).unwrap();
         assert_eq!(w.key_anchor(), at(leaves1));
 
         // Spending rotates in the next key, committed by a sigil anchored to
@@ -1012,7 +993,8 @@ mod tests {
         ledger.ingest_block(3, [bundle(&[sigil(3)])]);
         let (root3, leaves3) = (ledger.root(), ledger.history_leaf_count());
         let proof = ledger.history_consistency_proof(leaves1, leaves3).unwrap();
-        w.try_advance_anchor(root3, leaves3, Some(&proof)).unwrap();
+        w.try_advance_anchor(root3, at(leaves3), Some(&proof))
+            .unwrap();
         // Advancing the anchor alone does not move a key that already exists.
         assert_eq!(w.key_anchor(), at(leaves1));
         w.send(wallet(2).address(), Value(1)).unwrap();
@@ -1045,7 +1027,7 @@ mod tests {
         let mut rng: StdRng = rand::make_rng();
         let mut w = Wallet::generate_at(&mut rng, archive.signed_root().root, at(anchor));
         w.mint(Value(10)).unwrap();
-        w.try_advance_anchor(archive.signed_root().root, anchor, None)
+        w.try_advance_anchor(archive.signed_root().root, at(anchor), None)
             .unwrap();
 
         // The genesis key gets spent; `stale` is a copy that has not noticed.
@@ -1176,9 +1158,9 @@ mod tests {
 
         let mut w = wallet(1);
         // First anchor: trust-on-first-use, no proof needed.
-        w.try_advance_anchor(root1, leaves1, None).unwrap();
+        w.try_advance_anchor(root1, at(leaves1), None).unwrap();
         assert_eq!(w.state.ledger_state, root1);
-        assert_eq!(w.anchor_history_leaves(), leaves1);
+        assert_eq!(w.anchor(), at(leaves1));
 
         // Ledger advances two blocks.
         ledger.ingest_block(2, [bundle(&[sigil(2)])]);
@@ -1189,20 +1171,21 @@ mod tests {
 
         // Without the proof (or with a wrong one), the new root is refused.
         assert_eq!(
-            w.clone().try_advance_anchor(root3, leaves3, None),
+            w.clone().try_advance_anchor(root3, at(leaves3), None),
             Err(WalletError::UnchainableRoot)
         );
         // A forged root that the proof does not attest is refused.
-        let mut forged = root3;
-        forged.smt_history = [9u8; 32];
+        let forged = StateRoot([9u8; 32]);
         assert_eq!(
-            w.clone().try_advance_anchor(forged, leaves3, Some(&proof)),
+            w.clone()
+                .try_advance_anchor(forged, at(leaves3), Some(&proof)),
             Err(WalletError::UnchainableRoot)
         );
         // The genuine successor, with its proof, advances the anchor.
-        w.try_advance_anchor(root3, leaves3, Some(&proof)).unwrap();
+        w.try_advance_anchor(root3, at(leaves3), Some(&proof))
+            .unwrap();
         assert_eq!(w.state.ledger_state, root3);
-        assert_eq!(w.anchor_history_leaves(), leaves3);
+        assert_eq!(w.anchor(), at(leaves3));
     }
 
     #[test]

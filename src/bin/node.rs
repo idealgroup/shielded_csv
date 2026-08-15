@@ -38,7 +38,7 @@ use shielded_csv::config::Config;
 use shielded_csv::da::memory::MemoryDa;
 use shielded_csv::da::{NullifierDa, NullifierScanner};
 use shielded_csv::ledger::{
-    Archival, Cursor, Ledger, LedgerConfig, PeaksOnly, SharedLedger, ValidatorKey, WINDOW_BLOCKS,
+    Archival, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, ValidatorKey, WINDOW_BLOCKS,
     share,
 };
 use shielded_csv::publisher::server as publisher_server;
@@ -193,7 +193,7 @@ async fn main() -> anyhow::Result<()> {
 
 /// The publisher handle, over whichever shared ledger shape the node runs.
 enum PubHandle<D: NullifierDa> {
-    Pruned(SharedPublisher<D, PeaksOnly>),
+    Pruned(SharedPublisher<D, Pruned>),
     Full(SharedPublisher<D, Archival>),
 }
 
@@ -225,7 +225,7 @@ enum HistoryHandle {
 /// other enabled service reads the same instance. The publisher is preferred
 /// (its commit also prunes the publication queue).
 enum Committer<D: NullifierDa> {
-    PublisherPruned(SharedPublisher<D, PeaksOnly>),
+    PublisherPruned(SharedPublisher<D, Pruned>),
     PublisherFull(SharedPublisher<D, Archival>),
     VrpcPruned(Arc<Mutex<Vrpc>>),
     VrpcFull(Arc<Mutex<FullVrpc>>),
@@ -312,11 +312,11 @@ impl<D: NullifierDa> Clone for Services<D> {
 }
 
 /// Build the enabled services over ONE shared ledger of the most capable
-/// shape they require: `Archival` when the archive runs (it needs the full
-/// inclusion MMR), pruned `PeaksOnly` otherwise. An archive-only node
-/// runs a standalone [`Archive`] (itself a `Archival` ledger with unbounded
-/// retention). Persistent state goes to the first configured `data_dir`
-/// (`[archive]` > `[vrpc]` > `[publisher]`).
+/// shape they require: `Archival` when the archive runs (it needs the sigil
+/// records behind the history leaves), `Pruned` otherwise. An archive-only
+/// node runs a standalone [`Archive`] (itself an `Archival` ledger with
+/// unbounded retention). Persistent state goes to the first configured
+/// `data_dir` (`[archive]` > `[vrpc]` > `[publisher]`).
 // Later (maintainer): one node-level shared data dir for all services, so an
 // enabled-later role can reuse existing state and resync only what it lacks.
 fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<Services<D>> {
@@ -425,7 +425,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         })
     } else {
         // No archive: the pruned non-inclusion shape carries everything.
-        let ledger: SharedLedger<PeaksOnly> = share(match &data_dir {
+        let ledger: SharedLedger<Pruned> = share(match &data_dir {
             Some(dir) => {
                 Ledger::open(ledger_config, dir.clone()).context("opening shared ledger state")?
             }
@@ -560,7 +560,7 @@ where
     D::Handle: Send,
     D::Error: Send,
     D::Scanner: Send,
-    S: shielded_csv::ledger::InclusionState + Send + 'static,
+    S: shielded_csv::ledger::SigilStore + Send + 'static,
 {
     tokio::spawn(async move {
         loop {

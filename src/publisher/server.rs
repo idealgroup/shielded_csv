@@ -25,21 +25,21 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use crate::da::NullifierDa;
-use crate::ledger::{InclusionState, PeaksOnly};
+use crate::ledger::{Pruned, SigilStore};
 use crate::publisher::{Publisher, SubmitError};
 use crate::transaction::Transaction;
 
 /// Shared handle to the publisher backing the API. Generic over the ledger
 /// shape so a node can serve a publisher over a shared full ledger.
-pub type SharedPublisher<D, S = PeaksOnly> = Arc<Mutex<Publisher<D, S>>>;
+pub type SharedPublisher<D, S = Pruned> = Arc<Mutex<Publisher<D, S>>>;
 
 /// Axum state: the shared publisher.
-struct AppState<D: NullifierDa, S: InclusionState> {
+struct AppState<D: NullifierDa, S: SigilStore> {
     publisher: SharedPublisher<D, S>,
 }
 
 // Manual `Clone` so the state clones via its `Arc` without requiring `D: Clone`.
-impl<D: NullifierDa, S: InclusionState> Clone for AppState<D, S> {
+impl<D: NullifierDa, S: SigilStore> Clone for AppState<D, S> {
     fn clone(&self) -> Self {
         Self {
             publisher: self.publisher.clone(),
@@ -60,7 +60,7 @@ where
     D::Handle: Send,
     D::Error: Send,
     D::Scanner: Send,
-    S: InclusionState + Send + 'static,
+    S: SigilStore + Send + 'static,
 {
     Router::new()
         .route("/health", get(health))
@@ -76,7 +76,7 @@ where
     D::Handle: Send,
     D::Error: Send,
     D::Scanner: Send,
-    S: InclusionState + Send + 'static,
+    S: SigilStore + Send + 'static,
 {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, router(publisher)).await
@@ -89,7 +89,7 @@ async fn health() -> &'static str {
 async fn status<D, S>(State(state): State<AppState<D, S>>) -> impl IntoResponse
 where
     D: NullifierDa,
-    S: InclusionState,
+    S: SigilStore,
 {
     let publisher = state.publisher.lock().await;
     Json(StatusResponse {
@@ -101,7 +101,7 @@ where
 async fn submit_tx<D, S>(State(state): State<AppState<D, S>>, body: Bytes) -> impl IntoResponse
 where
     D: NullifierDa,
-    S: InclusionState,
+    S: SigilStore,
 {
     let tx = match Transaction::from_bytes(&body) {
         Ok(tx) => tx,
