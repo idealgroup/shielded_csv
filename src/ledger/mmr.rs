@@ -10,8 +10,9 @@
 //! (length-prefixed absorption) while internal nodes use the arity-2
 //! `hash_pair`.
 //!
-//! The store is in-memory; demo grade. Storage errors are impossible with
-//! [`MemStore`], so the infallible trait surface is honest here.
+//! The store is in-memory by default; [`MmrAccumulator::open`] backs it with
+//! flat files instead, which is how an archival node keeps the full history
+//! off RAM.
 
 use std::io;
 use std::path::Path;
@@ -323,7 +324,7 @@ impl MmrAccumulator {
     /// Like [`InclusionAccumulator::verify_inclusion`], but additionally binds
     /// the proof to a specific `leaf_index`: the item must sit at exactly that
     /// insertion-order position, not merely somewhere in the tree. Used where
-    /// the position itself carries meaning — an history ordinal a
+    /// the position itself carries meaning — a history ordinal a
     /// [`RangeNonInclusion`](super::RangeNonInclusion)'s coverage math depends
     /// on — so an untrusted server cannot pass off a proof for a leaf at a
     /// different position.

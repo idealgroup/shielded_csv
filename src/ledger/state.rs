@@ -28,7 +28,7 @@ use crate::ledger::sigil_log::{SigilLog, SigilRecord};
 use crate::ledger::smt::{SmtAccumulator, key_of};
 
 /// Subdirectory holding the history MMR's files.
-const HISTORY_DIR: &str = "smt_history";
+const HISTORY_DIR: &str = "history";
 
 /// The window side of a ledger's state: the sliding non-inclusion SMT and the
 /// history MMR over the per-block leaves. Every node shape maintains both.
