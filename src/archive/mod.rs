@@ -15,24 +15,18 @@
 //! Same model as the vRPC: the archive is untrusted, so responses are
 //! self-verifying — a proof verifies against a validator-signed root
 //! ([`SignedRoot`]), and the client pins the validator's public key. See
-//! [`ArchiveInclusionResponse::verify`].
+//! [`InclusionResponse::verify`].
 
 use std::io;
 use std::path::PathBuf;
 
 use secp256k1::XOnlyPublicKey;
-use serde::{Deserialize, Serialize};
 
-use crate::claim::sigil::{AccountStateCommitment, Signature, inclusion_leaf};
 use crate::hash::Digest;
-use crate::ledger::block_tree::{self, BlockTreeProof};
-use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::{
-    Archival, BlockCommitment, BlockOutcome, Cursor, HistoryPoint, Ledger, LedgerConfig,
-    SignedRoot, ValidatorKey,
+    Archival, BlockOutcome, Cursor, HistoryPoint, Ledger, LedgerConfig, SignedRoot, ValidatorKey,
 };
-use crate::resource::id::PublicKey;
-use crate::vrpc::{RangeNonInclusionResponse, RootConsistencyResponse};
+use crate::vrpc::{InclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse};
 
 pub mod client;
 pub mod server;
@@ -162,9 +156,9 @@ impl Archive {
 
     /// A complete, self-verifying inclusion response for `nullifier` against
     /// the full history, or `None` if it was never accepted.
-    pub fn inclusion(&self, nullifier: Digest) -> Option<ArchiveInclusionResponse> {
+    pub fn inclusion(&self, nullifier: Digest) -> Option<InclusionResponse> {
         let (record, block_proof, block) = self.ledger.prove_nullifier_inclusion(&nullifier)?;
-        Some(ArchiveInclusionResponse {
+        Some(InclusionResponse {
             nullifier,
             commitment: record.commitment,
             signature: record.signature,
@@ -185,7 +179,7 @@ impl Archive {
 pub trait ArchiveApi {
     /// A complete, self-verifying inclusion response for `nullifier` against
     /// the full history, or `None` if it was never accepted.
-    fn inclusion(&self, nullifier: Digest) -> Option<ArchiveInclusionResponse>;
+    fn inclusion(&self, nullifier: Digest) -> Option<InclusionResponse>;
 
     /// Range non-inclusion over any gap (see
     /// [`Archive::range_non_inclusion`]).
@@ -211,7 +205,7 @@ pub trait ArchiveApi {
 }
 
 impl ArchiveApi for Archive {
-    fn inclusion(&self, nullifier: Digest) -> Option<ArchiveInclusionResponse> {
+    fn inclusion(&self, nullifier: Digest) -> Option<InclusionResponse> {
         Archive::inclusion(self, nullifier)
     }
 
@@ -238,89 +232,6 @@ impl ArchiveApi for Archive {
 
     fn validator_pubkey(&self) -> XOnlyPublicKey {
         Archive::validator_pubkey(self)
-    }
-}
-
-/// A two-level inclusion proof that a *sigil* is in the full history, bundled
-/// with the validator-signed root it verifies against. Unlike the vRPC's
-/// window-bound proofs, this never expires — only the root advances.
-///
-/// The block-tree leaf is `H(nullifier ‖ cm(σ) ‖ sig ‖ publisher)`
-/// ([`inclusion_leaf`](crate::claim::sigil::inclusion_leaf)), so the response
-/// carries all three of those alongside the nullifier: this proves *which
-/// transition* was accepted and *who published it*. The block's history leaf
-/// binds its ordinal, so the response also proves *which block* accepted it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArchiveInclusionResponse {
-    /// The nullifier this proves was accepted.
-    pub nullifier: Digest,
-    /// The account-state commitment the accepted sigil produced.
-    pub commitment: AccountStateCommitment,
-    /// The signature that authorised it.
-    pub signature: Signature,
-    /// The publisher whose signed bundle carried it onto the DA layer.
-    pub publisher: PublicKey,
-    /// Path from the sigil's leaf to `block.sigil_root`.
-    pub block_proof: BlockTreeProof,
-    /// The accepting block, authenticated at its history ordinal.
-    pub block: BlockCommitment,
-    /// The validator-signed root the proof verifies against.
-    pub signed_root: SignedRoot,
-    /// The history leaf count at `signed_root` — the consistency target a
-    /// recipient advances its anchor up to.
-    pub history_leaves: u64,
-    /// The archive's last ingested DA height (freshness), or `None`.
-    pub tip_height: Option<u32>,
-}
-
-impl ArchiveInclusionResponse {
-    pub fn to_bytes(&self) -> Vec<u8> {
-        crate::wire::encode(self)
-    }
-
-    /// Decode a response; `None` unless `bytes` is exactly one bincode-encoded
-    /// response with no trailing data.
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        crate::wire::decode_exact(bytes)
-    }
-
-    /// Verify this response proves `expected_nullifier` is in the archived
-    /// history, against a root signed by *exactly* `expected_validator` (same
-    /// pinning rules as the vRPC responses, including the request-binding
-    /// check that the response answers the nullifier asked about).
-    ///
-    /// The block-tree path is checked against the leaf recomputed from all
-    /// three components, so a server cannot pair a genuine path with a
-    /// different account-state commitment or signature; the block's history
-    /// leaf is checked at its claimed ordinal, so it cannot relocate the
-    /// block in history either.
-    pub fn verify(&self, expected_validator: &XOnlyPublicKey, expected_nullifier: &Digest) -> bool {
-        if &self.nullifier != expected_nullifier {
-            return false;
-        }
-        let Some(state_root) = self.signed_root.checked_root(expected_validator) else {
-            return false;
-        };
-        let leaf = inclusion_leaf(
-            &self.nullifier,
-            &self.commitment,
-            &self.signature,
-            &self.publisher,
-        );
-        block_tree::verify(&self.block.sigil_root, &leaf, &self.block_proof)
-            && self.block.verify(&state_root.digest())
-    }
-
-    /// The account-state transition this proves was accepted, as a
-    /// [`SigilRecord`] — the leaf preimage, for a caller that wants to chain it
-    /// (what the account-chain PCD will consume).
-    pub fn record(&self) -> SigilRecord {
-        SigilRecord {
-            nullifier: self.nullifier,
-            commitment: self.commitment,
-            signature: self.signature,
-            publisher: self.publisher,
-        }
     }
 }
 
@@ -377,7 +288,7 @@ mod tests {
         // Accepted: the response self-verifies across a wire round-trip.
         archive.ingest_block(1, [bundle(&[sigil(1)])]);
         let response = archive.inclusion(sigil(1).nullifier()).unwrap();
-        let wire = ArchiveInclusionResponse::from_bytes(&response.to_bytes()).unwrap();
+        let wire = InclusionResponse::from_bytes(&response.to_bytes()).unwrap();
         assert!(wire.verify(&validator, &sigil(1).nullifier()));
 
         // A response is worthless against a different validator key...
@@ -414,7 +325,7 @@ mod tests {
 
         // The tampering survives a wire round-trip as a *failure*, not as a
         // decode error — the binding is what rejects it, not the codec.
-        let wire = ArchiveInclusionResponse::from_bytes(&tampered.to_bytes()).unwrap();
+        let wire = InclusionResponse::from_bytes(&tampered.to_bytes()).unwrap();
         assert!(!wire.verify(&validator, &sigil(1).nullifier()));
     }
 

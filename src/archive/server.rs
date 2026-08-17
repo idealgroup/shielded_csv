@@ -8,7 +8,7 @@
 //! - `GET /health`          — liveness probe.
 //! - `GET /status`          — tip height and validator key (JSON).
 //! - `GET /root`            — the validator-signed [`SignedRoot`](crate::ledger::SignedRoot) (bincode).
-//! - `GET /inclusion/{hex}` — an [`ArchiveInclusionResponse`](crate::archive::ArchiveInclusionResponse)
+//! - `GET /inclusion/{hex}` — an [`InclusionResponse`](crate::vrpc::InclusionResponse)
 //!   for a nullifier given as 64 hex chars (bincode); 404 if never accepted.
 //! - `GET /non-inclusion-range/{hex}/{from}/{to}` — a range non-inclusion proof
 //!   tiling the history leaf range `[from, to]` (bincode).

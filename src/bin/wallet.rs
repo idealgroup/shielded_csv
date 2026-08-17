@@ -636,8 +636,8 @@ async fn verified_inclusion(
             proof.signed_root.root,
             proof.history_leaves,
             format!(
-                "vRPC window B={}, tip {}",
-                proof.window_blocks,
+                "vRPC retained block {}, tip {}",
+                proof.block.height,
                 proof.tip_height.map_or("none".into(), |h| h.to_string()),
             ),
         )));

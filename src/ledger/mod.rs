@@ -57,9 +57,7 @@ use crate::ledger::accumulator::{Accumulator, InclusionAccumulator, NonInclusion
 use crate::ledger::block_tree::BlockTreeProof;
 use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof, MmrInclusionProof};
 use crate::ledger::sigil_log::SigilRecord;
-use crate::ledger::smt::{
-    CompiledInclusionProof, CompiledNonInclusionProof, SmtAccumulator, key_of,
-};
+use crate::ledger::smt::{CompiledNonInclusionProof, SmtAccumulator, key_of};
 use crate::ledger::snapshots::{ProofContext, SnapshotCache, SnapshotStore, prove_range};
 use crate::resource::id::PublicKey;
 
@@ -378,7 +376,7 @@ const SIDECAR_FILE: &str = "state.bin";
 /// The sidecar's on-disk format version. [`Sidecar::load`] refuses any other
 /// value, so a data directory written by an incompatible version fails with a
 /// clear error instead of a decode artifact.
-const SIDECAR_FORMAT: u32 = 2;
+const SIDECAR_FORMAT: u32 = 3;
 
 /// One retained nullifier-bearing block.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,8 +384,19 @@ pub(super) struct BlockEntry {
     height: u32,
     /// The block's sigil-tree root (a [`history_leaf`] component).
     sigil_root: Digest,
+    /// The post-block window SMT root (the other [`history_leaf`] component),
+    /// so a retained block can open its history leaf when served.
+    smt_root: Digest,
+    /// The block's accepted sigils, in tree-leaf order. Retention of the full
+    /// records is what lets any shape serve inclusion proofs within `B'`.
+    records: Vec<SigilRecord>,
+}
+
+impl BlockEntry {
     /// The nullifiers the block contributed to the window.
-    nullifiers: Vec<Digest>,
+    fn nullifiers(&self) -> Vec<Digest> {
+        self.records.iter().map(|record| record.nullifier).collect()
+    }
 }
 
 /// On-disk snapshot of the non-MMR state: the sliding window (from which the
@@ -581,7 +590,7 @@ impl<I: SigilStore> Ledger<I> {
             .window
             .iter()
             .skip(expired_prefix)
-            .flat_map(|entry| entry.nullifiers.iter().copied())
+            .flat_map(|entry| entry.records.iter().map(|record| record.nullifier))
             .collect();
         window.apply(&window_nullifiers);
         Ok(Self {
@@ -765,15 +774,16 @@ impl<I: SigilStore> Ledger<I> {
             self.blocks.push_back(BlockEntry {
                 height,
                 sigil_root,
-                nullifiers,
+                // Final only after expiry below; patched before the leaf is
+                // recorded.
+                smt_root: crate::hash::ZERO_DIGEST,
+                records: accepted.clone(),
             });
             // Consensus expiry: entries sliding past B leave the SMT (but stay
             // retained in the deque, marked by `expired_prefix`).
             while self.blocks.len() - self.expired_prefix > self.config.window_blocks as usize {
-                // `blocks` and `window` are disjoint fields, so the SMT can drop
-                // the expiring block's nullifiers without cloning them out.
-                self.window
-                    .expire(&self.blocks[self.expired_prefix].nullifiers);
+                let expired = self.blocks[self.expired_prefix].nullifiers();
+                self.window.expire(&expired);
                 self.expired_prefix += 1;
             }
             // Retention: drop history-only entries beyond `retention_blocks`.
@@ -781,11 +791,11 @@ impl<I: SigilStore> Ledger<I> {
                 self.blocks.pop_front().expect("blocks is non-empty");
                 self.expired_prefix -= 1;
             }
-            // Record this block's history leaf (post-expiry SMT root + sigil
-            // root), and its records where the shape keeps them.
+            // The post-expiry SMT root: the block's history-leaf snapshot.
+            let smt_root = self.window.smt().get_root();
+            self.blocks.back_mut().expect("just pushed").smt_root = smt_root;
             self.window.record_history(height, &sigil_root);
-            self.sigils
-                .append_block(height, &self.window.smt().get_root(), &accepted);
+            self.sigils.append_block(height, &smt_root, &accepted);
         }
         self.last_height = Some(height);
 
@@ -1001,16 +1011,47 @@ impl<I: SigilStore> Ledger<I> {
         })
     }
 
-    /// A membership proof that `nullifier` IS in the current consensus window
-    /// `B` (the live SMT — retention keeps older entries in the deque but does
-    /// not put them back here), anchored at the tip history leaf. `None` if it
-    /// is not in the window (never spent, or already expired).
-    pub fn tip_inclusion(
+    /// Locate the sigil that spent `nullifier` within the retained blocks
+    /// (`B'` reach) and prove its inclusion: the record, its path in the
+    /// block's sigil tree, and the block's commitment at its history ordinal.
+    /// Newest occurrence first (a nullifier can recur once out of the
+    /// uniqueness window). `None` if no retained block accepted it — the
+    /// caller falls back to an archive.
+    ///
+    /// Every shape serves this: the retained blocks carry their records, so
+    /// recent inclusion needs no sigil log.
+    pub fn recent_nullifier_inclusion(
         &self,
         nullifier: &Digest,
-    ) -> Option<(BlockCommitment, CompiledInclusionProof)> {
-        let proof = self.window.smt().compiled_inclusion_proof(nullifier)?;
-        Some((self.tip_block_commitment()?, proof))
+    ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
+        let deque_start = self.history_leaf_count() - self.blocks.len() as u64;
+        for (idx, entry) in self.blocks.iter().enumerate().rev() {
+            let Some(position) = entry
+                .records
+                .iter()
+                .position(|record| &record.nullifier == nullifier)
+            else {
+                continue;
+            };
+            let leaves: Vec<Digest> = entry
+                .records
+                .iter()
+                .map(SigilRecord::inclusion_leaf)
+                .collect();
+            let ordinal = deque_start + idx as u64;
+            return Some((
+                entry.records[position],
+                block_tree::prove(&leaves, position)?,
+                BlockCommitment {
+                    height: entry.height,
+                    ordinal,
+                    smt_root: entry.smt_root,
+                    sigil_root: entry.sigil_root,
+                    history_proof: self.window.history().get_inclusion_proof(&ordinal)?,
+                },
+            ));
+        }
+        None
     }
 
     /// A [`RangeNonInclusion`] for `nullifier` over the history range
@@ -1151,7 +1192,10 @@ mod tests {
     fn an_empty_ledger_serves_no_tip_tile_and_signs_the_empty_root() {
         let node = archival_test_node(3);
         assert!(node.tip_non_inclusion(&sigil(1).nullifier()).is_none());
-        assert!(node.tip_inclusion(&sigil(1).nullifier()).is_none());
+        assert!(
+            node.recent_nullifier_inclusion(&sigil(1).nullifier())
+                .is_none()
+        );
         assert_eq!(node.root(), StateRoot::empty());
         assert_eq!(node.root().digest(), ZERO_DIGEST);
     }

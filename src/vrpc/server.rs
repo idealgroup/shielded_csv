@@ -14,7 +14,8 @@
 //!   [`RangeNonInclusionResponse`](crate::vrpc::RangeNonInclusionResponse) tiling
 //!   the history leaf range `[from, to]` (bincode); 404 if pruned.
 //! - `GET /inclusion/{hex}`        — an [`InclusionResponse`](crate::vrpc::InclusionResponse) proving the
-//!   nullifier IS in the window (bincode); 404 if it is not.
+//!   nullifier's sigil was accepted, within the retained blocks (bincode);
+//!   404 past them (fall back to an archive).
 
 use std::sync::Arc;
 

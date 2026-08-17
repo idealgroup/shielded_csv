@@ -7,10 +7,12 @@
 //! [`StateRoot`](super::StateRoot). Shapes differ only in whether they keep
 //! the **sigil records** behind those leaves:
 //!
-//! - [`Pruned`] keeps none (the pruned / vRPC shape). It serves window and
-//!   historical queries but cannot open a block's sigil tree.
-//! - [`Archival`] keeps the [`SigilLog`], so it serves full-history sigil
-//!   inclusion proofs ([`Ledger::prove_nullifier_inclusion`](super::Ledger::prove_nullifier_inclusion)).
+//! - [`Pruned`] keeps none beyond the retained blocks (the pruned / vRPC
+//!   shape). The retained blocks carry their records, so every shape serves
+//!   inclusion within `B'`; past that a pruned node cannot open a block's
+//!   sigil tree.
+//! - [`Archival`] keeps the [`SigilLog`], so it also serves *full-history*
+//!   sigil inclusion proofs ([`Ledger::prove_nullifier_inclusion`](super::Ledger::prove_nullifier_inclusion)).
 //!
 //! [`SigilStore`] is the type-level split that decides which queries a ledger
 //! exposes.
@@ -147,7 +149,8 @@ pub trait SigilStore: Default + Sized {
 
 /// The pruned shape: no sigil records. The accumulators live in
 /// [`WindowState`], so this shape still maintains and signs the full
-/// [`StateRoot`](super::StateRoot) — it only cannot open a block's sigils.
+/// [`StateRoot`](super::StateRoot) — it only cannot open a block's sigils
+/// once the block leaves the retained deque.
 #[derive(Default)]
 pub struct Pruned;
 

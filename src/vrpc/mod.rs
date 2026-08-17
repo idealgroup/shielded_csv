@@ -33,15 +33,18 @@ use std::path::PathBuf;
 use secp256k1::XOnlyPublicKey;
 use serde::{Deserialize, Serialize};
 
-use crate::archive::{ArchiveApi, ArchiveInclusionResponse};
+use crate::archive::ArchiveApi;
+use crate::claim::sigil::{AccountStateCommitment, Signature, inclusion_leaf};
 use crate::hash::Digest;
+use crate::ledger::block_tree::{self, BlockTreeProof};
 use crate::ledger::mmr::MmrConsistencyProof;
-use crate::ledger::smt::{CompiledInclusionProof, SmtAccumulator};
+use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::{
     Archival, BlockCommitment, BlockOutcome, Cursor, HistoricalNonInclusion, HistoryPoint, Ledger,
     LedgerConfig, Pruned, RangeNonInclusion, SharedLedger, SigilStore, SignedRoot, StateRoot,
     ValidatorKey, share,
 };
+use crate::resource::id::PublicKey;
 
 pub mod client;
 pub mod server;
@@ -225,17 +228,20 @@ impl<S: SigilStore> VrpcService<S> {
     }
 
     /// A complete, self-verifying *inclusion* response for `nullifier`, or
-    /// `None` if it is not in the current window (never spent, or expired).
-    /// This is what a payment recipient checks: the sender's transition landed.
+    /// `None` if no retained block accepted it (never spent, or beyond `B'` —
+    /// the caller falls back to an archive). What a payment recipient checks
+    /// (the sender's transition landed), and what an account finalises with.
     pub fn inclusion(&self, nullifier: Digest) -> Option<InclusionResponse> {
         let ledger = self.ledger.lock().unwrap();
-        let (block, proof) = ledger.tip_inclusion(&nullifier)?;
+        let (record, block_proof, block) = ledger.recent_nullifier_inclusion(&nullifier)?;
         Some(InclusionResponse {
             nullifier,
+            commitment: record.commitment,
+            signature: record.signature,
+            publisher: record.publisher,
+            block_proof,
             block,
-            proof,
             signed_root: self.validator.sign(ledger.root()),
-            window_blocks: self.config.window_blocks,
             history_leaves: ledger.history_leaf_count(),
             tip_height: ledger.last_height(),
         })
@@ -243,10 +249,10 @@ impl<S: SigilStore> VrpcService<S> {
 }
 
 impl ArchiveApi for FullVrpc {
-    fn inclusion(&self, nullifier: Digest) -> Option<ArchiveInclusionResponse> {
+    fn inclusion(&self, nullifier: Digest) -> Option<InclusionResponse> {
         let ledger = self.ledger.lock().unwrap();
         let (record, block_proof, block) = ledger.prove_nullifier_inclusion(&nullifier)?;
-        Some(ArchiveInclusionResponse {
+        Some(InclusionResponse {
             nullifier,
             commitment: record.commitment,
             signature: record.signature,
@@ -440,26 +446,31 @@ impl RangeNonInclusionResponse {
     }
 }
 
-/// An SMT membership proof that a nullifier IS in the window — the recipient's
-/// counterpart to [`NonInclusionResponse`]: it shows the sender's transition
-/// landed on the ledger before the recipient credits the coin.
+/// Inclusion of the `(sigil, publisher)` tuple that spent a nullifier — the
+/// recipient's counterpart to [`NonInclusionResponse`], and the proof an
+/// account finalises against: the sender's transition landed on the ledger.
+/// Served by a vRPC from its retained blocks (`B'` reach) and by an archive
+/// over any gap; one response type, one verification path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InclusionResponse {
-    /// The nullifier this proves is present in the window.
+    /// The nullifier this proves was accepted.
     pub nullifier: Digest,
-    /// The tip block, whose `smt_root` the membership proof is checked
-    /// against.
+    /// The account-state commitment the accepted sigil produced.
+    pub commitment: AccountStateCommitment,
+    /// The signature that authorised it.
+    pub signature: Signature,
+    /// The publisher whose signed bundle carried it onto the DA layer.
+    pub publisher: PublicKey,
+    /// Path from the sigil's leaf to `block.sigil_root`.
+    pub block_proof: BlockTreeProof,
+    /// The accepting block, authenticated at its history ordinal.
     pub block: BlockCommitment,
-    /// The compiled, self-verifying membership proof.
-    pub proof: CompiledInclusionProof,
     /// The validator-signed root the proof verifies against.
     pub signed_root: SignedRoot,
-    /// The consensus uniqueness window `B`.
-    pub window_blocks: u32,
-    /// The history leaf count at `signed_root` — the target a recipient
-    /// requests a consistency proof up to when advancing its anchor.
+    /// The history leaf count at `signed_root` — the consistency target a
+    /// recipient advances its anchor up to.
     pub history_leaves: u64,
-    /// The vRPC's last ingested DA height (freshness), or `None`.
+    /// The server's last ingested DA height (freshness), or `None`.
     pub tip_height: Option<u32>,
 }
 
@@ -474,10 +485,15 @@ impl InclusionResponse {
         crate::wire::decode_exact(bytes)
     }
 
-    /// Verify this response proves `expected_nullifier` is present in the
-    /// current window, against a root signed by `expected_validator` (same
-    /// pinning rules as [`NonInclusionResponse::verify`], including the
-    /// request binding and the tip anchoring of the block).
+    /// Verify this response proves `expected_nullifier` was accepted, against
+    /// a root signed by *exactly* `expected_validator` (same pinning rules as
+    /// [`NonInclusionResponse::verify`], including the request binding).
+    ///
+    /// The block-tree path is checked against the leaf recomputed from all
+    /// three components, so a server cannot pair a genuine path with a
+    /// different account-state commitment or signature; the block's history
+    /// leaf is checked at its claimed ordinal, so it cannot relocate the
+    /// block in history either.
     pub fn verify(&self, expected_validator: &XOnlyPublicKey, expected_nullifier: &Digest) -> bool {
         if &self.nullifier != expected_nullifier {
             return false;
@@ -485,12 +501,25 @@ impl InclusionResponse {
         let Some(state_root) = self.signed_root.checked_root(expected_validator) else {
             return false;
         };
-        self.block.verify_tip(&state_root.digest())
-            && SmtAccumulator::verify_compiled_inclusion(
-                &self.block.smt_root,
-                &self.nullifier,
-                &self.proof,
-            )
+        let leaf = inclusion_leaf(
+            &self.nullifier,
+            &self.commitment,
+            &self.signature,
+            &self.publisher,
+        );
+        block_tree::verify(&self.block.sigil_root, &leaf, &self.block_proof)
+            && self.block.verify(&state_root.digest())
+    }
+
+    /// The accepted transition as a [`SigilRecord`] — the leaf preimage, for a
+    /// caller that wants to chain it (what the account-chain PCD consumes).
+    pub fn record(&self) -> SigilRecord {
+        SigilRecord {
+            nullifier: self.nullifier,
+            commitment: self.commitment,
+            signature: self.signature,
+            publisher: self.publisher,
+        }
     }
 }
 
@@ -612,10 +641,10 @@ mod tests {
 
     #[test]
     fn serves_verifiable_inclusion_for_spent_nullifiers() {
-        let mut vrpc = vrpc(2, 8);
+        let mut vrpc = vrpc(2, 4);
         let validator = vrpc.validator_pubkey();
 
-        // Unspent: no membership proof exists.
+        // Unspent: nothing to prove.
         assert!(vrpc.inclusion(sigil(1).nullifier()).is_none());
 
         // Spent: the response self-verifies across a wire round-trip...
@@ -628,9 +657,21 @@ mod tests {
         let other = ValidatorKey::new(SecretKey::from_slice(&[8u8; 32]).unwrap());
         assert!(!wire.verify(&other.public(), &sigil(1).nullifier()));
 
-        // Expired out of the window: membership is no longer provable.
+        // Expiring out of the B=2 window changes nothing: the retained
+        // blocks still hold the record, so inclusion serves through B'.
         vrpc.ingest_block(2, [bundle(&[sigil(2)])]);
         vrpc.ingest_block(3, [bundle(&[sigil(3)])]);
+        assert!(
+            vrpc.inclusion(sigil(1).nullifier())
+                .unwrap()
+                .verify(&validator, &sigil(1).nullifier())
+        );
+
+        // Past the retained blocks (B' + B = 6) the record is gone: the
+        // caller falls back to an archive.
+        for i in 4..=7u128 {
+            vrpc.ingest_block(i as u32, [bundle(&[sigil(i)])]);
+        }
         assert!(vrpc.inclusion(sigil(1).nullifier()).is_none());
     }
 
@@ -650,7 +691,7 @@ mod tests {
 
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
 
-        // Window side (SMT): spent, so no non-inclusion, and membership holds.
+        // Window side: spent, so no non-inclusion, and inclusion serves.
         assert!(!vrpc.non_inclusion(nullifier).verify(&validator, &nullifier));
         assert!(
             vrpc.inclusion(nullifier)
@@ -665,12 +706,23 @@ mod tests {
         );
 
         // Two more blocks expire the spend from the B=2 window: the window
-        // truthfully forgets it...
+        // truthfully forgets it (non-inclusion verifies), while the retained
+        // blocks keep serving its inclusion.
         vrpc.ingest_block(2, [bundle(&[sigil(2)])]);
         vrpc.ingest_block(3, [bundle(&[sigil(3)])]);
         assert!(vrpc.non_inclusion(nullifier).verify(&validator, &nullifier));
+        assert!(
+            vrpc.inclusion(nullifier)
+                .unwrap()
+                .verify(&validator, &nullifier)
+        );
+
+        // Past the retained blocks (B' + B = 6) the vRPC's reach ends; the
+        // SAME service still proves the full history through its sigil log.
+        for i in 4..=7u128 {
+            vrpc.ingest_block(i as u32, [bundle(&[sigil(i)])]);
+        }
         assert!(vrpc.inclusion(nullifier).is_none());
-        // ...while the SAME service still proves the full history.
         assert!(
             ArchiveApi::inclusion(&vrpc, nullifier)
                 .unwrap()

@@ -3,12 +3,12 @@
 //! A thin wrapper over the shared [`HttpClient`](crate::rpc::HttpClient): the
 //! archive is untrusted, so responses are self-verifying — the inclusion proof
 //! verifies against a validator-signed root, and the caller pins the
-//! validator's public key — see [`ArchiveInclusionResponse::verify`].
+//! validator's public key — see [`InclusionResponse::verify`].
 
-use crate::archive::ArchiveInclusionResponse;
 use crate::hash::Digest;
 use crate::ledger::{HistoryPoint, SignedRoot};
 use crate::rpc::{ClientError, HttpClient};
+use crate::vrpc::InclusionResponse;
 use crate::vrpc::{RangeNonInclusionResponse, RootConsistencyResponse};
 
 /// A thin HTTP client for an archive endpoint.
@@ -34,11 +34,11 @@ impl ArchiveClient {
     /// Fetch a full-history inclusion proof for `nullifier`
     /// (`GET /inclusion/{hex}`). `Ok(None)` if the nullifier was never
     /// accepted (HTTP 404). The response self-verifies via
-    /// [`ArchiveInclusionResponse::verify`].
+    /// [`InclusionResponse::verify`].
     pub async fn inclusion(
         &self,
         nullifier: &Digest,
-    ) -> Result<Option<ArchiveInclusionResponse>, ClientError> {
+    ) -> Result<Option<InclusionResponse>, ClientError> {
         self.http
             .get_optional(&format!("inclusion/{}", hex::encode(nullifier)))
             .await

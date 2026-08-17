@@ -330,11 +330,33 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
             .unwrap();
     }
 
-    // The vRPC window moved on: no inclusion proof any more — worse, it now
-    // truthfully attests the nullifier's NON-inclusion over its window, which
-    // read alone would suggest the coin was never paid for.
-    assert!(vrpc.inclusion(nullifier).is_none());
+    // The vRPC window moved on: it now truthfully attests the nullifier's
+    // NON-inclusion over its window (uniqueness), while the retained blocks
+    // still prove the spend's inclusion (finality) — the two answers coexist.
     assert!(vrpc.non_inclusion(nullifier).verify(&vpub, &nullifier));
+    assert!(vrpc.inclusion(nullifier).unwrap().verify(&vpub, &nullifier));
+
+    // Push the spend past the vRPC's retained blocks (B' + B): only now does
+    // its inclusion reach end, and the archive is the fallback.
+    for _ in 0..5 {
+        let mut w = Wallet::generate(&mut rng);
+        w.mint(Value(2)).unwrap();
+        let (_c, t) = w
+            .send(Wallet::generate(&mut rng).address(), Value(1))
+            .unwrap();
+        assert_eq!(publisher.submit(t.sigil), Ok(()));
+        publisher.flush().await.unwrap();
+        let block = scanner.next_block().await.unwrap();
+        publisher
+            .commit_block(block.height, [0u8; 32], block.payloads.clone())
+            .unwrap();
+        vrpc.commit_block(block.height, [0u8; 32], block.payloads.clone())
+            .unwrap();
+        archive
+            .commit_block(block.height, [0u8; 32], block.payloads)
+            .unwrap();
+    }
+    assert!(vrpc.inclusion(nullifier).is_none());
 
     // The archive fallback: the spend is still provable against the *current*
     // signed root, so Bob verifies the old coin and credits it.

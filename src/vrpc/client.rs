@@ -69,10 +69,11 @@ impl VrpcClient {
             .await
     }
 
-    /// Fetch a membership proof that `nullifier` IS in the window
+    /// Fetch an inclusion proof that `nullifier`'s sigil was accepted
     /// (`GET /inclusion/{hex}`). `Ok(None)` if the vRPC does not hold the
-    /// nullifier (HTTP 404) — never spent, or expired from the window. The
-    /// response self-verifies via [`InclusionResponse::verify`].
+    /// nullifier (HTTP 404) — never spent, or beyond the retained blocks
+    /// (fall back to an archive). The response self-verifies via
+    /// [`InclusionResponse::verify`].
     pub async fn inclusion(
         &self,
         nullifier: &Digest,
@@ -175,7 +176,7 @@ mod tests {
                 .unwrap()
         );
 
-        // Inclusion: the spent nullifier proves membership; an unseen one 404s.
+        // Inclusion: the spent nullifier proves acceptance; an unseen one 404s.
         let included = client.inclusion(&sigil(1).nullifier()).await.unwrap();
         assert!(included.unwrap().verify(&validator, &sigil(1).nullifier()));
         assert!(

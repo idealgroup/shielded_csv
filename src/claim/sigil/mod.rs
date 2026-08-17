@@ -117,7 +117,7 @@ pub const SIGIL_BYTES: usize = 32 + 32 + 32 + 64;
 /// the same leaf for the same sigil, and a verifier recomputes it from the four
 /// components a server hands back with the proof paths (see
 /// [`InclusionProof::verify`] /
-/// [`ArchiveInclusionResponse`](crate::archive::ArchiveInclusionResponse)).
+/// [`InclusionResponse`](crate::vrpc::InclusionResponse)).
 ///
 /// Binding the account-state commitment and the signature — the spec's
 /// `H(sig, cm(σ))` — is what makes an inclusion proof say "*this transition*

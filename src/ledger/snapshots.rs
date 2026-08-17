@@ -183,7 +183,7 @@ fn rebuild_snapshot(
     let start_idx = (start_ordinal - deque_start) as usize;
     let mut snapshot = SmtAccumulator::new();
     for entry in blocks.iter().skip(start_idx).take(idx - start_idx + 1) {
-        snapshot.batch_append(entry.nullifiers.iter().copied());
+        snapshot.batch_append(entry.records.iter().map(|record| record.nullifier));
     }
     Some(snapshot)
 }
