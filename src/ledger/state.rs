@@ -1,6 +1,3 @@
-//! The accumulator state a ledger maintains, split along its one axis of
-//! variation.
-//!
 //! Every node shape keeps the same [`WindowState`] — the non-inclusion SMT
 //! over the last `B` nullifier-bearing blocks and the history MMR over their
 //! per-block leaves — so every shape signs an identical
