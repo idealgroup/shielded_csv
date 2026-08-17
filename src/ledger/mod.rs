@@ -1477,6 +1477,33 @@ mod tests {
         assert!(first.verify(&history_root, &fresh, 1));
     }
 
+    /// An anchor the tip window covers is served by the tip tile alone, even
+    /// when a grid ordinal sits between the anchor and the tip — no snapshot
+    /// is materialized for a range a live proof already covers.
+    #[test]
+    fn range_within_the_tip_window_is_a_single_tip_tile() {
+        // B = 3, ten blocks: ordinals 0..=9, grid {2, 5, 8}, tip 9.
+        let mut node: Ledger<Archival> = Ledger::new(LedgerConfig::with_retention(3, 8));
+        for i in 1..=10u128 {
+            node.ingest_block(i as u32, [block(&[i])]);
+        }
+        let fresh = sigil(99).nullifier();
+
+        // Anchor ordinal 7 (leaf count 8): inside the tip window [7, 9], with
+        // grid ordinal 8 in between.
+        let range = node.range_non_inclusion(&fresh, at(8), at(10)).unwrap();
+        assert_eq!(range.tiles.len(), 1);
+        assert_eq!(range.tiles[0].block.ordinal, 9);
+        assert!(range.verify(&node.root().digest(), &fresh, 3));
+
+        // One block deeper (anchor ordinal 6) the tip no longer covers: the
+        // grid tile appears again.
+        let range = node.range_non_inclusion(&fresh, at(7), at(10)).unwrap();
+        assert_eq!(range.tiles.len(), 2);
+        assert_eq!(range.tiles[0].block.ordinal, 8);
+        assert!(range.verify(&node.root().digest(), &fresh, 3));
+    }
+
     #[test]
     fn range_non_inclusion_fails_for_a_nullifier_spent_mid_range() {
         // sigil(3) lands in block 3, inside the [1, tip] range — the tile whose

@@ -293,8 +293,10 @@ pub(super) fn tile_at_ordinal(
 /// persisted grid snapshot and pruned beyond retention — the caller falls
 /// back to an archive).
 ///
-/// Tiles sit on a fixed grid — ordinals `≡ B-1 (mod B)`, i.e. exact-`B`
-/// partitions of history — plus one final tile at the tip. The verifier only
+/// A range the tip tile alone covers (anchor within `B` of the tip) is a
+/// single tip tile. Deeper tiles sit on a fixed grid — ordinals `≡ B-1
+/// (mod B)`, i.e. exact-`B` partitions of history — plus one final tile at
+/// the tip. The verifier only
 /// requires ≤ `B` spacing, which the grid satisfies for *any* anchor (every
 /// `B`-wide interval contains exactly one grid point), so anchoring tiles to
 /// the grid instead of the request's anchor makes every client's range address
@@ -314,12 +316,18 @@ pub(super) fn prove_range(
     let b = ctx.window_blocks as u64;
 
     let mut tiles = Vec::new();
-    // The smallest grid ordinal covering the anchor (≤ anchor + B - 1, so its
-    // window [o-B+1, o] contains the anchor), then advance by exactly `B`
-    // while still short of the tip; the final tile is the tip itself. When the
-    // first grid point already reaches past the tip the single tip tile covers
-    // the whole (sub-window-sized) range.
-    let mut o = anchor + (b - 1 - anchor % b);
+    // The tip tile covers [tip-B+1, tip]; when the anchor lies inside, it
+    // alone tiles the range — no snapshot materialized, no grid blocks
+    // touched. The common case: active accounts anchor within the window.
+    // Otherwise start at the smallest grid ordinal covering the anchor
+    // (≤ anchor + B - 1, so its window [o-B+1, o] contains the anchor), then
+    // advance by exactly `B` while short of the tip; the final tile is the
+    // tip itself.
+    let mut o = if anchor + b > tip {
+        tip
+    } else {
+        anchor + (b - 1 - anchor % b)
+    };
     loop {
         let target = o.min(tip);
         tiles.push(tile_at_ordinal(ctx, cache, nullifier, target)?);
