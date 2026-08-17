@@ -13,10 +13,11 @@
 //! There is ONE consensus window `B` ([`VrpcConfig::window_blocks`]) — every
 //! node expires nullifiers from the SMT after `B` nullifier-bearing blocks,
 //! so all nodes agree on the SMT root. What distinguishes a vRPC is
-//! *retention* `B'` ([`VrpcConfig::retention_blocks`]): it keeps the last
-//! `B'` per-block history leaves' worth of block data, enough to rebuild any
-//! of those historical windows — so it can tile a lifetime-uniqueness range
-//! reaching `B'` back, however long ago those windows themselves expired. See
+//! *retention* `B'` ([`VrpcConfig::retention_blocks`]): it keeps exactly the
+//! last `B'` nullifier-bearing blocks. A proof is servable while its
+//! ingredient blocks remain — sigil inclusion over the whole deque, and
+//! lifetime-uniqueness range tiles for every grid window still fully
+//! retained, however long ago those windows expired from the live SMT. See
 //! [`RangeNonInclusionResponse`].
 //!
 //! # Trust
@@ -116,12 +117,12 @@ impl<S: SigilStore> VrpcService<S> {
 
     /// The ledger config a standalone vRPC runs.
     pub fn ledger_config(config: VrpcConfig) -> LedgerConfig {
-        // To rebuild the window as of any of the last B' checkpoints, the
-        // deque must retain the B blocks *before* the oldest one too.
-        LedgerConfig::with_retention(
-            config.window_blocks,
-            config.retention_blocks + config.window_blocks,
-        )
+        // `retention_blocks` is the deque bound, taken literally: the vRPC
+        // keeps exactly the last B' nullifier-bearing blocks. A proof is
+        // servable while its ingredient blocks remain — inclusion reaches the
+        // whole deque; a range tile needs its full grid partition, so range
+        // reach is B' - B + 1 in the worst grid alignment.
+        LedgerConfig::with_retention(config.window_blocks, config.retention_blocks)
     }
 
     /// The resume cursor (last ingested DA block), or `None` if it has ingested
@@ -667,11 +668,10 @@ mod tests {
                 .verify(&validator, &sigil(1).nullifier())
         );
 
-        // Past the retained blocks (B' + B = 6) the record is gone: the
-        // caller falls back to an archive.
-        for i in 4..=7u128 {
-            vrpc.ingest_block(i as u32, [bundle(&[sigil(i)])]);
-        }
+        // Past retention B' = 4 the record is gone: the caller falls back
+        // to an archive.
+        vrpc.ingest_block(4, [bundle(&[sigil(4)])]);
+        vrpc.ingest_block(5, [bundle(&[sigil(5)])]);
         assert!(vrpc.inclusion(sigil(1).nullifier()).is_none());
     }
 
@@ -717,11 +717,10 @@ mod tests {
                 .verify(&validator, &nullifier)
         );
 
-        // Past the retained blocks (B' + B = 6) the vRPC's reach ends; the
-        // SAME service still proves the full history through its sigil log.
-        for i in 4..=7u128 {
-            vrpc.ingest_block(i as u32, [bundle(&[sigil(i)])]);
-        }
+        // Past retention B' = 4 the vRPC's reach ends; the SAME service
+        // still proves the full history through its sigil log.
+        vrpc.ingest_block(4, [bundle(&[sigil(4)])]);
+        vrpc.ingest_block(5, [bundle(&[sigil(5)])]);
         assert!(vrpc.inclusion(nullifier).is_none());
         assert!(
             ArchiveApi::inclusion(&vrpc, nullifier)

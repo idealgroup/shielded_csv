@@ -336,9 +336,9 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     assert!(vrpc.non_inclusion(nullifier).verify(&vpub, &nullifier));
     assert!(vrpc.inclusion(nullifier).unwrap().verify(&vpub, &nullifier));
 
-    // Push the spend past the vRPC's retained blocks (B' + B): only now does
-    // its inclusion reach end, and the archive is the fallback.
-    for _ in 0..5 {
+    // Push the spend past the vRPC's retention B': only now does its
+    // inclusion reach end, and the archive is the fallback.
+    for _ in 0..2 {
         let mut w = Wallet::generate(&mut rng);
         w.mint(Value(2)).unwrap();
         let (_c, t) = w
