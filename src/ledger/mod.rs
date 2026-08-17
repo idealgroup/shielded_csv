@@ -1504,6 +1504,23 @@ mod tests {
         assert!(range.verify(&node.root().digest(), &fresh, 3));
     }
 
+    /// The anchor is the range's start; the first tile is the grid snapshot
+    /// covering it. B = 3, ten blocks, anchor ordinal 3: the tile sequence is
+    /// grid ordinals 5, 8, then the tip — the first tile's window [3, 5]
+    /// contains the anchor, and consecutive tiles sit exactly B apart.
+    #[test]
+    fn range_tiles_start_at_the_grid_ordinal_covering_the_anchor() {
+        let mut node: Ledger<Archival> = Ledger::new(LedgerConfig::with_retention(3, 100));
+        for i in 1..=10u128 {
+            node.ingest_block(i as u32, [block(&[i])]);
+        }
+        let fresh = sigil(99).nullifier();
+        let range = node.range_non_inclusion(&fresh, at(4), at(10)).unwrap();
+        let ordinals: Vec<u64> = range.tiles.iter().map(|t| t.block.ordinal).collect();
+        assert_eq!(ordinals, vec![5, 8, 9]);
+        assert!(range.verify(&node.root().digest(), &fresh, 3));
+    }
+
     #[test]
     fn range_non_inclusion_fails_for_a_nullifier_spent_mid_range() {
         // sigil(3) lands in block 3, inside the [1, tip] range — the tile whose
