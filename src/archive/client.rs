@@ -3,15 +3,13 @@
 //! A thin wrapper over the shared [`HttpClient`](crate::rpc::HttpClient): the
 //! archive is untrusted, so responses are self-verifying — the inclusion proof
 //! verifies against a validator-signed root, and the caller pins the
-//! validator's public key — see [`ArchiveInclusionResponse::verify`].
+//! validator's public key — see [`InclusionResponse::verify`].
 
-use crate::archive::ArchiveInclusionResponse;
 use crate::hash::Digest;
 use crate::ledger::{HistoryPoint, SignedRoot};
 use crate::rpc::{ClientError, HttpClient};
-use crate::vrpc::{
-    HistoricalNonInclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse,
-};
+use crate::vrpc::InclusionResponse;
+use crate::vrpc::{RangeNonInclusionResponse, RootConsistencyResponse};
 
 /// A thin HTTP client for an archive endpoint.
 #[derive(Debug, Clone)]
@@ -36,35 +34,16 @@ impl ArchiveClient {
     /// Fetch a full-history inclusion proof for `nullifier`
     /// (`GET /inclusion/{hex}`). `Ok(None)` if the nullifier was never
     /// accepted (HTTP 404). The response self-verifies via
-    /// [`ArchiveInclusionResponse::verify`].
+    /// [`InclusionResponse::verify`].
     pub async fn inclusion(
         &self,
         nullifier: &Digest,
-    ) -> Result<Option<ArchiveInclusionResponse>, ClientError> {
+    ) -> Result<Option<InclusionResponse>, ClientError> {
         self.http
             .get_optional(&format!("inclusion/{}", hex::encode(nullifier)))
             .await
     }
 
-    /// Fetch a historical non-inclusion proof over any past block
-    /// (`GET /non-inclusion/{hex}/{height}`). `Ok(None)` if that height bears
-    /// no nullifiers (HTTP 404).
-    pub async fn historical_non_inclusion(
-        &self,
-        nullifier: &Digest,
-        height: u32,
-    ) -> Result<Option<HistoricalNonInclusionResponse>, ClientError> {
-        self.http
-            .get_optional(&format!(
-                "non-inclusion/{}/{height}",
-                hex::encode(nullifier)
-            ))
-            .await
-    }
-
-    /// Fetch a range non-inclusion proof over any gap
-    /// (`GET /non-inclusion-range/{hex}/{from}/{to}`). Because the archive
-    /// retains everything, this covers a client dormant longer than a vRPC's
     /// retention `B'`. `Ok(None)` if the range is empty/out of range (HTTP 404).
     pub async fn range_non_inclusion(
         &self,

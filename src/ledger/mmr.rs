@@ -1,4 +1,4 @@
-//! MMR-backed inclusion accumulator.
+//! MMR-backed inclusion accumulator — the backing of the ledger's history MMR.
 //!
 //! Wraps [`ckb_merkle_mountain_range`] with SHA-256 as the node merge, and
 //! implements [`Accumulator`] + [`InclusionAccumulator`]. The MMR is
@@ -10,8 +10,9 @@
 //! (length-prefixed absorption) while internal nodes use the arity-2
 //! `hash_pair`.
 //!
-//! The store is in-memory; demo grade. Storage errors are impossible with
-//! [`MemStore`], so the infallible trait surface is honest here.
+//! The store is in-memory by default; [`MmrAccumulator::open`] backs it with
+//! flat files instead, which is how an archival node keeps the full history
+//! off RAM.
 
 use std::io;
 use std::path::Path;
@@ -323,7 +324,7 @@ impl MmrAccumulator {
     /// Like [`InclusionAccumulator::verify_inclusion`], but additionally binds
     /// the proof to a specific `leaf_index`: the item must sit at exactly that
     /// insertion-order position, not merely somewhere in the tree. Used where
-    /// the position itself carries meaning — an SMT-history ordinal a
+    /// the position itself carries meaning — a history ordinal a
     /// [`RangeNonInclusion`](super::RangeNonInclusion)'s coverage math depends
     /// on — so an untrusted server cannot pass off a proof for a leaf at a
     /// different position.
@@ -345,6 +346,24 @@ impl MmrAccumulator {
             && <Self as InclusionAccumulator>::verify_inclusion(root, item, proof)
     }
 
+    /// Like [`Self::verify_inclusion_at`], additionally requiring `leaf_index`
+    /// to be the **newest** leaf of the MMR `root` commits to: the proof's size
+    /// must be exactly the size an MMR has right after that leaf. The size is
+    /// trustworthy because verification bags peaks per the claimed size — a
+    /// wrong size reconstructs a different peak structure, so matching `root`
+    /// would take a hash collision. A proof for an older leaf carries the
+    /// current (larger) size and fails here.
+    pub fn verify_tip_inclusion(
+        root: &Digest,
+        item: &Digest,
+        leaf_index: u64,
+        proof: &MmrInclusionProof,
+    ) -> bool {
+        leaf_index < u64::MAX / 2
+            && proof.mmr_size == leaf_index_to_mmr_size(leaf_index)
+            && Self::verify_inclusion_at(root, item, leaf_index, proof)
+    }
+
     /// Verify a [`MmrConsistencyProof`]: that `new_root` (the current,
     /// trusted root) extends `prev_root` by an append-only sequence.
     pub fn verify_consistency(
@@ -362,98 +381,12 @@ impl MmrAccumulator {
     }
 }
 
-/// The inclusion MMR reduced to its **peaks**: the O(log n) state sufficient
-/// to keep appending and to produce the same root as a full
-/// [`MmrAccumulator`].
-///
-/// Append is the binary-counter carry: a new leaf is a height-0 peak, and
-/// equal-height neighbours merge until heights are strictly decreasing.
-/// Bagging folds the peaks right to left with the merged peak as the left
-/// operand, matching the wrapped library (asserted leaf-for-leaf in tests).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeakMmr {
-    /// Peak digests, leftmost (highest) first, strictly decreasing height.
-    /// The heights themselves are implicit in `leaf_count`'s binary digits.
-    peaks: Vec<Digest>,
-    leaf_count: u64,
-}
-
-impl PeakMmr {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Number of leaves appended so far.
-    pub fn leaf_count(&self) -> u64 {
-        self.leaf_count
-    }
-
-    /// Append one item (the leaf node is `hash_bytes(item)`, as in
-    /// [`MmrAccumulator`]'s `append`).
-    pub fn append(&mut self, item: Digest) {
-        let mut node = hash_bytes(&item);
-        // One merge per trailing 1-bit of the leaf count: each is an existing
-        // peak of the same height as the subtree grown so far.
-        let mut count = self.leaf_count;
-        while count & 1 == 1 {
-            let left = self.peaks.pop().expect("a trailing 1-bit implies a peak");
-            node = hash_pair(&left, &node);
-            count >>= 1;
-        }
-        self.peaks.push(node);
-        self.leaf_count += 1;
-    }
-
-    pub fn batch_append<I: IntoIterator<Item = Digest>>(&mut self, items: I) {
-        for item in items {
-            self.append(item);
-        }
-    }
-
-    /// The bagged root; [`ZERO_DIGEST`] when empty. Equals
-    /// [`MmrAccumulator::get_root`] over the same appends.
-    pub fn get_root(&self) -> Digest {
-        let mut peaks = self.peaks.iter().rev();
-        let Some(&rightmost) = peaks.next() else {
-            return ZERO_DIGEST;
-        };
-        peaks.fold(rightmost, |bagged, left| hash_pair(&bagged, left))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn item(i: u8) -> Digest {
         hash_bytes(&[i])
-    }
-
-    #[test]
-    fn peaks_only_mmr_matches_the_full_mmr_root_at_every_size() {
-        let mut full = MmrAccumulator::new();
-        let mut peaks = PeakMmr::new();
-        assert_eq!(peaks.get_root(), full.get_root());
-        // Every size up to a few complete-tree boundaries (128 = 2^7), so
-        // single-peak, two-peak, and maximal-peak-count shapes are all hit.
-        for i in 0..=130u8 {
-            full.append(item(i));
-            peaks.append(item(i));
-            assert_eq!(peaks.leaf_count(), full.leaf_count());
-            assert_eq!(
-                peaks.get_root(),
-                full.get_root(),
-                "roots diverged at {} leaves",
-                i as u64 + 1
-            );
-        }
-
-        // The peaks state survives a serde round-trip (the sidecar path).
-        let bytes = bincode::serde::encode_to_vec(&peaks, bincode::config::standard()).unwrap();
-        let (reloaded, _): (PeakMmr, _) =
-            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
-        assert_eq!(reloaded, peaks);
-        assert_eq!(reloaded.get_root(), full.get_root());
     }
 
     #[test]
@@ -585,6 +518,51 @@ mod tests {
             &item(2),
             u64::MAX,
             &proof
+        ));
+    }
+
+    #[test]
+    fn verify_tip_inclusion_accepts_only_the_newest_leaf() {
+        let mut acc = MmrAccumulator::new();
+        acc.batch_append((0..7).map(item));
+        let root = acc.get_root();
+
+        // The newest leaf (index 6) passes the tip check…
+        let tip = acc.get_inclusion_proof(&6).unwrap();
+        assert!(MmrAccumulator::verify_tip_inclusion(
+            &root,
+            &item(6),
+            6,
+            &tip
+        ));
+        // …an older leaf verifies at its index but is not the tip…
+        let old = acc.get_inclusion_proof(&2).unwrap();
+        assert!(MmrAccumulator::verify_inclusion_at(
+            &root,
+            &item(2),
+            2,
+            &old
+        ));
+        assert!(!MmrAccumulator::verify_tip_inclusion(
+            &root,
+            &item(2),
+            2,
+            &old
+        ));
+        // …and after another append the old tip proof no longer verifies at
+        // all against the new root.
+        acc.append(item(7));
+        assert!(!MmrAccumulator::verify_tip_inclusion(
+            &acc.get_root(),
+            &item(6),
+            6,
+            &tip
+        ));
+        assert!(!MmrAccumulator::verify_tip_inclusion(
+            &root,
+            &item(6),
+            u64::MAX,
+            &tip
         ));
     }
 

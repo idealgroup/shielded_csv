@@ -4,12 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     claim::Claim,
     hash::{Digest, hash_bytes, hash_pair},
-    ledger::{
-        BlockHeight, StateRoot,
-        accumulator::{InclusionAccumulator, NonInclusionAccumulator},
-        mmr::{MmrAccumulator, MmrInclusionProof},
-        smt::{SmtAccumulator, SmtNonInclusionProof, key_of},
-    },
+    ledger::{BlockCommitment, HistoricalNonInclusion, StateRoot, block_tree},
     resource::id::{ID, PrivateKey, PublicKey},
     state::ledger::Validator,
 };
@@ -83,8 +78,8 @@ impl Sigil {
         self.pubkey.to_bytes()
     }
 
-    /// This sigil's leaf in the ledger's inclusion (MMR) accumulator, as
-    /// submitted by `publisher` — see [`inclusion_leaf`].
+    /// This sigil's leaf in its block's sigil tree, as submitted by
+    /// `publisher` — see [`inclusion_leaf`].
     pub fn inclusion_leaf(&self, publisher: &PublicKey) -> Digest {
         inclusion_leaf(&self.nullifier(), &self.msg, &self.sig, publisher)
     }
@@ -111,7 +106,7 @@ impl Sigil {
 /// Bytes in a sigil's canonical form ([`Sigil::canonical_bytes`]).
 pub const SIGIL_BYTES: usize = 32 + 32 + 32 + 64;
 
-/// The inclusion-MMR leaf committing to a whole sigil *and its publisher* — the
+/// The block-tree leaf committing to a whole sigil *and its publisher* — the
 /// spec's `(sigil, publisher)` tuple:
 ///
 /// ```text
@@ -120,9 +115,9 @@ pub const SIGIL_BYTES: usize = 32 + 32 + 32 + 64;
 ///
 /// **This preimage and its ordering are consensus format**: every node computes
 /// the same leaf for the same sigil, and a verifier recomputes it from the four
-/// components a server hands back with the Merkle path (see
+/// components a server hands back with the proof paths (see
 /// [`InclusionProof::verify`] /
-/// [`ArchiveInclusionResponse`](crate::archive::ArchiveInclusionResponse)).
+/// [`InclusionResponse`](crate::vrpc::InclusionResponse)).
 ///
 /// Binding the account-state commitment and the signature — the spec's
 /// `H(sig, cm(σ))` — is what makes an inclusion proof say "*this transition*
@@ -141,7 +136,7 @@ pub const SIGIL_BYTES: usize = 32 + 32 + 32 + 64;
 /// All four components are fixed-width, so concatenating them is already
 /// unambiguous — nesting would buy nothing and cost extra compressions.
 /// [`hash_bytes`] additionally tags and length-prefixes the preimage, so a leaf
-/// can never collide with an MMR internal node (see [`crate::hash`]).
+/// can never collide with a tree's internal node (see [`crate::hash`]).
 pub fn inclusion_leaf(
     nullifier: &Digest,
     commitment: &AccountStateCommitment,
@@ -244,11 +239,13 @@ pub fn decode_bundle(bytes: &[u8]) -> Option<Bundle> {
     crate::wire::decode_exact(bytes)
 }
 
-/// Inclusion of a whole sigil in the ledger's inclusion (MMR) accumulator,
-/// against a committed [`StateRoot`]. The three components are the leaf's
-/// preimage ([`inclusion_leaf`]), so tampering with the account-state
-/// commitment or the signature — even leaving the nullifier and the Merkle path
-/// untouched — makes [`Self::verify`] fail.
+/// Inclusion of a whole sigil in ledger history, against a committed
+/// [`StateRoot`]: the record fields are the block-tree leaf's preimage
+/// ([`inclusion_leaf`]), `block_proof` places that leaf in its block's sigil
+/// tree, and `block` authenticates the tree's root at the block's history
+/// ordinal — so the proof attests *which transition* landed, *who submitted
+/// it*, and *in which block*. Tampering with any component — even leaving the
+/// nullifier and the paths untouched — makes [`Self::verify`] fail.
 #[derive(Debug, Clone)]
 pub struct InclusionProof {
     pub nullifier: Digest,
@@ -258,7 +255,10 @@ pub struct InclusionProof {
     pub signature: Signature,
     /// The publisher whose signed bundle carried it onto the DA layer.
     pub publisher: PublicKey,
-    pub proof: MmrInclusionProof,
+    /// Path from the record's leaf to `block.sigil_root`.
+    pub block_proof: block_tree::BlockTreeProof,
+    /// The accepting block, authenticated against `root`.
+    pub block: BlockCommitment,
     pub root: StateRoot,
 }
 
@@ -270,9 +270,8 @@ impl InclusionProof {
             &self.signature,
             &self.publisher,
         );
-        self.root
-            .inclusion
-            .is_some_and(|root| MmrAccumulator::verify_inclusion(&root, &leaf, &self.proof))
+        block_tree::verify(&self.block.sigil_root, &leaf, &self.block_proof)
+            && self.block.verify(&self.root.digest())
     }
 }
 
@@ -282,35 +281,13 @@ impl Claim for Sigil {
     // the wrong fit — part of the deliberately kept trait seam, revisit there.
     type State = Validator;
 
-    type UniquenessProof = NonInclusionProof;
+    type UniquenessProof = HistoricalNonInclusion;
     type UniquenessProofAux = PublicKey;
 
     type ValidityProof = Signature;
     type SerialNumber = PublicKey;
 
     type InclusionProof = InclusionProof;
-}
-
-/// Non-inclusion of a sigil's nullifier in the ledger's non-inclusion (SMT)
-/// accumulator over the window of blocks `(t0, t1]`, against a committed
-/// [`StateRoot`].
-#[derive(Debug, Clone)]
-pub struct NonInclusionProof {
-    pub t0: BlockHeight,
-    pub t1: BlockHeight,
-    // The nullifier IS the x-only pubkey — serialized to its 32 bytes, i.e.
-    // its `Digest` representation, which is what the accumulators key on.
-    pub nullifier: Digest,
-    pub proof: SmtNonInclusionProof,
-    pub root: StateRoot,
-}
-
-impl NonInclusionProof {
-    pub fn verify(&self) -> bool {
-        self.root.non_inclusion.is_some_and(|root| {
-            SmtAccumulator::verify_non_inclusion(&root, &key_of(&self.nullifier), &self.proof)
-        })
-    }
 }
 
 impl PrivateKey {

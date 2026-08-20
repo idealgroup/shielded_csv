@@ -10,14 +10,12 @@
 //! - `GET /root`                   — the validator-signed [`SignedRoot`](crate::ledger::SignedRoot) (bincode).
 //! - `GET /non-inclusion/{hex}`    — a [`NonInclusionResponse`](crate::vrpc::NonInclusionResponse) for a nullifier
 //!   given as 64 hex chars (bincode).
-//! - `GET /non-inclusion/{hex}/{height}` — a
-//!   [`HistoricalNonInclusionResponse`](crate::vrpc::HistoricalNonInclusionResponse) as of a past
-//!   nullifier-bearing block (bincode); 404 if unavailable.
 //! - `GET /non-inclusion-range/{hex}/{from}/{to}` — a
 //!   [`RangeNonInclusionResponse`](crate::vrpc::RangeNonInclusionResponse) tiling
-//!   the SMT-history leaf range `[from, to]` (bincode); 404 if pruned.
+//!   the history leaf range `[from, to]` (bincode); 404 if pruned.
 //! - `GET /inclusion/{hex}`        — an [`InclusionResponse`](crate::vrpc::InclusionResponse) proving the
-//!   nullifier IS in the window (bincode); 404 if it is not.
+//!   nullifier's sigil was accepted, within the retained blocks (bincode);
+//!   404 past them (fall back to an archive).
 
 use std::sync::Arc;
 
@@ -31,7 +29,7 @@ use axum::{
 use serde::Serialize;
 use tokio::sync::Mutex;
 
-use crate::ledger::{HistoryPoint, Ledger, LedgerState, WindowQueries};
+use crate::ledger::{HistoryPoint, SigilStore};
 use crate::rpc::server::{OCTET_STREAM, parse_nullifier};
 use crate::vrpc::VrpcService;
 
@@ -49,18 +47,13 @@ struct StatusResponse {
 /// shape (pruned `Vrpc` or `FullVrpc`).
 pub fn router<S>(vrpc: Arc<Mutex<VrpcService<S>>>) -> Router
 where
-    S: LedgerState + Send + 'static,
-    Ledger<S>: WindowQueries,
+    S: SigilStore + Send + 'static,
 {
     Router::new()
         .route("/health", get(health))
         .route("/status", get(status::<S>))
         .route("/root", get(root::<S>))
         .route("/non-inclusion/{nullifier}", get(non_inclusion::<S>))
-        .route(
-            "/non-inclusion/{nullifier}/{height}",
-            get(historical_non_inclusion::<S>),
-        )
         .route(
             "/non-inclusion-range/{nullifier}/{from}/{to}",
             get(range_non_inclusion::<S>),
@@ -73,8 +66,7 @@ where
 /// Bind `addr` and serve the vRPC API until the process exits.
 pub async fn serve<S>(vrpc: Arc<Mutex<VrpcService<S>>>, addr: &str) -> std::io::Result<()>
 where
-    S: LedgerState + Send + 'static,
-    Ledger<S>: WindowQueries,
+    S: SigilStore + Send + 'static,
 {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, router(vrpc)).await
@@ -86,8 +78,7 @@ async fn health() -> &'static str {
 
 async fn status<S>(State(vrpc): State<Arc<Mutex<VrpcService<S>>>>) -> impl IntoResponse
 where
-    S: LedgerState + Send + 'static,
-    Ledger<S>: WindowQueries,
+    S: SigilStore + Send + 'static,
 {
     let vrpc = vrpc.lock().await;
     Json(StatusResponse {
@@ -99,8 +90,7 @@ where
 
 async fn root<S>(State(vrpc): State<Arc<Mutex<VrpcService<S>>>>) -> impl IntoResponse
 where
-    S: LedgerState + Send + 'static,
-    Ledger<S>: WindowQueries,
+    S: SigilStore + Send + 'static,
 {
     let signed = vrpc.lock().await.signed_root();
     ([OCTET_STREAM], crate::wire::encode(&signed))
@@ -111,8 +101,7 @@ async fn non_inclusion<S>(
     Path(nullifier): Path<String>,
 ) -> impl IntoResponse
 where
-    S: LedgerState + Send + 'static,
-    Ledger<S>: WindowQueries,
+    S: SigilStore + Send + 'static,
 {
     let nullifier = match parse_nullifier(&nullifier) {
         Ok(nullifier) => nullifier,
@@ -122,39 +111,12 @@ where
     ([OCTET_STREAM], response.to_bytes()).into_response()
 }
 
-async fn historical_non_inclusion<S>(
-    State(vrpc): State<Arc<Mutex<VrpcService<S>>>>,
-    Path((nullifier, height)): Path<(String, u32)>,
-) -> impl IntoResponse
-where
-    S: LedgerState + Send + 'static,
-    Ledger<S>: WindowQueries,
-{
-    let nullifier = match parse_nullifier(&nullifier) {
-        Ok(nullifier) => nullifier,
-        Err(response) => return response,
-    };
-    match vrpc
-        .lock()
-        .await
-        .historical_non_inclusion(nullifier, height)
-    {
-        Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            "no nullifier-bearing block at that height within retention",
-        )
-            .into_response(),
-    }
-}
-
 async fn range_non_inclusion<S>(
     State(vrpc): State<Arc<Mutex<VrpcService<S>>>>,
     Path((nullifier, from, to)): Path<(String, u64, u64)>,
 ) -> impl IntoResponse
 where
-    S: LedgerState + Send + 'static,
-    Ledger<S>: WindowQueries,
+    S: SigilStore + Send + 'static,
 {
     let nullifier = match parse_nullifier(&nullifier) {
         Ok(nullifier) => nullifier,
@@ -179,8 +141,7 @@ async fn inclusion<S>(
     Path(nullifier): Path<String>,
 ) -> impl IntoResponse
 where
-    S: LedgerState + Send + 'static,
-    Ledger<S>: WindowQueries,
+    S: SigilStore + Send + 'static,
 {
     let nullifier = match parse_nullifier(&nullifier) {
         Ok(nullifier) => nullifier,
@@ -201,8 +162,7 @@ async fn consistency<S>(
     Path((from, to)): Path<(u64, u64)>,
 ) -> impl IntoResponse
 where
-    S: LedgerState + Send + 'static,
-    Ledger<S>: WindowQueries,
+    S: SigilStore + Send + 'static,
 {
     match vrpc.lock().await.root_consistency(from, to) {
         Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),

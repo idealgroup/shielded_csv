@@ -187,7 +187,10 @@ impl StateTransitionProof {
 
         let sigil_uniqueness_proof =
             validator.prove_claim_uniqueness(&sigil.pubkey, &old_sigil.pubkey);
-        assert!(sigil_uniqueness_proof.verify());
+        assert!(
+            sigil_uniqueness_proof
+                .verify_tip(&validator.ledger().root().digest(), &sigil.nullifier())
+        );
 
         (StateTransitionProof::Finalise, validator.ledger().root())
     }
@@ -357,7 +360,7 @@ mod tests {
         assert_ne!(base, s.commit(100));
 
         let mut s = alice.state().clone();
-        s.ledger_state.non_inclusion = Some(crate::hash::ZERO_DIGEST);
+        s.ledger_state = StateRoot([9u8; 32]);
         assert_ne!(base, s.commit(100));
 
         // The received/sent boundary is unambiguous: the same coin id lands in

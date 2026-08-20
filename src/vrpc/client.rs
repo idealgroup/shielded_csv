@@ -12,8 +12,7 @@ use crate::hash::Digest;
 use crate::ledger::{HistoryPoint, SignedRoot};
 use crate::rpc::HttpClient;
 use crate::vrpc::{
-    HistoricalNonInclusionResponse, InclusionResponse, NonInclusionResponse,
-    RangeNonInclusionResponse, RootConsistencyResponse,
+    InclusionResponse, NonInclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse,
 };
 
 pub use crate::rpc::ClientError;
@@ -50,23 +49,6 @@ impl VrpcClient {
             .await
     }
 
-    /// Fetch a historical non-inclusion proof: `nullifier` was absent from
-    /// the consensus window as of nullifier-bearing block `height`
-    /// (`GET /non-inclusion/{hex}/{height}`). `Ok(None)` if that height bears
-    /// no nullifiers or is beyond the vRPC's retention (HTTP 404).
-    pub async fn historical_non_inclusion(
-        &self,
-        nullifier: &Digest,
-        height: u32,
-    ) -> Result<Option<HistoricalNonInclusionResponse>, ClientError> {
-        self.http
-            .get_optional(&format!(
-                "non-inclusion/{}/{height}",
-                hex::encode(nullifier)
-            ))
-            .await
-    }
-
     /// Fetch a range non-inclusion proof: `nullifier` was absent across every
     /// nullifier-bearing block over the history range `[from, to]`
     /// (`GET /non-inclusion-range/{hex}/{from}/{to}`). `Ok(None)`
@@ -87,10 +69,11 @@ impl VrpcClient {
             .await
     }
 
-    /// Fetch a membership proof that `nullifier` IS in the window
+    /// Fetch an inclusion proof that `nullifier`'s sigil was accepted
     /// (`GET /inclusion/{hex}`). `Ok(None)` if the vRPC does not hold the
-    /// nullifier (HTTP 404) — never spent, or expired from the window. The
-    /// response self-verifies via [`InclusionResponse::verify`].
+    /// nullifier (HTTP 404) — never spent, or beyond the retained blocks
+    /// (fall back to an archive). The response self-verifies via
+    /// [`InclusionResponse::verify`].
     pub async fn inclusion(
         &self,
         nullifier: &Digest,
@@ -101,7 +84,7 @@ impl VrpcClient {
     }
 
     /// Fetch a root-consistency proof advancing the client's anchor from
-    /// `from_leaves` to `to_leaves` SMT-history leaves
+    /// `from_leaves` to `to_leaves` history leaves
     /// (`GET /consistency/{from}/{to}`). `Ok(None)` if the range is out of the
     /// vRPC's retention (HTTP 404) — the caller falls back to an archive.
     pub async fn root_consistency(
@@ -193,23 +176,7 @@ mod tests {
                 .unwrap()
         );
 
-        // Historical: block 1's window proves an unseen nullifier absent as
-        // of that block; a height with no nullifiers 404s.
-        let historical = client
-            .historical_non_inclusion(&sigil(2).nullifier(), 1)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(historical.verify(&validator, &sigil(2).nullifier(), 1));
-        assert!(
-            client
-                .historical_non_inclusion(&sigil(2).nullifier(), 42)
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        // Inclusion: the spent nullifier proves membership; an unseen one 404s.
+        // Inclusion: the spent nullifier proves acceptance; an unseen one 404s.
         let included = client.inclusion(&sigil(1).nullifier()).await.unwrap();
         assert!(included.unwrap().verify(&validator, &sigil(1).nullifier()));
         assert!(
@@ -286,7 +253,7 @@ mod tests {
         let mut rng: rand::rngs::StdRng = rand::make_rng();
         let mut wallet = Wallet::generate(&mut rng);
         wallet
-            .try_advance_anchor(root_at_1, leaves_at_1, None)
+            .try_advance_anchor(root_at_1, at(leaves_at_1), None)
             .unwrap();
 
         let base = spawn_router(server::router(Arc::new(Mutex::new(vrpc)))).await;
@@ -301,17 +268,16 @@ mod tests {
             .unwrap();
         assert!(consistency.verify_signature(&vpub));
         wallet
-            .try_advance_anchor(root_at_3, leaves_at_3, Some(&consistency.proof))
+            .try_advance_anchor(root_at_3, at(leaves_at_3), Some(&consistency.proof))
             .unwrap();
-        assert_eq!(wallet.anchor_history_leaves(), leaves_at_3);
+        assert_eq!(wallet.anchor().leaf_count(), leaves_at_3);
 
         // A forged target root the proof does not attest is refused.
-        let mut forged = root_at_3;
-        forged.smt_history = Some([9u8; 32]);
+        let forged = crate::ledger::StateRoot([9u8; 32]);
         assert!(
             wallet
                 .clone()
-                .try_advance_anchor(forged, leaves_at_3, Some(&consistency.proof))
+                .try_advance_anchor(forged, at(leaves_at_3), Some(&consistency.proof))
                 .is_err()
         );
     }

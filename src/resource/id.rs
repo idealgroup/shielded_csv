@@ -19,10 +19,10 @@ use serde::{Deserialize, Serialize};
 pub struct ID {
     pub randomness: IDSeed,
     /// The ledger accumulator the account was created against — `com(ledger)`
-    /// in the spec's `id`. The **inclusion MMR root**
-    /// ([`StateRoot::inclusion`](crate::ledger::StateRoot::inclusion)) at that
-    /// point: the peaks of the append-only MMR over every accepted sigil,
-    /// bagged into one digest, or
+    /// in the spec's `id`. The signed history-MMR root
+    /// ([`StateRoot::digest`](crate::ledger::StateRoot::digest)) at that
+    /// point — append-only, so the bound root stays provably an ancestor of
+    /// every later signed root — or
     /// [`ZERO_DIGEST`](crate::hash::ZERO_DIGEST) for a cold-created account.
     pub ledger_accumulator: Digest,
 }

@@ -89,12 +89,12 @@ impl AccountState {
     /// ([`IDSeed::address_blind`](crate::resource::id::IDSeed::address_blind)).
     pub fn commit(&self, blind: u128) -> AccountStateCommitment {
         let coins = self.received_coins.len() + self.sent_coins.len();
-        let mut preimage = Vec::with_capacity(32 + 32 + 8 + 16 + 66 + 2 * 4 + coins * 32);
+        let mut preimage = Vec::with_capacity(32 + 32 + 8 + 16 + 32 + 2 * 4 + coins * 32);
         preimage.extend_from_slice(&self.identity);
         preimage.extend_from_slice(&self.public_key.to_bytes());
         preimage.extend_from_slice(&self.balance.0.to_le_bytes());
         preimage.extend_from_slice(&blind.to_le_bytes());
-        preimage.extend_from_slice(&self.ledger_state.commitment_bytes());
+        preimage.extend_from_slice(&self.ledger_state.digest());
         for list in [&self.received_coins, &self.sent_coins] {
             preimage.extend_from_slice(&(list.len() as u32).to_le_bytes());
             for id in list.iter() {
