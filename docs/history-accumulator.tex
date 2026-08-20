@@ -1,0 +1,99 @@
+% The block-structured history accumulator: one MMR leaf per
+% nullifier-bearing block, each leaf committing that block's window SMT root
+% and per-block sigil tree. Compile: pdflatex history-accumulator.tex
+\documentclass[tikz,border=12pt]{standalone}
+\usepackage{amsmath}
+\usetikzlibrary{positioning,shapes.geometric,fit,calc}
+
+\begin{document}
+\begin{tikzpicture}[
+  font=\small,
+  node/.style={draw, rounded corners=2pt, minimum width=2.2cm, minimum height=0.7cm, fill=blue!8},
+  peak/.style={node, fill=blue!16},
+  root/.style={node, fill=blue!28, minimum width=3.2cm, thick},
+  leafbox/.style={node, fill=green!12, minimum width=3.4cm},
+  sub/.style={draw, isosceles triangle, shape border rotate=90, isosceles triangle stretches,
+              minimum width=1.5cm, minimum height=1.0cm, fill=orange!15},
+  sigil/.style={draw, rounded corners=1pt, minimum width=0.85cm, minimum height=0.55cm, fill=red!10},
+  merge/.style={draw, rounded corners=1pt, minimum width=0.85cm, minimum height=0.55cm, fill=red!20},
+  edge/.style={thick},
+  bag/.style={thick, dashed},
+  proof/.style={ultra thick, red!70!black},
+  lbl/.style={font=\scriptsize\itshape, text=black!60},
+]
+
+% ---------------- History MMR (3 nullifier-bearing blocks) ----------------
+\node[root] (root) at (4.6, 4.6) {\texttt{StateRoot} $=$ MMR root};
+
+\node[peak] (p0) at (2.0, 3.0) {$H(\ell_0 \,\Vert\, \ell_1)$};
+
+\node[leafbox] (l0) at (0.0, 1.2)  {$\ell_0 = H(h_0 \Vert s_0 \Vert t_0)$};
+\node[leafbox] (l1) at (4.0, 1.2)  {$\ell_1 = H(h_1 \Vert s_1 \Vert t_1)$};
+\node[leafbox] (l2) at (8.4, 1.2)  {$\ell_2 = H(h_2 \Vert s_2 \Vert t_2)$};
+
+\draw[edge] (p0) -- (l0);
+\draw[edge] (p0) -- (l1);
+\draw[bag]  (root) -- (p0)
+  node[midway, above left, lbl] {bag peaks};
+\draw[bag]  (root) -- (l2.north);
+
+\node[lbl, below=1pt of l0] {ordinal 0};
+\node[lbl, below=1pt of l1] {ordinal 1};
+\node[lbl, below=1pt of l2] {ordinal 2 (tip)};
+
+\node[lbl, anchor=west] at (10.6, 4.6)
+  {\parbox{4.6cm}{append-only: one leaf per\\nullifier-bearing block, so any\\older root is an ancestor of a\\newer one (consistency proof)}};
+
+% ---------------- Collapsed subtrees under ordinals 0 and 1 ----------------
+\node[sub] (sub0s) at (-0.9, -0.9) {};
+\node[sub] (sub0t) at ( 0.9, -0.9) {};
+\draw[edge] (l0.220) -- (sub0s.north);
+\draw[edge] (l0.320) -- (sub0t.north);
+\node[lbl] at (-0.9, -1.35) {SMT};
+\node[lbl] at ( 0.9, -1.35) {sigils};
+
+\node[sub] (sub1s) at (3.1, -0.9) {};
+\node[sub] (sub1t) at (4.9, -0.9) {};
+\draw[edge] (l1.220) -- (sub1s.north);
+\draw[edge] (l1.320) -- (sub1t.north);
+\node[lbl] at (3.1, -1.35) {SMT};
+\node[lbl] at (4.9, -1.35) {sigils};
+
+% ---------------- Ordinal 2, expanded ----------------
+% Left child: post-block window SMT root (non-inclusion surface).
+\node[sub, minimum width=2.1cm, minimum height=1.4cm] (smt2) at (6.8, -1.4) {};
+\node[font=\scriptsize, align=center] at (6.8, -1.45) {window\\SMT $s_2$};
+\draw[edge] (l2.215) -- (smt2.north)
+  node[midway, left=2pt, lbl] {$s_2$};
+\node[lbl, align=center] at (6.8, -2.35) {keys: the nullifiers themselves\\(32-B x-only pubkeys) of the last\\$B$ blocks --- non-inclusion};
+
+% Right child: the block's sigil tree (merkle-cbt), 3 accepted sigils.
+\node[merge] (t2) at (10.4, -1.0) {$t_2$};
+\draw[edge] (l2.325) -- (t2.north)
+  node[midway, right=2pt, lbl] {$t_2$};
+
+\node[merge] (m01) at (9.5, -2.2) {$m$};
+\node[sigil] (s2c) at (11.3, -2.2) {$g_2$};
+\node[sigil] (s0c) at (8.9, -3.4) {$g_0$};
+\node[sigil] (s1c) at (10.1, -3.4) {$g_1$};
+
+\draw[edge] (t2) -- (m01);
+\draw[edge] (t2) -- (s2c);
+\draw[edge] (m01) -- (s0c);
+\draw[edge] (m01) -- (s1c);
+
+\node[lbl, align=center] at (10.4, -4.0)
+  {$g_i = H(\text{nullifier} \Vert \mathrm{cm}(\sigma) \Vert \text{sig} \Vert \text{publisher})$};
+\node[lbl, align=center] at (10.4, -4.5) {per-block tree of (sigil, publisher) tuples (complete binary, \texttt{merkle-cbt})};
+
+% ---------------- Two-level inclusion proof path for g_1 ----------------
+\draw[proof, ->] (s1c.north) -- (m01.south east);
+\draw[proof, ->] (m01.north) -- (t2.south west);
+\draw[proof, ->] (t2.north) -- (l2.south east);
+\draw[proof, ->] (l2.north) -- (root.south east);
+
+\node[lbl, text=red!70!black, anchor=west, align=left] at (12.2, -0.4)
+  {\parbox{4.2cm}{two-level inclusion proof\\for sigil $g_1$: path to $t_2$,\\then $\ell_2$ at ordinal 2 in\\the MMR --- an authenticated\\block position}};
+
+\end{tikzpicture}
+\end{document}
