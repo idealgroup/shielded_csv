@@ -513,6 +513,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "glass-coins"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bincode",
+ "bitcoin",
+ "bitcoincore-rpc",
+ "ckb-merkle-mountain-range",
+ "clap",
+ "esplora-client",
+ "hex",
+ "merkle-cbt",
+ "rand 0.10.0",
+ "reqwest",
+ "secp256k1",
+ "serde",
+ "sparse-merkle-tree",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1328,29 +1351,6 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
-]
-
-[[package]]
-name = "shielded-csv"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "bincode",
- "bitcoin",
- "bitcoincore-rpc",
- "ckb-merkle-mountain-range",
- "clap",
- "esplora-client",
- "hex",
- "merkle-cbt",
- "rand 0.10.0",
- "reqwest",
- "secp256k1",
- "serde",
- "sparse-merkle-tree",
- "tokio",
- "toml",
 ]
 
 [[package]]

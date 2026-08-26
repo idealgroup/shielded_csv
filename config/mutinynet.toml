@@ -1,5 +1,5 @@
 # Mutinynet demo — run: node --config config/mutinynet.toml
-# (or copy to ./shielded_csv.toml and drop the flag), then drive it with the
+# (or copy to ./glass_coins.toml and drop the flag), then drive it with the
 # wallet using the same config.
 
 da = "mutinynet"

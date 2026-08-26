@@ -49,7 +49,7 @@ use super::annex::DaError;
 pub const MUTINYNET_ESPLORA_URL: &str = "https://mutinynet.com/api";
 
 /// Default name of the watch-only wallet maintained on RPC backends.
-pub const DEFAULT_WATCH_WALLET: &str = "shielded-csv-watch";
+pub const DEFAULT_WATCH_WALLET: &str = "glass-coins-watch";
 
 /// How far back to rescan when the publisher descriptor is first imported.
 /// A rescan is required to see funds the address received *before* the

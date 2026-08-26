@@ -1,6 +1,6 @@
 //! One config file for both binaries, `bitcoin.conf`-style.
 //!
-//! The `node` and `wallet` binaries read the *same* `shielded_csv.toml`:
+//! The `node` and `wallet` binaries read the *same* `glass_coins.toml`:
 //! shared settings (the DA backend, the consensus window, the funded key, the
 //! validator identity) live at the top level, per-role settings in
 //! `[publisher]` / `[vrpc]` / `[archive]` / `[wallet]` sections. The node
@@ -13,7 +13,7 @@
 //! `[vrpc] addr` once and both the daemon and the wallet agree on it.
 //!
 //! Precedence everywhere: CLI flag > config file > built-in default. When
-//! `--config` is not given, `shielded_csv.toml` in the current directory is
+//! `--config` is not given, `glass_coins.toml` in the current directory is
 //! used if present. Unknown keys are hard errors, so typos don't silently
 //! fall back to defaults.
 
@@ -24,7 +24,7 @@ use anyhow::Context;
 use serde::Deserialize;
 
 /// The file every binary looks for when `--config` is not given.
-pub const DEFAULT_FILE: &str = "shielded_csv.toml";
+pub const DEFAULT_FILE: &str = "glass_coins.toml";
 
 /// The shared config file: every field optional; missing sections are empty.
 #[derive(Debug, Default, Deserialize)]
@@ -231,7 +231,7 @@ mod tests {
     /// option makes this test fail instead of silently rotting in the example.
     #[test]
     fn the_example_config_covers_every_option_and_stays_valid() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/shielded_csv.example.toml");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/glass_coins.example.toml");
         let text = fs::read_to_string(path).unwrap();
 
         // As shipped: an offline demo with the built-in service defaults
@@ -334,7 +334,7 @@ mod tests {
     fn a_missing_file_is_an_empty_config() {
         let config = Config::load(Some(Path::new("/nonexistent/nope.toml")));
         assert!(config.is_err()); // explicit path must exist
-        // ...but no path at all (and no shielded_csv.toml in cwd) is fine —
+        // ...but no path at all (and no glass_coins.toml in cwd) is fine —
         // covered implicitly by Config::default() above.
     }
 }

@@ -4,9 +4,9 @@
 
 use std::time::Instant;
 
-use shielded_csv::hash::hash_bytes;
-use shielded_csv::ledger::accumulator::{Accumulator, NonInclusionAccumulator};
-use shielded_csv::ledger::smt::{SmtAccumulator, key_of};
+use glass_coins::hash::hash_bytes;
+use glass_coins::ledger::accumulator::{Accumulator, NonInclusionAccumulator};
+use glass_coins::ledger::smt::{SmtAccumulator, key_of};
 
 fn main() {
     // Raw hash throughput, the primitive everything else is built from.

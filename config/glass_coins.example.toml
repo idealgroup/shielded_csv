@@ -1,4 +1,4 @@
-# shielded_csv.toml — read by publisher, vrpc, archive, and wallet.
+# glass_coins.toml — read by publisher, vrpc, archive, and wallet.
 # CLI flags override these settings.
 
 # DA backend: memory | mutinynet
