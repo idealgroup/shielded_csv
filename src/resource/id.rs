@@ -161,7 +161,7 @@ impl IDSeed {
     ///
     /// # Digest → secp256k1 scalar
     ///
-    /// A SHA-256 digest is a uniform 256-bit string, while secp256k1's group
+    /// A Keccak digest is a uniform 256-bit string, while secp256k1's group
     /// order `n` is slightly below `2^256`, so a digest can land outside
     /// `[1, n)` — with probability about `2^-128`, but the mapping still has to
     /// be total. Re-randomising is not an option (the derivation must stay

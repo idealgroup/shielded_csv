@@ -74,7 +74,7 @@ pub struct AccountState {
 }
 
 impl AccountState {
-    /// Commitment to this account state, hidden by `blind`: a SHA-256 hash
+    /// Commitment to this account state, hidden by `blind`: a Keccak hash
     /// binding every committed field — the **identity**, the current
     /// (post-transition) public key, the balance, both coin lists, and the
     /// ledger anchor. This is the value a

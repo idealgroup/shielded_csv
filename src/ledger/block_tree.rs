@@ -17,12 +17,12 @@
 use merkle_cbt::{CBMT, MerkleProof, merkle_tree::Merge};
 use serde::{Deserialize, Serialize};
 
-use super::mmr::Sha256Merge;
+use super::mmr::KeccakMerge;
 use crate::hash::{Digest, hash_pair};
 
 /// The block tree merges nodes with the same tagged [`hash_pair`] as the
 /// history MMR, so one merge serves both accumulators.
-impl Merge for Sha256Merge {
+impl Merge for KeccakMerge {
     type Item = Digest;
 
     fn merge(left: &Digest, right: &Digest) -> Digest {
@@ -30,7 +30,7 @@ impl Merge for Sha256Merge {
     }
 }
 
-type BlockCbmt = CBMT<Digest, Sha256Merge>;
+type BlockCbmt = CBMT<Digest, KeccakMerge>;
 
 /// A Merkle path from one leaf to the block's sigil root.
 ///
@@ -84,7 +84,7 @@ pub fn verify(root: &Digest, leaf: &Digest, proof: &BlockTreeProof) -> bool {
     let Some(node) = proof.node_index() else {
         return false;
     };
-    MerkleProof::<Digest, Sha256Merge>::new(vec![node], proof.lemmas.clone()).verify(root, &[*leaf])
+    MerkleProof::<Digest, KeccakMerge>::new(vec![node], proof.lemmas.clone()).verify(root, &[*leaf])
 }
 
 #[cfg(test)]

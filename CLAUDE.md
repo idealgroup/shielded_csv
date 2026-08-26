@@ -18,8 +18,9 @@ signature buys is that every accepted sigil has a cryptographically attributable
 submitter, which is what the `(sigil, publisher)` leaf, fee attribution, and future
 preconfirmation accountability need. `BlockOutcome::publishers` reports the
 attribution per block; the sigil log records it per sigil. The DA format is
-versioned by the txid **marker prefix** (`marker = "5c02"` = bundle v2), so a v1
-scanner never sees v2 publications and vice versa.
+versioned by the txid **marker prefix** (`marker = "5c03"` = bundle v3, the
+Keccak-hashed protocol; "5c02" was the SHA-256-hashed v2), so scanners of
+different versions never see each other's publications.
 
 The payload inside a bundle is a **sigil**: an **account-state transition**
 (`src/claim/sigil/mod.rs`). It carries the **nullifier** of the state it spends —
@@ -230,7 +231,7 @@ right witnesses for a real circuit.
 
 ## What is real vs. stubbed
 
-The demo implements the block-structured accumulator, real SHA-256/SMT/MMR
+The demo implements the block-structured accumulator, real Keccak/SMT/MMR
 proofs, crash-consistent persistence, and the live annex DA path. **Stubbed:** the client-side PCD
 circuits (`TxProof` / `StateTransitionProof` are no-ops) — everything is modeled "as
 if the PCD would exist," so the data flows carry the right witnesses and only the
@@ -344,13 +345,21 @@ tracked together:
 
 ## Conventions
 
-- **Hashing is SHA-256 everywhere** — `src/hash.rs` (`hash_bytes` / `hash_pair`),
-  over `bitcoin::hashes`, so no hashing dependency beyond the one the DA layer
-  already pulls in. Every commitment, coin id, address, accumulator node, and
-  BIP340 signing message goes through those two functions, which are **domain
-  separated by a leading tag byte**: `hash_bytes` is `SHA256(0x00 ‖ len_le ‖ data)`
-  and `hash_pair` is `SHA256(0x01 ‖ l ‖ r)`, so a node merge can never collide with
-  a byte-string hash. Both layouts are consensus format.
+- **Hashing is MORPS Keccak everywhere** — `src/hash.rs` (`hash_bytes` /
+  `hash_pair`), a bit-exact port of the MORPS proof system's `morps-hash`
+  (https://github.com/idealgroup/MORPS): an overwrite-mode duplex sponge over
+  Keccak-f[1600] (rate 1088 bits, capacity 512), **no `pad10*1`** — collision
+  safety comes from domain tags and length framing instead. Every commitment,
+  coin id, address, accumulator node, and BIP340 signing message goes through
+  those two functions, which are **domain separated by a leading tag byte**
+  from the MORPS domain registry: `hash_bytes` is `H(0x10 ‖ len_le ‖ data)`
+  (morps `hash_leaf`) and `hash_pair` is `H(0x11 ‖ l ‖ r)` (morps
+  `hash_node`), so a node merge can never collide with a byte-string hash.
+  Both layouts are consensus format, pinned in tests against digests computed
+  by morps-hash itself; the bit-compatibility is what lets the MORPS GKR
+  prover prove these digests with no new domain entry. (BIP340 signatures
+  still hash with SHA-256 internally — that is part of the signature scheme,
+  not of these preimages.)
 - `cargo fmt` / `cargo clippy` clean before review.
 - e2e tests in `tests/` (e.g. `tests/wallet_vrpc_publisher.rs`).
 - **Comments describe what the code is and does, succinctly.** No "this is not

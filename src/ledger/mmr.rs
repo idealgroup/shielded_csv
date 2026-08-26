@@ -1,6 +1,6 @@
 //! MMR-backed inclusion accumulator — the backing of the ledger's history MMR.
 //!
-//! Wraps [`ckb_merkle_mountain_range`] with SHA-256 as the node merge, and
+//! Wraps [`ckb_merkle_mountain_range`] with the crate's Keccak `hash_pair` as the node merge, and
 //! implements [`Accumulator`] + [`InclusionAccumulator`]. The MMR is
 //! append-only over the *entire* history of valid items, so it deliberately
 //! does not implement `RemovableAccumulator` or `NonInclusionAccumulator`.
@@ -27,10 +27,10 @@ use super::accumulator::{Accumulator, InclusionAccumulator};
 use super::store::FileStore;
 use crate::hash::{Digest, ZERO_DIGEST, hash_bytes, hash_pair};
 
-/// SHA-256 arity-2 node merge for the MMR.
-pub struct Sha256Merge;
+/// Keccak arity-2 node merge for the MMR.
+pub struct KeccakMerge;
 
-impl Merge for Sha256Merge {
+impl Merge for KeccakMerge {
     type Item = Digest;
 
     fn merge(left: &Digest, right: &Digest) -> MmrResult<Digest> {
@@ -209,7 +209,7 @@ impl MmrAccumulator {
         self.mmr_size = nodes;
     }
 
-    fn mmr(&self) -> MMR<Digest, Sha256Merge, &NodeStore> {
+    fn mmr(&self) -> MMR<Digest, KeccakMerge, &NodeStore> {
         MMR::new(self.mmr_size, &self.store)
     }
 }
@@ -266,7 +266,7 @@ impl InclusionAccumulator for MmrAccumulator {
     }
 
     fn verify_inclusion(root: &Digest, item: &Digest, proof: &MmrInclusionProof) -> bool {
-        MerkleProof::<Digest, Sha256Merge>::new(proof.mmr_size, proof.items.clone())
+        MerkleProof::<Digest, KeccakMerge>::new(proof.mmr_size, proof.items.clone())
             .verify(*root, vec![(proof.pos, hash_bytes(item))])
             .unwrap_or(false)
     }
@@ -312,7 +312,7 @@ impl MmrAccumulator {
         // A view of the MMR at the historical `to_leaves` size: the store
         // holds every node, so a smaller size simply ignores later ones.
         let to_size = leaf_index_to_mmr_size(to_leaves - 1);
-        let view: MMR<Digest, Sha256Merge, &NodeStore> = MMR::new(to_size, &self.store);
+        let view: MMR<Digest, KeccakMerge, &NodeStore> = MMR::new(to_size, &self.store);
         let proof = view.gen_proof(positions).expect("valid positions");
         Some(MmrConsistencyProof {
             mmr_size: proof.mmr_size(),
@@ -375,7 +375,7 @@ impl MmrAccumulator {
         if new_root == prev_root {
             return proof.incremental.is_empty();
         }
-        MerkleProof::<Digest, Sha256Merge>::new(proof.mmr_size, proof.items.clone())
+        MerkleProof::<Digest, KeccakMerge>::new(proof.mmr_size, proof.items.clone())
             .verify_incremental(*new_root, *prev_root, proof.incremental.clone())
             .unwrap_or(false)
     }
