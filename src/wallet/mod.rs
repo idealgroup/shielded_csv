@@ -145,17 +145,24 @@ impl Wallet {
     /// later signed root by a consistency proof — the spec's *Update Global
     /// Accumulator* check — and every node shape signs it.
     ///
+    /// The account's `ledger_state` is anchored at `root` too — the spec's
+    /// Genesis constraint (set `ledgerState` to the bound accumulator). The
+    /// caller must therefore have verified `root` (e.g. checked the
+    /// validator's signature): from here every newer root has to prove itself
+    /// an append-only successor via [`Self::try_advance_anchor`], with no
+    /// trust-on-first-use window left open.
+    ///
     /// Any real root is sound; a stale one only lengthens the genesis range,
     /// and the empty root degrades to the cold binding ([`ZERO_DIGEST`],
-    /// [`HistoryPoint::GENESIS`]). Nothing here needs connectivity — the
-    /// caller resolves where `root` came from.
+    /// [`HistoryPoint::GENESIS`], unanchored). Nothing here needs
+    /// connectivity — the caller resolves where `root` came from.
     pub fn generate_at(rng: &mut StdRng, root: StateRoot, at: HistoryPoint) -> Self {
         // An empty accumulator carries no history to anchor in, so it degrades
         // to the cold binding whatever point the caller named.
-        let (id_accumulator, key_anchor) = if root.digest() == ZERO_DIGEST {
-            (ZERO_DIGEST, HistoryPoint::GENESIS)
+        let (id_accumulator, ledger_state, anchor) = if root.digest() == ZERO_DIGEST {
+            (ZERO_DIGEST, StateRoot::empty(), HistoryPoint::GENESIS)
         } else {
-            (root.digest(), at)
+            (root.digest(), root, at)
         };
         Self::build(Persisted {
             seed: rng.random(),
@@ -164,11 +171,11 @@ impl Wallet {
             balance: 0,
             received_coins: Vec::new(),
             sent_coins: Vec::new(),
-            ledger_state: StateRoot::empty(),
+            ledger_state,
             last_nullifier: None,
-            anchor: HistoryPoint::GENESIS,
+            anchor,
             id_accumulator,
-            key_anchor,
+            key_anchor: anchor,
             addresses_issued: 1,
         })
     }
@@ -862,6 +869,51 @@ mod tests {
 
         // Different accumulators mean different accounts.
         assert_ne!(cold.identity(), warm.identity());
+    }
+
+    /// A warm generate anchors the account's ledger state at the bound root
+    /// (the spec's Genesis constraint), so there is no trust-on-first-use
+    /// window: a newer root must prove itself an append-only successor.
+    #[test]
+    fn warm_generate_anchors_the_ledger_state_at_the_bound_root() {
+        use crate::ledger::{Archival, Ledger, LedgerConfig};
+        use crate::testing::{bundle, sigil};
+
+        let mut ledger = Ledger::<Archival>::new(LedgerConfig::new(4));
+        ledger.ingest_block(1, [bundle(&[sigil(1)])]);
+        let (root1, leaves1) = (ledger.root(), ledger.history_leaf_count());
+
+        let mut rng: StdRng = rand::make_rng();
+        let mut w = Wallet::generate_at(&mut rng, root1, at(leaves1));
+        assert!(w.is_anchored());
+        assert_eq!(w.anchor(), at(leaves1));
+        assert_eq!(w.state.ledger_state, root1);
+
+        // A root that does not prove itself a successor is refused outright —
+        // no trust-on-first-use for a warm wallet.
+        assert_eq!(
+            w.clone()
+                .try_advance_anchor(StateRoot([9u8; 32]), at(leaves1 + 1), None),
+            Err(WalletError::UnchainableRoot)
+        );
+
+        // The genuine successor with its consistency proof advances.
+        ledger.ingest_block(2, [bundle(&[sigil(2)])]);
+        let (root2, leaves2) = (ledger.root(), ledger.history_leaf_count());
+        let proof = ledger.history_consistency_proof(leaves1, leaves2).unwrap();
+        w.try_advance_anchor(root2, at(leaves2), Some(&proof))
+            .unwrap();
+        assert_eq!(w.anchor(), at(leaves2));
+
+        // A first spend's sigil is anchored to the bound root's lineage, not
+        // the empty root: the wallet had a real anchor from birth.
+        w.mint(Value(2)).unwrap();
+        let (_, tx) = w.send(wallet(2).address(), Value(1)).unwrap();
+        assert_eq!(tx.sigil.anchor, root2.digest());
+
+        // Cold generation stays unanchored: trust-on-first-use remains the
+        // only option when no root was known at creation.
+        assert!(!Wallet::generate(&mut rng).is_anchored());
     }
 
     /// Seed-only recovery: the blinds are derived, so the keyfile needs to
