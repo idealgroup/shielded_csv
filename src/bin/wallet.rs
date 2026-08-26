@@ -11,11 +11,15 @@
 //!   (with --vrpc/--validator, advances the anchor, checks the nullifier is
 //!    unspent over the window B, and proves it unspent over the whole lifetime
 //!    of the current key; --archive covers spans past the vRPC's retention)
+//! wallet coin-proof --coin <code>               # assemble the full coin proof
+//!   (after the sigil lands: coin + exclusion + publication proofs in one
+//!    string the recipient verifies offline)
 //! wallet receive --coin <code>                  # ingest a coin someone sent you
 //!   (the code names its payee; a coin addressed to another wallet is refused.
 //!    With --vrpc/--validator, verifies the sender's spend landed first;
 //!    --archive adds a full-history fallback once a spend has left the
-//!    vRPC's window B)
+//!    vRPC's window B. With --proof <proof> instead, verifies the sender's
+//!    coin proof locally — only --validator needed)
 //! wallet confirm                                # check the last payment landed
 //!   (via a verified inclusion proof for its nullifier)
 //! wallet balance
@@ -37,8 +41,9 @@ use glass_coins::config::Config;
 use glass_coins::hash::ZERO_DIGEST;
 use glass_coins::ledger::{HistoryPoint, StateRoot, WINDOW_BLOCKS};
 use glass_coins::resource::{id::Address, value::Value};
-use glass_coins::vrpc::client::VrpcClient;
-use glass_coins::wallet::{CoinCode, PublisherClient, Wallet};
+use glass_coins::transaction::TxProof;
+use glass_coins::vrpc::{InclusionResponse, client::VrpcClient};
+use glass_coins::wallet::{CoinCode, CoinProof, PublisherClient, Wallet};
 
 #[derive(Parser, Debug)]
 #[command(name = "wallet", about = "A CLI wallet for the Glass Coins protocol")]
@@ -119,6 +124,11 @@ enum Commands {
     /// `--validator` set, verifies the sender's transition landed on the
     /// ledger (an inclusion proof for their nullifier) before crediting.
     Receive {
+        /// A full coin proof printed by the sender's `coin-proof` — the coin
+        /// plus its exclusion and publication proofs, verified locally
+        /// against `--validator` with no service round-trip.
+        #[arg(long, conflicts_with_all = ["coin", "identifier", "recipient", "amount", "nullifier"])]
+        proof: Option<String>,
         /// The coin code printed by the sender's `send` — carries the
         /// identifier, recipient, amount, and nullifier in one string.
         #[arg(long)]
@@ -138,6 +148,15 @@ enum Commands {
         /// The sender's nullifier (64 hex chars); alternative to `--coin`.
         #[arg(long)]
         nullifier: Option<String>,
+    },
+    /// Assemble the full coin proof for a published payment: the coin code
+    /// plus the sender-side exclusion and publication proofs, as one handoff
+    /// string the recipient verifies offline (`receive --proof`). Requires
+    /// the payment's sigil to have landed (see `confirm`).
+    CoinProof {
+        /// The coin code printed by `send`.
+        #[arg(long)]
+        coin: String,
     },
     /// Check the wallet's last published payment landed on the ledger: a
     /// verified inclusion proof for its nullifier (vRPC window, falling back
@@ -187,6 +206,7 @@ fn main() -> anyhow::Result<()> {
             amount,
         )),
         Commands::Receive {
+            proof,
             coin,
             identifier,
             recipient,
@@ -196,12 +216,21 @@ fn main() -> anyhow::Result<()> {
             vrpc.as_deref(),
             validator.as_deref(),
             archive.as_deref(),
+            window,
             &keyfile,
+            proof.as_deref(),
             coin.as_deref(),
             identifier.as_deref(),
             recipient.as_deref(),
             amount,
             nullifier.as_deref(),
+        )),
+        Commands::CoinProof { coin } => tokio_block_on(coin_proof(
+            vrpc.as_deref(),
+            validator.as_deref(),
+            archive.as_deref(),
+            window,
+            &coin,
         )),
         Commands::Confirm => tokio_block_on(confirm(
             vrpc.as_deref(),
@@ -416,8 +445,82 @@ async fn send(
     println!("  nullifier: {}", hex::encode(tx.sigil.nullifier()));
     println!();
     let code = CoinCode::new(&coin, tx.sigil.nullifier());
-    println!("hand this coin code to the recipient (they run `receive --coin <code>`):");
+    println!("hand this coin code to the recipient (they run `receive --coin <code>`),");
+    println!("or, once the sigil lands, run `coin-proof --coin <code>` to assemble the full");
+    println!("proof the recipient can verify offline:");
     println!("  {code}");
+    Ok(())
+}
+
+/// Assemble the spec's coin proof for a published payment: the coin code, the
+/// stub finalisation proof, the exclusion of the sender's nullifier as of the
+/// block before its publication, and the publication proof itself. The
+/// exclusion tile is fetched *after* landing — the historical window
+/// immediately preceding the publication block is the same evidence a
+/// pre-publication fetch would have pinned, so nothing needs persisting
+/// between `send` and here.
+async fn coin_proof(
+    vrpc: Option<&str>,
+    validator: Option<&str>,
+    archive: Option<&str>,
+    window: u32,
+    coin: &str,
+) -> anyhow::Result<()> {
+    let (Some(vrpc), Some(validator)) = (vrpc, validator) else {
+        anyhow::bail!("--vrpc and --validator are required to assemble a coin proof");
+    };
+    let validator = parse_validator(validator)?;
+    let code: CoinCode = coin.parse().context("--coin")?;
+
+    let (publication, provenance) = verified_inclusion(vrpc, archive, &validator, &code.nullifier)
+        .await?
+        .context(
+            "the payment's sigil is not on the ledger yet (see `confirm`) — cannot assemble a \
+             coin proof",
+        )?;
+    println!("  publication: {provenance}");
+
+    let before = HistoryPoint::at_leaf_count(publication.block.ordinal);
+    let exclusion = if before > HistoryPoint::GENESIS {
+        let response = match VrpcClient::new(vrpc)
+            .range_non_inclusion(&code.nullifier, before, before)
+            .await?
+        {
+            Some(response) => response,
+            None => {
+                let archive = archive.context(
+                    "the vRPC has pruned the pre-publication window; configure --archive for the \
+                     full-history fallback",
+                )?;
+                ArchiveClient::new(archive)
+                    .range_non_inclusion(&code.nullifier, before, before)
+                    .await?
+                    .context("the archive could not serve the pre-publication window tile")?
+            }
+        };
+        println!(
+            "  exclusion:   unspent as of history ordinal {}",
+            before.leaf_count() - 1
+        );
+        Some(response)
+    } else {
+        println!("  exclusion:   none needed — the publication is the ledger's first block");
+        None
+    };
+
+    let proof = CoinProof {
+        code,
+        finalisation: TxProof,
+        exclusion,
+        publication,
+    };
+    anyhow::ensure!(
+        proof.verify(&validator, window),
+        "the assembled coin proof failed self-verification — not handing it out"
+    );
+    println!();
+    println!("hand this coin proof to the recipient (they run `receive --proof <proof>`):");
+    println!("  {proof}");
     Ok(())
 }
 
@@ -430,7 +533,9 @@ async fn receive(
     vrpc: Option<&str>,
     validator: Option<&str>,
     archive: Option<&str>,
+    window: u32,
     keyfile: &Path,
+    proof: Option<&str>,
     coin: Option<&str>,
     identifier: Option<&str>,
     recipient: Option<&str>,
@@ -438,6 +543,42 @@ async fn receive(
     nullifier: Option<&str>,
 ) -> anyhow::Result<()> {
     let mut wallet = load_wallet(keyfile)?;
+
+    // A full coin proof verifies locally against the pinned validator — the
+    // spec's payment flow, with no proof-service round-trip on the receiving
+    // side. The optional vRPC is used only to advance the wallet's anchor.
+    if let Some(proof) = proof {
+        let validator =
+            parse_validator(validator.context("--validator is required with --proof")?)?;
+        let proof: CoinProof = proof.parse().context("--proof")?;
+        anyhow::ensure!(
+            proof.verify(&validator, window),
+            "the coin proof failed verification against the pinned validator — not crediting"
+        );
+        println!(
+            "  verified: coin proof, offline (sender's spend at history ordinal {})",
+            proof.publication.block.ordinal
+        );
+        if let Some(vrpc) = vrpc {
+            // The coin's ledgerState — the root containing the sender's
+            // finalisation — is the natural root to advance to.
+            advance_anchor(
+                &mut wallet,
+                vrpc,
+                archive,
+                proof.ledger_state(),
+                proof.publication.history_leaves,
+            )
+            .await?;
+        }
+        let amount = proof.code.amount;
+        wallet
+            .receive(&proof.code.coin())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        write_keyfile(keyfile, &wallet.to_keyfile())?;
+        println!("received {amount}; balance is now {}", wallet.balance().0);
+        return Ok(());
+    }
 
     // The handoff arrives either as one coin code or as individual flags. The
     // recipient is part of it either way — it is the sender's statement of who
@@ -466,18 +607,24 @@ async fn receive(
     match (vrpc, validator) {
         (Some(vrpc), Some(validator)) => {
             let validator = parse_validator(validator)?;
-            let (root, leaves, provenance) =
-                verified_inclusion(vrpc, archive, &validator, &nullifier)
-                    .await?
-                    .context(
-                        "the sender's transaction is not on the ledger (not in the vRPC window, \
-                         nor the archive if one is configured) — not crediting",
-                    )?;
+            let (proof, provenance) = verified_inclusion(vrpc, archive, &validator, &nullifier)
+                .await?
+                .context(
+                    "the sender's transaction is not on the ledger (not in the vRPC window, \
+                     nor the archive if one is configured) — not crediting",
+                )?;
             println!("  verified: sender's nullifier is on the ledger ({provenance})");
             // Advance the account's trusted anchor to that root (the spec's
             // "update accumulator" relation), verifying the append-only chain —
             // the coin's inclusion was checked against this same root.
-            advance_anchor(&mut wallet, vrpc, archive, root, leaves).await?;
+            advance_anchor(
+                &mut wallet,
+                vrpc,
+                archive,
+                proof.signed_root.root,
+                proof.history_leaves,
+            )
+            .await?;
         }
         (Some(_), None) | (None, Some(_)) => {
             anyhow::bail!("--vrpc and --validator must be set together");
@@ -619,7 +766,7 @@ async fn check_lifetime_uniqueness(
 
 /// Look up a *verified* inclusion proof for `nullifier`: the vRPC's window
 /// first, then the archive's full history if one is configured. Returns the
-/// verified signed root plus a human-readable provenance line, or `None` if
+/// verified response plus a human-readable provenance line, or `None` if
 /// neither service holds the nullifier. Bails if either returns a proof that
 /// fails verification against the pinned validator.
 async fn verified_inclusion(
@@ -627,20 +774,17 @@ async fn verified_inclusion(
     archive: Option<&str>,
     validator: &XOnlyPublicKey,
     nullifier: &[u8; 32],
-) -> anyhow::Result<Option<(StateRoot, u64, String)>> {
+) -> anyhow::Result<Option<(InclusionResponse, String)>> {
     if let Some(proof) = VrpcClient::new(vrpc).inclusion(nullifier).await? {
         if !proof.verify(validator, nullifier) {
             anyhow::bail!("vRPC returned an invalid inclusion proof");
         }
-        return Ok(Some((
-            proof.signed_root.root,
-            proof.history_leaves,
-            format!(
-                "vRPC retained block {}, tip {}",
-                proof.block.height,
-                proof.tip_height.map_or("none".into(), |h| h.to_string()),
-            ),
-        )));
+        let provenance = format!(
+            "vRPC retained block {}, tip {}",
+            proof.block.height,
+            proof.tip_height.map_or("none".into(), |h| h.to_string()),
+        );
+        return Ok(Some((proof, provenance)));
     }
     let Some(archive) = archive else {
         return Ok(None);
@@ -651,14 +795,11 @@ async fn verified_inclusion(
     if !proof.verify(validator, nullifier) {
         anyhow::bail!("archive returned an invalid inclusion proof");
     }
-    Ok(Some((
-        proof.signed_root.root,
-        proof.history_leaves,
-        format!(
-            "archive full history, tip {}",
-            proof.tip_height.map_or("none".into(), |h| h.to_string()),
-        ),
-    )))
+    let provenance = format!(
+        "archive full history, tip {}",
+        proof.tip_height.map_or("none".into(), |h| h.to_string()),
+    );
+    Ok(Some((proof, provenance)))
 }
 
 async fn confirm(
@@ -677,7 +818,7 @@ async fn confirm(
     let validator = parse_validator(validator)?;
     println!("confirming nullifier {}", hex::encode(nullifier));
     match verified_inclusion(vrpc, archive, &validator, &nullifier).await? {
-        Some((_, _, provenance)) => {
+        Some((_, provenance)) => {
             println!("confirmed: the last payment is on the ledger ({provenance})");
             Ok(())
         }
