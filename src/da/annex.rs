@@ -756,47 +756,13 @@ mod tests {
         assert!(!txid_matches_marker(&txid, &[0xff]));
     }
 
-    /// End-to-end publish against Mutinynet (custom Bitcoin signet, ~30s blocks).
-    ///
-    /// `#[ignore]` because it needs network access and a funded address.
-    /// Mutinynet's hosted node accepts non-standard (annex-bearing)
-    /// transactions, so no extra node setup is required.
-    ///
-    /// To run:
-    /// 1. `cargo test publish_to_mutinynet -- --ignored --nocapture`
-    /// 2. Fund the printed publisher address from a Mutinynet faucet
-    ///    (≥800 sats is enough):
-    ///      - <https://faucet.mutinynet.com/>
-    ///      - <https://supertestnet.github.io/faucet_generator/>
-    /// 3. Wait ~30s for confirmation, then re-run.
-    ///    The publication txid (printed on success) is viewable at
-    ///    <https://mutinynet.com/tx/{txid}>.
-    ///
-    #[tokio::test]
-    #[ignore]
-    async fn publish_to_mutinynet() {
-        let da = shared_da();
-
-        println!("Publisher address: {}", da.address());
-        println!("Fund via https://faucet.mutinynet.com/ if InsufficientFunds below.");
-
-        let id = da
-            .publish(b"hello from glass_coins")
-            .await
-            .expect("publish (fund the address above if this is InsufficientFunds)");
-        println!(
-            "publication txid: {} (https://mutinynet.com/tx/{})",
-            id.0, id.0
-        );
-    }
-
     /// Full round-trip against Mutinynet: publish a payload, wait for it to be
     /// confirmed in a block, then scan that block back and check the payload
     /// matches. Exercises the real publish and pull-based scan paths together.
     ///
     /// `#[ignore]` — needs network access and a funded publisher address. If it
     /// fails with InsufficientFunds, fund the printed address from a faucet
-    /// (see `publish_to_mutinynet`) and re-run.
+    /// (<https://faucet.mutinynet.com/>) and re-run.
     ///
     /// Run with `cargo test publish_and_scan_mutinynet -- --ignored --nocapture`.
     /// Takes ~30-60s while it waits for the next block(s).

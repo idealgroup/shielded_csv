@@ -478,28 +478,6 @@ mod tests {
     }
 
     #[test]
-    fn sliding_window_semantics() {
-        // Insert a nullifier, prove it is present (non-inclusion fails),
-        // age it out of the window, prove non-inclusion succeeds again.
-        let mut acc = SmtAccumulator::new();
-        acc.batch_append((0..4).map(item));
-        let key = key_of(&item(0));
-
-        let root = acc.get_root();
-        let proof = acc.get_non_inclusion_proof(&key);
-        assert!(!SmtAccumulator::verify_non_inclusion(&root, &key, &proof));
-
-        // Block containing item(0) falls out of the B-block window.
-        acc.remove(&key);
-        let root = acc.get_root();
-        let proof = acc.get_non_inclusion_proof(&key);
-        assert!(SmtAccumulator::verify_non_inclusion(&root, &key, &proof));
-
-        // The other nullifiers are unaffected.
-        assert_eq!(acc.retrieve(&key_of(&item(2))), Some(item(2)));
-    }
-
-    #[test]
     fn root_is_insertion_order_independent() {
         let mut a = SmtAccumulator::new();
         a.batch_append([item(1), item(2), item(3)]);

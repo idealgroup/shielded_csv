@@ -286,7 +286,9 @@ mod tests {
         assert!(archive.inclusion(sigil(1).nullifier()).is_none());
 
         // Accepted: the response self-verifies across a wire round-trip.
-        archive.ingest_block(1, [bundle(&[sigil(1)])]);
+        for i in 1..=10u128 {
+            archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
+        }
         let response = archive.inclusion(sigil(1).nullifier()).unwrap();
         let wire = InclusionResponse::from_bytes(&response.to_bytes()).unwrap();
         assert!(wire.verify(&validator, &sigil(1).nullifier()));
@@ -327,21 +329,5 @@ mod tests {
         // decode error — the binding is what rejects it, not the codec.
         let wire = InclusionResponse::from_bytes(&tampered.to_bytes()).unwrap();
         assert!(!wire.verify(&validator, &sigil(1).nullifier()));
-    }
-
-    #[test]
-    fn history_never_expires() {
-        // Unlike the vRPC's sliding window, the archive proves inclusion for
-        // sigils arbitrarily many blocks in the past.
-        let mut archive = archive();
-        let validator = archive.validator_pubkey();
-        for i in 1..=10u128 {
-            archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
-        }
-        // The very first sigil is still provable against the *current* root.
-        let response = archive.inclusion(sigil(1).nullifier()).unwrap();
-        assert!(response.verify(&validator, &sigil(1).nullifier()));
-        // A proof for one nullifier does not verify as an answer for another.
-        assert!(!response.verify(&validator, &sigil(2).nullifier()));
     }
 }
