@@ -51,12 +51,15 @@ directory with no Bitcoin backend and no funded key. It needs `tmux`:
 ./scripts/demo.sh
 ```
 
-The wallets take strict turns, so one pane acts at a time, and they hand each
-other a receiving address and a coin proof through files — each pane waits on a
-real dependency rather than a timer. Alice cannot assemble the proof until the
-node has published her transition, which is what the bottom pane shows
-happening; Bob then verifies that proof against the signing key he already
-pinned, without asking any service for anything.
+It publishes a few unrelated payments first, so Alice pays into a ledger that
+already has history rather than an empty one — that is what gives her proof's
+exclusion half a range to cover and her spend a real uniqueness window. The
+wallets then take strict turns, so one pane acts at a time, handing each other
+a receiving address and a coin proof through files: each pane waits on a real
+dependency rather than a timer. Alice cannot assemble the proof until the node
+has published her transition, which is what the bottom pane shows happening;
+Bob then verifies it against the signing key he already pinned, without asking
+any service for anything.
 
 To drive it yourself, start a node and talk to it with two wallets:
 

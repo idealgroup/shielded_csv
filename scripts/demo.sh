@@ -109,7 +109,7 @@ sender_pane() {
   pass_turn 4
 
   await_turn 5
-  local addr out code proof i
+  local addr out code i
   addr=$(cat "$dir/bob.addr")
   type_cmd "alice send --to ${addr:0:12}… --amount 3"
   out=$(alice send --to "$addr" --amount 3)
@@ -123,13 +123,17 @@ sender_pane() {
   for i in $(seq 1 60); do alice confirm >/dev/null 2>&1 && break; sleep 0.5; done
   pause "$READ_OUTPUT"
   # The sender does the proving: the coin plus the exclusion and publication
-  # proofs, in one string the recipient checks without asking any service.
-  type_cmd "alice coin-proof --coin ${code:0:12}…"
-  proof=$(alice coin-proof --coin "$code")
-  echo "$proof"
+  # proofs, in one string the recipient checks without asking any service. It
+  # goes to a file — it is a couple of kilobytes of Merkle paths, and the file
+  # is the handoff — leaving only its header on screen.
+  type_cmd "alice coin-proof --coin ${code:0:12}… > coin.proof"
+  alice coin-proof --coin "$code" > "$dir/coin.proof"
+  echo
+  pause "$READ_LINE"
+  type_cmd "head -2 coin.proof"
+  head -2 "$dir/coin.proof"
   echo
   pause "$READ_OUTPUT"
-  echo "$proof" | tail -n1 | tr -d ' ' > "$dir/coin.proof"
   pass_turn 6
 
   await_turn 7
@@ -147,7 +151,7 @@ receiver_pane() {
   pass_turn 3
 
   await_turn 4
-  local addr proof
+  local addr
   type_cmd "bob address --new"
   addr=$(bob address --new)
   echo "$addr"
@@ -157,9 +161,9 @@ receiver_pane() {
   pass_turn 5
 
   await_turn 6
-  proof=$(cat "$dir/coin.proof")
-  type_cmd "bob receive --proof ${proof:0:12}…"
-  bob receive --proof "$proof"
+  # Unquoted on purpose: word splitting strips the line's leading indent.
+  type_cmd "bob receive --proof \$(tail -n1 coin.proof)"
+  bob receive --proof $(tail -n1 "$dir/coin.proof")
   echo
   pause "$READ_OUTPUT"
   pass_turn 7
@@ -174,6 +178,25 @@ node_pane() {
   exec ./target/release/node --config "$dir/glass_coins.toml"
 }
 
+# Publish a few unrelated payments before the demo starts, so Alice pays into a
+# ledger that already has history. Without this her sigil lands in block zero
+# and the coin proof's exclusion half has nothing to range over.
+warm_ledger() {
+  local dir=$1 blocks=$2 wallet addr i
+  wallet="./target/release/wallet --config $dir/glass_coins.toml \
+          --keyfile $dir/warmup.bin"
+  until $wallet status >/dev/null 2>&1; do sleep 0.2; done
+  $wallet init >/dev/null 2>&1
+  $wallet mint --amount 100 >/dev/null 2>&1
+  addr=$($wallet address --new)
+  for i in $(seq 1 "$blocks"); do
+    $wallet send --to "$addr" --amount 1 >/dev/null 2>&1
+    # One sigil per bundle, so each payment becomes its own block once the
+    # publisher flushes and the node scans it back in.
+    until $wallet confirm >/dev/null 2>&1; do sleep 0.2; done
+  done
+}
+
 # --- orchestration -----------------------------------------------------------
 
 write_config() {
@@ -186,7 +209,7 @@ validator = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 [publisher]
 enable = true
 addr = "127.0.0.1:8080"
-bundle = 4
+bundle = 1
 interval = 1
 
 [vrpc]
@@ -216,9 +239,9 @@ orchestrate() {
   tmux new-session -d -s "$SESSION" -x "$(tput cols)" -y "$(tput lines)" \
     "'$0' --pane sender '$dir'; touch '$dir/sender.done'; sleep 86400"
   local node_pane recv_pane
-  # A fixed ten rows: the node log is short and the sending wallet, which
-  # prints the coin proof, needs every row it can get.
-  node_pane=$(tmux split-window -t "$SESSION" -v -l 10 -P -F '#{pane_id}' \
+  # Fixed rather than proportional: the node log is a known length — start-up
+  # plus two lines per block — and the wallets should keep the rest.
+  node_pane=$(tmux split-window -t "$SESSION" -v -l 16 -P -F '#{pane_id}' \
     "'$0' --pane node '$dir'")
   recv_pane=$(tmux split-window -t "$SESSION".0 -h -l 50% -P -F '#{pane_id}' \
     "'$0' --pane receiver '$dir'; touch '$dir/receiver.done'; sleep 86400")
@@ -235,6 +258,7 @@ orchestrate() {
   # own rather than waiting on a keypress.
   (
     sleep 1
+    warm_ledger "$dir" 3
     pause "$(scaled 3)"
     echo 1 > "$dir/turn"
     waited=0

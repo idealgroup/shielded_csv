@@ -9,15 +9,14 @@
 # long enough to read; the run takes about 40 seconds, and the final Sleep is
 # sized to end on the finished state rather than on the closed session. The
 # size is chosen so that each wallet pane is wide enough for a 64-hex address
-# line and tall enough for the sender's coin proof, which wraps to about a
-# dozen rows.
+# line and tall enough to hold its whole transcript without scrolling.
 
 Output docs/demo.gif
 
 Set Shell bash
 Set FontSize 12
 Set Width 1520
-Set Height 944
+Set Height 912
 Set Padding 16
 Set Framerate 15
 Set TypingSpeed 45ms
@@ -34,4 +33,4 @@ Show
 
 Sleep 1s
 Type "./scripts/demo.sh" Enter
-Sleep 72s
+Sleep 80s
