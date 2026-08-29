@@ -6,7 +6,7 @@
 # (vhs: https://github.com/charmbracelet/vhs)
 #
 # DEMO_PACE=1 makes the script type its commands out and hold on each result
-# long enough to read; the run takes about 95 seconds, and the final Sleep is
+# long enough to read; the run takes about 90 seconds, and the final Sleep is
 # sized to end on the finished state rather than on the closed session. The
 # size is chosen so that each wallet pane is wide enough for a 64-hex address
 # line and tall enough to hold its whole transcript without scrolling.
@@ -33,4 +33,4 @@ Show
 
 Sleep 1s
 Type "./scripts/demo.sh" Enter
-Sleep 100s
+Sleep 92s

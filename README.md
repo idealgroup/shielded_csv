@@ -31,7 +31,7 @@ A **coin** is the value that moves. It never touches the chain: `send` emits one
 and it travels to the recipient off-chain. Once the sigil carrying the payment
 has landed, the sender assembles a **coin proof** — the coin together with the
 proofs that its state was unspent beforehand and that the transition was
-published — and hands that over. The recipient verifies it against the root
+published — and hands that file over. The recipient verifies it against the root
 signature it already trusts, so crediting a payment costs no round-trip to
 anyone.
 
@@ -66,31 +66,34 @@ To drive it yourself, start a node and talk to it with two wallets:
 ```sh
 cargo build --release
 
+# glass reads glass_coins.toml from the working directory, so put one there
+cp config/glass_coins.example.toml glass_coins.toml
+
 # which roles a node runs — payment intake, proof serving, archive — is
-# toggled per section in the config
-./target/release/glass node --config config/glass_coins.example.toml
+# toggled per section in that file
+./target/release/glass node
 ```
 
 ```sh
 # ...and in another terminal
-CFG="--config config/glass_coins.example.toml"
-ALICE="./target/release/glass wallet $CFG --keyfile .data/alice.bin"
-BOB="./target/release/glass wallet $CFG --keyfile .data/bob.bin"
+ALICE="./target/release/glass wallet --keyfile .data/alice.bin"
+BOB="./target/release/glass wallet --keyfile .data/bob.bin"
 
 $ALICE init && $BOB init          # accounts are created offline
 $ALICE mint --amount 10           # bootstrap a balance
 $BOB address --new                # a fresh, unlinkable receiving address
 $ALICE send --to <address> --amount 3
-$ALICE coin-proof --coin <code>   # once the sigil lands; the code send printed
-$BOB receive <proof>              # verified offline against --validator
+$ALICE coin-proof --coin <code> > coin.proof   # once the sigil lands
+$BOB receive coin.proof                        # verified against --validator alone
 $ALICE balance && $BOB balance
 ```
 
 `glass wallet --help` documents the rest (`confirm`, `status`, diversified addresses,
 endpoint overrides).
 
-Configuration is one `glass_coins.toml`, bitcoin.conf style, with CLI flags
-taking precedence — see [`config/glass_coins.example.toml`](config/glass_coins.example.toml).
+Configuration is one `glass_coins.toml`, bitcoin.conf style, read from the
+working directory unless `--config` points elsewhere, with CLI flags taking
+precedence — see [`config/glass_coins.example.toml`](config/glass_coins.example.toml).
 Switching `da = "memory"` to `da = "mutinynet"` and supplying a funded key
 publishes to a real chain; [`config/mutinynet.toml`](config/mutinynet.toml) is a
 ready-made [Mutinynet](https://mutinynet.com/) setup. Its key is **test-only** —

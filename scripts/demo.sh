@@ -103,10 +103,12 @@ pass_turn() { echo "$1" > "$TURN"; }
 sender_pane() {
   local dir=$1
   # Run where the config and the handoff files are, with this build first on
-  # PATH, so every command reads on screen exactly as it runs.
+  # PATH, so every command reads on screen exactly as it runs. Working here is
+  # also what lets `--config` go: glass_coins.toml is picked up from the
+  # working directory.
   cd "$dir"
   export PATH="$REPO/target/release:$PATH"
-  local w="glass wallet --config glass_coins.toml --keyfile alice.bin"
+  local w="glass wallet --keyfile alice.bin"
 
   await_turn 1
   run $w init
@@ -131,15 +133,10 @@ sender_pane() {
   for i in $(seq 1 60); do $w confirm >/dev/null 2>&1 && break; sleep 0.5; done
   pause "$READ_OUTPUT"
   # The sender does the proving: the coin plus the exclusion and publication
-  # proofs, in one string the recipient checks without asking any service. It
-  # goes to a file — it is a couple of kilobytes of Merkle paths, and the file
-  # is the handoff — leaving only its header on screen.
+  # proofs. Only the proof itself goes to stdout, so redirecting it leaves a
+  # file that is exactly the handoff, while what it proves still prints.
   type_cmd "$w coin-proof --coin ${code:0:12}… > coin.proof"
   $w coin-proof --coin "$code" > coin.proof
-  echo
-  pause "$READ_LINE"
-  type_cmd "head -2 coin.proof"
-  head -2 coin.proof
   echo
   pause "$READ_OUTPUT"
   pass_turn 6
@@ -153,7 +150,7 @@ receiver_pane() {
   local dir=$1
   cd "$dir"
   export PATH="$REPO/target/release:$PATH"
-  local w="glass wallet --config glass_coins.toml --keyfile bob.bin"
+  local w="glass wallet --keyfile bob.bin"
 
   await_turn 2
   run $w init
@@ -170,9 +167,8 @@ receiver_pane() {
   pass_turn 5
 
   await_turn 6
-  # Unquoted on purpose: word splitting strips the line's leading indent.
-  type_cmd "$w receive \$(tail -n1 coin.proof)"
-  $w receive $(tail -n1 coin.proof)
+  type_cmd "$w receive coin.proof"
+  $w receive coin.proof
   echo
   pause "$READ_OUTPUT"
   pass_turn 7
@@ -185,8 +181,8 @@ node_pane() {
   local dir=$1
   cd "$dir"
   export PATH="$REPO/target/release:$PATH"
-  printf '%s$%s %sglass node --config glass_coins.toml%s\n' "$GREEN" "$OFF" "$BOLD" "$OFF"
-  exec glass node --config glass_coins.toml
+  printf '%s$%s %sglass node%s\n' "$GREEN" "$OFF" "$BOLD" "$OFF"
+  exec glass node
 }
 
 # Publish a few unrelated payments before the demo starts, so Alice pays into a

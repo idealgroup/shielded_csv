@@ -136,8 +136,9 @@ enum Commands {
     /// `--archive` covering spends past its retention.
     Receive {
         /// The sender's handoff: their `send` coin code, or their
-        /// `coin-proof` output. Omit it to pass the coin's fields
-        /// individually instead.
+        /// `coin-proof` output — either the string itself or the path to a
+        /// file holding it. Omit it to pass the coin's fields individually
+        /// instead.
         #[arg(conflicts_with_all = ["identifier", "recipient", "amount", "nullifier"])]
         handoff: Option<String>,
         /// The coin identifier (64 hex chars); alternative to the handoff.
@@ -158,8 +159,12 @@ enum Commands {
     },
     /// Assemble the full coin proof for a published payment: the coin code
     /// plus the sender-side exclusion and publication proofs, as one handoff
-    /// string the recipient verifies offline (`receive <proof>`). Requires
-    /// the payment's sigil to have landed (see `confirm`).
+    /// the recipient verifies offline. Requires the payment's sigil to have
+    /// landed (see `confirm`).
+    ///
+    /// The proof is the only thing on stdout — what it proves is reported on
+    /// stderr — so `coin-proof --coin <code> > coin.proof` leaves a file the
+    /// recipient passes straight to `receive`.
     CoinProof {
         /// The coin code printed by `send`.
         #[arg(long)]
@@ -477,9 +482,14 @@ async fn coin_proof(
     let validator = parse_validator(validator)?;
     let code: CoinCode = coin.parse().context("--coin")?;
     let proof = assemble_coin_proof(vrpc, archive, &validator, window, code).await?;
-    println!();
-    println!("hand this coin proof to the recipient (they run `receive <proof>`):");
-    println!("  {proof}");
+    // Only the proof goes to stdout: `coin-proof … > coin.proof` then leaves a
+    // file that is exactly the handoff, which `receive` takes by path.
+    eprintln!();
+    eprintln!(
+        "the proof itself is on stdout — hand the recipient that string, or the file you \
+         redirected it into (they run `receive <proof|file>`)"
+    );
+    println!("{proof}");
     Ok(())
 }
 
@@ -500,7 +510,7 @@ async fn assemble_coin_proof(
             "the payment's sigil is not on the ledger yet (see `confirm`) — cannot assemble a \
              coin proof",
         )?;
-    println!("  publication: {provenance}");
+    eprintln!("  publication: {provenance}");
 
     let before = HistoryPoint::at_leaf_count(publication.block.ordinal);
     let exclusion = if before > HistoryPoint::GENESIS {
@@ -520,13 +530,13 @@ async fn assemble_coin_proof(
                     .context("the archive could not serve the pre-publication window tile")?
             }
         };
-        println!(
+        eprintln!(
             "  exclusion:   unspent as of history ordinal {}",
             before.leaf_count() - 1
         );
         Some(response)
     } else {
-        println!("  exclusion:   none needed — the publication is the ledger's first block");
+        eprintln!("  exclusion:   none needed — the publication is the ledger's first block");
         None
     };
 
@@ -571,6 +581,19 @@ async fn receive(
     let validator = parse_validator(
         validator.context("--validator is required: a coin is credited only against a proof")?,
     )?;
+
+    // The handoff may be the string itself or a file holding it — what
+    // `send`/`coin-proof` leave behind when their output is redirected.
+    let from_file = match handoff {
+        Some(s) if Path::new(s).is_file() => Some(
+            fs::read_to_string(s)
+                .with_context(|| format!("reading the handoff from {s}"))?
+                .trim()
+                .to_owned(),
+        ),
+        _ => None,
+    };
+    let handoff = from_file.as_deref().or(handoff);
 
     // A handoff is either a whole coin proof or the bare coin code, and the
     // two encodings are disjoint: a proof carries the code plus the evidence,
