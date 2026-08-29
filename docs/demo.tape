@@ -1,9 +1,12 @@
-# Screen recording for docs/demo.gif — the script in scripts/demo.sh, run for
-# real against a local node. Re-record with:
+# Screen recording of scripts/demo.sh, run for real against a local node.
+# Re-record with:
 #
-#   vhs docs/demo.tape
+#   ./scripts/record-demo.sh
 #
-# (vhs: https://github.com/charmbracelet/vhs)
+# which runs this tape and then trims the launch and the closed session off
+# either end. Running vhs on this tape directly is fine too — it just leaves
+# the untrimmed capture in docs/demo-raw.gif rather than the published
+# docs/demo.gif. (vhs: https://github.com/charmbracelet/vhs)
 #
 # DEMO_PACE=1 makes the script type its commands out and hold on each result
 # long enough to read; the run takes about 90 seconds, and the final Sleep is
@@ -11,7 +14,7 @@
 # size is chosen so that each wallet pane is wide enough for a 64-hex address
 # line and tall enough to hold its whole transcript without scrolling.
 
-Output docs/demo.gif
+Output docs/demo-raw.gif
 
 Set Shell bash
 Set FontSize 12
