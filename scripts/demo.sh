@@ -8,7 +8,7 @@
 #   +---------------------------------------------+
 #
 # The two wallets run side by side against one node over the in-memory data
-# layer, handing each other a receiving address and a coin code through files
+# layer, handing each other a receiving address and a coin proof through files
 # in a scratch directory, so what each pane waits for is a real dependency
 # rather than a scripted delay. They also take strict turns, one step at a
 # time, so exactly one pane is ever working. Everything is local: no Bitcoin
@@ -91,8 +91,9 @@ pass_turn() { echo "$1" > "$TURN"; }
 # --- the panes ---------------------------------------------------------------
 #
 # Steps alternate: 1 Alice creates an account, 2 Bob does, 3 Alice mints,
-# 4 Bob issues an address, 5 Alice pays and waits for the block, 6 Bob credits
-# the coin, 7 and 8 both read their balance.
+# 4 Bob issues an address, 5 Alice pays, waits for the block, and assembles the
+# coin proof, 6 Bob verifies that proof and credits the coin, 7 and 8 both read
+# their balance.
 
 sender_pane() {
   local dir=$1
@@ -108,21 +109,27 @@ sender_pane() {
   pass_turn 4
 
   await_turn 5
-  local addr out i
+  local addr out code proof i
   addr=$(cat "$dir/bob.addr")
   type_cmd "alice send --to ${addr:0:12}… --amount 3"
   out=$(alice send --to "$addr" --amount 3)
   echo "$out"
   echo
   pause "$READ_OUTPUT"
-  # The coin code is the whole handoff: payee, amount, and the nullifier that
-  # lets Bob find the spend. It travels off-chain — here, through a file.
-  echo "$out" | tail -n1 | tr -d ' ' > "$dir/coin.code"
-  # Nothing is creditable until the sigil is in a block, so wait for the one
-  # the node pane is about to report rather than guessing at the interval.
+  code=$(echo "$out" | tail -n1 | tr -d ' ')
+  # A coin proof can only be assembled once the sigil is in a block, so wait
+  # for the one the node pane is about to report rather than guessing at the
+  # publish interval.
   for i in $(seq 1 60); do alice confirm >/dev/null 2>&1 && break; sleep 0.5; done
   pause "$READ_OUTPUT"
-  run alice confirm
+  # The sender does the proving: the coin plus the exclusion and publication
+  # proofs, in one string the recipient checks without asking any service.
+  type_cmd "alice coin-proof --coin ${code:0:12}…"
+  proof=$(alice coin-proof --coin "$code")
+  echo "$proof"
+  echo
+  pause "$READ_OUTPUT"
+  echo "$proof" | tail -n1 | tr -d ' ' > "$dir/coin.proof"
   pass_turn 6
 
   await_turn 7
@@ -140,7 +147,7 @@ receiver_pane() {
   pass_turn 3
 
   await_turn 4
-  local addr code
+  local addr proof
   type_cmd "bob address --new"
   addr=$(bob address --new)
   echo "$addr"
@@ -150,9 +157,9 @@ receiver_pane() {
   pass_turn 5
 
   await_turn 6
-  code=$(cat "$dir/coin.code")
-  type_cmd "bob receive --coin ${code:0:12}…"
-  bob receive --coin "$code"
+  proof=$(cat "$dir/coin.proof")
+  type_cmd "bob receive --proof ${proof:0:12}…"
+  bob receive --proof "$proof"
   echo
   pause "$READ_OUTPUT"
   pass_turn 7
@@ -209,7 +216,9 @@ orchestrate() {
   tmux new-session -d -s "$SESSION" -x "$(tput cols)" -y "$(tput lines)" \
     "'$0' --pane sender '$dir'; touch '$dir/sender.done'; sleep 86400"
   local node_pane recv_pane
-  node_pane=$(tmux split-window -t "$SESSION" -v -l 30% -P -F '#{pane_id}' \
+  # A fixed ten rows: the node log is short and the sending wallet, which
+  # prints the coin proof, needs every row it can get.
+  node_pane=$(tmux split-window -t "$SESSION" -v -l 10 -P -F '#{pane_id}' \
     "'$0' --pane node '$dir'")
   recv_pane=$(tmux split-window -t "$SESSION".0 -h -l 50% -P -F '#{pane_id}' \
     "'$0' --pane receiver '$dir'; touch '$dir/receiver.done'; sleep 86400")

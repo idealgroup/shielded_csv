@@ -28,9 +28,12 @@ the **new account state**, an anchor, and a signature. Publishing it atomically
 retires the old state and commits to the new one.
 
 A **coin** is the value that moves. It never touches the chain: `send` emits one
-and it travels to the recipient off-chain as a short code naming its payee and
-amount. The published sigil commits to it, so the recipient can check that the
-sender's transition really landed before crediting anything.
+and it travels to the recipient off-chain. Once the sigil carrying the payment
+has landed, the sender assembles a **coin proof** — the coin together with the
+proofs that its state was unspent beforehand and that the transition was
+published — and hands that over. The recipient verifies it against the root
+signature it already trusts, so crediting a payment costs no round-trip to
+anyone.
 
 Full details are in the protocol specification linked below.
 
@@ -49,9 +52,11 @@ directory with no Bitcoin backend and no funded key. It needs `tmux`:
 ```
 
 The wallets take strict turns, so one pane acts at a time, and they hand each
-other a receiving address and a coin code through files — each pane waits on a
-real dependency rather than a timer. Bob cannot credit the coin until the node
-has published Alice's transition, which is what the bottom pane shows happening.
+other a receiving address and a coin proof through files — each pane waits on a
+real dependency rather than a timer. Alice cannot assemble the proof until the
+node has published her transition, which is what the bottom pane shows
+happening; Bob then verifies that proof against the signing key he already
+pinned, without asking any service for anything.
 
 To drive it yourself, start a node and talk to it with two wallets:
 
@@ -73,7 +78,8 @@ $ALICE init && $BOB init          # accounts are created offline
 $ALICE mint --amount 10           # bootstrap a balance
 $BOB address --new                # a fresh, unlinkable receiving address
 $ALICE send --to <address> --amount 3
-$BOB receive --coin <code>        # the code the send printed
+$ALICE coin-proof --coin <code>   # once the sigil lands; the code send printed
+$BOB receive --proof <proof>      # verified offline against --validator
 $ALICE balance && $BOB balance
 ```
 
@@ -111,7 +117,9 @@ Experimental. Not audited, not for real money.
 - Three node roles in one binary over one shared ledger, config-toggled, with
   the node shape chosen to match the roles enabled.
 - A CLI wallet: offline account creation, unlinkable diversified addresses,
-  mint / send / receive / confirm, and root advancement.
+  mint / send / coin-proof / receive / confirm, and root advancement.
+- Sender-assembled coin proofs, so a recipient credits a payment by verifying
+  one handoff string against its pinned key rather than querying a service.
 - Keccak duplex-sponge hashing throughout, bit-compatible with the MORPS proof
   system so the same digests can later be proved in-circuit.
 
