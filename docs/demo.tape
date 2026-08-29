@@ -4,19 +4,26 @@
 #   vhs docs/demo.tape
 #
 # (vhs: https://github.com/charmbracelet/vhs)
+#
+# DEMO_PACE=1 makes the script type its commands out and hold on each result
+# long enough to read; the run takes about 40 seconds, and the final Sleep is
+# sized to end on the finished state rather than on the closed session. The
+# size is chosen so that each of the two wallet panes is wide enough for a
+# 64-hex address line without wrapping.
 
 Output docs/demo.gif
 
 Set Shell bash
-Set FontSize 13
-Set Width 1200
-Set Height 700
-Set Padding 18
-Set Framerate 20
+Set FontSize 12
+Set Width 1520
+Set Height 720
+Set Padding 16
+Set Framerate 15
 Set TypingSpeed 45ms
 Set Theme "Catppuccin Mocha"
 
-# Build ahead of the recording, and slow the script down enough to read.
+# Build off-camera. The launch itself is recorded and trimmed afterwards, so
+# the published gif opens inside the tmux session rather than on a prompt.
 Hide
 Type "cargo build --release --quiet --bins" Enter
 Wait
@@ -26,4 +33,4 @@ Show
 
 Sleep 1s
 Type "./scripts/demo.sh" Enter
-Sleep 40s
+Sleep 72s

@@ -6,19 +6,18 @@ Glass Coins keeps balances, amounts, addresses and the payment graph off-chain.
 Payments are validated by the payer and the payee, client-side; the only thing
 that ever reaches Bitcoin is a small *sigil* tucked into the Taproot
 annex of an ordinary transaction, which spends one account state and commits to
-the next. Consensus never learns who paid whom, or how much — it only has to
-answer one question about each sigil: *has this state been spent before?*
+the next. Consensus never learns who paid whom, or how much.
 
 Moving proving and validation to the client is what keeps the on-chain footprint
 flat and the ledger cheap to follow: a node tracks a single accumulator, and a
 wallet catches up from a signed root and a handful of Merkle proofs.
 
-This repository is a working demo of the protocol — real accumulators, real
-proofs, real publishing to Bitcoin — with the recursive client-side proof system
+This repository is a WIP demo of the protocol with the proof system
 still stubbed out. See [Status](#status).
 
 <p align="center">
-  <img src="docs/demo.gif" alt="Alice pays Bob 3 through a local Glass Coins node" width="100%">
+  <img src="docs/demo.gif" width="100%"
+       alt="Three terminal panes: Alice's wallet paying 3, Bob's wallet crediting the coin, and the node publishing the block underneath">
 </p>
 
 ## How it works
@@ -33,21 +32,6 @@ and it travels to the recipient off-chain as a short code naming its payee and
 amount. The published sigil commits to it, so the recipient can check that the
 sender's transition really landed before crediting anything.
 
-Nodes fold every accepted sigil into **one block-structured accumulator**:
-
-| Structure | Answers |
-|---|---|
-| History Merkle mountain range, one leaf per block | *Is the root I trust an ancestor of this newer one?* — how a wallet advances |
-| Per-block Merkle tree over the block's sigils | *Was this transition ever accepted, and in which block?* — finality |
-| Sliding-window sparse Merkle tree of recent nullifiers | *Is this state unspent right now?* — uniqueness |
-
-Everything a wallet needs is a proof against the one signed root: non-inclusion
-before spending, inclusion before crediting, and a consistency proof to move from
-an older root to a newer one. Uniqueness over an account's whole lifetime — not
-just the recent window — is proved by tiling the range with overlapping
-window proofs. The [history accumulator note](docs/history-accumulator.pdf)
-sketches the shape.
-
 Full details are in the protocol specification linked below.
 
 ## Quick start
@@ -55,13 +39,19 @@ Full details are in the protocol specification linked below.
 Requires [Rust](https://www.rust-lang.org/tools/install) 1.89 or newer (install
 via `rustup`; the crate uses the 2024 edition).
 
-The fastest way to see the whole thing work is the scripted demo — it builds,
-starts a node, creates two accounts, and pays one to the other, all locally in a
-scratch directory with no Bitcoin backend and no funded key:
+The fastest way to see the whole thing work is the scripted demo — the one in
+the recording above. It builds, starts a node, and runs two wallets side by side
+in a three-pane terminal while they pay each other, all locally in a scratch
+directory with no Bitcoin backend and no funded key. It needs `tmux`:
 
 ```sh
 ./scripts/demo.sh
 ```
+
+The wallets take strict turns, so one pane acts at a time, and they hand each
+other a receiving address and a coin code through files — each pane waits on a
+real dependency rather than a timer. Bob cannot credit the coin until the node
+has published Alice's transition, which is what the bottom pane shows happening.
 
 To drive it yourself, start a node and talk to it with two wallets:
 

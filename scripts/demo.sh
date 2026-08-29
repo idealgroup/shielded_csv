@@ -1,52 +1,176 @@
 #!/usr/bin/env bash
-# A self-contained Glass Coins demo: one node (publisher + proof server +
-# archive) over the in-memory data layer, two wallets, one payment.
+# A self-contained Glass Coins demo, laid out as three panes:
 #
-# Everything runs locally in a scratch directory that is removed on exit; no
-# Bitcoin backend and no funded key are needed. Ports 8080, 8090 and 8100 have
-# to be free. This is the script recorded in docs/demo.gif (see docs/demo.tape).
+#   +----------------------+----------------------+
+#   |  sender (Alice)      |  recipient (Bob)     |
+#   +----------------------+----------------------+
+#   |  node                                       |
+#   +---------------------------------------------+
+#
+# The two wallets run side by side against one node over the in-memory data
+# layer, handing each other a receiving address and a coin code through files
+# in a scratch directory, so what each pane waits for is a real dependency
+# rather than a scripted delay. They also take strict turns, one step at a
+# time, so exactly one pane is ever working. Everything is local: no Bitcoin
+# backend, no funded key. The scratch directory is removed on exit; ports 8080,
+# 8090 and 8100 have to be free.
+#
+# This is the script recorded in docs/demo.gif (see docs/demo.tape).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-BOLD=$'\033[1m'; CYAN=$'\033[36m'; GREEN=$'\033[32m'; OFF=$'\033[0m'
+BOLD=$'\033[1m'; CYAN=$'\033[36m'; GREEN=$'\033[32m'; DIM=$'\033[2m'; OFF=$'\033[0m'
 
-# Seconds to pause between steps. Zero by default so a real run is as fast as
-# the node is; the screen recording sets it so the output can be read.
+# Playback speed multiplier. Zero (the default) runs the demo as fast as the
+# node is: no typing animation, no pauses. The screen recording sets it to 1 so
+# commands type out and there is time to read the output between steps.
 PACE=${DEMO_PACE:-0}
 
-DIR=$(mktemp -d)
-NODE_PID=""
-cleanup() {
-  [ -n "$NODE_PID" ] && kill "$NODE_PID" 2>/dev/null && wait "$NODE_PID" 2>/dev/null || true
-  rm -rf "$DIR"
-}
-trap cleanup EXIT
+scaled() { awk -v p="$PACE" -v m="$1" 'BEGIN { printf "%.3f", p * m }'; }
+if [ "$PACE" = 0 ]; then
+  KEY_DELAY=0; READ_LINE=0; READ_OUTPUT=0
+else
+  KEY_DELAY=$(scaled 0.030)   # per keystroke
+  READ_LINE=$(scaled 1.2)     # before a command, and while waiting
+  READ_OUTPUT=$(scaled 3.4)   # after a command's output
+fi
 
-# Echo a command the way a reader would type it, then run it for real.
+pause() { [ "$1" = 0 ] || sleep "$1"; }
+
+# Set by the orchestrator; the EXIT trap runs after its frame is gone, so
+# these cannot be function-locals.
+# Unique per run: a fixed name lets a leftover watcher from an earlier demo
+# tear down this one's session.
+SESSION=glass-coins-demo-$$
+DIR=
+TURN=
+
+# Draw a command at a prompt one keystroke at a time, the way a reader would
+# type it. Instant when PACE is 0.
+type_cmd() {
+  local line="$*" i
+  printf '%s$%s %s' "$GREEN" "$OFF" "$BOLD"
+  if [ "$KEY_DELAY" = 0 ]; then
+    printf '%s' "$line"
+  else
+    for ((i = 0; i < ${#line}; i++)); do
+      printf '%s' "${line:i:1}"
+      sleep "$KEY_DELAY"
+    done
+  fi
+  printf '%s\n' "$OFF"
+  pause "$READ_LINE"
+}
+
+# Type a command, run it for real, then hold on its output.
 run() {
-  printf '%s$%s %s%s%s\n' "$GREEN" "$OFF" "$BOLD" "$*" "$OFF"
+  type_cmd "$@"
   "$@"
   echo
-  sleep "$PACE"
+  pause "$READ_OUTPUT"
 }
 
-# A narration line (or several) above the command it explains.
-say() {
-  printf '\n'
-  for line in "$@"; do printf '%s# %s%s\n' "$CYAN" "$line" "$OFF"; done
-  sleep "$PACE"
+# The two wallets take strict turns through a shared step counter, so only one
+# of them is ever mid-command.
+await_turn() {
+  local want=$1 waited=0
+  until [ "$(cat "$TURN" 2>/dev/null)" = "$want" ]; do
+    sleep 0.15
+    waited=$((waited + 1))
+    if [ "$waited" -gt 4000 ]; then
+      echo "timed out waiting for step $want" >&2
+      return 1
+    fi
+  done
+  pause "$READ_LINE"
 }
 
-# Echo a command without running it — for the calls whose output has to be
-# captured into a variable rather than streamed straight to the terminal.
-echo_cmd() { printf '%s$%s %s%s%s\n' "$GREEN" "$OFF" "$BOLD" "$*" "$OFF"; }
+pass_turn() { echo "$1" > "$TURN"; }
 
-cargo build --release --quiet --bins
-NODE=./target/release/node
-WALLET=./target/release/wallet
+# --- the panes ---------------------------------------------------------------
+#
+# Steps alternate: 1 Alice creates an account, 2 Bob does, 3 Alice mints,
+# 4 Bob issues an address, 5 Alice pays and waits for the block, 6 Bob credits
+# the coin, 7 and 8 both read their balance.
 
-cat > "$DIR/glass_coins.toml" <<EOF
+sender_pane() {
+  local dir=$1
+  alice() { ./target/release/wallet --config "$dir/glass_coins.toml" \
+                                    --keyfile "$dir/alice.bin" "$@"; }
+
+  await_turn 1
+  run alice init
+  pass_turn 2
+
+  await_turn 3
+  run alice mint --amount 10
+  pass_turn 4
+
+  await_turn 5
+  local addr out i
+  addr=$(cat "$dir/bob.addr")
+  type_cmd "alice send --to ${addr:0:12}… --amount 3"
+  out=$(alice send --to "$addr" --amount 3)
+  echo "$out"
+  echo
+  pause "$READ_OUTPUT"
+  # The coin code is the whole handoff: payee, amount, and the nullifier that
+  # lets Bob find the spend. It travels off-chain — here, through a file.
+  echo "$out" | tail -n1 | tr -d ' ' > "$dir/coin.code"
+  # Nothing is creditable until the sigil is in a block, so wait for the one
+  # the node pane is about to report rather than guessing at the interval.
+  for i in $(seq 1 60); do alice confirm >/dev/null 2>&1 && break; sleep 0.5; done
+  pause "$READ_OUTPUT"
+  run alice confirm
+  pass_turn 6
+
+  await_turn 7
+  run alice balance
+  pass_turn 8
+}
+
+receiver_pane() {
+  local dir=$1
+  bob() { ./target/release/wallet --config "$dir/glass_coins.toml" \
+                                 --keyfile "$dir/bob.bin" "$@"; }
+
+  await_turn 2
+  run bob init
+  pass_turn 3
+
+  await_turn 4
+  local addr code
+  type_cmd "bob address --new"
+  addr=$(bob address --new)
+  echo "$addr"
+  echo
+  pause "$READ_OUTPUT"
+  echo "$addr" > "$dir/bob.addr"
+  pass_turn 5
+
+  await_turn 6
+  code=$(cat "$dir/coin.code")
+  type_cmd "bob receive --coin ${code:0:12}…"
+  bob receive --coin "$code"
+  echo
+  pause "$READ_OUTPUT"
+  pass_turn 7
+
+  await_turn 8
+  run bob balance
+}
+
+node_pane() {
+  local dir=$1
+  printf '%s$%s %snode --config glass_coins.toml%s\n' "$GREEN" "$OFF" "$BOLD" "$OFF"
+  exec ./target/release/node --config "$dir/glass_coins.toml"
+}
+
+# --- orchestration -----------------------------------------------------------
+
+write_config() {
+  cat > "$1/glass_coins.toml" <<EOF
 da = "memory"
 window = 8
 marker = "5c03"
@@ -67,57 +191,67 @@ retention = 16
 enable = true
 addr = "127.0.0.1:8100"
 EOF
+}
 
-CFG="--config $DIR/glass_coins.toml"
-alice() { $WALLET $CFG --keyfile "$DIR/alice.bin" "$@"; }
-bob()   { $WALLET $CFG --keyfile "$DIR/bob.bin"   "$@"; }
+orchestrate() {
+  command -v tmux >/dev/null || {
+    echo "this demo lays the wallets and the node out in tmux panes; install tmux" >&2
+    exit 1
+  }
+  DIR=$(mktemp -d)
+  local dir=$DIR
+  TURN=$dir/turn
+  trap 'tmux kill-session -t "$SESSION" 2>/dev/null || true; rm -rf "$DIR"' EXIT
 
-say "start a node: it accepts payments, publishes them, and serves proofs"
-printf '%s$%s %snode --config glass_coins.toml%s\n' "$GREEN" "$OFF" "$BOLD" "$OFF"
-$NODE $CFG &
-NODE_PID=$!
-sleep 2
-echo
+  cargo build --release --quiet --bins
+  write_config "$dir"
 
-say "two accounts. Creating one is offline — no key is registered anywhere"
-run alice init
-run bob init
+  tmux new-session -d -s "$SESSION" -x "$(tput cols)" -y "$(tput lines)" \
+    "'$0' --pane sender '$dir'; touch '$dir/sender.done'; sleep 86400"
+  local node_pane recv_pane
+  node_pane=$(tmux split-window -t "$SESSION" -v -l 30% -P -F '#{pane_id}' \
+    "'$0' --pane node '$dir'")
+  recv_pane=$(tmux split-window -t "$SESSION".0 -h -l 50% -P -F '#{pane_id}' \
+    "'$0' --pane receiver '$dir'; touch '$dir/receiver.done'; sleep 86400")
 
-say "give Alice a balance (bootstrap: there is no bridge yet)"
-run alice mint --amount 10
+  tmux set-option -t "$SESSION" -g status off
+  tmux set-option -t "$SESSION" -g pane-border-status top
+  tmux set-option -t "$SESSION" -g pane-border-format ' #{pane_title} '
+  tmux select-pane -t "$SESSION".0 -T 'sender · Alice'
+  tmux select-pane -t "$recv_pane" -T 'recipient · Bob'
+  tmux select-pane -t "$node_pane" -T 'node · publisher, vrpc, archive'
 
-say "Bob issues a fresh receiving address. Addresses are unlinkable," \
-    "so every payer can be handed its own"
-echo_cmd bob address --new
-BOB_ADDR=$(bob address --new)
-printf '%s\n\n' "$BOB_ADDR"
-sleep "$PACE"
+  # Let the panes paint before the first command, then start the sequence and
+  # close the session once both wallets are finished, so the demo ends on its
+  # own rather than waiting on a keypress.
+  (
+    sleep 1
+    pause "$(scaled 3)"
+    echo 1 > "$dir/turn"
+    waited=0
+    while [ ! -e "$dir/sender.done" ] || [ ! -e "$dir/receiver.done" ]; do
+      sleep 0.5
+      waited=$((waited + 1))
+      # Give up rather than hang if a wallet died with its pane still open.
+      [ "$waited" -gt 600 ] && break
+    done
+    pause "$(scaled 4)"
+    tmux kill-session -t "$SESSION" 2>/dev/null || true
+  ) &
 
-say "Alice pays 3. Before publishing, she proves her nullifier is unspent —" \
-    "over the consensus window, and over the whole lifetime of her key"
-echo_cmd "alice send --to ${BOB_ADDR:0:16}… --amount 3"
-SEND_OUT=$(alice send --to "$BOB_ADDR" --amount 3)
-echo "$SEND_OUT"
-echo
-sleep "$PACE"
-CODE=$(echo "$SEND_OUT" | tail -n1 | tr -d ' ')
+  tmux attach-session -t "$SESSION" || true
+}
 
-say "only that nullifier reached the chain. The amount and Bob's address" \
-    "travelled off-chain, in the coin code Alice hands him"
-
-say "the publisher batches sigils and publishes on an interval, so give it" \
-    "a moment to flush the bundle and scan the block back in"
-sleep 4
-
-say "Alice checks her transition landed: a verified inclusion proof"
-run alice confirm
-
-say "Bob credits the coin, after verifying Alice's spend is on the ledger"
-echo_cmd "bob receive --coin ${CODE:0:16}…"
-bob receive --coin "$CODE"
-echo
-sleep "$PACE"
-
-say "10 - 3 = 7 and 0 + 3 = 3"
-echo_cmd "alice balance; bob balance"
-printf 'alice %s\nbob   %s\n' "$(alice balance)" "$(bob balance)"
+case "${1:-}" in
+  --pane)
+    TURN=$3/turn
+    case "$2" in
+      sender) sender_pane "$3" ;;
+      receiver) receiver_pane "$3" ;;
+      node) node_pane "$3" ;;
+      *) echo "unknown pane: $2" >&2; exit 1 ;;
+    esac
+    ;;
+  '') orchestrate ;;
+  *) echo "usage: $0" >&2; exit 1 ;;
+esac
