@@ -1,6 +1,6 @@
 //! HTTP client for an archive's REST API (see [`crate::archive::server`]).
 //!
-//! A thin wrapper over the shared [`HttpClient`](crate::rpc::HttpClient): the
+//! A thin wrapper over the shared [`HttpClient`]: the
 //! archive is untrusted, so responses are self-verifying — the inclusion proof
 //! verifies against a validator-signed root, and the caller pins the
 //! validator's public key — see [`InclusionResponse::verify`].

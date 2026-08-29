@@ -1,9 +1,0 @@
-[book]
-title = "glass-coins"
-authors = ["glass-coins contributors"]
-language = "en"
-src = "book/src"
-
-[build]
-build-dir = "book/html"
-create-missing = false

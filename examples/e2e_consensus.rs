@@ -1,6 +1,6 @@
 //! End-to-end account/balance demo: mint, send, and receive real coins.
 //!
-//! Balances and coin mechanics are real (checked arithmetic, ZKCoins-style coin
+//! Balances and coin mechanics are real (checked arithmetic, real coin
 //! identifiers); the client-side validity proof is still stubbed. The coin
 //! handoff from sender to receiver is manual here — over the wire it will go
 //! through the publisher / web wallets.

@@ -418,10 +418,10 @@ tracked together:
 ## Conventions
 
 - **Hashing is MORPS Keccak everywhere** — `src/hash.rs` (`hash_bytes` /
-  `hash_pair`), a bit-exact port of the MORPS proof system's `morps-hash`
-  (https://github.com/idealgroup/MORPS): an overwrite-mode duplex sponge over
-  Keccak-f[1600] (rate 1088 bits, capacity 512), **no `pad10*1`** — collision
-  safety comes from domain tags and length framing instead. Every commitment,
+  `hash_pair`), a bit-exact port of the MORPS proof system's `morps-hash`:
+  an overwrite-mode duplex sponge over Keccak-f[1600] (rate 1088 bits,
+  capacity 512), **no `pad10*1`** — collision safety comes from domain tags
+  and length framing instead. Every commitment,
   coin id, address, accumulator node, and BIP340 signing message goes through
   those two functions, which are **domain separated by a leading tag byte**
   from the MORPS domain registry: `hash_bytes` is `H(0x10 ‖ len_le ‖ data)`

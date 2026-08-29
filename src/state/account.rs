@@ -67,9 +67,8 @@ impl GenesisAccount {
 }
 
 /// A client's account: the wallet-side wrapper that owns the private key, the
-/// account ID, and the committed [`AccountState`]. Mirrors ZKCoins'
-/// `ClientAccount`: the key and ID are not part of the proven state, so they
-/// live here rather than on [`AccountState`].
+/// account ID, and the committed [`AccountState`]. The key and ID are not part
+/// of the proven state, so they live here rather than on [`AccountState`].
 #[derive(Debug, Clone)]
 pub struct Account {
     id: ID,
@@ -169,7 +168,7 @@ pub enum StateTransitionProof {
 
 impl StateTransitionProof {
     pub fn verify(&self) -> bool {
-        // TODO
+        // TODO: verify the real recursive account-chain proof.
         true
     }
 
@@ -254,9 +253,9 @@ impl State for AccountState {
             assert!(coin_validity_proof.verify());
             self.receive(claim, blind).expect("valid incoming coin");
 
-            // TODO:
-            // Advance account.ledger_state to max(account.ledger_state, coin.ledger_state)
-            // and assert that they are in the same fork
+            // TODO: advance account.ledger_state to
+            // max(account.ledger_state, coin.ledger_state) and assert that
+            // both are on the same fork.
 
             StateTransitionProof::IncomingCoin
         } else {

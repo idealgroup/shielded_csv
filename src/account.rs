@@ -4,7 +4,7 @@
 //! public key, balance, coin lists, and the ledger anchor. The shipping
 //! [`Wallet`](crate::wallet::Wallet) owns one and drives it (`mint`/`send`/
 //! `receive`). It deliberately excludes wallet-only material such as the
-//! private key (the same split as ZKCoins' `AccountState` vs `ClientAccount`).
+//! private key, which lives on [`Account`](crate::state::account::Account).
 //!
 //! The exploratory trait-model wiring around this struct — `impl State`,
 //! [`Validator`](crate::state::ledger::Validator), and the genesis/transition
@@ -48,7 +48,7 @@ impl std::error::Error for BalanceError {}
 ///
 /// It deliberately excludes wallet-only material such as the private key — that
 /// lives on [`Account`](crate::state::account::Account), which owns one of
-/// these (the same split as ZKCoins' `AccountState` vs `ClientAccount`).
+/// these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountState {
     /// The account's **identity**: its ID hashed
@@ -104,8 +104,8 @@ impl AccountState {
         AccountStateCommitment(hash_bytes(&preimage))
     }
 
-    /// A hash of the account state, used to derive coin identifiers (ZKCoins
-    /// `AccountState::hash`).
+    /// A hash of the account state — identity, balance, and current public
+    /// key — used as the base preimage for coin identifiers.
     pub fn hash(&self) -> [u8; 32] {
         let mut preimage = Vec::with_capacity(72);
         preimage.extend_from_slice(&self.identity);

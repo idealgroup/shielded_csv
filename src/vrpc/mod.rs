@@ -1,6 +1,6 @@
 //! The vRPC (verifiable RPC): a read-only service that serves clients real,
 //! self-verifying non-inclusion proofs, plus a validator-signed
-//! [`StateRoot`](crate::ledger::StateRoot) they can trust out-of-band.
+//! [`StateRoot`] they can trust out-of-band.
 //!
 //! A wallet building a transaction must show its nullifier has not already
 //! been spent — a non-inclusion proof against the ledger's sliding SMT
@@ -338,7 +338,7 @@ impl RootConsistencyResponse {
     }
 
     /// Verify the signed root is by `expected_validator`, and return its
-    /// [`StateRoot`](crate::ledger::StateRoot) and history-leaf count so the
+    /// [`StateRoot`] and history-leaf count so the
     /// caller can pass them to
     /// [`Wallet::try_advance_anchor`](crate::wallet::Wallet::try_advance_anchor)
     /// with `self.proof`. (The consistency proof itself is checked there,
