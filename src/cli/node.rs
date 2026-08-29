@@ -26,32 +26,28 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use clap::Parser;
+use clap::Args;
 use secp256k1::SecretKey;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
-use glass_coins::archive::server as archive_server;
-use glass_coins::archive::{Archive, server::SharedArchive};
+use crate::archive::server as archive_server;
+use crate::archive::{Archive, server::SharedArchive};
 
-use glass_coins::config::Config;
-use glass_coins::da::memory::MemoryDa;
-use glass_coins::da::{NullifierDa, NullifierScanner};
-use glass_coins::ledger::{
+use crate::config::Config;
+use crate::da::memory::MemoryDa;
+use crate::da::{NullifierDa, NullifierScanner};
+use crate::ledger::{
     Archival, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, ValidatorKey, WINDOW_BLOCKS,
     share,
 };
-use glass_coins::publisher::server as publisher_server;
-use glass_coins::publisher::{Publisher, PublisherConfig, PublisherKey, server::SharedPublisher};
-use glass_coins::vrpc::server as vrpc_server;
-use glass_coins::vrpc::{FullVrpc, Vrpc, VrpcConfig};
+use crate::publisher::server as publisher_server;
+use crate::publisher::{Publisher, PublisherConfig, PublisherKey, server::SharedPublisher};
+use crate::vrpc::server as vrpc_server;
+use crate::vrpc::{FullVrpc, Vrpc, VrpcConfig};
 
-#[derive(Parser, Debug)]
-#[command(
-    name = "node",
-    about = "Run the Glass Coins node (services selected in the config)"
-)]
-struct Opts {
+#[derive(Args, Debug)]
+pub struct NodeArgs {
     /// The shared `glass_coins.toml` config file (see the `config` module).
     /// Services are enabled per section (`enable = true`); CLI flags below
     /// override the shared top-level settings.
@@ -115,9 +111,7 @@ struct ArchiveSettings {
     persist_snapshots: bool,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let opts = Opts::parse();
+pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     // Precedence: CLI flag > config file > built-in default.
     let file = Config::load(opts.config.as_deref())?;
 
@@ -260,7 +254,7 @@ impl<D: NullifierDa> Committer<D> {
         height: u32,
         block_hash: [u8; 32],
         payloads: &[Vec<u8>],
-    ) -> std::io::Result<glass_coins::ledger::BlockOutcome> {
+    ) -> std::io::Result<crate::ledger::BlockOutcome> {
         match self {
             Self::PublisherPruned(p) => {
                 p.lock()
@@ -560,7 +554,7 @@ where
     D::Handle: Send,
     D::Error: Send,
     D::Scanner: Send,
-    S: glass_coins::ledger::SigilStore + Send + 'static,
+    S: crate::ledger::SigilStore + Send + 'static,
 {
     tokio::spawn(async move {
         loop {
@@ -571,7 +565,7 @@ where
                     publisher.next_bundle()
                 };
                 let Some(bundle) = next else { break };
-                let payload = glass_coins::claim::sigil::encode_bundle(&bundle);
+                let payload = crate::claim::sigil::encode_bundle(&bundle);
                 match da.publish(&payload).await {
                     Ok(_) => println!(
                         "flushed 1 bundle ({} sigils) to the DA layer",
@@ -628,9 +622,9 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
 }
 
 async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
+    use crate::da::annex::AnnexDa;
+    use crate::da::network::BitcoinNetwork;
     use bitcoin::hashes::Hash;
-    use glass_coins::da::annex::AnnexDa;
-    use glass_coins::da::network::BitcoinNetwork;
 
     let secret = settings
         .secret

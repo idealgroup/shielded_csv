@@ -146,9 +146,9 @@ or an incompatible version.
 - **B' = `retention_blocks` ≥ B** — how far back a server will *serve* historical
   proofs. Retention does **not** change the root; it only bounds reach.
 
-## Services (one binary, `src/bin/node.rs`)
+## Services (one binary, `glass node`; `src/cli/node.rs`)
 
-`node` runs one shared `Ledger<S>`, one DA scan loop, one committer. Config sections
+`glass node` runs one shared `Ledger<S>`, one DA scan loop, one committer. Config sections
 toggle roles (`[publisher] enable = true`, `[vrpc]`, `[archive]`), bitcoin.conf
 style. The ledger takes the most capable shape any enabled role needs:
 
@@ -157,7 +157,7 @@ style. The ledger takes the most capable shape any enabled role needs:
   uniqueness proof whose SMT root isn't among the last B. It holds a `PublisherKey`
   — its **protocol identity**, which signs the bundles it publishes — but **no
   root-signing key**: the `ValidatorKey` that attests roots for clients lives on the
-  vRPC/archive, and `node` mints one of those and shares it across the enabled
+  vRPC/archive, and `glass node` mints one of those and shares it across the enabled
   serving services. Three distinct keys are in play: the DA *funding* key (`secret`,
   signs the Bitcoin tx — pure plumbing), the publisher identity
   (`[publisher] secret`), and the validator's root-signing key
@@ -183,7 +183,7 @@ anchor with an MMR **consistency proof** (old root is an ancestor of the new one
 served by any node over any gap. Each flow also fetches the proof it needs — a
 `send` non-inclusion of its next nullifier, a `receive`/`confirm` inclusion of the
 sender's spend — sourced vRPC within B', archive beyond. Wallet: `src/wallet`,
-`src/bin/wallet.rs` (`advance_anchor`, `try_advance_anchor`, `anchor_history_leaves`).
+`src/cli/wallet.rs` (`advance_anchor`, `try_advance_anchor`, `anchor_history_leaves`).
 
 ## Account ID, addresses, and keys
 
@@ -314,7 +314,7 @@ the demo — the verifier re-checks every tile — it just doesn't fit a circuit
 `RangeNonInclusionResponse` for the wallet's next nullifier against the wallet's *own*
 `key_anchor` and its own known `B` — the anchor is never read out of the
 response, which is what stops a server shrinking the range (to `[now, now]` or to a
-short tip) to trivialise it. `src/bin/wallet.rs`'s `send` runs it before publishing,
+short tip) to trivialise it. `src/cli/wallet.rs`'s `send` runs it before publishing,
 tiles from the vRPC within B' and the archive beyond.
 
 **Still not enforced by the publisher.** Consensus keeps enforcing uniqueness over `B`
@@ -352,7 +352,7 @@ tracked together:
   proof — one hex handoff string, whose publication-side signed root is the
   coin's `ledgerState` (`CoinProof::ledger_state`).
   `wallet coin-proof --coin <code>` assembles it once the sigil lands;
-  `receive --proof` verifies it locally against the pinned validator with no
+  `receive <proof>` verifies it locally against the pinned validator with no
   proof-service round-trip (`--vrpc` is then only used to advance the
   anchor). The exclusion tile is fetched *post*-landing: the historical
   window immediately preceding the publication block is the same evidence a
@@ -360,8 +360,10 @@ tracked together:
   `coin-proof` — and since any tile whose window overlaps the publication
   block would carry the nullifier and fail, a verifying tile sits at exactly
   that ordinal, which is the spec's `t' − t < B` at a one-block gap. The
-  finalisation component stays the PCD stub;
-  `receive --coin` (receiver-side lookup) remains the online fallback.
+  finalisation component stays the PCD stub. `receive` takes either handoff
+  and tells them apart by encoding: given a bare coin code it assembles the
+  same `CoinProof` itself from the vRPC/archive and verifies that, so a coin
+  is never credited on a weaker check than a sender-assembled proof.
 - ~~Pruned nodes drop the inclusion accumulator~~ **Resolved**: every shape
   maintains the same history MMR, so all node shapes sign identical roots;
   `/inclusion` proof *service* stays on `Archival`/archive, per spec.

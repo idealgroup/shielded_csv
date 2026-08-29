@@ -19,6 +19,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+REPO=$PWD
 
 BOLD=$'\033[1m'; CYAN=$'\033[36m'; GREEN=$'\033[32m'; DIM=$'\033[2m'; OFF=$'\033[0m'
 
@@ -83,6 +84,10 @@ await_turn() {
       return 1
     fi
   done
+  # Take the tmux focus with the turn: the cursor is only drawn in the active
+  # pane, so without this it sits in whichever pane was selected last while
+  # the other one is the one typing.
+  [ -n "${TMUX_PANE:-}" ] && tmux select-pane -t "$TMUX_PANE" 2>/dev/null
   pause "$READ_LINE"
 }
 
@@ -97,22 +102,25 @@ pass_turn() { echo "$1" > "$TURN"; }
 
 sender_pane() {
   local dir=$1
-  alice() { ./target/release/wallet --config "$dir/glass_coins.toml" \
-                                    --keyfile "$dir/alice.bin" "$@"; }
+  # Run where the config and the handoff files are, with this build first on
+  # PATH, so every command reads on screen exactly as it runs.
+  cd "$dir"
+  export PATH="$REPO/target/release:$PATH"
+  local w="glass wallet --config glass_coins.toml --keyfile alice.bin"
 
   await_turn 1
-  run alice init
+  run $w init
   pass_turn 2
 
   await_turn 3
-  run alice mint --amount 10
+  run $w mint --amount 10
   pass_turn 4
 
   await_turn 5
   local addr out code i
-  addr=$(cat "$dir/bob.addr")
-  type_cmd "alice send --to ${addr:0:12}… --amount 3"
-  out=$(alice send --to "$addr" --amount 3)
+  addr=$(cat bob.addr)
+  type_cmd "$w send --to $addr --amount 3"
+  out=$($w send --to "$addr" --amount 3)
   echo "$out"
   echo
   pause "$READ_OUTPUT"
@@ -120,62 +128,65 @@ sender_pane() {
   # A coin proof can only be assembled once the sigil is in a block, so wait
   # for the one the node pane is about to report rather than guessing at the
   # publish interval.
-  for i in $(seq 1 60); do alice confirm >/dev/null 2>&1 && break; sleep 0.5; done
+  for i in $(seq 1 60); do $w confirm >/dev/null 2>&1 && break; sleep 0.5; done
   pause "$READ_OUTPUT"
   # The sender does the proving: the coin plus the exclusion and publication
   # proofs, in one string the recipient checks without asking any service. It
   # goes to a file — it is a couple of kilobytes of Merkle paths, and the file
   # is the handoff — leaving only its header on screen.
-  type_cmd "alice coin-proof --coin ${code:0:12}… > coin.proof"
-  alice coin-proof --coin "$code" > "$dir/coin.proof"
+  type_cmd "$w coin-proof --coin ${code:0:12}… > coin.proof"
+  $w coin-proof --coin "$code" > coin.proof
   echo
   pause "$READ_LINE"
   type_cmd "head -2 coin.proof"
-  head -2 "$dir/coin.proof"
+  head -2 coin.proof
   echo
   pause "$READ_OUTPUT"
   pass_turn 6
 
   await_turn 7
-  run alice balance
+  run $w balance
   pass_turn 8
 }
 
 receiver_pane() {
   local dir=$1
-  bob() { ./target/release/wallet --config "$dir/glass_coins.toml" \
-                                 --keyfile "$dir/bob.bin" "$@"; }
+  cd "$dir"
+  export PATH="$REPO/target/release:$PATH"
+  local w="glass wallet --config glass_coins.toml --keyfile bob.bin"
 
   await_turn 2
-  run bob init
+  run $w init
   pass_turn 3
 
   await_turn 4
   local addr
-  type_cmd "bob address --new"
-  addr=$(bob address --new)
+  type_cmd "$w address --new"
+  addr=$($w address --new)
   echo "$addr"
   echo
   pause "$READ_OUTPUT"
-  echo "$addr" > "$dir/bob.addr"
+  echo "$addr" > bob.addr
   pass_turn 5
 
   await_turn 6
   # Unquoted on purpose: word splitting strips the line's leading indent.
-  type_cmd "bob receive --proof \$(tail -n1 coin.proof)"
-  bob receive --proof $(tail -n1 "$dir/coin.proof")
+  type_cmd "$w receive \$(tail -n1 coin.proof)"
+  $w receive $(tail -n1 coin.proof)
   echo
   pause "$READ_OUTPUT"
   pass_turn 7
 
   await_turn 8
-  run bob balance
+  run $w balance
 }
 
 node_pane() {
   local dir=$1
-  printf '%s$%s %snode --config glass_coins.toml%s\n' "$GREEN" "$OFF" "$BOLD" "$OFF"
-  exec ./target/release/node --config "$dir/glass_coins.toml"
+  cd "$dir"
+  export PATH="$REPO/target/release:$PATH"
+  printf '%s$%s %sglass node --config glass_coins.toml%s\n' "$GREEN" "$OFF" "$BOLD" "$OFF"
+  exec glass node --config glass_coins.toml
 }
 
 # Publish a few unrelated payments before the demo starts, so Alice pays into a
@@ -183,7 +194,7 @@ node_pane() {
 # and the coin proof's exclusion half has nothing to range over.
 warm_ledger() {
   local dir=$1 blocks=$2 wallet addr i
-  wallet="./target/release/wallet --config $dir/glass_coins.toml \
+  wallet="./target/release/glass wallet --config $dir/glass_coins.toml \
           --keyfile $dir/warmup.bin"
   until $wallet status >/dev/null 2>&1; do sleep 0.2; done
   $wallet init >/dev/null 2>&1

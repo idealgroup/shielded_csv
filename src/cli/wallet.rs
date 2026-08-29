@@ -14,12 +14,14 @@
 //! wallet coin-proof --coin <code>               # assemble the full coin proof
 //!   (after the sigil lands: coin + exclusion + publication proofs in one
 //!    string the recipient verifies offline)
-//! wallet receive --coin <code>                  # ingest a coin someone sent you
-//!   (the code names its payee; a coin addressed to another wallet is refused.
-//!    With --vrpc/--validator, verifies the sender's spend landed first;
-//!    --archive adds a full-history fallback once a spend has left the
-//!    vRPC's window B. With --proof <proof> instead, verifies the sender's
-//!    coin proof locally — only --validator needed)
+//! wallet receive <code｜proof>                  # ingest a coin someone sent you
+//!   (takes either handoff and tells them apart itself; the coin names its
+//!    payee, and one addressed to another wallet is refused. Credited only
+//!    against a verified coin proof — the sender's publication and the
+//!    exclusion of its nullifier from the window before it. A proof carries
+//!    that evidence, so it verifies offline against --validator alone; a bare
+//!    code makes this wallet assemble the same proof from --vrpc, with
+//!    --archive covering spends past its retention)
 //! wallet confirm                                # check the last payment landed
 //!   (via a verified inclusion proof for its nullifier)
 //! wallet balance
@@ -32,22 +34,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use clap::{Parser, Subcommand};
+use clap::{Args, Subcommand};
 
 use secp256k1::XOnlyPublicKey;
 
-use glass_coins::archive::client::ArchiveClient;
-use glass_coins::config::Config;
-use glass_coins::hash::ZERO_DIGEST;
-use glass_coins::ledger::{HistoryPoint, StateRoot, WINDOW_BLOCKS};
-use glass_coins::resource::{id::Address, value::Value};
-use glass_coins::transaction::TxProof;
-use glass_coins::vrpc::{InclusionResponse, client::VrpcClient};
-use glass_coins::wallet::{CoinCode, CoinProof, PublisherClient, Wallet};
+use crate::archive::client::ArchiveClient;
+use crate::config::Config;
+use crate::hash::ZERO_DIGEST;
+use crate::ledger::{HistoryPoint, StateRoot, WINDOW_BLOCKS};
+use crate::resource::{id::Address, value::Value};
+use crate::transaction::TxProof;
+use crate::vrpc::{InclusionResponse, client::VrpcClient};
+use crate::wallet::{CoinCode, CoinProof, PublisherClient, Wallet};
 
-#[derive(Parser, Debug)]
-#[command(name = "wallet", about = "A CLI wallet for the Glass Coins protocol")]
-struct Cli {
+#[derive(Args, Debug)]
+pub struct WalletArgs {
     /// The shared `glass_coins.toml` config file (see the `config` module):
     /// the wallet reads the top level plus `[wallet]`, and derives its
     /// service endpoints from the `[publisher]`/`[vrpc]`/`[archive]`
@@ -122,41 +123,42 @@ enum Commands {
     },
     /// Receive a coin someone sent to this account.
     ///
-    /// Two handoffs are accepted. With `--proof`, the sender assembled the
-    /// whole thing with `coin-proof` and it is verified locally against
-    /// `--validator`, with no service round-trip. With `--coin` (plus
-    /// `--vrpc` and `--validator`), this wallet fetches the proof itself:
-    /// an inclusion proof for the sender's nullifier, checking their
-    /// transition landed before crediting.
+    /// Takes whatever the sender handed over — a coin code from their `send`,
+    /// or a full coin proof from their `coin-proof`. Which one it is is read
+    /// off the handoff itself.
+    ///
+    /// Either way the coin is credited only against a coin proof this wallet
+    /// verifies in full: the publication placing the sender's transition at
+    /// its block ordinal, and the exclusion placing its nullifier outside the
+    /// window immediately before. A coin proof already carries that evidence,
+    /// so it verifies offline against `--validator` alone; a bare coin code
+    /// makes this wallet assemble the same proof from `--vrpc`, with
+    /// `--archive` covering spends past its retention.
     Receive {
-        /// A full coin proof printed by the sender's `coin-proof` — the coin
-        /// plus its exclusion and publication proofs, verified locally
-        /// against `--validator` with no service round-trip.
-        #[arg(long, conflicts_with_all = ["coin", "identifier", "recipient", "amount", "nullifier"])]
-        proof: Option<String>,
-        /// The coin code printed by the sender's `send` — carries the
-        /// identifier, recipient, amount, and nullifier in one string.
-        #[arg(long)]
-        coin: Option<String>,
-        /// The coin identifier (64 hex chars); alternative to `--coin`.
+        /// The sender's handoff: their `send` coin code, or their
+        /// `coin-proof` output. Omit it to pass the coin's fields
+        /// individually instead.
+        #[arg(conflicts_with_all = ["identifier", "recipient", "amount", "nullifier"])]
+        handoff: Option<String>,
+        /// The coin identifier (64 hex chars); alternative to the handoff.
         #[arg(long)]
         identifier: Option<String>,
         /// The address the sender made the coin payable to (64 hex chars);
-        /// alternative to `--coin`. Required — it is the sender's statement of
-        /// the payee, checked against this wallet's own address, so it cannot
-        /// be defaulted to "me".
+        /// alternative to the handoff. Required — it is the sender's statement
+        /// of the payee, checked against this wallet's own address, so it
+        /// cannot be defaulted to "me".
         #[arg(long)]
         recipient: Option<String>,
-        /// The coin amount; alternative to `--coin`.
+        /// The coin amount; alternative to the handoff.
         #[arg(long)]
         amount: Option<u64>,
-        /// The sender's nullifier (64 hex chars); alternative to `--coin`.
+        /// The sender's nullifier (64 hex chars); alternative to the handoff.
         #[arg(long)]
         nullifier: Option<String>,
     },
     /// Assemble the full coin proof for a published payment: the coin code
     /// plus the sender-side exclusion and publication proofs, as one handoff
-    /// string the recipient verifies offline (`receive --proof`). Requires
+    /// string the recipient verifies offline (`receive <proof>`). Requires
     /// the payment's sigil to have landed (see `confirm`).
     CoinProof {
         /// The coin code printed by `send`.
@@ -171,8 +173,8 @@ enum Commands {
     Status,
 }
 
-fn main() -> anyhow::Result<()> {
-    let Cli {
+pub fn run(args: WalletArgs) -> anyhow::Result<()> {
+    let WalletArgs {
         config,
         publisher,
         vrpc,
@@ -181,7 +183,7 @@ fn main() -> anyhow::Result<()> {
         archive,
         keyfile,
         command,
-    } = Cli::parse();
+    } = args;
     // Precedence: CLI flag > config file (endpoints derive from the service
     // sections; see the `config` module) > built-in default.
     let file = Config::load(config.as_deref())?;
@@ -211,8 +213,7 @@ fn main() -> anyhow::Result<()> {
             amount,
         )),
         Commands::Receive {
-            proof,
-            coin,
+            handoff,
             identifier,
             recipient,
             amount,
@@ -223,8 +224,7 @@ fn main() -> anyhow::Result<()> {
             archive.as_deref(),
             window,
             &keyfile,
-            proof.as_deref(),
-            coin.as_deref(),
+            handoff.as_deref(),
             identifier.as_deref(),
             recipient.as_deref(),
             amount,
@@ -450,8 +450,8 @@ async fn send(
     println!("  nullifier: {}", hex::encode(tx.sigil.nullifier()));
     println!();
     let code = CoinCode::new(&coin, tx.sigil.nullifier());
-    println!("hand this coin code to the recipient (they run `receive --coin <code>`),");
-    println!("or, once the sigil lands, run `coin-proof --coin <code>` to assemble the full");
+    println!("hand this coin code to the recipient (they run `receive <code>`),");
+    println!("or, once the sigil lands, run `coin-proof --coin <code>` to assemble the");
     println!("proof the recipient can verify offline:");
     println!("  {code}");
     Ok(())
@@ -476,8 +476,25 @@ async fn coin_proof(
     };
     let validator = parse_validator(validator)?;
     let code: CoinCode = coin.parse().context("--coin")?;
+    let proof = assemble_coin_proof(vrpc, archive, &validator, window, code).await?;
+    println!();
+    println!("hand this coin proof to the recipient (they run `receive <proof>`):");
+    println!("  {proof}");
+    Ok(())
+}
 
-    let (publication, provenance) = verified_inclusion(vrpc, archive, &validator, &code.nullifier)
+/// Build and self-verify the coin proof for `code`, fetching the publication
+/// and the pre-publication exclusion tile from the vRPC, falling back to the
+/// archive beyond the vRPC's retention. Everything needed is derivable from
+/// the coin code, so a recipient can run this as well as the sender.
+async fn assemble_coin_proof(
+    vrpc: &str,
+    archive: Option<&str>,
+    validator: &XOnlyPublicKey,
+    window: u32,
+    code: CoinCode,
+) -> anyhow::Result<CoinProof> {
+    let (publication, provenance) = verified_inclusion(vrpc, archive, validator, &code.nullifier)
         .await?
         .context(
             "the payment's sigil is not on the ledger yet (see `confirm`) — cannot assemble a \
@@ -520,13 +537,17 @@ async fn coin_proof(
         publication,
     };
     anyhow::ensure!(
-        proof.verify(&validator, window),
-        "the assembled coin proof failed self-verification — not handing it out"
+        proof.verify(validator, window),
+        "the assembled coin proof failed verification against the pinned validator"
     );
-    println!();
-    println!("hand this coin proof to the recipient (they run `receive --proof <proof>`):");
-    println!("  {proof}");
-    Ok(())
+    Ok(proof)
+}
+
+/// What the sender handed over: the whole coin proof, or just the coin.
+enum Handoff {
+    // Boxed: a proof carries whole Merkle paths and dwarfs a bare code.
+    Proof(Box<CoinProof>),
+    Code(CoinCode),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -540,107 +561,102 @@ async fn receive(
     archive: Option<&str>,
     window: u32,
     keyfile: &Path,
-    proof: Option<&str>,
-    coin: Option<&str>,
+    handoff: Option<&str>,
     identifier: Option<&str>,
     recipient: Option<&str>,
     amount: Option<u64>,
     nullifier: Option<&str>,
 ) -> anyhow::Result<()> {
     let mut wallet = load_wallet(keyfile)?;
+    let validator = parse_validator(
+        validator.context("--validator is required: a coin is credited only against a proof")?,
+    )?;
 
-    // A full coin proof verifies locally against the pinned validator — the
-    // spec's payment flow, with no proof-service round-trip on the receiving
-    // side. The optional vRPC is used only to advance the wallet's anchor.
-    if let Some(proof) = proof {
-        let validator =
-            parse_validator(validator.context("--validator is required with --proof")?)?;
-        let proof: CoinProof = proof.parse().context("--proof")?;
-        anyhow::ensure!(
-            proof.verify(&validator, window),
-            "the coin proof failed verification against the pinned validator — not crediting"
-        );
-        println!(
-            "  verified: coin proof, offline (sender's spend at history ordinal {})",
-            proof.publication.block.ordinal
-        );
-        if let Some(vrpc) = vrpc {
-            // The coin's ledgerState — the root containing the sender's
-            // finalisation — is the natural root to advance to.
-            advance_anchor(
-                &mut wallet,
-                vrpc,
-                archive,
-                proof.ledger_state(),
-                proof.publication.history_leaves,
-            )
-            .await?;
+    // A handoff is either a whole coin proof or the bare coin code, and the
+    // two encodings are disjoint: a proof carries the code plus the evidence,
+    // so a code always runs out of bytes as a proof, and a proof always leaves
+    // trailing bytes as a code (`CoinCode::from_str` rejects those). Reading
+    // the kind off the handoff is what lets the sender choose how much work to
+    // do without the recipient being told which command to run.
+    let handoff = match handoff {
+        Some(s) if s.trim().parse::<CoinProof>().is_ok() => {
+            Handoff::Proof(Box::new(s.trim().parse().expect("just parsed")))
         }
-        let amount = proof.code.amount;
-        wallet
-            .receive(&proof.code.coin())
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        write_keyfile(keyfile, &wallet.to_keyfile())?;
-        println!("received {amount}; balance is now {}", wallet.balance().0);
-        return Ok(());
-    }
-
-    // The handoff arrives either as one coin code or as individual flags. The
-    // recipient is part of it either way — it is the sender's statement of who
-    // the coin is for, and `wallet.receive` below checks it against this
-    // wallet's own address. Never substitute our own address here: that would
-    // make any leaked code claimable by whoever holds it.
-    let code = match coin {
-        Some(code) => code.parse::<CoinCode>().context("--coin")?,
-        None => CoinCode {
-            identifier: parse_hash32(identifier.context("--coin or --identifier is required")?)
-                .context("--identifier")?,
+        Some(s) => Handoff::Code(s.parse::<CoinCode>().context(
+            "the handoff is neither a coin code (from the sender's `send`) nor a coin proof \
+             (from their `coin-proof`)",
+        )?),
+        // The recipient is part of the handoff either way — it is the
+        // sender's statement of who the coin is for, and `wallet.receive`
+        // below checks it against this wallet's own address. Never substitute
+        // our own address here: that would make any leaked code claimable by
+        // whoever holds it.
+        None => Handoff::Code(CoinCode {
+            identifier: parse_hash32(
+                identifier.context("a handoff, or --identifier, is required")?,
+            )
+            .context("--identifier")?,
             recipient: parse_hash32(recipient.context(
-                "--coin or --recipient is required: the coin's payee is the sender's to state, \
-                 not the receiver's — ask the sender for the `--coin` code their `send` printed",
+                "a handoff, or --recipient, is required: the coin's payee is the sender's to \
+                 state, not the receiver's — ask the sender for the code their `send` printed",
             )?)
             .context("--recipient")?,
-            amount: amount.context("--coin or --amount is required")?,
-            nullifier: parse_hash32(nullifier.context("--coin or --nullifier is required")?)
+            amount: amount.context("a handoff, or --amount, is required")?,
+            nullifier: parse_hash32(nullifier.context("a handoff, or --nullifier, is required")?)
                 .context("--nullifier")?,
-        },
+        }),
     };
-    let (amount, nullifier) = (code.amount, code.nullifier);
 
-    // Verify the sender's transition landed on the ledger before crediting,
-    // when a vRPC and a validator key to pin its proofs to are configured.
-    match (vrpc, validator) {
-        (Some(vrpc), Some(validator)) => {
-            let validator = parse_validator(validator)?;
-            let (proof, provenance) = verified_inclusion(vrpc, archive, &validator, &nullifier)
-                .await?
-                .context(
-                    "the sender's transaction is not on the ledger (not in the vRPC window, \
-                     nor the archive if one is configured) — not crediting",
-                )?;
-            println!("  verified: sender's nullifier is on the ledger ({provenance})");
-            // Advance the account's trusted anchor to that root (the spec's
-            // "update accumulator" relation), verifying the append-only chain —
-            // the coin's inclusion was checked against this same root.
-            advance_anchor(
-                &mut wallet,
-                vrpc,
-                archive,
-                proof.signed_root.root,
-                proof.history_leaves,
-            )
-            .await?;
+    // Either way the coin is credited only against a verified `CoinProof`, so
+    // the same Merkle paths are walked: the publication proving the sender's
+    // transition landed at its block ordinal, and the exclusion proving the
+    // nullifier was absent from the window immediately before it. The kinds
+    // differ only in who fetched that evidence.
+    let proof = match handoff {
+        // The sender assembled it, so this verifies offline — no
+        // proof-service round-trip on the receiving side.
+        Handoff::Proof(proof) => {
+            anyhow::ensure!(
+                proof.verify(&validator, window),
+                "the coin proof failed verification against the pinned validator — not crediting"
+            );
+            println!(
+                "  verified: coin proof, offline (sender's spend at history ordinal {})",
+                proof.publication.block.ordinal
+            );
+            *proof
         }
-        (Some(_), None) | (None, Some(_)) => {
-            anyhow::bail!("--vrpc and --validator must be set together");
+        // Only the coin came over. Every part of the proof is derivable from
+        // it, so this wallet fetches the evidence and verifies the same object.
+        Handoff::Code(code) => {
+            let vrpc = vrpc.context(
+                "--vrpc is required to receive from a coin code: the publication and exclusion \
+                 proofs have to be fetched from somewhere — or ask the sender for a `coin-proof`, \
+                 which needs no service on this side",
+            )?;
+            assemble_coin_proof(vrpc, archive, &validator, window, code).await?
         }
-        (None, None) => {}
+    };
+
+    // The coin's ledgerState — the root containing the sender's finalisation —
+    // is the natural root to advance to, and the one its proofs were checked
+    // against. The vRPC is optional here: without it the anchor simply stays.
+    if let Some(vrpc) = vrpc {
+        advance_anchor(
+            &mut wallet,
+            vrpc,
+            archive,
+            proof.ledger_state(),
+            proof.publication.history_leaves,
+        )
+        .await?;
     }
 
+    let amount = proof.code.amount;
     // The coin as the *sender* addressed it. `receive` rejects it with
     // `WrongRecipient` unless it is payable to this wallet.
     wallet
-        .receive(&code.coin())
+        .receive(&proof.code.coin())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     write_keyfile(keyfile, &wallet.to_keyfile())?;
     println!("received {amount}; balance is now {}", wallet.balance().0);

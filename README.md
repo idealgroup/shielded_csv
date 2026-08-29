@@ -68,25 +68,25 @@ cargo build --release
 
 # which roles a node runs — payment intake, proof serving, archive — is
 # toggled per section in the config
-./target/release/node --config config/glass_coins.example.toml
+./target/release/glass node --config config/glass_coins.example.toml
 ```
 
 ```sh
 # ...and in another terminal
 CFG="--config config/glass_coins.example.toml"
-ALICE="./target/release/wallet $CFG --keyfile .data/alice.bin"
-BOB="./target/release/wallet $CFG --keyfile .data/bob.bin"
+ALICE="./target/release/glass wallet $CFG --keyfile .data/alice.bin"
+BOB="./target/release/glass wallet $CFG --keyfile .data/bob.bin"
 
 $ALICE init && $BOB init          # accounts are created offline
 $ALICE mint --amount 10           # bootstrap a balance
 $BOB address --new                # a fresh, unlinkable receiving address
 $ALICE send --to <address> --amount 3
 $ALICE coin-proof --coin <code>   # once the sigil lands; the code send printed
-$BOB receive --proof <proof>      # verified offline against --validator
+$BOB receive <proof>              # verified offline against --validator
 $ALICE balance && $BOB balance
 ```
 
-`wallet --help` documents the rest (`confirm`, `status`, diversified addresses,
+`glass wallet --help` documents the rest (`confirm`, `status`, diversified addresses,
 endpoint overrides).
 
 Configuration is one `glass_coins.toml`, bitcoin.conf style, with CLI flags
