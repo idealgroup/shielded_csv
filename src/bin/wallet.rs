@@ -120,9 +120,14 @@ enum Commands {
         #[arg(long)]
         amount: u64,
     },
-    /// Receive a coin someone sent to this account. With `--vrpc` and
-    /// `--validator` set, verifies the sender's transition landed on the
-    /// ledger (an inclusion proof for their nullifier) before crediting.
+    /// Receive a coin someone sent to this account.
+    ///
+    /// Two handoffs are accepted. With `--proof`, the sender assembled the
+    /// whole thing with `coin-proof` and it is verified locally against
+    /// `--validator`, with no service round-trip. With `--coin` (plus
+    /// `--vrpc` and `--validator`), this wallet fetches the proof itself:
+    /// an inclusion proof for the sender's nullifier, checking their
+    /// transition landed before crediting.
     Receive {
         /// A full coin proof printed by the sender's `coin-proof` — the coin
         /// plus its exclusion and publication proofs, verified locally
