@@ -42,7 +42,7 @@ $ALICE mint --amount 10           # bootstrap a balance
 $BOB address --new                # a fresh, unlinkable receiving address
 $ALICE send --to <address> --amount 3
 $ALICE coin-proof <code> > coin.proof          # once the sigil lands
-$BOB receive coin.proof                        # verified against --validator alone
+$BOB receive coin.proof
 $ALICE balance && $BOB balance
 ```
 
@@ -69,15 +69,12 @@ cargo test            # unit plus end-to-end wallet ↔ node flows
 
 What exists today is the node side: the consensus accumulator, the proofs
 served over it, the publishing path onto Bitcoin, and a wallet that drives all
-three. The client-side proof system is stubbed — the data flows carry the
-witnesses a real circuit needs, so the shape is right, but nothing is enforced
+three. The client-side proof system is stubbed so nothing is enforced
 cryptographically until it lands. The demo also has no bridge (`mint` credits a
 balance out of thin air) and no fee handling.
 
 ## Links
 
 - [Glass Coins protocol specification](https://hackmd.io/H7BO61ART0CazAh752K2eQ)
-- [Earlier design note](https://hackmd.io/0m_lNUfnTju2dciJCg9ZUA) (published
-  under the project's former name, Shielded CSV)
 - [API.md](API.md) — the services' HTTP endpoints
 - [Mutinynet](https://mutinynet.com/) — the signet the publishing path is tested on
