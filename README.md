@@ -51,9 +51,9 @@ endpoint overrides).
 
 Configuration is one `glass_coins.toml`, bitcoin.conf style, read from the
 working directory unless `--config` points elsewhere, with CLI flags taking
-precedence — see [`config/glass_coins.example.toml`](config/glass_coins.example.toml).
+precedence. See [`config/glass_coins.example.toml`](config/glass_coins.example.toml).
 Switching `da = "memory"` to `da = "mutinynet"` and supplying a funded key
-publishes to a real chain; [`config/mutinynet.toml`](config/mutinynet.toml) is a
+publishes to a real chain. [`config/mutinynet.toml`](config/mutinynet.toml) is a
 ready-made [Mutinynet](https://mutinynet.com/) setup.
 
 The HTTP endpoints every role exposes are documented in [API.md](API.md).
@@ -65,44 +65,14 @@ cargo test            # unit plus end-to-end wallet ↔ node flows
 ## Status
 
 > [!WARNING]
-> Experimental. Not audited, not for real money.
+> Experimental. Not completed, not audited, not for real money.
 
-**Working today**
-
-- Account-state transitions, signed and published in publisher-attributed
-  bundles, with a versioned on-chain framing.
-- Live publishing and scanning through the Taproot annex, exercised end-to-end
-  on Mutinynet.
-- The consensus accumulator: history mountain range, per-block sigil trees, and
-  the sliding-window sparse Merkle tree, with crash-consistent persistence and
-  checkpoints.
-- Real inclusion, non-inclusion, lifetime-range and consistency proofs, verified
-  client-side against a pinned signing key.
-- Three node roles in one binary over one shared ledger, config-toggled, with
-  the node shape chosen to match the roles enabled.
-- A CLI wallet: offline account creation, unlinkable diversified addresses,
-  mint / send / coin-proof / receive / confirm, and root advancement.
-- Sender-assembled coin proofs, so a recipient credits a payment by verifying
-  one handoff string against its pinned key rather than querying a service.
-- Keccak duplex-sponge hashing throughout, bit-compatible with the MORPS proof
-  system so the same digests can later be proved in-circuit.
-
-**Planned**
-
-- The client-side proof system. `TxProof` and `StateTransitionProof` are no-ops
-  today: the data flows carry all the right witnesses, but nothing is enforced
-  cryptographically yet. This is the big one, and most of what follows waits on
-  it.
-- A constant-size lifetime-uniqueness proof, folding the current growing list of
-  window tiles into one recursive object — and, once an account's history is
-  provable, enforcing lifetime uniqueness at intake rather than only in the
-  consensus window.
-- Coin accumulators and account finalisation, so coin validity becomes an
-  inclusion proof rather than a flat list hashed into the state commitment.
-- Freshly random per-finalisation key rotation, replacing the demo's
-  deterministic derivation.
-- Fork handling, which is what the currently-unchecked sigil anchor is for.
-- A bridge. `mint` credits a balance out of thin air today.
+What exists today is the node side: the consensus accumulator, the proofs
+served over it, the publishing path onto Bitcoin, and a wallet that drives all
+three. The client-side proof system is stubbed — the data flows carry the
+witnesses a real circuit needs, so the shape is right, but nothing is enforced
+cryptographically until it lands. The demo also has no bridge (`mint` credits a
+balance out of thin air) and no fee handling.
 
 ## Links
 

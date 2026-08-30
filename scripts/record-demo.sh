@@ -49,10 +49,11 @@ echo "trimming…"
 ffmpeg -v error -i "$WORK/raw.gif" -r "$FPS" "$WORK/frames/%05d.png"
 
 # Two different signals, because the two ends do not look alike. The launch is
-# a bare shell prompt; tmux opening jumps the frame size sharply, even though
-# the panes are still empty. The tail is the closed session: every frame after
-# it is identical, so the recording ends at the last frame that differs from
-# the final one.
+# a bare shell prompt; tmux opening jumps the frame size sharply, even with the
+# panes still empty. The tail is the closed session — a nearly blank screen, so
+# every frame of the demo proper encodes far larger than the final one. Both
+# are ratios rather than fixed sizes, and neither is confused by the cursor
+# blinking through the closing frames.
 read -r first last < <(
   cd "$WORK/frames"
   stat -c '%n %s' *.png | sort | awk '
@@ -60,8 +61,8 @@ read -r first last < <(
     END {
       for (i = 1; i <= NR; i++)
         if (size[i] >= size[1] * 1.3) { first = i; break }
-      last = NR
-      while (last > 1 && size[last] == size[NR]) last--
+      for (i = 1; i <= NR; i++)
+        if (size[i] >= size[NR] * 2) last = i
       print first, last
     }'
 )
