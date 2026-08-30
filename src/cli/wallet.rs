@@ -163,11 +163,11 @@ enum Commands {
     /// landed (see `confirm`).
     ///
     /// The proof is the only thing on stdout — what it proves is reported on
-    /// stderr — so `coin-proof --coin <code> > coin.proof` leaves a file the
-    /// recipient passes straight to `receive`.
+    /// stderr — so `coin-proof <code> > coin.proof` leaves a file the recipient
+    /// passes straight to `receive`.
     CoinProof {
-        /// The coin code printed by `send`.
-        #[arg(long)]
+        /// The coin code printed by `send` — either the string itself or the
+        /// path to a file holding it.
         coin: String,
     },
     /// Check the wallet's last published payment landed on the ledger: a
@@ -480,7 +480,15 @@ async fn coin_proof(
         anyhow::bail!("--vrpc and --validator are required to assemble a coin proof");
     };
     let validator = parse_validator(validator)?;
-    let code: CoinCode = coin.parse().context("--coin")?;
+    // The code may be given literally or as a file holding it.
+    let coin = match Path::new(coin).is_file() {
+        true => fs::read_to_string(coin)
+            .with_context(|| format!("reading the coin code from {coin}"))?
+            .trim()
+            .to_owned(),
+        false => coin.to_owned(),
+    };
+    let code: CoinCode = coin.parse().context("the coin code")?;
     let proof = assemble_coin_proof(vrpc, archive, &validator, window, code).await?;
     // Only the proof goes to stdout: `coin-proof … > coin.proof` then leaves a
     // file that is exactly the handoff, which `receive` takes by path.

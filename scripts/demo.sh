@@ -135,8 +135,8 @@ sender_pane() {
   # The sender does the proving: the coin plus the exclusion and publication
   # proofs. Only the proof itself goes to stdout, so redirecting it leaves a
   # file that is exactly the handoff, while what it proves still prints.
-  type_cmd "$w coin-proof --coin ${code:0:12}… > coin.proof"
-  $w coin-proof --coin "$code" > coin.proof
+  type_cmd "$w coin-proof ${code:0:12}… > coin.proof"
+  $w coin-proof "$code" > coin.proof
   echo
   pause "$READ_OUTPUT"
   pass_turn 6
