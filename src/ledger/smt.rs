@@ -1,6 +1,6 @@
 //! SMT-backed non-inclusion accumulator.
 //!
-//! Wraps [`sparse_merkle_tree`] with the crate's SHA-256 hasher and implements
+//! Wraps [`sparse_merkle_tree`] with the crate's Keccak hasher and implements
 //! [`Accumulator`] + [`NonInclusionAccumulator`] + [`RemovableAccumulator`].
 //! This is the structure a full node / validator maintains over the
 //! nullifiers of the last `B` DA blocks: new nullifiers are appended as
@@ -22,9 +22,9 @@ use sparse_merkle_tree::{
 };
 
 use super::accumulator::{Accumulator, NonInclusionAccumulator, RemovableAccumulator};
-use crate::hash::{Digest, Sha256SmtHasher, hash_bytes};
+use crate::hash::{Digest, KeccakSmtHasher, hash_bytes};
 
-type Smt = SparseMerkleTree<Sha256SmtHasher, H256, DefaultStore<H256>>;
+type Smt = SparseMerkleTree<KeccakSmtHasher, H256, DefaultStore<H256>>;
 
 /// Derive the SMT key under which `item` is stored.
 pub fn key_of(item: &Digest) -> Digest {
@@ -95,7 +95,7 @@ impl SmtAccumulator {
         proof: &CompiledNonInclusionProof,
     ) -> bool {
         CompiledMerkleProof(proof.0.clone())
-            .verify::<Sha256SmtHasher>(&to_h256(root), vec![(to_h256(key), H256::zero())])
+            .verify::<KeccakSmtHasher>(&to_h256(root), vec![(to_h256(key), H256::zero())])
             .unwrap_or(false)
     }
 
@@ -123,7 +123,7 @@ impl SmtAccumulator {
         proof: &CompiledInclusionProof,
     ) -> bool {
         CompiledMerkleProof(proof.0.clone())
-            .verify::<Sha256SmtHasher>(
+            .verify::<KeccakSmtHasher>(
                 &to_h256(root),
                 vec![(to_h256(&key_of(item)), to_h256(item))],
             )
@@ -313,7 +313,7 @@ impl NonInclusionAccumulator for SmtAccumulator {
         proof
             .proof
             .clone()
-            .verify::<Sha256SmtHasher>(&to_h256(root), vec![(to_h256(key), H256::zero())])
+            .verify::<KeccakSmtHasher>(&to_h256(root), vec![(to_h256(key), H256::zero())])
             .unwrap_or(false)
     }
 }
