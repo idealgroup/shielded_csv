@@ -56,7 +56,7 @@ use crate::ledger::{HistoryPoint, StateRoot};
 use crate::resource::id::{Address, IDSeed, PrivateKey};
 use crate::resource::value::Value;
 use crate::transaction::{Transaction, TxProof};
-use crate::vrpc::RangeNonInclusionResponse;
+use crate::vrpc::{InclusionResponse, RangeNonInclusionResponse};
 
 pub mod client;
 
@@ -145,17 +145,24 @@ impl Wallet {
     /// later signed root by a consistency proof — the spec's *Update Global
     /// Accumulator* check — and every node shape signs it.
     ///
+    /// The account's `ledger_state` is anchored at `root` too — the spec's
+    /// Genesis constraint (set `ledgerState` to the bound accumulator). The
+    /// caller must therefore have verified `root` (e.g. checked the
+    /// validator's signature): from here every newer root has to prove itself
+    /// an append-only successor via [`Self::try_advance_anchor`], with no
+    /// trust-on-first-use window left open.
+    ///
     /// Any real root is sound; a stale one only lengthens the genesis range,
     /// and the empty root degrades to the cold binding ([`ZERO_DIGEST`],
-    /// [`HistoryPoint::GENESIS`]). Nothing here needs connectivity — the
-    /// caller resolves where `root` came from.
+    /// [`HistoryPoint::GENESIS`], unanchored). Nothing here needs
+    /// connectivity — the caller resolves where `root` came from.
     pub fn generate_at(rng: &mut StdRng, root: StateRoot, at: HistoryPoint) -> Self {
         // An empty accumulator carries no history to anchor in, so it degrades
         // to the cold binding whatever point the caller named.
-        let (id_accumulator, key_anchor) = if root.digest() == ZERO_DIGEST {
-            (ZERO_DIGEST, HistoryPoint::GENESIS)
+        let (id_accumulator, ledger_state, anchor) = if root.digest() == ZERO_DIGEST {
+            (ZERO_DIGEST, StateRoot::empty(), HistoryPoint::GENESIS)
         } else {
-            (root.digest(), at)
+            (root.digest(), root, at)
         };
         Self::build(Persisted {
             seed: rng.random(),
@@ -164,11 +171,11 @@ impl Wallet {
             balance: 0,
             received_coins: Vec::new(),
             sent_coins: Vec::new(),
-            ledger_state: StateRoot::empty(),
+            ledger_state,
             last_nullifier: None,
-            anchor: HistoryPoint::GENESIS,
+            anchor,
             id_accumulator,
-            key_anchor,
+            key_anchor: anchor,
             addresses_issued: 1,
         })
     }
@@ -540,6 +547,94 @@ impl std::fmt::Display for CoinCode {
     }
 }
 
+/// The spec's **coin proof**: everything a receiver needs to verify a payment
+/// without querying any proof service — the coin ([`CoinCode`]) plus the
+/// sender-assembled evidence that its emitting transition is on the ledger:
+///
+/// - `finalisation`: the account-state finalisation proof (the PCD stub,
+///   [`TxProof`]);
+/// - `exclusion` (the spec's *exclusion proof* — a
+///   [`RangeNonInclusionResponse`]): the sender's nullifier absent from the
+///   consensus window as of the block *immediately before* its publication —
+///   "exclusion up to time `t`, published at `t' ≥ t`, `t' − t < B`", with a
+///   one-block gap. `None` only when the publication block is the ledger's
+///   first (there is no earlier window to be absent from);
+/// - `publication` (the spec's *publication proof* — an
+///   [`InclusionResponse`]): the sender's transition accepted on the ledger,
+///   at an authenticated block ordinal.
+///
+/// Each component response is self-verifying against its own validator-signed
+/// root, so [`Self::verify`] needs only the pinned validator key and the
+/// consensus window `B` — no service round-trip. Serialises to a hex string
+/// (like [`CoinCode`], just larger) for the sender-to-receiver handoff.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoinProof {
+    pub code: CoinCode,
+    pub finalisation: TxProof,
+    pub exclusion: Option<RangeNonInclusionResponse>,
+    pub publication: InclusionResponse,
+}
+
+impl CoinProof {
+    /// Verify the whole proof against the pinned `validator` for the consensus
+    /// window `window_blocks`: the publication proves `code.nullifier` was
+    /// accepted at its block ordinal `p`, and the exclusion proves it absent
+    /// from the window as of ordinal `p − 1` (both endpoints recomputed from
+    /// the publication, so a server or sender cannot substitute a tile from
+    /// elsewhere). A publication at ordinal 0 requires no exclusion — there is
+    /// no earlier window — and any tile whose window overlapped the
+    /// publication block would carry the nullifier and fail, so a verifying
+    /// exclusion is necessarily the tile at exactly `p − 1`.
+    pub fn verify(&self, validator: &XOnlyPublicKey, window_blocks: u32) -> bool {
+        if !self.publication.verify(validator, &self.code.nullifier) || !self.finalisation.verify()
+        {
+            return false;
+        }
+        let before_publication = HistoryPoint::at_leaf_count(self.publication.block.ordinal);
+        match &self.exclusion {
+            None => before_publication == HistoryPoint::GENESIS,
+            Some(exclusion) => {
+                before_publication > HistoryPoint::GENESIS
+                    && exclusion.verify(
+                        validator,
+                        &self.code.nullifier,
+                        before_publication,
+                        before_publication,
+                        window_blocks,
+                    )
+            }
+        }
+    }
+
+    /// The coin's `ledgerState` (the spec's Coin field): a ledger state that
+    /// contains the sender's finalisation — the signed root the publication
+    /// proof verifies against. It cannot exist when the coin is created and
+    /// committed (the sigil has not landed yet), so it is attached here,
+    /// post-landing and authenticated, rather than as a bare field on the
+    /// coin. Fork rollback — the field's consumer in the spec — waits on fork
+    /// handling.
+    pub fn ledger_state(&self) -> StateRoot {
+        self.publication.signed_root.root
+    }
+}
+
+impl std::fmt::Display for CoinProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let bytes = bincode::serde::encode_to_vec(self, bincode::config::standard())
+            .expect("coin proof serialises");
+        f.write_str(&hex::encode(bytes))
+    }
+}
+
+impl std::str::FromStr for CoinProof {
+    type Err = WalletError;
+
+    fn from_str(s: &str) -> Result<Self, WalletError> {
+        let bytes = hex::decode(s.trim()).map_err(|_| WalletError::BadCoinProof)?;
+        crate::wire::decode_exact(&bytes).ok_or(WalletError::BadCoinProof)
+    }
+}
+
 impl std::str::FromStr for CoinCode {
     type Err = WalletError;
 
@@ -562,6 +657,8 @@ pub enum WalletError {
     BadKeyfile,
     /// The string was not a valid coin handoff code.
     BadCoinCode,
+    /// The string was not a valid coin proof.
+    BadCoinProof,
     /// A new ledger root could not be proven to extend the wallet's trusted
     /// anchor (stale, forged, or missing consistency proof).
     UnchainableRoot,
@@ -575,6 +672,7 @@ impl std::fmt::Display for WalletError {
         match self {
             WalletError::BadKeyfile => write!(f, "keyfile is not a valid wallet"),
             WalletError::BadCoinCode => write!(f, "not a valid coin code"),
+            WalletError::BadCoinProof => write!(f, "not a valid coin proof"),
             WalletError::UnchainableRoot => write!(
                 f,
                 "the ledger root does not provably extend the wallet's trusted anchor"
@@ -864,6 +962,51 @@ mod tests {
         assert_ne!(cold.identity(), warm.identity());
     }
 
+    /// A warm generate anchors the account's ledger state at the bound root
+    /// (the spec's Genesis constraint), so there is no trust-on-first-use
+    /// window: a newer root must prove itself an append-only successor.
+    #[test]
+    fn warm_generate_anchors_the_ledger_state_at_the_bound_root() {
+        use crate::ledger::{Archival, Ledger, LedgerConfig};
+        use crate::testing::{bundle, sigil};
+
+        let mut ledger = Ledger::<Archival>::new(LedgerConfig::new(4));
+        ledger.ingest_block(1, [bundle(&[sigil(1)])]);
+        let (root1, leaves1) = (ledger.root(), ledger.history_leaf_count());
+
+        let mut rng: StdRng = rand::make_rng();
+        let mut w = Wallet::generate_at(&mut rng, root1, at(leaves1));
+        assert!(w.is_anchored());
+        assert_eq!(w.anchor(), at(leaves1));
+        assert_eq!(w.state.ledger_state, root1);
+
+        // A root that does not prove itself a successor is refused outright —
+        // no trust-on-first-use for a warm wallet.
+        assert_eq!(
+            w.clone()
+                .try_advance_anchor(StateRoot([9u8; 32]), at(leaves1 + 1), None),
+            Err(WalletError::UnchainableRoot)
+        );
+
+        // The genuine successor with its consistency proof advances.
+        ledger.ingest_block(2, [bundle(&[sigil(2)])]);
+        let (root2, leaves2) = (ledger.root(), ledger.history_leaf_count());
+        let proof = ledger.history_consistency_proof(leaves1, leaves2).unwrap();
+        w.try_advance_anchor(root2, at(leaves2), Some(&proof))
+            .unwrap();
+        assert_eq!(w.anchor(), at(leaves2));
+
+        // A first spend's sigil is anchored to the bound root's lineage, not
+        // the empty root: the wallet had a real anchor from birth.
+        w.mint(Value(2)).unwrap();
+        let (_, tx) = w.send(wallet(2).address(), Value(1)).unwrap();
+        assert_eq!(tx.sigil.anchor, root2.digest());
+
+        // Cold generation stays unanchored: trust-on-first-use remains the
+        // only option when no root was known at creation.
+        assert!(!Wallet::generate(&mut rng).is_anchored());
+    }
+
     /// Seed-only recovery: the blinds are derived, so the keyfile needs to
     /// remember only how many addresses were issued.
     #[test]
@@ -1118,6 +1261,114 @@ mod tests {
         let a = three.send(wallet(2).address(), Value(3)).unwrap().0;
         let b = four.send(wallet(2).address(), Value(4)).unwrap().0;
         assert_ne!(a.identifier, b.identifier);
+    }
+
+    /// The sender-assembled coin proof — exclusion + publication + stub
+    /// finalisation — verifies offline against the pinned validator, and each
+    /// component is bound: the endpoints of the exclusion are recomputed from
+    /// the publication ordinal, so no tile from elsewhere can stand in.
+    #[test]
+    fn a_coin_proof_verifies_offline_and_binds_its_components() {
+        use crate::archive::Archive;
+        use crate::testing::{bundle, sigil, validator_key};
+        use crate::transaction::TxProof;
+
+        const B: u32 = 2;
+        let key = validator_key(5);
+        let vpub = key.public();
+        let mut archive = Archive::new(B, key);
+
+        // Two filler blocks, then the spend lands in block 3 (ordinal 2).
+        archive.ingest_block(1, [bundle(&[sigil(1)])]);
+        archive.ingest_block(2, [bundle(&[sigil(2)])]);
+        let (mut alice, mut bob) = (wallet(1), wallet(2));
+        alice.mint(Value(10)).unwrap();
+        let (coin, tx) = alice.send(bob.address(), Value(3)).unwrap();
+        archive.ingest_block(3, [bundle(&[tx.sigil])]);
+
+        let code = CoinCode::new(&coin, tx.sigil.nullifier());
+        let publication = archive.inclusion(code.nullifier).unwrap();
+        let before = HistoryPoint::at_leaf_count(publication.block.ordinal); // 2
+        let exclusion = archive.range_non_inclusion(code.nullifier, before, before);
+        let proof = CoinProof {
+            code,
+            finalisation: TxProof,
+            exclusion,
+            publication,
+        };
+
+        // The receiver verifies the handoff string with no service round-trip,
+        // then credits the coin.
+        let wire: CoinProof = proof.to_string().parse().unwrap();
+        assert_eq!(wire, proof);
+        assert!(wire.verify(&vpub, B));
+        bob.receive(&wire.code.coin()).unwrap();
+        assert_eq!(bob.balance(), Value(3));
+
+        // Bound to the validator...
+        assert!(!proof.verify(&validator_key(6).public(), B));
+        // ...to the nullifier (a code for a different spend fails, even one
+        // that also landed)...
+        let mut tampered = proof.clone();
+        tampered.code.nullifier = sigil(1).nullifier();
+        assert!(!tampered.verify(&vpub, B));
+        // ...the exclusion is required once history precedes the
+        // publication...
+        let mut missing = proof.clone();
+        missing.exclusion = None;
+        assert!(!missing.verify(&vpub, B));
+        // ...and an exclusion tile from a different point is rejected: the
+        // expected endpoints are recomputed from the publication ordinal.
+        let mut moved = proof.clone();
+        moved.exclusion = archive.range_non_inclusion(proof.code.nullifier, at(1), at(1));
+        assert!(!moved.verify(&vpub, B));
+
+        // Garbage does not parse.
+        assert_eq!(
+            "not hex".parse::<CoinProof>().err(),
+            Some(WalletError::BadCoinProof)
+        );
+    }
+
+    /// A publication in the ledger's very first block needs no exclusion —
+    /// there is no earlier window — and cannot smuggle one in.
+    #[test]
+    fn a_first_block_coin_proof_carries_no_exclusion() {
+        use crate::archive::Archive;
+        use crate::testing::validator_key;
+        use crate::testing::{bundle, sigil};
+        use crate::transaction::TxProof;
+
+        const B: u32 = 2;
+        let key = validator_key(5);
+        let vpub = key.public();
+        let mut archive = Archive::new(B, key);
+
+        let (mut alice, bob) = (wallet(1), wallet(2));
+        alice.mint(Value(10)).unwrap();
+        let (coin, tx) = alice.send(bob.address(), Value(3)).unwrap();
+        archive.ingest_block(1, [bundle(&[tx.sigil])]);
+
+        let code = CoinCode::new(&coin, tx.sigil.nullifier());
+        let publication = archive.inclusion(code.nullifier).unwrap();
+        assert_eq!(publication.block.ordinal, 0);
+        let proof = CoinProof {
+            code,
+            finalisation: TxProof,
+            exclusion: None,
+            publication,
+        };
+        assert!(proof.verify(&vpub, B));
+        // The coin's ledgerState — a root containing the finalisation — is the
+        // publication proof's signed root.
+        assert_eq!(proof.ledger_state(), proof.publication.signed_root.root);
+
+        // A stray exclusion attached to a first-block publication is refused.
+        archive.ingest_block(2, [bundle(&[sigil(2)])]);
+        let mut padded = proof.clone();
+        padded.exclusion = archive.range_non_inclusion(proof.code.nullifier, at(2), at(2));
+        assert!(padded.exclusion.is_some());
+        assert!(!padded.verify(&vpub, B));
     }
 
     #[test]

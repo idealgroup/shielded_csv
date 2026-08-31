@@ -2,7 +2,16 @@
 
 A demo of the **Glass Coins** protocol: a privacy ledger whose state lives
 in the Taproot **annex** of Bitcoin transactions (the DA layer), not in a separate
-chain. Spec: https://hackmd.io/0m_lNUfnTju2dciJCg9ZUA and https://hackmd.io/H7BO61ART0CazAh752K2eQ
+chain. Spec: https://hackmd.io/H7BO61ART0CazAh752K2eQ (the protocol spec — the
+camera-ready "Glass Coins"/sheaf document lives at this URL now) and
+https://hackmd.io/0m_lNUfnTju2dciJCg9ZUA (the older working design notes). The
+protocol spec has renamed non-inclusion proofs to **exclusion proofs** and
+inclusion proofs to **publication proofs** (and the Finalise relation to
+**Ratchet**); the ledger/service query surface keeps the older names
+(`non_inclusion`/`inclusion`), while the coin proof (`CoinProof`), which the
+spec defines in the new vocabulary, uses the spec's. A codebase-wide rename to
+the spec's terms is deferred — pure churn across APIs, endpoints, and docs
+with no behavioural gain.
 
 ## What a client posts
 
@@ -36,8 +45,12 @@ needs fork handling the demo does not have.
 **Coins are not posted to DA.** A coin is the value object that moves between
 accounts: `send` emits one, it is transmitted off-chain to the recipient as a
 `CoinCode { identifier, recipient, amount, nullifier }`, and `receive` credits it
-after checking the sender's sigil landed. A coin's validity/uniqueness lives in
-the account's client-side PCD (stubbed here), not in a DA publication.
+after checking the sender's sigil landed. The full handoff is the spec's **coin
+proof** (`CoinProof`): the code plus the sender-fetched exclusion + publication
+responses (and the stub finalisation proof), which the receiver verifies
+offline against the pinned validator — the bare code with a receiver-side
+lookup remains the fallback. A coin's validity/uniqueness lives in the
+account's client-side PCD (stubbed here), not in a DA publication.
 
 The code names its **payee**, and the receiver checks that against its own
 identity (`BalanceError::WrongRecipient`) rather than asserting it — a receiver
@@ -93,9 +106,10 @@ Three structures hang off that one root:
    the block's accepted sigils, its root in that block's history leaf. The leaf is
    the spec's `(sigil, publisher)` tuple: `H(nullifier ‖ cm(σ) ‖ sig ‖ publisher)`,
    one flat tagged `hash_bytes` (`claim::sigil::inclusion_leaf`) over fixed-width
-   components. Odd levels **promote** the trailing node rather than duplicating it;
-   with `hash_bytes`/`hash_pair` tag separation that rules out the shape ambiguity
-   duplication admits. Answers "was this ever accepted?" → **finality**.
+   components. The tree is `merkle_cbt`'s complete binary tree — its shape is
+   fixed by the leaf count, with no duplicated trailing node — and
+   `hash_bytes`/`hash_pair` tag separation rules out leaf/inner-node ambiguity.
+   Answers "was this ever accepted?" → **finality**.
 2. **Non-inclusion SMT** — sorted, merklized set of the nullifiers in the last
    `window_blocks` (**B**), its post-block root in that block's history leaf.
    Answers "is this unspent right now?" → **uniqueness** within the window.
@@ -217,7 +231,12 @@ recovery restores every address. `AccountState.identity` pins the one identity;
 
 **The accumulator is a creation lower bound, not a freshness requirement**, so
 `generate` never needs connectivity. `Wallet::generate_at` binds the best root the
-device knows; `Wallet::generate` falls back to the empty one. A stale or empty root
+device knows; `Wallet::generate` falls back to the empty one. A warm
+`generate_at` also anchors the account's `ledger_state` at that root — the
+spec's Genesis constraint (set `ledgerState` to the bound accumulator) — so a
+warm wallet has no trust-on-first-use window: every later root must prove
+itself an append-only successor by consistency proof. Only a cold wallet still
+TOFUs its first real root. A stale or empty root
 is sound — it only lengthens the genesis lifetime-uniqueness range, and the empty
 root degenerates to the full-history range (`Wallet::range_anchor()` widens
 `HistoryPoint::GENESIS` to the first leaf) that is the defined fallback. Consequently `next_nullifier()` is **stable from birth**:
@@ -321,6 +340,28 @@ tracked together:
 - **No finalization / coin `time`.** `StateTransitionProof::finalise` doesn't move coins
   to a finalised set or set coin times; the spec's "time is set on account finalization"
   is unmodeled, so a coin's valid non-inclusion range can't be derived from its time.
+  The `Coin` object also has no bare `ledgerState` field: that root — the
+  ledger state containing the sender's finalisation, which a fork rollback
+  would consult — travels authenticated inside the coin proof's publication
+  response instead, and nothing can consume it for rollback until fork
+  handling exists. (`memo` was dropped from the spec.)
+- ~~Coin proofs travel receiver-side, not sender-side~~ **Built (interim)**:
+  `CoinProof` (`src/wallet`) is the spec's sender-assembled coin proof — the
+  coin code, the stub finalisation proof, the **exclusion** of the sender's
+  nullifier as of the block before its publication, and the **publication**
+  proof — one hex handoff string, whose publication-side signed root is the
+  coin's `ledgerState` (`CoinProof::ledger_state`).
+  `wallet coin-proof --coin <code>` assembles it once the sigil lands;
+  `receive --proof` verifies it locally against the pinned validator with no
+  proof-service round-trip (`--vrpc` is then only used to advance the
+  anchor). The exclusion tile is fetched *post*-landing: the historical
+  window immediately preceding the publication block is the same evidence a
+  pre-publication fetch would pin, so nothing persists between `send` and
+  `coin-proof` — and since any tile whose window overlaps the publication
+  block would carry the nullifier and fail, a verifying tile sits at exactly
+  that ordinal, which is the spec's `t' − t < B` at a one-block gap. The
+  finalisation component stays the PCD stub;
+  `receive --coin` (receiver-side lookup) remains the online fallback.
 - ~~Pruned nodes drop the inclusion accumulator~~ **Resolved**: every shape
   maintains the same history MMR, so all node shapes sign identical roots;
   `/inclusion` proof *service* stays on `Archival`/archive, per spec.
@@ -329,19 +370,50 @@ tracked together:
   can prove *which block* a past spend landed in. This is the spec's "verify
   sigil inclusion proof in the current block" constraint, which a flat
   all-sigils MMR cannot express.
-- **The consensus accumulator is block-structured, not a flat sigil MMR.** The
-  spec describes an insertion-order MMR of `(sigil, publisher)` tuples over the
-  whole history; here each block trees its own sigils and the history MMR holds
-  one leaf per block. It proves the same predicates — ancestry for *Update
-  Global Accumulator*, inclusion for coin validity, neither of which references
-  a per-sigil MMR position — and additionally yields the block ordinal above.
-  The trade is a `(block, index)` coordinate in place of a global sigil index.
+- ~~The consensus accumulator is block-structured, not a flat sigil MMR~~
+  **Resolved upstream**: the protocol spec's Accumulator section now specifies
+  exactly this block-structured design — one history-MMR leaf per
+  nullifier-bearing block, `hash(height ‖ smt_root ‖ sigil_root)`, with the
+  block's sigils in a per-block binary tree. Only the older design-notes doc
+  still sketches an insertion-order MMR of `(sigil, publisher)` tuples.
 - **Key rotation after genesis is BIP32-deterministic** (child `index + 1`), where the
   spec picks each finalised state's next key at random and carries it in the account
-  state. Genesis itself now follows the spec (`H(seed, com(ledger))` — see Account
-  keys); the rotation scheme is a separate, larger change.
+  state (its `Ratchet` relation: the account's `nullifier` field holds the upcoming
+  key, re-drawn at random each ratchet). Genesis itself follows the spec
+  (`H(seed, com(ledger))` — see Account keys); the rotation scheme is a separate,
+  larger change.
 - **The sigil `anchor` is signed but unchecked** — no fork handling exists to check it
   against; enforcement waits on fork handling the demo does not have.
+- **The archive serves full-history publication proofs, which the spec does
+  not ask of it.** The spec's archival node stores "all sigils (but not
+  signatures)" and serves only *exclusion* proofs; publication proofs are the
+  vRPC's, and the payment flow has the sender fetch its own right after
+  publishing. The demo's archive additionally answers "was this nullifier
+  *ever* accepted?" from the nullifier alone — the receiver-side fallback for
+  old spends — and storing full 160-byte sigil records (signature included)
+  is that capability's cost: the inclusion leaf commits to the signature, so
+  serving a recomputable proof to someone who holds only the nullifier
+  requires the preimage. Considered and deferred: a hash-only log
+  (`(nullifier, leaf_hash)`, 64 B/sigil) where the *requester* supplies the
+  sigil preimage — spec-faithful and ~60% smaller, but it makes old-spend
+  proofs sender-only (the receiver fallback and `confirm` beyond `B'` stop
+  working) for a saving the demo doesn't need; revisit if archive disk
+  pressure becomes real or once the PCD settles the query patterns.
+- **TODO (decide): bundle annotation — publisher pubkey vs. address.** The
+  protocol spec's Sigil-bundle section now says sigils are annotated with the
+  publisher's *address* (earlier revisions said "ID"); the code annotates with
+  the publisher's x-only **pubkey**, which the bundle signature is verified
+  under. An address annotation would let a future fee-claim circuit open the
+  annotation against the publisher's own account (the same address-equality
+  check as receiving a coin), but an address cannot verify a signature — and a
+  leaf binding an address *not* cryptographically tied to the verified signing
+  key would let any publisher attribute its sigils to someone else's address,
+  breaking preconfirmation accountability. If the spec wording is deliberate,
+  the sound shape is additive: carry both the signing key and a fee address in
+  the bundle (address inside the signed preimage) and bind both in the
+  inclusion leaf — a consensus-format change, so do it together with the fee
+  design, not before. Pending: confirm intent with the spec authors (publishers
+  also have no accounts/addresses in the demo yet).
 
 ## Conventions
 
