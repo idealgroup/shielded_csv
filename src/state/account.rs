@@ -54,6 +54,38 @@ pub struct GenesisAccount {
 }
 
 impl GenesisAccount {
+    /// Initialise an account_state given a genesis_state.
+    fn initialise(
+        &self,
+        genesis_claim: &(Sigil, sigil::InclusionProof, u128),
+        account_state: &AccountState,
+    ) -> StateTransitionProof {
+        let (sigil, sigil_inclusion_proof, blind) = genesis_claim;
+
+        // Check genesis state commitment is consistent with sigil
+        assert_eq!(self.commit(*blind), sigil.msg);
+
+        // The account state must commit to the genesis key and to the identity
+        // — both per spec functions of `id = (seed, com(ledger))`, so both are
+        // bound to the very ledger accumulator the state is anchored to, not to
+        // the seed alone.
+        let accumulator = account_state.ledger_state.digest();
+        let genesis_key = self
+            .seed
+            .genesis_privkey(&accumulator)
+            .derive_pubkey();
+        assert_eq!(account_state.public_key, genesis_key);
+        assert_eq!(sigil.pubkey, genesis_key);
+        assert_eq!(
+            account_state.identity,
+            self.seed.identity(&accumulator)
+        );
+
+        assert!(sigil_inclusion_proof.verify());
+
+        StateTransitionProof::Genesis
+    }
+
     pub fn commit(&self, blind: u128) -> AccountStateCommitment {
         commit_genesis_state(&self.privkey, blind)
     }
@@ -196,42 +228,8 @@ impl StateTransitionProof {
 }
 
 impl State for AccountState {
-    type Genesis = GenesisAccount;
-    type GenesisClaim = (Sigil, sigil::InclusionProof, u128);
     type Claim = Coin;
     type ValidityProof = StateTransitionProof;
-
-    /// Initialise an account_state given a genesis_state.
-    fn genesis(
-        genesis_state: &GenesisAccount,
-        genesis_claim: &(Sigil, sigil::InclusionProof, u128),
-        account_state: &Self,
-    ) -> Self::ValidityProof {
-        let (sigil, sigil_inclusion_proof, blind) = genesis_claim;
-
-        // Check genesis state commitment is consistent with sigil
-        assert_eq!(genesis_state.commit(*blind), sigil.msg);
-
-        // The account state must commit to the genesis key and to the identity
-        // — both per spec functions of `id = (seed, com(ledger))`, so both are
-        // bound to the very ledger accumulator the state is anchored to, not to
-        // the seed alone.
-        let accumulator = account_state.ledger_state.digest();
-        let genesis_key = genesis_state
-            .seed
-            .genesis_privkey(&accumulator)
-            .derive_pubkey();
-        assert_eq!(account_state.public_key, genesis_key);
-        assert_eq!(sigil.pubkey, genesis_key);
-        assert_eq!(
-            account_state.identity,
-            genesis_state.seed.identity(&accumulator)
-        );
-
-        assert!(sigil_inclusion_proof.verify());
-
-        StateTransitionProof::Genesis
-    }
 
     /// Add a coin to the account state, producing a validity proof for the new
     /// state. A coin addressed to this account is credited (incoming); anything
