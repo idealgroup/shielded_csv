@@ -1,15 +1,16 @@
 //! A minimal client wallet over a real [`AccountState`].
 //!
 //! The wallet is the user-facing side of the protocol — the counterpart to the
-//! [`Publisher`](crate::publisher::Publisher). It owns a BIP32 master seed and a
-//! real account state (balance + coins), and mirrors ZeroSync's ZKCoins/Coins
-//! wallet: `send` debits a real balance, produces a [`Coin`] for the recipient,
-//! signs the account-state transition as a [`Transaction`], and POSTs it.
+//! [`Publisher`](crate::publisher::Publisher). It owns a BIP32 master seed and
+//! a real account state (balance + coins): `send` debits that balance, produces
+//! a [`Coin`] for the recipient, signs the account-state transition as a
+//! [`Transaction`], and POSTs it.
 //!
 //! # Account ID, addresses, and keys
 //!
-//! Everything hangs off an [`ID`] — the spec's `(randomSeed, ledgerAccumulator)`
-//! — fixed once at [`Wallet::generate`] and never moved:
+//! Everything hangs off an [`ID`](crate::resource::id::ID) — the spec's
+//! `(randomSeed, ledgerAccumulator)` — fixed once at [`Wallet::generate`] and
+//! never moved:
 //!
 //! - the **identity** digest ([`IDSeed::identity`]), which the committed
 //!   [`AccountState::identity`] pins and every address opens to;

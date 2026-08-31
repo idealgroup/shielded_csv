@@ -2,6 +2,7 @@
 name = "glass-coins"
 version = "0.1.0"
 edition = "2024"
+description = "Demo of the Glass Coins protocol: private payments settled in the Taproot annex of ordinary Bitcoin transactions"
 # Bounded by the dependency graph (enum-ordinalize); the crate itself needs
 # 1.88+ (edition-2024 let chains).
 rust-version = "1.89"

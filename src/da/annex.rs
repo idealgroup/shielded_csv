@@ -280,11 +280,10 @@ impl AnnexDa {
             });
         }
 
-        // WARN/TODO(Luckylee): Spends every UTXO (no coin selection): this consolidates the publisher
-        // wallet down to the single change output, which the next publish then
-        // reuses. This may be unintended when you call this - so we might need a sanity check for
-        // dust utxos or an upper limit here (e.g. use only the largest utxos until the fees are
-        // covered)
+        // Spends every UTXO: there is no coin selection, so each publish
+        // consolidates the publisher wallet down to its single change output,
+        // which the next publish then reuses. A funding wallet holding UTXOs
+        // meant for anything else should not be used here.
         //
         // Assumes sequential publishing — a second publish before this
         // tx is visible would double-spend the same inputs.

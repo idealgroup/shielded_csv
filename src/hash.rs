@@ -2,15 +2,15 @@
 //!
 //! Everything downstream only ever sees 32-byte digests, so the hash choice is
 //! localised to this module. The construction is the MORPS proof system's
-//! `morps-hash` (<https://github.com/idealgroup/MORPS>), replicated
-//! bit-for-bit: an **overwrite-mode duplex sponge** over Keccak-f[1600] —
-//! state 200 bytes held as 25 little-endian `u64` lanes, rate 136 bytes
-//! (1088 bits), capacity 512 bits — with **no `pad10*1`**. A raw duplex is
-//! collision-safe only across fixed-length or length-framed inputs, so every
-//! absorption here carries a domain tag, and the variable-length one an
-//! absorbed length as well. Matching MORPS exactly is the point: its GKR
-//! prover arithmetizes this one primitive, so every digest produced here is a
-//! statement that prover can prove without a new domain registry entry.
+//! `morps-hash`, replicated bit-for-bit: an **overwrite-mode duplex sponge**
+//! over `Keccak-f[1600]` — state 200 bytes held as 25 little-endian `u64`
+//! lanes, rate 136 bytes (1088 bits), capacity 512 bits — with **no
+//! `pad10*1`**. A raw duplex is collision-safe only across fixed-length or
+//! length-framed inputs, so every absorption here carries a domain tag, and
+//! the variable-length one an absorbed length as well. Matching MORPS exactly
+//! is the point: its GKR prover arithmetizes this one primitive, so every
+//! digest produced here is a statement that prover can prove without a new
+//! domain registry entry.
 //!
 //! # Domain separation
 //!
@@ -45,7 +45,7 @@ const TAG_BYTES: u8 = 0x10;
 /// morps-hash's `MERKLE_NODE`.
 const TAG_PAIR: u8 = 0x11;
 
-/// Sponge width in bytes (Keccak-f[1600]).
+/// Sponge width in bytes (`Keccak-f[1600]`).
 const WIDTH: usize = 200;
 
 /// Duplex rate in bytes (1088 bits). Capacity is `WIDTH - RATE` = 512 bits,
@@ -71,7 +71,7 @@ impl Sponge {
         }
     }
 
-    /// Keccak-f[1600] on the byte state, read and written as little-endian
+    /// `Keccak-f[1600]` on the byte state, read and written as little-endian
     /// lanes (the lane encoding Keccak defines).
     fn permute(&mut self) {
         let mut lanes = [0u64; 25];

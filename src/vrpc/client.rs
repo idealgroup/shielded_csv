@@ -1,6 +1,6 @@
 //! HTTP client for a vRPC's REST API (see [`crate::vrpc::server`]).
 //!
-//! A thin wrapper over the shared [`HttpClient`](crate::rpc::HttpClient): the
+//! A thin wrapper over the shared [`HttpClient`]: the
 //! vRPC is untrusted, so responses are self-verifying — [`VrpcClient::root`]
 //! returns a validator-signed root and [`VrpcClient::non_inclusion`] a proof
 //! that verifies against it. A caller pins the validator's public key and

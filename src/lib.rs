@@ -31,6 +31,7 @@ pub mod resource;
 
 pub mod claim;
 
+pub mod cli;
 pub mod config;
 
 pub mod account;

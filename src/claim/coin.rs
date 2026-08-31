@@ -1,7 +1,7 @@
 //! Coins: the value-bearing objects an account sends and receives.
 //!
-//! Adopts the ZKCoins model: a coin has a unique `identifier` (derived from the
-//! sending account state), a `recipient` [`Address`], and an `amount`. The
+//! A coin has a unique `identifier` (derived from the sending account state),
+//! a `recipient` [`Address`], and an `amount`. The
 //! account-side balance mechanics live on [`AccountState`]; the proofs here are
 //! placeholders for the eventual client-side circuit.
 
@@ -36,8 +36,9 @@ pub type CoinId = Digest;
 /// for free. Without it a future circuit would have nothing to check them
 /// against: the recipient and amount would remain purely receiver-asserted.
 ///
-/// The base construction is ZKCoins' (`hash(account_state_hash ‖ index)`),
-/// extended here. Note the spec instead calls a coinID a "random string" whose
+/// The base construction is `hash(account_state_hash ‖ index)`, extended here
+/// with the payee and amount. Note the spec instead calls a coinID a "random
+/// string" whose
 /// "construction does not need to be checked by the circuit"; deriving it is a
 /// deliberate departure — it is what carries the payee binding, and the
 /// per-state `index` keeps identifiers distinct within one account state.

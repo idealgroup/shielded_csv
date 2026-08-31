@@ -20,8 +20,9 @@
 //!
 //! For each publication in a DA block, [`Ledger::ingest_block`]:
 //!
-//! 1. parses the payload as a bundle of wire-encoded [`Sigil`]s
-//!    (malformed payloads are rejected whole),
+//! 1. parses the payload as a bundle of wire-encoded
+//!    [`Sigil`](crate::claim::sigil::Sigil)s (malformed payloads are rejected
+//!    whole),
 //! 2. checks the sigil signature,
 //! 3. rejects nullifiers already seen within the window (double spends),
 //!    including duplicates inside the same block,
@@ -87,7 +88,7 @@ pub struct LedgerConfig {
     /// proofs against historical roots (what a vRPC does over `B'`).
     pub retention_blocks: u32,
     /// Whether a disk-backed ledger persists grid window snapshots (see
-    /// [`SnapshotStore`]) — an *archive* capability: the store grows without
+    /// `SnapshotStore`) — an *archive* capability: the store grows without
     /// bound and lets grid tiles be served over any gap. `false` (the
     /// default) keeps a vRPC's serving reach bounded by `retention_blocks`
     /// and its disk footprint bounded by the window sidecar.
@@ -862,7 +863,7 @@ impl HistoricalNonInclusion {
 /// # Coordinates
 ///
 /// Endpoints are [`HistoryPoint`]s; a tile's
-/// [`ordinal`](HistoricalNonInclusion::ordinal) is a 0-based leaf index. Ranges
+/// [`ordinal`](BlockCommitment::ordinal) is a 0-based leaf index. Ranges
 /// are requested in points and checked in ordinals, with
 /// [`HistoryPoint::tip_ordinal`] the one conversion between them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
