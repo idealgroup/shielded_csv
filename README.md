@@ -1,6 +1,6 @@
-# shielded_csv
+# glass_coins
 
-A demo implementation of [Shielded CSV](https://hackmd.io/0m_lNUfnTju2dciJCg9ZUA):
+A demo implementation of [Glass Coins](https://hackmd.io/H7BO61ART0CazAh752K2eQ):
 private payments on Bitcoin without a separate chain. Transfers happen off-chain;
 the only thing published, inside the Taproot annex of ordinary Bitcoin
 transactions, is a small nullifier that spends the sender's previous account
@@ -13,7 +13,7 @@ Requires [Rust](https://www.rust-lang.org/tools/install) 1.89 or newer
 
 ```sh
 # run a node (publisher, proof server, and archive roles are toggled in the config)
-cargo run --bin node -- --config config/shielded_csv.example.toml
+cargo run --bin node -- --config config/glass_coins.example.toml
 
 # run the wallet CLI
 cargo run --bin wallet -- --help

@@ -13,15 +13,15 @@
 
 use secp256k1::SecretKey;
 
-use shielded_csv::archive::Archive;
-use shielded_csv::claim::sigil::{decode_bundle, encode_bundle};
-use shielded_csv::da::memory::{MemoryDa, MemoryScanner};
-use shielded_csv::da::{NullifierDa, NullifierScanner};
-use shielded_csv::ledger::{HistoryPoint, ValidatorKey};
-use shielded_csv::publisher::{Publisher, PublisherConfig, PublisherKey, SubmitError};
-use shielded_csv::resource::value::Value;
-use shielded_csv::vrpc::{Vrpc, VrpcConfig};
-use shielded_csv::wallet::{CoinCode, Wallet, WalletError};
+use glass_coins::archive::Archive;
+use glass_coins::claim::sigil::{decode_bundle, encode_bundle};
+use glass_coins::da::memory::{MemoryDa, MemoryScanner};
+use glass_coins::da::{NullifierDa, NullifierScanner};
+use glass_coins::ledger::{HistoryPoint, ValidatorKey};
+use glass_coins::publisher::{Publisher, PublisherConfig, PublisherKey, SubmitError};
+use glass_coins::resource::value::Value;
+use glass_coins::vrpc::{Vrpc, VrpcConfig};
+use glass_coins::wallet::{CoinCode, Wallet, WalletError};
 
 #[tokio::test]
 async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {

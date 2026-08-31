@@ -32,21 +32,21 @@ use clap::{Parser, Subcommand};
 
 use secp256k1::XOnlyPublicKey;
 
-use shielded_csv::archive::client::ArchiveClient;
-use shielded_csv::config::Config;
-use shielded_csv::hash::ZERO_DIGEST;
-use shielded_csv::ledger::{HistoryPoint, StateRoot, WINDOW_BLOCKS};
-use shielded_csv::resource::{id::Address, value::Value};
-use shielded_csv::vrpc::client::VrpcClient;
-use shielded_csv::wallet::{CoinCode, PublisherClient, Wallet};
+use glass_coins::archive::client::ArchiveClient;
+use glass_coins::config::Config;
+use glass_coins::hash::ZERO_DIGEST;
+use glass_coins::ledger::{HistoryPoint, StateRoot, WINDOW_BLOCKS};
+use glass_coins::resource::{id::Address, value::Value};
+use glass_coins::vrpc::client::VrpcClient;
+use glass_coins::wallet::{CoinCode, PublisherClient, Wallet};
 
 #[derive(Parser, Debug)]
-#[command(name = "wallet", about = "A CLI wallet for the shielded_csv protocol")]
+#[command(name = "wallet", about = "A CLI wallet for the Glass Coins protocol")]
 struct Cli {
-    /// The shared `shielded_csv.toml` config file (see the `config` module):
+    /// The shared `glass_coins.toml` config file (see the `config` module):
     /// the wallet reads the top level plus `[wallet]`, and derives its
     /// service endpoints from the `[publisher]`/`[vrpc]`/`[archive]`
-    /// sections. CLI flags win; `shielded_csv.toml` in the current directory
+    /// sections. CLI flags win; `glass_coins.toml` in the current directory
     /// is used when `--config` is not given.
     #[arg(long)]
     config: Option<PathBuf>,

@@ -1,6 +1,6 @@
-# shielded_csv
+# glass_coins
 
-A demo of the **Shielded CSV / Sheaf** protocol: a privacy ledger whose state lives
+A demo of the **Glass Coins** protocol: a privacy ledger whose state lives
 in the Taproot **annex** of Bitcoin transactions (the DA layer), not in a separate
 chain. Spec: https://hackmd.io/0m_lNUfnTju2dciJCg9ZUA and https://hackmd.io/H7BO61ART0CazAh752K2eQ
 
@@ -156,8 +156,8 @@ style. The ledger takes the most capable shape any enabled role needs:
 
 HTTP endpoints for all three services are listed in `API.md`.
 
-Config: one `shielded_csv.toml`, CLI > file > default, `deny_unknown_fields`. See
-`config/shielded_csv.example.toml` and `config/mutinynet.toml`.
+Config: one `glass_coins.toml`, CLI > file > default, `deny_unknown_fields`. See
+`config/glass_coins.example.toml` and `config/mutinynet.toml`.
 `config/mutinynet.toml` references a **test-only** key that must only ever be funded
 on Mutinynet.
 

@@ -1,4 +1,4 @@
-//! The shielded_csv node: one process running any combination of the three
+//! The Glass Coins node: one process running any combination of the three
 //! service roles, selected in the config (`enable = true` per section) —
 //! bitcoind-style.
 //!
@@ -31,28 +31,28 @@ use secp256k1::SecretKey;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
-use shielded_csv::archive::server as archive_server;
-use shielded_csv::archive::{Archive, server::SharedArchive};
+use glass_coins::archive::server as archive_server;
+use glass_coins::archive::{Archive, server::SharedArchive};
 
-use shielded_csv::config::Config;
-use shielded_csv::da::memory::MemoryDa;
-use shielded_csv::da::{NullifierDa, NullifierScanner};
-use shielded_csv::ledger::{
+use glass_coins::config::Config;
+use glass_coins::da::memory::MemoryDa;
+use glass_coins::da::{NullifierDa, NullifierScanner};
+use glass_coins::ledger::{
     Archival, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, ValidatorKey, WINDOW_BLOCKS,
     share,
 };
-use shielded_csv::publisher::server as publisher_server;
-use shielded_csv::publisher::{Publisher, PublisherConfig, PublisherKey, server::SharedPublisher};
-use shielded_csv::vrpc::server as vrpc_server;
-use shielded_csv::vrpc::{FullVrpc, Vrpc, VrpcConfig};
+use glass_coins::publisher::server as publisher_server;
+use glass_coins::publisher::{Publisher, PublisherConfig, PublisherKey, server::SharedPublisher};
+use glass_coins::vrpc::server as vrpc_server;
+use glass_coins::vrpc::{FullVrpc, Vrpc, VrpcConfig};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "node",
-    about = "Run the shielded_csv node (services selected in the config)"
+    about = "Run the Glass Coins node (services selected in the config)"
 )]
 struct Opts {
-    /// The shared `shielded_csv.toml` config file (see the `config` module).
+    /// The shared `glass_coins.toml` config file (see the `config` module).
     /// Services are enabled per section (`enable = true`); CLI flags below
     /// override the shared top-level settings.
     #[arg(long)]
@@ -260,7 +260,7 @@ impl<D: NullifierDa> Committer<D> {
         height: u32,
         block_hash: [u8; 32],
         payloads: &[Vec<u8>],
-    ) -> std::io::Result<shielded_csv::ledger::BlockOutcome> {
+    ) -> std::io::Result<glass_coins::ledger::BlockOutcome> {
         match self {
             Self::PublisherPruned(p) => {
                 p.lock()
@@ -560,7 +560,7 @@ where
     D::Handle: Send,
     D::Error: Send,
     D::Scanner: Send,
-    S: shielded_csv::ledger::SigilStore + Send + 'static,
+    S: glass_coins::ledger::SigilStore + Send + 'static,
 {
     tokio::spawn(async move {
         loop {
@@ -571,7 +571,7 @@ where
                     publisher.next_bundle()
                 };
                 let Some(bundle) = next else { break };
-                let payload = shielded_csv::claim::sigil::encode_bundle(&bundle);
+                let payload = glass_coins::claim::sigil::encode_bundle(&bundle);
                 match da.publish(&payload).await {
                     Ok(_) => println!(
                         "flushed 1 bundle ({} sigils) to the DA layer",
@@ -629,8 +629,8 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
 
 async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
     use bitcoin::hashes::Hash;
-    use shielded_csv::da::annex::AnnexDa;
-    use shielded_csv::da::network::BitcoinNetwork;
+    use glass_coins::da::annex::AnnexDa;
+    use glass_coins::da::network::BitcoinNetwork;
 
     let secret = settings
         .secret

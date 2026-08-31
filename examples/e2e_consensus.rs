@@ -5,8 +5,7 @@
 //! handoff from sender to receiver is manual here — over the wire it will go
 //! through the publisher / web wallets.
 
-use rand::{RngExt, rngs::StdRng};
-use shielded_csv::{
+use glass_coins::{
     ledger::StateRoot,
     resource::{
         id::{ID, IDSeed},
@@ -14,6 +13,7 @@ use shielded_csv::{
     },
     state::account::Account,
 };
+use rand::{RngExt, rngs::StdRng};
 
 fn account(rng: &mut StdRng) -> Account {
     // The account's genesis key binds the seed *and* the ledger accumulator it

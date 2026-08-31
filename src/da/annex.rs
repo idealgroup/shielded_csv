@@ -301,8 +301,8 @@ impl AnnexDa {
 /// consumer can simply loop:
 ///
 /// ```no_run
-/// use shielded_csv::da::{NullifierDa, NullifierScanner};
-/// # async fn run(da: shielded_csv::da::annex::AnnexDa) -> Result<(), Box<dyn std::error::Error>> {
+/// use glass_coins::da::{NullifierDa, NullifierScanner};
+/// # async fn run(da: glass_coins::da::annex::AnnexDa) -> Result<(), Box<dyn std::error::Error>> {
 /// let mut scanner = da.scanner(/* from_height */ 0);
 /// loop {
 ///     let block = scanner.next_block().await?;
@@ -781,7 +781,7 @@ mod tests {
         println!("Fund via https://faucet.mutinynet.com/ if InsufficientFunds below.");
 
         let id = da
-            .publish(b"hello from shielded_csv")
+            .publish(b"hello from glass_coins")
             .await
             .expect("publish (fund the address above if this is InsufficientFunds)");
         println!(
@@ -811,7 +811,7 @@ mod tests {
         // forever if the tx never gets mined (or the chain stalls). ~4 min is
         // several Mutinynet blocks (~30s each).
         const TEST_TIMEOUT: Duration = Duration::from_secs(240);
-        let payload = b"round-trip from shielded_csv";
+        let payload = b"round-trip from glass_coins";
 
         let found = tokio::time::timeout(TEST_TIMEOUT, async {
             let start_tip = da.backend().tip_height().await.expect("height");
@@ -894,7 +894,7 @@ mod tests {
         println!("publisher address: {}", da.address());
 
         const TEST_TIMEOUT: Duration = Duration::from_secs(300);
-        let payload = b"rpc round-trip from shielded_csv";
+        let payload = b"rpc round-trip from glass_coins";
 
         let found = tokio::time::timeout(TEST_TIMEOUT, async {
             let start_tip = da.backend().tip_height().await.expect("tip height");
@@ -971,7 +971,7 @@ mod tests {
 
         let start_tip = da.backend().tip_height().await.expect("tip height");
 
-        let payload = b"regtest round-trip from shielded_csv";
+        let payload = b"regtest round-trip from glass_coins";
         let id = da.publish(payload).await.expect("publish");
         println!("published {id}");
 
