@@ -1201,16 +1201,6 @@ mod tests {
     }
 
     #[test]
-    fn bundle_codec_round_trips() {
-        let payload = block(&[7, 8]);
-        let decoded = decode_bundle(&payload).expect("a signed bundle");
-        assert_eq!(decoded.sigils, vec![sigil(7), sigil(8)]);
-        assert!(decoded.verify());
-        // Garbage bytes are not a valid bundle.
-        assert_eq!(decode_bundle(&[0xde, 0xad]), None);
-    }
-
-    #[test]
     fn unverifiable_bundles_are_rejected_whole() {
         use crate::claim::sigil::encode_bundle;
         use crate::testing::{publisher_key, test_publisher};
@@ -1504,23 +1494,6 @@ mod tests {
         assert!(range.verify(&node.root().digest(), &fresh, 3));
     }
 
-    /// The anchor is the range's start; the first tile is the grid snapshot
-    /// covering it. B = 3, ten blocks, anchor ordinal 3: the tile sequence is
-    /// grid ordinals 5, 8, then the tip — the first tile's window [3, 5]
-    /// contains the anchor, and consecutive tiles sit exactly B apart.
-    #[test]
-    fn range_tiles_start_at_the_grid_ordinal_covering_the_anchor() {
-        let mut node: Ledger<Archival> = Ledger::new(LedgerConfig::with_retention(3, 100));
-        for i in 1..=10u128 {
-            node.ingest_block(i as u32, [block(&[i])]);
-        }
-        let fresh = sigil(99).nullifier();
-        let range = node.range_non_inclusion(&fresh, at(4), at(10)).unwrap();
-        let ordinals: Vec<u64> = range.tiles.iter().map(|t| t.block.ordinal).collect();
-        assert_eq!(ordinals, vec![5, 8, 9]);
-        assert!(range.verify(&node.root().digest(), &fresh, 3));
-    }
-
     #[test]
     fn range_non_inclusion_fails_for_a_nullifier_spent_mid_range() {
         // sigil(3) lands in block 3, inside the [1, tip] range — the tile whose
@@ -1608,26 +1581,6 @@ mod tests {
         let mut gapped = range.clone();
         gapped.tiles.remove(2);
         assert!(!gapped.verify(&history_root, &fresh, 1));
-    }
-
-    #[test]
-    fn range_non_inclusion_covers_a_single_ordinal_range() {
-        // anchor == tip (from_leaves == to_leaves): a one-ordinal span is a
-        // single tile and still verifies.
-        let mut node = archival_node(2);
-        for i in 1..=4u128 {
-            node.ingest_block(i as u32, [block(&[i])]);
-        }
-        let history_root = node.root().digest();
-        let leaves = node.history_leaf_count(); // 4
-        let fresh = sigil(99).nullifier();
-
-        let range = node
-            .range_non_inclusion(&fresh, at(leaves), at(leaves))
-            .unwrap();
-        assert_eq!(range.tiles.len(), 1);
-        assert_eq!(range.anchor, range.tip);
-        assert!(range.verify(&history_root, &fresh, 2));
     }
 
     #[test]

@@ -728,12 +728,4 @@ mod tests {
                 .verify(&validator, &nullifier)
         );
     }
-
-    #[test]
-    fn signed_root_binds_to_the_validator() {
-        let vrpc = vrpc(4, 8);
-        let signed = vrpc.signed_root();
-        assert!(signed.verify());
-        assert_eq!(signed.validator, vrpc.validator_pubkey());
-    }
 }

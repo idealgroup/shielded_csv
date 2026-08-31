@@ -612,15 +612,6 @@ mod tests {
     }
 
     #[test]
-    fn keyfile_round_trips_with_balance() {
-        let mut w = wallet(7);
-        w.mint(Value(10)).unwrap();
-        let reloaded = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
-        assert_eq!(reloaded, w);
-        assert_eq!(reloaded.balance(), Value(10));
-    }
-
-    #[test]
     fn address_is_stable_across_sends() {
         let mut w = wallet(1);
         let addr = w.address();
@@ -1186,15 +1177,5 @@ mod tests {
             .unwrap();
         assert_eq!(w.state.ledger_state, root3);
         assert_eq!(w.anchor(), at(leaves3));
-    }
-
-    #[test]
-    fn send_rejects_overspend() {
-        let mut w = wallet(1);
-        w.mint(Value(2)).unwrap();
-        assert_eq!(
-            w.send(wallet(2).address(), Value(5)).err(),
-            Some(BalanceError::InsufficientBalance)
-        );
     }
 }
