@@ -12,16 +12,8 @@ pub mod ledger;
 // trait-model wiring (`impl State`, [`crate::state::ledger::Validator`], the
 // stub proofs) lives here.
 pub trait State {
-    type Genesis;
-    type GenesisClaim;
     type Claim: Claim;
     type ValidityProof;
-
-    fn genesis(
-        genesis_state: &Self::Genesis,
-        genesis_claim: &Self::GenesisClaim,
-        initial_state: &Self,
-    ) -> Self::ValidityProof;
 
     /// Updates state with a given claim, outputting a proof of update validity
     fn update(
