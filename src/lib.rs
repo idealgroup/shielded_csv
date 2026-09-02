@@ -34,9 +34,8 @@ pub mod claim;
 pub mod cli;
 pub mod config;
 
-pub mod account;
-
 pub mod state;
+pub use state::account;
 
 pub mod archive;
 pub mod da;

@@ -61,10 +61,11 @@ pub struct AccountState {
     /// *equality against this account* rather than "any opening the caller can
     /// produce"; see [`Self::receive`].
     pub identity: Digest,
-    /// The account's current public key.
-    pub public_key: PublicKey,
     /// Account balance in the current account state.
     pub balance: Value,
+    /// The ephemeral public key that will be used in the next finalisation of
+    /// this account.
+    pub pubkey: PublicKey,
     /// Identifiers of coins this account has received.
     pub received_coins: Vec<CoinId>,
     /// Identifiers of coins this account has sent.
@@ -91,7 +92,7 @@ impl AccountState {
         let coins = self.received_coins.len() + self.sent_coins.len();
         let mut preimage = Vec::with_capacity(32 + 32 + 8 + 16 + 32 + 2 * 4 + coins * 32);
         preimage.extend_from_slice(&self.identity);
-        preimage.extend_from_slice(&self.public_key.to_bytes());
+        preimage.extend_from_slice(&self.pubkey.to_bytes());
         preimage.extend_from_slice(&self.balance.0.to_le_bytes());
         preimage.extend_from_slice(&blind.to_le_bytes());
         preimage.extend_from_slice(&self.ledger_state.digest());
@@ -110,7 +111,7 @@ impl AccountState {
         let mut preimage = Vec::with_capacity(72);
         preimage.extend_from_slice(&self.identity);
         preimage.extend_from_slice(&self.balance.0.to_le_bytes());
-        preimage.extend_from_slice(&self.public_key.to_bytes());
+        preimage.extend_from_slice(&self.pubkey.to_bytes());
         hash_bytes(&preimage)
     }
 
