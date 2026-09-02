@@ -196,7 +196,7 @@ impl Wallet {
                 identity,
                 // Placeholder: replaced below, once `wallet` can derive its own
                 // ephemeral key.
-                public_key: IDSeed(p.seed)
+                pubkey: IDSeed(p.seed)
                     .genesis_privkey(&p.id_accumulator)
                     .derive_pubkey(),
                 balance: Value(p.balance),
@@ -205,7 +205,7 @@ impl Wallet {
                 ledger_state: p.ledger_state,
             },
         };
-        wallet.state.public_key = wallet.ephemeral_privkey().derive_pubkey();
+        wallet.state.pubkey = wallet.ephemeral_privkey().derive_pubkey();
         wallet
     }
 
@@ -411,7 +411,7 @@ impl Wallet {
         // committing, so the new state's commitment binds the next key.
         let nullified_key = self.ephemeral_privkey();
         self.index += 1;
-        self.state.public_key = self.ephemeral_privkey().derive_pubkey();
+        self.state.pubkey = self.ephemeral_privkey().derive_pubkey();
         // Sign the new account state's commitment with the nullified key,
         // anchored to the wallet's current ledger anchor.
         let sigil =

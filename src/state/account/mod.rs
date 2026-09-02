@@ -21,10 +21,12 @@
 //! - Phase 2: construct inclusion proof of sigil in ledger
 //!
 
+pub mod account_state;
+pub use account_state::{AccountState, BalanceError};
+
 use rand::rngs::StdRng;
 
 use crate::{
-    account::{AccountState, BalanceError},
     claim::{
         coin::{self, Coin, CoinId},
         sigil::{self, AccountStateCommitment, Sigil},
@@ -74,7 +76,7 @@ impl GenesisAccount {
             .seed
             .genesis_privkey(&accumulator)
             .derive_pubkey();
-        assert_eq!(account_state.public_key, genesis_key);
+        assert_eq!(account_state.pubkey, genesis_key);
         assert_eq!(sigil.pubkey, genesis_key);
         assert_eq!(
             account_state.identity,
@@ -118,10 +120,10 @@ impl Account {
     /// A fresh, zero-balance account for `id`/`privkey`, with its state
     /// commitment hidden by `blind`.
     pub fn new(id: ID, privkey: PrivateKey, blind: u128, ledger_state: StateRoot) -> Self {
-        let public_key = privkey.derive_pubkey();
+        let pubkey = privkey.derive_pubkey();
         let state = AccountState {
             identity: id.identity(),
-            public_key,
+            pubkey,
             balance: Value::default(),
             received_coins: Vec::new(),
             sent_coins: Vec::new(),
