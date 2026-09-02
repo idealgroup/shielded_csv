@@ -539,6 +539,7 @@ dependencies = [
  "rand 0.10.0",
  "reqwest",
  "secp256k1",
+ "secp256k1-sys",
  "serde",
  "sparse-merkle-tree",
  "tokio",

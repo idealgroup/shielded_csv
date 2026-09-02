@@ -21,6 +21,7 @@
 //! - Phase 2: construct inclusion proof of sigil in ledger
 //!
 
+pub mod schnorr_sig;
 pub mod account_state;
 pub use account_state::{AccountState, BalanceError};
 
