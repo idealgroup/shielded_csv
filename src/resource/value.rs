@@ -1,12 +1,14 @@
 use std::ops::{AddAssign, SubAssign};
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     account::AccountState,
     claim::coin::Coin,
     resource::{Resource, id::ID},
 };
 
-#[derive(Debug, PartialEq, Eq, Default, Clone, Copy, PartialOrd, Ord)]
+#[derive(Debug, PartialEq, Eq, Default, Clone, Copy, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Value(pub u64);
 
 impl Value {

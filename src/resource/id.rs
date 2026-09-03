@@ -42,9 +42,16 @@ impl ID {
     pub fn address(&self, index: u32) -> Address {
         Address::derive(&self.identity(), &self.randomness.address_blind(index))
     }
+
+    /// This ID's ephemeral key at rotation `index` (see
+    /// [`IDSeed::ephemeral_privkey`]).
+    pub fn ephemeral_privkey(&self, index: u32) -> PrivateKey {
+        self.randomness
+            .ephemeral_privkey(&self.ledger_accumulator, index)
+    }
 }
 
-/// Domain-separation tags for the four account-side preimages below. Every one
+/// Domain-separation tags for the account-side preimages below. Every one
 /// of them hashes some subset of `(seed, ledger_accumulator, index)`, so without
 /// distinct tags two different quantities could collide — in particular the
 /// identity *digest* and the genesis-key *scalar*, which are both a hash over
@@ -183,10 +190,31 @@ impl IDSeed {
         }
         unreachable!("256 consecutive digests outside the secp256k1 group order")
     }
+
+    /// The account's ephemeral (nullifying) key at rotation `index` — the key
+    /// whose x-only pubkey is the nullifier that transition exposes.
+    ///
+    /// Index 0 is the genesis key, [`Self::genesis_privkey`], which the spec
+    /// fixes as `H(id)`. Every later index is the BIP32 child at `index + 1`
+    /// of the seed's master key. Children 0 and 1 go unused: 0 was the old
+    /// identity key, which an ID-committing address no longer needs, and 1 was
+    /// genesis, which is not BIP32-derived at all.
+    ///
+    /// Deriving the whole schedule from `(seed, accumulator, index)` is what
+    /// lets an account state carry three consecutive keys — the one it already
+    /// spent, the one its own spend exposes, and the one after that — while
+    /// persisting none of them. The spec draws each afresh at random per
+    /// finalisation instead; that divergence is confined to this function.
+    pub fn ephemeral_privkey(&self, ledger_accumulator: &Digest, index: u32) -> PrivateKey {
+        match index {
+            0 => self.genesis_privkey(ledger_accumulator),
+            n => PrivateKey::derive(&self.master_xpriv(), n + 1),
+        }
+    }
 }
 
 /// An account's ephemeral private key (a secp256k1 secret key).
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
 pub struct PrivateKey(pub SecretKey);
 
 impl PrivateKey {
