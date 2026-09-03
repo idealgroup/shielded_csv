@@ -10,11 +10,14 @@
 //! [`Validator`](crate::state::ledger::Validator), and the genesis/transition
 //! stubs — lives in [`crate::state`], the seam for the future PCD circuits.
 
+use bitcoin::XOnlyPublicKey;
+use secp256k1::SecretKey;
+
 use crate::claim::coin::{Coin, CoinId, coin_identifier};
 use crate::claim::sigil::AccountStateCommitment;
 use crate::hash::{Digest, hash_bytes};
 use crate::ledger::StateRoot;
-use crate::resource::id::{Address, PublicKey};
+use crate::resource::id::{Address, PrivateKey, PublicKey};
 use crate::resource::value::Value;
 
 /// Why a balance operation was rejected.
@@ -63,15 +66,36 @@ pub struct AccountState {
     pub identity: Digest,
     /// Account balance in the current account state.
     pub balance: Value,
+    /// The ephemeral public key that was used in the last finalisation. This
+    /// will be used as the starting range of the exclusion proof for the
+    /// current account's pubkey.
+    ///
+    /// The genesis account does not have a prev_pubkey, so this is enforced to
+    /// be [0u8; 32].
+    pub prev_pubkey: PublicKey,
     /// The ephemeral public key that will be used in the next finalisation of
     /// this account.
     pub pubkey: PublicKey,
-    /// Identifiers of coins this account has received.
-    pub received_coins: Vec<CoinId>,
-    /// Identifiers of coins this account has sent.
-    pub sent_coins: Vec<CoinId>,
+    /// The ephemeral private key that will be used to nullify this account.
+    pub nullifier_privkey: PrivateKey,
+    /// The ephemeral public key that will be used to nullify this account.
+    pub nullifier_pubkey: PublicKey,
+    /// The tuple (k, R) that will be used in the Schnorr signature,
+    /// where k is the nonce secret and R is the nonce commitment
+    pub nullifier_nonce: (SecretKey, XOnlyPublicKey),
     /// The ledger root this account state is anchored to.
     pub ledger_state: StateRoot,
+    /// The ledger root in which this account state was finalised.
+    ///
+    /// The genesis account does not have a finalised_ledger_state, so this is
+    /// enforced to be [0u8; 32].
+    pub finalised_ledger_state: StateRoot,
+    /// Identifiers of coins this account has received.
+    pub received_coins: Vec<CoinId>,
+    /// Identifiers of unfinalised coins this account has sent.
+    pub sent_coins: Vec<CoinId>,
+    /// Identifiers of finalised coins this account has sent.
+    pub finalised_sent_coins: Vec<CoinId>,
 }
 
 impl AccountState {
@@ -89,19 +113,39 @@ impl AccountState {
     /// address blinds
     /// ([`IDSeed::address_blind`](crate::resource::id::IDSeed::address_blind)).
     pub fn commit(&self, blind: u128) -> AccountStateCommitment {
-        let coins = self.received_coins.len() + self.sent_coins.len();
-        let mut preimage = Vec::with_capacity(32 + 32 + 8 + 16 + 32 + 2 * 4 + coins * 32);
+        // FIXME use Merkle trees for the coins
+        let coins = self.received_coins.len() + self.sent_coins.len() + self.finalised_sent_coins.len();
+        let mut preimage = Vec::with_capacity(
+            32 // identity
+            + 8 // balance
+            + 32 // prev_pubkey
+            + 32 // pubkey
+            + 32 // nullifier_privkey
+            + 32 // nullifier_pubkey
+            + 32 * 2 // nullifier_nonce := (k, R)
+            + 32 // ledger_state
+            + 32 // finalised_ledger_state
+            + 3 * 4 // coin list lengths
+            + coins * 32 // coins
+            + 16 // blind
+        );
         preimage.extend_from_slice(&self.identity);
-        preimage.extend_from_slice(&self.pubkey.to_bytes());
         preimage.extend_from_slice(&self.balance.0.to_le_bytes());
-        preimage.extend_from_slice(&blind.to_le_bytes());
+        preimage.extend_from_slice(&self.prev_pubkey.to_bytes());
+        preimage.extend_from_slice(&self.pubkey.to_bytes());
+        preimage.extend_from_slice(self.nullifier_privkey.0.as_ref());
+        preimage.extend_from_slice(&self.nullifier_pubkey.to_bytes());
+        preimage.extend_from_slice(self.nullifier_nonce.0.as_ref());
+        preimage.extend_from_slice(&self.nullifier_nonce.1.serialize());
         preimage.extend_from_slice(&self.ledger_state.digest());
-        for list in [&self.received_coins, &self.sent_coins] {
+        preimage.extend_from_slice(&self.finalised_ledger_state.digest());
+        for list in [&self.received_coins, &self.sent_coins, &self.finalised_sent_coins] {
             preimage.extend_from_slice(&(list.len() as u32).to_le_bytes());
             for id in list.iter() {
                 preimage.extend_from_slice(id);
             }
         }
+        preimage.extend_from_slice(&blind.to_le_bytes());
         AccountStateCommitment(hash_bytes(&preimage))
     }
 

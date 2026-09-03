@@ -25,20 +25,16 @@ pub mod schnorr_sig;
 pub mod account_state;
 pub use account_state::{AccountState, BalanceError};
 
+use bitcoin::XOnlyPublicKey;
 use rand::rngs::StdRng;
 
 use crate::{
-    claim::{
+    account::schnorr_sig::random_nonce, claim::{
         coin::{self, Coin, CoinId},
         sigil::{self, AccountStateCommitment, Sigil},
-    },
-    hash::hash_bytes,
-    ledger::StateRoot,
-    resource::{
-        id::{Address, ID, IDSeed, PrivateKey},
-        value::Value,
-    },
-    state::{State, ledger::Validator},
+    }, hash::hash_bytes, ledger::StateRoot, resource::{
+        id::{Address, ID, IDSeed, PrivateKey, PublicKey}, value::Value,
+    }, state::{State, ledger::Validator},
 };
 
 /// The commitment to a *genesis* account state: before the first transition
@@ -120,15 +116,34 @@ pub struct Account {
 impl Account {
     /// A fresh, zero-balance account for `id`/`privkey`, with its state
     /// commitment hidden by `blind`.
-    pub fn new(id: ID, privkey: PrivateKey, blind: u128, ledger_state: StateRoot) -> Self {
+    pub fn new(
+        id: ID,
+        blind: u128,
+        ledger_state: StateRoot,
+        rng: &mut StdRng,
+    ) -> Self {
+        let privkey = id.genesis_privkey();
         let pubkey = privkey.derive_pubkey();
+
+        let nullifier_privkey = PrivateKey::random(rng);
+        let nullifier_pubkey = nullifier_privkey.derive_pubkey();
+        let nullifier_nonce = random_nonce(rng);
+
+        let empty_bytestring = [0u8; 32];
+
         let state = AccountState {
             identity: id.identity(),
-            pubkey,
             balance: Value::default(),
+            prev_pubkey: PublicKey(XOnlyPublicKey::from_slice(&empty_bytestring).expect("Failed to create pubkey")),
+            pubkey,
+            nullifier_privkey,
+            nullifier_pubkey,
+            nullifier_nonce,
             received_coins: Vec::new(),
             sent_coins: Vec::new(),
+            finalised_sent_coins: Vec::new(),
             ledger_state,
+            finalised_ledger_state: StateRoot(empty_bytestring),
         };
         Self {
             id,
@@ -286,9 +301,12 @@ impl State for AccountState {
 
 #[cfg(test)]
 mod tests {
+    use rand::SeedableRng;
     use super::*;
 
     fn account(secret: u128, blind: u128) -> Account {
+        let mut rng = StdRng::seed_from_u64(42);
+
         let mut seed = [0u8; 32];
         seed[..16].copy_from_slice(&secret.to_le_bytes());
         let seed = IDSeed(seed);
@@ -297,7 +315,12 @@ mod tests {
             randomness: seed,
             ledger_accumulator: ledger_state.digest(),
         };
-        Account::new(id, id.genesis_privkey(), blind, ledger_state)
+        Account::new(
+            id,
+            blind,
+            ledger_state,
+            &mut rng
+        )
     }
 
     #[test]
