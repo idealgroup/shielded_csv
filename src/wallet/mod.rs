@@ -181,6 +181,7 @@ impl Wallet {
         })
     }
 
+    // FIXME this is now broken after the changes to AccountState
     fn build(p: Persisted) -> Self {
         let identity = IDSeed(p.seed).identity(&p.id_accumulator);
         let mut wallet = Self {
@@ -194,15 +195,22 @@ impl Wallet {
             addresses_issued: p.addresses_issued.max(1),
             state: AccountState {
                 identity,
+                balance: Value(p.balance),
+                prev_pubkey: todo!(),
                 // Placeholder: replaced below, once `wallet` can derive its own
                 // ephemeral key.
                 pubkey: IDSeed(p.seed)
                     .genesis_privkey(&p.id_accumulator)
                     .derive_pubkey(),
-                balance: Value(p.balance),
+                nullifier_privkey: todo!(),
+                nullifier_pubkey: todo!(),
+                nullifier_nonce: todo!(),
                 received_coins: p.received_coins,
                 sent_coins: p.sent_coins,
+                finalised_sent_coins: todo!(),
                 ledger_state: p.ledger_state,
+                // YT: is this p.anchor?
+                finalised_ledger_state: todo!(),
             },
         };
         wallet.state.pubkey = wallet.ephemeral_privkey().derive_pubkey();
