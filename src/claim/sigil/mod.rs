@@ -1,4 +1,4 @@
-use secp256k1::{Keypair, Message, SECP256K1, XOnlyPublicKey, schnorr};
+use secp256k1::{Keypair, Message, SECP256K1, SecretKey, XOnlyPublicKey, schnorr};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -6,6 +6,7 @@ use crate::{
     hash::{Digest, hash_bytes, hash_pair},
     ledger::{BlockCommitment, HistoricalNonInclusion, StateRoot, block_tree},
     resource::id::{ID, PrivateKey, PublicKey},
+    state::account::schnorr_sig::sign_with_custom_nonce,
     state::ledger::Validator,
 };
 
@@ -302,6 +303,42 @@ impl PrivateKey {
     ) -> Sigil {
         let message = signing_message(account_state_commitment, anchor);
         let sig = Signature(SECP256K1.sign_schnorr_no_aux_rand(&message, &self.keypair()));
+        Sigil {
+            pubkey: self.derive_pubkey(),
+            msg: *account_state_commitment,
+            anchor,
+            sig,
+        }
+    }
+
+    /// As [`Self::sign_account_state`], but with the nonce `k` the spent
+    /// account state committed to, rather than BIP340's message-derived one
+    /// (see `schnorr_sig::sign_with_custom_nonce`). The signature is an ordinary BIP340
+    /// signature either way — only the nonce's provenance differs.
+    ///
+    /// Used for an account's **first** transition, the one whose proof ties
+    /// the derived genesis scalar to the published point via `k + e·x = s`;
+    /// that relation binds only if `k` was committed in advance. Later
+    /// transitions need no such tie and use
+    /// [`Self::sign_account_state`].
+    ///
+    /// `k` must sign exactly one message under this key: two signatures
+    /// sharing a nonce reveal the key. The wallet gets that by drawing a fresh
+    /// `k` for every genesis attempt, since nothing outside it has pinned the
+    /// genesis state's commitment (see
+    /// [`Wallet::send`](crate::wallet::Wallet::send)).
+    pub fn sign_account_state_with_nonce(
+        &self,
+        account_state_commitment: &AccountStateCommitment,
+        anchor: Digest,
+        nonce: &SecretKey,
+    ) -> Sigil {
+        let message = signing_message(account_state_commitment, anchor);
+        let sig = Signature(sign_with_custom_nonce(
+            &message,
+            &self.keypair(),
+            &nonce.secret_bytes(),
+        ));
         Sigil {
             pubkey: self.derive_pubkey(),
             msg: *account_state_commitment,

@@ -21,81 +21,22 @@
 //! - Phase 2: construct inclusion proof of sigil in ledger
 //!
 
-pub mod schnorr_sig;
 pub mod account_state;
+pub mod schnorr_sig;
 pub use account_state::{AccountState, BalanceError};
 
-use bitcoin::XOnlyPublicKey;
-use rand::rngs::StdRng;
-
 use crate::{
-    account::schnorr_sig::random_nonce, claim::{
+    claim::{
         coin::{self, Coin, CoinId},
-        sigil::{self, AccountStateCommitment, Sigil},
-    }, hash::hash_bytes, ledger::StateRoot, resource::{
-        id::{Address, ID, IDSeed, PrivateKey, PublicKey}, value::Value,
-    }, state::{State, ledger::Validator},
+        sigil::{AccountStateCommitment, Sigil},
+    },
+    ledger::StateRoot,
+    resource::{
+        id::{Address, ID, PrivateKey},
+        value::Value,
+    },
+    state::{State, ledger::Validator},
 };
-
-/// The commitment to a *genesis* account state: before the first transition
-/// the state is nothing but its ephemeral key, so the commitment binds that
-/// key, hidden by `blind`.
-fn commit_genesis_state(privkey: &PrivateKey, blind: u128) -> AccountStateCommitment {
-    let mut preimage = [0u8; 48];
-    preimage[..32].copy_from_slice(&privkey.derive_pubkey().to_bytes());
-    preimage[32..].copy_from_slice(&blind.to_le_bytes());
-    AccountStateCommitment(hash_bytes(&preimage))
-}
-
-pub struct GenesisAccount {
-    seed: IDSeed,
-    privkey: PrivateKey,
-}
-
-impl GenesisAccount {
-    /// Initialise an account_state given a genesis_state.
-    fn initialise(
-        &self,
-        genesis_claim: &(Sigil, sigil::InclusionProof, u128),
-        account_state: &AccountState,
-    ) -> StateTransitionProof {
-        let (sigil, sigil_inclusion_proof, blind) = genesis_claim;
-
-        // Check genesis state commitment is consistent with sigil
-        assert_eq!(self.commit(*blind), sigil.msg);
-
-        // The account state must commit to the genesis key and to the identity
-        // — both per spec functions of `id = (seed, com(ledger))`, so both are
-        // bound to the very ledger accumulator the state is anchored to, not to
-        // the seed alone.
-        let accumulator = account_state.ledger_state.digest();
-        let genesis_key = self
-            .seed
-            .genesis_privkey(&accumulator)
-            .derive_pubkey();
-        assert_eq!(account_state.pubkey, genesis_key);
-        assert_eq!(sigil.pubkey, genesis_key);
-        assert_eq!(
-            account_state.identity,
-            self.seed.identity(&accumulator)
-        );
-
-        assert!(sigil_inclusion_proof.verify());
-
-        StateTransitionProof::Genesis
-    }
-
-    pub fn commit(&self, blind: u128) -> AccountStateCommitment {
-        commit_genesis_state(&self.privkey, blind)
-    }
-
-    pub fn from_seed(seed: IDSeed, rng: &mut StdRng) -> Self {
-        Self {
-            seed,
-            privkey: PrivateKey::random(rng),
-        }
-    }
-}
 
 /// A client's account: the wallet-side wrapper that owns the private key, the
 /// account ID, and the committed [`AccountState`]. The key and ID are not part
@@ -116,35 +57,14 @@ pub struct Account {
 impl Account {
     /// A fresh, zero-balance account for `id`/`privkey`, with its state
     /// commitment hidden by `blind`.
-    pub fn new(
-        id: ID,
-        blind: u128,
-        ledger_state: StateRoot,
-        rng: &mut StdRng,
-    ) -> Self {
+    pub fn new(id: ID, blind: u128, ledger_state: StateRoot) -> Self {
         let privkey = id.genesis_privkey();
-        let pubkey = privkey.derive_pubkey();
-
-        let nullifier_privkey = PrivateKey::random(rng);
-        let nullifier_pubkey = nullifier_privkey.derive_pubkey();
-        let nullifier_nonce = random_nonce(rng);
-
-        let empty_bytestring = [0u8; 32];
-
-        let state = AccountState {
-            identity: id.identity(),
-            balance: Value::default(),
-            prev_pubkey: PublicKey(XOnlyPublicKey::from_slice(&empty_bytestring).expect("Failed to create pubkey")),
-            pubkey,
-            nullifier_privkey,
-            nullifier_pubkey,
-            nullifier_nonce,
-            received_coins: Vec::new(),
-            sent_coins: Vec::new(),
-            finalised_sent_coins: Vec::new(),
+        let state = AccountState::genesis(
+            id.identity(),
+            privkey.derive_pubkey(),
+            id.ephemeral_privkey(1).derive_pubkey(),
             ledger_state,
-            finalised_ledger_state: StateRoot(empty_bytestring),
-        };
+        );
         Self {
             id,
             privkey,
@@ -301,12 +221,10 @@ impl State for AccountState {
 
 #[cfg(test)]
 mod tests {
-    use rand::SeedableRng;
     use super::*;
+    use crate::resource::id::IDSeed;
 
     fn account(secret: u128, blind: u128) -> Account {
-        let mut rng = StdRng::seed_from_u64(42);
-
         let mut seed = [0u8; 32];
         seed[..16].copy_from_slice(&secret.to_le_bytes());
         let seed = IDSeed(seed);
@@ -315,12 +233,7 @@ mod tests {
             randomness: seed,
             ledger_accumulator: ledger_state.digest(),
         };
-        Account::new(
-            id,
-            blind,
-            ledger_state,
-            &mut rng
-        )
+        Account::new(id, blind, ledger_state)
     }
 
     #[test]

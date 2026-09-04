@@ -199,8 +199,59 @@ preimages derive from it, domain-separated by a leading tag byte and all
 | address blind | `H(0x03 ‖ seed ‖ i_le)` | per-index, so blinds are re-derivable |
 | address | `H(0x04 ‖ identity ‖ blind_i)` | a diversified address |
 
-The tags matter: identity and genesis key hash the *same two inputs*, and nothing
-else keeps the digest and the key scalar apart.
+(`0x05` tags the re-hash step of the digest→scalar mapping.) Ephemeral keys
+after genesis are the BIP32 children at `index + 1`
+(`IDSeed::ephemeral_privkey`), so the whole key schedule — and with it all three
+keys a state carries — reconstructs from `(seed, accumulator, index)`. The tags
+matter: identity and genesis key hash the *same two inputs*, and
+nothing else keeps the digest and the key scalar apart.
+
+**Only the genesis transition commits a signing nonce**; every later state has
+`nullifier_nonce = None`. The spec's
+*Initialise* relation constrains `x = H(id)` and then `k + e·x = s (mod r)`,
+`e = h(P, R, cm(σ))`: the account's genesis key arrives as a *scalar* and the
+thing published on-chain is a *point*, and that equation is how the two are
+tied together without elliptic-curve arithmetic in the circuit. It binds only
+because `k` was committed before `e` could be known — with `k` free the prover
+would set `k = s − e·x` and the relation would hold for any key. *Ratchet*
+deliberately has **no** such check: from the first transition on, keys move
+forward as points (`σ_{i+1}.pubkey = Σ_i.nullifier`), anchored at that one
+scalar-to-point link, and the signature itself is verified publicly by
+consensus (`Ledger` ingest) rather than in-circuit. So `Wallet::send` uses the
+committed nonce at index 0 and BIP340's own message-derived nonce afterwards,
+where it cannot repeat across two different states. No later state carries a
+nonce at all: a committed value nothing ever matches would only mislead the
+circuit that eventually reads it.
+
+**The genesis nonce is drawn fresh per attempt**, which is what removes the
+reuse hazard rather than any wallet bookkeeping. The genesis state is never published — the spec's Genesis needs no
+on-chain publication — so nothing outside the wallet has pinned `cm(σ0)`, and a
+retry after a failed submit may simply commit a different `k`. Two attempts then
+sign different messages under different nonces, which leaks nothing. The `k`
+that signed is retained (`Wallet::genesis_nonce`) as the witness the Initialise
+proof opens: it is the one piece of key material the seed cannot reproduce.
+
+The nonce pairs with the state's **`pubkey`** — the key its own spend exposes —
+rather than with the upcoming key in `nullifier`. That is what makes Initialise
+satisfiable at all: the relation checks `k` against `x = H(id)`, which is the
+genesis state's pubkey, so a nonce riding with the upcoming key would have
+nothing to check against. Worth confirming with the spec authors: it is an
+inference from Initialise, not something the relations state.
+
+The CLI's `send` deliberately does not persist on a failed submit
+(`src/cli/wallet.rs`), so a retry re-signs at the same rotation index with the
+same ephemeral key rather than burning it. That is safe here precisely because
+the one constrained nonce is redrawn on each attempt and every other signature
+uses a message-derived one.
+
+The keyfile stores the committed `AccountState` whole, plus the wallet-only
+material around it (seed, rotation index, state blind, ID accumulator, the two
+history points, issued-address counter). Nothing secret is *only* in the file —
+keys, nonce and blinds all re-derive from `(seed, accumulator, index)`, and
+`Wallet::build` re-derives them on load so a keyfile cannot carry key material
+that disagrees with its seed. Storing the struct rather than the handful of
+non-derivable fields keeps one field list instead of two as the state grows its
+finalisation half.
 
 **The `accumulator` in those preimages is `StateRoot::digest()`** — the history
 MMR root itself (the empty MMR's all-zero root for a cold account). The bound
@@ -378,12 +429,16 @@ tracked together:
   nullifier-bearing block, `hash(height ‖ smt_root ‖ sigil_root)`, with the
   block's sigils in a per-block binary tree. Only the older design-notes doc
   still sketches an insertion-order MMR of `(sigil, publisher)` tuples.
-- **Key rotation after genesis is BIP32-deterministic** (child `index + 1`), where the
-  spec picks each finalised state's next key at random and carries it in the account
-  state (its `Ratchet` relation: the account's `nullifier` field holds the upcoming
-  key, re-drawn at random each ratchet). Genesis itself follows the spec
-  (`H(seed, com(ledger))` — see Account keys); the rotation scheme is a separate,
-  larger change.
+- **Key rotation after genesis is BIP32-deterministic** (child `index + 1`,
+  `IDSeed::ephemeral_privkey`), where the spec draws each finalised state's next key
+  at random. The *shape* now matches `Ratchet`: the account state carries three
+  consecutive keys — `prev_pubkey` (already exposed), `pubkey` (exposed by this
+  state's spend), `nullifier_pubkey` (upcoming) — and a ratchet shifts each down one
+  slot, which is the spec's `σ.prevPubkey = Σ.pubkey`, `σ.pubkey = Σ.nullifier`. Only
+  the source of the keys diverges: a bump of the rotation index, not a fresh draw, so
+  the whole schedule reconstructs from `(seed, accumulator, index)` and none of it
+  needs backing up. Genesis itself follows the spec (`H(seed, com(ledger))` — see
+  Account keys).
 - **The sigil `anchor` is signed but unchecked** — no fork handling exists to check it
   against; enforcement waits on fork handling the demo does not have.
 - **The archive serves full-history publication proofs, which the spec does

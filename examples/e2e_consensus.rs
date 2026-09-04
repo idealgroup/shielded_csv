@@ -25,7 +25,7 @@ fn account(rng: &mut StdRng) -> Account {
         ledger_accumulator: ledger_state.digest(),
     };
     let blind: u128 = rng.random();
-    Account::new(id, blind, ledger_state, rng)
+    Account::new(id, blind, ledger_state)
 }
 
 fn main() {

@@ -21,7 +21,7 @@
 use bitcoin::XOnlyPublicKey;
 use rand::Rng;
 use rand::rngs::StdRng;
-use secp256k1::{Keypair, Message, SECP256K1, Secp256k1, SecretKey, ffi, schnorr};
+use secp256k1::{Keypair, Message, SECP256K1, SecretKey, ffi, schnorr};
 use secp256k1_sys::types::{c_int, c_uchar, c_void, size_t};
 use secp256k1_sys::{CPtr, SchnorrSigExtraParams};
 use std::ptr;
@@ -30,10 +30,9 @@ pub fn random_nonce(rng: &mut StdRng) -> (SecretKey, XOnlyPublicKey) {
     let mut nonce = [0u8; 32];
     rng.fill_bytes(&mut nonce);
 
-    let nonce = SecretKey::from_slice(&nonce)
-        .expect("valid nonce");
+    let nonce = SecretKey::from_slice(&nonce).expect("valid nonce");
 
-    let nonce_keypair = Keypair::from_secret_key(&SECP256K1, &nonce);
+    let nonce_keypair = Keypair::from_secret_key(SECP256K1, &nonce);
 
     let (r_xonly, _) = nonce_keypair.x_only_public_key();
 
@@ -61,8 +60,10 @@ unsafe extern "C" fn fixed_nonce_fn(
     _algo_len: size_t,
     data: *mut c_void,
 ) -> c_int {
-    let nonce: &[u8; 32] = &*(data as *const [u8; 32]);
-    ptr::copy_nonoverlapping(nonce.as_ptr(), nonce32, 32);
+    unsafe {
+        let nonce: &[u8; 32] = &*(data as *const [u8; 32]);
+        ptr::copy_nonoverlapping(nonce.as_ptr(), nonce32, 32);
+    }
     1
 }
 
@@ -78,8 +79,7 @@ unsafe extern "C" fn fixed_nonce_fn(
 ///   two unknowns, nonce and private key).
 /// - `nonce` must never be exposed, logged, or derived predictably from
 ///   public data.
-fn sign_with_custom_nonce(
-    secp: &Secp256k1<secp256k1::All>,
+pub(crate) fn sign_with_custom_nonce(
     msg: &Message,
     keypair: &Keypair,
     nonce: &[u8; 32],
@@ -92,7 +92,7 @@ fn sign_with_custom_nonce(
 
     let ret = unsafe {
         ffi::secp256k1_schnorrsig_sign_custom(
-            secp.ctx().as_ptr(),
+            SECP256K1.ctx().as_ptr(),
             sig.as_mut_ptr(),
             msg.as_ref().as_ptr(),
             32,
@@ -100,17 +100,19 @@ fn sign_with_custom_nonce(
             &extra_params,
         )
     };
-    assert_eq!(ret, 1, "signing failed (invalid keypair, or nonce fn returned 0)");
+    assert_eq!(
+        ret, 1,
+        "signing failed (invalid keypair, or nonce fn returned 0)"
+    );
 
     schnorr::Signature::from_slice(&sig).expect("libsecp256k1 always returns 64 bytes")
 }
 
 #[test]
 fn test_schnorr_sig() {
-    let secp = Secp256k1::new();
-
+    let secp = SECP256K1;
     let secret_key = SecretKey::from_slice(&[0xCD; 32]).expect("valid secret key");
-    let keypair = Keypair::from_secret_key(&secp, &secret_key);
+    let keypair = Keypair::from_secret_key(secp, &secret_key);
 
     // In real use this is sha256(actual_message), never the raw message.
     let msg = Message::from_digest([0xAB; 32]);
@@ -119,7 +121,7 @@ fn test_schnorr_sig() {
     // Hardcoding it here is only to make the example deterministic/reproducible.
     let my_nonce = [0x11u8; 32];
 
-    let sig = sign_with_custom_nonce(&secp, &msg, &keypair, &my_nonce);
+    let sig = sign_with_custom_nonce(&msg, &keypair, &my_nonce);
 
     // Verification is completely standard - only nonce derivation changed.
     let (xonly, _parity) = keypair.x_only_public_key();

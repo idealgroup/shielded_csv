@@ -19,7 +19,9 @@
 //!   are valid at once and are mutually unlinkable, so a payer holding one
 //!   cannot link it to payments made to another;
 //! - the **genesis ephemeral key** `H(seed ‖ ledgerAccumulator)`
-//!   ([`IDSeed::genesis_privkey`]), which nullifies the first transition.
+//!   ([`IDSeed::genesis_privkey`]), which nullifies the first transition;
+//! - the **key schedule** ([`IDSeed::ephemeral_privkey`]), which supplies the
+//!   three consecutive keys an account state carries.
 //!
 //! The ID's accumulator is the **ledger's [`StateRoot`] digest** at creation —
 //! the history MMR root, the one append-only, consistency-provable commitment
@@ -34,9 +36,35 @@
 //! from birth: later anchoring never moves it.
 //!
 //! Keys after genesis keep the demo's BIP32 rotation (child `index + 1`);
-//! sending bumps the index. Addresses never change with it. State is persisted
-//! as a bincode keyfile, but every address is re-derivable from the seed plus the
-//! issued-address counter, so a seed-only recovery restores them all.
+//! sending bumps the index. Addresses never change with it. The whole
+//! [`AccountState`] is persisted as a bincode keyfile, but nothing secret in it
+//! is *only* there: keys, nonces and address blinds all re-derive from the seed
+//! plus the two counters, with the single exception of the genesis signing
+//! nonce discussed below, so a seed-plus-counter recovery restores them.
+//!
+//! # Which nonce signs
+//!
+//! Only the **genesis** transition signs with the nonce its state committed
+//! to. That is the one whose proof has to tie the *derived scalar* `H(id)` to
+//! the point published on-chain, and it does so as `k + e·x = s` — cheap,
+//! because it keeps curve arithmetic out of the circuit, and sound only
+//! because `k` was fixed before `e = h(P, R, cm(σ))` could be known. Every
+//! later transition carries its key forward as a point (`pubkey` = the
+//! previous state's `nullifier`), needs no scalar-to-point tie, and constrains
+//! no nonce, so [`Wallet::send`] signs those with BIP340's own message-derived
+//! nonce, which cannot repeat across two different states.
+//!
+//! That leaves one nonce that must not be reused, and [`Wallet::send`] draws
+//! it **fresh per attempt**. It can, because the genesis state is never
+//! published: nothing outside the wallet has pinned `cm(σ0)`, so a retry after
+//! a failed submit is free to commit a different `k`, and two attempts sign
+//! different messages under different nonces instead of leaking the key
+//! through a shared one. The `k` that signed is kept on the wallet as
+//! `genesis_nonce` — the sole piece of key material the seed cannot reproduce,
+//! and the witness the Initialise proof opens.
+//!
+//! Every state after the genesis one commits **no** nonce at all
+//! ([`AccountState::nullifier_nonce`] is `None`), since none is constrained.
 //!
 //! # Lifetime-uniqueness anchor
 //!
@@ -45,7 +73,7 @@
 //! proof must cover ([`Wallet::verify_lifetime_uniqueness`]).
 
 use rand::{RngExt, rngs::StdRng};
-use secp256k1::XOnlyPublicKey;
+use secp256k1::{SecretKey, XOnlyPublicKey};
 use serde::{Deserialize, Serialize};
 
 use crate::account::{AccountState, BalanceError};
@@ -54,8 +82,9 @@ use crate::claim::sigil::AccountStateCommitment;
 use crate::hash::{Digest, ZERO_DIGEST};
 use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
 use crate::ledger::{HistoryPoint, StateRoot};
-use crate::resource::id::{Address, IDSeed, PrivateKey};
+use crate::resource::id::{Address, IDSeed, PrivateKey, PublicKey};
 use crate::resource::value::Value;
+use crate::state::account::schnorr_sig::random_nonce;
 use crate::transaction::{Transaction, TxProof};
 use crate::vrpc::{InclusionResponse, RangeNonInclusionResponse};
 
@@ -77,9 +106,6 @@ pub struct Wallet {
     /// empty ledger's [`ZERO_DIGEST`] for a cold wallet). Fixed at `generate`,
     /// never changed: both the identity and the genesis key derive from it.
     id_accumulator: Digest,
-    /// The nullifier of the last published transition, if any — what a
-    /// `confirm` checks landed on the ledger.
-    last_nullifier: Option<[u8; 32]>,
     /// The point of the anchored `ledger_state` — the leaf count its root
     /// commits to. A new root is only trusted if it proves an append-only
     /// extension from here.
@@ -91,26 +117,33 @@ pub struct Wallet {
     /// How many diversified addresses have been issued; blind indices
     /// `0..addresses_issued` are this account's.
     addresses_issued: u32,
+    /// The nonce the genesis transition actually signed with, once it has
+    /// signed. See [`Self::send`]: that one nonce is drawn fresh rather than
+    /// derived, so it is the only key material the seed cannot reproduce, and
+    /// the Initialise proof opens it.
+    genesis_nonce: Option<SecretKey>,
     state: AccountState,
 }
 
-/// The persisted form of a wallet (the recoverable/mutable fields; the address
-/// and keys are re-derived on load). Also the constructor argument for
+/// The persisted form of a wallet: the committed [`AccountState`] plus the
+/// wallet-only material around it. Also the constructor argument for
 /// [`Wallet::build`], so there is one list of fields rather than two.
+///
+/// The state is stored whole rather than as the handful of fields a reload
+/// cannot re-derive. Every secret in it — the nullifying key, the signing
+/// nonce — still derives from `(seed, id_accumulator, index)`
+/// ([`Wallet::rotate_keys`]), so what is *recoverable* from a seed is
+/// unchanged; carrying the struct just keeps one field list instead of two as
+/// the state grows its finalisation half.
 #[derive(Serialize, Deserialize)]
 struct Persisted {
     seed: [u8; 32],
     index: u32,
     /// The state-commitment blind (address blinds derive from the seed).
     state_blind: u128,
-    balance: u64,
-    received_coins: Vec<[u8; 32]>,
-    sent_coins: Vec<[u8; 32]>,
-    /// The ledger root the account state is anchored to — part of the
-    /// committed state, so it must survive reloads.
-    ledger_state: StateRoot,
-    /// The nullifier of the last published transition, if any.
-    last_nullifier: Option<[u8; 32]>,
+    /// The committed account state: balance, coin lists, ledger anchors, and
+    /// the previous nullifier ([`AccountState::prev_pubkey`]).
+    state: AccountState,
     /// The point of the anchored ledger root.
     anchor: HistoryPoint,
     /// The ledger accumulator the account's ID is bound to. *Is* the account's
@@ -122,6 +155,9 @@ struct Persisted {
     /// worth persisting — the blinds themselves re-derive from the seed, so a
     /// seed-plus-counter recovery restores every address.
     addresses_issued: u32,
+    /// The nonce the genesis transition signed with — the one value here that
+    /// no derivation reproduces.
+    genesis_nonce: Option<SecretKey>,
 }
 
 impl Wallet {
@@ -165,56 +201,83 @@ impl Wallet {
         } else {
             (root.digest(), root, at)
         };
+        let seed: [u8; 32] = rng.random();
         Self::build(Persisted {
-            seed: rng.random(),
+            seed,
             index: 0,
             state_blind: rng.random(),
-            balance: 0,
-            received_coins: Vec::new(),
-            sent_coins: Vec::new(),
-            ledger_state,
-            last_nullifier: None,
+            state: AccountState::genesis(
+                IDSeed(seed).identity(&id_accumulator),
+                IDSeed(seed)
+                    .ephemeral_privkey(&id_accumulator, 0)
+                    .derive_pubkey(),
+                IDSeed(seed)
+                    .ephemeral_privkey(&id_accumulator, 1)
+                    .derive_pubkey(),
+                ledger_state,
+            ),
             anchor,
             id_accumulator,
             key_anchor: anchor,
             addresses_issued: 1,
+            genesis_nonce: None,
         })
     }
 
-    // FIXME this is now broken after the changes to AccountState
     fn build(p: Persisted) -> Self {
-        let identity = IDSeed(p.seed).identity(&p.id_accumulator);
         let mut wallet = Self {
             seed: p.seed,
             index: p.index,
             state_blind: p.state_blind,
             id_accumulator: p.id_accumulator,
-            last_nullifier: p.last_nullifier,
             anchor: p.anchor,
             key_anchor: p.key_anchor,
             addresses_issued: p.addresses_issued.max(1),
-            state: AccountState {
-                identity,
-                balance: Value(p.balance),
-                prev_pubkey: todo!(),
-                // Placeholder: replaced below, once `wallet` can derive its own
-                // ephemeral key.
-                pubkey: IDSeed(p.seed)
-                    .genesis_privkey(&p.id_accumulator)
-                    .derive_pubkey(),
-                nullifier_privkey: todo!(),
-                nullifier_pubkey: todo!(),
-                nullifier_nonce: todo!(),
-                received_coins: p.received_coins,
-                sent_coins: p.sent_coins,
-                finalised_sent_coins: todo!(),
-                ledger_state: p.ledger_state,
-                // YT: is this p.anchor?
-                finalised_ledger_state: todo!(),
-            },
+            genesis_nonce: p.genesis_nonce,
+            state: p.state,
         };
-        wallet.state.pubkey = wallet.ephemeral_privkey().derive_pubkey();
+        // The identity and every key in the state are functions of the seed,
+        // the ID accumulator and the rotation counter, so re-derive them: a
+        // keyfile can then never carry a key that disagrees with its seed.
+        wallet.state.identity = IDSeed(p.seed).identity(&p.id_accumulator);
+        wallet.rotate_keys();
         wallet
+    }
+
+    /// Point the state's key material at the current rotation index: the three
+    /// consecutive keys the account keeps in flight, and the `(k, R)` that
+    /// signs with the middle one.
+    ///
+    /// ```text
+    /// prev_pubkey      = key(index - 1)   already exposed on-chain
+    /// pubkey           = key(index)       exposed by the next spend
+    /// nullifier_pubkey = key(index + 1)   promoted at the ratchet after
+    /// ```
+    ///
+    /// so a ratchet is a bump of `index` and nothing else: every slot shifts
+    /// down one, matching the spec's `σ.prevPubkey = Σ.pubkey`,
+    /// `σ.pubkey = Σ.nullifier`. All of it is derived, never drawn — the
+    /// account reconstructs whole from `(seed, id_accumulator, index)`, where
+    /// the spec draws a fresh key per finalisation. The signing nonce is not
+    /// part of the schedule: only the genesis transition commits one, drawn
+    /// when it signs (see [`Self::send`]).
+    ///
+    /// Called from exactly two places: [`Self::build`], which re-derives what
+    /// the index already implies, and [`Self::send`], which bumps it first.
+    fn rotate_keys(&mut self) {
+        let seed = IDSeed(self.seed);
+        self.state.prev_pubkey = self.index.checked_sub(1).map(|prev| {
+            seed.ephemeral_privkey(&self.id_accumulator, prev)
+                .derive_pubkey()
+        });
+        self.state.pubkey = self.ephemeral_privkey().derive_pubkey();
+        self.state.nullifier_pubkey = seed
+            .ephemeral_privkey(&self.id_accumulator, self.index + 1)
+            .derive_pubkey();
+        // A ratcheted state constrains no nonce, so it commits none. Only a
+        // genesis state carries one, and only from the moment its spend draws
+        // it ([`Self::send`]).
+        self.state.nullifier_nonce = None;
     }
 
     /// The account's identity digest — what all of its addresses open to, and
@@ -265,24 +328,11 @@ impl Wallet {
         self.state.balance
     }
 
-    /// The current ephemeral private key (nullifies the next transition).
+    /// The current ephemeral private key (nullifies the next transition) — the
+    /// account's key schedule at this rotation index, see
+    /// [`IDSeed::ephemeral_privkey`].
     fn ephemeral_privkey(&self) -> PrivateKey {
-        match self.index {
-            // Genesis: bound to the ID's ledger accumulator as well as the seed
-            // — the spec's `gen_privkey = H(id)`, `id = (seed, com(ledger))`.
-            // Fixed at `generate`, so this never moves under the wallet.
-            0 => IDSeed(self.seed).genesis_privkey(&self.id_accumulator),
-            // Later keys keep the demo's BIP32 rotation at child `index + 1`.
-            // Children 0 and 1 go unused: 0 was the old identity key, which an
-            // ID-committing address no longer needs, and 1 was genesis, which is
-            // not BIP32-derived at all.
-            //
-            // Divergence: the spec picks each *finalised* state's next key at
-            // random and carries it in the account state, rather than
-            // deriving it deterministically from the seed. That is a separate,
-            // larger change to the whole rotation scheme; unchanged here.
-            n => PrivateKey::derive(&IDSeed(self.seed).master_xpriv(), n + 1),
-        }
+        IDSeed(self.seed).ephemeral_privkey(&self.id_accumulator, self.index)
     }
 
     /// The ledger accumulator this account's ID is bound to — `com(ledger)` in
@@ -414,17 +464,46 @@ impl Wallet {
         recipient: Address,
         amount: Value,
     ) -> Result<(Coin, Transaction), BalanceError> {
+        // The genesis transition is the one whose nonce a proof constrains, and
+        // it is drawn fresh here rather than taken from the derived schedule.
+        // The genesis state is never published, so every attempt may commit a
+        // different `k` — which is what makes a retry after a failed submit
+        // safe: two attempts then sign different messages under different
+        // nonces instead of leaking the key through a shared one. Later
+        // transitions constrain no nonce and sign with BIP340's own.
+        let committed_nonce = (self.index == 0).then(|| {
+            let nonce = random_nonce(&mut rand::make_rng());
+            self.state.nullifier_nonce = Some(nonce);
+            self.genesis_nonce = Some(nonce.0);
+            nonce.0
+        });
         let coin = self.state.send(recipient, amount)?;
-        // The key being nullified is the current ephemeral key; rotate *before*
-        // committing, so the new state's commitment binds the next key.
+        // The key being nullified is the current ephemeral key; capture it
+        // before rotating.
         let nullified_key = self.ephemeral_privkey();
+        // Rotate *before* committing, so the new state's commitment binds the
+        // shifted key schedule: the key just spent becomes `prev_pubkey`, the
+        // upcoming one becomes `pubkey`, and a further key enters behind it.
         self.index += 1;
-        self.state.pubkey = self.ephemeral_privkey().derive_pubkey();
+        self.rotate_keys();
         // Sign the new account state's commitment with the nullified key,
         // anchored to the wallet's current ledger anchor.
-        let sigil =
-            nullified_key.sign_account_state(&self.commitment(), self.state.ledger_state.digest());
-        self.last_nullifier = Some(sigil.nullifier());
+        let commitment = self.commitment();
+        let anchor = self.state.ledger_state.digest();
+        let sigil = match committed_nonce {
+            // First transition: the proof ties the *derived* genesis scalar
+            // `H(id)` to the point published on-chain, and does it as
+            // `k + e·x = s` to keep curve arithmetic out of the circuit. That
+            // binds only because `k` was fixed before `e` could be known, so
+            // this signature must use the `k` committed just above.
+            Some(k) => nullified_key.sign_account_state_with_nonce(&commitment, anchor, &k),
+            // Every later transition carries its key forward as a *point*
+            // (`pubkey = prev nullifier`), so it needs no scalar-to-point tie
+            // and constrains no nonce. BIP340's own nonce derives from the
+            // message, which cannot repeat across two different states — the
+            // reuse hazard a committed nonce carries simply does not arise.
+            None => nullified_key.sign_account_state(&commitment, anchor),
+        };
         // The key rotated in here is committed by this sigil, which cannot land
         // before the root it is anchored to: that root anchors its lifetime.
         self.key_anchor = self.anchor;
@@ -457,9 +536,11 @@ impl Wallet {
     }
 
     /// The nullifier of the last published transition, if any — what a
-    /// `confirm` checks landed on the ledger.
+    /// `confirm` checks landed on the ledger. It is the account state's
+    /// [`prev_pubkey`](AccountState::prev_pubkey): the key the last transition
+    /// spent *is* the nullifier it exposed.
     pub fn last_nullifier(&self) -> Option<[u8; 32]> {
-        self.last_nullifier
+        self.state.prev_pubkey.map(PublicKey::to_bytes)
     }
 
     /// Commitment to the current account state, signed by the sigil.
@@ -473,15 +554,12 @@ impl Wallet {
             seed: self.seed,
             index: self.index,
             state_blind: self.state_blind,
-            balance: self.state.balance.0,
-            received_coins: self.state.received_coins.clone(),
-            sent_coins: self.state.sent_coins.clone(),
-            ledger_state: self.state.ledger_state,
-            last_nullifier: self.last_nullifier,
+            state: self.state.clone(),
             anchor: self.anchor,
             id_accumulator: self.id_accumulator,
             key_anchor: self.key_anchor,
             addresses_issued: self.addresses_issued,
+            genesis_nonce: self.genesis_nonce,
         };
         bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
             .expect("wallet serialises")
@@ -702,19 +780,32 @@ mod tests {
     use super::*;
 
     fn wallet(secret: u8) -> Wallet {
+        build_at([secret; 32], secret as u128, ZERO_DIGEST)
+    }
+
+    /// A genesis wallet on `seed`, bound to `accumulator`. `build` re-derives
+    /// the state's identity and key material, so this passes the genesis state
+    /// through the same construction [`Wallet::generate_at`] uses.
+    fn build_at(seed: [u8; 32], state_blind: u128, accumulator: Digest) -> Wallet {
         Wallet::build(Persisted {
-            seed: [secret; 32],
+            seed,
             index: 0,
-            state_blind: secret as u128,
-            balance: 0,
-            received_coins: Vec::new(),
-            sent_coins: Vec::new(),
-            ledger_state: StateRoot::empty(),
-            last_nullifier: None,
+            state_blind,
+            state: AccountState::genesis(
+                IDSeed(seed).identity(&accumulator),
+                IDSeed(seed)
+                    .ephemeral_privkey(&accumulator, 0)
+                    .derive_pubkey(),
+                IDSeed(seed)
+                    .ephemeral_privkey(&accumulator, 1)
+                    .derive_pubkey(),
+                StateRoot::empty(),
+            ),
             anchor: HistoryPoint::GENESIS,
-            id_accumulator: ZERO_DIGEST,
+            id_accumulator: accumulator,
             key_anchor: HistoryPoint::GENESIS,
             addresses_issued: 1,
+            genesis_nonce: None,
         })
     }
 
@@ -760,6 +851,103 @@ mod tests {
         assert_ne!(tx.sigil.msg, w.state.commit(w.state_blind ^ 1));
     }
 
+    /// The genesis transition signs with the nonce it commits — the one
+    /// signature a proof constrains — and every later one signs with BIP340's
+    /// message-derived nonce, which no committed value has to match.
+    #[test]
+    fn only_the_genesis_transition_signs_with_the_committed_nonce() {
+        let mut w = wallet(1);
+        w.mint(Value(10)).unwrap();
+
+        let (_, first) = w.send(wallet(2).address(), Value(3)).unwrap();
+        // BIP340 puts R in the first 32 bytes of the signature, and it is the
+        // R of the k the wallet kept as the Initialise witness.
+        let witness = PrivateKey(w.genesis_nonce.expect("genesis nonce kept"));
+        assert_eq!(
+            first.sigil.sig.0.serialize()[..32],
+            witness.derive_pubkey().to_bytes()[..]
+        );
+        assert!(first.sigil.verify(&first.sigil.sig));
+
+        // The ratcheted state commits no nonce at all — nothing constrains
+        // one — and the next signature picks its own.
+        assert_eq!(w.state.nullifier_nonce, None);
+        let (_, second) = w.send(wallet(2).address(), Value(3)).unwrap();
+        assert_eq!(w.state.nullifier_nonce, None);
+        assert!(second.sigil.verify(&second.sigil.sig));
+        assert_ne!(
+            second.sigil.sig.0.serialize()[..32],
+            first.sigil.sig.0.serialize()[..32]
+        );
+    }
+
+    /// A retried genesis send draws a *new* nonce, so two attempts by the same
+    /// wallet never sign different messages under one `k` — the reuse that
+    /// would hand over the genesis key.
+    #[test]
+    fn a_retried_genesis_send_signs_under_a_fresh_nonce() {
+        let attempt = |amount: u64| {
+            let mut w = wallet(1);
+            w.mint(Value(10)).unwrap();
+            let (_, tx) = w.send(wallet(2).address(), Value(amount)).unwrap();
+            tx.sigil
+        };
+        // Same wallet state, a retry with different terms: same key exposed...
+        let (first, retry) = (attempt(3), attempt(4));
+        assert_eq!(first.nullifier(), retry.nullifier());
+        // ...under a different nonce, which is what keeps the key secret.
+        assert_ne!(first.sig.0.serialize()[..32], retry.sig.0.serialize()[..32]);
+    }
+
+    /// The account keeps three consecutive keys, and a send shifts each one
+    /// slot down — the spec's `σ.prevPubkey = Σ.pubkey`,
+    /// `σ.pubkey = Σ.nullifier`, with a further key entering behind them.
+    #[test]
+    fn a_send_shifts_the_three_key_pipeline_down_one_slot() {
+        let mut w = wallet(1);
+        w.mint(Value(10)).unwrap();
+
+        // A genesis account has spent nothing, so the first slot is empty.
+        assert_eq!(w.state.prev_pubkey, None);
+        let (spending, upcoming) = (w.state.pubkey, w.state.nullifier_pubkey);
+        assert_ne!(spending, upcoming);
+
+        let (_, tx) = w.send(wallet(2).address(), Value(3)).unwrap();
+        // The key the sigil exposed is the one the spent state named `pubkey`.
+        assert_eq!(tx.sigil.nullifier(), spending.to_bytes());
+        assert_eq!(w.state.prev_pubkey, Some(spending));
+        assert_eq!(w.state.pubkey, upcoming);
+        // ...and a further key entered behind it.
+        assert_ne!(w.state.nullifier_pubkey, upcoming);
+
+        // The next send exposes what is now `pubkey`, so each key is named a
+        // full transition before the sigil that reveals it.
+        let next = w.state.nullifier_pubkey;
+        let (_, tx) = w.send(wallet(2).address(), Value(3)).unwrap();
+        assert_eq!(tx.sigil.nullifier(), upcoming.to_bytes());
+        assert_eq!(w.state.pubkey, next);
+    }
+
+    /// The spent key is recorded as the state's `prev_pubkey`, which is what a
+    /// `confirm` looks for on the ledger.
+    #[test]
+    fn the_spent_key_becomes_the_states_prev_pubkey() {
+        let mut w = wallet(1);
+        w.mint(Value(10)).unwrap();
+        assert_eq!(w.state.prev_pubkey, None);
+        assert_eq!(w.last_nullifier(), None);
+
+        let (_, tx) = w.send(wallet(2).address(), Value(3)).unwrap();
+        assert_eq!(
+            w.state.prev_pubkey.map(PublicKey::to_bytes),
+            Some(tx.sigil.nullifier())
+        );
+        assert_eq!(w.last_nullifier(), Some(tx.sigil.nullifier()));
+        // ...and it survives the keyfile round-trip, since the state does.
+        let reloaded = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
+        assert_eq!(reloaded.last_nullifier(), w.last_nullifier());
+    }
+
     #[test]
     fn ledger_anchor_binds_the_commitment_and_persists() {
         let mut w = wallet(1);
@@ -802,22 +990,7 @@ mod tests {
     fn the_id_accumulator_binds_the_identity_and_the_genesis_key() {
         let mut rng: StdRng = rand::make_rng();
         let seed = [7u8; 32];
-        let build_at = |accumulator: Digest| {
-            Wallet::build(Persisted {
-                seed,
-                index: 0,
-                state_blind: 1,
-                balance: 0,
-                received_coins: Vec::new(),
-                sent_coins: Vec::new(),
-                ledger_state: StateRoot::empty(),
-                last_nullifier: None,
-                anchor: HistoryPoint::GENESIS,
-                id_accumulator: accumulator,
-                key_anchor: HistoryPoint::GENESIS,
-                addresses_issued: 1,
-            })
-        };
+        let build_at = |accumulator: Digest| build_at(seed, 1, accumulator);
 
         // Same seed, different accumulator → a different account entirely:
         // different identity, different addresses, different genesis nullifier.
