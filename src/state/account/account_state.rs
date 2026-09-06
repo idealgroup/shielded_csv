@@ -50,9 +50,8 @@ impl std::error::Error for BalanceError {}
 
 /// The committed account state: the data that is persisted and proven.
 ///
-/// It holds **no private key**. Three consecutive ephemeral keys pass through
-/// it as public halves — [`Self::prev_pubkey`] (already exposed on-chain),
-/// [`Self::pubkey`] (exposed by this state's own spend) and
+/// It holds **no private key**. Two ephemeral keys pass through it as public
+/// halves — [`Self::pubkey`] (exposed by this state's own spend) and
 /// [`Self::nullifier_pubkey`] (the one after) — while the secrets stay with
 /// whoever can derive them: the wallet, from its seed and rotation index. The
 /// single secret here is [`Self::nullifier_nonce`], which a relation has to
@@ -71,21 +70,14 @@ pub struct AccountState {
     pub identity: Digest,
     /// Account balance in the current account state.
     pub balance: Value,
-    /// The ephemeral public key that was used in the last finalisation. This
-    /// will be used as the starting range of the exclusion proof for the
-    /// current account's pubkey.
-    ///
-    /// `None` for a genesis account, which has no previous finalisation. It
-    /// commits as 32 zero bytes, which no x-only public key can serialize to
-    /// (zero is not a valid curve x-coordinate), so the absent case cannot
-    /// collide with a real predecessor.
-    pub prev_pubkey: Option<PublicKey>,
     /// The ephemeral public key this state's own spend exposes — the
     /// nullifier the next sigil publishes.
     ///
-    /// With [`Self::prev_pubkey`] and [`Self::nullifier_pubkey`] this is the
-    /// middle of three consecutive keys: spent, spending next, and upcoming.
-    /// Each ratchet shifts them down one slot.
+    /// With [`Self::nullifier_pubkey`] this is the front of the account's key
+    /// schedule: spending next, and upcoming. Each ratchet shifts them down
+    /// one slot. The key this state's own spend just exposed is not carried
+    /// here — it is recoverable from the wallet's seed and rotation index
+    /// (see [`Wallet::last_nullifier`](crate::wallet::Wallet::last_nullifier)).
     pub pubkey: PublicKey,
     /// The ephemeral public key that succeeds [`Self::pubkey`] — promoted to
     /// `pubkey` at the next ratchet, and exposed by the spend after this one.
@@ -117,11 +109,14 @@ pub struct AccountState {
     pub nullifier_nonce: Option<(SecretKey, XOnlyPublicKey)>,
     /// The ledger root this account state is anchored to.
     pub ledger_state: StateRoot,
-    /// The ledger root in which this account state was finalised.
+    /// The ledger root in which this account state was finalised — the
+    /// spec's `anchor`. A lifetime exclusion (non-inclusion) proof for the key
+    /// this state exposes starts here: the key cannot have appeared any
+    /// earlier than the point this state itself was finalised.
     ///
     /// The genesis account has no finalisation, so this is the empty root
     /// ([`StateRoot::empty`]).
-    pub finalised_ledger_state: StateRoot,
+    pub anchor: StateRoot,
     /// Identifiers of coins this account has received.
     pub received_coins: Vec<CoinId>,
     /// Identifiers of unfinalised coins this account has sent.
@@ -150,12 +145,11 @@ impl AccountState {
         Self {
             identity,
             balance: Value::default(),
-            prev_pubkey: None,
             pubkey,
             nullifier_pubkey: upcoming,
             nullifier_nonce: None,
             ledger_state,
-            finalised_ledger_state: StateRoot::empty(),
+            anchor: StateRoot::empty(),
             received_coins: Vec::new(),
             sent_coins: Vec::new(),
             finalised_sent_coins: Vec::new(),
@@ -182,19 +176,17 @@ impl AccountState {
         let mut preimage = Vec::with_capacity(
             32 // identity
             + 8 // balance
-            + 32 // prev_pubkey
             + 32 // pubkey
             + 32 // nullifier_pubkey
             + 32 * 2 // nullifier_nonce := (k, R)
             + 32 // ledger_state
-            + 32 // finalised_ledger_state
+            + 32 // anchor
             + 3 * 4 // coin list lengths
             + coins * 32 // coins
             + 16, // blind
         );
         preimage.extend_from_slice(&self.identity);
         preimage.extend_from_slice(&self.balance.0.to_le_bytes());
-        preimage.extend_from_slice(&self.prev_pubkey.map_or([0u8; 32], PublicKey::to_bytes));
         preimage.extend_from_slice(&self.pubkey.to_bytes());
         preimage.extend_from_slice(&self.nullifier_pubkey.to_bytes());
         match &self.nullifier_nonce {
@@ -205,7 +197,7 @@ impl AccountState {
             None => preimage.extend_from_slice(&[0u8; 64]),
         }
         preimage.extend_from_slice(&self.ledger_state.digest());
-        preimage.extend_from_slice(&self.finalised_ledger_state.digest());
+        preimage.extend_from_slice(&self.anchor.digest());
         for list in [
             &self.received_coins,
             &self.sent_coins,
