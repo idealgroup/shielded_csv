@@ -311,8 +311,9 @@ recursive `verify()` is a no-op.
 
 The publisher enforces uniqueness only within the **window B**. Full **lifetime**
 uniqueness is non-inclusion over the whole range `[anchor, now]`, where `anchor` is
-the point the account's current key became spendable — the spec's
-`finalisedLedgerAccumulator`. The wallet now tracks that as
+the point the account's current key became spendable — the spec's `AccountState`
+field of the same name (`AccountState::anchor`, "the ledger MMR root in which this
+account was finalised"). The wallet tracks the ordinal form of that point as
 **`Wallet::key_anchor`**, a **`HistoryPoint`** — the newtype (`ledger/mod.rs`,
 beside `BlockHeight`) naming a moment in ledger history by its history-MMR leaf
 count, with `tip_ordinal()` as the one place the 1-based-count ↔ 0-based-ordinal
@@ -431,14 +432,15 @@ tracked together:
   still sketches an insertion-order MMR of `(sigil, publisher)` tuples.
 - **Key rotation after genesis is BIP32-deterministic** (child `index + 1`,
   `IDSeed::ephemeral_privkey`), where the spec draws each finalised state's next key
-  at random. The *shape* now matches `Ratchet`: the account state carries three
-  consecutive keys — `prev_pubkey` (already exposed), `pubkey` (exposed by this
-  state's spend), `nullifier_pubkey` (upcoming) — and a ratchet shifts each down one
-  slot, which is the spec's `σ.prevPubkey = Σ.pubkey`, `σ.pubkey = Σ.nullifier`. Only
-  the source of the keys diverges: a bump of the rotation index, not a fresh draw, so
-  the whole schedule reconstructs from `(seed, accumulator, index)` and none of it
-  needs backing up. Genesis itself follows the spec (`H(seed, com(ledger))` — see
-  Account keys).
+  at random. The *shape* now matches `Ratchet`: the account state carries two
+  consecutive keys — `pubkey` (exposed by this state's spend) and
+  `nullifier_pubkey` (upcoming) — and a ratchet shifts each down one slot, which is
+  the spec's `σ.pubkey = Σ.nullifier`. The key this state's spend just exposed is
+  not committed state; `Wallet::last_nullifier` re-derives it from
+  `(seed, accumulator, index - 1)` for `confirm`. Only the source of the keys
+  diverges: a bump of the rotation index, not a fresh draw, so the whole schedule
+  reconstructs from `(seed, accumulator, index)` and none of it needs backing up.
+  Genesis itself follows the spec (`H(seed, com(ledger))` — see Account keys).
 - **The sigil `anchor` is signed but unchecked** — no fork handling exists to check it
   against; enforcement waits on fork handling the demo does not have.
 - **The archive serves full-history publication proofs, which the spec does

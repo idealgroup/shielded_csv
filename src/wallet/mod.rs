@@ -82,7 +82,7 @@ use crate::claim::sigil::AccountStateCommitment;
 use crate::hash::{Digest, ZERO_DIGEST};
 use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
 use crate::ledger::{HistoryPoint, StateRoot};
-use crate::resource::id::{Address, IDSeed, PrivateKey, PublicKey};
+use crate::resource::id::{Address, IDSeed, PrivateKey};
 use crate::resource::value::Value;
 use crate::state::account::schnorr_sig::random_nonce;
 use crate::transaction::{Transaction, TxProof};
@@ -141,8 +141,7 @@ struct Persisted {
     index: u32,
     /// The state-commitment blind (address blinds derive from the seed).
     state_blind: u128,
-    /// The committed account state: balance, coin lists, ledger anchors, and
-    /// the previous nullifier ([`AccountState::prev_pubkey`]).
+    /// The committed account state: balance, coin lists, and ledger anchors.
     state: AccountState,
     /// The point of the anchored ledger root.
     anchor: HistoryPoint,
@@ -244,32 +243,29 @@ impl Wallet {
         wallet
     }
 
-    /// Point the state's key material at the current rotation index: the three
+    /// Point the state's key material at the current rotation index: the two
     /// consecutive keys the account keeps in flight, and the `(k, R)` that
-    /// signs with the middle one.
+    /// signs with the first one.
     ///
     /// ```text
-    /// prev_pubkey      = key(index - 1)   already exposed on-chain
     /// pubkey           = key(index)       exposed by the next spend
     /// nullifier_pubkey = key(index + 1)   promoted at the ratchet after
     /// ```
     ///
-    /// so a ratchet is a bump of `index` and nothing else: every slot shifts
-    /// down one, matching the spec's `σ.prevPubkey = Σ.pubkey`,
-    /// `σ.pubkey = Σ.nullifier`. All of it is derived, never drawn — the
-    /// account reconstructs whole from `(seed, id_accumulator, index)`, where
-    /// the spec draws a fresh key per finalisation. The signing nonce is not
-    /// part of the schedule: only the genesis transition commits one, drawn
-    /// when it signs (see [`Self::send`]).
+    /// so a ratchet is a bump of `index` and nothing else: both slots shift
+    /// down one, matching the spec's `σ.pubkey = Σ.nullifier`. The key just
+    /// spent (`key(index - 1)`) is not carried in the committed state — see
+    /// [`Self::last_nullifier`] for how it is recovered. All of it is
+    /// derived, never drawn — the account reconstructs whole from
+    /// `(seed, id_accumulator, index)`, where the spec draws a fresh key per
+    /// finalisation. The signing nonce is not part of the schedule: only the
+    /// genesis transition commits one, drawn when it signs (see
+    /// [`Self::send`]).
     ///
     /// Called from exactly two places: [`Self::build`], which re-derives what
     /// the index already implies, and [`Self::send`], which bumps it first.
     fn rotate_keys(&mut self) {
         let seed = IDSeed(self.seed);
-        self.state.prev_pubkey = self.index.checked_sub(1).map(|prev| {
-            seed.ephemeral_privkey(&self.id_accumulator, prev)
-                .derive_pubkey()
-        });
         self.state.pubkey = self.ephemeral_privkey().derive_pubkey();
         self.state.nullifier_pubkey = seed
             .ephemeral_privkey(&self.id_accumulator, self.index + 1)
@@ -482,8 +478,9 @@ impl Wallet {
         // before rotating.
         let nullified_key = self.ephemeral_privkey();
         // Rotate *before* committing, so the new state's commitment binds the
-        // shifted key schedule: the key just spent becomes `prev_pubkey`, the
-        // upcoming one becomes `pubkey`, and a further key enters behind it.
+        // shifted key schedule: the key just spent drops out of the committed
+        // state (recoverable via `last_nullifier`), the upcoming one becomes
+        // `pubkey`, and a further key enters behind it.
         self.index += 1;
         self.rotate_keys();
         // Sign the new account state's commitment with the nullified key,
@@ -536,11 +533,16 @@ impl Wallet {
     }
 
     /// The nullifier of the last published transition, if any — what a
-    /// `confirm` checks landed on the ledger. It is the account state's
-    /// [`prev_pubkey`](AccountState::prev_pubkey): the key the last transition
-    /// spent *is* the nullifier it exposed.
+    /// `confirm` checks landed on the ledger. The key the last transition
+    /// spent *is* the nullifier it exposed; `None` for a genesis account that
+    /// has spent nothing yet.
     pub fn last_nullifier(&self) -> Option<[u8; 32]> {
-        self.state.prev_pubkey.map(PublicKey::to_bytes)
+        self.index.checked_sub(1).map(|prev| {
+            IDSeed(self.seed)
+                .ephemeral_privkey(&self.id_accumulator, prev)
+                .derive_pubkey()
+                .to_bytes()
+        })
     }
 
     /// Commitment to the current account state, signed by the sigil.
@@ -899,23 +901,24 @@ mod tests {
         assert_ne!(first.sig.0.serialize()[..32], retry.sig.0.serialize()[..32]);
     }
 
-    /// The account keeps three consecutive keys, and a send shifts each one
-    /// slot down — the spec's `σ.prevPubkey = Σ.pubkey`,
-    /// `σ.pubkey = Σ.nullifier`, with a further key entering behind them.
+    /// The account keeps two consecutive committed keys, and a send shifts
+    /// each one slot down — the spec's `σ.pubkey = Σ.nullifier` — with a
+    /// further key entering behind them. The just-spent key is recovered via
+    /// [`Wallet::last_nullifier`] rather than carried in the committed state.
     #[test]
-    fn a_send_shifts_the_three_key_pipeline_down_one_slot() {
+    fn a_send_shifts_the_key_pipeline_down_one_slot() {
         let mut w = wallet(1);
         w.mint(Value(10)).unwrap();
 
-        // A genesis account has spent nothing, so the first slot is empty.
-        assert_eq!(w.state.prev_pubkey, None);
+        // A genesis account has spent nothing, so there is no last nullifier yet.
+        assert_eq!(w.last_nullifier(), None);
         let (spending, upcoming) = (w.state.pubkey, w.state.nullifier_pubkey);
         assert_ne!(spending, upcoming);
 
         let (_, tx) = w.send(wallet(2).address(), Value(3)).unwrap();
         // The key the sigil exposed is the one the spent state named `pubkey`.
         assert_eq!(tx.sigil.nullifier(), spending.to_bytes());
-        assert_eq!(w.state.prev_pubkey, Some(spending));
+        assert_eq!(w.last_nullifier(), Some(spending.to_bytes()));
         assert_eq!(w.state.pubkey, upcoming);
         // ...and a further key entered behind it.
         assert_ne!(w.state.nullifier_pubkey, upcoming);
@@ -928,22 +931,18 @@ mod tests {
         assert_eq!(w.state.pubkey, next);
     }
 
-    /// The spent key is recorded as the state's `prev_pubkey`, which is what a
-    /// `confirm` looks for on the ledger.
+    /// The spent key is recoverable as [`Wallet::last_nullifier`], which is
+    /// what a `confirm` looks for on the ledger.
     #[test]
-    fn the_spent_key_becomes_the_states_prev_pubkey() {
+    fn the_spent_key_is_recoverable_as_the_last_nullifier() {
         let mut w = wallet(1);
         w.mint(Value(10)).unwrap();
-        assert_eq!(w.state.prev_pubkey, None);
         assert_eq!(w.last_nullifier(), None);
 
         let (_, tx) = w.send(wallet(2).address(), Value(3)).unwrap();
-        assert_eq!(
-            w.state.prev_pubkey.map(PublicKey::to_bytes),
-            Some(tx.sigil.nullifier())
-        );
         assert_eq!(w.last_nullifier(), Some(tx.sigil.nullifier()));
-        // ...and it survives the keyfile round-trip, since the state does.
+        // ...and it survives the keyfile round-trip, since the rotation index
+        // does.
         let reloaded = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
         assert_eq!(reloaded.last_nullifier(), w.last_nullifier());
     }
