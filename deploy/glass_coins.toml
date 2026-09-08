@@ -1,0 +1,19 @@
+# Rendered by the deploy job (@NODE_SECRET@ from the NODE_SECRET secret) and
+# installed as /etc/glass/glass_coins.toml.
+da = "mutinynet"
+marker = "5c03"
+secret = "@NODE_SECRET@"
+validator_secret = "@NODE_SECRET@"
+
+[publisher]
+enable = true
+secret = "@NODE_SECRET@"
+data_dir = "/var/lib/glass/publisher"
+
+[vrpc]
+enable = true
+data_dir = "/var/lib/glass/vrpc"
+
+[archive]
+enable = true
+data_dir = "/var/lib/glass/archive"
