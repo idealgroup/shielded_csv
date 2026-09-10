@@ -522,7 +522,41 @@ dependencies = [
 ]
 
 [[package]]
-name = "glass-coins"
+name = "glass-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "glass-core",
+ "glass-node",
+ "glass-wallet",
+ "hex",
+ "rand 0.10.0",
+ "secp256k1",
+ "serde",
+ "tokio",
+]
+
+[[package]]
+name = "glass-core"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "bitcoin",
+ "ckb-merkle-mountain-range",
+ "hex",
+ "keccak",
+ "merkle-cbt",
+ "rand 0.10.0",
+ "secp256k1",
+ "secp256k1-sys",
+ "serde",
+ "sparse-merkle-tree",
+]
+
+[[package]]
+name = "glass-node"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -530,20 +564,29 @@ dependencies = [
  "bincode",
  "bitcoin",
  "bitcoincore-rpc",
- "ckb-merkle-mountain-range",
  "clap",
  "esplora-client",
+ "glass-core",
  "hex",
- "keccak",
- "merkle-cbt",
+ "secp256k1",
+ "serde",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "glass-wallet"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "glass-core",
+ "glass-node",
+ "hex",
  "rand 0.10.0",
  "reqwest",
  "secp256k1",
- "secp256k1-sys",
  "serde",
- "sparse-merkle-tree",
  "tokio",
- "toml",
 ]
 
 [[package]]

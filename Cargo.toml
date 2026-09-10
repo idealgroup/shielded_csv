@@ -1,19 +1,25 @@
-[package]
-name = "glass-coins"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "Demo of the Glass Coins protocol: private payments settled in the Taproot annex of ordinary Bitcoin transactions"
-# Bounded by the dependency graph (enum-ordinalize); the crate itself needs
-# 1.88+ (edition-2024 let chains).
+# Bounded by the dependency graph (enum-ordinalize); the crates themselves
+# need 1.88+ (edition-2024 let chains).
 rust-version = "1.89"
 
-[dependencies]
+[workspace.dependencies]
+glass-core = { path = "crates/core" }
+glass-wallet = { path = "crates/wallet" }
+glass-node = { path = "crates/node" }
+
 rand = { version = "0.10.0", features = ["std_rng", "sys_rng"] }
 bitcoin = { version = "0.32", features = ["rand-std"] }
 secp256k1 = { version = "0.29", features = ["global-context", "serde"] }
 secp256k1-sys = "0.10"
 esplora-client = { version = "0.12", default-features = false, features = ["async-https-rustls", "tokio"] }
-hex = { version = "0.4" }
+hex = "0.4"
 tokio = { version = "1", features = ["time", "macros", "rt", "rt-multi-thread", "net", "sync"] }
 ckb-merkle-mountain-range = "0.6.1"
 sparse-merkle-tree = "0.6.1"

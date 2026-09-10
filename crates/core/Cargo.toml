@@ -1,0 +1,24 @@
+[package]
+name = "glass-core"
+description = "Glass Coins protocol: data formats, relations, and the consensus ledger"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+# Shared test fixtures (`glass_core::testing`) for downstream crates' tests.
+testing = []
+
+[dependencies]
+rand.workspace = true
+bitcoin.workspace = true
+secp256k1.workspace = true
+secp256k1-sys.workspace = true
+hex.workspace = true
+ckb-merkle-mountain-range.workspace = true
+sparse-merkle-tree.workspace = true
+keccak.workspace = true
+serde.workspace = true
+bincode.workspace = true
+merkle-cbt.workspace = true
+

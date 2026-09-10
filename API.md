@@ -2,8 +2,8 @@
 
 One service per config section, each on its own `addr` (defaults: publisher
 `:8080`, vRPC `:8090`, archive `:8100`). `/status` is JSON; proof/root
-endpoints return bincode `*Response` types (`src/vrpc/mod.rs`,
-`src/archive/mod.rs`) that bundle the validator-signed root they verify
+endpoints return bincode `*Response` types (`crates/core/src/vrpc/mod.rs`,
+`crates/core/src/archive/mod.rs`) that bundle the validator-signed root they verify
 under — verify client-side with a pinned validator key. The one exception is
 the consistency proof, which is hash-only between two roots the client
 already holds and carries no signature. `{nullifier}`, `{anchor}`, `{from}`

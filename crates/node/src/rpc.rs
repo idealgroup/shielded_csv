@@ -1,0 +1,28 @@
+//! Server-side helpers shared by the vRPC and archive REST routers (the two
+//! expose the same wire shape, so the content-type and nullifier-parsing live
+//! once here).
+
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+
+/// Bincode content-type for the binary proof/root endpoints.
+pub const OCTET_STREAM: (header::HeaderName, &str) =
+    (header::CONTENT_TYPE, "application/octet-stream");
+
+/// Parse a 32-byte nullifier from its 64-char hex path segment, or a `400`
+/// response stating the requirement.
+// The `Err` is an axum `Response` (large by nature); a boxed error would
+// just move the allocation and complicate the `return response` callers.
+#[allow(clippy::result_large_err)]
+pub fn parse_nullifier(s: &str) -> Result<[u8; 32], Response> {
+    hex::decode(s)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "nullifier must be 64 hex chars (32 bytes)",
+            )
+                .into_response()
+        })
+}
