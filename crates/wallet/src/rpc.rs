@@ -8,6 +8,7 @@
 //! over one [`HttpClient`]: it owns the reqwest client, timeouts, and the
 //! decode/`404`→`None` logic, and each wrapper just names its endpoints.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -15,8 +16,10 @@ use serde::de::DeserializeOwned;
 use glass_core::ledger::SignedRoot;
 
 /// Overall deadline for a request.
+#[cfg(not(target_arch = "wasm32"))]
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Deadline for establishing the TCP/TLS connection.
+#[cfg(not(target_arch = "wasm32"))]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Errors talking to a proof RPC (vRPC or archive).
@@ -59,9 +62,14 @@ pub struct HttpClient {
 impl HttpClient {
     /// A client targeting `base_url`, e.g. `http://127.0.0.1:8090`.
     pub fn new(base_url: impl Into<String>) -> Self {
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder();
+        // Timeouts are a native reqwest feature; on wasm the browser's fetch
+        // governs them.
+        #[cfg(not(target_arch = "wasm32"))]
+        let builder = builder
             .timeout(REQUEST_TIMEOUT)
-            .connect_timeout(CONNECT_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT);
+        let http = builder
             .build()
             .expect("reqwest client builds with valid timeouts");
         Self {
