@@ -5,8 +5,8 @@
 //! verifies against a validator-signed root, and the caller pins the
 //! validator's public key — see [`InclusionResponse::verify`].
 
-use crate::hash::Digest;
-use crate::ledger::{HistoryPoint, SignedRoot};
+use crate::claim::sigil::Nullifier;
+use crate::ledger::{SignedRoot, StateRoot};
 use crate::rpc::{ClientError, HttpClient};
 use crate::vrpc::InclusionResponse;
 use crate::vrpc::{RangeNonInclusionResponse, RootConsistencyResponse};
@@ -37,46 +37,67 @@ impl ArchiveClient {
     /// [`InclusionResponse::verify`].
     pub async fn inclusion(
         &self,
-        nullifier: &Digest,
+        nullifier: &Nullifier,
     ) -> Result<Option<InclusionResponse>, ClientError> {
         self.http
-            .get_optional(&format!("inclusion/{}", hex::encode(nullifier)))
+            .get_optional(&format!("inclusion/{}", hex::encode(nullifier.0)))
             .await
     }
 
     /// retention `B'`. `Ok(None)` if the range is empty/out of range (HTTP 404).
     pub async fn range_non_inclusion(
         &self,
-        nullifier: &Digest,
-        from: HistoryPoint,
-        to: HistoryPoint,
+        nullifier: &Nullifier,
+        anchor: &StateRoot,
     ) -> Result<Option<RangeNonInclusionResponse>, ClientError> {
         self.http
             .get_optional(&format!(
-                "non-inclusion-range/{}/{from}/{to}",
-                hex::encode(nullifier)
+                "non-inclusion-range/{}/{}",
+                hex::encode(nullifier.0),
+                hex::encode(anchor.digest())
             ))
             .await
     }
 
-    /// Fetch a root-consistency proof over any gap (`GET /consistency/{from}/{to}`).
-    pub async fn root_consistency(
+    /// Fetch a range non-inclusion proof from `anchor` ending at, and
+    /// verifying under, the root `end`
+    /// (`GET /non-inclusion-range/{hex}/{anchor}/{end}`).
+    pub async fn range_non_inclusion_as_of(
         &self,
-        from_leaves: u64,
-        to_leaves: u64,
+        nullifier: &Nullifier,
+        anchor: &StateRoot,
+        end: &StateRoot,
+    ) -> Result<Option<RangeNonInclusionResponse>, ClientError> {
+        self.http
+            .get_optional(&format!(
+                "non-inclusion-range/{}/{}/{}",
+                hex::encode(nullifier.0),
+                hex::encode(anchor.digest()),
+                hex::encode(end.digest())
+            ))
+            .await
+    }
+
+    /// Fetch a root-consistency proof between two roots
+    /// (`GET /consistency-roots/{from}/{to}`); `Ok(None)` if either root is
+    /// unknown to the archive (HTTP 404).
+    pub async fn root_consistency_between(
+        &self,
+        from: &StateRoot,
+        to: &StateRoot,
     ) -> Result<Option<RootConsistencyResponse>, ClientError> {
         self.http
-            .get_optional(&format!("consistency/{from_leaves}/{to_leaves}"))
+            .get_optional(&format!(
+                "consistency-roots/{}/{}",
+                hex::encode(from.digest()),
+                hex::encode(to.digest())
+            ))
             .await
     }
 }
 
 #[cfg(test)]
 mod tests {
-    /// Shorthand for [`HistoryPoint::at_leaf_count`].
-    fn at(leaves: u64) -> HistoryPoint {
-        HistoryPoint::at_leaf_count(leaves)
-    }
 
     use std::sync::Arc;
 
@@ -130,10 +151,6 @@ mod tests {
             archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
         let fresh = sigil(99).nullifier();
-        let leaves = archive
-            .inclusion(sigil(1).nullifier())
-            .unwrap()
-            .history_leaves; // 10
 
         let base = spawn_router(server::router(Arc::new(Mutex::new(archive)))).await;
         let client = ArchiveClient::new(base);
@@ -141,10 +158,10 @@ mod tests {
         // The archive tiles the whole gap from the very first leaf to the tip
         // — the dormant-client (> B') path — and it self-verifies for B = 2.
         let response = client
-            .range_non_inclusion(&fresh, at(1), at(leaves))
+            .range_non_inclusion(&fresh, &StateRoot::genesis())
             .await
             .unwrap()
             .unwrap();
-        assert!(response.verify(&vpub, &fresh, at(1), at(leaves), 2));
+        assert!(response.verify(&vpub, &fresh, &StateRoot::genesis(), 2));
     }
 }

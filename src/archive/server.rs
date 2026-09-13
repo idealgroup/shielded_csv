@@ -10,9 +10,13 @@
 //! - `GET /root`            — the validator-signed [`SignedRoot`](crate::ledger::SignedRoot) (bincode).
 //! - `GET /inclusion/{hex}` — an [`InclusionResponse`](crate::vrpc::InclusionResponse)
 //!   for a nullifier given as 64 hex chars (bincode); 404 if never accepted.
-//! - `GET /non-inclusion-range/{hex}/{from}/{to}` — a range non-inclusion proof
-//!   tiling the history leaf range `[from, to]` (bincode).
-//! - `GET /consistency/{from}/{to}` — a root-consistency proof over any gap.
+//! - `GET /non-inclusion-range/{hex}/{anchor}` — a range non-inclusion proof
+//!   tiling history from the account anchor root `anchor` (hex) to the tip
+//!   (bincode).
+//! - `GET /non-inclusion-range/{hex}/{anchor}/{end}` — the same, ending at
+//!   the root `end` (hex) and verifying under it.
+//! - `GET /consistency-roots/{from}/{to}` — a root-consistency proof between
+//!   two roots (hex), over any gap.
 
 use std::sync::Arc;
 
@@ -27,7 +31,8 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use crate::archive::{Archive, ArchiveApi};
-use crate::ledger::HistoryPoint;
+use crate::claim::sigil::Nullifier;
+use crate::ledger::StateRoot;
 use crate::rpc::server::{OCTET_STREAM, parse_nullifier};
 
 /// Shared handle to the (standalone) archive backing the API.
@@ -50,10 +55,17 @@ pub fn router<A: ArchiveApi + Send + 'static>(archive: Arc<Mutex<A>>) -> Router 
         .route("/root", get(root::<A>))
         .route("/inclusion/{nullifier}", get(inclusion::<A>))
         .route(
-            "/non-inclusion-range/{nullifier}/{from}/{to}",
+            "/non-inclusion-range/{nullifier}/{anchor}/{end}",
+            get(range_non_inclusion_as_of::<A>),
+        )
+        .route(
+            "/non-inclusion-range/{nullifier}/{anchor}",
             get(range_non_inclusion::<A>),
         )
-        .route("/consistency/{from}/{to}", get(consistency::<A>))
+        .route(
+            "/consistency-roots/{from}/{to}",
+            get(consistency_roots::<A>),
+        )
         .with_state(archive)
 }
 
@@ -92,7 +104,7 @@ async fn inclusion<A: ArchiveApi + Send + 'static>(
     Path(nullifier): Path<String>,
 ) -> impl IntoResponse {
     let nullifier = match parse_nullifier(&nullifier) {
-        Ok(nullifier) => nullifier,
+        Ok(nullifier) => Nullifier(nullifier),
         Err(response) => return response,
     };
     match archive.lock().await.inclusion(nullifier) {
@@ -107,28 +119,64 @@ async fn inclusion<A: ArchiveApi + Send + 'static>(
 
 async fn range_non_inclusion<A: ArchiveApi + Send + 'static>(
     State(archive): State<Arc<Mutex<A>>>,
-    Path((nullifier, from, to)): Path<(String, u64, u64)>,
+    Path((nullifier, anchor)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let nullifier = match parse_nullifier(&nullifier) {
-        Ok(n) => n,
-        Err(response) => return response,
+    let (nullifier, anchor) = match (parse_nullifier(&nullifier), parse_nullifier(&anchor)) {
+        (Ok(nullifier), Ok(anchor)) => (Nullifier(nullifier), StateRoot(anchor)),
+        (Err(response), _) | (_, Err(response)) => return response,
     };
-    match archive.lock().await.range_non_inclusion(
-        nullifier,
-        HistoryPoint::at_leaf_count(from),
-        HistoryPoint::at_leaf_count(to),
-    ) {
+    match archive.lock().await.range_non_inclusion(nullifier, &anchor) {
         Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
-        None => (StatusCode::NOT_FOUND, "range is empty or out of range").into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            "the anchor is not in this ledger's history, or there is no block to range over",
+        )
+            .into_response(),
     }
 }
 
-async fn consistency<A: ArchiveApi + Send + 'static>(
+async fn range_non_inclusion_as_of<A: ArchiveApi + Send + 'static>(
     State(archive): State<Arc<Mutex<A>>>,
-    Path((from, to)): Path<(u64, u64)>,
+    Path((nullifier, anchor, end)): Path<(String, String, String)>,
 ) -> impl IntoResponse {
-    match archive.lock().await.root_consistency(from, to) {
+    let (nullifier, anchor, end) = match (
+        parse_nullifier(&nullifier),
+        parse_nullifier(&anchor),
+        parse_nullifier(&end),
+    ) {
+        (Ok(nullifier), Ok(anchor), Ok(end)) => {
+            (Nullifier(nullifier), StateRoot(anchor), StateRoot(end))
+        }
+        (Err(response), _, _) | (_, Err(response), _) | (_, _, Err(response)) => return response,
+    };
+    match archive
+        .lock()
+        .await
+        .range_non_inclusion_as_of(nullifier, &anchor, &end)
+    {
         Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
-        None => (StatusCode::NOT_FOUND, "consistency range is empty").into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            "a root is not in this ledger's history, or the end precedes the anchor",
+        )
+            .into_response(),
+    }
+}
+
+async fn consistency_roots<A: ArchiveApi + Send + 'static>(
+    State(archive): State<Arc<Mutex<A>>>,
+    Path((from, to)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let (from, to) = match (parse_nullifier(&from), parse_nullifier(&to)) {
+        (Ok(from), Ok(to)) => (StateRoot(from), StateRoot(to)),
+        (Err(response), _) | (_, Err(response)) => return response,
+    };
+    match archive.lock().await.root_consistency_between(&from, &to) {
+        Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            "one of the roots is not in this ledger's history, or the second precedes the first",
+        )
+            .into_response(),
     }
 }

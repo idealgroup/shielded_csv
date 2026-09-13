@@ -6,10 +6,8 @@
 //! that verifies against it. A caller pins the validator's public key and
 //! checks it — see [`NonInclusionResponse::verify`].
 
-use secp256k1::XOnlyPublicKey;
-
-use crate::hash::Digest;
-use crate::ledger::{HistoryPoint, SignedRoot};
+use crate::claim::sigil::Nullifier;
+use crate::ledger::{SignedRoot, StateRoot};
 use crate::rpc::HttpClient;
 use crate::vrpc::{
     InclusionResponse, NonInclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse,
@@ -42,29 +40,49 @@ impl VrpcClient {
     /// signed root via [`NonInclusionResponse::verify`].
     pub async fn non_inclusion(
         &self,
-        nullifier: &Digest,
+        nullifier: &Nullifier,
     ) -> Result<NonInclusionResponse, ClientError> {
         self.http
-            .get_one(&format!("non-inclusion/{}", hex::encode(nullifier)))
+            .get_one(&format!("non-inclusion/{}", hex::encode(nullifier.0)))
             .await
     }
 
     /// Fetch a range non-inclusion proof: `nullifier` was absent across every
-    /// nullifier-bearing block over the history range `[from, to]`
-    /// (`GET /non-inclusion-range/{hex}/{from}/{to}`). `Ok(None)`
-    /// if the range is empty or an older hop is pruned beyond the vRPC's
-    /// retention (HTTP 404) — the caller falls back to an archive. The response
-    /// self-verifies via [`RangeNonInclusionResponse::verify`].
+    /// nullifier-bearing block from the account anchor root `anchor` to the
+    /// tip (`GET /non-inclusion-range/{hex}/{anchor}`). `Ok(None)` if the
+    /// anchor is not in the vRPC's history or an older hop is pruned beyond
+    /// its retention (HTTP 404) — the caller falls back to an archive. The
+    /// response self-verifies via [`RangeNonInclusionResponse::verify`].
     pub async fn range_non_inclusion(
         &self,
-        nullifier: &Digest,
-        from: HistoryPoint,
-        to: HistoryPoint,
+        nullifier: &Nullifier,
+        anchor: &StateRoot,
     ) -> Result<Option<RangeNonInclusionResponse>, ClientError> {
         self.http
             .get_optional(&format!(
-                "non-inclusion-range/{}/{from}/{to}",
-                hex::encode(nullifier)
+                "non-inclusion-range/{}/{}",
+                hex::encode(nullifier.0),
+                hex::encode(anchor.digest())
+            ))
+            .await
+    }
+
+    /// Fetch a range non-inclusion proof from `anchor` ending at the root
+    /// `end`, under which it verifies
+    /// (`GET /non-inclusion-range/{hex}/{anchor}/{end}`); `Ok(None)` as for
+    /// [`Self::range_non_inclusion`], or if `end` precedes `anchor`.
+    pub async fn range_non_inclusion_as_of(
+        &self,
+        nullifier: &Nullifier,
+        anchor: &StateRoot,
+        end: &StateRoot,
+    ) -> Result<Option<RangeNonInclusionResponse>, ClientError> {
+        self.http
+            .get_optional(&format!(
+                "non-inclusion-range/{}/{}/{}",
+                hex::encode(nullifier.0),
+                hex::encode(anchor.digest()),
+                hex::encode(end.digest())
             ))
             .await
     }
@@ -76,52 +94,38 @@ impl VrpcClient {
     /// [`InclusionResponse::verify`].
     pub async fn inclusion(
         &self,
-        nullifier: &Digest,
+        nullifier: &Nullifier,
     ) -> Result<Option<InclusionResponse>, ClientError> {
         self.http
-            .get_optional(&format!("inclusion/{}", hex::encode(nullifier)))
+            .get_optional(&format!("inclusion/{}", hex::encode(nullifier.0)))
             .await
     }
 
-    /// Fetch a root-consistency proof advancing the client's anchor from
-    /// `from_leaves` to `to_leaves` history leaves
-    /// (`GET /consistency/{from}/{to}`). `Ok(None)` if the range is out of the
-    /// vRPC's retention (HTTP 404) — the caller falls back to an archive.
-    pub async fn root_consistency(
+    /// Fetch a root-consistency proof between two roots
+    /// (`GET /consistency-roots/{from}/{to}`). `Ok(None)` if either root is not in
+    /// the vRPC's history (HTTP 404) — the caller falls back to an archive.
+    pub async fn root_consistency_between(
         &self,
-        from_leaves: u64,
-        to_leaves: u64,
+        from: &StateRoot,
+        to: &StateRoot,
     ) -> Result<Option<RootConsistencyResponse>, ClientError> {
         self.http
-            .get_optional(&format!("consistency/{from_leaves}/{to_leaves}"))
+            .get_optional(&format!(
+                "consistency-roots/{}/{}",
+                hex::encode(from.digest()),
+                hex::encode(to.digest())
+            ))
             .await
-    }
-
-    /// Fetch a verified non-inclusion proof: like [`Self::non_inclusion`], but
-    /// returns `Ok(true)` only if the proof verifies against `validator`.
-    pub async fn verify_non_inclusion(
-        &self,
-        nullifier: &Digest,
-        validator: &XOnlyPublicKey,
-    ) -> Result<bool, ClientError> {
-        Ok(self
-            .non_inclusion(nullifier)
-            .await?
-            .verify(validator, nullifier))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    /// Shorthand for [`HistoryPoint::at_leaf_count`].
-    fn at(leaves: u64) -> HistoryPoint {
-        HistoryPoint::at_leaf_count(leaves)
-    }
-
     use super::*;
     use crate::testing::{bundle, sigil, spawn_router, validator_key};
     use crate::vrpc::server;
     use crate::vrpc::{Vrpc, VrpcConfig};
+    use secp256k1::XOnlyPublicKey;
     use std::sync::Arc;
     use tokio::sync::Mutex;
 
@@ -154,27 +158,14 @@ mod tests {
         assert_eq!(root.validator, validator);
 
         // An unseen nullifier verifies; a spent one does not.
-        assert!(
-            client
-                .verify_non_inclusion(&sigil(2).nullifier(), &validator)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !client
-                .verify_non_inclusion(&sigil(1).nullifier(), &validator)
-                .await
-                .unwrap()
-        );
+        let unseen = client.non_inclusion(&sigil(2).nullifier()).await.unwrap();
+        assert!(unseen.verify(&validator, &sigil(2).nullifier()));
+        let spent = client.non_inclusion(&sigil(1).nullifier()).await.unwrap();
+        assert!(!spent.verify(&validator, &sigil(1).nullifier()));
 
         // A proof is worthless pinned to the wrong validator key.
         let other = validator_key(4).public();
-        assert!(
-            !client
-                .verify_non_inclusion(&sigil(2).nullifier(), &other)
-                .await
-                .unwrap()
-        );
+        assert!(!unseen.verify(&other, &sigil(2).nullifier()));
 
         // Inclusion: the spent nullifier proves acceptance; an unseen one 404s.
         let included = client.inclusion(&sigil(1).nullifier()).await.unwrap();
@@ -204,23 +195,23 @@ mod tests {
             vrpc.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
         let fresh = sigil(99).nullifier();
-        let leaves = vrpc.non_inclusion(fresh).history_leaves;
+        let empty = StateRoot::genesis();
 
         let base = spawn_router(server::router(Arc::new(Mutex::new(vrpc)))).await;
         let client = VrpcClient::new(base);
 
-        // The range over [anchor=1, tip] round-trips and self-verifies for the
-        // caller's known window B = 4.
+        // The range from the start of history to the tip round-trips and
+        // self-verifies for the caller's known window B = 4.
         let response = client
-            .range_non_inclusion(&fresh, at(1), at(leaves))
+            .range_non_inclusion(&fresh, &empty)
             .await
             .unwrap()
             .unwrap();
-        assert!(response.verify(&vpub, &fresh, at(1), at(leaves), 4));
-        // A range whose target runs past the tip is out of range → 404 (None).
+        assert!(response.verify(&vpub, &fresh, &empty, 4));
+        // An anchor the ledger never had is out of range → 404 (None).
         assert!(
             client
-                .range_non_inclusion(&fresh, at(1), at(leaves + 1))
+                .range_non_inclusion(&fresh, &StateRoot([9u8; 32]))
                 .await
                 .unwrap()
                 .is_none()
@@ -234,7 +225,6 @@ mod tests {
         // A vRPC at 3 nullifier-bearing blocks, and a wallet anchored to the
         // root as of block 1.
         let validator = validator_key(3);
-        let vpub = validator.public();
         let mut vrpc = Vrpc::new(
             VrpcConfig {
                 window_blocks: 2,
@@ -243,17 +233,18 @@ mod tests {
             validator,
         );
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
-        let root1 = vrpc.non_inclusion(sigil(99).nullifier());
-        let (root_at_1, leaves_at_1) = (root1.signed_root.root, root1.history_leaves);
+        let root_at_1 = vrpc.non_inclusion(sigil(99).nullifier()).signed_root.root;
         vrpc.ingest_block(2, [bundle(&[sigil(2)])]);
         vrpc.ingest_block(3, [bundle(&[sigil(3)])]);
-        let root3 = vrpc.non_inclusion(sigil(99).nullifier());
-        let (root_at_3, leaves_at_3) = (root3.signed_root.root, root3.history_leaves);
+        let root_at_3 = vrpc.non_inclusion(sigil(99).nullifier()).signed_root.root;
 
         let mut rng: rand::rngs::StdRng = rand::make_rng();
         let mut wallet = Wallet::generate(&mut rng);
+        let from_genesis = vrpc
+            .root_consistency_between(&StateRoot::genesis(), &root_at_1)
+            .unwrap();
         wallet
-            .try_advance_anchor(root_at_1, at(leaves_at_1), None)
+            .try_advance_anchor(root_at_1, &from_genesis.proof)
             .unwrap();
 
         let base = spawn_router(server::router(Arc::new(Mutex::new(vrpc)))).await;
@@ -262,22 +253,21 @@ mod tests {
         // Fetch the consistency proof over HTTP and advance the wallet's anchor
         // to the block-3 root — a genuine append-only successor.
         let consistency = client
-            .root_consistency(leaves_at_1, leaves_at_3)
+            .root_consistency_between(&root_at_1, &root_at_3)
             .await
             .unwrap()
             .unwrap();
-        assert!(consistency.verify_signature(&vpub));
         wallet
-            .try_advance_anchor(root_at_3, at(leaves_at_3), Some(&consistency.proof))
+            .try_advance_anchor(root_at_3, &consistency.proof)
             .unwrap();
-        assert_eq!(wallet.anchor().leaf_count(), leaves_at_3);
+        assert_eq!(wallet.ledger_state(), root_at_3);
 
         // A forged target root the proof does not attest is refused.
-        let forged = crate::ledger::StateRoot([9u8; 32]);
+        let forged = StateRoot([9u8; 32]);
         assert!(
             wallet
                 .clone()
-                .try_advance_anchor(forged, at(leaves_at_3), Some(&consistency.proof))
+                .try_advance_anchor(forged, &consistency.proof)
                 .is_err()
         );
     }
