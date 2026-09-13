@@ -47,6 +47,8 @@ pub mod parameters;
 
 pub mod publisher;
 
+pub mod relations;
+
 pub mod rpc;
 
 pub mod transaction;

@@ -1,0 +1,164 @@
+//! Publication proofs: a sigil is included in the consensus accumulator.
+//!
+//! [`InclusionResponse::verify_against_root`] does the local merkle/MMR work,
+//! hash-only, against the `ledger_state` its caller supplies — the root the
+//! finalising account claims to anchor at, which
+//! [`super::state_transition::check_advance`] separately proves an
+//! append-only extension of that account's own prior ledger state. That
+//! check proves the sigil's block the *newest* leaf of the root, so the
+//! anchor is the root the ledger had right after the sigil landed. The
+//! response's own signed root is never read, and no validator signature is
+//! verified. This module adds the checks neither makes: that
+//! the accepted transition it proves is exactly `sigil` itself — same
+//! commitment, same signature — and not merely another transition sharing its
+//! nullifier (nullifiers can legitimately recur once they age out of the
+//! uniqueness window `B`; see [`crate::ledger::sigil_log::SigilLog::find`]);
+//! that it landed strictly after the exclusion evidence's own range; and that
+//! the exclusion evidence is fewer than `B` blocks stale relative to
+//! publication, `B` being the consensus window the verifier holds as a
+//! public input.
+//!
+//! The other freshness bound — `sigil.anchor` within `A` blocks of the tip —
+//! is consensus's, enforced at ingest by [`crate::ledger::Ledger`], so a
+//! sigil with a stale anchor never lands and no publication proof for one
+//! exists to check here.
+//!
+//! [`super::state_transition::check_advance`]: crate::relations::state_transition
+
+use crate::{claim::sigil::Sigil, ledger::StateRoot, vrpc::InclusionResponse};
+
+/// The number of blocks between the last one the exclusion evidence covered
+/// and the one the sigil landed in — `None` if the sigil did not land
+/// strictly after it (the sigil cannot have landed at or before a block its
+/// own exclusion evidence already covered).
+fn publication_gap(covered_through: u64, publication_ordinal: u64) -> Option<u64> {
+    publication_ordinal.checked_sub(covered_through + 1)
+}
+
+/// Check that `publication` proves `sigil` itself landed under `ledger_state`,
+/// close enough after `covered_through` (the last block the exclusion
+/// evidence covered, from [`super::exclusion::check_exclusion`]) for the two
+/// to compose soundly.
+///
+/// - The response's nullifier (checked by
+///   [`InclusionResponse::verify_against_root`]), commitment, and signature
+///   must all match `sigil`'s own.
+/// - `publication.block.ordinal` must be later than `covered_through`, and by
+///   fewer than `window_blocks` blocks — see `publication_gap`. The window
+///   `B` is a public input: the consensus rule of the ledger this
+///   publication is on, held by the verifier.
+pub fn check_publication(
+    sigil: &Sigil,
+    covered_through: u64,
+    publication: &InclusionResponse,
+    ledger_state: &StateRoot,
+    window_blocks: u32,
+) {
+    assert!(
+        publication.verify_against_root(ledger_state, &sigil.nullifier()),
+        "publication proof does not verify"
+    );
+    assert_eq!(
+        publication.commitment, sigil.msg,
+        "publication proof's commitment is not this sigil's"
+    );
+    assert_eq!(
+        publication.signature, sigil.sig,
+        "publication proof's signature is not this sigil's"
+    );
+
+    let gap = publication_gap(covered_through, publication.block.ordinal)
+        .expect("publication block is not later than the exclusion proof's range");
+    assert!(
+        gap < u64::from(window_blocks),
+        "publication landed more than B blocks after the exclusion proof's range"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{claim::sigil::AccountStateCommitment, hash::ZERO_DIGEST, resource::id::IDSeed};
+
+    /// The same key [`crate::testing::sigil`] derives for `i = 1` — reused
+    /// here to sign a second, distinct transition sharing its nullifier.
+    fn key() -> crate::resource::id::PrivateKey {
+        let mut bytes = [0u8; 32];
+        bytes[..16].copy_from_slice(&1u128.to_le_bytes());
+        IDSeed(bytes).genesis_privkey(&ZERO_DIGEST)
+    }
+
+    #[test]
+    fn accepts_a_publication_proof_for_the_sigil_itself() {
+        let sigil = crate::testing::sigil(1);
+        let mut vrpc = crate::testing::test_vrpc();
+        vrpc.ingest_block(1, [crate::testing::bundle(&[sigil])]);
+        let publication = vrpc
+            .inclusion(sigil.nullifier())
+            .expect("sigil was ingested");
+
+        // The exclusion evidence covered the genesis block, ordinal 0; the
+        // sigil lands at ordinal 1, right after it.
+        let root = publication.signed_root.root;
+        check_publication(&sigil, 0, &publication, &root, crate::parameters::B);
+    }
+
+    #[test]
+    #[should_panic(expected = "is not this sigil's")]
+    fn rejects_a_publication_proof_for_a_different_transition_sharing_the_nullifier() {
+        let sigil = crate::testing::sigil(1);
+        // Same key, so the same nullifier — but a different transition, the
+        // way a nullifier can legitimately recur once it ages out of B.
+        let recurred = key().sign_account_state(
+            &AccountStateCommitment::dummy(999),
+            StateRoot::genesis().digest(),
+        );
+        assert_eq!(sigil.nullifier(), recurred.nullifier());
+
+        let mut vrpc = crate::testing::test_vrpc();
+        vrpc.ingest_block(1, [crate::testing::bundle(&[recurred])]);
+        // Genuinely proves `recurred` landed — but `sigil` never did.
+        let publication = vrpc
+            .inclusion(recurred.nullifier())
+            .expect("sigil was ingested");
+
+        let root = publication.signed_root.root;
+        check_publication(&sigil, 0, &publication, &root, crate::parameters::B);
+    }
+
+    #[test]
+    #[should_panic(expected = "not later than the exclusion proof's range")]
+    fn rejects_a_publication_block_no_later_than_the_exclusion_tip() {
+        let sigil = crate::testing::sigil(1);
+        let mut vrpc = crate::testing::test_vrpc();
+        vrpc.ingest_block(1, [crate::testing::bundle(&[sigil])]);
+        let publication = vrpc
+            .inclusion(sigil.nullifier())
+            .expect("sigil was ingested");
+
+        // The sigil landed at ordinal 1, but the exclusion evidence already
+        // covers ordinal 1 — i.e. up to (or past) the sigil's own publication.
+        let root = publication.signed_root.root;
+        check_publication(&sigil, 1, &publication, &root, crate::parameters::B);
+    }
+
+    #[test]
+    fn publication_gap_measures_blocks_since_the_last_covered_block() {
+        assert_eq!(publication_gap(0, 1), Some(0));
+        assert_eq!(publication_gap(4, 5), Some(0));
+        assert_eq!(publication_gap(4, 8), Some(3));
+        assert_eq!(publication_gap(4, 4), None);
+    }
+
+    #[test]
+    fn rejects_a_gap_of_b_or_more() {
+        // A gap exercised directly, since actually simulating `B` real blocks
+        // to trigger this through `check_publication` would cost seconds for
+        // no additional soundness coverage: `publication_gap` is the only
+        // thing standing between the bound and a real ordinal, and it is pure
+        // arithmetic.
+        let b = u64::from(crate::parameters::B);
+        assert!(publication_gap(0, b).unwrap() < b);
+        assert!(publication_gap(0, b + 1).unwrap() >= b);
+    }
+}
