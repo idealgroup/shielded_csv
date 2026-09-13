@@ -20,13 +20,15 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::store::FileStore;
+use crate::claim::sigil::Nullifier;
 use crate::claim::sigil::{AccountStateCommitment, Sigil, Signature, inclusion_leaf};
 use crate::hash::Digest;
 use crate::resource::id::PublicKey;
 
 /// Bytes per sigil record: nullifier ‖ account-state commitment ‖ Schnorr
-/// signature ‖ publisher x-only key — exactly the inclusion-leaf preimage.
-const RECORD_LEN: usize = 32 + 32 + 64 + 32;
+/// signature ‖ challenge `e` ‖ publisher x-only key — exactly the
+/// inclusion-leaf preimage.
+const RECORD_LEN: usize = 32 + 32 + 64 + 32 + 32;
 
 /// Bytes per block-meta record: height ‖ post-block SMT root ‖ cumulative
 /// record count after the block.
@@ -45,7 +47,7 @@ const BLOCKS_FILE: &str = "sigil_blocks";
 /// [`inclusion_leaf`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SigilRecord {
-    pub nullifier: Digest,
+    pub nullifier: Nullifier,
     pub commitment: AccountStateCommitment,
     pub signature: Signature,
     /// The publisher whose signed bundle carried this sigil onto the DA layer
@@ -76,10 +78,11 @@ impl SigilRecord {
     /// Fixed-width serialisation (the on-disk record layout).
     fn to_bytes(self) -> [u8; RECORD_LEN] {
         let mut bytes = [0u8; RECORD_LEN];
-        bytes[..32].copy_from_slice(&self.nullifier);
+        bytes[..32].copy_from_slice(&self.nullifier.0);
         bytes[32..64].copy_from_slice(&self.commitment.0);
         bytes[64..128].copy_from_slice(&self.signature.0.serialize());
-        bytes[128..].copy_from_slice(&self.publisher.to_bytes());
+        bytes[128..160].copy_from_slice(&self.signature.1.to_bytes());
+        bytes[160..].copy_from_slice(&self.publisher.to_bytes());
         bytes
     }
 
@@ -96,14 +99,17 @@ impl SigilRecord {
         nullifier.copy_from_slice(&bytes[..32]);
         let mut commitment = [0u8; 32];
         commitment.copy_from_slice(&bytes[32..64]);
+        let mut challenge = [0u8; 32];
+        challenge.copy_from_slice(&bytes[128..160]);
         let mut publisher = [0u8; 32];
-        publisher.copy_from_slice(&bytes[128..]);
+        publisher.copy_from_slice(&bytes[160..]);
         Some(Self {
-            nullifier,
+            nullifier: Nullifier(nullifier),
             commitment: AccountStateCommitment(commitment),
             signature: Signature(
                 secp256k1::schnorr::Signature::from_slice(&bytes[64..128])
                     .expect("64 bytes is a BIP340 signature"),
+                crate::claim::sigil::SchnorrChallenge(challenge),
             ),
             publisher: PublicKey::from_bytes(publisher).ok()?,
         })
@@ -242,7 +248,7 @@ impl SigilLog {
     /// node would index it. A nullifier can legitimately recur once it has
     /// aged out of the uniqueness window `B`, so the earliest occurrence is
     /// the one that answers "when did this first land?".
-    pub fn find(&self, nullifier: &Digest) -> Option<(u64, u32, SigilRecord)> {
+    pub fn find(&self, nullifier: &Nullifier) -> Option<(u64, u32, SigilRecord)> {
         (0..self.blocks()).find_map(|ordinal| {
             self.block_range(ordinal)?
                 .enumerate()

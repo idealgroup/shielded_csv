@@ -52,6 +52,7 @@ use std::path::{Path, PathBuf};
 use secp256k1::{Keypair, Message, SECP256K1, SecretKey, XOnlyPublicKey, schnorr};
 use serde::{Deserialize, Serialize};
 
+use crate::claim::sigil::Nullifier;
 use crate::claim::sigil::{Bundle, decode_bundle};
 use crate::hash::Digest;
 use crate::ledger::accumulator::{Accumulator, InclusionAccumulator, NonInclusionAccumulator};
@@ -60,14 +61,10 @@ use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof, MmrInclusionProof}
 use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::smt::{CompiledNonInclusionProof, SmtAccumulator, key_of};
 use crate::ledger::snapshots::{ProofContext, SnapshotCache, SnapshotStore, prove_range};
+use crate::parameters::A;
 use crate::resource::id::PublicKey;
 
 pub use crate::ledger::state::{Archival, Pruned, SigilCheckpoint, SigilStore, WindowState};
-
-/// The uniqueness window `B`, in nullifier-bearing blocks. A consensus rule:
-/// every service on a network runs this value, and a config `window` overrides
-/// it only to stand up a separate network (tests, devnets).
-pub const WINDOW_BLOCKS: u32 = 8;
 
 #[derive(Debug, Clone, Copy)]
 pub struct LedgerConfig {
@@ -137,43 +134,6 @@ impl LedgerConfig {
     }
 }
 
-/// A moment in ledger history: the number of history-MMR leaves (one per
-/// nullifier-bearing block) that existed at that moment. Serializes as the bare
-/// count.
-///
-/// The coordinate lifetime-uniqueness ranges are anchored in; tile coverage is
-/// checked in 0-based ordinals, which [`Self::tip_ordinal`] converts to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct HistoryPoint(u64);
-
-impl HistoryPoint {
-    /// The empty ledger: zero leaves.
-    pub const GENESIS: Self = Self(0);
-
-    /// The point at which the history MMR had `leaves` leaves.
-    pub const fn at_leaf_count(leaves: u64) -> Self {
-        Self(leaves)
-    }
-
-    /// The number of history leaves at this point.
-    pub const fn leaf_count(self) -> u64 {
-        self.0
-    }
-
-    /// The 0-based ordinal of the newest leaf at this point; `None` at
-    /// [`Self::GENESIS`].
-    pub const fn tip_ordinal(self) -> Option<u64> {
-        self.0.checked_sub(1)
-    }
-}
-
-impl std::fmt::Display for HistoryPoint {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
 /// Commitment to a node's ledger state: the root of the history MMR, whose
 /// leaves commit each nullifier-bearing block's height, window SMT root, and
 /// sigil-tree root ([`history_leaf`]). Every node shape maintains the same MMR
@@ -183,11 +143,24 @@ impl std::fmt::Display for HistoryPoint {
 pub struct StateRoot(pub Digest);
 
 impl StateRoot {
-    /// The root of an empty ledger — the empty MMR's
-    /// [`ZERO_DIGEST`](crate::hash::ZERO_DIGEST). Byte-identical to what a
-    /// freshly started node signs before it ingests anything.
+    /// The all-zero digest, which is no ledger's root: every history starts
+    /// at [`Self::genesis`], and an MMR root is a Keccak digest. It marks a
+    /// [`Coin`](crate::claim::coin::Coin) not yet timed.
     pub fn empty() -> Self {
         Self(crate::hash::ZERO_DIGEST)
+    }
+
+    /// The root every ledger starts from: the history MMR holding only the
+    /// genesis leaf ([`genesis_leaf`]). A protocol constant, so a wallet
+    /// binds it offline and is anchored in real history from birth — every
+    /// later root proves itself an append-only extension of this one.
+    pub fn genesis() -> Self {
+        static ROOT: std::sync::OnceLock<Digest> = std::sync::OnceLock::new();
+        Self(*ROOT.get_or_init(|| {
+            let mut history = MmrAccumulator::new();
+            history.append(genesis_leaf());
+            history.get_root()
+        }))
     }
 
     /// The 32-byte root digest — e.g. a sigil's anchor (see
@@ -301,6 +274,14 @@ pub fn history_leaf(height: u32, smt_root: &Digest, sigil_root: &Digest) -> Dige
     crate::hash::hash_bytes(&preimage)
 }
 
+/// The history MMR's first leaf, at ordinal 0: a synthetic block at height
+/// 0 with no sigils and the empty window — `H(0 ‖ empty SMT root ‖ empty
+/// sigil root)`. It gives every root a newest leaf and every account a real
+/// block to anchor at, so no proof ever has an empty root to verify under.
+pub fn genesis_leaf() -> Digest {
+    history_leaf(0, &SmtAccumulator::new().get_root(), &block_tree::root(&[]))
+}
+
 /// One nullifier-bearing block's history leaf, opened for a verifier: the
 /// leaf's preimage plus the MMR path binding it at `ordinal`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -395,7 +376,7 @@ pub(super) struct BlockEntry {
 
 impl BlockEntry {
     /// The nullifiers the block contributed to the window.
-    fn nullifiers(&self) -> Vec<Digest> {
+    fn nullifiers(&self) -> Vec<Nullifier> {
         self.records.iter().map(|record| record.nullifier).collect()
     }
 }
@@ -530,7 +511,7 @@ impl<I: SigilStore> Ledger<I> {
             config.retention_blocks >= config.window_blocks,
             "retention must cover at least the consensus window"
         );
-        Self {
+        let mut ledger = Self {
             config,
             window: WindowState::default(),
             sigils: I::default(),
@@ -541,7 +522,31 @@ impl<I: SigilStore> Ledger<I> {
             dir: None,
             snapshots: std::sync::Mutex::default(),
             snapshot_store: None,
+        };
+        ledger.seed_genesis();
+        ledger
+    }
+
+    /// Record the genesis leaf as the history's first block, if the history
+    /// is still empty: ordinal 0, height 0, no sigils, the empty window.
+    /// Retained like any block, so the tile and block commitment under
+    /// [`StateRoot::genesis`] can be served, and logged like any block, so an
+    /// archival log stays one block per history leaf.
+    fn seed_genesis(&mut self) {
+        if self.window.history().leaf_count() > 0 {
+            return;
         }
+        let sigil_root = block_tree::root(&[]);
+        let smt_root = self.window.smt().get_root();
+        self.blocks.push_back(BlockEntry {
+            height: 0,
+            sigil_root,
+            smt_root,
+            records: Vec::new(),
+        });
+        self.window.record_history(0, &sigil_root);
+        self.sigils.append_block(0, &smt_root, &[]);
+        debug_assert_eq!(self.root(), StateRoot::genesis());
     }
 
     /// Open a disk-backed node under `dir`, reloading persisted state (the
@@ -587,14 +592,14 @@ impl<I: SigilStore> Ledger<I> {
             .window
             .len()
             .saturating_sub(config.window_blocks as usize);
-        let window_nullifiers: Vec<Digest> = sidecar
+        let window_nullifiers: Vec<Nullifier> = sidecar
             .window
             .iter()
             .skip(expired_prefix)
             .flat_map(|entry| entry.records.iter().map(|record| record.nullifier))
             .collect();
         window.apply(&window_nullifiers);
-        Ok(Self {
+        let mut ledger = Self {
             config,
             window,
             sigils,
@@ -608,7 +613,10 @@ impl<I: SigilStore> Ledger<I> {
                 .transpose()?,
             dir: Some(dir),
             snapshots: std::sync::Mutex::default(),
-        })
+        };
+        // A directory with no checkpoint yet starts its history here.
+        ledger.seed_genesis();
+        Ok(ledger)
     }
 
     /// The last ingested block as a resume cursor (height + block hash), or
@@ -703,6 +711,48 @@ impl<I: SigilStore> Ledger<I> {
         StateRoot(self.window.history().get_root())
     }
 
+    /// The roots recent enough to name as a sigil's `anchor` under the
+    /// protocol's `A`: the last `A` roots of this history, the current one
+    /// included — historical views of the same unpruned MMR node store
+    /// `consistency_proof_between` relies on. `A` is small, so a handful of
+    /// root computations is cheaper than consulting the root index.
+    fn fresh_anchors(&self) -> Vec<Digest> {
+        let history = self.window.history();
+        let tip_leaves = history.leaf_count();
+        // Leaf count 0 is the MMR before its genesis leaf: never a root this
+        // ledger had, so never fresh.
+        let earliest_fresh_leaves = tip_leaves
+            .saturating_sub(u64::from(A).saturating_sub(1))
+            .max(1);
+        (earliest_fresh_leaves..=tip_leaves)
+            .map(|leaves| {
+                history
+                    .root_at_leaf_count(leaves)
+                    .expect("within recorded history")
+            })
+            .collect()
+    }
+
+    /// Whether a sigil anchored at `anchor` would be accepted into the next
+    /// block, as far as its anchor goes: the rule
+    /// [`Self::ingest_block`] applies, so a publisher can refuse a sigil no
+    /// block will take. A `false` here stays `false` for every later block,
+    /// since roots only age.
+    pub fn anchor_is_fresh(&self, anchor: &Digest) -> bool {
+        self.fresh_anchors().contains(anchor)
+    }
+
+    /// The root this ledger had right after the block at history `ordinal`
+    /// — the root a publication proof for a sigil in that block is served
+    /// under, so that an account anchoring at it is anchored at the block.
+    /// `None` if there is no such block.
+    pub fn root_after(&self, ordinal: u64) -> Option<StateRoot> {
+        self.window
+            .history()
+            .root_at_leaf_count(ordinal + 1)
+            .map(StateRoot)
+    }
+
     pub fn last_height(&self) -> Option<u32> {
         self.last_height
     }
@@ -732,9 +782,12 @@ impl<I: SigilStore> Ledger<I> {
         );
 
         let mut accepted: Vec<SigilRecord> = Vec::new();
-        let mut nullifiers: Vec<Digest> = Vec::new();
+        let mut nullifiers: Vec<Nullifier> = Vec::new();
         let mut publishers: Vec<PublicKey> = Vec::new();
         let mut rejected = 0usize;
+        // Computed once per block, against the history as it stood entering
+        // this block.
+        let fresh_anchors = self.fresh_anchors();
         for payload in payloads {
             // An unsigned, mis-signed, or malformed bundle is rejected whole —
             // its sigils are never attributable, so none of them are accepted.
@@ -746,10 +799,11 @@ impl<I: SigilStore> Ledger<I> {
                 let nullifier = sigil.nullifier();
                 // The all-zero nullifier is reserved for absent accumulator
                 // leaves and can never be spent.
-                let valid = nullifier != [0u8; 32]
+                let valid = nullifier != Nullifier::RESERVED
                     && sigil.verify(&sigil.sig)
                     && !self.window.is_spent(&nullifier)
-                    && !nullifiers.contains(&nullifier);
+                    && !nullifiers.contains(&nullifier)
+                    && fresh_anchors.contains(&sigil.anchor);
                 if valid {
                     nullifiers.push(nullifier);
                     accepted.push(SigilRecord::of(sigil, bundle.publisher));
@@ -829,21 +883,21 @@ impl HistoricalNonInclusion {
     /// Verify against the (signed) current `history_root`: the snapshot root
     /// is genuine for its height at its ordinal, and the nullifier is absent
     /// from it.
-    pub fn verify(&self, history_root: &Digest, nullifier: &Digest) -> bool {
+    pub fn verify(&self, history_root: &Digest, nullifier: &Nullifier) -> bool {
         self.block.verify(history_root) && self.verify_smt(nullifier)
     }
 
     /// As [`Self::verify`], but the snapshot must be the **newest** history
     /// leaf — the current-window statement "unspent *now*". Without the tip
     /// bind, a snapshot from before a recent spend would pass as current.
-    pub fn verify_tip(&self, history_root: &Digest, nullifier: &Digest) -> bool {
+    pub fn verify_tip(&self, history_root: &Digest, nullifier: &Nullifier) -> bool {
         self.block.verify_tip(history_root) && self.verify_smt(nullifier)
     }
 
-    fn verify_smt(&self, nullifier: &Digest) -> bool {
+    fn verify_smt(&self, nullifier: &Nullifier) -> bool {
         SmtAccumulator::verify_compiled_non_inclusion(
             &self.block.smt_root,
-            &key_of(nullifier),
+            &key_of(&nullifier.0),
             &self.smt_proof,
         )
     }
@@ -860,33 +914,29 @@ impl HistoricalNonInclusion {
 /// the spec's range proof; the eventual PCD folds the tiles into one
 /// fixed-size recursive proof.
 ///
-/// # Coordinates
-///
-/// Endpoints are [`HistoryPoint`]s; a tile's
-/// [`ordinal`](BlockCommitment::ordinal) is a 0-based leaf index. Ranges
-/// are requested in points and checked in ordinals, with
-/// [`HistoryPoint::tip_ordinal`] the one conversion between them.
+/// Both ends of the range are roots, and each is located in history by a
+/// proof rather than by a number: the anchor by `anchor_block`, the newest
+/// leaf of the anchor root, and the tip by the last tile, the newest leaf of
+/// the root the tiles verify under. Every root has a newest leaf — the
+/// genesis leaf at the least — so every range has both.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RangeNonInclusion {
-    /// The account's anchor point; its [`tip_ordinal`](HistoryPoint::tip_ordinal)
-    /// is the first ordinal the range must cover. A from-birth range anchors
-    /// at leaf count 1.
-    pub anchor: HistoryPoint,
-    /// The tip point the range reaches; its ordinal is the last one the range
-    /// must cover.
-    pub tip: HistoryPoint,
-    /// The window tiles, oldest first.
+    /// The block the account's anchor root was taken right after — that
+    /// root's newest leaf, which fixes the first ordinal the range must
+    /// cover.
+    pub anchor_block: BlockCommitment,
+    /// The window tiles, oldest first; the last is the tip tile.
     pub tiles: Vec<HistoricalNonInclusion>,
 }
 
 impl RangeNonInclusion {
-    /// Verify the tiles prove `nullifier` absent across the whole ordinal range
-    /// `[anchor.tip_ordinal(), tip.tip_ordinal()]`, against the signed current
-    /// `history_root`, for consensus window `window_blocks` (`B`). In order: a
-    /// non-empty range and tile list; every tile verifies against `history_root`
-    /// for `nullifier`; the first tile's window reaches back to the anchor;
-    /// consecutive tiles advance by at most `B` (overlap — no block skipped);
-    /// and the last tile's window reaches the tip.
+    /// Verify the tiles prove `nullifier` absent across every ordinal from
+    /// `anchor`'s newest leaf to `history_root`'s, for consensus window
+    /// `window_blocks` (`B`). In order: `anchor_block` is `anchor`'s newest
+    /// leaf; every tile verifies against
+    /// `history_root` for `nullifier`; the first tile's window reaches back to
+    /// the anchor block; consecutive tiles advance by at most `B` (overlap —
+    /// no block skipped); and the last tile is `history_root`'s newest leaf.
     ///
     /// # Precondition (soundness)
     ///
@@ -894,29 +944,35 @@ impl RangeNonInclusion {
     /// consensus rule rather than taken from wire data: an SMT root does not
     /// reveal how many blocks it aggregated, so a `B` larger than consensus
     /// accepts a gapped range. A smaller one only over-rejects.
-    pub fn verify(&self, history_root: &Digest, nullifier: &Digest, window_blocks: u32) -> bool {
-        // A genesis endpoint has no ordinal to cover: an empty range.
-        let (Some(anchor), Some(tip)) = (self.anchor.tip_ordinal(), self.tip.tip_ordinal()) else {
-            return false;
-        };
-        if anchor > tip || self.tiles.is_empty() {
+    pub fn verify(
+        &self,
+        history_root: &Digest,
+        nullifier: &Nullifier,
+        anchor: &StateRoot,
+        window_blocks: u32,
+    ) -> bool {
+        if !self.anchor_block.verify_tip(&anchor.digest()) {
             return false;
         }
+        let start = self.anchor_block.ordinal;
+        let Some((last, rest)) = self.tiles.split_last() else {
+            return false;
+        };
         let b = window_blocks as u64;
         let mut prev: Option<u64> = None;
-        for tile in &self.tiles {
+        for tile in rest.iter().chain(std::iter::once(last)) {
             if !tile.verify(history_root, nullifier) {
                 return false;
             }
             let o = tile.block.ordinal;
-            // `anchor`, `tip`, and every `ordinal` are attacker-controlled wire
-            // fields; `saturating_add` keeps the bounds honest without
-            // overflowing on adversarial values (which would panic under
-            // overflow-checks and merely wrap otherwise).
+            // Every `ordinal` is an attacker-controlled wire field;
+            // `saturating_add` keeps the bounds honest without overflowing on
+            // adversarial values (which would panic under overflow-checks and
+            // merely wrap otherwise).
             match prev {
-                // First tile must cover the anchor: anchor ∈ [o-B+1, o].
+                // First tile must cover the anchor block: start ∈ [o-B+1, o].
                 None => {
-                    if o < anchor || o >= anchor.saturating_add(b) {
+                    if o < start || o >= start.saturating_add(b) {
                         return false;
                     }
                 }
@@ -929,9 +985,15 @@ impl RangeNonInclusion {
             }
             prev = Some(o);
         }
-        // Coverage runs contiguously from the anchor, so reaching the tip
-        // ordinal is enough to have covered the whole range.
-        prev.is_some_and(|last| last >= tip)
+        // Coverage runs contiguously from the anchor, so ending at the root's
+        // newest leaf covers the whole range up to it.
+        last.block.verify_tip(history_root)
+    }
+
+    /// The last ordinal the range covers — the newest leaf of the root it
+    /// verifies under. Meaningful only alongside a passing [`Self::verify`].
+    pub fn tip_ordinal(&self) -> Option<u64> {
+        self.tiles.last().map(|tile| tile.block.ordinal)
     }
 }
 
@@ -947,10 +1009,12 @@ impl Ledger<Archival> {
     /// [`inclusion_leaf`](crate::claim::sigil::inclusion_leaf)), the path to
     /// its block's sigil root, and the [`BlockCommitment`] binding that root
     /// at the block's history ordinal — so the proof attests *which
-    /// transition* landed, *who submitted it*, and *in which block*.
+    /// transition* landed, *who submitted it*, and *in which block*. The
+    /// block's history path is the one under [`Self::root_after`] the block:
+    /// the block is that root's newest leaf.
     pub fn prove_nullifier_inclusion(
         &self,
-        nullifier: &Digest,
+        nullifier: &Nullifier,
     ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
         let log = self.sigils.log();
         let (ordinal, index, record) = log.find(nullifier)?;
@@ -966,7 +1030,7 @@ impl Ledger<Archival> {
             ordinal,
             smt_root,
             sigil_root: block_tree::root(&leaves),
-            history_proof: self.window.history().get_inclusion_proof(&ordinal)?,
+            history_proof: self.window.history().tip_inclusion_proof(ordinal)?,
         };
         debug_assert_eq!(
             self.window.history().retrieve(&ordinal),
@@ -997,25 +1061,26 @@ impl<I: SigilStore> Ledger<I> {
 
     /// Non-inclusion of `nullifier` in the current consensus window, anchored
     /// at the tip history leaf (verify with
-    /// [`HistoricalNonInclusion::verify_tip`]). `None` on a ledger with no
-    /// history — there is no leaf to anchor to, and nothing is spent, which
-    /// the signed empty [`StateRoot`] itself attests.
-    pub fn tip_non_inclusion(&self, nullifier: &Digest) -> Option<HistoricalNonInclusion> {
-        let key = key_of(nullifier);
-        Some(HistoricalNonInclusion {
-            block: self.tip_block_commitment()?,
+    /// [`HistoricalNonInclusion::verify_tip`]). There is always a tip leaf,
+    /// the genesis leaf at the least.
+    pub fn tip_non_inclusion(&self, nullifier: &Nullifier) -> HistoricalNonInclusion {
+        let key = key_of(&nullifier.0);
+        HistoricalNonInclusion {
+            block: self
+                .tip_block_commitment()
+                .expect("a history always has its genesis leaf"),
             smt_proof: self
                 .window
                 .smt()
                 .get_non_inclusion_proof(&key)
                 .compile(&key),
-        })
+        }
     }
 
     /// Locate the sigil that spent `nullifier` within the retained blocks
     /// (`B'` reach) and prove its inclusion: the record, its path in the
-    /// block's sigil tree, and the block's commitment at its history ordinal.
-    /// Newest occurrence first (a nullifier can recur once out of the
+    /// block's sigil tree, and the block's commitment at its history ordinal,
+    /// under [`Self::root_after`] the block. Newest occurrence first (a nullifier can recur once out of the
     /// uniqueness window). `None` if no retained block accepted it — the
     /// caller falls back to an archive.
     ///
@@ -1023,7 +1088,7 @@ impl<I: SigilStore> Ledger<I> {
     /// recent inclusion needs no sigil log.
     pub fn recent_nullifier_inclusion(
         &self,
-        nullifier: &Digest,
+        nullifier: &Nullifier,
     ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
         let deque_start = self.history_leaf_count() - self.blocks.len() as u64;
         for (idx, entry) in self.blocks.iter().enumerate().rev() {
@@ -1039,46 +1104,74 @@ impl<I: SigilStore> Ledger<I> {
                 .iter()
                 .map(SigilRecord::inclusion_leaf)
                 .collect();
-            let ordinal = deque_start + idx as u64;
             return Some((
                 entry.records[position],
                 block_tree::prove(&leaves, position)?,
-                BlockCommitment {
-                    height: entry.height,
-                    ordinal,
-                    smt_root: entry.smt_root,
-                    sigil_root: entry.sigil_root,
-                    history_proof: self.window.history().get_inclusion_proof(&ordinal)?,
-                },
+                self.retained_block_commitment(deque_start + idx as u64)?,
             ));
         }
         None
     }
 
-    /// A [`RangeNonInclusion`] for `nullifier` over the history range
-    /// `[from, to]` — the lifetime-uniqueness proof, tiled from window
-    /// snapshots one `B`-block hop at a time. `None` if the range is
-    /// empty/out of range, or an older hop has been pruned beyond retention
-    /// (the caller falls back to an archive).
+    /// The [`BlockCommitment`] of the retained block at history `ordinal`,
+    /// with its history path under [`Self::root_after`] the block — the
+    /// block as that root's newest leaf. `None` beyond retention.
+    fn retained_block_commitment(&self, ordinal: u64) -> Option<BlockCommitment> {
+        let deque_start = self.history_leaf_count() - self.blocks.len() as u64;
+        let (height, smt_root, sigil_root) = match ordinal
+            .checked_sub(deque_start)
+            .and_then(|idx| self.blocks.get(usize::try_from(idx).ok()?))
+        {
+            Some(entry) => (entry.height, entry.smt_root, entry.sigil_root),
+            // Beyond the deque only an archival log still opens the leaf.
+            None => self.sigils.block_leaf(ordinal)?,
+        };
+        Some(BlockCommitment {
+            height,
+            ordinal,
+            smt_root,
+            sigil_root,
+            history_proof: self.window.history().tip_inclusion_proof(ordinal)?,
+        })
+    }
+
+    /// A [`RangeNonInclusion`] for `nullifier` from the account anchor root
+    /// `anchor` to the newest leaf of `end` — the lifetime-uniqueness proof,
+    /// tiled from window snapshots one `B`-block hop at a time, with the
+    /// anchor located by its root's newest block and every tile's history
+    /// path under `end`, which may be the current root or any earlier one a
+    /// client holds. `None` if either root is not one this history has had,
+    /// if `end` is before `anchor`, or if an older hop has been pruned beyond
+    /// retention (the caller falls back to an archive).
     pub fn range_non_inclusion(
         &self,
-        nullifier: &Digest,
-        from: HistoryPoint,
-        to: HistoryPoint,
+        nullifier: &Nullifier,
+        anchor: &StateRoot,
+        end: &StateRoot,
     ) -> Option<RangeNonInclusion> {
-        prove_range(
+        let anchor_leaves = self.history_leaf_count_of(&anchor.digest())?;
+        let end_leaves = self.history_leaf_count_of(&end.digest())?;
+        if end_leaves < anchor_leaves {
+            return None;
+        }
+        let start = anchor_leaves.checked_sub(1)?;
+        let anchor_block = self.retained_block_commitment(start)?;
+        let tiles = prove_range(
             &self.proof_context(),
             &mut self.snapshots.lock().unwrap(),
             nullifier,
-            from,
-            to,
-        )
+            start,
+            end_leaves,
+        )?;
+        Some(RangeNonInclusion {
+            anchor_block,
+            tiles,
+        })
     }
 
-    /// The number of leaves in the history MMR — one per nullifier-bearing
-    /// block ever ingested. Identifies the signed [`StateRoot`]'s position in
-    /// the append-only log, so a client can request a consistency proof from
-    /// its anchored count to this one.
+    /// The number of leaves in the history MMR: the genesis leaf plus one per
+    /// nullifier-bearing block ever ingested. Clients address history by
+    /// root; this is the position behind the current one.
     pub fn history_leaf_count(&self) -> u64 {
         self.window.history().leaf_count()
     }
@@ -1097,6 +1190,30 @@ impl<I: SigilStore> Ledger<I> {
         self.window
             .history()
             .consistency_proof_between(from_leaves, to_leaves)
+    }
+
+    /// The leaf count at which the history MMR had `root` — the point a
+    /// client holding only a root needs to ask for a consistency proof from.
+    /// `None` for a root this history never had. Constant-time against the
+    /// index every [`WindowState`] keeps of its own roots.
+    pub fn history_leaf_count_of(&self, root: &Digest) -> Option<u64> {
+        self.window.leaf_count_of(root)
+    }
+
+    /// [`Self::history_consistency_proof`] between two roots this history
+    /// has had — the identity proof when they are the same root. `None` if
+    /// either root is unknown or `to` is earlier than `from`.
+    pub fn history_consistency_between_roots(
+        &self,
+        from: &Digest,
+        to: &Digest,
+    ) -> Option<MmrConsistencyProof> {
+        let from_leaves = self.history_leaf_count_of(from)?;
+        let to_leaves = self.history_leaf_count_of(to)?;
+        if from_leaves == to_leaves {
+            return Some(MmrConsistencyProof::identity());
+        }
+        self.history_consistency_proof(from_leaves, to_leaves)
     }
 
     /// The prover inputs for [`prove_range`] and its tile serving.
@@ -1118,9 +1235,24 @@ mod tests {
     use crate::ledger::snapshots::SNAPSHOT_CACHE_ENTRIES;
     use crate::testing::{bundle, sigil};
 
-    /// Shorthand for [`HistoryPoint::at_leaf_count`].
-    fn at(leaves: u64) -> HistoryPoint {
-        HistoryPoint::at_leaf_count(leaves)
+    /// A distinct, validly-signed filler sigil anchored at `anchor`, for
+    /// histories longer than `A` blocks, where the fixture sigils' empty
+    /// anchor goes stale.
+    fn fresh_sigil(i: u128, anchor: Digest) -> crate::claim::sigil::Sigil {
+        let mut bytes = [0u8; 32];
+        bytes[..16].copy_from_slice(&i.to_le_bytes());
+        crate::resource::id::IDSeed(bytes)
+            .genesis_privkey(&ZERO_DIGEST)
+            .sign_account_state(
+                &crate::claim::sigil::AccountStateCommitment::dummy(i),
+                anchor,
+            )
+    }
+
+    /// The root the history had after `leaves` leaves — an anchor root a
+    /// range can start from.
+    fn root_at<I: SigilStore>(node: &Ledger<I>, leaves: u64) -> StateRoot {
+        StateRoot(node.window().history().root_at_leaf_count(leaves).unwrap())
     }
 
     /// A signed DA payload carrying the fixture sigils for `indices`.
@@ -1176,7 +1308,7 @@ mod tests {
         node.ingest_block(2, Vec::<Vec<u8>>::new());
         assert_eq!(node.last_height(), Some(2));
 
-        let tile = node.tip_non_inclusion(&sigil(9).nullifier()).unwrap();
+        let tile = node.tip_non_inclusion(&sigil(9).nullifier());
         assert_eq!(tile.block.height, 1);
         assert!(tile.verify_tip(&node.root().digest(), &sigil(9).nullifier()));
 
@@ -1186,19 +1318,27 @@ mod tests {
         assert!(!wrong.verify_tip(&node.root().digest(), &sigil(9).nullifier()));
     }
 
-    /// An empty ledger has no tip leaf to anchor a window statement to: the
-    /// query is `None`, and the signed empty root is what attests "nothing is
-    /// spent".
+    /// A fresh ledger already has a leaf: the genesis leaf, at ordinal 0,
+    /// under the genesis root. Its tile attests "nothing is spent", no sigil
+    /// is in it, and the root is the protocol constant every wallet binds.
     #[test]
-    fn an_empty_ledger_serves_no_tip_tile_and_signs_the_empty_root() {
+    fn a_fresh_ledger_serves_the_genesis_tile_and_signs_the_genesis_root() {
         let node = archival_test_node(3);
-        assert!(node.tip_non_inclusion(&sigil(1).nullifier()).is_none());
+        assert_eq!(node.root(), StateRoot::genesis());
+        assert_ne!(node.root().digest(), ZERO_DIGEST);
+        assert_eq!(node.history_leaf_count(), 1);
+        let tile = node.tip_non_inclusion(&sigil(1).nullifier());
+        assert_eq!(tile.block.ordinal, 0);
+        assert_eq!(tile.block.height, 0);
+        assert!(tile.verify_tip(&node.root().digest(), &sigil(1).nullifier()));
         assert!(
             node.recent_nullifier_inclusion(&sigil(1).nullifier())
                 .is_none()
         );
-        assert_eq!(node.root(), StateRoot::empty());
-        assert_eq!(node.root().digest(), ZERO_DIGEST);
+        // The genesis leaf is retained and logged like any block.
+        assert_eq!(node.sigils().log().blocks(), 1);
+        assert_eq!(node.sigils().log().len(), 0);
+        assert!(node.anchor_is_fresh(&StateRoot::genesis().digest()));
     }
 
     #[test]
@@ -1312,6 +1452,36 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_sigil_whose_anchor_is_a_or_more_blocks_stale() {
+        // `window_blocks` well above `A` so nothing expires from the SMT
+        // mid-test — this is about the anchor-freshness check, not the
+        // uniqueness window.
+        let mut node = archival_test_node(A * 2);
+        for height in 1..=A {
+            // Distinct nullifiers, offset clear of `sigil(1)` below.
+            node.ingest_block(height, [block(&[1_000_000 + height as u128])]);
+        }
+        assert_eq!(node.history_leaf_count(), u64::from(A) + 1);
+
+        // `sigil(1)` anchors at the genesis root — genuine `A` blocks ago,
+        // exactly at the staleness boundary.
+        let outcome = node.ingest_block(A + 1, [block(&[1])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
+    }
+
+    #[test]
+    fn accepts_a_sigil_whose_anchor_is_within_a_blocks() {
+        let mut node = archival_test_node(A * 2);
+        for height in 1..A {
+            node.ingest_block(height, [block(&[1_000_000 + height as u128])]);
+        }
+        assert_eq!(node.history_leaf_count(), u64::from(A));
+
+        let outcome = node.ingest_block(A, [block(&[1])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
+    }
+
+    #[test]
     fn ledger_serves_both_proofs() {
         let mut node = archival_test_node(2);
         node.ingest_block(1, [block(&[1, 2])]);
@@ -1323,7 +1493,7 @@ mod tests {
         let (record, block_proof, block_commitment) = node
             .prove_nullifier_inclusion(&sigil(1).nullifier())
             .expect("accepted sigil");
-        assert_eq!(block_commitment.ordinal, 0);
+        assert_eq!(block_commitment.ordinal, 1);
         assert_eq!(block_commitment.height, 1);
         assert!(block_commitment.verify(&root.digest()));
         assert!(block_tree::verify(
@@ -1333,22 +1503,22 @@ mod tests {
         ));
         assert!(!block_tree::verify(
             &block_commitment.sigil_root,
-            &sigil(1).nullifier(),
+            &sigil(1).nullifier().0,
             &block_proof
         ));
         // The ordinal is bound: the same commitment at another one fails.
         let mut moved = block_commitment;
-        moved.ordinal = 1;
+        moved.ordinal = 0;
         assert!(!moved.verify(&root.digest()));
 
         // Non-inclusion of an unseen nullifier, anchored at the tip.
         let unseen = sigil(9).nullifier();
-        let tile = node.tip_non_inclusion(&unseen).unwrap();
+        let tile = node.tip_non_inclusion(&unseen);
         assert!(tile.verify_tip(&root.digest(), &unseen));
 
         // A spent nullifier has no valid non-inclusion proof.
         let spent = sigil(1).nullifier();
-        let tile = node.tip_non_inclusion(&spent).unwrap();
+        let tile = node.tip_non_inclusion(&spent);
         assert!(!tile.verify_tip(&root.digest(), &spent));
     }
 
@@ -1368,11 +1538,11 @@ mod tests {
         node.ingest_block(4, [block(&[3])]);
 
         let root = node.root();
-        let tile = node.tip_non_inclusion(&nullifier).unwrap();
+        let tile = node.tip_non_inclusion(&nullifier);
         assert!(tile.verify_tip(&root.digest(), &nullifier));
-        // The sigil log still holds the full history.
+        // The sigil log still holds the full history, genesis included.
         assert_eq!(node.sigils().log().len(), 3);
-        assert_eq!(node.sigils().log().blocks(), 3);
+        assert_eq!(node.sigils().log().blocks(), 4);
     }
 
     /// A ledger with unbounded retention (so every historical window is
@@ -1391,24 +1561,26 @@ mod tests {
             node.ingest_block(i as u32, [block(&[i])]);
         }
         let history_root = node.root().digest();
-        let leaves = node.history_leaf_count(); // 6
         let fresh = sigil(99).nullifier();
 
-        let range = node.range_non_inclusion(&fresh, at(1), at(leaves)).unwrap();
+        let range = node
+            .range_non_inclusion(&fresh, &StateRoot::genesis(), &node.root())
+            .unwrap();
         assert_eq!(
             range.tiles.len(),
-            3,
-            "six blocks at B=2 tile into three hops"
+            4,
+            "genesis plus six blocks at B=2 tile into four hops"
         );
-        assert!(range.verify(&history_root, &fresh, 2));
+        assert!(range.verify(&history_root, &fresh, &StateRoot::genesis(), 2));
 
         // An anchor within one window of the tip collapses to a single tile
         // (the active-client case — no tiling needed).
+        let anchor = root_at(&node, 6);
         let recent = node
-            .range_non_inclusion(&fresh, at(leaves - 1), at(leaves))
+            .range_non_inclusion(&fresh, &anchor, &node.root())
             .unwrap();
         assert_eq!(recent.tiles.len(), 1);
-        assert!(recent.verify(&history_root, &fresh, 2));
+        assert!(recent.verify(&history_root, &fresh, &anchor, 2));
     }
 
     #[test]
@@ -1421,7 +1593,6 @@ mod tests {
             node.ingest_block(i as u32, [block(&[i])]);
         }
         let history_root = node.root().digest();
-        let leaves = node.history_leaf_count(); // 7, tip ordinal 6
         let fresh = sigil(99).nullifier();
 
         let ordinals = |range: &RangeNonInclusion| {
@@ -1431,20 +1602,28 @@ mod tests {
                 .map(|t| t.block.ordinal)
                 .collect::<Vec<_>>()
         };
-        let from_first = node.range_non_inclusion(&fresh, at(1), at(leaves)).unwrap();
-        assert_eq!(ordinals(&from_first), [1, 3, 5, 6]);
-        assert!(from_first.verify(&history_root, &fresh, 2));
+        let from_first = node
+            .range_non_inclusion(&fresh, &StateRoot::genesis(), &node.root())
+            .unwrap();
+        assert_eq!(ordinals(&from_first), [1, 3, 5, 7]);
+        assert!(from_first.verify(&history_root, &fresh, &StateRoot::genesis(), 2));
 
         // A different anchor within the same grid cell lands on identical
         // tiles.
-        let from_second = node.range_non_inclusion(&fresh, at(2), at(leaves)).unwrap();
-        assert_eq!(ordinals(&from_second), [1, 3, 5, 6]);
-        assert!(from_second.verify(&history_root, &fresh, 2));
+        let second = root_at(&node, 2);
+        let from_second = node
+            .range_non_inclusion(&fresh, &second, &node.root())
+            .unwrap();
+        assert_eq!(ordinals(&from_second), [1, 3, 5, 7]);
+        assert!(from_second.verify(&history_root, &fresh, &second, 2));
 
         // A later anchor drops leading grid tiles but keeps the shared rest.
-        let from_third = node.range_non_inclusion(&fresh, at(3), at(leaves)).unwrap();
-        assert_eq!(ordinals(&from_third), [3, 5, 6]);
-        assert!(from_third.verify(&history_root, &fresh, 2));
+        let third = root_at(&node, 3);
+        let from_third = node
+            .range_non_inclusion(&fresh, &third, &node.root())
+            .unwrap();
+        assert_eq!(ordinals(&from_third), [3, 5, 7]);
+        assert!(from_third.verify(&history_root, &fresh, &third, 2));
     }
 
     #[test]
@@ -1459,13 +1638,16 @@ mod tests {
             node.ingest_block(i as u32, [block(&[i])]);
         }
         let history_root = node.root().digest();
-        let leaves = node.history_leaf_count();
         let fresh = sigil(99).nullifier();
 
-        let first = node.range_non_inclusion(&fresh, at(1), at(leaves)).unwrap();
-        let second = node.range_non_inclusion(&fresh, at(1), at(leaves)).unwrap();
+        let first = node
+            .range_non_inclusion(&fresh, &StateRoot::genesis(), &node.root())
+            .unwrap();
+        let second = node
+            .range_non_inclusion(&fresh, &StateRoot::genesis(), &node.root())
+            .unwrap();
         assert_eq!(first, second);
-        assert!(first.verify(&history_root, &fresh, 1));
+        assert!(first.verify(&history_root, &fresh, &StateRoot::genesis(), 1));
     }
 
     /// An anchor the tip window covers is served by the tip tile alone, even
@@ -1480,19 +1662,25 @@ mod tests {
         }
         let fresh = sigil(99).nullifier();
 
-        // Anchor ordinal 7 (leaf count 8): inside the tip window [7, 9], with
-        // grid ordinal 8 in between.
-        let range = node.range_non_inclusion(&fresh, at(8), at(10)).unwrap();
+        // Anchor ordinal 8 (the root after 9 leaves): inside the tip window
+        // [8, 10], with grid ordinal 8 at its edge.
+        let anchor = root_at(&node, 9);
+        let range = node
+            .range_non_inclusion(&fresh, &anchor, &node.root())
+            .unwrap();
         assert_eq!(range.tiles.len(), 1);
-        assert_eq!(range.tiles[0].block.ordinal, 9);
-        assert!(range.verify(&node.root().digest(), &fresh, 3));
+        assert_eq!(range.tiles[0].block.ordinal, 10);
+        assert!(range.verify(&node.root().digest(), &fresh, &anchor, 3));
 
-        // One block deeper (anchor ordinal 6) the tip no longer covers: the
+        // One block deeper (anchor ordinal 7) the tip no longer covers: the
         // grid tile appears again.
-        let range = node.range_non_inclusion(&fresh, at(7), at(10)).unwrap();
+        let anchor = root_at(&node, 8);
+        let range = node
+            .range_non_inclusion(&fresh, &anchor, &node.root())
+            .unwrap();
         assert_eq!(range.tiles.len(), 2);
         assert_eq!(range.tiles[0].block.ordinal, 8);
-        assert!(range.verify(&node.root().digest(), &fresh, 3));
+        assert!(range.verify(&node.root().digest(), &fresh, &anchor, 3));
     }
 
     #[test]
@@ -1505,11 +1693,12 @@ mod tests {
             node.ingest_block(i as u32, [block(&[i])]);
         }
         let history_root = node.root().digest();
-        let leaves = node.history_leaf_count();
         let spent = sigil(3).nullifier();
 
-        let range = node.range_non_inclusion(&spent, at(1), at(leaves)).unwrap();
-        assert!(!range.verify(&history_root, &spent, 2));
+        let range = node
+            .range_non_inclusion(&spent, &StateRoot::genesis(), &node.root())
+            .unwrap();
+        assert!(!range.verify(&history_root, &spent, &StateRoot::genesis(), 2));
     }
 
     #[test]
@@ -1519,21 +1708,42 @@ mod tests {
             node.ingest_block(i as u32, [block(&[i])]);
         }
         let history_root = node.root().digest();
-        let leaves = node.history_leaf_count();
         let fresh = sigil(99).nullifier();
 
         // Dropping a middle tile leaves an uncovered stretch: the coverage
         // (overlap) check must reject it, even though the surviving tiles still
         // individually verify.
-        let mut gapped = node.range_non_inclusion(&fresh, at(1), at(leaves)).unwrap();
+        let mut gapped = node
+            .range_non_inclusion(&fresh, &StateRoot::genesis(), &node.root())
+            .unwrap();
         gapped.tiles.remove(1);
-        assert!(!gapped.verify(&history_root, &fresh, 2));
+        assert!(!gapped.verify(&history_root, &fresh, &StateRoot::genesis(), 2));
 
         // A tile whose claimed ordinal is moved (to fake coverage) fails,
         // because the ordinal is bound into its history-MMR proof.
-        let mut forged = node.range_non_inclusion(&fresh, at(1), at(leaves)).unwrap();
+        let mut forged = node
+            .range_non_inclusion(&fresh, &StateRoot::genesis(), &node.root())
+            .unwrap();
         forged.tiles[0].block.ordinal += 1;
-        assert!(!forged.verify(&history_root, &fresh, 2));
+        assert!(!forged.verify(&history_root, &fresh, &StateRoot::genesis(), 2));
+
+        // Dropping the tip tile leaves the range short of the root's newest
+        // leaf, and swapping in a later anchor block to shrink the range fails
+        // that block's opening under the anchor root.
+        let mut short = node
+            .range_non_inclusion(&fresh, &StateRoot::genesis(), &node.root())
+            .unwrap();
+        short.tiles.pop();
+        assert!(!short.verify(&history_root, &fresh, &StateRoot::genesis(), 2));
+        let anchor = root_at(&node, 2);
+        let mut shrunk = node
+            .range_non_inclusion(&fresh, &anchor, &node.root())
+            .unwrap();
+        shrunk.anchor_block = node
+            .range_non_inclusion(&fresh, &root_at(&node, 4), &node.root())
+            .unwrap()
+            .anchor_block;
+        assert!(!shrunk.verify(&history_root, &fresh, &anchor, 2));
     }
 
     #[test]
@@ -1547,20 +1757,20 @@ mod tests {
             pruned.ingest_block(i as u32, [block(&[i])]);
             archive.ingest_block(i as u32, [block(&[i])]);
         }
-        let leaves = pruned.history_leaf_count(); // 10
         let fresh = sigil(99).nullifier();
 
-        // Anchor at the very first leaf is beyond the pruned node's retention…
+        // An anchor before the first leaf is beyond the pruned node's
+        // retention…
         assert!(
             pruned
-                .range_non_inclusion(&fresh, at(1), at(leaves))
+                .range_non_inclusion(&fresh, &StateRoot::genesis(), &pruned.root())
                 .is_none()
         );
         // …but the archive still tiles the whole gap.
         let range = archive
-            .range_non_inclusion(&fresh, at(1), at(leaves))
+            .range_non_inclusion(&fresh, &StateRoot::genesis(), &archive.root())
             .unwrap();
-        assert!(range.verify(&archive.root().digest(), &fresh, 2));
+        assert!(range.verify(&archive.root().digest(), &fresh, &StateRoot::genesis(), 2));
     }
 
     #[test]
@@ -1572,48 +1782,37 @@ mod tests {
             node.ingest_block(i as u32, [block(&[i])]);
         }
         let history_root = node.root().digest();
-        let leaves = node.history_leaf_count(); // 5
         let fresh = sigil(99).nullifier();
 
-        let range = node.range_non_inclusion(&fresh, at(1), at(leaves)).unwrap();
-        assert_eq!(range.tiles.len(), 5, "B=1 tiles one per block");
-        assert!(range.verify(&history_root, &fresh, 1));
+        let range = node
+            .range_non_inclusion(&fresh, &StateRoot::genesis(), &node.root())
+            .unwrap();
+        assert_eq!(
+            range.tiles.len(),
+            6,
+            "B=1 tiles one per block, genesis included"
+        );
+        assert!(range.verify(&history_root, &fresh, &StateRoot::genesis(), 1));
         // Removing any single tile opens a one-block gap the coverage rejects.
         let mut gapped = range.clone();
         gapped.tiles.remove(2);
-        assert!(!gapped.verify(&history_root, &fresh, 1));
+        assert!(!gapped.verify(&history_root, &fresh, &StateRoot::genesis(), 1));
     }
 
     #[test]
     fn range_non_inclusion_verify_rejects_malformed_shapes() {
-        // The early-return guards need no real tiles/root to exercise.
-        let root = [0u8; 32];
         let n = sigil(1).nullifier();
-        let tile = || RangeNonInclusion {
-            anchor: at(1),
-            tip: at(2),
-            tiles: Vec::new(),
-        };
+        let mut node = archival_node(2);
+        node.ingest_block(1, [block(&[1])]);
+        let anchor = root_at(&node, 1);
+        let real = node.range_non_inclusion(&n, &anchor, &node.root()).unwrap();
         // Empty tiles.
-        assert!(!tile().verify(&root, &n, 2));
-        // Anchor at zero leaves (unanchored — no chainable history).
-        assert!(
-            !RangeNonInclusion {
-                anchor: HistoryPoint::GENESIS,
-                tip: at(2),
-                tiles: Vec::new(),
-            }
-            .verify(&root, &n, 2)
-        );
-        // Anchor after the tip.
-        assert!(
-            !RangeNonInclusion {
-                anchor: at(5),
-                tip: at(2),
-                tiles: Vec::new(),
-            }
-            .verify(&root, &n, 2)
-        );
+        let mut empty = real.clone();
+        empty.tiles.clear();
+        assert!(!empty.verify(&node.root().digest(), &n, &anchor, 2));
+        // An anchor block that is not the anchor root's newest leaf.
+        assert!(!real.verify(&node.root().digest(), &n, &node.root(), 2));
+        assert!(!real.verify(&node.root().digest(), &n, &StateRoot([7u8; 32]), 2));
     }
 
     #[test]
@@ -1627,13 +1826,14 @@ mod tests {
             node.ingest_block(i as u32, [block(&[i])]);
         }
         let history_root = node.root().digest();
-        let leaves = node.history_leaf_count();
         let fresh = sigil(99).nullifier();
-        let range = node.range_non_inclusion(&fresh, at(1), at(leaves)).unwrap();
+        let range = node
+            .range_non_inclusion(&fresh, &StateRoot::genesis(), &node.root())
+            .unwrap();
 
-        assert!(range.verify(&history_root, &fresh, 2)); // true B
-        assert!(range.verify(&history_root, &fresh, 3)); // larger B over-accepts
-        assert!(!range.verify(&history_root, &fresh, 1)); // smaller B sees gaps
+        assert!(range.verify(&history_root, &fresh, &StateRoot::genesis(), 2)); // true B
+        assert!(range.verify(&history_root, &fresh, &StateRoot::genesis(), 3)); // larger B over-accepts
+        assert!(!range.verify(&history_root, &fresh, &StateRoot::genesis(), 1)); // smaller B sees gaps
     }
 
     #[test]
@@ -1645,15 +1845,95 @@ mod tests {
             node.ingest_block(i as u32, [block(&[i])]);
         }
         let history_root = node.root().digest();
-        let leaves = node.history_leaf_count();
         let fresh = sigil(99).nullifier();
-        let mut range = node.range_non_inclusion(&fresh, at(1), at(leaves)).unwrap();
+        let anchor = root_at(&node, 2);
+        let mut range = node
+            .range_non_inclusion(&fresh, &anchor, &node.root())
+            .unwrap();
 
         // Blow up every wire field the coverage arithmetic touches.
-        range.anchor = at(u64::MAX);
-        range.tip = at(u64::MAX);
+        range.anchor_block.ordinal = u64::MAX;
         range.tiles[0].block.ordinal = u64::MAX;
-        assert!(!range.verify(&history_root, &fresh, 2));
+        assert!(!range.verify(&history_root, &fresh, &anchor, 2));
+        let mut range = node
+            .range_non_inclusion(&fresh, &StateRoot::genesis(), &node.root())
+            .unwrap();
+        range.tiles[0].block.ordinal = u64::MAX;
+        assert!(!range.verify(&history_root, &fresh, &StateRoot::genesis(), 2));
+    }
+
+    /// Every root the history has had is found by root — as it is appended,
+    /// and after a reopen indexes the persisted history on first use — and a
+    /// root it never had is not.
+    #[test]
+    fn history_roots_are_found_by_root_across_appends_and_a_reopen() {
+        let dir = std::env::temp_dir().join("scsv_root_index_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = LedgerConfig::new(4);
+
+        let roots = {
+            let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+            assert_eq!(
+                node.history_leaf_count_of(&StateRoot::genesis().digest()),
+                Some(1)
+            );
+            let mut roots = Vec::new();
+            for i in 1..=3u128 {
+                node.commit_block(i as u32, [i as u8; 32], [block(&[i])])
+                    .unwrap();
+                roots.push(node.root().digest());
+                assert_eq!(
+                    node.history_leaf_count_of(&roots[i as usize - 1]),
+                    Some(i as u64 + 1)
+                );
+            }
+            roots
+        };
+
+        let node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        for (i, root) in roots.iter().enumerate() {
+            assert_eq!(node.history_leaf_count_of(root), Some(i as u64 + 2));
+        }
+        assert_eq!(
+            node.history_leaf_count_of(&StateRoot::genesis().digest()),
+            Some(1)
+        );
+        assert_eq!(node.history_leaf_count_of(&ZERO_DIGEST), None);
+        assert_eq!(node.history_leaf_count_of(&[7u8; 32]), None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `anchor_is_fresh` is the ingest rule asked ahead of time: the last
+    /// `A` roots are fresh, the one before them is not, and a root the
+    /// ledger never had — the all-zero root of an MMR without its genesis
+    /// leaf included — never is.
+    #[test]
+    fn anchor_freshness_matches_the_ingest_rule() {
+        let mut node = archival_node(2);
+        let genesis = StateRoot::genesis().digest();
+        assert!(node.anchor_is_fresh(&genesis));
+        assert!(!node.anchor_is_fresh(&ZERO_DIGEST));
+        let mut roots = vec![genesis];
+        for i in 1..=u128::from(A) {
+            let anchor = *roots.last().unwrap();
+            let sigil = fresh_sigil(i, anchor);
+            let outcome = node.ingest_block(i as u32, [bundle(&[sigil])]);
+            assert_eq!(outcome.accepted, 1);
+            roots.push(node.root().digest());
+        }
+        // `A` blocks in, the genesis root is one root too old...
+        assert!(!node.anchor_is_fresh(&genesis));
+        // ...the root after the first block is the oldest fresh one, and the
+        // tip is fresh.
+        assert!(node.anchor_is_fresh(&roots[1]));
+        assert!(node.anchor_is_fresh(roots.last().unwrap()));
+        assert!(!node.anchor_is_fresh(&[9u8; 32]));
+        // Ingest agrees on both sides of the line.
+        let stale = fresh_sigil(1_000, genesis);
+        let fresh = fresh_sigil(1_001, roots[1]);
+        let outcome = node.ingest_block(A + 1, [bundle(&[stale, fresh])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (1, 1));
     }
 
     #[test]
@@ -1685,7 +1965,7 @@ mod tests {
         // reopened node still serves inclusion proofs a verifier can
         // recompute.
         assert_eq!(node.sigils().log().len(), 3);
-        assert_eq!(node.sigils().log().blocks(), 2);
+        assert_eq!(node.sigils().log().blocks(), 3);
         let (record, block_proof, block_commitment) = node
             .prove_nullifier_inclusion(&sigil(3).nullifier())
             .expect("archived sigil");
@@ -1693,7 +1973,7 @@ mod tests {
             record,
             sigil_log::SigilRecord::of(&sigil(3), crate::testing::test_publisher().public())
         );
-        assert_eq!(block_commitment.ordinal, 1);
+        assert_eq!(block_commitment.ordinal, 2);
         assert!(block_commitment.verify(&node.root().digest()));
         assert!(block_tree::verify(
             &block_commitment.sigil_root,
@@ -1807,11 +2087,12 @@ mod tests {
                 .unwrap();
         }
         let history_root = node.root().digest();
-        let leaves = node.history_leaf_count(); // 6
         let fresh = sigil(99).nullifier();
 
-        let range = node.range_non_inclusion(&fresh, at(1), at(leaves)).unwrap();
-        assert!(range.verify(&history_root, &fresh, 2));
+        let range = node
+            .range_non_inclusion(&fresh, &StateRoot::genesis(), &node.root())
+            .unwrap();
+        assert!(range.verify(&history_root, &fresh, &StateRoot::genesis(), 2));
 
         // Without the disk store (a vRPC-shaped config) the same retention
         // cannot reach that far back.
@@ -1819,17 +2100,24 @@ mod tests {
         for i in 1..=6u128 {
             mem.ingest_block(i as u32, [block(&[i])]);
         }
-        assert!(mem.range_non_inclusion(&fresh, at(1), at(leaves)).is_none());
+        assert!(
+            mem.range_non_inclusion(&fresh, &StateRoot::genesis(), &mem.root())
+                .is_none()
+        );
 
         // A reopened node (empty RAM cache) serves the same range from disk,
         // and a nullifier spent mid-range still fails verification.
         drop(node);
         let node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
-        let range = node.range_non_inclusion(&fresh, at(1), at(leaves)).unwrap();
-        assert!(range.verify(&history_root, &fresh, 2));
+        let range = node
+            .range_non_inclusion(&fresh, &StateRoot::genesis(), &node.root())
+            .unwrap();
+        assert!(range.verify(&history_root, &fresh, &StateRoot::genesis(), 2));
         let spent = sigil(3).nullifier();
-        let range = node.range_non_inclusion(&spent, at(1), at(leaves)).unwrap();
-        assert!(!range.verify(&history_root, &spent, 2));
+        let range = node
+            .range_non_inclusion(&spent, &StateRoot::genesis(), &node.root())
+            .unwrap();
+        assert!(!range.verify(&history_root, &spent, &StateRoot::genesis(), 2));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1883,7 +2171,7 @@ mod tests {
         let mut reopened = Ledger::<Archival>::open(config, dir.clone()).unwrap();
         assert_eq!(reopened.root(), root_after_1);
         assert_eq!(reopened.sigils().log().len(), 1);
-        assert_eq!(reopened.sigils().log().blocks(), 1);
+        assert_eq!(reopened.sigils().log().blocks(), 2);
         assert!(
             reopened
                 .prove_nullifier_inclusion(&sigil(2).nullifier())
@@ -1971,20 +2259,20 @@ mod tests {
         let root = node.root().digest();
         let spent = sigil(3).nullifier();
 
-        // A range ending at ordinal 1 tiles the window as of block 2.
+        // A range from the start of history tiles the window as of block 2
+        // (grid ordinal 1) before the tip.
         let stale = node
-            .range_non_inclusion(&spent, at(1), at(2))
+            .range_non_inclusion(&spent, &StateRoot::genesis(), &node.root())
             .unwrap()
             .tiles
-            .pop()
-            .expect("a tile");
-        assert_eq!(stale.block.height, 2);
+            .remove(0);
+        assert_eq!(stale.block.height, 1);
         assert!(stale.verify(&root, &spent), "absent as of block 2");
         assert!(
             !stale.verify_tip(&root, &spent),
             "but not absent *now* — the tip bind must refuse it"
         );
-        let current = node.tip_non_inclusion(&spent).unwrap();
+        let current = node.tip_non_inclusion(&spent);
         assert!(!current.verify_tip(&root, &spent));
     }
 }

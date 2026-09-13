@@ -12,12 +12,10 @@ use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use super::{
-    BlockCommitment, BlockEntry, HistoricalNonInclusion, HistoryPoint, RangeNonInclusion,
-    history_leaf,
-};
+use super::{BlockCommitment, BlockEntry, HistoricalNonInclusion, history_leaf};
+use crate::claim::sigil::Nullifier;
 use crate::hash::Digest;
-use crate::ledger::accumulator::{Accumulator, InclusionAccumulator, NonInclusionAccumulator};
+use crate::ledger::accumulator::{Accumulator, NonInclusionAccumulator};
 use crate::ledger::mmr::MmrAccumulator;
 use crate::ledger::smt::{SmtAccumulator, key_of};
 
@@ -183,7 +181,7 @@ fn rebuild_snapshot(
     let start_idx = (start_ordinal - deque_start) as usize;
     let mut snapshot = SmtAccumulator::new();
     for entry in blocks.iter().skip(start_idx).take(idx - start_idx + 1) {
-        snapshot.batch_append(entry.records.iter().map(|record| record.nullifier));
+        snapshot.batch_append(entry.records.iter().map(|record| record.nullifier.0));
     }
     Some(snapshot)
 }
@@ -200,18 +198,22 @@ pub(super) struct ProofContext<'a> {
     pub(super) window_blocks: u32,
 }
 
+/// The tile at `ordinal`, with its history path generated against the MMR
+/// as of `as_of_leaves` leaves, so it verifies under that root rather than
+/// only the current one; `ordinal < as_of_leaves <= leaf_count`.
 pub(super) fn tile_at_ordinal(
     ctx: &ProofContext<'_>,
     cache: &mut SnapshotCache,
-    nullifier: &Digest,
+    nullifier: &Nullifier,
     ordinal: u64,
+    as_of_leaves: u64,
 ) -> Option<HistoricalNonInclusion> {
     let leaf_count = ctx.history.leaf_count();
-    if ordinal >= leaf_count {
+    if ordinal >= as_of_leaves || as_of_leaves > leaf_count {
         return None;
     }
     let tip_ordinal = leaf_count - 1;
-    let key = key_of(nullifier);
+    let key = key_of(&nullifier.0);
 
     // Tip tile: the live SMT is exactly the newest snapshot — serve it
     // directly. This matters: the tip moves every block, so it can never be
@@ -230,7 +232,7 @@ pub(super) fn tile_at_ordinal(
                 ordinal,
                 smt_root,
                 sigil_root: entry.sigil_root,
-                history_proof: ctx.history.get_inclusion_proof(&ordinal)?,
+                history_proof: ctx.history.inclusion_proof_as_of(ordinal, as_of_leaves)?,
             },
             smt_proof: ctx.live_smt.get_non_inclusion_proof(&key).compile(&key),
         });
@@ -280,18 +282,20 @@ pub(super) fn tile_at_ordinal(
             ordinal,
             smt_root,
             sigil_root,
-            history_proof: ctx.history.get_inclusion_proof(&ordinal)?,
+            history_proof: ctx.history.inclusion_proof_as_of(ordinal, as_of_leaves)?,
         },
         smt_proof: snapshot.get_non_inclusion_proof(&key).compile(&key),
     })
 }
 
-/// Assemble a [`RangeNonInclusion`] proving `nullifier` absent over the
-/// ordinal range `[from.tip_ordinal(), to.tip_ordinal()]` — one window tile
-/// per `B`-block hop, spaced so the windows tile the range with no gap. `None`
-/// if the range is empty/invalid, or if an older hop is out of reach (no
-/// persisted grid snapshot and pruned beyond retention — the caller falls
-/// back to an archive).
+/// Assemble the tiles of a [`RangeNonInclusion`](super::RangeNonInclusion)
+/// proving `nullifier` absent over the ordinal range from `anchor` to the
+/// newest leaf of the history as of `as_of_leaves` leaves — one window tile
+/// per `B`-block hop, spaced so the windows tile the range with no gap, each
+/// with its history path under that root. `None` if the range is
+/// empty/invalid, or if an older hop is out of reach (no persisted grid
+/// snapshot and pruned beyond retention — the caller falls back to an
+/// archive).
 ///
 /// A range the tip tile alone covers (anchor within `B` of the tip) is a
 /// single tip tile. Deeper tiles sit on a fixed grid — ordinals `≡ B-1
@@ -305,12 +309,12 @@ pub(super) fn tile_at_ordinal(
 pub(super) fn prove_range(
     ctx: &ProofContext<'_>,
     cache: &mut SnapshotCache,
-    nullifier: &Digest,
-    from: HistoryPoint,
-    to: HistoryPoint,
-) -> Option<RangeNonInclusion> {
-    let (anchor, tip) = (from.tip_ordinal()?, to.tip_ordinal()?);
-    if anchor > tip || to.leaf_count() > ctx.history.leaf_count() {
+    nullifier: &Nullifier,
+    anchor: u64,
+    as_of_leaves: u64,
+) -> Option<Vec<HistoricalNonInclusion>> {
+    let tip = as_of_leaves.checked_sub(1)?;
+    if anchor > tip || as_of_leaves > ctx.history.leaf_count() {
         return None;
     }
     let b = ctx.window_blocks as u64;
@@ -330,15 +334,17 @@ pub(super) fn prove_range(
     };
     loop {
         let target = o.min(tip);
-        tiles.push(tile_at_ordinal(ctx, cache, nullifier, target)?);
+        tiles.push(tile_at_ordinal(
+            ctx,
+            cache,
+            nullifier,
+            target,
+            as_of_leaves,
+        )?);
         if target == tip {
             break;
         }
         o += b;
     }
-    Some(RangeNonInclusion {
-        anchor: from,
-        tip: to,
-        tiles,
-    })
+    Some(tiles)
 }
