@@ -1505,12 +1505,16 @@ mod tests {
         let initialised_state = w.state.clone();
 
         // --- relations 0, 4, 5, 1 --------------------------------------
+        let absence = genesis_state
+            .received_absence(&incoming.identifier)
+            .expect("not yet received");
         let account = genesis(id, genesis_state);
         let account = update_incoming_coin_accumulator(
             account,
             received_state,
             coin_proof,
             address_blind,
+            absence,
             genesis_to_root1,
         );
         let account = update_outgoing_coin_accumulator(account, sent_state, sent);

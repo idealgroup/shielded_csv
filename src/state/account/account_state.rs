@@ -13,12 +13,12 @@
 use secp256k1::SecretKey;
 use serde::{Deserialize, Serialize};
 
-use crate::claim::coin::{Coin, coin_identifier};
+use crate::claim::coin::{Coin, CoinId, coin_identifier};
 use crate::claim::sigil::AccountStateCommitment;
 use crate::hash::{Digest, hash_bytes};
 use crate::ledger::StateRoot;
-use crate::ledger::accumulator::Accumulator;
-use crate::ledger::smt::{SmtAccumulator, key_of};
+use crate::ledger::accumulator::{Accumulator, NonInclusionAccumulator};
+use crate::ledger::smt::{CompiledNonInclusionProof, SmtAccumulator, key_of};
 use crate::resource::id::{Address, PublicKey};
 use crate::resource::value::Value;
 
@@ -223,11 +223,37 @@ impl AccountState {
     /// [`key_of`]`(identifier)`. The all-zero digest when no coin has been
     /// received.
     pub fn received_root(&self) -> Digest {
+        self.received_smt().get_root()
+    }
+
+    /// The received-coins accumulator, rebuilt from the list.
+    fn received_smt(&self) -> SmtAccumulator {
         let mut smt = SmtAccumulator::new();
         for coin in &self.received_coins {
             smt.insert(&key_of(&coin.identifier), &coin.leaf());
         }
-        smt.get_root()
+        smt
+    }
+
+    /// Non-inclusion of `identifier` in the received-coins accumulator,
+    /// verifiable against [`Self::received_root`] under
+    /// [`key_of`]`(identifier)` — the witness the incoming-coin relation
+    /// takes that the coin is not being received twice. `None` if it has
+    /// been received.
+    pub fn received_absence(&self, identifier: &CoinId) -> Option<CompiledNonInclusionProof> {
+        if self
+            .received_coins
+            .iter()
+            .any(|c| &c.identifier == identifier)
+        {
+            return None;
+        }
+        let key = key_of(identifier);
+        Some(
+            self.received_smt()
+                .get_non_inclusion_proof(&key)
+                .compile(&key),
+        )
     }
 
     /// The root of the binary Merkle tree over the unfinalised sent coins'
@@ -426,6 +452,36 @@ mod tests {
         smt.insert(&key_of(&[4u8; 32]), &coin(4, StateRoot::genesis()).leaf());
         assert_eq!(s.received_root(), smt.get_root());
         assert_ne!(s.received_root(), ZERO_DIGEST);
+    }
+
+    /// The absence witness proves an unreceived identifier absent under the
+    /// received root, is refused for a received one, and fails under the
+    /// root of a set that does hold it.
+    #[test]
+    fn the_received_set_proves_absence_by_identifier() {
+        let mut s = state();
+        let absent_at_empty = s.received_absence(&[4u8; 32]).expect("nothing received");
+        assert!(SmtAccumulator::verify_compiled_non_inclusion(
+            &s.received_root(),
+            &key_of(&[4u8; 32]),
+            &absent_at_empty
+        ));
+
+        s.received_coins.push(coin(4, StateRoot::genesis()));
+        assert_eq!(s.received_absence(&[4u8; 32]), None);
+        // The old witness no longer verifies under the root that holds it.
+        assert!(!SmtAccumulator::verify_compiled_non_inclusion(
+            &s.received_root(),
+            &key_of(&[4u8; 32]),
+            &absent_at_empty
+        ));
+        // Another identifier is still provably absent, whatever its terms.
+        let other = s.received_absence(&[5u8; 32]).expect("not received");
+        assert!(SmtAccumulator::verify_compiled_non_inclusion(
+            &s.received_root(),
+            &key_of(&[5u8; 32]),
+            &other
+        ));
     }
 
     /// The commitment binds every coin field through the roots: changing a

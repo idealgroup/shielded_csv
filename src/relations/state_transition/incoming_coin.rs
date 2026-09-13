@@ -4,6 +4,7 @@
 use crate::{
     account::AccountState,
     hash::Digest,
+    ledger::smt::{CompiledNonInclusionProof, SmtAccumulator, key_of},
     ledger::{
         StateRoot,
         mmr::{MmrAccumulator, MmrConsistencyProof},
@@ -62,12 +63,8 @@ fn check_coin_anchor(
 /// `coin_proof` proves.
 ///
 /// The coin is read off the proof: as the sender addressed and finalised it,
-/// its time set. That time — and the
-/// sender's later anchor it chains to, which [`CoinProof::verify`] checks —
-/// is all a receiver can tie to anything today: the sender's account
-/// validity proof is the PCD stub, so the coin's existence in that account's
-/// `finalisedOutgoingCoins` is assumed pending the accumulator that will make
-/// it an opening.
+/// its time set, opened against the finalised-coins root the sender's
+/// validity proof carries ([`CoinProof::verify`]).
 ///
 /// The constraints are checked directly rather than through
 /// [`AccountState::receive`], which would fold them into one opaque
@@ -79,8 +76,12 @@ fn check_coin_anchor(
 ///   `blind` is supplied by the caller; `identity` is read from `state`, the
 ///   account being credited — so knowing another account's identity and
 ///   blinds proves nothing here.
-/// - `c ∉ σ.receivedCoins`, by identifier — the recipient is not
-///   double-receiving, whatever time or address the coin is presented with.
+/// - `c ∉ σ.receivedCoins`, by identifier: `absence` proves
+///   `key_of(c.identifier)` unset in the received-coins accumulator under
+///   the root `σ` commits to
+///   ([`SmtAccumulator::verify_compiled_non_inclusion`]) — the recipient is
+///   not double-receiving, whatever time or address the coin is presented
+///   with.
 /// - `c.anchor` sits in the receiver's own ledger history, in whichever
 ///   direction — see `check_coin_anchor`. This is the relation's only tie
 ///   to the ledger, and it is hash-only: no validator signature is verified
@@ -100,6 +101,7 @@ pub fn update_incoming_coin_accumulator(
     claimed: AccountState,
     coin_proof: CoinProof,
     blind: Digest,
+    absence: CompiledNonInclusionProof,
     ledger_consistency: impl Into<MmrConsistencyProof>,
 ) -> super::Account {
     assert!(state.verify(), "account validity proof does not verify");
@@ -112,11 +114,11 @@ pub fn update_incoming_coin_accumulator(
         "coin is not addressed to this account"
     );
     assert!(
-        !state
-            .state
-            .received_coins
-            .iter()
-            .any(|c| c.identifier == coin.identifier),
+        SmtAccumulator::verify_compiled_non_inclusion(
+            &state.state.received_root(),
+            &key_of(&coin.identifier),
+            &absence,
+        ),
         "coin already received"
     );
 
@@ -205,6 +207,14 @@ mod tests {
         proof.coin
     }
 
+    /// The receiver's witness that it has not received the proof's coin.
+    fn absence(state: &Account, proof: &CoinProof) -> CompiledNonInclusionProof {
+        state
+            .state
+            .received_absence(&proof.coin.identifier)
+            .expect("not yet received")
+    }
+
     /// The receiver stands exactly where the coin was finalised: the anchor
     /// check has nothing to prove and the ledger state does not move.
     #[test]
@@ -223,11 +233,13 @@ mod tests {
             anchor: StateRoot::empty(),
             ..proof.coin
         };
+        let absence = absence(&state, &proof);
         let account = update_incoming_coin_accumulator(
             state,
             claimed.clone(),
             proof,
             blind,
+            absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
         );
 
@@ -263,8 +275,15 @@ mod tests {
         claimed.balance = Value(5);
         claimed.ledger_state = second;
 
-        let account =
-            update_incoming_coin_accumulator(state, claimed.clone(), proof, blind, consistency);
+        let absence = absence(&state, &proof);
+        let account = update_incoming_coin_accumulator(
+            state,
+            claimed.clone(),
+            proof,
+            blind,
+            absence,
+            consistency,
+        );
 
         assert_eq!(account.state, claimed);
         assert_eq!(account.state.ledger_state, second);
@@ -287,8 +306,15 @@ mod tests {
         claimed.received_coins.push(coin(&proof));
         claimed.balance = Value(5);
 
-        let account =
-            update_incoming_coin_accumulator(state, claimed.clone(), proof, blind, consistency);
+        let absence = absence(&state, &proof);
+        let account = update_incoming_coin_accumulator(
+            state,
+            claimed.clone(),
+            proof,
+            blind,
+            absence,
+            consistency,
+        );
 
         assert_eq!(account.state, claimed);
         assert_eq!(account.state.ledger_state, second);
@@ -318,11 +344,13 @@ mod tests {
         claimed.received_coins.push(coin);
         claimed.balance = Value(5);
 
+        let absence = absence(&state, &proof);
         let account = update_incoming_coin_accumulator(
             state,
             claimed.clone(),
             proof,
             blind,
+            absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
         );
         assert_eq!(account.state, claimed);
@@ -344,11 +372,13 @@ mod tests {
         claimed.received_coins.push(coin(&proof));
         claimed.balance = Value(5);
 
+        let absence = absence(&state, &proof);
         update_incoming_coin_accumulator(
             state,
             claimed,
             proof,
             blind,
+            absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
         );
     }
@@ -365,11 +395,13 @@ mod tests {
         let proof = proof(Address::derive(&state.state.identity, &blind), first);
         let claimed = state.state.clone();
 
+        let absence = absence(&state, &proof);
         update_incoming_coin_accumulator(
             state,
             claimed,
             proof,
             blind,
+            absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
         );
     }
@@ -392,8 +424,15 @@ mod tests {
         claimed.balance = Value(5);
         claimed.ledger_state = first;
 
-        let account =
-            update_incoming_coin_accumulator(state, claimed.clone(), proof, blind, consistency);
+        let absence = absence(&state, &proof);
+        let account = update_incoming_coin_accumulator(
+            state,
+            claimed.clone(),
+            proof,
+            blind,
+            absence,
+            consistency,
+        );
 
         assert_eq!(account.state, claimed);
         assert_eq!(account.state.ledger_state, first);
@@ -420,7 +459,8 @@ mod tests {
         claimed.received_coins.push(coin(&proof));
         claimed.balance = Value(5);
 
-        update_incoming_coin_accumulator(state, claimed, proof, blind, consistency);
+        let absence = absence(&state, &proof);
+        update_incoming_coin_accumulator(state, claimed, proof, blind, absence, consistency);
     }
 
     /// The identity proof chains nothing: a receiver behind the coin's anchor
@@ -438,11 +478,13 @@ mod tests {
         claimed.balance = Value(5);
         claimed.ledger_state = second;
 
+        let absence = absence(&state, &proof);
         update_incoming_coin_accumulator(
             state,
             claimed,
             proof,
             blind,
+            absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
         );
     }
@@ -466,11 +508,13 @@ mod tests {
         claimed.received_coins.push(bare);
         claimed.balance = Value(5);
 
+        let absence = absence(&state, &proof);
         update_incoming_coin_accumulator(
             state,
             claimed,
             proof,
             blind,
+            absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
         );
     }
@@ -486,11 +530,13 @@ mod tests {
         claimed.received_coins.push(coin(&proof));
         claimed.balance = Value(5);
 
+        let absence = absence(&state, &proof);
         update_incoming_coin_accumulator(
             state,
             claimed,
             proof,
             [9u8; 32],
+            absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
         );
     }
@@ -502,7 +548,11 @@ mod tests {
         let mut state = account_at(first);
         let blind = [1u8; 32];
         let proof = proof(Address::derive(&state.state.identity, &blind), first);
+        // The only absence witness there is comes from before the coin was
+        // received; it does not verify under the root that now holds it.
+        let absence = absence(&state, &proof);
         state.state.received_coins.push(coin(&proof));
+        assert_eq!(state.state.received_absence(&proof.coin.identifier), None);
 
         let mut claimed = state.state.clone();
         claimed.balance = Value(5);
@@ -512,6 +562,7 @@ mod tests {
             claimed,
             proof,
             blind,
+            absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
         );
     }
@@ -528,11 +579,13 @@ mod tests {
         claimed.received_coins.push(coin(&proof));
         claimed.balance = Value(999); // should be 5
 
+        let absence = absence(&state, &proof);
         update_incoming_coin_accumulator(
             state,
             claimed,
             proof,
             blind,
+            absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
         );
     }
