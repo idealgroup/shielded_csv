@@ -87,6 +87,20 @@ impl SmtAccumulator {
         Self::default()
     }
 
+    /// Store `value` under `key` directly, for a set keyed by something other
+    /// than the hash of what it holds — an account's received coins, keyed
+    /// by identifier and holding the coin's leaf. `value` must not be the
+    /// all-zero digest, which marks an absent key.
+    pub fn insert(&mut self, key: &Digest, value: &Digest) {
+        assert_ne!(
+            *value, [0u8; 32],
+            "the all-zero value is reserved for absent leaves"
+        );
+        self.tree
+            .update(to_h256(key), to_h256(value))
+            .expect("in-memory store");
+    }
+
     /// Verify a [`CompiledNonInclusionProof`]: recompute the root assuming
     /// `key` maps to the zero (absent) value and compare it to `root`.
     pub fn verify_compiled_non_inclusion(

@@ -79,18 +79,21 @@ impl Coin {
         self.anchor != StateRoot::empty()
     }
 
-    /// The coin's bytes, as an account's coin lists commit to it:
+    /// The coin's bytes, the preimage of its accumulator leaf
+    /// ([`Self::leaf`]):
     ///
     /// ```text
     /// identifier ‖ recipient ‖ amount_le ‖ anchor
     /// //  32     ‖ 32        ‖ 8         ‖ 32 (empty root until finalised)
     /// ```
     ///
-    /// **This layout and its ordering are protocol format.** The lists hold
-    /// coins in the clear, so
+    /// **This layout and its ordering are protocol format.** An account's
+    /// coin accumulators hold these leaves, so
     /// [`AccountState::commit`](crate::account::AccountState::commit) binds
-    /// every field of every coin into `cm(σ)`, and the sigil that publishes
-    /// a state signs its coins' payees, amounts and times along with it.
+    /// every field of every coin into `cm(σ)` through their roots, the
+    /// sigil that publishes a state signs its coins' payees, amounts and
+    /// times along with it, and a coin proof that opens a leaf pins all
+    /// four.
     pub fn to_bytes(&self) -> [u8; 104] {
         let mut bytes = [0u8; 104];
         bytes[..32].copy_from_slice(&self.identifier);
@@ -98,6 +101,12 @@ impl Coin {
         bytes[64..72].copy_from_slice(&self.amount.0.to_le_bytes());
         bytes[72..].copy_from_slice(&self.anchor.digest());
         bytes
+    }
+
+    /// The coin's leaf in an account's coin accumulators: the tagged hash of
+    /// [`Self::to_bytes`]. Protocol format.
+    pub fn leaf(&self) -> Digest {
+        crate::hash::hash_bytes(&self.to_bytes())
     }
 
     /// This coin with its time set to `anchor` — what a ratchet finalises it

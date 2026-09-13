@@ -41,6 +41,8 @@ pub mod archive;
 pub mod da;
 pub mod ledger;
 
+pub mod merkle;
+
 pub mod hash;
 
 pub mod parameters;

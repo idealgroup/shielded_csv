@@ -17,6 +17,8 @@ use crate::claim::coin::{Coin, coin_identifier};
 use crate::claim::sigil::AccountStateCommitment;
 use crate::hash::{Digest, hash_bytes};
 use crate::ledger::StateRoot;
+use crate::ledger::accumulator::Accumulator;
+use crate::ledger::smt::{SmtAccumulator, key_of};
 use crate::resource::id::{Address, PublicKey};
 use crate::resource::value::Value;
 
@@ -151,14 +153,30 @@ pub struct AccountState {
     /// same value as `ledger_state`) — the point the account cannot have
     /// existed any earlier than, per the ID binding.
     pub anchor: StateRoot,
-    /// The coins this account has received — each in the clear, identifier,
-    /// payee, amount and time, so the commitment binds all four.
+    /// The coins this account has received — the spec's
+    /// `incomingCoinAccumulator`. Committed as the root of a sparse Merkle
+    /// tree keyed by coin identifier and holding each coin's leaf
+    /// ([`Self::received_root`]), so a repeated identifier is refused by
+    /// non-inclusion whatever payee or time it is presented with, and every
+    /// field of every coin is still bound.
     pub received_coins: Vec<Coin>,
-    /// The unfinalised coins this account has sent.
+    /// The unfinalised coins this account has sent — the spec's
+    /// `outgoingCoins`. Committed as the root of the binary Merkle tree over
+    /// their leaves in sending order ([`Self::sent_root`]).
     pub sent_coins: Vec<Coin>,
     /// The finalised coins this account has sent, each timed at the root the
-    /// ratchet that finalised it anchored at.
+    /// ratchet that finalised it anchored at — the spec's
+    /// `finalisedOutgoingCoins`. Committed as the root of the binary Merkle
+    /// tree over their leaves in finalisation order
+    /// ([`Self::finalised_root`]); a coin proof opens one leaf against that
+    /// root.
     pub finalised_sent_coins: Vec<Coin>,
+}
+
+/// The root of the binary Merkle tree over `coins`' leaves, in order.
+fn coin_tree_root(coins: &[Coin]) -> Digest {
+    let leaves: Vec<Digest> = coins.iter().map(Coin::leaf).collect();
+    crate::merkle::root(&leaves)
 }
 
 impl AccountState {
@@ -200,23 +218,47 @@ impl AccountState {
         }
     }
 
+    /// The root of the received-coins accumulator: a sparse Merkle tree with
+    /// each coin's leaf ([`Coin::leaf`]) stored under
+    /// [`key_of`]`(identifier)`. The all-zero digest when no coin has been
+    /// received.
+    pub fn received_root(&self) -> Digest {
+        let mut smt = SmtAccumulator::new();
+        for coin in &self.received_coins {
+            smt.insert(&key_of(&coin.identifier), &coin.leaf());
+        }
+        smt.get_root()
+    }
+
+    /// The root of the binary Merkle tree over the unfinalised sent coins'
+    /// leaves, in sending order. The all-zero digest when none is pending.
+    pub fn sent_root(&self) -> Digest {
+        coin_tree_root(&self.sent_coins)
+    }
+
+    /// The root of the binary Merkle tree over the finalised sent coins'
+    /// leaves, in finalisation order — what a coin proof opens a leaf
+    /// against. The all-zero digest when nothing has been finalised.
+    pub fn finalised_root(&self) -> Digest {
+        coin_tree_root(&self.finalised_sent_coins)
+    }
+
     /// Commitment to this account state, hidden by `blind`: a Keccak hash
     /// binding every committed field — the **identity**, the initialised
-    /// flag, the current (post-transition) public key, the balance, both coin
-    /// lists, and the ledger anchor. This is the value a
+    /// flag, the current (post-transition) public key, the balance, the
+    /// nonce, the two ledger roots, and the roots of the three coin
+    /// accumulators ([`Self::received_root`], [`Self::sent_root`],
+    /// [`Self::finalised_root`]). This is the value a
     /// [`Sigil`](crate::claim::sigil::Sigil) signs, and the value a
     /// state-transition proof will eventually open.
     ///
-    /// The coin lists are count-prefixed so the boundary between them is
-    /// unambiguous; the total input is length-prefixed by the hash itself.
+    /// Every field is fixed-width, so the preimage needs no framing beyond
+    /// the length prefix the hash itself applies.
     ///
     /// `blind` hides the *state*, and is a different secret from the per-index
     /// address blinds
     /// ([`IDSeed::address_blind`](crate::resource::id::IDSeed::address_blind)).
     pub fn commit(&self, blind: u128) -> AccountStateCommitment {
-        // FIXME use Merkle trees for the coins
-        let coins =
-            self.received_coins.len() + self.sent_coins.len() + self.finalised_sent_coins.len();
         let mut preimage = Vec::with_capacity(
             32 // identity
             + 1 // initialised
@@ -226,8 +268,7 @@ impl AccountState {
             + 32 // nullifier_nonce := k
             + 32 // ledger_state
             + 32 // anchor
-            + 3 * 4 // coin list lengths
-            + coins * 104 // coins (`Coin::to_bytes`)
+            + 3 * 32 // coin accumulator roots
             + 16, // blind
         );
         preimage.extend_from_slice(&self.identity);
@@ -241,16 +282,9 @@ impl AccountState {
         }
         preimage.extend_from_slice(&self.ledger_state.digest());
         preimage.extend_from_slice(&self.anchor.digest());
-        for list in [
-            &self.received_coins,
-            &self.sent_coins,
-            &self.finalised_sent_coins,
-        ] {
-            preimage.extend_from_slice(&(list.len() as u32).to_le_bytes());
-            for coin in list.iter() {
-                preimage.extend_from_slice(&coin.to_bytes());
-            }
-        }
+        preimage.extend_from_slice(&self.received_root());
+        preimage.extend_from_slice(&self.sent_root());
+        preimage.extend_from_slice(&self.finalised_root());
         preimage.extend_from_slice(&blind.to_le_bytes());
         AccountStateCommitment(hash_bytes(&preimage))
     }
@@ -332,5 +366,97 @@ impl AccountState {
             .ok_or(BalanceError::Overflow)?;
         self.received_coins.push(*coin);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hash::ZERO_DIGEST;
+    use crate::resource::id::PublicKey;
+    use secp256k1::SecretKey;
+
+    fn state() -> AccountState {
+        let key = PublicKey(
+            secp256k1::Keypair::from_secret_key(
+                secp256k1::SECP256K1,
+                &SecretKey::from_slice(&[3u8; 32]).unwrap(),
+            )
+            .x_only_public_key()
+            .0,
+        );
+        AccountState::genesis(
+            SecretKey::from_slice(&[9u8; 32]).unwrap(),
+            [1u8; 32],
+            key,
+            key,
+            StateRoot::genesis(),
+        )
+    }
+
+    fn coin(i: u8, anchor: StateRoot) -> Coin {
+        Coin {
+            identifier: [i; 32],
+            recipient: Address([2u8; 32]),
+            amount: Value(u64::from(i)),
+            anchor,
+        }
+    }
+
+    /// Empty accumulators root to the all-zero digest, and each root is the
+    /// tree over its own list's leaves.
+    #[test]
+    fn coin_roots_are_the_accumulators_over_the_lists() {
+        let mut s = state();
+        assert_eq!(s.received_root(), ZERO_DIGEST);
+        assert_eq!(s.sent_root(), ZERO_DIGEST);
+        assert_eq!(s.finalised_root(), ZERO_DIGEST);
+
+        let sent = [coin(1, StateRoot::empty()), coin(2, StateRoot::empty())];
+        s.sent_coins.extend(sent);
+        let leaves: Vec<Digest> = sent.iter().map(Coin::leaf).collect();
+        assert_eq!(s.sent_root(), crate::merkle::root(&leaves));
+        // A one-leaf tree roots to its leaf.
+        s.finalised_sent_coins.push(coin(3, StateRoot::genesis()));
+        assert_eq!(s.finalised_root(), coin(3, StateRoot::genesis()).leaf());
+
+        // The received set is keyed by identifier and holds the leaf.
+        s.received_coins.push(coin(4, StateRoot::genesis()));
+        let mut smt = SmtAccumulator::new();
+        smt.insert(&key_of(&[4u8; 32]), &coin(4, StateRoot::genesis()).leaf());
+        assert_eq!(s.received_root(), smt.get_root());
+        assert_ne!(s.received_root(), ZERO_DIGEST);
+    }
+
+    /// The commitment binds every coin field through the roots: changing a
+    /// coin's time, amount, position or list moves it.
+    #[test]
+    fn the_commitment_binds_the_coins_through_their_roots() {
+        let mut s = state();
+        s.sent_coins.push(coin(1, StateRoot::empty()));
+        s.sent_coins.push(coin(2, StateRoot::empty()));
+        s.finalised_sent_coins.push(coin(3, StateRoot::genesis()));
+        s.received_coins.push(coin(4, StateRoot::genesis()));
+        let base = s.commit(7);
+        assert_eq!(s.clone().commit(7), base);
+
+        let mut timed = s.clone();
+        timed.finalised_sent_coins[0].anchor = StateRoot([5u8; 32]);
+        assert_ne!(timed.commit(7), base);
+
+        let mut amount = s.clone();
+        amount.received_coins[0].amount = Value(40);
+        assert_ne!(amount.commit(7), base);
+
+        let mut swapped = s.clone();
+        swapped.sent_coins.swap(0, 1);
+        assert_ne!(swapped.commit(7), base);
+
+        let mut moved = s.clone();
+        let c = moved.sent_coins.pop().unwrap();
+        moved.finalised_sent_coins.push(c);
+        assert_ne!(moved.commit(7), base);
+
+        assert_ne!(s.commit(8), base);
     }
 }
