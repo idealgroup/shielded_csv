@@ -8,26 +8,12 @@
 //! real inclusion (MMR) / non-inclusion (SMT) proofs against its roots.
 
 use crate::{
-    account::AccountState,
-    claim::sigil::{self, Sigil, Signature, encode_bundle},
-    ledger::{Archival, HistoricalNonInclusion, Ledger, SignedRoot, StateRoot, ValidatorKey},
+    claim::sigil::{self, Nullifier, Sigil, Signature, encode_bundle},
+    ledger::{Archival, HistoricalNonInclusion, Ledger, SignedRoot, ValidatorKey},
     publisher::PublisherKey,
     resource::id::PublicKey,
-    state::{State, account::StateTransitionProof},
+    state::State,
 };
-
-impl AccountState {
-    /// Advance the account's view of the ledger to a newer root.
-    pub fn update_ledger_state(
-        &mut self,
-        state_transition_proof: StateTransitionProof,
-        root: StateRoot,
-    ) -> StateTransitionProof {
-        assert!(state_transition_proof.verify());
-        self.ledger_state = root;
-        StateTransitionProof::UpdateLedgerState
-    }
-}
 
 /// A validator: the full-state ledger paired with the key that signs its
 /// roots. Every [`State`] transition returns a fresh [`SignedRoot`]
@@ -137,9 +123,7 @@ impl State for Validator {
         pubkey: &PublicKey,
         _old_pubkey: &PublicKey,
     ) -> HistoricalNonInclusion {
-        self.ledger
-            .tip_non_inclusion(&pubkey.to_bytes())
-            .expect("the ledger has history")
+        self.ledger.tip_non_inclusion(&Nullifier::from(*pubkey))
     }
 }
 

@@ -18,7 +18,6 @@
 //! (Run `cargo tree -i secp256k1-sys` after adding `secp256k1` to see which
 //! `secp256k1-sys` version it actually pulls in, and pin to that.)
 
-use bitcoin::XOnlyPublicKey;
 use rand::Rng;
 use rand::rngs::StdRng;
 use secp256k1::{Keypair, Message, SECP256K1, SecretKey, ffi, schnorr};
@@ -26,17 +25,10 @@ use secp256k1_sys::types::{c_int, c_uchar, c_void, size_t};
 use secp256k1_sys::{CPtr, SchnorrSigExtraParams};
 use std::ptr;
 
-pub fn random_nonce(rng: &mut StdRng) -> (SecretKey, XOnlyPublicKey) {
+pub fn random_nonce(rng: &mut StdRng) -> SecretKey {
     let mut nonce = [0u8; 32];
     rng.fill_bytes(&mut nonce);
-
-    let nonce = SecretKey::from_slice(&nonce).expect("valid nonce");
-
-    let nonce_keypair = Keypair::from_secret_key(SECP256K1, &nonce);
-
-    let (r_xonly, _) = nonce_keypair.x_only_public_key();
-
-    (nonce, r_xonly)
+    SecretKey::from_slice(&nonce).expect("valid nonce")
 }
 
 /// Called by libsecp256k1 in place of its default BIP340 nonce function.
