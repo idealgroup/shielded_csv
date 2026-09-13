@@ -1,0 +1,332 @@
+//! The `glass wallet` receive path, driven through the binary against a real
+//! vRPC HTTP server: the checks a receiving wallet makes on a coin proof, and
+//! the witnesses the CLI has to fetch for them.
+//!
+//! The sender side is driven through the library, since what is under test
+//! is the receiver's command line; its `coin-proof` runs through the binary
+//! too, so the handoff is the real one.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use secp256k1::SecretKey;
+
+use glass_coins::claim::sigil::{AccountStateCommitment, Sigil, encode_bundle};
+use glass_coins::ledger::{StateRoot, ValidatorKey};
+use glass_coins::publisher::PublisherKey;
+use glass_coins::resource::value::Value;
+use glass_coins::vrpc::{FullVrpc, VrpcConfig, server};
+use glass_coins::wallet::{CoinCode, Wallet};
+use tokio::sync::Mutex;
+
+/// A filler sigil distinct per `i`, from a throwaway key.
+fn filler(i: u8) -> Sigil {
+    let mut bytes = [0u8; 32];
+    bytes[0] = i;
+    bytes[31] = 1;
+    glass_coins::resource::id::IDSeed(bytes)
+        .genesis_privkey(&[0u8; 32])
+        .sign_account_state(
+            &AccountStateCommitment([i; 32]),
+            StateRoot::genesis().digest(),
+        )
+}
+
+fn bundle(sigils: Vec<Sigil>) -> Vec<u8> {
+    encode_bundle(&PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).sign(sigils))
+}
+
+/// A vRPC over an empty ledger, served on an ephemeral port; the handle
+/// keeps ingesting blocks while the server runs.
+async fn spawn_vrpc() -> (Arc<Mutex<FullVrpc>>, String, String) {
+    let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
+    let validator_hex = hex::encode(validator.public().serialize());
+    let vrpc = Arc::new(Mutex::new(FullVrpc::new(
+        VrpcConfig {
+            window_blocks: 8,
+            retention_blocks: 64,
+        },
+        validator,
+    )));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = server::router(vrpc.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (vrpc, format!("http://{addr}"), validator_hex)
+}
+
+/// A scratch directory for keyfiles; also the working directory the binary
+/// runs in, so no `glass_coins.toml` from the checkout is picked up.
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("glass-cli-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Run `glass wallet --keyfile <keyfile> <args…>` and return
+/// `(success, stdout, stderr)`.
+async fn glass(dir: &Path, keyfile: &Path, args: &[&str]) -> (bool, String, String) {
+    let dir = dir.to_path_buf();
+    let keyfile = keyfile.to_path_buf();
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    tokio::task::spawn_blocking(move || {
+        let output = Command::new(env!("CARGO_BIN_EXE_glass"))
+            .current_dir(&dir)
+            .arg("wallet")
+            .arg("--keyfile")
+            .arg(&keyfile)
+            .args(&args)
+            .output()
+            .expect("the glass binary runs");
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        )
+    })
+    .await
+    .unwrap()
+}
+
+/// One payment on its own sigil: `send` then `finalise`.
+fn pay(
+    w: &mut Wallet,
+    to: glass_coins::resource::id::Address,
+    amount: Value,
+) -> (
+    glass_coins::claim::coin::Coin,
+    glass_coins::transaction::Transaction,
+) {
+    let coin = w.send(to, amount).unwrap();
+    (coin, w.finalise().unwrap())
+}
+
+fn save(path: &Path, wallet: &Wallet) {
+    std::fs::write(path, wallet.to_keyfile()).unwrap();
+}
+
+fn load(path: &Path) -> Wallet {
+    Wallet::from_keyfile(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// Alice pays Bob, confirms, then pays again and confirms again: the coin
+/// Bob is given was finalised at root 1 by an account now anchored at root
+/// 2. Receiving it through the CLI has to attest Alice's anchor against the
+/// vRPC's tip, move Bob to that tip, and then place the coin's *own* time in
+/// Bob's history with a second consistency proof — the witness the
+/// incoming-coin relation needs — or `receive_proof` refuses the coin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
+    let (vrpc, url, validator) = spawn_vrpc().await;
+    let dir = scratch("older-coin");
+    let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
+    let mut rng: rand::rngs::StdRng = rand::make_rng();
+    let (mut alice, bob) = (Wallet::generate(&mut rng), Wallet::generate(&mut rng));
+    alice.mint(Value(10)).unwrap();
+
+    // Payment 1, confirmed at root 1.
+    let (coin, tx1) = pay(&mut alice, bob.address(), Value(3));
+    let code = CoinCode::new(&coin).to_string();
+    let root1 = {
+        let mut v = vrpc.lock().await;
+        v.ingest_block(1, [bundle(vec![tx1.sigil])]);
+        let publication = v.inclusion(tx1.sigil.nullifier()).unwrap();
+        let chain = v
+            .root_consistency_between(&alice.ledger_state(), &publication.signed_root.root)
+            .unwrap();
+        alice
+            .ratchet(&publication, &v.validator_pubkey(), &chain.proof)
+            .unwrap();
+        publication.signed_root.root
+    };
+    // Payment 2, confirmed at root 2: Alice's anchor moves past the coin's.
+    let (_, tx2) = pay(&mut alice, bob.address(), Value(1));
+    let root2 = {
+        let mut v = vrpc.lock().await;
+        v.ingest_block(2, [bundle(vec![tx2.sigil])]);
+        let publication = v.inclusion(tx2.sigil.nullifier()).unwrap();
+        let chain = v
+            .root_consistency_between(&root1, &publication.signed_root.root)
+            .unwrap();
+        alice
+            .ratchet(&publication, &v.validator_pubkey(), &chain.proof)
+            .unwrap();
+        publication.signed_root.root
+    };
+    // And the ledger moves past both.
+    let root3 = {
+        let mut v = vrpc.lock().await;
+        v.ingest_block(3, [bundle(vec![filler(3)])]);
+        v.signed_root().root
+    };
+    assert!(root1 != root2 && root2 != root3);
+    save(&alice_key, &alice);
+    save(&bob_key, &bob);
+
+    // Alice's coin proof for the older coin: the chain from root 1 to root 2
+    // comes from the vRPC.
+    let (ok, proof, err) = glass(&dir, &alice_key, &["--vrpc", &url, "coin-proof", &code]).await;
+    assert!(ok, "coin-proof failed: {err}");
+    assert!(err.contains("account now at"), "{err}");
+    assert!(err.contains("chained via vRPC"), "{err}");
+
+    // Bob receives it cold. Without a vRPC nothing can be attested or placed.
+    let (ok, _, err) = glass(
+        &dir,
+        &bob_key,
+        &["--validator", &validator, "receive", &proof],
+    )
+    .await;
+    assert!(!ok);
+    assert!(err.contains("--vrpc is required"), "{err}");
+    assert_eq!(load(&bob_key).balance(), Value(0));
+
+    let (ok, out, err) = glass(
+        &dir,
+        &bob_key,
+        &["--vrpc", &url, "--validator", &validator, "receive", &proof],
+    )
+    .await;
+    assert!(ok, "receive failed: {err}");
+    // Alice's anchor attested at the tip, Bob moved there, and the coin's
+    // time placed from its own point.
+    assert!(
+        out.contains(&format!(
+            "attested by the validator's root {}",
+            hex::encode(root3.digest())
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains("coin's time: placed within this wallet's history"),
+        "{out}"
+    );
+    assert!(out.contains("received 3; balance is now 3"), "{out}");
+    let bob = load(&bob_key);
+    assert_eq!(bob.balance(), Value(3));
+    assert_eq!(bob.ledger_state(), root3);
+
+    // Received once: the same proof again is refused, balance unchanged.
+    let (ok, _, err) = glass(
+        &dir,
+        &bob_key,
+        &["--vrpc", &url, "--validator", &validator, "receive", &proof],
+    )
+    .await;
+    assert!(!ok);
+    assert!(err.contains("already received"), "{err}");
+    assert_eq!(load(&bob_key).balance(), Value(3));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A receiver whose ledger state is a root the vRPC never had cannot chain
+/// from it to that node's tip, and is told so rather than crediting the coin
+/// on a root it cannot place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
+    let (vrpc, url, validator) = spawn_vrpc().await;
+    let dir = scratch("ahead");
+    let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
+    let mut rng: rand::rngs::StdRng = rand::make_rng();
+    let (mut alice, mut bob) = (Wallet::generate(&mut rng), Wallet::generate(&mut rng));
+    alice.mint(Value(10)).unwrap();
+    let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
+    let code = CoinCode::new(&coin).to_string();
+    {
+        let mut v = vrpc.lock().await;
+        v.ingest_block(1, [bundle(vec![tx.sigil])]);
+        let publication = v.inclusion(tx.sigil.nullifier()).unwrap();
+        let chain = v
+            .root_consistency_between(&alice.ledger_state(), &publication.signed_root.root)
+            .unwrap();
+        alice
+            .ratchet(&publication, &v.validator_pubkey(), &chain.proof)
+            .unwrap();
+    }
+    save(&alice_key, &alice);
+    // Bob synced against another ledger: his root is real history there,
+    // chained from the genesis root like any other, but not this vRPC's.
+    let (elsewhere, _, _) = spawn_vrpc().await;
+    {
+        let mut e = elsewhere.lock().await;
+        e.ingest_block(1, [bundle(vec![filler(7)])]);
+        let root = e.signed_root().root;
+        let chain = e
+            .root_consistency_between(&StateRoot::genesis(), &root)
+            .unwrap();
+        bob.try_advance_anchor(root, &chain.proof).unwrap();
+    }
+    save(&bob_key, &bob);
+
+    let (ok, proof, err) = glass(&dir, &alice_key, &["coin-proof", &code]).await;
+    assert!(ok, "{err}");
+    let (ok, _, err) = glass(
+        &dir,
+        &bob_key,
+        &["--vrpc", &url, "--validator", &validator, "receive", &proof],
+    )
+    .await;
+    assert!(!ok);
+    assert!(
+        err.contains("does not have both roots in its history"),
+        "{err}"
+    );
+    assert_eq!(load(&bob_key).balance(), Value(0));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A bare coin code credits nothing: it carries no time and no proof, and
+/// only the sender's account can produce the proof. The receiver is told to
+/// ask for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bare_coin_code_is_refused() {
+    let (vrpc, url, validator) = spawn_vrpc().await;
+    let dir = scratch("bare-code");
+    let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
+    let mut rng: rand::rngs::StdRng = rand::make_rng();
+    let (mut alice, bob) = (Wallet::generate(&mut rng), Wallet::generate(&mut rng));
+    alice.mint(Value(10)).unwrap();
+    let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
+    {
+        let mut v = vrpc.lock().await;
+        v.ingest_block(1, [bundle(vec![tx.sigil])]);
+        let publication = v.inclusion(tx.sigil.nullifier()).unwrap();
+        let chain = v
+            .root_consistency_between(&alice.ledger_state(), &publication.signed_root.root)
+            .unwrap();
+        alice
+            .ratchet(&publication, &v.validator_pubkey(), &chain.proof)
+            .unwrap();
+    }
+    save(&alice_key, &alice);
+    save(&bob_key, &bob);
+
+    let code = CoinCode::new(&coin).to_string();
+    let (ok, _, err) = glass(
+        &dir,
+        &bob_key,
+        &["--vrpc", &url, "--validator", &validator, "receive", &code],
+    )
+    .await;
+    assert!(!ok);
+    assert!(err.contains("not a coin proof"), "{err}");
+    assert_eq!(load(&bob_key).balance(), Value(0));
+
+    // The proof it names, on the other hand, is credited.
+    let (ok, proof, err) = glass(&dir, &alice_key, &["coin-proof", &code]).await;
+    assert!(ok, "{err}");
+    let (ok, out, err) = glass(
+        &dir,
+        &bob_key,
+        &["--vrpc", &url, "--validator", &validator, "receive", &proof],
+    )
+    .await;
+    assert!(ok, "{err}");
+    assert!(out.contains("received 3; balance is now 3"), "{out}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
