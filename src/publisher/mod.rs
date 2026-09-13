@@ -79,6 +79,13 @@ pub struct PublisherConfig {
 pub enum SubmitError {
     /// The sigil's signature is invalid.
     InvalidSignature,
+    /// The sigil's anchor is a root this publisher's ledger has never had:
+    /// most likely a root newer than its scan, which it cannot judge yet.
+    /// The client should resend once the publisher has caught up.
+    UnknownAnchor,
+    /// The sigil's anchor is an older root than the last `A` of this
+    /// publisher's ledger, so no block will accept it.
+    StaleAnchor,
     /// The nullifier was already spent within the uniqueness window.
     Spent,
     /// The nullifier is already waiting in the queue.
@@ -194,9 +201,22 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             return Err(SubmitError::InvalidSignature);
         }
         let nullifier = sigil.nullifier();
-        if self.validator.lock().unwrap().window().is_spent(&nullifier) {
+        let validator = self.validator.lock().unwrap();
+        // A root this ledger has never had cannot be judged: the block that
+        // produced it may simply not have been scanned here yet.
+        if validator.history_leaf_count_of(&sigil.anchor).is_none() {
+            return Err(SubmitError::UnknownAnchor);
+        }
+        // Refused up front rather than at ingest: a stale-anchored sigil
+        // would occupy a DA slot only to be dropped by every node, and its
+        // wallet would wait on a publication that never comes.
+        if !validator.anchor_is_fresh(&sigil.anchor) {
+            return Err(SubmitError::StaleAnchor);
+        }
+        if validator.window().is_spent(&nullifier) {
             return Err(SubmitError::Spent);
         }
+        drop(validator);
         if self.queue.iter().any(|t| t.nullifier() == nullifier) {
             return Err(SubmitError::AlreadyQueued);
         }
@@ -234,6 +254,12 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// release it, publish, and on failure return the bundle via
     /// [`Publisher::requeue`].
     pub fn next_bundle(&mut self) -> Option<Bundle> {
+        // A sigil whose anchor went stale while it waited would be dropped
+        // by every node at ingest; publishing it would only spend a DA slot.
+        let ledger = self.validator.lock().unwrap();
+        self.queue
+            .retain(|sigil| ledger.anchor_is_fresh(&sigil.anchor));
+        drop(ledger);
         if self.queue.is_empty() {
             return None;
         }
@@ -348,6 +374,59 @@ mod tests {
             },
             crate::testing::test_publisher(),
         )
+    }
+
+    /// A root the publisher's ledger has never had is neither fresh nor
+    /// stale: the publisher may be behind the block that produced it, so the
+    /// answer is to resend later, not to re-sign.
+    #[test]
+    fn submit_defers_an_anchor_it_has_not_seen() {
+        let mut publisher = publisher(8);
+        let unseen = crate::testing::sigil_anchored(9, crate::ledger::StateRoot([7u8; 32]));
+        assert_eq!(publisher.submit(unseen), Err(SubmitError::UnknownAnchor));
+        // A root the ledger has had is judged on freshness instead: the
+        // genesis root is fresh on a new ledger.
+        assert_eq!(publisher.submit(sigil(9)), Ok(()));
+    }
+
+    /// A sigil whose anchor has aged past `A` roots is refused at submit,
+    /// the same rule ingest would apply to it; one that aged while queued
+    /// is dropped rather than published.
+    #[test]
+    fn submit_rejects_a_stale_anchor() {
+        use crate::parameters::A;
+        let mut publisher = publisher(8);
+        // Queued while fresh, at the genesis root.
+        assert_eq!(publisher.submit(sigil(8)), Ok(()));
+        let mut anchor = crate::ledger::StateRoot::genesis().digest();
+        for i in 1..=u128::from(A) {
+            let mut bytes = [0u8; 32];
+            bytes[..16].copy_from_slice(&i.to_le_bytes());
+            let filler = crate::resource::id::IDSeed(bytes)
+                .genesis_privkey(&crate::hash::ZERO_DIGEST)
+                .sign_account_state(
+                    &crate::claim::sigil::AccountStateCommitment::dummy(i),
+                    anchor,
+                );
+            publisher
+                .commit_block(i as u32, [i as u8; 32], [crate::testing::bundle(&[filler])])
+                .unwrap();
+            anchor = publisher.validator().lock().unwrap().root().digest();
+        }
+        // Anchored at the genesis root, now `A` roots back.
+        assert_eq!(publisher.submit(sigil(7)), Err(SubmitError::StaleAnchor));
+        // The one queued earlier aged the same way, and is not bundled.
+        assert!(publisher.next_bundle().is_none());
+        // Anchored at the tip, accepted.
+        let mut bytes = [0u8; 32];
+        bytes[..16].copy_from_slice(&7u128.to_le_bytes());
+        let fresh = crate::resource::id::IDSeed(bytes)
+            .genesis_privkey(&crate::hash::ZERO_DIGEST)
+            .sign_account_state(
+                &crate::claim::sigil::AccountStateCommitment::dummy(7),
+                anchor,
+            );
+        assert_eq!(publisher.submit(fresh), Ok(()));
     }
 
     #[test]
@@ -565,7 +644,7 @@ mod tests {
             assert_ne!(root.digest(), crate::hash::ZERO_DIGEST);
             let non_inclusion_root = window.smt().get_root();
             for sigil in &sigils {
-                let key = key_of(&sigil.nullifier());
+                let key = key_of(&sigil.nullifier().0);
                 let proof = window.smt().get_non_inclusion_proof(&key);
                 assert!(
                     !SmtAccumulator::verify_non_inclusion(&non_inclusion_root, &key, &proof),
@@ -576,7 +655,7 @@ mod tests {
             // A nullifier we never published still proves non-inclusion
             // against the same on-chain-derived root.
             let unseen = sigil(base + 999).nullifier();
-            let key = key_of(&unseen);
+            let key = key_of(&unseen.0);
             let proof = window.smt().get_non_inclusion_proof(&key);
             assert!(
                 SmtAccumulator::verify_non_inclusion(&non_inclusion_root, &key, &proof),

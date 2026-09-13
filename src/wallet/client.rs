@@ -38,6 +38,21 @@ impl ClientError {
     pub fn is_already_submitted(&self) -> bool {
         matches!(self, ClientError::Rejected { status: 409, .. })
     }
+
+    /// Whether the publisher rejected the transaction with
+    /// `422 Unprocessable Entity` — its anchor is older than the ledger's
+    /// last `A` roots, so no block will ever accept it. The wallet must
+    /// re-sign against a fresh root.
+    pub fn is_stale_anchor(&self) -> bool {
+        matches!(self, ClientError::Rejected { status: 422, .. })
+    }
+
+    /// Whether the publisher answered `503 Service Unavailable` — its ledger
+    /// has never had the sigil's anchor, most likely because it has not
+    /// scanned that block yet. The sigil is fine; resend it later.
+    pub fn is_unknown_anchor(&self) -> bool {
+        matches!(self, ClientError::Rejected { status: 503, .. })
+    }
 }
 
 impl std::fmt::Display for ClientError {
