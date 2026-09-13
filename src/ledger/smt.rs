@@ -87,10 +87,12 @@ impl SmtAccumulator {
         Self::default()
     }
 
-    /// Store `value` under `key` directly, for a set keyed by something other
-    /// than the hash of what it holds — an account's received coins, keyed
-    /// by identifier and holding the coin's leaf. `value` must not be the
-    /// all-zero digest, which marks an absent key.
+    /// Store `value` under `key`: the primitive every insertion goes
+    /// through. [`Accumulator::append`] stores an item under the hash of
+    /// itself, so a verifier derives both from the item alone; a set keyed
+    /// by one field of what it holds — an account's received coins, keyed
+    /// by identifier and holding the whole coin's leaf — supplies both.
+    /// `value` must not be the all-zero digest, which marks an absent key.
     pub fn insert(&mut self, key: &Digest, value: &Digest) {
         assert_ne!(
             *value, [0u8; 32],
@@ -275,13 +277,7 @@ impl Accumulator for SmtAccumulator {
     type Root = Digest;
 
     fn append(&mut self, item: Digest) {
-        assert_ne!(
-            item, [0u8; 32],
-            "the all-zero item is reserved for absent leaves"
-        );
-        self.tree
-            .update(to_h256(&key_of(&item)), to_h256(&item))
-            .expect("in-memory store");
+        self.insert(&key_of(&item), &item);
     }
 
     fn batch_append<I: IntoIterator<Item = Digest>>(&mut self, items: I) {

@@ -95,7 +95,11 @@ amount and `anchor` (`Coin::to_bytes` / `Coin::leaf`, protocol format) — and
 `cm(σ)` binds their three roots (`AccountState::{received_root, sent_root,
 finalised_root}`), so the sigil signs a state's coins' terms onto DA through
 them. `received_coins` (the spec's `incomingCoinAccumulator`) is a sparse
-Merkle tree keyed by `key_of(identifier)`; `sent_coins` (`outgoingCoins`) and
+Merkle tree keyed by `key_of(identifier)` and holding each coin's whole leaf
+(`SmtAccumulator::insert`, the primitive the window SMT's `append` also
+goes through), so the root binds every received coin's terms and time —
+what a fork rollback needs to find the credits that sat in the rolled-back
+history; `sent_coins` (`outgoingCoins`) and
 `finalised_sent_coins` (`finalisedOutgoingCoins`) are complete binary Merkle
 trees (`src/merkle.rs`, the same tree as the per-block sigil tree) over the
 leaves in order. The state still carries the plaintext lists as the witnesses
@@ -562,7 +566,8 @@ tracked together:
   **Built**: the three coin sets are accumulators whose roots `commit()`
   binds (see "What a client posts"), the sender's validity proof carries the
   `finalisedOutgoingCoins` root as a public input beside the anchor
-  (`AccountValidityProof::finalised_root`, held equal to the state's by
+  (`AccountValidityProof::finalised_root`, a `CoinAccumulatorRoot`, held
+  equal to the state's by
   `Account::verify`), and a coin proof opens the coin's leaf against it
   (`CoinProof::opening`, a `merkle::MerkleProof`). The incoming-coin relation
   proves the coin unreceived by SMT non-inclusion. What remains interim: the

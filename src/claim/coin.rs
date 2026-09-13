@@ -68,6 +68,25 @@ pub struct Coin {
     pub anchor: StateRoot,
 }
 
+/// The root of one of an account's coin accumulators (see
+/// [`AccountState`](crate::account::AccountState)): what `cm(σ)` binds for
+/// each of the three coin sets, and, for `finalisedOutgoingCoins`, the
+/// public input a coin proof opens a leaf against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CoinAccumulatorRoot(pub Digest);
+
+impl CoinAccumulatorRoot {
+    /// The root of an empty accumulator: the all-zero digest, for the binary
+    /// tree and the sparse Merkle tree alike.
+    pub fn empty() -> Self {
+        Self(crate::hash::ZERO_DIGEST)
+    }
+
+    pub fn digest(&self) -> Digest {
+        self.0
+    }
+}
+
 impl Coin {
     pub fn recipient(&self) -> Address {
         self.recipient

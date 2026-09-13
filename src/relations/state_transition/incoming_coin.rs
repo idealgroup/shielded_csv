@@ -115,7 +115,7 @@ pub fn update_incoming_coin_accumulator(
     );
     assert!(
         SmtAccumulator::verify_compiled_non_inclusion(
-            &state.state.received_root(),
+            &state.state.received_root().digest(),
             &key_of(&coin.identifier),
             &absence,
         ),
@@ -197,7 +197,7 @@ mod tests {
                 relation: RelationProof::Ratchet(RatchetProof),
                 anchor,
                 // The sender's only finalised coin: a one-leaf tree.
-                finalised_root: coin.leaf(),
+                finalised_root: crate::claim::coin::CoinAccumulatorRoot(coin.leaf()),
             },
         }
     }

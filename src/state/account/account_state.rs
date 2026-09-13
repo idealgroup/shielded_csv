@@ -13,7 +13,7 @@
 use secp256k1::SecretKey;
 use serde::{Deserialize, Serialize};
 
-use crate::claim::coin::{Coin, CoinId, coin_identifier};
+use crate::claim::coin::{Coin, CoinAccumulatorRoot, CoinId, coin_identifier};
 use crate::claim::sigil::AccountStateCommitment;
 use crate::hash::{Digest, hash_bytes};
 use crate::ledger::StateRoot;
@@ -155,10 +155,12 @@ pub struct AccountState {
     pub anchor: StateRoot,
     /// The coins this account has received — the spec's
     /// `incomingCoinAccumulator`. Committed as the root of a sparse Merkle
-    /// tree keyed by coin identifier and holding each coin's leaf
+    /// tree keyed by coin identifier and holding each coin's whole leaf
     /// ([`Self::received_root`]), so a repeated identifier is refused by
     /// non-inclusion whatever payee or time it is presented with, and every
-    /// field of every coin is still bound.
+    /// received coin's terms and time stay bound: a fork rollback has to
+    /// find which credits sat in the rolled-back history, and it is the
+    /// coin's time that says so.
     pub received_coins: Vec<Coin>,
     /// The unfinalised coins this account has sent — the spec's
     /// `outgoingCoins`. Committed as the root of the binary Merkle tree over
@@ -174,9 +176,9 @@ pub struct AccountState {
 }
 
 /// The root of the binary Merkle tree over `coins`' leaves, in order.
-fn coin_tree_root(coins: &[Coin]) -> Digest {
+fn coin_tree_root(coins: &[Coin]) -> CoinAccumulatorRoot {
     let leaves: Vec<Digest> = coins.iter().map(Coin::leaf).collect();
-    crate::merkle::root(&leaves)
+    CoinAccumulatorRoot(crate::merkle::root(&leaves))
 }
 
 impl AccountState {
@@ -220,10 +222,10 @@ impl AccountState {
 
     /// The root of the received-coins accumulator: a sparse Merkle tree with
     /// each coin's leaf ([`Coin::leaf`]) stored under
-    /// [`key_of`]`(identifier)`. The all-zero digest when no coin has been
+    /// [`key_of`]`(identifier)`. The empty root when no coin has been
     /// received.
-    pub fn received_root(&self) -> Digest {
-        self.received_smt().get_root()
+    pub fn received_root(&self) -> CoinAccumulatorRoot {
+        CoinAccumulatorRoot(self.received_smt().get_root())
     }
 
     /// The received-coins accumulator, rebuilt from the list.
@@ -257,15 +259,15 @@ impl AccountState {
     }
 
     /// The root of the binary Merkle tree over the unfinalised sent coins'
-    /// leaves, in sending order. The all-zero digest when none is pending.
-    pub fn sent_root(&self) -> Digest {
+    /// leaves, in sending order. The empty root when none is pending.
+    pub fn sent_root(&self) -> CoinAccumulatorRoot {
         coin_tree_root(&self.sent_coins)
     }
 
     /// The root of the binary Merkle tree over the finalised sent coins'
     /// leaves, in finalisation order — what a coin proof opens a leaf
-    /// against. The all-zero digest when nothing has been finalised.
-    pub fn finalised_root(&self) -> Digest {
+    /// against. The empty root when nothing has been finalised.
+    pub fn finalised_root(&self) -> CoinAccumulatorRoot {
         coin_tree_root(&self.finalised_sent_coins)
     }
 
@@ -308,9 +310,9 @@ impl AccountState {
         }
         preimage.extend_from_slice(&self.ledger_state.digest());
         preimage.extend_from_slice(&self.anchor.digest());
-        preimage.extend_from_slice(&self.received_root());
-        preimage.extend_from_slice(&self.sent_root());
-        preimage.extend_from_slice(&self.finalised_root());
+        preimage.extend_from_slice(&self.received_root().digest());
+        preimage.extend_from_slice(&self.sent_root().digest());
+        preimage.extend_from_slice(&self.finalised_root().digest());
         preimage.extend_from_slice(&blind.to_le_bytes());
         AccountStateCommitment(hash_bytes(&preimage))
     }
@@ -430,28 +432,32 @@ mod tests {
     }
 
     /// Empty accumulators root to the all-zero digest, and each root is the
-    /// tree over its own list's leaves.
+    /// accumulator over its own list.
     #[test]
     fn coin_roots_are_the_accumulators_over_the_lists() {
         let mut s = state();
-        assert_eq!(s.received_root(), ZERO_DIGEST);
-        assert_eq!(s.sent_root(), ZERO_DIGEST);
-        assert_eq!(s.finalised_root(), ZERO_DIGEST);
+        assert_eq!(s.received_root(), CoinAccumulatorRoot::empty());
+        assert_eq!(s.sent_root(), CoinAccumulatorRoot::empty());
+        assert_eq!(s.finalised_root(), CoinAccumulatorRoot::empty());
+        assert_eq!(CoinAccumulatorRoot::empty().digest(), ZERO_DIGEST);
 
         let sent = [coin(1, StateRoot::empty()), coin(2, StateRoot::empty())];
         s.sent_coins.extend(sent);
         let leaves: Vec<Digest> = sent.iter().map(Coin::leaf).collect();
-        assert_eq!(s.sent_root(), crate::merkle::root(&leaves));
+        assert_eq!(s.sent_root().digest(), crate::merkle::root(&leaves));
         // A one-leaf tree roots to its leaf.
         s.finalised_sent_coins.push(coin(3, StateRoot::genesis()));
-        assert_eq!(s.finalised_root(), coin(3, StateRoot::genesis()).leaf());
+        assert_eq!(
+            s.finalised_root().digest(),
+            coin(3, StateRoot::genesis()).leaf()
+        );
 
         // The received set is keyed by identifier and holds the leaf.
         s.received_coins.push(coin(4, StateRoot::genesis()));
         let mut smt = SmtAccumulator::new();
         smt.insert(&key_of(&[4u8; 32]), &coin(4, StateRoot::genesis()).leaf());
-        assert_eq!(s.received_root(), smt.get_root());
-        assert_ne!(s.received_root(), ZERO_DIGEST);
+        assert_eq!(s.received_root().digest(), smt.get_root());
+        assert_ne!(s.received_root(), CoinAccumulatorRoot::empty());
     }
 
     /// The absence witness proves an unreceived identifier absent under the
@@ -462,7 +468,7 @@ mod tests {
         let mut s = state();
         let absent_at_empty = s.received_absence(&[4u8; 32]).expect("nothing received");
         assert!(SmtAccumulator::verify_compiled_non_inclusion(
-            &s.received_root(),
+            &s.received_root().digest(),
             &key_of(&[4u8; 32]),
             &absent_at_empty
         ));
@@ -471,21 +477,21 @@ mod tests {
         assert_eq!(s.received_absence(&[4u8; 32]), None);
         // The old witness no longer verifies under the root that holds it.
         assert!(!SmtAccumulator::verify_compiled_non_inclusion(
-            &s.received_root(),
+            &s.received_root().digest(),
             &key_of(&[4u8; 32]),
             &absent_at_empty
         ));
         // Another identifier is still provably absent, whatever its terms.
         let other = s.received_absence(&[5u8; 32]).expect("not received");
         assert!(SmtAccumulator::verify_compiled_non_inclusion(
-            &s.received_root(),
+            &s.received_root().digest(),
             &key_of(&[5u8; 32]),
             &other
         ));
     }
 
-    /// The commitment binds every coin field through the roots: changing a
-    /// coin's time, amount, position or list moves it.
+    /// The commitment binds every coin's fields through the roots: changing
+    /// a coin's time, amount, identifier, position or list moves it.
     #[test]
     fn the_commitment_binds_the_coins_through_their_roots() {
         let mut s = state();
@@ -501,8 +507,20 @@ mod tests {
         assert_ne!(timed.commit(7), base);
 
         let mut amount = s.clone();
-        amount.received_coins[0].amount = Value(40);
+        amount.sent_coins[0].amount = Value(40);
         assert_ne!(amount.commit(7), base);
+
+        let mut received = s.clone();
+        received.received_coins[0].identifier = [40u8; 32];
+        assert_ne!(received.commit(7), base);
+        // A received coin's terms and time are bound too: a fork rollback
+        // reads them back out of the state.
+        let mut received_terms = s.clone();
+        received_terms.received_coins[0].amount = Value(40);
+        assert_ne!(received_terms.commit(7), base);
+        let mut received_time = s.clone();
+        received_time.received_coins[0].anchor = StateRoot([6u8; 32]);
+        assert_ne!(received_time.commit(7), base);
 
         let mut swapped = s.clone();
         swapped.sent_coins.swap(0, 1);

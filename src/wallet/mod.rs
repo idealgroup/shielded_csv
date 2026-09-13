@@ -112,9 +112,9 @@
 //! account's validity proof at its current anchor, and the consistency proof
 //! chaining the coin's time to that anchor ([`Wallet::coin_chain`] says what
 //! to fetch). Receiving one ([`Wallet::receive_proof`]) checks the proof and
-//! places the coin's time in this wallet's own history. The account's coin
-//! lists hold coins in the clear, and a coin is one payment by its
-//! identifier, so it is credited once whatever time it is handed over with.
+//! places the coin's time in this wallet's own history. A coin is one
+//! payment by its identifier, which the account's received-coins accumulator
+//! records, so it is credited once whatever time it is handed over with.
 
 use rand::{RngExt, rngs::StdRng};
 use secp256k1::{SecretKey, XOnlyPublicKey};
@@ -1435,7 +1435,7 @@ mod tests {
                     crate::relations::state_transition::ratchet::RatchetProof,
                 ),
                 anchor: root1,
-                finalised_root: incoming.leaf(),
+                finalised_root: crate::claim::coin::CoinAccumulatorRoot(incoming.leaf()),
             },
         };
         w.receive(&incoming).unwrap();

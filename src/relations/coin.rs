@@ -89,7 +89,7 @@ impl CoinProof {
         self.coin.is_finalised()
             && self.account.verify()
             && crate::merkle::verify(
-                &self.account.finalised_root,
+                &self.account.finalised_root.digest(),
                 &self.coin.leaf(),
                 &self.opening,
             )
@@ -106,6 +106,7 @@ mod tests {
     use super::*;
     use crate::claim::sigil::Nullifier;
     use crate::{
+        claim::coin::CoinAccumulatorRoot,
         relations::state_transition::{RelationProof, ratchet::RatchetProof},
         resource::{id::Address, value::Value},
         testing::{bundle, sigil, validator_key},
@@ -127,7 +128,7 @@ mod tests {
             account: AccountValidityProof {
                 relation: RelationProof::Ratchet(RatchetProof),
                 anchor,
-                finalised_root: coin.leaf(),
+                finalised_root: CoinAccumulatorRoot(coin.leaf()),
             },
         }
     }
@@ -147,7 +148,7 @@ mod tests {
         let mut proof = proof_anchored_at(anchor);
         // A two-leaf tree with the coin second.
         let leaves = [other.leaf(), proof.coin.leaf()];
-        proof.account.finalised_root = crate::merkle::root(&leaves);
+        proof.account.finalised_root = CoinAccumulatorRoot(crate::merkle::root(&leaves));
         assert!(!proof.verify(), "the one-leaf opening is stale");
         proof.opening = crate::merkle::prove(&leaves, 1).expect("in range");
         assert!(proof.verify());
@@ -162,7 +163,7 @@ mod tests {
         repriced.coin.amount = Value(70);
         assert!(!repriced.verify());
         let mut elsewhere = proof.clone();
-        elsewhere.account.finalised_root = [8u8; 32];
+        elsewhere.account.finalised_root = CoinAccumulatorRoot([8u8; 32]);
         assert!(!elsewhere.verify());
     }
 

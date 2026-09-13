@@ -118,11 +118,14 @@ mod tests {
         let (id, state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
         let account = genesis(id, state);
         assert_eq!(account.proof.anchor, account.state.anchor);
-        assert_eq!(account.proof.finalised_root, crate::hash::ZERO_DIGEST);
+        assert_eq!(
+            account.proof.finalised_root,
+            crate::claim::coin::CoinAccumulatorRoot::empty()
+        );
         assert!(account.verify());
 
         let mut restated = account.clone();
-        restated.proof.finalised_root = [7u8; 32];
+        restated.proof.finalised_root = crate::claim::coin::CoinAccumulatorRoot([7u8; 32]);
         assert!(!restated.verify());
         let mut moved = account;
         moved.proof.anchor = StateRoot([7u8; 32]);

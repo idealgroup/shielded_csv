@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     account::AccountState,
-    claim::{coin::Coin, sigil::Sigil},
-    hash::Digest,
+    claim::{
+        coin::{Coin, CoinAccumulatorRoot},
+        sigil::Sigil,
+    },
     ledger::{SignedRoot, StateRoot, mmr::MmrAccumulator, mmr::MmrConsistencyProof},
     relations::exclusion::ExclusionEvidence,
     vrpc::InclusionResponse,
@@ -73,7 +75,7 @@ pub struct AccountValidityProof {
     /// The attested state's finalised-sent-coins root: what a coin proof
     /// opens the coin's leaf against. The all-zero digest until the account
     /// has finalised a coin.
-    pub finalised_root: Digest,
+    pub finalised_root: CoinAccumulatorRoot,
 }
 
 impl AccountValidityProof {
