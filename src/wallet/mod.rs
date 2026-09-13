@@ -2,9 +2,10 @@
 //!
 //! The wallet is the user-facing side of the protocol — the counterpart to the
 //! [`Publisher`](crate::publisher::Publisher). It owns a BIP32 master seed and
-//! a real account state (balance + coins): `send` debits that balance, produces
-//! a [`Coin`] for the recipient, signs the account-state transition as a
-//! [`Transaction`], and POSTs it.
+//! a real account state (balance + coins): `send` debits that balance and
+//! produces a [`Coin`] for the recipient; `finalise` signs the account-state
+//! transition as a [`Transaction`] for the publisher; `ratchet` takes it up
+//! once published.
 //!
 //! # Account ID, addresses, and keys
 //!
@@ -28,12 +29,12 @@
 //! every node shape signs (see [`Wallet::generate_at`]). Because it is a
 //! creation *lower bound* rather than a freshness requirement, `generate`
 //! never needs connectivity: it takes the best root the device knows
-//! ([`Wallet::generate_at`]) or falls back to the empty one
-//! ([`Wallet::generate`]). A stale or empty root is sound — it only lengthens
-//! the genesis lifetime-uniqueness range, and the empty root degenerates to the
-//! full-history range that is the defined fallback. Addresses are therefore
-//! issuable fully offline in every case, and [`Wallet::next_nullifier`] is stable
-//! from birth: later anchoring never moves it.
+//! ([`Wallet::generate_at`]) or falls back to the ledger's genesis root
+//! ([`Wallet::generate`]), a protocol constant. A stale root is sound — it
+//! only lengthens the genesis lifetime-uniqueness range, and the genesis root
+//! gives the full-history range. Addresses are therefore issuable fully
+//! offline in every case, and [`Wallet::next_nullifier`] is stable from
+//! birth: later anchoring never moves it.
 //!
 //! Keys after genesis keep the demo's BIP32 rotation (child `index + 1`);
 //! sending bumps the index. Addresses never change with it. The whole
@@ -51,26 +52,69 @@
 //! because `k` was fixed before `e = h(P, R, cm(σ))` could be known. Every
 //! later transition carries its key forward as a point (`pubkey` = the
 //! previous state's `nullifier`), needs no scalar-to-point tie, and constrains
-//! no nonce, so [`Wallet::send`] signs those with BIP340's own message-derived
+//! no nonce, so [`Wallet::finalise`] signs those with BIP340's own message-derived
 //! nonce, which cannot repeat across two different states.
 //!
-//! That leaves one nonce that must not be reused, and [`Wallet::send`] draws
-//! it **fresh per attempt**. It can, because the genesis state is never
-//! published: nothing outside the wallet has pinned `cm(σ0)`, so a retry after
-//! a failed submit is free to commit a different `k`, and two attempts sign
-//! different messages under different nonces instead of leaking the key
-//! through a shared one. The `k` that signed is kept on the wallet as
-//! `genesis_nonce` — the sole piece of key material the seed cannot reproduce,
-//! and the witness the Initialise proof opens.
+//! That leaves one nonce that must not be reused, and it is drawn **once, at
+//! [`Wallet::generate`]**: the genesis state carries it from birth, which is
+//! what the relations require — an account can receive coins before it ever
+//! spends, so the state cannot wait until signing time to commit one.
+//! [`Wallet::finalise`] signs with whatever nonce the state it finalises commits
+//! to. It is kept on the wallet as `genesis_nonce`, the sole piece of key
+//! material the seed cannot reproduce, and the witness the Initialise proof
+//! opens.
+//!
+//! Because that `k` is fixed for the life of the genesis state, two
+//! *different* first payments signed under it would share a nonce across two
+//! messages and leak the key. The wallet therefore never signs a second
+//! message under it: [`Wallet::finalise`] stores the sigil it signed, every
+//! transition is refused until that sigil is ratcheted on, and a retry after
+//! a failed submission resends the stored sigil
+//! ([`Wallet::pending_transaction`]) rather than signing again. The one way
+//! out of a pending sigil is proving it dead — its anchor older than the
+//! protocol's `A` roots, so no block will ever accept it, and its nullifier
+//! unpublished since — after which
+//! [`Wallet::abandon_dead_finalisation`] drops it and, at genesis, draws a
+//! fresh `k`: the dead sigil's commitment was accepted nowhere, so the state
+//! is free to commit another.
 //!
 //! Every state after the genesis one commits **no** nonce at all
 //! ([`AccountState::nullifier_nonce`] is `None`), since none is constrained.
 //!
 //! # Lifetime-uniqueness anchor
 //!
-//! [`Wallet::key_anchor`] is the [`HistoryPoint`] at which the current ephemeral
-//! key came into existence — the start of the range a lifetime non-inclusion
-//! proof must cover ([`Wallet::verify_lifetime_uniqueness`]).
+//! The account's anchor ([`AccountState::anchor`]) is the root the ledger had
+//! right after the block the current ephemeral key became spendable in, and
+//! the start of the range a lifetime non-inclusion proof must cover
+//! ([`Wallet::verify_lifetime_uniqueness`]). The range locates it by proof —
+//! its newest block, opened under the root — so the wallet keeps no history
+//! point for it, only the root itself.
+//!
+//! # Sending, finalising, and ratcheting
+//!
+//! The wallet follows the spec's transitions one at a time. [`Wallet::send`]
+//! is *update outgoing coin accumulator*: it debits the balance and adds a
+//! coin to `sentCoins`, signing nothing. Any number of sends accumulate on
+//! the current state. [`Wallet::finalise`] then signs the one sigil that
+//! publishes that state — every pending coin included — and records the
+//! state it signed. [`Wallet::ratchet`] (the CLI's
+//! `ratchet`) takes up its publication: the account moves to the root the
+//! publication proof verifies under, the coins take that root as their
+//! time, and the key schedule rotates. Until then, every transition on the
+//! state — `send`, `finalise`, receiving a coin, advancing the ledger state —
+//! is refused ([`WalletError::PublicationPending`]): the pending sigil
+//! commits to a fixed state, and the next state's anchor is the root it
+//! lands in, so nothing can be built on top of it before it is ratcheted on. Ratcheting records the key the sigil exposed ([`Wallet::ratcheted`]),
+//! so no publication is ratcheted on twice
+//! ([`WalletError::AlreadyRatcheted`]); a coin's time is on the coin itself.
+//!
+//! A coin proof ([`Wallet::coin_proof`]) is the finalised coin, the
+//! account's validity proof at its current anchor, and the consistency proof
+//! chaining the coin's time to that anchor ([`Wallet::coin_chain`] says what
+//! to fetch). Receiving one ([`Wallet::receive_proof`]) checks the proof and
+//! places the coin's time in this wallet's own history. The account's coin
+//! lists hold coins in the clear, and a coin is one payment by its
+//! identifier, so it is credited once whatever time it is handed over with.
 
 use rand::{RngExt, rngs::StdRng};
 use secp256k1::{SecretKey, XOnlyPublicKey};
@@ -78,10 +122,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::account::{AccountState, BalanceError};
 use crate::claim::coin::Coin;
-use crate::claim::sigil::AccountStateCommitment;
-use crate::hash::{Digest, ZERO_DIGEST};
+use crate::claim::sigil::{AccountStateCommitment, Nullifier, Sigil};
+use crate::hash::Digest;
+use crate::ledger::StateRoot;
 use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
-use crate::ledger::{HistoryPoint, StateRoot};
 use crate::resource::id::{Address, IDSeed, PrivateKey};
 use crate::resource::value::Value;
 use crate::state::account::schnorr_sig::random_nonce;
@@ -103,25 +147,31 @@ pub struct Wallet {
     state_blind: u128,
     /// The ledger accumulator the account's ID is bound to — the `com(ledger)`
     /// half of the spec's `id`: the [`StateRoot`] digest at creation (the
-    /// empty ledger's [`ZERO_DIGEST`] for a cold wallet). Fixed at `generate`,
-    /// never changed: both the identity and the genesis key derive from it.
+    /// genesis root when no root is supplied). Fixed at
+    /// generation, never changed: both the identity and the genesis key
+    /// derive from it.
     id_accumulator: Digest,
-    /// The point of the anchored `ledger_state` — the leaf count its root
-    /// commits to. A new root is only trusted if it proves an append-only
-    /// extension from here.
-    anchor: HistoryPoint,
-    /// The point in ledger history at which the *current* ephemeral key came
-    /// into existence — the start of its lifetime-uniqueness range. See
-    /// [`Wallet::key_anchor`].
-    key_anchor: HistoryPoint,
+    /// The keys this account has ratcheted on, oldest first: the nullifier
+    /// each published sigil exposed. Each sigil ratchets the account once
+    /// ([`Self::ratchet`] refuses a key already here), and the count is the
+    /// number of ratchets — which the rotation index equals.
+    ratcheted: Vec<Nullifier>,
     /// How many diversified addresses have been issued; blind indices
     /// `0..addresses_issued` are this account's.
     addresses_issued: u32,
-    /// The nonce the genesis transition actually signed with, once it has
-    /// signed. See [`Self::send`]: that one nonce is drawn fresh rather than
-    /// derived, so it is the only key material the seed cannot reproduce, and
-    /// the Initialise proof opens it.
+    /// The nonce the genesis transition signs with, drawn at generation and
+    /// kept: it is the only key material the seed cannot reproduce, and the
+    /// witness the Initialise proof opens. [`Self::rotate_keys`] puts it back
+    /// into the state at index 0, so a reload rebuilds the same commitment.
     genesis_nonce: Option<SecretKey>,
+    /// The sigil [`Self::finalise`] signed over `state`, until
+    /// [`Self::ratchet`] takes its publication up. Every transition on the
+    /// account is refused meanwhile ([`WalletError::PublicationPending`]),
+    /// so `state` stays the Σ it commits to. It is kept so a failed
+    /// submission is retried with exactly the message already signed, never
+    /// a second one under the same nonce, and so the ratchet can match the
+    /// publication against it.
+    pending: Option<Sigil>,
     state: AccountState,
 }
 
@@ -143,13 +193,11 @@ struct Persisted {
     state_blind: u128,
     /// The committed account state: balance, coin lists, and ledger anchors.
     state: AccountState,
-    /// The point of the anchored ledger root.
-    anchor: HistoryPoint,
+    /// The nullifiers the account has ratcheted on, oldest first.
+    ratcheted: Vec<Nullifier>,
     /// The ledger accumulator the account's ID is bound to. *Is* the account's
     /// identity, with the seed: losing it would derive a different account.
     id_accumulator: Digest,
-    /// The history point at which the current ephemeral key was created.
-    key_anchor: HistoryPoint,
     /// How many diversified addresses have been issued. The only address state
     /// worth persisting — the blinds themselves re-derive from the seed, so a
     /// seed-plus-counter recovery restores every address.
@@ -157,24 +205,27 @@ struct Persisted {
     /// The nonce the genesis transition signed with — the one value here that
     /// no derivation reproduces.
     genesis_nonce: Option<SecretKey>,
+    /// The finalisation awaiting its ratchet (see [`Wallet`]).
+    #[serde(default)]
+    pending: Option<Sigil>,
 }
 
 impl Wallet {
-    /// A **cold** wallet: fresh seed, zero balance, ID bound to the *empty*
-    /// ledger accumulator. Fully offline and always available.
+    /// A **cold** wallet: fresh seed, zero balance, ID bound to the ledger's
+    /// genesis root ([`StateRoot::genesis`]), a protocol constant. Fully
+    /// offline and always available.
     ///
-    /// The empty root is the sound fallback (see the module docs): it costs only
-    /// a longer genesis lifetime-uniqueness range — `key_anchor` is
-    /// [`HistoryPoint::GENESIS`], so that range spans all history — and never
-    /// blocks address issuance.
-    /// Prefer [`Self::generate_at`] when a root is already known.
+    /// Binding the genesis root costs only a longer lifetime-uniqueness range
+    /// for the genesis key — one spanning all history — and never blocks
+    /// address issuance. Prefer [`Self::generate_at`] when a later root is
+    /// already known.
     pub fn generate(rng: &mut StdRng) -> Self {
-        Self::generate_at(rng, StateRoot::empty(), HistoryPoint::GENESIS)
+        Self::generate_at(rng, StateRoot::genesis())
     }
 
     /// A **warm** wallet: as [`Self::generate`], but with its ID bound to
-    /// `root`'s digest (at the [`HistoryPoint`] `at`) — the best accumulator
-    /// the device knows, cached from a prior sync or fetched now.
+    /// `root`'s digest — the best accumulator the device knows, cached from a
+    /// prior sync or fetched now.
     ///
     /// The ID binds the ledger accumulator (the history MMR root): it is
     /// append-only, so the bound root stays provable as an ancestor of any
@@ -185,27 +236,23 @@ impl Wallet {
     /// Genesis constraint (set `ledgerState` to the bound accumulator). The
     /// caller must therefore have verified `root` (e.g. checked the
     /// validator's signature): from here every newer root has to prove itself
-    /// an append-only successor via [`Self::try_advance_anchor`], with no
-    /// trust-on-first-use window left open.
+    /// an append-only successor via [`Self::try_advance_anchor`].
     ///
-    /// Any real root is sound; a stale one only lengthens the genesis range,
-    /// and the empty root degrades to the cold binding ([`ZERO_DIGEST`],
-    /// [`HistoryPoint::GENESIS`], unanchored). Nothing here needs
-    /// connectivity — the caller resolves where `root` came from.
-    pub fn generate_at(rng: &mut StdRng, root: StateRoot, at: HistoryPoint) -> Self {
-        // An empty accumulator carries no history to anchor in, so it degrades
-        // to the cold binding whatever point the caller named.
-        let (id_accumulator, ledger_state, anchor) = if root.digest() == ZERO_DIGEST {
-            (ZERO_DIGEST, StateRoot::empty(), HistoryPoint::GENESIS)
-        } else {
-            (root.digest(), root, at)
-        };
+    /// Any real root is sound; a stale one only lengthens the genesis range.
+    /// Nothing here needs connectivity — the caller resolves where `root`
+    /// came from.
+    pub fn generate_at(rng: &mut StdRng, root: StateRoot) -> Self {
+        let (id_accumulator, ledger_state) = (root.digest(), root);
         let seed: [u8; 32] = rng.random();
+        // Drawn once, here: the genesis state carries the nonce its first
+        // sigil will sign with from the moment the account exists.
+        let genesis_nonce = random_nonce(rng);
         Self::build(Persisted {
             seed,
             index: 0,
             state_blind: rng.random(),
             state: AccountState::genesis(
+                genesis_nonce,
                 IDSeed(seed).identity(&id_accumulator),
                 IDSeed(seed)
                     .ephemeral_privkey(&id_accumulator, 0)
@@ -215,24 +262,39 @@ impl Wallet {
                     .derive_pubkey(),
                 ledger_state,
             ),
-            anchor,
+            ratcheted: Vec::new(),
             id_accumulator,
-            key_anchor: anchor,
             addresses_issued: 1,
-            genesis_nonce: None,
+            genesis_nonce: Some(genesis_nonce),
+            pending: None,
         })
+        .expect("a freshly generated wallet is consistent")
     }
 
-    fn build(p: Persisted) -> Self {
+    /// Rebuild a wallet from its persisted form, refusing one whose fields
+    /// disagree: the last finalisation must be the state's own anchor, since
+    /// the coin proofs this wallet issues name the former and the relations
+    /// check the latter.
+    fn build(p: Persisted) -> Result<Self, WalletError> {
+        // The key rotates exactly once per ratchet, and every ratchet is
+        // recorded, so the rotation index is the count of them.
+        if p.index as usize != p.ratcheted.len() {
+            return Err(WalletError::BadKeyfile);
+        }
+        // Until the first ratchet moves it, the anchor is the root the ID
+        // binds — what `initialise` will hold the account to.
+        if p.ratcheted.is_empty() && p.state.anchor.digest() != p.id_accumulator {
+            return Err(WalletError::BadKeyfile);
+        }
         let mut wallet = Self {
             seed: p.seed,
             index: p.index,
             state_blind: p.state_blind,
             id_accumulator: p.id_accumulator,
-            anchor: p.anchor,
-            key_anchor: p.key_anchor,
+            ratcheted: p.ratcheted,
             addresses_issued: p.addresses_issued.max(1),
             genesis_nonce: p.genesis_nonce,
+            pending: p.pending,
             state: p.state,
         };
         // The identity and every key in the state are functions of the seed,
@@ -240,7 +302,18 @@ impl Wallet {
         // keyfile can then never carry a key that disagrees with its seed.
         wallet.state.identity = IDSeed(p.seed).identity(&p.id_accumulator);
         wallet.rotate_keys();
-        wallet
+        // A pending sigil is the one `finalise` signed over this very state:
+        // by its key, over its commitment, at its ledger state. The ratchet
+        // matches the publication against the sigil, so the sigil has to be
+        // the state's own.
+        if let Some(pending) = &wallet.pending
+            && (pending.pubkey != wallet.state.pubkey
+                || pending.msg != wallet.commitment()
+                || pending.anchor != wallet.state.ledger_state.digest())
+        {
+            return Err(WalletError::BadKeyfile);
+        }
+        Ok(wallet)
     }
 
     /// Point the state's key material at the current rotation index: the two
@@ -270,10 +343,14 @@ impl Wallet {
         self.state.nullifier_pubkey = seed
             .ephemeral_privkey(&self.id_accumulator, self.index + 1)
             .derive_pubkey();
-        // A ratcheted state constrains no nonce, so it commits none. Only a
-        // genesis state carries one, and only from the moment its spend draws
-        // it ([`Self::send`]).
-        self.state.nullifier_nonce = None;
+        // A ratcheted state constrains no nonce, so it commits none. Only the
+        // genesis state carries one, drawn at generation and kept in
+        // `genesis_nonce`, so re-deriving the schedule restores it too.
+        self.state.nullifier_nonce = if self.index == 0 {
+            self.genesis_nonce
+        } else {
+            None
+        };
     }
 
     /// The account's identity digest — what all of its addresses open to, and
@@ -343,99 +420,69 @@ impl Wallet {
     ///
     /// Stable from birth: the genesis key's accumulator is fixed at
     /// [`Self::generate`], so later anchoring never moves this.
-    pub fn next_nullifier(&self) -> [u8; 32] {
-        self.ephemeral_privkey().derive_pubkey().to_bytes()
+    pub fn next_nullifier(&self) -> Nullifier {
+        Nullifier::from(self.ephemeral_privkey().derive_pubkey())
     }
 
-    /// The point at which the current ephemeral key came into existence — the
-    /// anchor of its lifetime-uniqueness range, and a lower bound on any spend
-    /// of that key:
-    ///
-    /// - **genesis key**: the point of the root the ID bound. Per spec
-    ///   `gen_privkey = H(seed, com(ledger))`, so the key postdates that root.
-    /// - **every later key**: the point the sigil committing to it was signed
-    ///   against, which is at or before that sigil's landing ordinal.
-    ///
-    /// [`HistoryPoint::GENESIS`] marks a cold-generated account, whose ID bound
-    /// the empty accumulator; [`Self::range_anchor`] widens it to all history.
-    ///
-    /// Advanced only by anchors the wallet verified itself.
-    pub fn key_anchor(&self) -> HistoryPoint {
-        self.key_anchor
+    /// The account's anchor ([`AccountState::anchor`]): the root the ledger
+    /// had right after the block the current ephemeral key became spendable
+    /// in, and the start of its lifetime-uniqueness range. For a genesis key
+    /// that is the root the ID bound — per spec
+    /// `gen_privkey = H(seed, com(ledger))`, so the key postdates that root
+    /// — and for every later key the root the publication proof verified
+    /// under at [`Self::ratchet`].
+    pub fn anchor(&self) -> StateRoot {
+        self.state.anchor
     }
 
-    /// The point a lifetime-uniqueness range starts at: [`Self::key_anchor`],
-    /// with a cold account's [`HistoryPoint::GENESIS`] widened to the first
-    /// leaf — the full-history range.
-    pub fn range_anchor(&self) -> HistoryPoint {
-        HistoryPoint::at_leaf_count(self.key_anchor.leaf_count().max(1))
+    /// The ledger root the account currently trusts — its `ledgerState`.
+    pub fn ledger_state(&self) -> StateRoot {
+        self.state.ledger_state
     }
 
-    /// The point the current anchor commits to ([`HistoryPoint::GENESIS`]
-    /// before the wallet has ever anchored to a real root).
-    pub fn anchor(&self) -> HistoryPoint {
-        self.anchor
-    }
-
-    /// Whether the wallet has anchored to a root with real history yet — i.e.
-    /// the next root it accepts must chain from it (vs. trust-on-first-use).
-    /// An anchor at zero history leaves (the empty ledger) is not yet a
-    /// chainable point — there is no history to extend from.
-    pub fn is_anchored(&self) -> bool {
-        self.anchor > HistoryPoint::GENESIS
-    }
-
-    /// Set the anchor root directly, without a consistency check (the caller
-    /// vouches for it). Trust-on-first-use / pre-consistency path; prefer
-    /// [`Self::try_advance_anchor`] once a consistency proof is available.
-    pub fn anchor_ledger_state(&mut self, root: StateRoot) {
+    /// Set the anchored ledger state directly, with no consistency check: a
+    /// test fixture for placing a wallet at a known root. Real callers go
+    /// through [`Self::try_advance_anchor`].
+    #[cfg(test)]
+    pub(crate) fn anchor_ledger_state(&mut self, root: StateRoot) {
         self.state.ledger_state = root;
     }
 
-    /// Advance the account's trusted anchor to `new_root` (at the point `at`),
-    /// but only if it is a genuine append-only successor of the current anchor
-    /// — so an untrusted server cannot feed the wallet a stale or forged root.
-    ///
-    /// - First anchor ([`Self::is_anchored`] is `false`): trust-on-first-use,
-    ///   accepted on the caller's signature check alone.
-    /// - Same root: a no-op success (no new blocks since).
-    /// - Otherwise: `consistency` must prove `new_root` extends the anchored
-    ///   root (see [`MmrAccumulator::verify_consistency`]).
+    /// Advance the account's trusted ledger state to `new_root`, but only
+    /// if it is a genuine append-only successor of the one held — so an
+    /// untrusted server cannot feed the wallet a stale or forged root. Every
+    /// wallet holds a real root from birth, the genesis root at the least,
+    /// so there is no first root taken on trust: `consistency` must prove
+    /// `new_root` extends the held root ([`MmrAccumulator::verify_consistency`])
+    /// — the identity proof when the root is unchanged.
     ///
     /// The caller must have already verified `new_root` is validator-signed;
     /// this only establishes it succeeds the root the wallet already trusts.
-    ///
-    /// Note `at` is a plain server-supplied count, not cryptographically bound
-    /// to `new_root` (an MMR root implies its size but nothing here checks
-    /// it). A wrong count is a *liveness* hazard, not a forgery: the next
-    /// advance's consistency proof is generated for that count, so a wrong one
-    /// simply fails to reconstruct this wallet's pinned (true) anchor root and
-    /// the chain stalls — it can never advance the wallet to a root it hasn't
-    /// re-verified. Binding the count (e.g. signing it into the root) is
-    /// future work.
     pub fn try_advance_anchor(
         &mut self,
         new_root: StateRoot,
-        at: HistoryPoint,
-        consistency: Option<&MmrConsistencyProof>,
+        consistency: &MmrConsistencyProof,
     ) -> Result<(), WalletError> {
-        let (prev, new) = (self.state.ledger_state.digest(), new_root.digest());
-        // An unchanged root means no new blocks since — nothing to chain.
-        if self.is_anchored() && prev != new {
-            let ok = consistency
-                .is_some_and(|proof| MmrAccumulator::verify_consistency(&new, &prev, proof));
-            if !ok {
-                return Err(WalletError::UnchainableRoot);
-            }
+        if self.ratchet_pending() {
+            return Err(WalletError::PublicationPending);
+        }
+        if !MmrAccumulator::verify_consistency(
+            &new_root.digest(),
+            &self.state.ledger_state.digest(),
+            consistency,
+        ) {
+            return Err(WalletError::UnchainableRoot);
         }
         self.state.ledger_state = new_root;
-        self.anchor = at;
         Ok(())
     }
 
     /// Credit `amount` to the balance (bootstrap mint — no bridge yet).
-    pub fn mint(&mut self, amount: Value) -> Result<(), BalanceError> {
-        self.state.mint(amount)
+    pub fn mint(&mut self, amount: Value) -> Result<(), WalletError> {
+        if self.ratchet_pending() {
+            return Err(WalletError::PublicationPending);
+        }
+        self.state.mint(amount).map_err(WalletError::Balance)
     }
 
     /// Receive a coin addressed to any of this wallet's issued addresses.
@@ -445,103 +492,402 @@ impl Wallet {
     /// against the account's own pinned identity. A coin addressed to another
     /// account has no such opening here, whatever the caller knows about that
     /// account — see [`AccountState::receive`].
-    pub fn receive(&mut self, coin: &Coin) -> Result<(), BalanceError> {
+    ///
+    /// Only a finalised coin — one carrying its time — is credited: a sender
+    /// must be finalised before its coins can be received, and a coin with
+    /// no time is not the form any sender's account holds. A coin is one
+    /// payment however it is timed: the state refuses a repeated identifier.
+    pub(crate) fn receive(&mut self, coin: &Coin) -> Result<(), WalletError> {
+        if self.ratchet_pending() {
+            return Err(WalletError::PublicationPending);
+        }
+        if !coin.is_finalised() {
+            return Err(WalletError::Unfinalised);
+        }
         let blind = self
             .blind_for(coin.recipient)
-            .ok_or(BalanceError::WrongRecipient)?;
-        self.state.receive(coin, &blind)
+            .ok_or(WalletError::Balance(BalanceError::WrongRecipient))?;
+        self.state
+            .receive(coin, &blind)
+            .map_err(WalletError::Balance)
     }
 
-    /// Spend `amount` to `recipient`: debits the balance and returns the coin
-    /// (to hand to the recipient) plus the signed [`Transaction`] (the
-    /// account-state transition) to publish. Advances the ephemeral key.
-    pub fn send(
+    /// Credit the coin a [`CoinProof`] proves, as the incoming-coin relation
+    /// would: the proof verifies, and the coin's time is placed in this
+    /// wallet's history by `consistency` in whichever direction the two
+    /// roots stand ([`MmrAccumulator::verify_consistency`], hash-only) —
+    /// the identity proof when they are the same root. A wallet ahead of the
+    /// coin's time keeps its ledger state; one behind it moves onto the
+    /// coin's time, the same ledger-state advance any other move makes.
+    ///
+    /// Whether the proof's anchors are roots the validator signed is the
+    /// caller's check, made before this
+    /// ([`AccountValidityProof::anchor_is_attested`](crate::relations::state_transition::AccountValidityProof::anchor_is_attested)).
+    pub fn receive_proof(
         &mut self,
-        recipient: Address,
-        amount: Value,
-    ) -> Result<(Coin, Transaction), BalanceError> {
-        // The genesis transition is the one whose nonce a proof constrains, and
-        // it is drawn fresh here rather than taken from the derived schedule.
-        // The genesis state is never published, so every attempt may commit a
-        // different `k` — which is what makes a retry after a failed submit
-        // safe: two attempts then sign different messages under different
-        // nonces instead of leaking the key through a shared one. Later
-        // transitions constrain no nonce and sign with BIP340's own.
-        let committed_nonce = (self.index == 0).then(|| {
+        proof: &CoinProof,
+        consistency: &MmrConsistencyProof,
+    ) -> Result<(), WalletError> {
+        if self.ratchet_pending() {
+            return Err(WalletError::PublicationPending);
+        }
+        if !proof.verify() {
+            return Err(WalletError::CoinProofRejected);
+        }
+        let placed = self
+            .placed_ledger_state(proof.coin.anchor, consistency)
+            .ok_or(WalletError::UnchainableRoot)?;
+        self.receive(&proof.coin)?;
+        self.state.ledger_state = placed;
+        Ok(())
+    }
+
+    /// Where the ledger state ends once a coin timed at `time` is placed in
+    /// this wallet's history by `consistency` — the incoming-coin relation's
+    /// tie, in the same three cases: the held root stands when it is `time`
+    /// (the identity proof) or extends it; `time` is adopted when it extends
+    /// the held root; and `None` when neither direction chains.
+    fn placed_ledger_state(
+        &self,
+        time: StateRoot,
+        consistency: &MmrConsistencyProof,
+    ) -> Option<StateRoot> {
+        let held = self.state.ledger_state;
+        if MmrAccumulator::verify_consistency(&held.digest(), &time.digest(), consistency) {
+            return Some(held);
+        }
+        if MmrAccumulator::verify_consistency(&time.digest(), &held.digest(), consistency) {
+            return Some(time);
+        }
+        None
+    }
+
+    /// The sigil awaiting its ratchet — the one that publishes the state as
+    /// it stands — or `None` when nothing is pending.
+    pub fn pending_sigil(&self) -> Option<&Sigil> {
+        self.pending.as_ref()
+    }
+
+    /// The pending sigil as a [`Transaction`] to submit again: what a retry
+    /// after a failed submission sends, so the state is never signed twice.
+    pub fn pending_transaction(&self) -> Option<Transaction> {
+        self.pending.map(|sigil| Transaction::new(sigil, TxProof))
+    }
+
+    /// Drop a pending sigil that can never land, so the state can be signed
+    /// afresh. `exclusion` must prove, against `validator`'s signed root,
+    /// that the sigil's nullifier has not been published since the sigil's
+    /// own anchor — the sigil did not land — and that at least the
+    /// protocol's `A` blocks have since, so no block will ever accept it:
+    /// the same rule ingest applies, read off the range's two ends.
+    ///
+    /// At genesis the nonce is redrawn: the dead sigil's signature under it
+    /// is public, so the state must commit a different one before it is
+    /// signed again, and it may, since the dead sigil's commitment was
+    /// accepted nowhere. Every later state signs with a message-derived
+    /// nonce and needs nothing.
+    pub fn abandon_dead_finalisation(
+        &mut self,
+        validator: &XOnlyPublicKey,
+        exclusion: &RangeNonInclusionResponse,
+        window_blocks: u32,
+    ) -> Result<(), WalletError> {
+        let Some(sigil) = self.pending else {
+            return Err(WalletError::NothingToRatchet);
+        };
+        let anchor = StateRoot(sigil.anchor);
+        if !exclusion.verify(validator, &sigil.nullifier(), &anchor, window_blocks) {
+            return Err(WalletError::ExclusionRejected);
+        }
+        // Leaves appended since the sigil's anchor: the tip's ordinal past
+        // the anchor block's. Ingest takes an anchor within the last `A`
+        // roots.
+        let tip = exclusion
+            .range
+            .tip_ordinal()
+            .expect("a verified range has tiles");
+        let since_anchor = tip - exclusion.range.anchor_block.ordinal;
+        if since_anchor < u64::from(crate::parameters::A) {
+            return Err(WalletError::FinalisationLive);
+        }
+        self.pending = None;
+        if self.index == 0 {
             let nonce = random_nonce(&mut rand::make_rng());
+            self.genesis_nonce = Some(nonce);
             self.state.nullifier_nonce = Some(nonce);
-            self.genesis_nonce = Some(nonce.0);
-            nonce.0
-        });
-        let coin = self.state.send(recipient, amount)?;
-        // The key being nullified is the current ephemeral key; capture it
-        // before rotating.
-        let nullified_key = self.ephemeral_privkey();
-        // Rotate *before* committing, so the new state's commitment binds the
-        // shifted key schedule: the key just spent drops out of the committed
-        // state (recoverable via `last_nullifier`), the upcoming one becomes
-        // `pubkey`, and a further key enters behind it.
-        self.index += 1;
-        self.rotate_keys();
-        // Sign the new account state's commitment with the nullified key,
-        // anchored to the wallet's current ledger anchor.
+        }
+        Ok(())
+    }
+
+    /// Whether a finalisation is still awaiting its ratchet
+    /// ([`Self::ratchet`]).
+    pub fn ratchet_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Spend `amount` to `recipient`: the spec's *update outgoing coin
+    /// accumulator*. Debits the balance, adds the coin to `sentCoins`, and
+    /// returns it for the recipient. Nothing is signed and no key moves —
+    /// any number of these accumulate on the current state until
+    /// [`Self::finalise`] publishes them together.
+    ///
+    /// Refused while a ratchet is pending: the state a published sigil
+    /// commits to is fixed until that sigil is ratcheted on, and a coin
+    /// added now would belong to no state the relations could reach.
+    pub fn send(&mut self, recipient: Address, amount: Value) -> Result<Coin, WalletError> {
+        if self.ratchet_pending() {
+            return Err(WalletError::PublicationPending);
+        }
+        self.state
+            .send(recipient, amount)
+            .map_err(WalletError::Balance)
+    }
+
+    /// Finalise the current state: sign the sigil that publishes it — every
+    /// coin sent since the last ratchet included — and return the
+    /// [`Transaction`] to submit. The key does not move here; the ratchet
+    /// on the sigil's publication rotates it ([`Self::ratchet`]). With no
+    /// coins pending this finalises the state as it stands, which is legal:
+    /// an account may re-finalise itself at any time.
+    ///
+    /// Refused while an earlier finalisation awaits its ratchet: the next
+    /// state's anchor is the root that publication lands in, unknown until
+    /// then, so a second sigil could not be signed over any valid state.
+    pub fn finalise(&mut self) -> Result<Transaction, WalletError> {
+        if self.ratchet_pending() {
+            return Err(WalletError::PublicationPending);
+        }
+        // Whatever nonce this state commits to is what signs it: `Some` for
+        // the genesis transition, drawn at generation, and `None` for every
+        // later one, which constrains no nonce and signs with BIP340's own.
+        let committed_nonce = self.state.nullifier_nonce;
+        // The sigil signs Σ — the state being finalised, coins already in
+        // `sentCoins` — with Σ's own key (`ξ = (Σ.pubkey, cm(Σ), sig,
+        // anchor)`); that commitment is what `k + e·x = s` hashes into its
+        // challenge and what
+        // [`check_advance`](crate::relations::state_transition) opens.
         let commitment = self.commitment();
         let anchor = self.state.ledger_state.digest();
         let sigil = match committed_nonce {
             // First transition: the proof ties the *derived* genesis scalar
             // `H(id)` to the point published on-chain, and does it as
             // `k + e·x = s` to keep curve arithmetic out of the circuit. That
-            // binds only because `k` was fixed before `e` could be known, so
-            // this signature must use the `k` committed just above.
-            Some(k) => nullified_key.sign_account_state_with_nonce(&commitment, anchor, &k),
+            // binds only because `k` was fixed before `e` could be known —
+            // at generation, and committed by the state being signed.
+            Some(k) => {
+                self.ephemeral_privkey()
+                    .sign_account_state_with_nonce(&commitment, anchor, &k)
+            }
             // Every later transition carries its key forward as a *point*
             // (`pubkey = prev nullifier`), so it needs no scalar-to-point tie
             // and constrains no nonce. BIP340's own nonce derives from the
             // message, which cannot repeat across two different states — the
             // reuse hazard a committed nonce carries simply does not arise.
-            None => nullified_key.sign_account_state(&commitment, anchor),
+            None => self
+                .ephemeral_privkey()
+                .sign_account_state(&commitment, anchor),
         };
-        // The key rotated in here is committed by this sigil, which cannot land
-        // before the root it is anchored to: that root anchors its lifetime.
-        self.key_anchor = self.anchor;
-        let tx = Transaction::new(sigil, TxProof);
-        Ok((coin, tx))
+        self.pending = Some(sigil);
+        Ok(Transaction::new(sigil, TxProof))
+    }
+
+    /// Ratchet on the publication of the pending finalisation: the spec's
+    /// *Ratchet* (the *Initialise*, for a first publication). The account is
+    /// finalised in `publication`'s own ledger state, so
+    /// [`AccountState::anchor`] and [`AccountState::ledger_state`] both move
+    /// there, every pending sent coin takes that root as its time, and the
+    /// key schedule shifts down one slot — the key the sigil exposed is
+    /// spent, and the one it committed as upcoming becomes the account's.
+    ///
+    /// `publication` is verified here against `validator`
+    /// ([`InclusionResponse::verify`]): the signature over its root, and the
+    /// sigil's block as that root's newest leaf; and that it is the pending
+    /// sigil — its nullifier and its commitment — is checked too.
+    /// `consistency` must prove the publication's root an append-only
+    /// extension of the ledger state this wallet holds.
+    ///
+    /// Returns the coins as they now sit in `finalisedOutgoingCoins` — times
+    /// set. Those, not the unfinalised ones [`Self::send`] hands back, are
+    /// what a coin proof opens and therefore what a payee is given: a coin is
+    /// only transferable once the account that sent it has been ratcheted on
+    /// its publication.
+    pub fn ratchet(
+        &mut self,
+        publication: &InclusionResponse,
+        validator: &XOnlyPublicKey,
+        consistency: &MmrConsistencyProof,
+    ) -> Result<Vec<Coin>, WalletError> {
+        // A sigil ratchets the account exactly once. Ratcheting again on the
+        // same publication would rotate the keys a second time and re-time
+        // nothing, so it is refused outright.
+        if self.ratcheted.contains(&publication.nullifier) {
+            return Err(WalletError::AlreadyRatcheted);
+        }
+        let Some(pending) = self.pending.as_ref() else {
+            return Err(WalletError::NothingToRatchet);
+        };
+        // The publication must be of the pending sigil itself — its key,
+        // its commitment and its signature, as the relations'
+        // `check_publication` matches them — not merely a transition under
+        // the same key, which a node could serve once the nullifier has aged
+        // out of the window.
+        let nullifier = self.next_nullifier();
+        if !publication.verify(validator, &nullifier) {
+            return Err(WalletError::PublicationRejected);
+        }
+        if publication.commitment != pending.msg || publication.signature != pending.sig {
+            return Err(WalletError::NotOurPublication);
+        }
+        let published_at = publication.signed_root.root;
+        // The ratchet relation moves `ledgerState` onto the publication root
+        // by an append-only advance from what the account held; so does the
+        // wallet.
+        if !MmrAccumulator::verify_consistency(
+            &published_at.digest(),
+            &self.state.ledger_state.digest(),
+            consistency,
+        ) {
+            return Err(WalletError::UnchainableRoot);
+        }
+        // The account anchors at the root right after the sigil's block — the
+        // publication proof verifies the block as that root's newest leaf
+        // (`InclusionResponse::verify`) — which is where the key rotated in
+        // became spendable.
+        self.pending = None;
+        self.ratcheted.push(nullifier);
+        self.index += 1;
+        self.rotate_keys();
+        self.state.initialised = true;
+        self.state.anchor = published_at;
+        self.state.ledger_state = published_at;
+        // The coins being finalised are exactly the state's `sentCoins`:
+        // `send` is refused while a ratchet is pending, so nothing joined
+        // the list since the sigil committed to it.
+        let finalised: Vec<Coin> = std::mem::take(&mut self.state.sent_coins)
+            .into_iter()
+            .map(|coin| coin.anchored(published_at))
+            .collect();
+        self.state
+            .finalised_sent_coins
+            .extend(finalised.iter().copied());
+        Ok(finalised)
+    }
+
+    /// The coin `code` names as this account finalised it — timed — or
+    /// `None` for a coin not among its finalised sent coins: never sent by
+    /// it, or its publication not yet ratcheted on ([`Self::ratchet`]). The
+    /// check a Merkle opening against the attested state will make once
+    /// that accumulator exists, made here against the plaintext instead.
+    pub fn finalised_coin(&self, code: &CoinCode) -> Option<Coin> {
+        self.state
+            .finalised_sent_coins
+            .iter()
+            .find(|c| c.identifier == code.identifier)
+            .copied()
+    }
+
+    /// The keys this account has ratcheted on, oldest first — the
+    /// nullifiers its published sigils exposed.
+    pub fn ratcheted(&self) -> &[Nullifier] {
+        &self.ratcheted
+    }
+
+    /// The consistency proof a coin proof for `code` has to carry, as the
+    /// roots to fetch it between: from the coin's time to the current anchor,
+    /// or `None` when the two are one root and the identity proof will do.
+    /// `Err` for a coin this account has not finalised.
+    pub fn coin_chain(
+        &self,
+        code: &CoinCode,
+    ) -> Result<Option<(StateRoot, StateRoot)>, WalletError> {
+        let coin = self.finalised_coin(code).ok_or(WalletError::NotFinalised)?;
+        let current = self.state.anchor;
+        Ok((coin.anchor != current).then_some((coin.anchor, current)))
+    }
+
+    /// The spec's coin proof for a coin this account has sent and finalised:
+    /// the code, the coin's time, and this account's validity proof at its
+    /// current anchor. What the payee is given, and what `receive` verifies.
+    ///
+    /// The coin's time is the root of the ratchet that finalised it
+    /// ([`Self::finalised_coin`]). `chain` must prove the current anchor
+    /// extends it — the identity proof for a coin finalised by the latest
+    /// ratchet, else a consistency proof between the two roots
+    /// [`Self::coin_chain`] names, fetched from any node — and is checked
+    /// here before it is carried.
+    ///
+    /// The relation named is the one that last finalised this account: its
+    /// initialising publication if it has been finalised once, a ratchet
+    /// after that.
+    pub fn coin_proof(
+        &self,
+        code: &CoinCode,
+        chain: &MmrConsistencyProof,
+    ) -> Result<CoinProof, WalletError> {
+        use crate::relations::state_transition::{
+            AccountValidityProof, RelationProof, initialise::InitialiseProof, ratchet::RatchetProof,
+        };
+        let coin = self.finalised_coin(code).ok_or(WalletError::NotFinalised)?;
+        let current = self.state.anchor;
+        if !MmrAccumulator::verify_consistency(&current.digest(), &coin.anchor.digest(), chain) {
+            return Err(WalletError::UnchainableRoot);
+        }
+        // The first sigil to finalise the account is its initialising
+        // publication; every later one is a ratchet.
+        let relation = match self.ratcheted.len() {
+            1 => RelationProof::Initialise(InitialiseProof),
+            _ => RelationProof::Ratchet(RatchetProof),
+        };
+        Ok(CoinProof {
+            // The coin as this account recorded it, not as the code restates
+            // it: the proof carries the sender's own terms.
+            coin,
+            anchor_consistency: chain.clone(),
+            account: AccountValidityProof {
+                relation,
+                anchor: current,
+            },
+        })
     }
 
     /// Check a [`RangeNonInclusionResponse`] proves the wallet's *next*
-    /// nullifier unspent from [`Self::range_anchor`] up to `tip`.
+    /// nullifier unspent from the account's own anchor
+    /// ([`AccountState::anchor`]) up to the response's signed root.
     ///
-    /// The anchor is the wallet's own, so a response covering a shorter range
-    /// than the wallet's key history fails the check.
+    /// The anchor is the wallet's own, located by the proof's opening of its
+    /// newest block, so a response covering a shorter range than the key's
+    /// history fails the check.
     pub fn verify_lifetime_uniqueness(
         &self,
         response: &RangeNonInclusionResponse,
         validator: &XOnlyPublicKey,
-        tip: HistoryPoint,
         window_blocks: u32,
     ) -> Result<(), WalletError> {
         response
             .verify(
                 validator,
                 &self.next_nullifier(),
-                self.range_anchor(),
-                tip,
+                &self.state.anchor,
                 window_blocks,
             )
             .then_some(())
             .ok_or(WalletError::NotLifetimeUnique)
     }
 
-    /// The nullifier of the last published transition, if any — what a
-    /// `confirm` checks landed on the ledger. The key the last transition
-    /// spent *is* the nullifier it exposed; `None` for a genesis account that
-    /// has spent nothing yet.
-    pub fn last_nullifier(&self) -> Option<[u8; 32]> {
+    /// The nullifier of the last published sigil, if any — what a `ratchet`
+    /// looks for on the ledger. While a finalisation is pending that is the
+    /// current key, which the sigil exposed; after the ratchet it is the key
+    /// just rotated out. `None` for an account that has published nothing.
+    pub fn last_nullifier(&self) -> Option<Nullifier> {
+        if self.ratchet_pending() {
+            return Some(self.next_nullifier());
+        }
         self.index.checked_sub(1).map(|prev| {
-            IDSeed(self.seed)
-                .ephemeral_privkey(&self.id_accumulator, prev)
-                .derive_pubkey()
-                .to_bytes()
+            Nullifier::from(
+                IDSeed(self.seed)
+                    .ephemeral_privkey(&self.id_accumulator, prev)
+                    .derive_pubkey(),
+            )
         })
     }
 
@@ -557,11 +903,11 @@ impl Wallet {
             index: self.index,
             state_blind: self.state_blind,
             state: self.state.clone(),
-            anchor: self.anchor,
+            ratcheted: self.ratcheted.clone(),
             id_accumulator: self.id_accumulator,
-            key_anchor: self.key_anchor,
             addresses_issued: self.addresses_issued,
             genesis_nonce: self.genesis_nonce,
+            pending: self.pending,
         };
         bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
             .expect("wallet serialises")
@@ -570,60 +916,44 @@ impl Wallet {
     /// Parse a wallet from its keyfile bytes.
     pub fn from_keyfile(bytes: &[u8]) -> Result<Self, WalletError> {
         crate::wire::decode_exact(bytes)
-            .map(Self::build)
             .ok_or(WalletError::BadKeyfile)
+            .and_then(Self::build)
     }
 }
 
-/// A coin handoff code: everything the recipient needs to receive a payment,
-/// as a single copy-pasteable string (hex of the bincode encoding). Carries
-/// the coin (identifier + recipient + amount) plus the sender's nullifier so
-/// the recipient can verify the spend landed before crediting.
-///
-/// The `recipient` is what the receiving wallet checks against its *own*
-/// address ([`BalanceError::WrongRecipient`]) — it must never be re-asserted
-/// by the receiver, or a leaked code would be claimable by whoever holds it.
-///
-/// # What the code does and does not authenticate
-///
-/// The code is plaintext and unsigned: an interceptor can rewrite any field,
-/// including `recipient`. What stops that is not the code but the
-/// `identifier`, which binds the payee and amount into the sender's published
-/// sigil (see [`coin_identifier`](crate::claim::coin::coin_identifier)) — an
-/// edited code no longer matches an identifier the sender committed to, which
-/// is what the coin proof will check once the PCD exists. Carrying the
-/// recipient here is what makes that check possible and stops the honest-path
-/// mis-credit today.
+/// A coin code: a sent coin as a single copy-pasteable string (hex of the
+/// bincode encoding) — identifier, payee and amount. It is the *sender's*
+/// handle on the coin, the input to [`Wallet::coin_proof`] once the payment
+/// is ratcheted on; a receiver credits nothing from it, since it carries no
+/// time and no proof. The proof carries the coin as the sender recorded it,
+/// so a code with restated terms yields a proof of the real ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoinCode {
     pub identifier: [u8; 32],
     /// The address the coin is payable to — the sender's real payee.
     pub recipient: [u8; 32],
     pub amount: u64,
-    /// The nullifier of the sender's transition that emitted the coin.
-    pub nullifier: [u8; 32],
 }
 
 impl CoinCode {
-    /// The handoff code for `coin`, emitted by the transition that `nullifier`
-    /// spends.
-    pub fn new(coin: &Coin, nullifier: [u8; 32]) -> Self {
+    /// The code for `coin`.
+    pub fn new(coin: &Coin) -> Self {
         Self {
             identifier: coin.identifier,
             recipient: coin.recipient.to_bytes(),
             amount: coin.amount.0,
-            nullifier,
         }
     }
 
-    /// The [`Coin`] this code hands over, as the *sender* addressed it. The
-    /// receiver passes this straight to [`Wallet::receive`], which rejects it
-    /// unless the recipient is the receiving account's own address.
+    /// The [`Coin`] this code names, as the sender addressed it, untimed.
     pub fn coin(&self) -> Coin {
         Coin {
             identifier: self.identifier,
             recipient: Address(self.recipient),
             amount: Value(self.amount),
+            // A coin code carries no time: the receiver learns it from the
+            // coin proof (`CoinProof::coin`).
+            anchor: crate::ledger::StateRoot::empty(),
         }
     }
 }
@@ -636,76 +966,7 @@ impl std::fmt::Display for CoinCode {
     }
 }
 
-/// The spec's **coin proof**: everything a receiver needs to verify a payment
-/// without querying any proof service — the coin ([`CoinCode`]) plus the
-/// sender-assembled evidence that its emitting transition is on the ledger:
-///
-/// - `finalisation`: the account-state finalisation proof (the PCD stub,
-///   [`TxProof`]);
-/// - `exclusion` (the spec's *exclusion proof* — a
-///   [`RangeNonInclusionResponse`]): the sender's nullifier absent from the
-///   consensus window as of the block *immediately before* its publication —
-///   "exclusion up to time `t`, published at `t' ≥ t`, `t' − t < B`", with a
-///   one-block gap. `None` only when the publication block is the ledger's
-///   first (there is no earlier window to be absent from);
-/// - `publication` (the spec's *publication proof* — an
-///   [`InclusionResponse`]): the sender's transition accepted on the ledger,
-///   at an authenticated block ordinal.
-///
-/// Each component response is self-verifying against its own validator-signed
-/// root, so [`Self::verify`] needs only the pinned validator key and the
-/// consensus window `B` — no service round-trip. Serialises to a hex string
-/// (like [`CoinCode`], just larger) for the sender-to-receiver handoff.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CoinProof {
-    pub code: CoinCode,
-    pub finalisation: TxProof,
-    pub exclusion: Option<RangeNonInclusionResponse>,
-    pub publication: InclusionResponse,
-}
-
-impl CoinProof {
-    /// Verify the whole proof against the pinned `validator` for the consensus
-    /// window `window_blocks`: the publication proves `code.nullifier` was
-    /// accepted at its block ordinal `p`, and the exclusion proves it absent
-    /// from the window as of ordinal `p − 1` (both endpoints recomputed from
-    /// the publication, so a server or sender cannot substitute a tile from
-    /// elsewhere). A publication at ordinal 0 requires no exclusion — there is
-    /// no earlier window — and any tile whose window overlapped the
-    /// publication block would carry the nullifier and fail, so a verifying
-    /// exclusion is necessarily the tile at exactly `p − 1`.
-    pub fn verify(&self, validator: &XOnlyPublicKey, window_blocks: u32) -> bool {
-        if !self.publication.verify(validator, &self.code.nullifier) || !self.finalisation.verify()
-        {
-            return false;
-        }
-        let before_publication = HistoryPoint::at_leaf_count(self.publication.block.ordinal);
-        match &self.exclusion {
-            None => before_publication == HistoryPoint::GENESIS,
-            Some(exclusion) => {
-                before_publication > HistoryPoint::GENESIS
-                    && exclusion.verify(
-                        validator,
-                        &self.code.nullifier,
-                        before_publication,
-                        before_publication,
-                        window_blocks,
-                    )
-            }
-        }
-    }
-
-    /// The coin's `ledgerState` (the spec's Coin field): a ledger state that
-    /// contains the sender's finalisation — the signed root the publication
-    /// proof verifies against. It cannot exist when the coin is created and
-    /// committed (the sigil has not landed yet), so it is attached here,
-    /// post-landing and authenticated, rather than as a bare field on the
-    /// coin. Fork rollback — the field's consumer in the spec — waits on fork
-    /// handling.
-    pub fn ledger_state(&self) -> StateRoot {
-        self.publication.signed_root.root
-    }
-}
+pub use crate::relations::coin::CoinProof;
 
 impl std::fmt::Display for CoinProof {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -748,12 +1009,42 @@ pub enum WalletError {
     BadCoinCode,
     /// The string was not a valid coin proof.
     BadCoinProof,
+    /// A coin proof that decoded but does not verify
+    /// ([`CoinProof::verify`]).
+    CoinProofRejected,
+    /// A publication proof that does not verify under the pinned validator,
+    /// or is not for this wallet's nullifier ([`InclusionResponse::verify`]).
+    PublicationRejected,
+    /// An exclusion proof for the pending sigil's nullifier that does not
+    /// verify from the sigil's anchor to the signed root — the sigil may
+    /// have landed ([`Wallet::abandon_dead_finalisation`]).
+    ExclusionRejected,
+    /// The pending sigil's anchor is still among the last `A` roots, so it
+    /// can still land: resend it rather than abandon it.
+    FinalisationLive,
     /// A new ledger root could not be proven to extend the wallet's trusted
     /// anchor (stale, forged, or missing consistency proof).
     UnchainableRoot,
     /// A range proof did not show the next nullifier unspent over the whole
     /// lifetime of the current key.
     NotLifetimeUnique,
+    /// [`Wallet::ratchet`] with no finalisation pending.
+    NothingToRatchet,
+    /// A publication proof for some other account's nullifier.
+    NotOurPublication,
+    /// [`Wallet::ratchet`] with a publication already ratcheted on.
+    AlreadyRatcheted,
+    /// [`Wallet::send`] or [`Wallet::finalise`] while a finalisation is
+    /// still awaiting its ratchet ([`Wallet::ratchet`]).
+    PublicationPending,
+    /// [`Wallet::coin_proof`] for a coin not among this account's finalised
+    /// sent coins — never sent by it, or its publication not yet ratcheted on.
+    NotFinalised,
+    /// A coin carrying no time was offered for receipt: its sender has not
+    /// finalised it.
+    Unfinalised,
+    /// [`Wallet::receive_proof`]: the coin itself was refused.
+    Balance(BalanceError),
 }
 
 impl std::fmt::Display for WalletError {
@@ -762,6 +1053,47 @@ impl std::fmt::Display for WalletError {
             WalletError::BadKeyfile => write!(f, "keyfile is not a valid wallet"),
             WalletError::BadCoinCode => write!(f, "not a valid coin code"),
             WalletError::BadCoinProof => write!(f, "not a valid coin proof"),
+            WalletError::CoinProofRejected => write!(f, "coin proof does not verify"),
+            WalletError::PublicationRejected => {
+                write!(
+                    f,
+                    "publication proof does not verify under the pinned validator"
+                )
+            }
+            WalletError::ExclusionRejected => write!(
+                f,
+                "the pending sigil's nullifier is not shown unpublished since its anchor — it may \
+                 have landed; run `ratchet`"
+            ),
+            WalletError::FinalisationLive => {
+                write!(
+                    f,
+                    "the pending sigil can still land; resend it rather than re-sign"
+                )
+            }
+            WalletError::NothingToRatchet => {
+                write!(f, "this wallet has no finalisation awaiting its ratchet")
+            }
+            WalletError::NotOurPublication => {
+                write!(
+                    f,
+                    "publication proof is not for this wallet's pending sigil"
+                )
+            }
+            WalletError::AlreadyRatcheted => {
+                write!(f, "this publication has already been ratcheted on")
+            }
+            WalletError::PublicationPending => write!(
+                f,
+                "a published transition is awaiting its ratchet — run `ratchet` first"
+            ),
+            WalletError::Unfinalised => write!(f, "coin has not been finalised by its sender"),
+            WalletError::Balance(e) => write!(f, "{e}"),
+            WalletError::NotFinalised => write!(
+                f,
+                "coin is not among this wallet's finalised payments — not sent by it, or its \
+                 publication not yet ratcheted on"
+            ),
             WalletError::UnchainableRoot => write!(
                 f,
                 "the ledger root does not provably extend the wallet's trusted anchor"
@@ -780,20 +1112,74 @@ impl std::error::Error for WalletError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash::ZERO_DIGEST;
+    use crate::relations::exclusion::ExclusionEvidence;
 
     fn wallet(secret: u8) -> Wallet {
-        build_at([secret; 32], secret as u128, ZERO_DIGEST)
+        build_at([secret; 32], secret as u128, StateRoot::genesis().digest())
+    }
+
+    /// `coin` as its sender would hand it over once finalised: timed at some
+    /// root. Tests of the receiving checks other than the ledger tie need only
+    /// *a* time, since `receive` does not place it.
+    fn timed(coin: Coin) -> Coin {
+        coin.anchored(StateRoot([0xcc; 32]))
+    }
+
+    /// One payment on its own sigil: `send` then `finalise`.
+    fn pay(w: &mut Wallet, to: Address, amount: Value) -> (Coin, Transaction) {
+        let coin = w.send(to, amount).unwrap();
+        (coin, w.finalise().unwrap())
+    }
+
+    /// Land `tx` on `archive` in block `height` and ratchet on it — the
+    /// CLI's `ratchet` — so the wallet can publish again.
+    fn land(
+        w: &mut Wallet,
+        archive: &mut crate::archive::Archive,
+        height: u32,
+        tx: &Transaction,
+    ) -> InclusionResponse {
+        archive.ingest_block(height, [crate::testing::bundle(&[tx.sigil])]);
+        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
+        w.ratchet(
+            &publication,
+            &archive.validator_pubkey(),
+            &chain(archive, w, &publication),
+        )
+        .unwrap();
+        publication
+    }
+
+    /// The consistency proof [`Wallet::ratchet`] needs to move `w` onto
+    /// `publication`'s root: the archive's proof over the gap — a real one,
+    /// since the sigil's anchor is a root before its block.
+    fn chain(
+        archive: &crate::archive::Archive,
+        w: &Wallet,
+        publication: &InclusionResponse,
+    ) -> MmrConsistencyProof {
+        archive
+            .root_consistency_between(&w.ledger_state(), &publication.signed_root.root)
+            .unwrap()
+            .proof
+    }
+
+    fn test_archive() -> crate::archive::Archive {
+        crate::archive::Archive::new(8, crate::testing::validator_key(5))
     }
 
     /// A genesis wallet on `seed`, bound to `accumulator`. `build` re-derives
     /// the state's identity and key material, so this passes the genesis state
     /// through the same construction [`Wallet::generate_at`] uses.
     fn build_at(seed: [u8; 32], state_blind: u128, accumulator: Digest) -> Wallet {
+        let nonce = random_nonce(&mut rand::make_rng());
         Wallet::build(Persisted {
             seed,
             index: 0,
             state_blind,
             state: AccountState::genesis(
+                nonce,
                 IDSeed(seed).identity(&accumulator),
                 IDSeed(seed)
                     .ephemeral_privkey(&accumulator, 0)
@@ -801,14 +1187,15 @@ mod tests {
                 IDSeed(seed)
                     .ephemeral_privkey(&accumulator, 1)
                     .derive_pubkey(),
-                StateRoot::empty(),
+                StateRoot(accumulator),
             ),
-            anchor: HistoryPoint::GENESIS,
             id_accumulator: accumulator,
-            key_anchor: HistoryPoint::GENESIS,
+            ratcheted: Vec::new(),
             addresses_issued: 1,
-            genesis_nonce: None,
+            genesis_nonce: Some(nonce),
+            pending: None,
         })
+        .unwrap()
     }
 
     #[test]
@@ -830,27 +1217,494 @@ mod tests {
         let mut bob = wallet(2);
         alice.mint(Value(10)).unwrap();
 
-        let (coin_a, tx_a) = alice.send(bob.address(), Value(3)).unwrap();
-        let (_, tx_b) = alice.send(bob.address(), Value(2)).unwrap();
-        // Each send nullifies a fresh key.
+        let mut archive = test_archive();
+        let (coin_a, tx_a) = pay(&mut alice, bob.address(), Value(3));
+        // A second publication waits for the first to be confirmed.
+        assert_eq!(
+            alice.send(bob.address(), Value(2)),
+            Err(WalletError::PublicationPending)
+        );
+        assert_eq!(alice.finalise(), Err(WalletError::PublicationPending));
+        land(&mut alice, &mut archive, 1, &tx_a);
+        let (_, tx_b) = pay(&mut alice, bob.address(), Value(2));
+        // Each publication nullifies a fresh key.
         assert_ne!(tx_a.sigil.nullifier(), tx_b.sigil.nullifier());
 
-        // The recipient can receive the coin.
-        bob.receive(&coin_a).unwrap();
+        // The recipient can receive the coin once it carries a time — an
+        // unfinalised coin is refused.
+        assert_eq!(bob.receive(&coin_a), Err(WalletError::Unfinalised));
+        bob.receive(&timed(coin_a)).unwrap();
         assert_eq!(bob.balance(), Value(3));
         assert_eq!(alice.balance(), Value(5));
     }
 
+    /// A finalisation keeps the sigil it signed: a retry resends exactly that
+    /// message, nothing else can be signed meanwhile, and the stored sigil
+    /// survives the keyfile — so no two messages are ever signed under the
+    /// genesis nonce.
     #[test]
-    fn sigil_commits_to_the_post_send_state() {
+    fn a_pending_finalisation_is_resent_unchanged() {
+        let mut w = wallet(21);
+        w.mint(Value(5)).unwrap();
+        let (_, tx) = pay(&mut w, wallet(22).address(), Value(1));
+
+        assert_eq!(w.pending_sigil().copied(), Some(tx.sigil));
+        assert_eq!(w.pending_transaction(), Some(tx.clone()));
+        assert_eq!(w.finalise(), Err(WalletError::PublicationPending));
+        assert_eq!(
+            Wallet::from_keyfile(&w.to_keyfile())
+                .unwrap()
+                .pending_transaction(),
+            Some(tx)
+        );
+    }
+
+    /// A pending sigil is abandoned only once it is provably dead: its
+    /// nullifier unpublished since its anchor, and the anchor `A` or more
+    /// blocks behind the signed tip, so no block will take it. Until then it
+    /// is live and must be resent; once abandoned, the genesis nonce is
+    /// redrawn and a fresh sigil commits a different state.
+    #[test]
+    fn a_dead_finalisation_is_abandoned_with_a_fresh_nonce() {
+        use crate::parameters::A;
+        use crate::testing::{bundle, sigil};
+
+        let mut vrpc = crate::testing::range_vrpc();
+        let vpub = vrpc.validator_pubkey();
+        let window = crate::parameters::B;
+        vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
+        let root1 = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let mut rng: StdRng = rand::make_rng();
+        let mut w = Wallet::generate_at(&mut rng, root1);
+        w.mint(Value(5)).unwrap();
+        let (_, tx) = pay(&mut w, wallet(2).address(), Value(1));
+        let nullifier = tx.sigil.nullifier();
+        assert_eq!(tx.sigil.anchor, root1.digest());
+        let nonce_before = w.state.nullifier_nonce;
+
+        // One block on: unpublished, but still fresh — live.
+        let mut anchor = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let filler = |i: u128, anchor: StateRoot| {
+            let mut bytes = [0u8; 32];
+            bytes[..16].copy_from_slice(&(1_000_000 + i).to_le_bytes());
+            IDSeed(bytes)
+                .genesis_privkey(&ZERO_DIGEST)
+                .sign_account_state(&AccountStateCommitment::dummy(i), anchor.digest())
+        };
+        vrpc.ingest_block(2, [bundle(&[filler(2, anchor)])]);
+        let range = vrpc.range_non_inclusion(nullifier, &root1).unwrap();
+        assert_eq!(
+            w.abandon_dead_finalisation(&vpub, &range, window),
+            Err(WalletError::FinalisationLive)
+        );
+        assert!(w.ratchet_pending());
+
+        // `A` blocks past the anchor: dead.
+        for i in 3..=u128::from(A) + 1 {
+            anchor = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+            vrpc.ingest_block(i as u32, [bundle(&[filler(i, anchor)])]);
+        }
+        let range = vrpc.range_non_inclusion(nullifier, &root1).unwrap();
+        // A range for someone else's nullifier, or one that stops short,
+        // proves nothing about this sigil.
+        let other = vrpc
+            .range_non_inclusion(sigil(9).nullifier(), &root1)
+            .unwrap();
+        assert_eq!(
+            w.abandon_dead_finalisation(&vpub, &other, window),
+            Err(WalletError::ExclusionRejected)
+        );
+        w.abandon_dead_finalisation(&vpub, &range, window).unwrap();
+        assert!(!w.ratchet_pending());
+        assert_ne!(w.state.nullifier_nonce, nonce_before);
+        assert_eq!(w.genesis_nonce, w.state.nullifier_nonce);
+        // The coins are still pending, and the fresh sigil commits a
+        // different message under the new nonce.
+        assert_eq!(w.state.sent_coins.len(), 1);
+        let tip = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        w.try_advance_anchor(
+            tip,
+            &vrpc.root_consistency_between(&root1, &tip).unwrap().proof,
+        )
+        .unwrap();
+        let fresh = w.finalise().unwrap();
+        assert_ne!(fresh.sigil.msg, tx.sigil.msg);
+        assert_eq!(fresh.sigil.nullifier(), nullifier);
+        assert_eq!(fresh.sigil.anchor, tip.digest());
+
+        // A sigil that did land is never abandoned: its nullifier is in the
+        // range, so the exclusion does not verify.
+        vrpc.ingest_block(A + 2, [bundle(&[fresh.sigil])]);
+        for i in u128::from(A) + 3..=2 * u128::from(A) + 2 {
+            anchor = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+            vrpc.ingest_block(i as u32, [bundle(&[filler(i, anchor)])]);
+        }
+        let landed = vrpc.range_non_inclusion(nullifier, &tip).unwrap();
+        assert_eq!(
+            w.abandon_dead_finalisation(&vpub, &landed, window),
+            Err(WalletError::ExclusionRejected)
+        );
+    }
+
+    /// A wallet driven through every relation in the chain, in the order a
+    /// real account meets them: genesis, an incoming coin, an outgoing coin,
+    /// the initialising publication, a ledger-state advance, a second
+    /// outgoing coin, and the ratchet that finalises it.
+    ///
+    /// Each step feeds the relation the wallet's *own* state, sigil and coins,
+    /// and each relation's output account is what the next one consumes — so
+    /// the chain only closes if the wallet computes, at every step, exactly
+    /// the state the relations would accept. The final assertion is that the
+    /// account the chain produces equals the wallet's own.
+    ///
+    /// The states are the wallet's own throughout — snapshots taken as it
+    /// moves — with one reconstruction: the state a sigil commits to is
+    /// rebuilt by replaying `AccountState::send` on the snapshot before it,
+    /// checked to yield the same coins, and checked against the Σ the wallet
+    /// itself kept for the ratchet. The first publication carries two coins, the spec's
+    /// shape: several outgoing-coin transitions on one state, then one
+    /// ratchet that finalises them all.
+    #[test]
+    fn a_wallet_satisfies_the_whole_relation_chain() {
+        use crate::relations::state_transition::{
+            genesis::genesis, incoming_coin::update_incoming_coin_accumulator,
+            initialise::initialise, outgoing_coin::update_outgoing_coin_accumulator,
+            ratchet::ratchet, update_ledger_state::update_ledger_state,
+        };
+        use crate::resource::id::{ID, IDSeed};
+
+        let mut vrpc = crate::testing::range_vrpc();
+        let filler = |n: u128| crate::testing::bundle(&[crate::testing::sigil(n)]);
+        let root_now =
+            |v: &crate::vrpc::FullVrpc| v.non_inclusion(Nullifier::RESERVED).signed_root.root;
+
+        vrpc.ingest_block(1, [filler(9_000_001)]);
+        let root1 = root_now(&vrpc);
+
+        let mut w = wallet(11);
+        let id = ID {
+            randomness: IDSeed(w.seed),
+            ledger_accumulator: w.id_accumulator,
+        };
+        let blind = w.state_blind;
+        let genesis_state = w.state.clone();
+
+        // --- an incoming coin ------------------------------------------
+        let address_blind = IDSeed(w.seed).address_blind(0);
+        let incoming = Coin {
+            identifier: [7u8; 32],
+            recipient: w.address(),
+            amount: Value(10),
+            // Finalised by its sender at the root the wallet will adopt.
+            anchor: root1,
+        };
+        // The sender's validity proof, anchored where it finalised the coin.
+        let coin_proof = crate::relations::coin::CoinProof {
+            coin: incoming,
+            anchor_consistency: crate::ledger::mmr::MmrConsistencyProof::identity(),
+            account: crate::relations::state_transition::AccountValidityProof {
+                relation: crate::relations::state_transition::RelationProof::Ratchet(
+                    crate::relations::state_transition::ratchet::RatchetProof,
+                ),
+                anchor: root1,
+            },
+        };
+        w.receive(&incoming).unwrap();
+        // The coin's root is where the relation moves the ledger state, by
+        // consistency from the genesis root; the wallet makes the same move.
+        let genesis_to_root1 = vrpc
+            .root_consistency_between(&StateRoot::genesis(), &root1)
+            .expect("a real gap from genesis");
+        w.try_advance_anchor(root1, &genesis_to_root1.proof)
+            .unwrap();
+        let received_state = w.state.clone();
+
+        // --- two spends, one publication --------------------------------
+        let payee = wallet(12).address();
+        let sent = w.send(payee, Value(4)).unwrap();
+        let sent_state = {
+            let mut s = received_state.clone();
+            assert_eq!(s.send(payee, Value(4)).unwrap(), sent);
+            s
+        };
+        let sent_more = w.send(payee, Value(1)).unwrap();
+        let sent_more_state = {
+            let mut s = sent_state.clone();
+            assert_eq!(s.send(payee, Value(1)).unwrap(), sent_more);
+            s
+        };
+        assert!(!w.ratchet_pending());
+        let first_tx = w.finalise().unwrap();
+        let first_sigil = first_tx.sigil;
+        assert_eq!(first_sigil.msg, sent_more_state.commit(blind));
+        // The wallet keeps Σ itself for the relation that will finalise it.
+        assert!(w.ratchet_pending());
+        assert_eq!(w.state, sent_more_state);
+
+        // --- publish it ------------------------------------------------
+        let first_exclusion = vrpc
+            .range_non_inclusion(
+                Nullifier::from(sent_more_state.pubkey),
+                &sent_more_state.anchor,
+            )
+            .expect("a real range within retention");
+        vrpc.ingest_block(2, [crate::testing::bundle(&[first_sigil])]);
+        let first_publication = vrpc
+            .inclusion(first_sigil.nullifier())
+            .expect("the wallet's sigil was ingested");
+        let first_consistency = vrpc
+            .root_consistency_between(&root1, &first_publication.signed_root.root)
+            .expect("a real gap");
+        let first_publication_root = first_publication.signed_root.root;
+        // `finalise` hands back the coins with their times set — what a payee
+        // is given. The relation is finalising them, so it takes them as they
+        // still sit in `sentCoins`, unanchored.
+        let handed_over = w
+            .ratchet(
+                &first_publication,
+                &vrpc.validator_pubkey(),
+                &first_consistency.proof,
+            )
+            .unwrap();
+        assert_eq!(
+            handed_over,
+            vec![
+                sent.anchored(first_publication_root),
+                sent_more.anchored(first_publication_root)
+            ]
+        );
+        let initialised_state = w.state.clone();
+
+        // --- relations 0, 4, 5, 1 --------------------------------------
+        let account = genesis(id, genesis_state);
+        let account = update_incoming_coin_accumulator(
+            account,
+            received_state,
+            coin_proof,
+            address_blind,
+            genesis_to_root1,
+        );
+        let account = update_outgoing_coin_accumulator(account, sent_state, sent);
+        let account = update_outgoing_coin_accumulator(account, sent_more_state, sent_more);
+        let account = initialise(
+            id,
+            account,
+            initialised_state.clone(),
+            blind,
+            first_sigil,
+            ExclusionEvidence {
+                range: first_exclusion,
+                chain: first_consistency.proof.clone(),
+            },
+            first_publication,
+            vec![sent, sent_more],
+            first_consistency,
+            crate::parameters::B,
+        );
+        assert_eq!(account.state, w.state);
+
+        // --- relation 2: a ledger-state advance -------------------------
+        vrpc.ingest_block(3, [filler(9_000_003)]);
+        let root3 = root_now(&vrpc);
+        let advance = vrpc
+            .root_consistency_between(&w.ledger_state(), &root3)
+            .expect("a real gap");
+        w.try_advance_anchor(root3, &advance.proof).unwrap();
+        let advanced_state = w.state.clone();
+        let account = update_ledger_state(account, advanced_state, advance);
+        assert_eq!(account.state, w.state);
+
+        // --- relations 5 and 3: a second spend, ratcheted ---------------
+        let (sent_again, second_tx) = pay(&mut w, payee, Value(3));
+        let second_sigil = second_tx.sigil;
+        let sent_again_state = {
+            let mut s = account.state.clone();
+            assert_eq!(s.send(payee, Value(3)).unwrap(), sent_again);
+            s
+        };
+        assert_eq!(second_sigil.msg, sent_again_state.commit(blind));
+        assert!(w.ratchet_pending());
+        assert_eq!(w.state, sent_again_state);
+
+        let second_exclusion = vrpc
+            .range_non_inclusion(
+                Nullifier::from(sent_again_state.pubkey),
+                &account.state.anchor,
+            )
+            .expect("a real range within retention");
+        vrpc.ingest_block(4, [crate::testing::bundle(&[second_sigil])]);
+        let second_publication = vrpc
+            .inclusion(second_sigil.nullifier())
+            .expect("the wallet's second sigil was ingested");
+        let second_consistency = vrpc
+            .root_consistency_between(&root3, &second_publication.signed_root.root)
+            .expect("a real gap");
+        w.ratchet(
+            &second_publication,
+            &vrpc.validator_pubkey(),
+            &second_consistency.proof,
+        )
+        .unwrap();
+
+        let account = update_outgoing_coin_accumulator(account, sent_again_state, sent_again);
+        let account = ratchet(
+            account,
+            w.state.clone(),
+            blind,
+            second_sigil,
+            ExclusionEvidence {
+                range: second_exclusion,
+                chain: second_consistency.proof.clone(),
+            },
+            second_publication,
+            vec![sent_again],
+            second_consistency,
+            crate::parameters::B,
+        );
+
+        assert_eq!(account.state, w.state);
+        assert!(account.state.initialised);
+        // 10 received, 4 + 1 + 3 sent.
+        assert_eq!(account.state.balance, Value(2));
+    }
+
+    /// A real wallet's state, driven through the relation that checks it.
+    ///
+    /// `send` then [`Wallet::finalise`] must land on exactly the state
+    /// [`check_advance`](crate::relations::state_transition) computes for the
+    /// same transition — the keys shifted, both ledger fields at the
+    /// publication's root, and the sent coin moved with its time set. Before
+    /// `finalise` existed the wallet left `anchor` at its creation value, which
+    /// no relation would have accepted.
+    ///
+    /// Everything checked here is the wallet's own output — including the
+    /// sigil `send` returns, which is the point: the wallet and the relation
+    /// have to agree on what that sigil commits to.
+    #[test]
+    fn a_finalised_wallet_state_satisfies_the_ratchet_relation() {
+        use crate::relations::state_transition::{
+            Account, AccountValidityProof, RelationProof, initialise::InitialiseProof,
+            ratchet::ratchet,
+        };
+
+        let mut w = wallet(3);
+        w.mint(Value(10)).unwrap();
+        // A wallet's first spend is really an initialise; this one is checked
+        // against `ratchet`, so it stands in for a wallet that has already
+        // published a sigil. The flag is inside the commitment, so it has to
+        // be set before the wallet signs.
+        w.state.initialised = true;
+
+        let mut vrpc = crate::testing::range_vrpc();
+        vrpc.ingest_block(
+            1,
+            [crate::testing::bundle(&[crate::testing::sigil(2_000_001)])],
+        );
+        // The wallet signs against the root it holds, so anchor it there.
+        let held = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        w.anchor_ledger_state(held);
+        let before = w.state.clone();
+        let exclusion = vrpc
+            .range_non_inclusion(Nullifier::from(before.pubkey), &before.anchor)
+            .expect("a real range within retention");
+
+        // `prior` for the ratchet relation is the state *after* the coin was
+        // added — what `AccountState::send` produces on its own, and what
+        // the wallet's `finalise` signs.
+        let recipient = wallet(4).address();
+        let mut with_coin = before.clone();
+        let expected_coin = with_coin.send(recipient, Value(3)).unwrap();
+
+        let (coin, tx) = pay(&mut w, recipient, Value(3));
+        assert_eq!(coin, expected_coin);
+        // Signed over the state being finalised, at the root the exclusion
+        // range ends on.
+        let sigil = tx.sigil;
+        assert_eq!(sigil.msg, with_coin.commit(w.state_blind));
+        assert_eq!(sigil.anchor, exclusion.signed_root.root.digest());
+        vrpc.ingest_block(2, [crate::testing::bundle(&[sigil])]);
+        let publication = vrpc
+            .inclusion(sigil.nullifier())
+            .expect("sigil was ingested");
+
+        let handed_over = w
+            .ratchet(
+                &publication,
+                &vrpc.validator_pubkey(),
+                &vrpc
+                    .root_consistency_between(&held, &publication.signed_root.root)
+                    .unwrap()
+                    .proof,
+            )
+            .unwrap();
+        // What `finalise` hands back is the coin as it now sits in
+        // `finalisedOutgoingCoins` — the transferable form, time set.
+        assert_eq!(
+            handed_over,
+            vec![coin.anchored(publication.signed_root.root)]
+        );
+        assert_eq!(w.state.finalised_sent_coins, vec![handed_over[0]]);
+        assert!(handed_over[0].is_finalised());
+        assert!(!coin.is_finalised());
+
+        let prior = Account {
+            proof: AccountValidityProof {
+                relation: RelationProof::Initialise(InitialiseProof),
+                anchor: with_coin.anchor,
+            },
+            state: with_coin,
+        };
+        // The prior held root 1; the publication root is a real advance from
+        // it, so the relation takes the same consistency proof the wallet did.
+        let advance = vrpc
+            .root_consistency_between(&held, &publication.signed_root.root)
+            .unwrap();
+        let accepted = ratchet(
+            prior,
+            w.state.clone(),
+            w.state_blind,
+            sigil,
+            ExclusionEvidence {
+                range: exclusion,
+                chain: advance.proof.clone(),
+            },
+            publication,
+            vec![coin],
+            advance,
+            crate::parameters::B,
+        );
+        assert_eq!(accepted.state, w.state);
+        assert_eq!(w.state.anchor, w.state.ledger_state);
+        assert!(w.state.sent_coins.is_empty());
+        assert_eq!(w.state.finalised_sent_coins.len(), 1);
+    }
+
+    /// The sigil commits to Σ — the state it *finalises*, coin already in
+    /// `sentCoins` and keys not yet rotated — not to the successor the send
+    /// leaves behind. That is what `check_advance` opens against the finalised
+    /// state and what the `k + e·x = s` challenge hashes.
+    #[test]
+    fn sigil_commits_to_the_state_being_finalised() {
         let mut w = wallet(1);
         w.mint(Value(10)).unwrap();
-        let (_, tx) = w.send(wallet(2).address(), Value(3)).unwrap();
-        // The signed commitment opens to the wallet's state *after* the send:
-        // post-debit, with the rotated (next) ephemeral key bound in.
-        assert_eq!(tx.sigil.msg, w.state.commit(w.state_blind));
+        let recipient = wallet(2).address();
+
+        // Σ, rebuilt independently: the same debit and the same coin.
+        let mut finalised = w.state.clone();
+        finalised.send(recipient, Value(3)).unwrap();
+
+        let (_, tx) = pay(&mut w, recipient, Value(3));
+        assert_eq!(tx.sigil.msg, finalised.commit(w.state_blind));
+        // The sigil nullifies Σ's own key, the one it commits to — and the
+        // wallet still holds Σ until the ratchet.
+        assert_eq!(tx.sigil.pubkey, finalised.pubkey);
+        assert!(w.ratchet_pending());
+        assert_eq!(w.state, finalised);
+        // Not the successor state, which the *next* sigil will commit to.
+        land(&mut w, &mut test_archive(), 1, &tx);
+        assert_ne!(tx.sigil.msg, w.state.commit(w.state_blind));
         // It is hidden by the wallet's blind — a different opening fails.
-        assert_ne!(tx.sigil.msg, w.state.commit(w.state_blind ^ 1));
+        assert_ne!(tx.sigil.msg, finalised.commit(w.state_blind ^ 1));
     }
 
     /// The genesis transition signs with the nonce it commits — the one
@@ -861,7 +1715,7 @@ mod tests {
         let mut w = wallet(1);
         w.mint(Value(10)).unwrap();
 
-        let (_, first) = w.send(wallet(2).address(), Value(3)).unwrap();
+        let (_, first) = pay(&mut w, wallet(2).address(), Value(3));
         // BIP340 puts R in the first 32 bytes of the signature, and it is the
         // R of the k the wallet kept as the Initialise witness.
         let witness = PrivateKey(w.genesis_nonce.expect("genesis nonce kept"));
@@ -873,8 +1727,9 @@ mod tests {
 
         // The ratcheted state commits no nonce at all — nothing constrains
         // one — and the next signature picks its own.
+        land(&mut w, &mut test_archive(), 1, &first);
         assert_eq!(w.state.nullifier_nonce, None);
-        let (_, second) = w.send(wallet(2).address(), Value(3)).unwrap();
+        let (_, second) = pay(&mut w, wallet(2).address(), Value(3));
         assert_eq!(w.state.nullifier_nonce, None);
         assert!(second.sigil.verify(&second.sigil.sig));
         assert_ne!(
@@ -891,7 +1746,7 @@ mod tests {
         let attempt = |amount: u64| {
             let mut w = wallet(1);
             w.mint(Value(10)).unwrap();
-            let (_, tx) = w.send(wallet(2).address(), Value(amount)).unwrap();
+            let (_, tx) = pay(&mut w, wallet(2).address(), Value(amount));
             tx.sigil
         };
         // Same wallet state, a retry with different terms: same key exposed...
@@ -915,31 +1770,38 @@ mod tests {
         let (spending, upcoming) = (w.state.pubkey, w.state.nullifier_pubkey);
         assert_ne!(spending, upcoming);
 
-        let (_, tx) = w.send(wallet(2).address(), Value(3)).unwrap();
-        // The key the sigil exposed is the one the spent state named `pubkey`.
-        assert_eq!(tx.sigil.nullifier(), spending.to_bytes());
-        assert_eq!(w.last_nullifier(), Some(spending.to_bytes()));
+        let (_, tx) = pay(&mut w, wallet(2).address(), Value(3));
+        // The key the sigil exposed is the one the state named `pubkey`; it
+        // stays the state's key until the ratchet.
+        assert_eq!(tx.sigil.nullifier(), Nullifier::from(spending));
+        assert_eq!(w.last_nullifier(), Some(Nullifier::from(spending)));
+        assert_eq!(w.state.pubkey, spending);
+        // The ratchet shifts the schedule: the upcoming key moves to the
+        // front, and a further key enters behind it.
+        let mut archive = test_archive();
+        land(&mut w, &mut archive, 1, &tx);
+        assert_eq!(w.last_nullifier(), Some(Nullifier::from(spending)));
         assert_eq!(w.state.pubkey, upcoming);
-        // ...and a further key entered behind it.
         assert_ne!(w.state.nullifier_pubkey, upcoming);
 
-        // The next send exposes what is now `pubkey`, so each key is named a
-        // full transition before the sigil that reveals it.
+        // The next finalisation exposes what is now `pubkey`, so each key is
+        // named a full transition before the sigil that reveals it.
         let next = w.state.nullifier_pubkey;
-        let (_, tx) = w.send(wallet(2).address(), Value(3)).unwrap();
-        assert_eq!(tx.sigil.nullifier(), upcoming.to_bytes());
+        let (_, tx) = pay(&mut w, wallet(2).address(), Value(3));
+        assert_eq!(tx.sigil.nullifier(), Nullifier::from(upcoming));
+        land(&mut w, &mut archive, 2, &tx);
         assert_eq!(w.state.pubkey, next);
     }
 
     /// The spent key is recoverable as [`Wallet::last_nullifier`], which is
-    /// what a `confirm` looks for on the ledger.
+    /// what a `ratchet` looks for on the ledger.
     #[test]
     fn the_spent_key_is_recoverable_as_the_last_nullifier() {
         let mut w = wallet(1);
         w.mint(Value(10)).unwrap();
         assert_eq!(w.last_nullifier(), None);
 
-        let (_, tx) = w.send(wallet(2).address(), Value(3)).unwrap();
+        let (_, tx) = pay(&mut w, wallet(2).address(), Value(3));
         assert_eq!(w.last_nullifier(), Some(tx.sigil.nullifier()));
         // ...and it survives the keyfile round-trip, since the rotation index
         // does.
@@ -957,26 +1819,24 @@ mod tests {
         // The anchored send's nullifier is known in advance, and its sigil
         // commits to the anchored state.
         let expected_nullifier = w.next_nullifier();
-        let (_, tx) = w.send(wallet(2).address(), Value(3)).unwrap();
+        let mut finalised = w.state.clone();
+        finalised.send(wallet(2).address(), Value(3)).unwrap();
+        let (_, tx) = pay(&mut w, wallet(2).address(), Value(3));
+        finalised.nullifier_nonce = w.genesis_nonce;
         assert_eq!(tx.sigil.nullifier(), expected_nullifier);
-        // ...and is remembered for a later `confirm`.
+        // ...and is remembered for a later `ratchet`.
         assert_eq!(w.last_nullifier(), Some(expected_nullifier));
-        assert_eq!(tx.sigil.msg, w.state.commit(w.state_blind));
+        assert_eq!(tx.sigil.msg, finalised.commit(w.state_blind));
 
         // A different anchor opens to a different commitment.
-        let mut other = w.clone();
-        other.anchor_ledger_state(StateRoot::empty());
-        assert_ne!(tx.sigil.msg, other.state.commit(other.state_blind));
+        let mut other = finalised.clone();
+        other.ledger_state = StateRoot::empty();
+        assert_ne!(tx.sigil.msg, other.commit(w.state_blind));
 
         // The anchor survives the keyfile round-trip.
         let reloaded = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
         assert_eq!(reloaded, w);
         assert_eq!(reloaded.state.ledger_state, root);
-    }
-
-    /// Shorthand for [`HistoryPoint::at_leaf_count`] in test assertions.
-    fn at(leaves: u64) -> HistoryPoint {
-        HistoryPoint::at_leaf_count(leaves)
     }
 
     fn root(byte: u8) -> StateRoot {
@@ -1001,7 +1861,7 @@ mod tests {
 
         // The identity digest and the genesis key hash the same two inputs, so
         // they must be domain-separated — never the same value.
-        assert_ne!(a.identity(), a.next_nullifier());
+        assert_ne!(a.identity(), a.next_nullifier().0);
 
         // The committed state pins the identity, and every address opens to it.
         assert_eq!(a.state.identity, a.identity());
@@ -1016,7 +1876,11 @@ mod tests {
         let mut w = Wallet::generate(&mut rng);
         let (nullifier, address, identity) = (w.next_nullifier(), w.address(), w.identity());
         w.anchor_ledger_state(root(9));
-        w.try_advance_anchor(root(9), at(5), None).unwrap();
+        w.try_advance_anchor(
+            root(9),
+            &crate::ledger::mmr::MmrConsistencyProof::identity(),
+        )
+        .unwrap();
         assert_eq!(w.next_nullifier(), nullifier);
         assert_eq!(w.address(), address);
         assert_eq!(w.identity(), identity);
@@ -1042,8 +1906,8 @@ mod tests {
 
         // Alice pays each one; Bob credits all three.
         for (i, address) in [first, second, third].into_iter().enumerate() {
-            let (coin, _tx) = alice.send(address, Value(1)).unwrap();
-            bob.receive(&coin).unwrap();
+            let coin = alice.send(address, Value(1)).unwrap();
+            bob.receive(&timed(coin)).unwrap();
             assert_eq!(bob.balance(), Value(i as u64 + 1));
         }
 
@@ -1051,8 +1915,11 @@ mod tests {
         // derive Bob's blinds (they are a public function of a seed she could
         // guess at) — but the receive check reads the identity from the account
         // being credited, so hers never matches.
-        let (coin, _tx) = alice.send(second, Value(5)).unwrap();
-        assert_eq!(mallory.receive(&coin), Err(BalanceError::WrongRecipient));
+        let coin = alice.send(second, Value(5)).unwrap();
+        assert_eq!(
+            mallory.receive(&timed(coin)),
+            Err(WalletError::Balance(BalanceError::WrongRecipient))
+        );
         assert_eq!(
             mallory
                 .state
@@ -1067,17 +1934,24 @@ mod tests {
         // An address Bob has not issued is not receivable, even though it is
         // derivable from his own seed.
         let unissued = bob.address_at(bob.addresses_issued() + 5);
-        let (coin, _tx) = alice.send(unissued, Value(1)).unwrap();
-        assert_eq!(bob.receive(&coin), Err(BalanceError::WrongRecipient));
+        let coin = alice.send(unissued, Value(1)).unwrap();
+        assert_eq!(
+            bob.receive(&timed(coin)),
+            Err(WalletError::Balance(BalanceError::WrongRecipient))
+        );
 
         // Duplicate-coin rejection is unchanged, whichever address was used.
-        let (coin, _tx) = alice.send(third, Value(2)).unwrap();
-        bob.receive(&coin).unwrap();
-        assert_eq!(bob.receive(&coin), Err(BalanceError::AlreadyReceived));
+        let coin = alice.send(third, Value(2)).unwrap();
+        bob.receive(&timed(coin)).unwrap();
+        assert_eq!(
+            bob.receive(&timed(coin)),
+            Err(WalletError::Balance(BalanceError::AlreadyReceived))
+        );
     }
 
-    /// Both generate paths yield a sound range anchor: cold (empty accumulator)
-    /// ranges over all history, warm (a known root) from that root's point.
+    /// Both generate paths yield a sound range anchor: cold (the genesis
+    /// root) ranges over all history, warm (a known root) from that root's
+    /// point.
     #[test]
     fn cold_and_warm_generate_both_yield_a_sound_range_anchor() {
         use crate::archive::Archive;
@@ -1087,65 +1961,51 @@ mod tests {
         let key = validator_key(5);
         let vpub = key.public();
         let mut archive = Archive::new(B, key);
+        let mut roots = Vec::new();
         for i in 1..=4u128 {
             archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
+            roots.push(archive.signed_root().root);
         }
-        let tip = archive
-            .inclusion(sigil(1).nullifier())
-            .unwrap()
-            .history_leaves; // 4
         let mut rng: StdRng = rand::make_rng();
 
         // Cold: generated with no root at all — the bound accumulator is the
-        // empty ledger's root, and the range starts at the first leaf.
+        // genesis root, and the range starts at the first block.
         let cold = Wallet::generate(&mut rng);
-        assert_eq!(cold.id_accumulator(), ZERO_DIGEST);
-        assert_eq!(cold.key_anchor(), HistoryPoint::GENESIS);
-        assert_eq!(cold.range_anchor(), at(1));
+        assert_eq!(cold.id_accumulator(), StateRoot::genesis().digest());
+        assert_eq!(cold.anchor(), StateRoot::genesis());
         assert_ne!(cold.address(), cold.address_at(1));
         let range = archive
-            .range_non_inclusion(cold.next_nullifier(), at(1), at(tip))
+            .range_non_inclusion(cold.next_nullifier(), &StateRoot::genesis())
             .unwrap();
-        assert_eq!(
-            cold.verify_lifetime_uniqueness(&range, &vpub, at(tip), B),
-            Ok(())
-        );
+        assert_eq!(cold.verify_lifetime_uniqueness(&range, &vpub, B), Ok(()));
         // A range skipping the early history the cold anchor demands is refused.
         let short = archive
-            .range_non_inclusion(cold.next_nullifier(), at(2), at(tip))
+            .range_non_inclusion(cold.next_nullifier(), &roots[1])
             .unwrap();
         assert_eq!(
-            cold.verify_lifetime_uniqueness(&short, &vpub, at(tip), B),
+            cold.verify_lifetime_uniqueness(&short, &vpub, B),
             Err(WalletError::NotLifetimeUnique)
         );
 
         // Warm: generated against the tip, whose root digest the ID
         // binds, so the range is short.
         let tip_root = archive.signed_root().root;
-        let warm = Wallet::generate_at(&mut rng, tip_root, at(tip));
+        let warm = Wallet::generate_at(&mut rng, tip_root);
         assert_eq!(warm.id_accumulator(), tip_root.digest());
-        assert_eq!(warm.range_anchor(), at(tip));
+        assert_eq!(warm.anchor(), tip_root);
         let range = archive
-            .range_non_inclusion(warm.next_nullifier(), at(tip), at(tip))
+            .range_non_inclusion(warm.next_nullifier(), &tip_root)
             .unwrap();
-        assert_eq!(
-            warm.verify_lifetime_uniqueness(&range, &vpub, at(tip), B),
-            Ok(())
-        );
-
-        // The empty accumulator cannot back an anchor, so it degrades to the
-        // cold binding rather than pinning the named point.
-        let degraded = Wallet::generate_at(&mut rng, StateRoot::empty(), at(tip));
-        assert_eq!(degraded.id_accumulator(), ZERO_DIGEST);
-        assert_eq!(degraded.key_anchor(), HistoryPoint::GENESIS);
+        assert_eq!(range.range.tiles.len(), 1);
+        assert_eq!(warm.verify_lifetime_uniqueness(&range, &vpub, B), Ok(()));
 
         // Different accumulators mean different accounts.
         assert_ne!(cold.identity(), warm.identity());
     }
 
     /// A warm generate anchors the account's ledger state at the bound root
-    /// (the spec's Genesis constraint), so there is no trust-on-first-use
-    /// window: a newer root must prove itself an append-only successor.
+    /// (the spec's Genesis constraint): a newer root must prove itself an
+    /// append-only successor of it.
     #[test]
     fn warm_generate_anchors_the_ledger_state_at_the_bound_root() {
         use crate::ledger::{Archival, Ledger, LedgerConfig};
@@ -1156,16 +2016,15 @@ mod tests {
         let (root1, leaves1) = (ledger.root(), ledger.history_leaf_count());
 
         let mut rng: StdRng = rand::make_rng();
-        let mut w = Wallet::generate_at(&mut rng, root1, at(leaves1));
-        assert!(w.is_anchored());
-        assert_eq!(w.anchor(), at(leaves1));
+        let mut w = Wallet::generate_at(&mut rng, root1);
         assert_eq!(w.state.ledger_state, root1);
 
-        // A root that does not prove itself a successor is refused outright —
-        // no trust-on-first-use for a warm wallet.
+        // A root that does not prove itself a successor is refused outright.
         assert_eq!(
-            w.clone()
-                .try_advance_anchor(StateRoot([9u8; 32]), at(leaves1 + 1), None),
+            w.clone().try_advance_anchor(
+                StateRoot([9u8; 32]),
+                &crate::ledger::mmr::MmrConsistencyProof::identity()
+            ),
             Err(WalletError::UnchainableRoot)
         );
 
@@ -1173,19 +2032,28 @@ mod tests {
         ledger.ingest_block(2, [bundle(&[sigil(2)])]);
         let (root2, leaves2) = (ledger.root(), ledger.history_leaf_count());
         let proof = ledger.history_consistency_proof(leaves1, leaves2).unwrap();
-        w.try_advance_anchor(root2, at(leaves2), Some(&proof))
-            .unwrap();
-        assert_eq!(w.anchor(), at(leaves2));
+        w.try_advance_anchor(root2, &proof).unwrap();
+        assert_eq!(w.ledger_state(), root2);
 
-        // A first spend's sigil is anchored to the bound root's lineage, not
-        // the empty root: the wallet had a real anchor from birth.
+        // A first spend's sigil is anchored to the bound root's lineage: the
+        // wallet had a real anchor from birth.
         w.mint(Value(2)).unwrap();
-        let (_, tx) = w.send(wallet(2).address(), Value(1)).unwrap();
+        let (_, tx) = pay(&mut w, wallet(2).address(), Value(1));
         assert_eq!(tx.sigil.anchor, root2.digest());
 
-        // Cold generation stays unanchored: trust-on-first-use remains the
-        // only option when no root was known at creation.
-        assert!(!Wallet::generate(&mut rng).is_anchored());
+        // Cold generation binds the genesis root, which is real history too:
+        // its first advance also needs a consistency proof.
+        let mut cold = Wallet::generate(&mut rng);
+        assert_eq!(cold.ledger_state(), StateRoot::genesis());
+        assert_eq!(
+            cold.try_advance_anchor(root2, &crate::ledger::mmr::MmrConsistencyProof::identity()),
+            Err(WalletError::UnchainableRoot)
+        );
+        cold.try_advance_anchor(
+            root2,
+            &ledger.history_consistency_proof(1, leaves2).unwrap(),
+        )
+        .unwrap();
     }
 
     /// Seed-only recovery: the blinds are derived, so the keyfile needs to
@@ -1219,106 +2087,104 @@ mod tests {
         let key = validator_key(5);
         let vpub = key.public();
         let mut archive = Archive::new(B, key);
-        let leaves = |archive: &Archive| {
-            archive
-                .inclusion(sigil(1).nullifier())
-                .expect("block 1 was ingested")
-                .history_leaves
-        };
         for i in 1..=3u128 {
             archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
 
         // Generated warm against the archive's current root: the ID, and so the
-        // genesis key, cannot predate that point, where the range starts.
-        let anchor = leaves(&archive); // 3
+        // genesis key, cannot predate that root, where the range starts.
+        let anchor = archive.signed_root().root;
         let mut rng: StdRng = rand::make_rng();
-        let mut w = Wallet::generate_at(&mut rng, archive.signed_root().root, at(anchor));
+        let mut w = Wallet::generate_at(&mut rng, anchor);
         w.mint(Value(10)).unwrap();
-        assert_eq!(w.key_anchor(), at(anchor));
-        assert_eq!(w.range_anchor(), at(anchor));
+        assert_eq!(w.anchor(), anchor);
 
         // History moves on well past the window B.
         for i in 4..=8u128 {
             archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
-        let tip = leaves(&archive); // 8
+        let tip = archive.signed_root().root;
         let nullifier = w.next_nullifier();
 
-        // Unspent since the key existed: the range over [3, 8] verifies.
-        let range = archive
-            .range_non_inclusion(nullifier, w.key_anchor(), at(tip))
-            .unwrap();
-        assert_eq!(
-            w.verify_lifetime_uniqueness(&range, &vpub, at(tip), B),
-            Ok(())
-        );
+        // Unspent since the key existed: the range from the anchor's block
+        // (ordinal 2) to the tip (ordinal 7) verifies.
+        let range = archive.range_non_inclusion(nullifier, &anchor).unwrap();
+        assert_eq!(w.verify_lifetime_uniqueness(&range, &vpub, B), Ok(()));
 
         // A server shrinking the range to nothing is rejected: the wallet checks
-        // against its own anchor, which the response no longer matches.
-        let trivial = archive
-            .range_non_inclusion(nullifier, at(tip), at(tip))
-            .unwrap();
+        // against its own anchor, whose block the response no longer opens.
+        let trivial = archive.range_non_inclusion(nullifier, &tip).unwrap();
         assert_eq!(
-            w.verify_lifetime_uniqueness(&trivial, &vpub, at(tip), B),
+            w.verify_lifetime_uniqueness(&trivial, &vpub, B),
             Err(WalletError::NotLifetimeUnique)
         );
         // Likewise a genuine range that stops short of the tip.
-        let short = archive
-            .range_non_inclusion(nullifier, w.key_anchor(), at(tip - 1))
-            .unwrap();
+        let mut short = range.clone();
+        short.range.tiles.pop();
         assert_eq!(
-            w.verify_lifetime_uniqueness(&short, &vpub, at(tip), B),
+            w.verify_lifetime_uniqueness(&short, &vpub, B),
             Err(WalletError::NotLifetimeUnique)
         );
         // ...and a range for the right span pinned to a different validator.
         let other = validator_key(6).public();
         assert_eq!(
-            w.verify_lifetime_uniqueness(&range, &other, at(tip), B),
+            w.verify_lifetime_uniqueness(&range, &other, B),
             Err(WalletError::NotLifetimeUnique)
         );
     }
 
     #[test]
-    fn the_key_anchor_advances_with_each_spend() {
-        use crate::ledger::{Archival, Ledger, LedgerConfig};
+    fn the_anchor_advances_with_each_ratchet() {
         use crate::testing::{bundle, sigil};
 
-        let mut ledger = Ledger::<Archival>::new(LedgerConfig::new(4));
-        ledger.ingest_block(1, [bundle(&[sigil(1)])]);
+        let mut archive = test_archive();
+        archive.ingest_block(1, [bundle(&[sigil(1)])]);
 
         // Generated warm: the genesis key's origin is the root the ID bound,
-        // fixed at generate and unmoved by a later anchor.
-        let (root1, leaves1) = (ledger.root(), ledger.history_leaf_count());
+        // fixed at generate and unmoved by a later ledger-state advance.
+        let root1 = archive.signed_root().root;
         let mut rng: StdRng = rand::make_rng();
-        let mut w = Wallet::generate_at(&mut rng, root1, at(leaves1));
+        let mut w = Wallet::generate_at(&mut rng, root1);
         w.mint(Value(10)).unwrap();
-        assert_eq!(w.key_anchor(), at(leaves1));
-        w.try_advance_anchor(root1, at(leaves1), None).unwrap();
-        assert_eq!(w.key_anchor(), at(leaves1));
-
-        // Spending rotates in the next key, committed by a sigil anchored to
-        // `root1`, so its lifetime also starts at `leaves1`.
-        w.send(wallet(2).address(), Value(1)).unwrap();
-        assert_eq!(w.key_anchor(), at(leaves1));
-
-        // Advance the anchor over two more blocks, then spend again: the key
-        // that spend rotates in only becomes spendable from the new root.
-        ledger.ingest_block(2, [bundle(&[sigil(2)])]);
-        ledger.ingest_block(3, [bundle(&[sigil(3)])]);
-        let (root3, leaves3) = (ledger.root(), ledger.history_leaf_count());
-        let proof = ledger.history_consistency_proof(leaves1, leaves3).unwrap();
-        w.try_advance_anchor(root3, at(leaves3), Some(&proof))
+        assert_eq!(w.anchor(), root1);
+        w.try_advance_anchor(root1, &crate::ledger::mmr::MmrConsistencyProof::identity())
             .unwrap();
-        // Advancing the anchor alone does not move a key that already exists.
-        assert_eq!(w.key_anchor(), at(leaves1));
-        w.send(wallet(2).address(), Value(1)).unwrap();
-        assert_eq!(w.key_anchor(), at(leaves3));
+        assert_eq!(w.anchor(), root1);
 
-        // The anchor is part of the wallet's own key history, so it persists.
+        // Publishing rotates in the next key; finalising moves nothing, and
+        // the ratchet anchors the key at the root of the block the sigil
+        // landed in.
+        let (_, tx) = pay(&mut w, wallet(2).address(), Value(1));
+        assert_eq!(w.anchor(), root1);
+        let landed = land(&mut w, &mut archive, 2, &tx);
+        assert_eq!(w.anchor(), landed.signed_root.root);
+        assert_eq!(w.ledger_state(), landed.signed_root.root);
+
+        // Advance the ledger state over two more blocks, then publish again:
+        // the key that publication rotates in only becomes spendable from
+        // the block it lands in.
+        archive.ingest_block(3, [bundle(&[sigil(3)])]);
+        archive.ingest_block(4, [bundle(&[sigil(4)])]);
+        let root4 = archive.signed_root().root;
+        let advance = archive
+            .root_consistency_between(&w.ledger_state(), &root4)
+            .unwrap();
+        w.try_advance_anchor(root4, &advance.proof).unwrap();
+        // Advancing the ledger state alone does not move a key that already
+        // exists, and neither does finalising: the key the sigil commits to
+        // becomes the account's at the ratchet, anchored at the block the
+        // sigil landed in.
+        assert_eq!(w.anchor(), landed.signed_root.root);
+        let (_, tx) = pay(&mut w, wallet(2).address(), Value(1));
+        assert_eq!(w.anchor(), landed.signed_root.root);
+        let landed_again = land(&mut w, &mut archive, 5, &tx);
+        assert_eq!(w.anchor(), landed_again.signed_root.root);
+        assert_ne!(landed_again.signed_root.root, root4);
+
+        // The anchor is committed state, so it persists.
         assert_eq!(
-            Wallet::from_keyfile(&w.to_keyfile()).unwrap().key_anchor(),
-            at(leaves3)
+            Wallet::from_keyfile(&w.to_keyfile()).unwrap().anchor(),
+            landed_again.signed_root.root
         );
     }
 
@@ -1335,19 +2201,16 @@ mod tests {
         let mut archive = Archive::new(B, key);
         archive.ingest_block(1, [bundle(&[sigil(1)])]);
 
-        let anchor = archive
-            .inclusion(sigil(1).nullifier())
-            .unwrap()
-            .history_leaves;
+        let anchor = archive.signed_root().root;
         let mut rng: StdRng = rand::make_rng();
-        let mut w = Wallet::generate_at(&mut rng, archive.signed_root().root, at(anchor));
+        let mut w = Wallet::generate_at(&mut rng, anchor);
         w.mint(Value(10)).unwrap();
-        w.try_advance_anchor(archive.signed_root().root, at(anchor), None)
+        w.try_advance_anchor(anchor, &crate::ledger::mmr::MmrConsistencyProof::identity())
             .unwrap();
 
         // The genesis key gets spent; `stale` is a copy that has not noticed.
         let stale = w.clone();
-        let (_coin, tx) = w.send(wallet(2).address(), Value(3)).unwrap();
+        let (_coin, tx) = pay(&mut w, wallet(2).address(), Value(3));
         assert_eq!(tx.sigil.nullifier(), stale.next_nullifier());
         archive.ingest_block(2, [bundle(&[tx.sigil])]);
 
@@ -1356,26 +2219,23 @@ mod tests {
         for i in 3..=6u128 {
             archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
-        let tip = archive
-            .inclusion(sigil(1).nullifier())
-            .unwrap()
-            .history_leaves;
+        let tip = archive.signed_root().root;
         let nullifier = stale.next_nullifier();
         assert!(
             archive
-                .range_non_inclusion(nullifier, at(tip), at(tip))
+                .range_non_inclusion(nullifier, &tip)
                 .unwrap()
-                .verify(&vpub, &nullifier, at(tip), at(tip), B),
+                .verify(&vpub, &nullifier, &tip, B),
             "the window has forgotten the spend — this is the gap the range closes"
         );
 
         // ...but the lifetime range, anchored where the key was created, still
         // sees it and refuses.
         let range = archive
-            .range_non_inclusion(nullifier, stale.key_anchor(), at(tip))
+            .range_non_inclusion(nullifier, &stale.anchor())
             .unwrap();
         assert_eq!(
-            stale.verify_lifetime_uniqueness(&range, &vpub, at(tip), B),
+            stale.verify_lifetime_uniqueness(&range, &vpub, B),
             Err(WalletError::NotLifetimeUnique)
         );
     }
@@ -1388,25 +2248,25 @@ mod tests {
         let (mut alice, mut bob, mut mallory) = (wallet(1), wallet(2), wallet(3));
         alice.mint(Value(10)).unwrap();
 
-        let (coin, tx) = alice.send(bob.address(), Value(3)).unwrap();
-        let code = CoinCode::new(&coin, tx.sigil.nullifier());
+        let (coin, _tx) = pay(&mut alice, bob.address(), Value(3));
+        let code = CoinCode::new(&coin);
         // The handoff string is what actually travels between them.
         let code: CoinCode = code.to_string().parse().unwrap();
         assert_eq!(code.recipient, bob.address().to_bytes());
 
         // Mallory holds the code but is not the payee.
         assert_eq!(
-            mallory.receive(&code.coin()),
-            Err(BalanceError::WrongRecipient)
+            mallory.receive(&timed(code.coin())),
+            Err(WalletError::Balance(BalanceError::WrongRecipient))
         );
         assert_eq!(mallory.balance(), Value(0));
 
         // Bob is, so he credits it — once.
-        bob.receive(&code.coin()).unwrap();
+        bob.receive(&timed(code.coin())).unwrap();
         assert_eq!(bob.balance(), Value(3));
         assert_eq!(
-            bob.receive(&code.coin()),
-            Err(BalanceError::AlreadyReceived)
+            bob.receive(&timed(code.coin())),
+            Err(WalletError::Balance(BalanceError::AlreadyReceived))
         );
 
         // Rewriting the payee does not help Mallory either: the identifier
@@ -1430,8 +2290,8 @@ mod tests {
         let mut to_mallory = wallet(1);
         to_bob.mint(Value(10)).unwrap();
         to_mallory.mint(Value(10)).unwrap();
-        let bob = to_bob.send(wallet(2).address(), Value(3)).unwrap().0;
-        let mallory = to_mallory.send(wallet(3).address(), Value(3)).unwrap().0;
+        let bob = to_bob.send(wallet(2).address(), Value(3)).unwrap();
+        let mallory = to_mallory.send(wallet(3).address(), Value(3)).unwrap();
         assert_ne!(bob.identifier, mallory.identifier);
 
         // ...and two that differ only in amount.
@@ -1439,20 +2299,20 @@ mod tests {
         let mut four = wallet(1);
         three.mint(Value(10)).unwrap();
         four.mint(Value(10)).unwrap();
-        let a = three.send(wallet(2).address(), Value(3)).unwrap().0;
-        let b = four.send(wallet(2).address(), Value(4)).unwrap().0;
+        let a = three.send(wallet(2).address(), Value(3)).unwrap();
+        let b = four.send(wallet(2).address(), Value(4)).unwrap();
         assert_ne!(a.identifier, b.identifier);
     }
 
-    /// The sender-assembled coin proof — exclusion + publication + stub
-    /// finalisation — verifies offline against the pinned validator, and each
-    /// component is bound: the endpoints of the exclusion are recomputed from
-    /// the publication ordinal, so no tile from elsewhere can stand in.
+    /// The coin proof is the sender's own account validity proof around the
+    /// coin code. It round-trips through the handoff string, names the
+    /// sender's anchor as the coin's time, and is attested by any root the
+    /// validator signs that contains that anchor.
     #[test]
-    fn a_coin_proof_verifies_offline_and_binds_its_components() {
+    fn a_coin_proof_carries_the_senders_anchor_and_round_trips() {
         use crate::archive::Archive;
+        use crate::relations::state_transition::{RelationProof, initialise::InitialiseProof};
         use crate::testing::{bundle, sigil, validator_key};
-        use crate::transaction::TxProof;
 
         const B: u32 = 2;
         let key = validator_key(5);
@@ -1464,45 +2324,88 @@ mod tests {
         archive.ingest_block(2, [bundle(&[sigil(2)])]);
         let (mut alice, mut bob) = (wallet(1), wallet(2));
         alice.mint(Value(10)).unwrap();
-        let (coin, tx) = alice.send(bob.address(), Value(3)).unwrap();
+        let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
         archive.ingest_block(3, [bundle(&[tx.sigil])]);
+        let code = CoinCode::new(&coin);
 
-        let code = CoinCode::new(&coin, tx.sigil.nullifier());
-        let publication = archive.inclusion(code.nullifier).unwrap();
-        let before = HistoryPoint::at_leaf_count(publication.block.ordinal); // 2
-        let exclusion = archive.range_non_inclusion(code.nullifier, before, before);
-        let proof = CoinProof {
-            code,
-            finalisation: TxProof,
-            exclusion,
-            publication,
-        };
+        // Unconfirmed, the coin has no time and cannot be proven.
+        assert_eq!(alice.finalised_coin(&code), None);
+        assert_eq!(
+            alice.coin_proof(&code, &crate::ledger::mmr::MmrConsistencyProof::identity()),
+            Err(WalletError::NotFinalised)
+        );
 
-        // The receiver verifies the handoff string with no service round-trip,
-        // then credits the coin.
+        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
+        assert!(publication.verify(&vpub, &tx.sigil.nullifier()));
+        let finalised = alice
+            .ratchet(
+                &publication,
+                &archive.validator_pubkey(),
+                &chain(&archive, &alice, &publication),
+            )
+            .unwrap();
+        let proof = alice
+            .coin_proof(&code, &crate::ledger::mmr::MmrConsistencyProof::identity())
+            .unwrap();
+
+        // The coin was finalised by the latest ratchet, so its anchor is the
+        // account's, at the publication's point, with nothing to chain; the
+        // coin it hands over is the finalised one.
+        assert_eq!(proof.coin.anchor, alice.state.anchor);
+        assert_eq!(proof.anchor_consistency, MmrConsistencyProof::identity());
+        assert_eq!(proof.account.anchor, alice.state.anchor);
+        assert_eq!(proof.account.anchor, publication.signed_root.root);
+        assert_eq!(
+            proof.account.relation,
+            RelationProof::Initialise(InitialiseProof)
+        );
+        assert_eq!(proof.coin, finalised[0]);
+        assert_eq!(proof.ledger_state(), publication.signed_root.root);
+
+        // The receiver verifies the handoff string, checks the anchor against
+        // the validator's signed root, then credits the coin.
         let wire: CoinProof = proof.to_string().parse().unwrap();
         assert_eq!(wire, proof);
-        assert!(wire.verify(&vpub, B));
-        bob.receive(&wire.code.coin()).unwrap();
+        assert!(wire.verify());
+        assert!(wire.account.anchor_is_attested(
+            &vpub,
+            &publication.signed_root,
+            &crate::ledger::mmr::MmrConsistencyProof::identity()
+        ));
+        assert!(!wire.account.anchor_is_attested(
+            &validator_key(6).public(),
+            &publication.signed_root,
+            &crate::ledger::mmr::MmrConsistencyProof::identity()
+        ));
+        bob.receive(&wire.coin).unwrap();
         assert_eq!(bob.balance(), Value(3));
+        assert_eq!(bob.state.received_coins, vec![finalised[0]]);
 
-        // Bound to the validator...
-        assert!(!proof.verify(&validator_key(6).public(), B));
-        // ...to the nullifier (a code for a different spend fails, even one
-        // that also landed)...
-        let mut tampered = proof.clone();
-        tampered.code.nullifier = sigil(1).nullifier();
-        assert!(!tampered.verify(&vpub, B));
-        // ...the exclusion is required once history precedes the
-        // publication...
-        let mut missing = proof.clone();
-        missing.exclusion = None;
-        assert!(!missing.verify(&vpub, B));
-        // ...and an exclusion tile from a different point is rejected: the
-        // expected endpoints are recomputed from the publication ordinal.
-        let mut moved = proof.clone();
-        moved.exclusion = archive.range_non_inclusion(proof.code.nullifier, at(1), at(1));
-        assert!(!moved.verify(&vpub, B));
+        // The proof carries the coin as this account recorded it: a code
+        // restating the amount is answered with the real terms...
+        let inflated = CoinCode {
+            amount: 1000,
+            ..code
+        };
+        let proof = alice
+            .coin_proof(
+                &inflated,
+                &crate::ledger::mmr::MmrConsistencyProof::identity(),
+            )
+            .unwrap();
+        assert_eq!(proof.coin.amount, Value(3));
+        // ...and a coin this account never finalised has no proof.
+        let stranger = CoinCode {
+            identifier: [0xab; 32],
+            ..code
+        };
+        assert_eq!(
+            alice.coin_proof(
+                &stranger,
+                &crate::ledger::mmr::MmrConsistencyProof::identity()
+            ),
+            Err(WalletError::NotFinalised)
+        );
 
         // Garbage does not parse.
         assert_eq!(
@@ -1511,45 +2414,675 @@ mod tests {
         );
     }
 
-    /// A publication in the ledger's very first block needs no exclusion —
-    /// there is no earlier window — and cannot smuggle one in.
+    /// Ratcheting anchors at the sigil's own block, however many blocks
+    /// landed before the publication was fetched: the publication is served
+    /// under the root right after that block, so a later consistency proof
+    /// starts from that root.
     #[test]
-    fn a_first_block_coin_proof_carries_no_exclusion() {
+    fn ratcheting_late_anchors_at_the_landing_blocks_own_point() {
         use crate::archive::Archive;
-        use crate::testing::validator_key;
-        use crate::testing::{bundle, sigil};
-        use crate::transaction::TxProof;
+        use crate::testing::{bundle, sigil, validator_key};
 
-        const B: u32 = 2;
         let key = validator_key(5);
-        let vpub = key.public();
-        let mut archive = Archive::new(B, key);
-
+        let mut archive = Archive::new(2, key);
         let (mut alice, bob) = (wallet(1), wallet(2));
         alice.mint(Value(10)).unwrap();
-        let (coin, tx) = alice.send(bob.address(), Value(3)).unwrap();
+        let (_coin, tx) = pay(&mut alice, bob.address(), Value(3));
         archive.ingest_block(1, [bundle(&[tx.sigil])]);
-
-        let code = CoinCode::new(&coin, tx.sigil.nullifier());
-        let publication = archive.inclusion(code.nullifier).unwrap();
-        assert_eq!(publication.block.ordinal, 0);
-        let proof = CoinProof {
-            code,
-            finalisation: TxProof,
-            exclusion: None,
-            publication,
-        };
-        assert!(proof.verify(&vpub, B));
-        // The coin's ledgerState — a root containing the finalisation — is the
-        // publication proof's signed root.
-        assert_eq!(proof.ledger_state(), proof.publication.signed_root.root);
-
-        // A stray exclusion attached to a first-block publication is refused.
+        // Two more blocks before the publication is fetched.
         archive.ingest_block(2, [bundle(&[sigil(2)])]);
-        let mut padded = proof.clone();
-        padded.exclusion = archive.range_non_inclusion(proof.code.nullifier, at(2), at(2));
-        assert!(padded.exclusion.is_some());
-        assert!(!padded.verify(&vpub, B));
+        archive.ingest_block(3, [bundle(&[sigil(3)])]);
+
+        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
+        assert_eq!(publication.block.ordinal, 1);
+        alice
+            .ratchet(
+                &publication,
+                &archive.validator_pubkey(),
+                &chain(&archive, &alice, &publication),
+            )
+            .unwrap();
+        assert_eq!(alice.ledger_state(), publication.signed_root.root);
+        assert_eq!(alice.state.anchor, publication.signed_root.root);
+
+        // The next advance chains from that root.
+        archive.ingest_block(4, [bundle(&[sigil(4)])]);
+        let tip = archive.signed_root().root;
+        let consistency = archive
+            .root_consistency_between(&alice.ledger_state(), &tip)
+            .unwrap();
+        alice.try_advance_anchor(tip, &consistency.proof).unwrap();
+        assert_eq!(alice.state.ledger_state, tip);
+        // The coin is still provable from the root it was finalised at.
+        alice
+            .coin_proof(
+                &CoinCode::new(&_coin),
+                &crate::ledger::mmr::MmrConsistencyProof::identity(),
+            )
+            .unwrap();
+    }
+
+    /// A coin finalised by an earlier ratchet keeps that ratchet's root as
+    /// its time; the account, finalised again since, proves it from its
+    /// current anchor by chaining the two.
+    #[test]
+    fn an_older_coin_is_proven_from_a_later_anchor_by_consistency() {
+        use crate::archive::Archive;
+        use crate::testing::{bundle, validator_key};
+
+        let mut archive = Archive::new(2, validator_key(5));
+        let (mut alice, mut bob) = (wallet(1), wallet(2));
+        alice.mint(Value(10)).unwrap();
+
+        // First payment, confirmed at root 1.
+        let (old_coin, tx1) = pay(&mut alice, bob.address(), Value(3));
+        archive.ingest_block(1, [bundle(&[tx1.sigil])]);
+        let publication1 = archive.inclusion(tx1.sigil.nullifier()).unwrap();
+        alice
+            .ratchet(
+                &publication1,
+                &archive.validator_pubkey(),
+                &chain(&archive, &alice, &publication1),
+            )
+            .unwrap();
+        let old_code = CoinCode::new(&old_coin);
+        let root1 = publication1.signed_root.root;
+
+        // Second payment, confirmed at root 2: the account's anchor moves on.
+        let (_new_coin, tx2) = pay(&mut alice, bob.address(), Value(2));
+        archive.ingest_block(2, [bundle(&[tx2.sigil])]);
+        let publication2 = archive.inclusion(tx2.sigil.nullifier()).unwrap();
+        alice
+            .ratchet(
+                &publication2,
+                &archive.validator_pubkey(),
+                &chain(&archive, &alice, &publication2),
+            )
+            .unwrap();
+        let root2 = publication2.signed_root.root;
+        assert_ne!(root1, root2);
+        assert_eq!(alice.state.anchor, root2);
+
+        // The old coin's time is still root 1...
+        assert_eq!(alice.finalised_coin(&old_code).unwrap().anchor, root1);
+        assert_eq!(alice.state.anchor, root2);
+        // ...so its proof needs the chain from root 1 to root 2.
+        assert_eq!(
+            alice.coin_proof(
+                &old_code,
+                &crate::ledger::mmr::MmrConsistencyProof::identity()
+            ),
+            Err(WalletError::UnchainableRoot)
+        );
+        let consistency = archive.root_consistency_between(&root1, &root2).unwrap();
+        let proof = alice.coin_proof(&old_code, &consistency.proof).unwrap();
+        assert_eq!(proof.coin.anchor, root1);
+        assert_eq!(proof.account.anchor, root2);
+        assert_eq!(proof.anchor_consistency, consistency.proof);
+        assert!(proof.verify());
+        // The coin credited is the one finalised at root 1.
+        assert_eq!(proof.coin, old_coin.anchored(root1));
+        bob.receive(&proof.coin).unwrap();
+        assert_eq!(bob.balance(), Value(3));
+
+        // A proof that does not chain the two roots is refused.
+        let unrelated = archive
+            .root_consistency_between(&StateRoot::genesis(), &root1)
+            .unwrap();
+        assert_eq!(
+            alice.coin_proof(&old_code, &unrelated.proof),
+            Err(WalletError::UnchainableRoot)
+        );
+    }
+
+    /// The relation a coin proof names is the one that last finalised the
+    /// account, counted in finalisations — not in key rotations, which a
+    /// `send` bumps before its sigil has landed.
+    #[test]
+    fn the_coin_proofs_relation_counts_ratchets_not_sends() {
+        use crate::archive::Archive;
+        use crate::relations::state_transition::{
+            RelationProof, initialise::InitialiseProof, ratchet::RatchetProof,
+        };
+        use crate::testing::{bundle, validator_key};
+
+        let mut archive = Archive::new(2, validator_key(5));
+        let (mut alice, bob) = (wallet(1), wallet(2));
+        alice.mint(Value(10)).unwrap();
+
+        let (coin, tx1) = pay(&mut alice, bob.address(), Value(3));
+        archive.ingest_block(1, [bundle(&[tx1.sigil])]);
+        let publication1 = archive.inclusion(tx1.sigil.nullifier()).unwrap();
+        alice
+            .ratchet(
+                &publication1,
+                &archive.validator_pubkey(),
+                &chain(&archive, &alice, &publication1),
+            )
+            .unwrap();
+        let code = CoinCode::new(&coin);
+
+        // A second, still unconfirmed send: the rotation index is 2, but the
+        // account has been finalised exactly once — by its initialise.
+        let (_, tx2) = pay(&mut alice, bob.address(), Value(1));
+        assert_eq!(
+            alice
+                .coin_proof(&code, &crate::ledger::mmr::MmrConsistencyProof::identity())
+                .unwrap()
+                .account
+                .relation,
+            RelationProof::Initialise(InitialiseProof)
+        );
+
+        // Once that lands too, the last finalisation is a ratchet.
+        archive.ingest_block(2, [bundle(&[tx2.sigil])]);
+        let publication2 = archive.inclusion(tx2.sigil.nullifier()).unwrap();
+        alice
+            .ratchet(
+                &publication2,
+                &archive.validator_pubkey(),
+                &chain(&archive, &alice, &publication2),
+            )
+            .unwrap();
+        let consistency = archive
+            .root_consistency_between(
+                &publication1.signed_root.root,
+                &publication2.signed_root.root,
+            )
+            .unwrap();
+        assert_eq!(
+            alice
+                .coin_proof(&code, &consistency.proof)
+                .unwrap()
+                .account
+                .relation,
+            RelationProof::Ratchet(RatchetProof)
+        );
+    }
+
+    /// A ratchet takes up the pending sigil itself: a publication of another
+    /// transition under the same key — a different commitment — is refused,
+    /// as the relations' publication check refuses it.
+    #[test]
+    fn a_publication_of_another_sigil_under_the_same_key_is_refused() {
+        use crate::testing::{bundle, sigil_committing_to_key};
+
+        let mut w = wallet(1);
+        w.mint(Value(10)).unwrap();
+        let (_, tx) = pay(&mut w, wallet(2).address(), Value(3));
+
+        // Another transition signed by the same key over a different state:
+        // the same nullifier, a different commitment.
+        let other = sigil_committing_to_key(
+            &IDSeed(w.seed).ephemeral_privkey(&w.id_accumulator, 0),
+            AccountStateCommitment([0xee; 32]),
+        );
+        assert_eq!(other.nullifier(), tx.sigil.nullifier());
+        assert_ne!(other.msg, tx.sigil.msg);
+        let mut archive = test_archive();
+        archive.ingest_block(1, [bundle(&[other])]);
+        let publication = archive.inclusion(other.nullifier()).unwrap();
+        assert_eq!(
+            w.ratchet(
+                &publication,
+                &archive.validator_pubkey(),
+                &MmrConsistencyProof::identity()
+            ),
+            Err(WalletError::NotOurPublication)
+        );
+        assert!(w.ratchet_pending());
+    }
+
+    /// The wallet verifies the publication itself, under the validator it is
+    /// given: a proof signed by a stranger, or one for another nullifier, is
+    /// refused before anything is read off it.
+    #[test]
+    fn a_publication_is_verified_under_the_pinned_validator() {
+        use crate::testing::{bundle, sigil, validator_key};
+
+        let mut w = wallet(1);
+        w.mint(Value(10)).unwrap();
+        let (_, tx) = pay(&mut w, wallet(2).address(), Value(3));
+        let mut archive = test_archive();
+        archive.ingest_block(1, [bundle(&[tx.sigil, sigil(1)])]);
+        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
+
+        assert_eq!(
+            w.ratchet(
+                &publication,
+                &validator_key(6).public(),
+                &MmrConsistencyProof::identity()
+            ),
+            Err(WalletError::PublicationRejected)
+        );
+        let someone_elses = archive.inclusion(sigil(1).nullifier()).unwrap();
+        assert_eq!(
+            w.ratchet(
+                &someone_elses,
+                &archive.validator_pubkey(),
+                &MmrConsistencyProof::identity()
+            ),
+            Err(WalletError::PublicationRejected)
+        );
+        assert!(w.ratchet_pending());
+        w.ratchet(
+            &publication,
+            &archive.validator_pubkey(),
+            &chain(&archive, &w, &publication),
+        )
+        .unwrap();
+    }
+
+    /// A sigil ratchets the account once: ratcheting on the same publication
+    /// again is refused, and the finalisation list — and with it the relation
+    /// a coin proof names — is unchanged.
+    #[test]
+    fn a_sigil_cannot_finalise_the_account_twice() {
+        use crate::archive::Archive;
+        use crate::relations::state_transition::{RelationProof, initialise::InitialiseProof};
+        use crate::testing::{bundle, sigil, validator_key};
+
+        let mut archive = Archive::new(2, validator_key(5));
+        let (mut alice, bob) = (wallet(1), wallet(2));
+        alice.mint(Value(10)).unwrap();
+        let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
+        archive.ingest_block(1, [bundle(&[tx.sigil])]);
+        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
+        alice
+            .ratchet(
+                &publication,
+                &archive.validator_pubkey(),
+                &chain(&archive, &alice, &publication),
+            )
+            .unwrap();
+        assert_eq!(alice.ratcheted().len(), 1);
+        assert_eq!(alice.ratcheted()[0], tx.sigil.nullifier());
+
+        // The ledger moves on; the same sigil, fetched again, is the same
+        // proof under the same root — and is refused.
+        archive.ingest_block(2, [bundle(&[sigil(2)])]);
+        let again = archive.inclusion(tx.sigil.nullifier()).unwrap();
+        assert_eq!(again.signed_root.root, publication.signed_root.root);
+        // Refused before any consistency proof is read.
+        assert_eq!(
+            alice.ratchet(
+                &again,
+                &archive.validator_pubkey(),
+                &MmrConsistencyProof::identity()
+            ),
+            Err(WalletError::AlreadyRatcheted)
+        );
+        assert_eq!(alice.ratcheted().len(), 1);
+        assert_eq!(alice.state.anchor, publication.signed_root.root);
+        let code = CoinCode::new(&coin);
+        assert_eq!(
+            alice
+                .coin_proof(&code, &MmrConsistencyProof::identity())
+                .unwrap()
+                .account
+                .relation,
+            RelationProof::Initialise(InitialiseProof)
+        );
+    }
+
+    /// The key rotates once per ratchet and every ratchet is recorded, so a
+    /// keyfile whose rotation index disagrees with its finalisations is
+    /// refused.
+    #[test]
+    fn a_keyfile_whose_rotation_index_disagrees_with_its_ratchets_is_refused() {
+        let mut w = wallet(1);
+        w.mint(Value(10)).unwrap();
+        let (_, tx) = pay(&mut w, wallet(2).address(), Value(1));
+        land(&mut w, &mut test_archive(), 1, &tx);
+        assert_eq!(w.index, 1);
+
+        let mut persisted: Persisted =
+            crate::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+        assert!(Wallet::from_keyfile(&w.to_keyfile()).is_ok());
+        persisted.index = 2;
+        let tampered = bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
+            .expect("serialises");
+        assert_eq!(
+            Wallet::from_keyfile(&tampered).err(),
+            Some(WalletError::BadKeyfile)
+        );
+    }
+
+    /// A keyfile's fields have to agree with each other beyond the seed
+    /// derivations: an unratcheted account's anchor is the root its ID binds,
+    /// and a pending sigil is signed over the stored state.
+    #[test]
+    fn a_keyfile_whose_anchor_or_pending_sigil_disagrees_with_its_state_is_refused() {
+        fn tampered(persisted: &Persisted) -> Option<WalletError> {
+            let bytes = bincode::serde::encode_to_vec(persisted, bincode::config::standard())
+                .expect("serialises");
+            Wallet::from_keyfile(&bytes).err()
+        }
+
+        // An ID bound to a root other than the account's anchor.
+        let w = wallet(1);
+        let mut persisted: Persisted =
+            crate::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+        assert_eq!(tampered(&persisted), None);
+        persisted.id_accumulator = [7u8; 32];
+        assert_eq!(tampered(&persisted), Some(WalletError::BadKeyfile));
+
+        // A pending sigil that does not commit to the stored state.
+        let mut w = wallet(1);
+        w.mint(Value(10)).unwrap();
+        w.send(wallet(2).address(), Value(1)).unwrap();
+        w.finalise().unwrap();
+        let mut persisted: Persisted =
+            crate::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+        assert_eq!(tampered(&persisted), None);
+        persisted.state.balance = Value(8);
+        assert_eq!(tampered(&persisted), Some(WalletError::BadKeyfile));
+    }
+
+    /// A publication with nothing pending is a bare ratchet: legal, finalises
+    /// no coins, and moves the anchor like any other.
+    #[test]
+    fn a_bare_ratchet_finalises_nothing_and_moves_the_anchor() {
+        let mut w = wallet(1);
+        let before = w.state.clone();
+        let tx = w.finalise().unwrap();
+        assert!(w.ratchet_pending());
+        assert_eq!(w.state, before);
+        assert!(w.ratchet_pending());
+
+        let mut archive = test_archive();
+        let publication = land(&mut w, &mut archive, 1, &tx);
+        assert!(!w.ratchet_pending());
+        assert!(w.state.initialised);
+        assert_eq!(w.state.anchor, publication.signed_root.root);
+        assert!(w.state.sent_coins.is_empty());
+        assert!(w.state.finalised_sent_coins.is_empty());
+        assert_eq!(w.ratcheted().len(), 1);
+        // And the account can go on to pay.
+        w.mint(Value(5)).unwrap();
+        pay(&mut w, wallet(2).address(), Value(1));
+    }
+
+    /// A ratchet must chain: a publication root that does not extend the
+    /// wallet's ledger state is refused, so a node serving a genuine
+    /// publication under an unrelated history cannot re-anchor the account.
+    #[test]
+    fn ratcheting_requires_the_publication_root_to_extend_the_ledger_state() {
+        let mut archive = test_archive();
+        archive.ingest_block(1, [crate::testing::bundle(&[crate::testing::sigil(1)])]);
+        let at_one = archive
+            .inclusion(crate::testing::sigil(1).nullifier())
+            .unwrap();
+        let mut rng: StdRng = rand::make_rng();
+        let mut w = Wallet::generate_at(&mut rng, at_one.signed_root.root);
+        w.mint(Value(10)).unwrap();
+        let (_, tx) = pay(&mut w, wallet(2).address(), Value(3));
+        archive.ingest_block(2, [crate::testing::bundle(&[tx.sigil])]);
+        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
+
+        let root1 = at_one.signed_root.root;
+        // Without the chain from 1 to 2, or with an unrelated one, refused.
+        assert_eq!(
+            w.ratchet(
+                &publication,
+                &archive.validator_pubkey(),
+                &MmrConsistencyProof::identity()
+            ),
+            Err(WalletError::UnchainableRoot)
+        );
+        let unrelated = archive
+            .root_consistency_between(&StateRoot::genesis(), &root1)
+            .unwrap();
+        assert_eq!(
+            w.ratchet(&publication, &archive.validator_pubkey(), &unrelated.proof),
+            Err(WalletError::UnchainableRoot)
+        );
+        assert!(w.ratchet_pending());
+        // With it, finalised.
+        let chain = archive
+            .root_consistency_between(&root1, &publication.signed_root.root)
+            .unwrap();
+        w.ratchet(&publication, &archive.validator_pubkey(), &chain.proof)
+            .unwrap();
+        assert_eq!(w.state.anchor, publication.signed_root.root);
+    }
+
+    /// Between `finalise` and the ratchet the account is frozen: the sigil
+    /// commits to the state as it stands, so receiving a coin, advancing the
+    /// ledger state, and minting are all refused, and the state is unchanged
+    /// until the ratchet lets them through again.
+    #[test]
+    fn every_transition_is_refused_while_a_publication_is_pending() {
+        use crate::archive::Archive;
+        use crate::testing::{bundle, sigil, validator_key};
+
+        let mut archive = Archive::new(2, validator_key(5));
+        archive.ingest_block(1, [bundle(&[sigil(1)])]);
+        let root1 = archive.signed_root().root;
+        let (mut alice, mut bob) = (wallet(1), wallet(2));
+        alice.mint(Value(10)).unwrap();
+        alice.anchor_ledger_state(root1);
+        bob.mint(Value(5)).unwrap();
+        bob.anchor_ledger_state(root1);
+
+        // Alice pays Bob and Bob finalises a payment of his own, so Bob has
+        // a publication pending when Alice's coin proof reaches him.
+        let (coin, tx_a) = pay(&mut alice, bob.address(), Value(3));
+        let (_, tx_b) = pay(&mut bob, alice.address(), Value(1));
+        let frozen = bob.state.clone();
+        assert!(bob.ratchet_pending());
+        assert_eq!(bob.state, frozen);
+
+        archive.ingest_block(2, [bundle(&[tx_a.sigil, tx_b.sigil])]);
+        let publication_a = archive.inclusion(tx_a.sigil.nullifier()).unwrap();
+        alice
+            .ratchet(
+                &publication_a,
+                &archive.validator_pubkey(),
+                &chain(&archive, &alice, &publication_a),
+            )
+            .unwrap();
+        let proof = alice
+            .coin_proof(&CoinCode::new(&coin), &MmrConsistencyProof::identity())
+            .unwrap();
+        let advance = archive
+            .root_consistency_between(&root1, &archive.signed_root().root)
+            .unwrap();
+
+        assert_eq!(
+            bob.receive_proof(&proof, &advance.proof),
+            Err(WalletError::PublicationPending)
+        );
+        assert_eq!(
+            bob.receive(&proof.coin),
+            Err(WalletError::PublicationPending)
+        );
+        assert_eq!(
+            bob.try_advance_anchor(archive.signed_root().root, &advance.proof),
+            Err(WalletError::PublicationPending)
+        );
+        assert_eq!(bob.mint(Value(1)), Err(WalletError::PublicationPending));
+        assert_eq!(
+            bob.send(alice.address(), Value(1)),
+            Err(WalletError::PublicationPending)
+        );
+        assert_eq!(bob.finalise(), Err(WalletError::PublicationPending));
+        assert_eq!(bob.state, frozen);
+        assert_eq!(bob.ledger_state(), root1);
+
+        // Ratcheted on, the account moves again: it is anchored at its own
+        // block, which is the coin's time, so the coin needs no chain.
+        let publication_b = archive.inclusion(tx_b.sigil.nullifier()).unwrap();
+        bob.ratchet(&publication_b, &archive.validator_pubkey(), &advance.proof)
+            .unwrap();
+        assert_eq!(bob.state.anchor, publication_b.signed_root.root);
+        assert_eq!(bob.state.anchor, proof.coin.anchor);
+        bob.receive_proof(&proof, &MmrConsistencyProof::identity())
+            .unwrap();
+        assert_eq!(bob.balance(), Value(7));
+    }
+
+    /// A receiver behind the coin's time moves onto it, on the same terms as
+    /// any other ledger-state advance; a cold one adopts it on trust. The
+    /// wallet accepts exactly the cases the incoming-coin relation does.
+    #[test]
+    fn a_receiver_behind_the_coins_time_moves_onto_it() {
+        use crate::archive::Archive;
+        use crate::testing::{bundle, sigil, validator_key};
+
+        let mut archive = Archive::new(2, validator_key(5));
+        archive.ingest_block(1, [bundle(&[sigil(1)])]);
+        let root1 = archive.signed_root().root;
+        let (mut alice, mut bob, mut carol) = (wallet(1), wallet(2), wallet(3));
+        alice.mint(Value(10)).unwrap();
+        let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
+        archive.ingest_block(2, [bundle(&[tx.sigil])]);
+        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
+        alice
+            .ratchet(
+                &publication,
+                &archive.validator_pubkey(),
+                &chain(&archive, &alice, &publication),
+            )
+            .unwrap();
+        let root2 = publication.signed_root.root;
+        let proof = alice
+            .coin_proof(
+                &CoinCode::new(&coin),
+                &crate::ledger::mmr::MmrConsistencyProof::identity(),
+            )
+            .unwrap();
+
+        // Bob holds root 1, before the coin's time: the identity chains
+        // nothing, and the forward proof moves him onto the coin's time.
+        bob.anchor_ledger_state(root1);
+        assert_eq!(
+            bob.receive_proof(&proof, &crate::ledger::mmr::MmrConsistencyProof::identity()),
+            Err(WalletError::UnchainableRoot)
+        );
+        let forward = archive.root_consistency_between(&root1, &root2).unwrap();
+        bob.receive_proof(&proof, &forward.proof).unwrap();
+        assert_eq!(bob.balance(), Value(3));
+        assert_eq!(bob.state.ledger_state, root2);
+
+        // Carol is cold: the coin's time is her first root, taken on trust.
+        let (coin_c, tx_c) = pay(&mut alice, carol.address(), Value(2));
+        archive.ingest_block(3, [bundle(&[tx_c.sigil])]);
+        let publication_c = archive.inclusion(tx_c.sigil.nullifier()).unwrap();
+        alice
+            .ratchet(
+                &publication_c,
+                &archive.validator_pubkey(),
+                &chain(&archive, &alice, &publication_c),
+            )
+            .unwrap();
+        let proof_c = alice
+            .coin_proof(
+                &CoinCode::new(&coin_c),
+                &crate::ledger::mmr::MmrConsistencyProof::identity(),
+            )
+            .unwrap();
+        assert_eq!(carol.ledger_state(), StateRoot::genesis());
+        let from_genesis = archive
+            .root_consistency_between(&StateRoot::genesis(), &publication_c.signed_root.root)
+            .unwrap();
+        carol.receive_proof(&proof_c, &from_genesis.proof).unwrap();
+        assert_eq!(carol.balance(), Value(2));
+        assert_eq!(carol.state.ledger_state, publication_c.signed_root.root);
+    }
+
+    /// Receiving by proof mirrors the incoming-coin relation's ledger tie: a
+    /// wallet at the coin's time needs nothing more, one ahead of it needs
+    /// the consistency proof placing that time in its history, and a coin is
+    /// credited once however it is timed.
+    #[test]
+    fn receiving_by_proof_places_the_coins_time_in_the_wallets_history() {
+        use crate::archive::Archive;
+        use crate::testing::{bundle, sigil, validator_key};
+
+        let mut archive = Archive::new(2, validator_key(5));
+        let (mut alice, mut bob) = (wallet(1), wallet(2));
+        alice.mint(Value(10)).unwrap();
+        let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
+        archive.ingest_block(1, [bundle(&[tx.sigil])]);
+        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
+        alice
+            .ratchet(
+                &publication,
+                &archive.validator_pubkey(),
+                &chain(&archive, &alice, &publication),
+            )
+            .unwrap();
+        let root1 = publication.signed_root.root;
+        let proof = alice
+            .coin_proof(
+                &CoinCode::new(&coin),
+                &crate::ledger::mmr::MmrConsistencyProof::identity(),
+            )
+            .unwrap();
+
+        // Bob is ahead of the coin's time.
+        archive.ingest_block(2, [bundle(&[sigil(2)])]);
+        let root2 = archive.signed_root().root;
+        bob.anchor_ledger_state(root2);
+        assert_eq!(
+            bob.receive_proof(&proof, &crate::ledger::mmr::MmrConsistencyProof::identity()),
+            Err(WalletError::UnchainableRoot)
+        );
+        // With the wrong chain (root 1 is not extended by root 1's own
+        // predecessor) still refused; with the right one, credited.
+        let wrong = archive
+            .root_consistency_between(&StateRoot::genesis(), &root1)
+            .unwrap();
+        assert_eq!(
+            bob.receive_proof(&proof, &wrong.proof),
+            Err(WalletError::UnchainableRoot)
+        );
+        let right = archive.root_consistency_between(&root1, &root2).unwrap();
+        bob.receive_proof(&proof, &right.proof).unwrap();
+        assert_eq!(bob.balance(), Value(3));
+        assert_eq!(bob.state.ledger_state, root2);
+
+        // The same coin timed differently — as a receiver-side lookup would
+        // time it — is the same payment, and is refused.
+        let retimed = Coin {
+            anchor: root2,
+            ..coin
+        };
+        assert_ne!(retimed, proof.coin);
+        assert_eq!(
+            bob.receive(&retimed),
+            Err(WalletError::Balance(BalanceError::AlreadyReceived))
+        );
+        assert_eq!(bob.balance(), Value(3));
+
+        // A wallet exactly at the coin's time needs no proof.
+        let mut carol = wallet(3);
+        let (coin_c, tx_c) = pay(&mut alice, carol.address(), Value(2));
+        archive.ingest_block(3, [bundle(&[tx_c.sigil])]);
+        let publication_c = archive.inclusion(tx_c.sigil.nullifier()).unwrap();
+        alice
+            .ratchet(
+                &publication_c,
+                &archive.validator_pubkey(),
+                &chain(&archive, &alice, &publication_c),
+            )
+            .unwrap();
+        let proof_c = alice
+            .coin_proof(
+                &CoinCode::new(&coin_c),
+                &crate::ledger::mmr::MmrConsistencyProof::identity(),
+            )
+            .unwrap();
+        carol.anchor_ledger_state(publication_c.signed_root.root);
+        carol
+            .receive_proof(
+                &proof_c,
+                &crate::ledger::mmr::MmrConsistencyProof::identity(),
+            )
+            .unwrap();
+        assert_eq!(carol.balance(), Value(2));
+        let _ = root1;
     }
 
     #[test]
@@ -1558,7 +3091,6 @@ mod tests {
             identifier: [7u8; 32],
             recipient: [3u8; 32],
             amount: 42,
-            nullifier: [9u8; 32],
         };
         assert_eq!(code.to_string().parse::<CoinCode>().unwrap(), code);
         // The recipient survives the round trip and opens the coin.
@@ -1580,10 +3112,13 @@ mod tests {
         let leaves1 = ledger.history_leaf_count();
 
         let mut w = wallet(1);
-        // First anchor: trust-on-first-use, no proof needed.
-        w.try_advance_anchor(root1, at(leaves1), None).unwrap();
+        // First anchor: from the genesis root the wallet holds from birth.
+        w.try_advance_anchor(
+            root1,
+            &ledger.history_consistency_proof(1, leaves1).unwrap(),
+        )
+        .unwrap();
         assert_eq!(w.state.ledger_state, root1);
-        assert_eq!(w.anchor(), at(leaves1));
 
         // Ledger advances two blocks.
         ledger.ingest_block(2, [bundle(&[sigil(2)])]);
@@ -1594,20 +3129,22 @@ mod tests {
 
         // Without the proof (or with a wrong one), the new root is refused.
         assert_eq!(
-            w.clone().try_advance_anchor(root3, at(leaves3), None),
+            w.clone()
+                .try_advance_anchor(root3, &crate::ledger::mmr::MmrConsistencyProof::identity()),
             Err(WalletError::UnchainableRoot)
         );
         // A forged root that the proof does not attest is refused.
         let forged = StateRoot([9u8; 32]);
         assert_eq!(
-            w.clone()
-                .try_advance_anchor(forged, at(leaves3), Some(&proof)),
+            w.clone().try_advance_anchor(forged, &proof),
             Err(WalletError::UnchainableRoot)
         );
         // The genuine successor, with its proof, advances the anchor.
-        w.try_advance_anchor(root3, at(leaves3), Some(&proof))
+        w.try_advance_anchor(root3, &proof).unwrap();
+        assert_eq!(w.state.ledger_state, root3);
+        // An unchanged root needs only the identity.
+        w.try_advance_anchor(root3, &crate::ledger::mmr::MmrConsistencyProof::identity())
             .unwrap();
         assert_eq!(w.state.ledger_state, root3);
-        assert_eq!(w.anchor(), at(leaves3));
     }
 }
