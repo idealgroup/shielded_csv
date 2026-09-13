@@ -84,6 +84,7 @@ pub fn genesis(id: ID, state: AccountState) -> super::Account {
     let proof = super::AccountValidityProof {
         relation: super::RelationProof::Genesis(GenesisProof),
         anchor: state.anchor,
+        finalised_root: state.finalised_root(),
     };
     super::Account { state, proof }
 }
@@ -107,6 +108,25 @@ mod tests {
         let (id, state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
 
         assert!(genesis(id, state).proof.verify());
+    }
+
+    /// The proof's public inputs are the state's anchor and finalised-coins
+    /// root, and an account whose proof restates either is not fit to
+    /// advance.
+    #[test]
+    fn the_proof_carries_the_states_anchor_and_finalised_root() {
+        let (id, state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
+        let account = genesis(id, state);
+        assert_eq!(account.proof.anchor, account.state.anchor);
+        assert_eq!(account.proof.finalised_root, crate::hash::ZERO_DIGEST);
+        assert!(account.verify());
+
+        let mut restated = account.clone();
+        restated.proof.finalised_root = [7u8; 32];
+        assert!(!restated.verify());
+        let mut moved = account;
+        moved.proof.anchor = StateRoot([7u8; 32]);
+        assert!(!moved.verify());
     }
 
     /// A warm account anchors at the root its ID bound.

@@ -71,6 +71,7 @@ pub fn genesis_account_at(
             crate::relations::state_transition::genesis::GenesisProof,
         ),
         anchor: state.anchor,
+        finalised_root: state.finalised_root(),
     };
     let account = crate::relations::state_transition::Account { state, proof };
     (id, account)

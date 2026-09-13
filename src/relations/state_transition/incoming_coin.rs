@@ -181,17 +181,20 @@ mod tests {
     /// exercise the *receiving*-side checks, so the sender is otherwise
     /// irrelevant.
     fn proof(recipient: Address, anchor: StateRoot) -> CoinProof {
+        let coin = Coin {
+            identifier: [3u8; 32],
+            recipient,
+            amount: Value(5),
+            anchor,
+        };
         CoinProof {
-            coin: Coin {
-                identifier: [3u8; 32],
-                recipient,
-                amount: Value(5),
-                anchor,
-            },
+            coin,
             anchor_consistency: crate::ledger::mmr::MmrConsistencyProof::identity(),
             account: AccountValidityProof {
                 relation: RelationProof::Ratchet(RatchetProof),
                 anchor,
+                // The sender's only finalised coin: a one-leaf tree.
+                finalised_root: coin.leaf(),
             },
         }
     }

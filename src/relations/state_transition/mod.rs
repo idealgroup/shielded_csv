@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     account::AccountState,
     claim::{coin::Coin, sigil::Sigil},
+    hash::Digest,
     ledger::{SignedRoot, StateRoot, mmr::MmrAccumulator, mmr::MmrConsistencyProof},
     relations::exclusion::ExclusionEvidence,
     vrpc::InclusionResponse,
@@ -42,21 +43,26 @@ impl RelationProof {
 }
 
 /// An account's validity proof: the [`RelationProof`] of the transition that
-/// last advanced it, together with the account's **anchor** — the
-/// [`AccountState::anchor`] of the state it attests — as the proof's
-/// **public input**.
+/// last advanced it, together with two fields of the state it attests as the
+/// proof's **public inputs** — the account's **anchor**
+/// ([`AccountState::anchor`]) and the root of its finalised sent coins
+/// ([`AccountState::finalised_root`]).
 ///
-/// The anchor is public because a verifier holding only the proof has to
-/// read it: a coin proof ([`crate::relations::coin::CoinProof`]) carries the
-/// sender's account validity proof, and the receiver checks its anchor is a
-/// root the validator stands behind *outside* the circuit, by
-/// [`Self::anchor_is_attested`] — a signature check no relation can make.
-/// The coin's own time — the root of the ratchet that finalised it — is that
-/// anchor or an earlier one the proof chains to it, so it follows.
+/// Both are public because a verifier holding only the proof has to read
+/// them: a coin proof ([`crate::relations::coin::CoinProof`]) carries the
+/// sender's account validity proof, and the receiver opens the coin against
+/// `finalised_root` and checks `anchor` is a root the validator stands behind
+/// *outside* the circuit, by [`Self::anchor_is_attested`] — a signature
+/// check no relation can make. The coin's own time — the root of the ratchet
+/// that finalised it — is that anchor or an earlier one the proof chains to
+/// it, so it follows.
 ///
-/// Inside the circuit the public input is constrained equal to the anchor of
+/// Inside the circuit each public input is constrained equal to the field of
 /// the state being attested; [`Account::verify`] is that constraint, made on
-/// the stub.
+/// the stub. Every relation produces the same proof type, so every one
+/// carries both: [`genesis::genesis`] sets them, [`initialise::initialise`]
+/// and [`ratchet::ratchet`] move them, and the rest pass them through
+/// ([`Self::advanced_by`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountValidityProof {
     pub relation: RelationProof,
@@ -64,6 +70,10 @@ pub struct AccountValidityProof {
     /// publication proof was verified under, or, for an account that has never
     /// published, the accumulator its ID is bound to.
     pub anchor: StateRoot,
+    /// The attested state's finalised-sent-coins root: what a coin proof
+    /// opens the coin's leaf against. The all-zero digest until the account
+    /// has finalised a coin.
+    pub finalised_root: Digest,
 }
 
 impl AccountValidityProof {
@@ -72,7 +82,9 @@ impl AccountValidityProof {
         self.relation.verify()
     }
 
-    /// The proof of a transition that leaves the anchor where it is.
+    /// The proof of a transition that leaves both public inputs where they
+    /// are: neither the anchor nor the finalised coins move outside a
+    /// publication.
     pub fn advanced_by(self, relation: RelationProof) -> Self {
         Self { relation, ..self }
     }
@@ -110,7 +122,9 @@ impl AccountValidityProof {
 /// publication verifies under — the one the ledger had right after the
 /// sigil's block, which
 /// [`crate::vrpc::InclusionResponse::verify_against_root`] proves that
-/// root's newest leaf. Every other relation passes both through untouched.
+/// root's newest leaf. `proof.finalised_root` likewise tracks
+/// `state.finalised_root()`, which only those two relations change. Every
+/// other relation passes all of it through untouched.
 /// Where a later relation needs the anchor's place in history — the start of
 /// an exclusion range — it takes a proof locating the root, never a number.
 #[derive(Debug, Clone)]
@@ -121,11 +135,14 @@ pub struct Account {
 
 impl Account {
     /// Whether this account is fit to be advanced: its proof verifies, and
-    /// the anchor the proof carries is the state's own. The two are set
-    /// together by every relation, but each is a witness on its own, and the
-    /// proof's is the one a third party reads.
+    /// the public inputs the proof carries — anchor and finalised-coins root
+    /// — are the state's own. They are set together by every relation, but
+    /// each is a witness on its own, and the proof's are the ones a third
+    /// party reads.
     pub fn verify(&self) -> bool {
-        self.proof.verify() && self.proof.anchor == self.state.anchor
+        self.proof.verify()
+            && self.proof.anchor == self.state.anchor
+            && self.proof.finalised_root == self.state.finalised_root()
     }
 }
 
@@ -268,5 +285,6 @@ fn check_advance(
     AccountValidityProof {
         relation,
         anchor: published_at,
+        finalised_root: claimed.finalised_root(),
     }
 }

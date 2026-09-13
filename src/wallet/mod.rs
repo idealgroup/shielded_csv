@@ -846,6 +846,7 @@ impl Wallet {
             account: AccountValidityProof {
                 relation,
                 anchor: current,
+                finalised_root: self.state.finalised_root(),
             },
         })
     }
@@ -1407,6 +1408,7 @@ mod tests {
                     crate::relations::state_transition::ratchet::RatchetProof,
                 ),
                 anchor: root1,
+                finalised_root: incoming.leaf(),
             },
         };
         w.receive(&incoming).unwrap();
@@ -1651,6 +1653,7 @@ mod tests {
             proof: AccountValidityProof {
                 relation: RelationProof::Initialise(InitialiseProof),
                 anchor: with_coin.anchor,
+                finalised_root: with_coin.finalised_root(),
             },
             state: with_coin,
         };

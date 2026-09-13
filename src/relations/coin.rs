@@ -109,17 +109,20 @@ mod tests {
     /// A proof for a coin finalised at `anchor`, by an account still anchored
     /// there.
     fn proof_anchored_at(anchor: StateRoot) -> CoinProof {
+        let coin = Coin {
+            identifier: [4u8; 32],
+            recipient: Address([3u8; 32]),
+            amount: Value(7),
+            anchor,
+        };
         CoinProof {
-            coin: Coin {
-                identifier: [4u8; 32],
-                recipient: Address([3u8; 32]),
-                amount: Value(7),
-                anchor,
-            },
+            coin,
             anchor_consistency: MmrConsistencyProof::identity(),
             account: AccountValidityProof {
                 relation: RelationProof::Ratchet(RatchetProof),
                 anchor,
+                // The sender's only finalised coin: a one-leaf tree.
+                finalised_root: coin.leaf(),
             },
         }
     }
