@@ -1,4 +1,5 @@
-use secp256k1::{Keypair, Message, SECP256K1, SecretKey, XOnlyPublicKey, schnorr};
+use bitcoin::hashes::{Hash as _, sha256};
+use secp256k1::{Keypair, Message, SECP256K1, Scalar, SecretKey, XOnlyPublicKey, schnorr};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -26,10 +27,42 @@ impl AccountStateCommitment {
     }
 }
 
-/// A BIP340 Schnorr signature over the account-state commitment, made with the
-/// nullified state's ephemeral key.
+/// A BIP340 Schnorr signature over the account-state commitment, made with
+/// the nullified state's ephemeral key, paired with its Fiat–Shamir
+/// challenge `e = h(P, R, msg)` (protocol format: every signature carries
+/// its `e`, not only the genesis one).
+///
+/// Consensus independently re-derives `e` when it verifies the underlying
+/// `(R, s)` signature ([`Sigil::verify`]), so this stored copy is carried but
+/// not (yet) cross-checked against that derivation — mirroring
+/// [`Sigil::anchor`]'s "signed but unchecked" status. What it is for: the
+/// Initialise relation's `k + e·x = s` check
+/// (`relations::state_transition::initialise`) takes `e` as a witness
+/// instead of recomputing the tagged hash in-circuit, since consensus's own
+/// verification already covers it.
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
-pub struct Signature(pub schnorr::Signature);
+pub struct Signature(pub schnorr::Signature, pub SchnorrChallenge);
+
+/// A BIP340 challenge `e = H(R ‖ P ‖ m)`, big-endian, as it rides alongside
+/// the signature it was computed for.
+///
+/// Big-endian because that is how BIP340 serialises it and how
+/// [`Scalar::from_be_bytes`] reads it back; [`Self::to_scalar`] is the one
+/// place that conversion happens.
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
+pub struct SchnorrChallenge(pub [u8; 32]);
+
+impl SchnorrChallenge {
+    /// The challenge as a secp256k1 scalar, for the arithmetic an Initialise
+    /// proof does with it.
+    pub fn to_scalar(self) -> Scalar {
+        Scalar::from_be_bytes(self.0).expect("negligible: stored challenge >= curve order")
+    }
+
+    pub fn to_bytes(self) -> [u8; 32] {
+        self.0
+    }
+}
 
 /// The BIP340 message signed by / verified against a sigil: a 32-byte
 /// digest binding the account-state commitment to the anchor (hashed rather
@@ -39,10 +72,81 @@ fn signing_message(commitment: &AccountStateCommitment, anchor: Digest) -> Messa
     Message::from_digest(hash_pair(&commitment.0, &anchor))
 }
 
+/// BIP340's tagged hash: `SHA256(SHA256(tag) ‖ SHA256(tag) ‖ data)`.
+fn tagged_hash(tag: &[u8], data: &[u8]) -> [u8; 32] {
+    let tag_hash = sha256::Hash::hash(tag).to_byte_array();
+    let mut preimage = Vec::with_capacity(64 + data.len());
+    preimage.extend_from_slice(&tag_hash);
+    preimage.extend_from_slice(&tag_hash);
+    preimage.extend_from_slice(data);
+    sha256::Hash::hash(&preimage).to_byte_array()
+}
+
+/// BIP340's challenge scalar for a signature `(R, s)` by public key `P` over
+/// message `m`: `e = int(taggedHash("BIP0340/challenge", R ‖ P ‖ m)) mod n`,
+/// `n` the secp256k1 group order.
+fn bip340_challenge(r: &[u8; 32], p: &[u8; 32], m: &[u8; 32]) -> Scalar {
+    let mut preimage = [0u8; 96];
+    preimage[..32].copy_from_slice(r);
+    preimage[32..64].copy_from_slice(p);
+    preimage[64..].copy_from_slice(m);
+    let e = tagged_hash(b"BIP0340/challenge", &preimage);
+    // `e` is a uniform 256-bit string, so it lands outside `[0, n)` with
+    // probability ~2^-128 — the same negligible case
+    // `IDSeed::genesis_privkey` retries around for a private key; a public
+    // challenge scalar has no secrecy to lose by not retrying here.
+    Scalar::from_be_bytes(e).expect("negligible: BIP340 challenge scalar >= curve order")
+}
+
+/// Pair a raw BIP340 `sig` (produced by `keypair` over `message`) with its
+/// challenge `e`, into a [`Signature`].
+fn signature_with_challenge(
+    sig: schnorr::Signature,
+    keypair: &Keypair,
+    message: &Message,
+) -> Signature {
+    let (pubkey, _) = keypair.x_only_public_key();
+    let r: [u8; 32] = sig.serialize()[..32].try_into().expect("32 bytes");
+    let m: [u8; 32] = *message.as_ref();
+    let e = bip340_challenge(&r, &pubkey.serialize(), &m);
+    Signature(sig, SchnorrChallenge(e.to_be_bytes()))
+}
+
+/// A nullifier: the x-only bytes of the ephemeral key a sigil exposes, which
+/// consensus tracks for uniqueness. Every nullifier a sigil carries is a
+/// [`PublicKey`]; the one value that is not is [`Nullifier::RESERVED`], all
+/// zero bytes — not a point on the curve, so no sigil can name it — which
+/// consensus refuses at ingest and clients use to query a node's root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Nullifier(pub Digest);
+
+impl Nullifier {
+    /// The reserved all-zero nullifier: never a key, never accepted, and so
+    /// safe to ask a node about when only its signed root is wanted.
+    pub const RESERVED: Self = Self([0u8; 32]);
+
+    pub fn to_bytes(self) -> Digest {
+        self.0
+    }
+}
+
+impl From<PublicKey> for Nullifier {
+    fn from(key: PublicKey) -> Self {
+        Self(key.to_bytes())
+    }
+}
+
+impl std::fmt::Display for Nullifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&hex::encode(self.0))
+    }
+}
+
 /// An object that atomically:
 /// - nullifies an old account state, and
 /// - commits to a new account state.
-#[derive(Debug, Clone, PartialEq, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Copy, Serialize, Deserialize)]
 pub struct Sigil {
     /// Ephemeral public key from nullified account state
     pub pubkey: PublicKey,
@@ -74,9 +178,9 @@ impl Sigil {
     }
 
     /// The nullifier this sigil spends: the nullified account state's ephemeral
-    /// public key (a 32-byte x-only key).
-    pub fn nullifier(&self) -> [u8; 32] {
-        self.pubkey.to_bytes()
+    /// public key.
+    pub fn nullifier(&self) -> Nullifier {
+        Nullifier::from(self.pubkey)
     }
 
     /// This sigil's leaf in its block's sigil tree, as submitted by
@@ -89,29 +193,30 @@ impl Sigil {
     /// commits to (see [`bundle_signing_message`]):
     ///
     /// ```text
-    /// nullifier ‖ cm(σ) ‖ anchor ‖ sig      // 32 + 32 + 32 + 64 = 160 bytes
+    /// nullifier ‖ cm(σ) ‖ anchor ‖ sig ‖ e   // 32 + 32 + 32 + 64 + 32 = 192 bytes
     /// ```
     ///
     /// Unlike [`Self::inclusion_leaf`] this includes the `anchor`: a publisher
     /// signs exactly what it received, whole.
     pub fn canonical_bytes(&self) -> [u8; SIGIL_BYTES] {
         let mut bytes = [0u8; SIGIL_BYTES];
-        bytes[..32].copy_from_slice(&self.nullifier());
+        bytes[..32].copy_from_slice(&self.nullifier().0);
         bytes[32..64].copy_from_slice(&self.msg.0);
         bytes[64..96].copy_from_slice(&self.anchor);
-        bytes[96..].copy_from_slice(&self.sig.0.serialize());
+        bytes[96..160].copy_from_slice(&self.sig.0.serialize());
+        bytes[160..].copy_from_slice(&self.sig.1.to_bytes());
         bytes
     }
 }
 
 /// Bytes in a sigil's canonical form ([`Sigil::canonical_bytes`]).
-pub const SIGIL_BYTES: usize = 32 + 32 + 32 + 64;
+pub const SIGIL_BYTES: usize = 32 + 32 + 32 + 64 + 32;
 
 /// The block-tree leaf committing to a whole sigil *and its publisher* — the
 /// spec's `(sigil, publisher)` tuple:
 ///
 /// ```text
-/// leaf = H(nullifier ‖ cm(σ) ‖ sig ‖ publisher)   // 32 + 32 + 64 + 32 = 160 bytes
+/// leaf = H(nullifier ‖ cm(σ) ‖ sig ‖ e ‖ publisher)   // 32+32+64+32+32 = 192 bytes
 /// ```
 ///
 /// **This preimage and its ordering are consensus format**: every node computes
@@ -139,16 +244,17 @@ pub const SIGIL_BYTES: usize = 32 + 32 + 32 + 64;
 /// [`hash_bytes`] additionally tags and length-prefixes the preimage, so a leaf
 /// can never collide with a tree's internal node (see [`crate::hash`]).
 pub fn inclusion_leaf(
-    nullifier: &Digest,
+    nullifier: &Nullifier,
     commitment: &AccountStateCommitment,
     signature: &Signature,
     publisher: &PublicKey,
 ) -> Digest {
-    let mut preimage = [0u8; 160];
-    preimage[..32].copy_from_slice(nullifier);
+    let mut preimage = [0u8; 192];
+    preimage[..32].copy_from_slice(&nullifier.0);
     preimage[32..64].copy_from_slice(&commitment.0);
     preimage[64..128].copy_from_slice(&signature.0.serialize());
-    preimage[128..].copy_from_slice(&publisher.to_bytes());
+    preimage[128..160].copy_from_slice(&signature.1.to_bytes());
+    preimage[160..].copy_from_slice(&publisher.to_bytes());
     hash_bytes(&preimage)
 }
 
@@ -186,7 +292,7 @@ pub struct Bundle {
 ///
 /// ```text
 /// publisher ‖ count_le_u32 ‖ sigil_0 ‖ … ‖ sigil_{count-1}
-/// //   32   ‖      4       ‖  160 each
+/// //   32   ‖      4       ‖  192 each
 /// ```
 ///
 /// with each sigil in its [`Sigil::canonical_bytes`] form. **This layout is
@@ -208,9 +314,10 @@ impl Bundle {
     pub fn signed(keypair: &Keypair, sigils: Vec<Sigil>) -> Self {
         let publisher = PublicKey(XOnlyPublicKey::from_keypair(keypair).0);
         let message = bundle_signing_message(&publisher, &sigils);
+        let sig = SECP256K1.sign_schnorr_no_aux_rand(&message, keypair);
         Self {
             publisher,
-            sig: Signature(SECP256K1.sign_schnorr_no_aux_rand(&message, keypair)),
+            sig: signature_with_challenge(sig, keypair, &message),
             sigils,
         }
     }
@@ -249,7 +356,7 @@ pub fn decode_bundle(bytes: &[u8]) -> Option<Bundle> {
 /// nullifier and the paths untouched — makes [`Self::verify`] fail.
 #[derive(Debug, Clone)]
 pub struct InclusionProof {
-    pub nullifier: Digest,
+    pub nullifier: Nullifier,
     /// The account-state commitment the accepted sigil produced.
     pub commitment: AccountStateCommitment,
     /// The signature authorising it.
@@ -302,12 +409,12 @@ impl PrivateKey {
         anchor: Digest,
     ) -> Sigil {
         let message = signing_message(account_state_commitment, anchor);
-        let sig = Signature(SECP256K1.sign_schnorr_no_aux_rand(&message, &self.keypair()));
+        let sig = SECP256K1.sign_schnorr_no_aux_rand(&message, &self.keypair());
         Sigil {
             pubkey: self.derive_pubkey(),
             msg: *account_state_commitment,
             anchor,
-            sig,
+            sig: signature_with_challenge(sig, &self.keypair(), &message),
         }
     }
 
@@ -334,16 +441,12 @@ impl PrivateKey {
         nonce: &SecretKey,
     ) -> Sigil {
         let message = signing_message(account_state_commitment, anchor);
-        let sig = Signature(sign_with_custom_nonce(
-            &message,
-            &self.keypair(),
-            &nonce.secret_bytes(),
-        ));
+        let sig = sign_with_custom_nonce(&message, &self.keypair(), &nonce.secret_bytes());
         Sigil {
             pubkey: self.derive_pubkey(),
             msg: *account_state_commitment,
             anchor,
-            sig,
+            sig: signature_with_challenge(sig, &self.keypair(), &message),
         }
     }
 }
