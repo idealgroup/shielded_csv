@@ -19,7 +19,8 @@ The unit written to DA is a **bundle**: `Bundle { publisher, sigils, sig }`
 (`claim::sigil`) — the sigils a publisher collected, annotated with its x-only
 identity and BIP340-signed over a fixed canonical preimage
 (`bundle_signing_message`, protocol format: `publisher ‖ count_le ‖ sigil…`, each
-sigil in its 160-byte `canonical_bytes` form including the anchor). Ingest verifies
+sigil in its 192-byte `canonical_bytes` form, including the anchor and the
+signature's BIP340 challenge). Ingest verifies
 the signature under the key the bundle *names* and rejects the whole payload if it
 fails, exactly like an undecodable one. There is deliberately **no allowlist** —
 the DA layer is open, so consensus cannot stop foreign publications; what the
@@ -33,24 +34,44 @@ different versions never see each other's publications.
 
 The payload inside a bundle is a **sigil**: an **account-state transition**
 (`src/claim/sigil/mod.rs`). It carries the **nullifier** of the state it spends —
-the old ephemeral x-only pubkey `P` — a **commitment to the new account
-state** `σ`, an **anchor** (the signer's most recent `StateRoot::digest()`), and a
-BIP340 Schnorr signature by `P` over commitment + anchor. Publishing it atomically
-nullifies the old state (by exposing `P`) and commits to the next one; the publisher
+the old ephemeral x-only pubkey `P` — a **commitment to the account state being
+finalised** `cm(Σ)` (the spec's `ξ = (Σ.pubkey, cm(Σ), sig, anchor)`), an
+**anchor** (the signer's most recent `StateRoot::digest()`), and a BIP340 Schnorr
+signature by `P` over commitment + anchor. The commitment is to Σ — the state `P`
+belongs to, with the outgoing coin already in its `sentCoins` — *not* the
+successor: it is what `check_advance` opens against the finalised state, and what
+the `k + e·x = s` challenge `H(P, R, cm(Σ))` hashes. `Wallet::finalise` therefore
+commits the state it signs; the keys rotate at the ratchet. Publishing it atomically
+nullifies the old state (by exposing `P`) and finalises it; the publisher
 bundles sigils onto the DA layer and consensus tracks their nullifiers. A sigil's
-nullifier is therefore *always* an x-only pubkey. The anchor is carried and signed
-but **not yet checked** — it is there for a future cross-fork replay check, which
-needs fork handling the demo does not have.
+nullifier is therefore *always* an x-only pubkey. The anchor is checked at
+ingest for **freshness** — it must name one of the last `A` roots of this
+ledger's own history — but not for fork-consistency, which needs fork handling
+the demo does not have.
 
 **Coins are not posted to DA.** A coin is the value object that moves between
-accounts: `send` emits one, it is transmitted off-chain to the recipient as a
+accounts: `send` emits one (the spec's outgoing-coin transition, signing
+nothing — any number accumulate on the current state until `finalise` signs
+the one sigil that publishes them together; while a publication awaits
+`ratchet`, every transition on the account — `send`, `finalise`, `receive`,
+advancing the ledger state — is refused, since the sigil commits to the state
+as it stands), it is transmitted off-chain to the recipient as a
 `CoinCode { identifier, recipient, amount, nullifier }`, and `receive` credits it
 after checking the sender's sigil landed. The full handoff is the spec's **coin
-proof** (`CoinProof`): the code plus the sender-fetched exclusion + publication
-responses (and the stub finalisation proof), which the receiver verifies
-offline against the pinned validator — the bare code with a receiver-side
-lookup remains the fallback. A coin's validity/uniqueness lives in the
-account's client-side PCD (stubbed here), not in a DA publication.
+proof** (`CoinProof`, `src/relations/coin.rs`): the finalised coin itself —
+its `anchor` set to the root the sender was finalised in by the ratchet that
+finalised it — and the sender's `AccountValidityProof`, whose **anchor** is
+the sender's *current* one, the same root or a later one, chained to the
+coin's by an MMR consistency proof the proof carries. The receiver checks the
+account's anchor is a root the pinned validator signed, or one its current
+signed root extends (`AccountValidityProof::anchor_is_attested`, a signature
+check made outside the relations), moves its own ledger state up to that
+root, and then places the coin's time in its own history
+(`Wallet::receive_proof`, the incoming-coin relation's tie, hash-only).
+Nothing less than the sender's proof credits a coin: the bare `CoinCode` a
+`send` prints is the sender's own handle for `coin-proof`, carrying no time
+and no proof, and a receiver refuses it. A coin's validity/uniqueness lives in
+the account's client-side PCD (stubbed here), not in a DA publication.
 
 The code names its **payee**, and the receiver checks that against its own
 identity (`BalanceError::WrongRecipient`) rather than asserting it — a receiver
@@ -64,14 +85,23 @@ the account being mutated is. (`Wallet::receive` finds the blind by scanning its
 issued indices.) Receiving the *same* coin twice stays a separate check, unaffected
 by which address was used.
 The code itself is plaintext and unsigned, so an interceptor can rewrite fields;
-what a rewrite cannot survive is the `identifier`, which is
+what a rewrite cannot survive is the pair of bindings over it. The `identifier` is
 `H(account_state_hash ‖ index_be ‖ recipient ‖ amount_le)`
-(`claim::coin::coin_identifier`, protocol format). The identifier lands in the
-sender's `sent_coins`, which `cm(σ)` commits to and the sigil signs onto DA — so
-the published sigil transitively commits to payee and amount, and the eventual
-coin proof enforces both. Deriving the identifier is a deliberate departure from
+(`claim::coin::coin_identifier`, protocol format) — a deliberate departure from
 the spec's "coinID is a random string whose construction the circuit need not
-check": it is what carries that binding.
+check". The account's coin lists (`received_coins`, `sent_coins`,
+`finalised_sent_coins`) hold the coins **in the clear** — identifier, payee,
+amount and `anchor` (`Coin::to_bytes`, protocol format) — and `cm(σ)` hashes
+every field of every coin, so the sigil signs a state's coins' terms onto DA.
+The `anchor` is the coin's *time*, the empty root until the sending account
+ratchets and set to that account's own new anchor there. A coin is the same
+coin by its `identifier`: the lists reject a repeated identifier whatever
+payee or time it is presented with. Re-deriving the identifier needs the
+sending account's state hash and the coin's index within it, which a receiver
+never has; what a receiver credits is the coin the proof carries
+(`CoinProof::coin`), as the sender recorded it. Once `finalisedOutgoingCoins`
+is an accumulator, opening the coin in it is what will bind the terms credited
+to the proof rather than to the sender's word; today containment is assumed.
 
 The abstract `Claim`/`Resource`/`State` model in `src/lib.rs` (the seam in
 `src/state`) frames *both* as "claims" — **coins** (serial number = coin id, unique
@@ -104,9 +134,10 @@ Three structures hang off that one root:
 
 1. **Per-block sigil tree** (`ledger/block_tree.rs`) — a binary Merkle tree over
    the block's accepted sigils, its root in that block's history leaf. The leaf is
-   the spec's `(sigil, publisher)` tuple: `H(nullifier ‖ cm(σ) ‖ sig ‖ publisher)`,
-   one flat tagged `hash_bytes` (`claim::sigil::inclusion_leaf`) over fixed-width
-   components. The tree is `merkle_cbt`'s complete binary tree — its shape is
+   the spec's `(sigil, publisher)` tuple:
+   `H(nullifier ‖ cm(σ) ‖ sig ‖ e ‖ publisher)`, where `e` is the signature's
+   BIP340 challenge — one flat tagged `hash_bytes`
+   (`claim::sigil::inclusion_leaf`) over fixed-width components. The tree is `merkle_cbt`'s complete binary tree — its shape is
    fixed by the leaf count, with no duplicated trailing node — and
    `hash_bytes`/`hash_pair` tag separation rules out leaf/inner-node ambiguity.
    Answers "was this ever accepted?" → **finality**.
@@ -124,8 +155,14 @@ landed, *who submitted it*, and *in which block* — the last of which is what t
 account-chain PCD needs and a flat all-sigils MMR cannot express.
 
 A current-window non-inclusion proof is just a tip-anchored historical one, so
-both share the `HistoricalNonInclusion` type; on an empty ledger there is no leaf
-to anchor to and the proof is `None`, under a signed root that is the empty root.
+both share the `HistoricalNonInclusion` type. Every history MMR starts with a
+**genesis leaf** at ordinal 0 (`ledger::genesis_leaf`: height 0, the empty
+SMT root, the empty sigil root — a synthetic block with no sigils), so every
+root, the very first included, has a newest leaf to anchor a proof at.
+`StateRoot::genesis()` is that first root, a protocol constant every node
+computes identically; the all-zero `StateRoot::empty()` is never a ledger root
+and survives only as the "untimed" sentinel on a coin that has not been
+finalised.
 
 Node shapes differ along exactly one axis, which `ledger/state.rs` makes
 type-level. Every `Ledger` owns the same `WindowState` (the SMT and the history
@@ -139,12 +176,28 @@ The two shapes' on-disk checkpoints are not interchangeable; the sidecar carries
 a format version and `Ledger::open` refuses a directory written by another shape
 or an incompatible version.
 
-### Two windows
+### System parameters and the two windows
 
+`A` and `B` are protocol constants in `src/parameters.rs`, identical for every
+service and every wallet.
+
+- **A** — anchor freshness. `Ledger::ingest_block` rejects a sigil whose
+  `anchor` is not one of the last A roots of its own history.
 - **B = `window_blocks`** — the uniqueness window. An SMT entry expires after B
-  nullifier-bearing blocks. Same value everywhere.
+  nullifier-bearing blocks. A config `window` overrides it only to stand up a
+  separate network (tests, devnets).
 - **B' = `retention_blocks` ≥ B** — how far back a server will *serve* historical
   proofs. Retention does **not** change the root; it only bounds reach.
+
+The relations bound the gap between an exclusion range's end and the block a
+sigil lands in by `B`: within `B` blocks the window still covers the gap, so
+consensus itself rules out a publication there. A sigil that lands later than
+that is not stuck — its prover fetches a range reaching further, ending at
+any root within `B` of the landing block and chained to the anchor the claim
+names (`/non-inclusion-range/{nullifier}/{anchor}/{end}`) — so `A` and `B`
+need no relation to each other for provability. There is no rangeless case:
+an account bound to the genesis root ranges from the genesis leaf, like any
+other account from its anchor's newest leaf.
 
 ## Services (one binary, `glass node`; `src/cli/node.rs`)
 
@@ -152,7 +205,8 @@ or an incompatible version.
 toggle roles (`[publisher] enable = true`, `[vrpc]`, `[archive]`), bitcoin.conf
 style. The ledger takes the most capable shape any enabled role needs:
 
-- **Publisher** (`src/publisher`) — accepts client transactions, enforces uniqueness,
+- **Publisher** (`src/publisher`) — accepts client transactions, enforces uniqueness
+  and anchor freshness (a sigil no block would take is refused at submit),
   bundles sigils to DA, and commits scanned blocks into its ledger view. Rejects a
   uniqueness proof whose SMT root isn't among the last B. It holds a `PublisherKey`
   — its **protocol identity**, which signs the bundles it publishes — but **no
@@ -181,9 +235,10 @@ on Mutinynet.
 A stateless client anchors to a signed root. To use a newer root it advances its
 anchor with an MMR **consistency proof** (old root is an ancestor of the new one),
 served by any node over any gap. Each flow also fetches the proof it needs — a
-`send` non-inclusion of its next nullifier, a `receive`/`confirm` inclusion of the
+`finalise` lifetime range for its next nullifier, whose last tile is the
+current window's non-inclusion, a `receive`/`ratchet` inclusion of the
 sender's spend — sourced vRPC within B', archive beyond. Wallet: `src/wallet`,
-`src/cli/wallet.rs` (`advance_anchor`, `try_advance_anchor`, `anchor_history_leaves`).
+`src/cli/wallet.rs` (`advance_anchor`, `fetch_consistency`, `Wallet::try_advance_anchor`).
 
 ## Account ID, addresses, and keys
 
@@ -217,19 +272,38 @@ would set `k = s − e·x` and the relation would hold for any key. *Ratchet*
 deliberately has **no** such check: from the first transition on, keys move
 forward as points (`σ_{i+1}.pubkey = Σ_i.nullifier`), anchored at that one
 scalar-to-point link, and the signature itself is verified publicly by
-consensus (`Ledger` ingest) rather than in-circuit. So `Wallet::send` uses the
+consensus (`Ledger` ingest) rather than in-circuit. So `Wallet::finalise` uses the
 committed nonce at index 0 and BIP340's own message-derived nonce afterwards,
 where it cannot repeat across two different states. No later state carries a
 nonce at all: a committed value nothing ever matches would only mislead the
 circuit that eventually reads it.
 
-**The genesis nonce is drawn fresh per attempt**, which is what removes the
-reuse hazard rather than any wallet bookkeeping. The genesis state is never published — the spec's Genesis needs no
-on-chain publication — so nothing outside the wallet has pinned `cm(σ0)`, and a
-retry after a failed submit may simply commit a different `k`. Two attempts then
-sign different messages under different nonces, which leaks nothing. The `k`
-that signed is retained (`Wallet::genesis_nonce`) as the witness the Initialise
-proof opens: it is the one piece of key material the seed cannot reproduce.
+**The genesis nonce is drawn once, at `Wallet::generate`**, and the genesis
+state commits to it from birth. It has to: an account can receive coins before
+it ever spends, so `genesis` requires the nonce present the moment the state
+exists rather than materialising at signing time. It is kept as
+`Wallet::genesis_nonce` — the one piece of key material the seed cannot
+reproduce, and the witness the Initialise proof opens — and `rotate_keys` puts
+it back into the state at index 0, so a keyfile reload rebuilds the same
+commitment.
+
+Because that `k` is then fixed for the life of the genesis state, two
+*different* first payments signed under it would share one nonce across two
+messages and expose the key. The wallet therefore never signs a second
+message under it: `Wallet::finalise` stores the sigil it signed, every
+transition is refused until that sigil is ratcheted on, and a retry resends
+the stored sigil (`Wallet::pending_transaction`) rather than signing again.
+The one way out is proving the pending sigil **dead**: a lifetime range for
+its nullifier from the sigil's own anchor to the validator's signed root
+shows it unpublished since, and the range's two ends show the anchor at
+least `A` blocks behind the tip, which every block from then on rejects.
+`Wallet::abandon_dead_finalisation` checks both, drops the sigil, and at
+genesis draws a fresh `k` — sound because the dead sigil's commitment was
+accepted nowhere, so the state is free to commit another. At most one sigil
+under a key is ever alive, so two publications of one key — which consensus
+could not stop if they arrived more than `B` blocks apart, and which would
+leave the account unable to prove exclusion at its next spend — cannot arise
+from the wallet's own retries.
 
 The nonce pairs with the state's **`pubkey`** — the key its own spend exposes —
 rather than with the upcoming key in `nullifier`. That is what makes Initialise
@@ -238,31 +312,46 @@ genesis state's pubkey, so a nonce riding with the upcoming key would have
 nothing to check against. Worth confirming with the spec authors: it is an
 inference from Initialise, not something the relations state.
 
-The CLI's `send` deliberately does not persist on a failed submit
-(`src/cli/wallet.rs`), so a retry re-signs at the same rotation index with the
-same ephemeral key rather than burning it. That is safe here precisely because
-the one constrained nonce is redrawn on each attempt and every other signature
-uses a message-derived one.
+The CLI's `finalise` persists the signed sigil *before* submitting it
+(`src/cli/wallet.rs`). A failed submit leaves the account pending on that
+sigil, and the next `finalise` resends it unchanged; a publisher answering
+that the nullifier is already taken is therefore answering about this very
+sigil — the only one the state ever signed — so the wallet proceeds to
+`ratchet`. The publisher refuses a stale-anchored sigil at `submit`
+(`SubmitError::StaleAnchor`, the same rule ingest applies, via
+`Ledger::anchor_is_fresh`), and on that answer `finalise` proves the sigil
+dead, drops it, and signs afresh in the same command. A root the publisher's
+ledger has never had is a different answer (`SubmitError::UnknownAnchor`,
+HTTP 503): the publisher is most likely behind the vRPC that signed it, so the
+sigil stays pending and `finalise` says to resend later. No other path
+re-signs a state, at any rotation index.
 
 The keyfile stores the committed `AccountState` whole, plus the wallet-only
-material around it (seed, rotation index, state blind, ID accumulator, the two
-history points, issued-address counter). Nothing secret is *only* in the file —
+material around it (seed, rotation index, state blind, ID accumulator,
+issued-address counter). Nothing secret is *only* in the file —
 keys, nonce and blinds all re-derive from `(seed, accumulator, index)`, and
 `Wallet::build` re-derives them on load so a keyfile cannot carry key material
-that disagrees with its seed. Storing the struct rather than the handful of
+that disagrees with its seed, and refuses one whose pending sigil is not
+signed by the stored state's key over its commitment at its ledger state,
+since `ratchet` matches the publication against that sigil. Storing the
+struct rather than the handful of
 non-derivable fields keeps one field list instead of two as the state grows its
 finalisation half.
 
 **The `accumulator` in those preimages is `StateRoot::digest()`** — the history
-MMR root itself (the empty MMR's all-zero root for a cold account). The bound
+MMR root itself (the genesis root when no later root is supplied). The bound
 value has to keep its meaning forever, and that root can: it is append-only, so
 "the bound root is an ancestor of the current one" stays provable by an MMR
 consistency proof against any later signed root (the spec's *Update Global
 Accumulator* check), it is the ledger's own content commitment rather than a
 derived index, and **every node shape signs it** — `Pruned` and `Archival`
 maintain the same history MMR and produce identical `StateRoot`s over the same
-history. An *empty* accumulator degrades `generate_at` to the cold binding rather
-than pinning an anchor its accumulator could not back.
+history. The bound root is also the account's anchor until its first ratchet:
+`genesis` sets the two equal, `initialise` holds the ID it derives the
+identity and genesis key from to that anchor, and `Wallet::build` refuses a
+keyfile where an unratcheted account's anchor and ID accumulator disagree —
+so one ID cannot stand up two accounts anchored at different roots, each
+proving exclusion only from its own.
 
 Binding the accumulator is also what makes an identity **unique per point in the
 chain** — the spec's requirement that an identity be unique with regard to a
@@ -282,16 +371,15 @@ recovery restores every address. `AccountState.identity` pins the one identity;
 
 **The accumulator is a creation lower bound, not a freshness requirement**, so
 `generate` never needs connectivity. `Wallet::generate_at` binds the best root the
-device knows; `Wallet::generate` falls back to the empty one. A warm
-`generate_at` also anchors the account's `ledger_state` at that root — the
-spec's Genesis constraint (set `ledgerState` to the bound accumulator) — so a
-warm wallet has no trust-on-first-use window: every later root must prove
-itself an append-only successor by consistency proof. Only a cold wallet still
-TOFUs its first real root. A stale or empty root
-is sound — it only lengthens the genesis lifetime-uniqueness range, and the empty
-root degenerates to the full-history range (`Wallet::range_anchor()` widens
-`HistoryPoint::GENESIS` to the first leaf) that is the defined fallback. Consequently `next_nullifier()` is **stable from birth**:
-later anchoring never moves it, so an address handed out at creation stays valid.
+device knows; `Wallet::generate` falls back to the genesis root
+(`StateRoot::genesis()`), a protocol constant. Either way the account's
+`ledger_state` starts at the bound root — the spec's Genesis constraint (set
+`ledgerState` to the bound accumulator) — and every later root must prove
+itself an append-only successor by consistency proof; no wallet ever takes a
+first root on trust. A stale root is sound — it only lengthens the genesis
+lifetime-uniqueness range, and the genesis root gives the full-history range.
+Consequently `next_nullifier()` is **stable from birth**: later anchoring
+never moves it, so an address handed out at creation stays valid.
 
 Keys after genesis keep the demo's BIP32 rotation (child `index + 1`) — the spec's
 freshly-random per-finalisation key is a separate, unaddressed divergence. As with
@@ -299,40 +387,105 @@ everything PCD-shaped here, nothing *enforces* these derivations (`Sigil::verify
 only checks a signature by whatever key signed); this makes the data flow carry the
 right witnesses for a real circuit.
 
+## Relations (`src/relations`)
+
+The spec's relations as executable checkers. Each takes the witnesses a prover
+would present — the claimed output state included — and constrains them against
+each other, panicking on the first violated constraint. `state_transition` holds
+the six account transitions (genesis, initialise, update ledgerState, ratchet,
+incoming coin, outgoing coin); `exclusion`, `publication` and `coin` hold the
+evidence checks they share.
+
+**The consensus window `B` is a public input to the relations.** `initialise`
+and `ratchet` take `window_blocks`, which `check_exclusion` and
+`check_publication` check the evidence against: the verifier holds it as the
+rule of the ledger the account lives on, the same value the ledger, publisher
+and wallet are configured with, and never reads it off a witness. Nothing in
+`src/relations` consults `parameters::B` directly.
+
+**No relation verifies a validator signature**, since a circuit cannot verify
+BIP340. Every root a relation checks against is one the account already commits
+to, or a witness pinned by a hash-only proof: `check_publication` verifies the
+inclusion proof *under the anchor the claimed state names*; `check_exclusion`
+verifies tiles under whatever root the prover ended the range at and chains
+that root to the claimed anchor (`ExclusionEvidence`), so the sigil's own
+`anchor` field plays no part; and `check_ledger_state_advance` proves the
+target root an append-only extension of what the account already held. The vRPC response types carry a `verify_against_root` for this — the
+hash-only half of their `verify`. Whether a root was ever signed is the
+wallet's question, settled out of circuit. No root is taken on faith: every
+account starts at a real root, the genesis root at the least, and the genesis
+leaf makes that root one a consistency proof can extend.
+
+Relations thread an `Account { state, proof }` forward — each recursively
+verifies the prior `proof` (the stub) and returns its own. Where a relation
+needs the anchor's place in history — the start of the next exclusion range —
+it takes a proof locating the root (its newest block, opened under it), never
+a number.
+
+`AccountState.initialised` records that an account's ID-derived fields —
+`identity` and its genesis `pubkey` — have been checked. Only `initialise`
+checks them, only a sigil publication sets the flag, and `ratchet` requires it.
+The flag rather than the proof marker, because an account can advance its ledger
+state or move coins before initialising, and any of those would replace a
+`Genesis` marker while leaving those fields unchecked. An account whose fields
+do not derive from its ID can therefore still be built and can still receive
+coins — it just can never spend them.
+
+`wallet::tests::a_wallet_satisfies_the_whole_relation_chain` drives one real
+wallet through all six in order, each relation's output feeding the next, and
+ends by asserting the chain's account equals the wallet's own state.
+
 ## What is real vs. stubbed
 
 The demo implements the block-structured accumulator, real Keccak/SMT/MMR
 proofs, crash-consistent persistence, and the live annex DA path. **Stubbed:** the client-side PCD
-circuits (`TxProof` / `StateTransitionProof` are no-ops) — everything is modeled "as
-if the PCD would exist," so the data flows carry the right witnesses and only the
-recursive `verify()` is a no-op.
+circuits — `TxProof`, and the `*Proof` markers each relation returns, whose
+`verify()` is a no-op. Everything else in `src/relations` is real: signatures,
+Merkle and MMR openings, hash derivations. The whole account model is written
+"as if the PCD would exist," so the data flows carry the right witnesses and
+only the recursive step is stubbed.
 
 ## Lifetime uniqueness (range non-inclusion)
 
 The publisher enforces uniqueness only within the **window B**. Full **lifetime**
-uniqueness is non-inclusion over the whole range `[anchor, now]`, where `anchor` is
-the point the account's current key became spendable — the spec's `AccountState`
-field of the same name (`AccountState::anchor`, "the ledger MMR root in which this
-account was finalised"). The wallet tracks the ordinal form of that point as
-**`Wallet::key_anchor`**, a **`HistoryPoint`** — the newtype (`ledger/mod.rs`,
-beside `BlockHeight`) naming a moment in ledger history by its history-MMR leaf
-count, with `tip_ordinal()` as the one place the 1-based-count ↔ 0-based-ordinal
-conversion lives. The key anchor is the point of the root the **ID** bound at
-`generate` for the genesis key (which per spec *is*
-`H(seed, com(ledger))`, so it cannot predate that root), and the root the
-committing sigil was signed against for every later key (a sigil cannot land
-before its own anchor). It is a sound *lower bound* on the key's real point of
-origin, so `[key_anchor, tip]` covers everything from the moment the key became
-spendable. A cold-generated account bound the *empty* accumulator, so its anchor
-is `HistoryPoint::GENESIS` and `Wallet::range_anchor()` widens it to the first
-leaf — the full-history fallback, still a real lower bound, just the weakest
-one. Anchoring at the signed-against root is the design, not an approximation:
-it is the point the account's *own* proof chain attests — the ID binding for
-genesis, the previous transition's anchor after that — so successive range
-proofs stay consistent with the account's history and need no server trust.
-The wallet still keeps one advancing `ledger_state`
-(`latestLedgerAccumulator`) for root freshness; `key_anchor` is the separate,
-pinned finalization-side coordinate. The spec's
+uniqueness is non-inclusion over the whole range from the account's anchor to
+now, where the anchor is the root the account's current key became spendable
+under — the spec's `AccountState` field of the same name (`AccountState::anchor`,
+"the ledger MMR root in which this account was finalised"). For the genesis key
+that is the root the **ID** bound at `generate` (which per spec *is*
+`H(seed, com(ledger))`, so the key cannot predate that root); for every later
+key it is the root the ledger had right after the block the sigil committing
+it landed in. **Both ends of a range are roots, and each is located in
+history by a proof rather than by a number**: the range carries the anchor
+root's newest block commitment, verified as that root's newest leaf
+(`BlockCommitment::verify_tip`), and ends at the newest leaf of the root the
+tiles are checked under. There is no history-point or leaf-count witness
+anywhere in an account, a proof, or a wallet; the servers look roots up by
+root (`Ledger::history_leaf_count_of`). An account bound to the genesis root
+has the genesis leaf as its anchor's newest block: its range starts there —
+the widest span any account can be asked for. Note this is a property of the
+accumulator an account *binds*, not of how it was created: an offline wallet
+binds whatever root its device already knows (`Wallet::generate_at`), and
+only `Wallet::generate` — no root at all — falls back to the genesis root.
+The anchor is the root the account's *own* proof
+chain attests — the ID binding for genesis, the previous transition's
+publication after that — so successive range proofs stay consistent with the
+account's history and need no server trust. The wallet still keeps one
+advancing `ledger_state` (`latestLedgerAccumulator`) for root freshness; the
+anchor is the pinned finalisation-side root, and the two coincide right after
+a ratchet.
+
+**An account's anchor is the root the ledger had right after the block its
+sigil landed in.** A publication proof (`InclusionResponse`) is served under
+that root, not the tip at query time — `Ledger::root_after`, with the block's
+history path generated at that size (`MmrAccumulator::tip_inclusion_proof`)
+— and `InclusionResponse::verify_against_root` requires the block to be the
+root's *newest* leaf (`BlockCommitment::verify_tip`), so a proof re-signed at
+a later tip fails. `relations::state_transition::check_advance` follows the
+spec's `σ.anchor = σ.ledgerState = Π_publish.ledgerState` with that root, and
+the next exclusion range starts at that root's newest block.
+
+The spec's
 construction ("extend range given overlapping non-incl proof") tiles the range with
 **B-wide hops**: a window SMT root as of ordinal `o` proves non-inclusion over the B
 blocks `[o-B+1, o]`, so tiles spaced ≤ B apart cover `[anchor, now]` contiguously —
@@ -352,29 +505,35 @@ and stays B′-bounded. Rebuilds are ~0.2 ms/nullifier (measured via
 `examples/snapshot_bench.rs`; the SMT library, not the hash, dominates that),
 reloads effectively free.
 
-**Built (interim, no PCD):** `RangeNonInclusion { anchor, tip, tiles:
-Vec<HistoricalNonInclusion> }` in `ledger/mod.rs` (endpoints are `HistoryPoint`s)
-— the unbounded `Vec` of window
-tiles, `verify` walking every tile and checking overlap coverage of the ordinal range
-(the tile ordinal is bound via `MmrAccumulator::verify_inclusion_at`). Produced by
+**Built (interim, no PCD):** `RangeNonInclusion { anchor_block:
+BlockCommitment, tiles: Vec<HistoricalNonInclusion> }` in
+`ledger/mod.rs` — the unbounded `Vec` of window tiles, `verify` opening the
+anchor block under the anchor root, walking every tile, checking overlap
+coverage from the anchor block's ordinal (the tile ordinal is bound via
+`MmrAccumulator::verify_inclusion_at`), and requiring the last tile to be the
+newest leaf of the root the tiles verify under. Produced by
 `Ledger::range_non_inclusion` on every ledger shape; served by the vRPC (within
-B') and the archive (any gap — the dormant-client fallback) as `RangeNonInclusionResponse`
-over `GET /non-inclusion-range/{hex}/{from}/{to}`, with clients on both. Fully sound in
-the demo — the verifier re-checks every tile — it just doesn't fit a circuit.
+B') and the archive (any gap — the dormant-client fallback) as
+`RangeNonInclusionResponse` over `GET /non-inclusion-range/{hex}/{anchor}`,
+with clients on both. Fully sound in the demo — the verifier re-checks every
+tile — it just doesn't fit a circuit.
 
 **Consumed client-side by a spend:** `Wallet::verify_lifetime_uniqueness` checks a
 `RangeNonInclusionResponse` for the wallet's next nullifier against the wallet's *own*
-`key_anchor` and its own known `B` — the anchor is never read out of the
-response, which is what stops a server shrinking the range (to `[now, now]` or to a
-short tip) to trivialise it. `src/cli/wallet.rs`'s `send` runs it before publishing,
-tiles from the vRPC within B' and the archive beyond.
+anchor root and its own known `B` — the anchor is never read out of the
+response, which is what stops a server shrinking the range (by opening a later
+block, or by stopping short of the tip) to trivialise it. `src/cli/wallet.rs`'s
+`finalise` runs it before submitting, tiles from the vRPC within B' and the
+archive beyond, and then moves the wallet onto the range's signed root so the
+sigil anchors where its exclusion evidence was checked.
 
 **Still not enforced by the publisher.** Consensus keeps enforcing uniqueness over `B`
 only. A publisher-side check would mean trusting a *client-supplied* anchor, which is
 exactly the trivialisable case: the wallet's anchor is trustworthy to the wallet
 because it is its own verified key history, but nothing transported alongside a sigil
-binds an anchor to the account. That binding is the account-chain PCD
-(`StateTransitionProof`), still stubbed — wire enforcement in once it exists.
+binds an anchor to the account. That binding is the account-chain PCD — the
+recursive `AccountValidityProof` the relations thread forward, still a stub — so
+wire enforcement in once it exists.
 
 **Later (with PCD):** replace the growing `Vec` with a **fixed-size** proof that folds
 one B-hop at a time into a single constant-size object, produced by the archival node's
@@ -386,36 +545,67 @@ The consensus layer is faithful; these account-model gaps are all PCD-blocked an
 tracked together:
 
 - **No `finalisedOutgoingCoins` / `incomingCoinAccumulator` / `outgoingCoins`.**
-  `AccountState` holds flat `Vec<CoinId>` hashed inline in `commit()`, so a coin has no
-  Merkle inclusion surface. The spec proves coin validity as inclusion in the account's
-  `finalisedOutgoingCoins` accumulator.
-- **No finalization / coin `time`.** `StateTransitionProof::finalise` doesn't move coins
-  to a finalised set or set coin times; the spec's "time is set on account finalization"
-  is unmodeled, so a coin's valid non-inclusion range can't be derived from its time.
+  `AccountState` holds flat `Vec<Coin>` hashed inline in `commit()`, so a coin
+  has no Merkle inclusion surface. The spec proves coin validity as inclusion in the
+  account's `finalisedOutgoingCoins` accumulator. (The entries are the coins
+  themselves, so what a coin proof opens will bind the payee, amount and time —
+  see "What a client posts"; what is missing is the accumulator, not the binding.)
+- ~~No coin `time`~~ **Built**: a coin carries `Coin::anchor`, set at the ratchet that
+  finalises it to the same `Π_publish.ledgerState` the account anchors at, and hashed
+  into `cm(σ)` with the rest of the coin — so the move into `finalised_sent_coins`
+  changes the state commitment rather than relabelling an entry.
+  `check_advance` therefore takes the coins being finalised as a witness, and
+  `Wallet::ratchet` (run by `wallet ratchet`, which also proves the
+  publication root extends the wallet's ledger state and rotates the key
+  schedule) sets them wallet-side; `Wallet::finalise` is the signing step.
   The `Coin` object also has no bare `ledgerState` field: that root — the
   ledger state containing the sender's finalisation, which a fork rollback
   would consult — travels authenticated inside the coin proof's publication
   response instead, and nothing can consume it for rollback until fork
   handling exists. (`memo` was dropped from the spec.)
 - ~~Coin proofs travel receiver-side, not sender-side~~ **Built (interim)**:
-  `CoinProof` (`src/wallet`) is the spec's sender-assembled coin proof — the
-  coin code, the stub finalisation proof, the **exclusion** of the sender's
-  nullifier as of the block before its publication, and the **publication**
-  proof — one hex handoff string, whose publication-side signed root is the
-  coin's `ledgerState` (`CoinProof::ledger_state`).
-  `wallet coin-proof --coin <code>` assembles it once the sigil lands;
-  `receive <proof>` verifies it locally against the pinned validator with no
-  proof-service round-trip (`--vrpc` is then only used to advance the
-  anchor). The exclusion tile is fetched *post*-landing: the historical
-  window immediately preceding the publication block is the same evidence a
-  pre-publication fetch would pin, so nothing persists between `send` and
-  `coin-proof` — and since any tile whose window overlaps the publication
-  block would carry the nullifier and fail, a verifying tile sits at exactly
-  that ordinal, which is the spec's `t' − t < B` at a one-block gap. The
-  finalisation component stays the PCD stub. `receive` takes either handoff
-  and tells them apart by encoding: given a bare coin code it assembles the
-  same `CoinProof` itself from the vRPC/archive and verifies that, so a coin
-  is never credited on a weaker check than a sender-assembled proof.
+  `CoinProof` (`src/relations/coin.rs`, re-exported by `src/wallet`) is the
+  spec's sender-assembled coin proof — the finalised `Coin` (its `anchor`
+  the spec's `c.anchor`: the root of the ratchet that finalised it,
+  `CoinProof::ledger_state`) and the sender's `AccountValidityProof`. Proofs
+  carry roots only, never their leaf counts: a receiver that needs a
+  consistency proof asks the vRPC or archive *by root*
+  (`GET /consistency-roots/{from}/{to}`, `Ledger::history_leaf_count_of`),
+  so nothing unverified rides along. Every `AccountValidityProof` carries the
+  account's **anchor** (`AccountState::anchor`); since the sender
+  may have ratcheted again, that anchor is the coin's or later, and the proof
+  carries the MMR consistency proof between the two (`anchor_consistency`,
+  `MmrConsistencyProof::identity()` when equal — no consistency argument
+  anywhere is optional; the identity proof is the no-move witness, which
+  `verify_consistency` accepts only between equal roots), which
+  `CoinProof::verify` checks hash-only along with `Coin::is_finalised`: a
+  coin timed at the empty root was never finalised, and `Wallet::receive`
+  refuses such a coin too. Each relation checks `Account::verify`, which
+  holds the proof's anchor equal to the state's.
+  `wallet coin-proof <code>` builds it from the keyfile once `ratchet` has
+  run — a coin's time is on the coin itself in `finalisedOutgoingCoins`
+  (`Wallet::finalised_coin`) — fetching the chaining proof from the
+  vRPC/archive only for a coin from an earlier ratchet (`Wallet::coin_proof`,
+  which also checks the coin sits in `finalisedOutgoingCoins` — the
+  prover-side stand-in for the accumulator opening); `receive <proof>`
+  verifies that, then
+  checks the anchor is the validator's current signed root or one it
+  provably extends (`AccountValidityProof::anchor_is_attested`, via `--vrpc`,
+  archive beyond retention) and advances its own ledger state to that tip —
+  then fetches a second consistency proof from the coin's own anchor root
+  and hands it to `Wallet::receive_proof`, which makes the relation's tie
+  between the *coin's* anchor and the receiving account's ledger state
+  (`incoming_coin::check_coin_anchor`, hash-only) before crediting. A receiver
+  already at both roots needs no service. `tests/cli_receive.rs` drives this
+  through the binary against a real vRPC server. `receive` accepts only a
+  coin proof; a bare coin code is refused, since only the sender's account can
+  produce the proof. A coin is one payment by its identifier, so the committed
+  `receivedCoins` list, and the relation's check on it, refuse it a second
+  time whatever time it carries. The wallet keeps the keys it has ratcheted
+  on (`Wallet::ratcheted`) so no publication is ratcheted on twice, and
+  refuses a keyfile whose rotation index is not that count. What the
+  validity proof will one day open — the coin's membership in the sender's
+  `finalisedOutgoingCoins` — stays assumed: the proof is the PCD stub.
 - ~~Pruned nodes drop the inclusion accumulator~~ **Resolved**: every shape
   maintains the same history MMR, so all node shapes sign identical roots;
   `/inclusion` proof *service* stays on `Archival`/archive, per spec.
@@ -437,26 +627,34 @@ tracked together:
   `nullifier_pubkey` (upcoming) — and a ratchet shifts each down one slot, which is
   the spec's `σ.pubkey = Σ.nullifier`. The key this state's spend just exposed is
   not committed state; `Wallet::last_nullifier` re-derives it from
-  `(seed, accumulator, index - 1)` for `confirm`. Only the source of the keys
+  `(seed, accumulator, index - 1)` for `ratchet`. Only the source of the keys
   diverges: a bump of the rotation index, not a fresh draw, so the whole schedule
   reconstructs from `(seed, accumulator, index)` and none of it needs backing up.
   Genesis itself follows the spec (`H(seed, com(ledger))` — see Account keys).
-- **The sigil `anchor` is signed but unchecked** — no fork handling exists to check it
-  against; enforcement waits on fork handling the demo does not have.
+- **The sigil `anchor` is checked for freshness, but not against a fork.**
+  `Ledger::ingest_block` rejects a sigil whose anchor does not name one of the
+  last `A` roots of *this* ledger's own history (the protocol spec's system
+  parameter `A`; `MmrAccumulator::root_at_leaf_count` computes each candidate
+  root as a historical view over the same unpruned MMR node store
+  `consistency_proof_between` already relies on). What is still unchecked is
+  fork-consistency: nothing confirms the named root agrees with *this*
+  fork specifically, only that it is a recent root of *some* history — that
+  waits on fork handling the demo does not have.
 - **The archive serves full-history publication proofs, which the spec does
   not ask of it.** The spec's archival node stores "all sigils (but not
   signatures)" and serves only *exclusion* proofs; publication proofs are the
   vRPC's, and the payment flow has the sender fetch its own right after
   publishing. The demo's archive additionally answers "was this nullifier
-  *ever* accepted?" from the nullifier alone — the receiver-side fallback for
-  old spends — and storing full 160-byte sigil records (signature included)
+  *ever* accepted?" from the nullifier alone — how a sender ratchets on an
+  old publication — and storing full 192-byte sigil records (signature and
+  challenge included)
   is that capability's cost: the inclusion leaf commits to the signature, so
   serving a recomputable proof to someone who holds only the nullifier
   requires the preimage. Considered and deferred: a hash-only log
   (`(nullifier, leaf_hash)`, 64 B/sigil) where the *requester* supplies the
-  sigil preimage — spec-faithful and ~60% smaller, but it makes old-spend
-  proofs sender-only (the receiver fallback and `confirm` beyond `B'` stop
-  working) for a saving the demo doesn't need; revisit if archive disk
+  sigil preimage — spec-faithful and smaller, but a wallet that lost its
+  sigil could no longer ratchet on an old publication, for a saving the demo
+  doesn't need; revisit if archive disk
   pressure becomes real or once the PCD settles the query patterns.
 - **TODO (decide): bundle annotation — publisher pubkey vs. address.** The
   protocol spec's Sigil-bundle section now says sigils are annotated with the
