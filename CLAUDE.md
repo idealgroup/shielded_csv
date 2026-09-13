@@ -99,9 +99,10 @@ coin by its `identifier`: the lists reject a repeated identifier whatever
 payee or time it is presented with. Re-deriving the identifier needs the
 sending account's state hash and the coin's index within it, which a receiver
 never has; what a receiver credits is the coin the proof carries
-(`CoinProof::coin`), as the sender recorded it. Once `finalisedOutgoingCoins`
-is an accumulator, opening the coin in it is what will bind the terms credited
-to the proof rather than to the sender's word; today containment is assumed.
+(`CoinProof::coin`), as the sender recorded it, opened by a Merkle path
+(`CoinProof::opening`) against the sender's `finalisedOutgoingCoins` root,
+which the validity proof carries as a public input — so the terms credited
+are bound to the attested state rather than to the sender's word.
 
 The abstract `Claim`/`Resource`/`State` model in `src/lib.rs` (the seam in
 `src/state`) frames *both* as "claims" — **coins** (serial number = coin id, unique
@@ -586,9 +587,8 @@ tracked together:
   run — a coin's time is on the coin itself in `finalisedOutgoingCoins`
   (`Wallet::finalised_coin`) — fetching the chaining proof from the
   vRPC/archive only for a coin from an earlier ratchet (`Wallet::coin_proof`,
-  which also checks the coin sits in `finalisedOutgoingCoins` — the
-  prover-side stand-in for the accumulator opening); `receive <proof>`
-  verifies that, then
+  which builds the coin's Merkle opening against the current finalised root
+  from the list it holds); `receive <proof>` verifies that, then
   checks the anchor is the validator's current signed root or one it
   provably extends (`AccountValidityProof::anchor_is_attested`, via `--vrpc`,
   archive beyond retention) and advances its own ledger state to that tip —
@@ -603,9 +603,10 @@ tracked together:
   `receivedCoins` list, and the relation's check on it, refuse it a second
   time whatever time it carries. The wallet keeps the keys it has ratcheted
   on (`Wallet::ratcheted`) so no publication is ratcheted on twice, and
-  refuses a keyfile whose rotation index is not that count. What the
-  validity proof will one day open — the coin's membership in the sender's
-  `finalisedOutgoingCoins` — stays assumed: the proof is the PCD stub.
+  refuses a keyfile whose rotation index is not that count. The coin's
+  membership in the sender's `finalisedOutgoingCoins` is a real Merkle
+  opening against the root the validity proof carries; only the proof's
+  claim that the root is the attested state's is the PCD stub.
 - ~~Pruned nodes drop the inclusion accumulator~~ **Resolved**: every shape
   maintains the same history MMR, so all node shapes sign identical roots;
   `/inclusion` proof *service* stays on `Archival`/archive, per spec.

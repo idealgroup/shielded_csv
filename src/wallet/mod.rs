@@ -773,11 +773,21 @@ impl Wallet {
         Ok(finalised)
     }
 
+    /// The coin `code` names as this account finalised it — timed — with
+    /// its position in `finalisedOutgoingCoins`, or `None` for a coin not
+    /// among the finalised sent coins: never sent by this account, or its
+    /// publication not yet ratcheted on ([`Self::ratchet`]).
+    fn finalised_coin_at(&self, code: &CoinCode) -> Option<(usize, Coin)> {
+        self.state
+            .finalised_sent_coins
+            .iter()
+            .position(|c| c.identifier == code.identifier)
+            .map(|index| (index, self.state.finalised_sent_coins[index]))
+    }
+
     /// The coin `code` names as this account finalised it — timed — or
     /// `None` for a coin not among its finalised sent coins: never sent by
-    /// it, or its publication not yet ratcheted on ([`Self::ratchet`]). The
-    /// check a Merkle opening against the attested state will make once
-    /// that accumulator exists, made here against the plaintext instead.
+    /// it, or its publication not yet ratcheted on ([`Self::ratchet`]).
     pub fn finalised_coin(&self, code: &CoinCode) -> Option<Coin> {
         self.state
             .finalised_sent_coins
@@ -806,8 +816,14 @@ impl Wallet {
     }
 
     /// The spec's coin proof for a coin this account has sent and finalised:
-    /// the code, the coin's time, and this account's validity proof at its
-    /// current anchor. What the payee is given, and what `receive` verifies.
+    /// the coin, its opening in this account's `finalisedOutgoingCoins`, and
+    /// this account's validity proof at its current anchor and finalised
+    /// root. What the payee is given, and what `receive` verifies.
+    ///
+    /// The opening is the Merkle path from the coin's leaf to the current
+    /// finalised root, rebuilt from the list each time: the tree grows with
+    /// every ratchet, and the proof opens against the root the validity
+    /// proof carries now.
     ///
     /// The coin's time is the root of the ratchet that finalised it
     /// ([`Self::finalised_coin`]). `chain` must prove the current anchor
@@ -827,11 +843,20 @@ impl Wallet {
         use crate::relations::state_transition::{
             AccountValidityProof, RelationProof, initialise::InitialiseProof, ratchet::RatchetProof,
         };
-        let coin = self.finalised_coin(code).ok_or(WalletError::NotFinalised)?;
+        let (index, coin) = self
+            .finalised_coin_at(code)
+            .ok_or(WalletError::NotFinalised)?;
         let current = self.state.anchor;
         if !MmrAccumulator::verify_consistency(&current.digest(), &coin.anchor.digest(), chain) {
             return Err(WalletError::UnchainableRoot);
         }
+        let leaves: Vec<Digest> = self
+            .state
+            .finalised_sent_coins
+            .iter()
+            .map(Coin::leaf)
+            .collect();
+        let opening = crate::merkle::prove(&leaves, index).expect("the coin is in the list");
         // The first sigil to finalise the account is its initialising
         // publication; every later one is a ratchet.
         let relation = match self.ratcheted.len() {
@@ -842,6 +867,7 @@ impl Wallet {
             // The coin as this account recorded it, not as the code restates
             // it: the proof carries the sender's own terms.
             coin,
+            opening,
             anchor_consistency: chain.clone(),
             account: AccountValidityProof {
                 relation,
@@ -1402,6 +1428,7 @@ mod tests {
         // The sender's validity proof, anchored where it finalised the coin.
         let coin_proof = crate::relations::coin::CoinProof {
             coin: incoming,
+            opening: crate::merkle::prove(&[incoming.leaf()], 0).unwrap(),
             anchor_consistency: crate::ledger::mmr::MmrConsistencyProof::identity(),
             account: crate::relations::state_transition::AccountValidityProof {
                 relation: crate::relations::state_transition::RelationProof::Ratchet(
@@ -2522,6 +2549,11 @@ mod tests {
         assert_eq!(proof.coin.anchor, root1);
         assert_eq!(proof.account.anchor, root2);
         assert_eq!(proof.anchor_consistency, consistency.proof);
+        // The old coin opens against the current two-coin root, at its own
+        // position, and the proof carries that root.
+        assert_eq!(proof.account.finalised_root, alice.state.finalised_root());
+        assert_eq!(proof.opening.leaf_count, 2);
+        assert_eq!(proof.opening.index, 0);
         assert!(proof.verify());
         // The coin credited is the one finalised at root 1.
         assert_eq!(proof.coin, old_coin.anchored(root1));

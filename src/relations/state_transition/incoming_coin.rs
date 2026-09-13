@@ -189,6 +189,7 @@ mod tests {
         };
         CoinProof {
             coin,
+            opening: crate::merkle::prove(&[coin.leaf()], 0).expect("in range"),
             anchor_consistency: crate::ledger::mmr::MmrConsistencyProof::identity(),
             account: AccountValidityProof {
                 relation: RelationProof::Ratchet(RatchetProof),
