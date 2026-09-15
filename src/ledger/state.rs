@@ -14,11 +14,13 @@
 //! [`SigilStore`] is the type-level split that decides which queries a ledger
 //! exposes.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::claim::sigil::Nullifier;
 use crate::hash::Digest;
 use crate::ledger::accumulator::{Accumulator, RemovableAccumulator};
 use crate::ledger::history_leaf;
@@ -35,6 +37,21 @@ const HISTORY_DIR: &str = "history";
 pub struct WindowState {
     smt: SmtAccumulator,
     history: MmrAccumulator,
+    /// Every root the history MMR has had, by root — what lets a client
+    /// address history by root alone. Filled lazily up to the current leaf
+    /// count on lookup (so a reopened node indexes its history on first
+    /// use), then kept current by [`Self::record_history`]. Interior
+    /// mutability because lookups take `&self`; the ledger is shared behind
+    /// one mutex, so this inner lock is uncontended.
+    roots: std::sync::Mutex<RootIndex>,
+}
+
+/// The roots the history MMR has had, keyed by root, and the leaf count the
+/// index is complete up to.
+#[derive(Default)]
+struct RootIndex {
+    by_root: HashMap<Digest, u64>,
+    indexed: u64,
 }
 
 impl WindowState {
@@ -45,25 +62,26 @@ impl WindowState {
         Ok(Self {
             smt: SmtAccumulator::new(),
             history: MmrAccumulator::open(&dir.join(HISTORY_DIR))?,
+            roots: std::sync::Mutex::default(),
         })
     }
 
     /// Add nullifiers to the window SMT — a newly validated block's, or the
     /// retained blocks' when rebuilding the window after an open.
-    pub fn apply(&mut self, nullifiers: &[Digest]) {
-        self.smt.batch_append(nullifiers.iter().copied());
+    pub fn apply(&mut self, nullifiers: &[Nullifier]) {
+        self.smt.batch_append(nullifiers.iter().map(|n| n.0));
     }
 
     /// Drop nullifiers whose block aged out of the consensus window.
-    pub fn expire(&mut self, nullifiers: &[Digest]) {
+    pub fn expire(&mut self, nullifiers: &[Nullifier]) {
         for nullifier in nullifiers {
-            self.smt.remove(&key_of(nullifier));
+            self.smt.remove(&key_of(&nullifier.0));
         }
     }
 
     /// Whether `nullifier` is in the current consensus window.
-    pub fn is_spent(&self, nullifier: &Digest) -> bool {
-        self.smt.retrieve(&key_of(nullifier)).is_some()
+    pub fn is_spent(&self, nullifier: &Nullifier) -> bool {
+        self.smt.retrieve(&key_of(&nullifier.0)).is_some()
     }
 
     /// Record the block's history leaf — its height, the post-block SMT root,
@@ -72,6 +90,32 @@ impl WindowState {
     pub fn record_history(&mut self, height: u32, sigil_root: &Digest) {
         self.history
             .append(history_leaf(height, &self.smt.get_root(), sigil_root));
+        let mut roots = self.roots.lock().unwrap();
+        // Only a complete index is extended here; a lazily built one catches
+        // up on its next lookup.
+        if roots.indexed + 1 == self.history.leaf_count() {
+            roots
+                .by_root
+                .insert(self.history.get_root(), self.history.leaf_count());
+            roots.indexed += 1;
+        }
+    }
+
+    /// The leaf count at which the history MMR had `root` — the point a
+    /// client holding only a root needs to ask for a consistency proof from.
+    /// `None` for a root this history never had.
+    pub fn leaf_count_of(&self, root: &Digest) -> Option<u64> {
+        let mut roots = self.roots.lock().unwrap();
+        let tip = self.history.leaf_count();
+        for leaves in roots.indexed + 1..=tip {
+            let historical = self
+                .history
+                .root_at_leaf_count(leaves)
+                .expect("a leaf count within the history");
+            roots.by_root.insert(historical, leaves);
+        }
+        roots.indexed = tip;
+        roots.by_root.get(root).copied()
     }
 
     /// The history MMR's `(leaf_count, node_count)`, for the
@@ -83,6 +127,7 @@ impl WindowState {
     /// Truncate the history MMR back to a checkpoint.
     pub fn truncate_history(&mut self, leaves: u64, nodes: u64) {
         self.history.truncate(leaves, nodes);
+        *self.roots.lock().unwrap() = RootIndex::default();
     }
 
     /// The live window SMT — the newest snapshot, and what grid-snapshot
@@ -120,6 +165,11 @@ pub trait SigilStore: Default + Sized {
     /// post-block SMT root its history leaf binds.
     fn append_block(&mut self, height: u32, smt_root: &Digest, sigils: &[SigilRecord]);
 
+    /// The `(height, smt_root, sigil_root)` preimage of the history leaf at
+    /// `ordinal`, for a block no longer in the retained deque; `None` on a
+    /// shape that keeps no records.
+    fn block_leaf(&self, ordinal: u64) -> Option<(u32, Digest, Digest)>;
+
     /// Open the disk-backed parts under `dir`.
     fn open(dir: &Path) -> io::Result<Self>;
 
@@ -153,6 +203,10 @@ pub struct Pruned;
 
 impl SigilStore for Pruned {
     fn append_block(&mut self, _height: u32, _smt_root: &Digest, _sigils: &[SigilRecord]) {}
+
+    fn block_leaf(&self, _ordinal: u64) -> Option<(u32, Digest, Digest)> {
+        None
+    }
 
     fn open(_dir: &Path) -> io::Result<Self> {
         Ok(Self)
@@ -198,6 +252,17 @@ impl Archival {
 impl SigilStore for Archival {
     fn append_block(&mut self, height: u32, smt_root: &Digest, sigils: &[SigilRecord]) {
         self.log.push_block(height, smt_root, sigils);
+    }
+
+    fn block_leaf(&self, ordinal: u64) -> Option<(u32, Digest, Digest)> {
+        let (height, smt_root) = self.log.block_meta(ordinal)?;
+        let leaves: Vec<Digest> = self
+            .log
+            .block_records(ordinal)?
+            .iter()
+            .map(SigilRecord::inclusion_leaf)
+            .collect();
+        Some((height, smt_root, crate::ledger::block_tree::root(&leaves)))
     }
 
     fn open(dir: &Path) -> io::Result<Self> {

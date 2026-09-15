@@ -60,7 +60,7 @@ impl ID {
 /// **These tags are protocol format.** They are inside the byte string that
 /// [`hash_bytes`] absorbs, which itself carries the hash-level tag separating a
 /// byte-string hash from an accumulator node merge (see [`crate::hash`]).
-mod tag {
+pub(crate) mod tag {
     /// [`IDSeed::identity`] — the hashed ID addresses are built on.
     pub const IDENTITY: u8 = 0x01;
     /// [`IDSeed::genesis_privkey`] — the genesis nullifying key.
@@ -77,7 +77,11 @@ mod tag {
 impl Resource for ID {
     type Claim = Sigil;
     type Owner = AccountState;
-    type State = AccountState;
+    // `AccountState` no longer implements `State` (`StateTransitionProof` and
+    // its `impl State for AccountState` were removed as redundant with
+    // `crate::relations`); `Validator` is the only `State` impl left in this
+    // exploratory seam.
+    type State = crate::state::ledger::Validator;
 }
 
 /// The 32-byte master entropy of an account, seeding its BIP32 key tree.
@@ -132,7 +136,7 @@ impl IDSeed {
     }
 
     /// `tag ‖ seed ‖ accumulator`, the shared shape of the two ID preimages.
-    fn tagged(tag: u8, seed: &[u8; 32], accumulator: &Digest) -> [u8; 65] {
+    pub(crate) fn tagged(tag: u8, seed: &[u8; 32], accumulator: &Digest) -> [u8; 65] {
         let mut preimage = [0u8; 65];
         preimage[0] = tag;
         preimage[1..33].copy_from_slice(seed);
@@ -172,23 +176,37 @@ impl IDSeed {
     /// order `n` is slightly below `2^256`, so a digest can land outside
     /// `[1, n)` — with probability about `2^-128`, but the mapping still has to
     /// be total. Re-randomising is not an option (the derivation must stay
-    /// deterministic), so a rejected candidate is re-hashed with an appended
-    /// counter byte until one is valid. The counter is part of the format for
-    /// the same reason the preimage ordering is.
+    /// deterministic), so a rejected base digest is re-hashed with an appended
+    /// counter byte, the counter rising until one is valid. The counter is
+    /// part of the format for the same reason the preimage ordering is.
+    ///
+    /// Each candidate hashes the *base* digest rather than the previous
+    /// candidate (`Self::genesis_key_at`), so the key at any counter is one
+    /// hash away and a verifier handed the counter that worked reproduces it
+    /// without repeating the search.
     pub fn genesis_privkey(&self, ledger_accumulator: &Digest) -> PrivateKey {
-        let mut candidate =
-            hash_bytes(&Self::tagged(tag::GENESIS_KEY, &self.0, ledger_accumulator));
+        let base = hash_bytes(&Self::tagged(tag::GENESIS_KEY, &self.0, ledger_accumulator));
+        if let Ok(secret) = SecretKey::from_slice(&base) {
+            return PrivateKey(secret);
+        }
         for counter in 0u8..=u8::MAX {
-            if let Ok(secret) = SecretKey::from_slice(&candidate) {
+            if let Ok(secret) = SecretKey::from_slice(&Self::genesis_key_at(&base, counter)) {
                 return PrivateKey(secret);
             }
-            let mut retry = [0u8; 34];
-            retry[0] = tag::KEY_RETRY;
-            retry[1..33].copy_from_slice(&candidate);
-            retry[33] = counter;
-            candidate = hash_bytes(&retry);
         }
         unreachable!("256 consecutive digests outside the secp256k1 group order")
+    }
+
+    /// The genesis-key candidate at retry `counter`: `H(0x05 ‖ base ‖
+    /// counter)`, where `base` is `H(0x02 ‖ seed ‖ ledger_accumulator)`.
+    /// Indexed off the base rather than chained off the previous candidate,
+    /// so any counter is one hash away.
+    fn genesis_key_at(base: &Digest, counter: u8) -> Digest {
+        let mut retry = [0u8; 34];
+        retry[0] = tag::KEY_RETRY;
+        retry[1..33].copy_from_slice(base);
+        retry[33] = counter;
+        hash_bytes(&retry)
     }
 
     /// The account's ephemeral (nullifying) key at rotation `index` — the key

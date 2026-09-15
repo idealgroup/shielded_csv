@@ -34,7 +34,7 @@ pub struct Config {
     pub da: Option<String>,
     /// The consensus uniqueness window `B`, in nullifier-bearing blocks — a
     /// protocol parameter, identical for every service and every wallet.
-    /// Unset means [`WINDOW_BLOCKS`](crate::ledger::WINDOW_BLOCKS).
+    /// Unset means the protocol's [`B`](crate::parameters::B).
     pub window: Option<u32>,
     /// Funded secret key (hex) for the DA layer (publishing and scanner
     /// construction).

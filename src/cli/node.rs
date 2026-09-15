@@ -38,8 +38,7 @@ use crate::config::Config;
 use crate::da::memory::MemoryDa;
 use crate::da::{NullifierDa, NullifierScanner};
 use crate::ledger::{
-    Archival, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, ValidatorKey, WINDOW_BLOCKS,
-    share,
+    Archival, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, ValidatorKey, share,
 };
 use crate::publisher::server as publisher_server;
 use crate::publisher::{Publisher, PublisherConfig, PublisherKey, server::SharedPublisher};
@@ -133,7 +132,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
 
     let settings = Settings {
         da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
-        window: opts.window.or(file.window).unwrap_or(WINDOW_BLOCKS),
+        window: opts.window.or(file.window).unwrap_or(crate::parameters::B),
         secret: opts.secret.or(file.secret),
         marker: opts.marker.or(file.marker).unwrap_or_default(),
         publisher: file

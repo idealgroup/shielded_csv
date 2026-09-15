@@ -14,14 +14,42 @@
 use secp256k1::SecretKey;
 
 use glass_coins::archive::Archive;
-use glass_coins::claim::sigil::{decode_bundle, encode_bundle};
+use glass_coins::claim::sigil::{Nullifier, decode_bundle, encode_bundle};
 use glass_coins::da::memory::{MemoryDa, MemoryScanner};
 use glass_coins::da::{NullifierDa, NullifierScanner};
-use glass_coins::ledger::{HistoryPoint, ValidatorKey};
+use glass_coins::ledger::{StateRoot, ValidatorKey, mmr::MmrConsistencyProof};
 use glass_coins::publisher::{Publisher, PublisherConfig, PublisherKey, SubmitError};
 use glass_coins::resource::value::Value;
 use glass_coins::vrpc::{Vrpc, VrpcConfig};
 use glass_coins::wallet::{CoinCode, Wallet, WalletError};
+
+/// One payment on its own sigil: `send` then `finalise`.
+fn pay(
+    w: &mut Wallet,
+    to: glass_coins::resource::id::Address,
+    amount: Value,
+) -> (
+    glass_coins::claim::coin::Coin,
+    glass_coins::transaction::Transaction,
+) {
+    let coin = w.send(to, amount).unwrap();
+    (coin, w.finalise().unwrap())
+}
+
+/// The vRPC's current root and its history point — what a wallet anchors to.
+fn tip(vrpc: &Vrpc) -> StateRoot {
+    vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root
+}
+
+/// Move a wallet's ledger state onto `root`, chained from wherever it stands
+/// by the vRPC's consistency proof.
+fn anchor(wallet: &mut Wallet, vrpc: &Vrpc, root: StateRoot) {
+    let chain = vrpc
+        .root_consistency_between(&wallet.ledger_state(), &root)
+        .unwrap()
+        .proof;
+    wallet.try_advance_anchor(root, &chain).unwrap();
+}
 
 #[tokio::test]
 async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
@@ -56,7 +84,7 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
 
     // Anchoring comes first: a genesis account's first ephemeral key is
     // `H(seed, com(ledger))`, so it exists only once an accumulator is bound.
-    wallet.anchor_ledger_state(vrpc.signed_root().root);
+    anchor(&mut wallet, &vrpc, tip(&vrpc));
     // The wallet consults the vRPC for its *upcoming* nullifier: it is unspent
     // (empty ledger), and the proof's signed root is what the new account state
     // anchors to. The proof is a client-side check + anchor source — it is NOT
@@ -64,8 +92,8 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
     let nullifier = wallet.next_nullifier();
     let proof = vrpc.non_inclusion(nullifier);
     assert!(proof.verify(&vpub, &nullifier));
-    wallet.anchor_ledger_state(proof.signed_root.root);
-    let (coin, tx) = wallet.send(recipient, Value(3)).unwrap();
+    anchor(&mut wallet, &vrpc, proof.signed_root.root);
+    let (coin, tx) = pay(&mut wallet, recipient, Value(3));
     assert_eq!(tx.sigil.nullifier(), nullifier);
 
     // The publisher accepts the bare sigil on its own consensus view.
@@ -95,7 +123,21 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
         .inclusion(nullifier)
         .expect("the spend is in the window");
     assert!(landed.verify(&vpub, &nullifier));
-    recipient_wallet.receive(&coin).unwrap();
+    // The sender ratchets, which times the coin; only then is there a coin
+    // proof to hand over, and only against that is the coin credited.
+    let chain = vrpc
+        .root_consistency_between(&wallet.ledger_state(), &landed.signed_root.root)
+        .unwrap()
+        .proof;
+    let finalised = wallet.ratchet(&landed, &vpub, &chain).unwrap();
+    assert_eq!(finalised, vec![coin.anchored(landed.signed_root.root)]);
+    let proof = wallet
+        .coin_proof(&CoinCode::new(&coin), &MmrConsistencyProof::identity())
+        .unwrap();
+    anchor(&mut recipient_wallet, &vrpc, landed.signed_root.root);
+    recipient_wallet
+        .receive_proof(&proof, &MmrConsistencyProof::identity())
+        .unwrap();
     assert_eq!(recipient_wallet.balance(), Value(3));
 
     // A nullifier that never hit the ledger has no inclusion proof — the
@@ -103,8 +145,7 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
     let (_c, phantom) = {
         let mut w = Wallet::generate(&mut rng);
         w.mint(Value(2)).unwrap();
-        w.send(Wallet::generate(&mut rng).address(), Value(1))
-            .unwrap()
+        pay(&mut w, Wallet::generate(&mut rng).address(), Value(1))
     };
     assert!(vrpc.inclusion(phantom.sigil.nullifier()).is_none());
 }
@@ -143,64 +184,54 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
 
     // Alice's account is created against that root, so her ID, and with it her
     // genesis key, cannot predate leaf 1. She then spends it.
-    let root = vrpc.non_inclusion([0u8; 32]);
-    let mut alice = Wallet::generate_at(
-        &mut rng,
-        root.signed_root.root,
-        HistoryPoint::at_leaf_count(root.history_leaves),
-    );
+    let root = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+    let mut alice = Wallet::generate_at(&mut rng, root);
     alice.mint(Value(10)).unwrap();
     let probe = vrpc.non_inclusion(alice.next_nullifier());
     alice
         .try_advance_anchor(
             probe.signed_root.root,
-            HistoryPoint::at_leaf_count(probe.history_leaves),
-            None,
+            &glass_coins::ledger::mmr::MmrConsistencyProof::identity(),
         )
         .unwrap();
-    let key_origin = alice.key_anchor();
-    assert_eq!(
-        key_origin,
-        HistoryPoint::at_leaf_count(1),
-        "the ID bound the ledger at leaf 1"
-    );
+    assert_eq!(alice.anchor(), root, "the ID bound the root after block 1");
     // A copy that keeps pointing at the genesis key after it is spent.
     let stale = alice.clone();
-    let (_coin, tx) = alice
-        .send(Wallet::generate(&mut rng).address(), Value(3))
-        .unwrap();
+    let (_coin, tx) = pay(&mut alice, Wallet::generate(&mut rng).address(), Value(3));
     assert_eq!(publisher.submit(tx.sigil), Ok(()));
     publish_pending(&mut publisher, &mut vrpc, &mut scanner).await;
+    // The publication landed: Alice ratchets on it, which rotates her key.
+    let landed = vrpc.inclusion(tx.sigil.nullifier()).unwrap();
+    let chain = vrpc
+        .root_consistency_between(&alice.ledger_state(), &landed.signed_root.root)
+        .unwrap();
+    alice.ratchet(&landed, &vpub, &chain.proof).unwrap();
 
     // Two more blocks: the spend is now outside the window B entirely.
     for _ in 0..2 {
         filler_block(&mut publisher, &mut vrpc, &mut scanner, &mut rng).await;
     }
-    let tip = HistoryPoint::at_leaf_count(vrpc.non_inclusion([0u8; 32]).history_leaves);
-
-    // Alice's next key was committed by the sigil she just published, which
-    // could not land before the root it was signed against, so its range starts
-    // there regardless of the anchor moving on since.
-    assert_eq!(alice.key_anchor(), key_origin);
+    // Alice's next key became spendable at the block the sigil she just
+    // published landed in — block 2, the one after her key's origin — so its
+    // range starts at that block's root regardless of the ledger moving on
+    // since.
+    assert_eq!(alice.anchor(), landed.signed_root.root);
+    assert_eq!(landed.block.ordinal, 2);
     let nullifier = alice.next_nullifier();
     let range = vrpc
-        .range_non_inclusion(nullifier, alice.key_anchor(), tip)
+        .range_non_inclusion(nullifier, &alice.anchor())
         .expect("the vRPC retains the whole span");
-    assert_eq!(
-        alice.verify_lifetime_uniqueness(&range, &vpub, tip, B),
-        Ok(())
-    );
+    assert_eq!(range.range.anchor_block.ordinal, 2);
+    assert_eq!(alice.verify_lifetime_uniqueness(&range, &vpub, B), Ok(()));
 
     // The stale copy's next nullifier is the already-spent genesis one. The
     // window has forgotten that spend — a plain non-inclusion proof over B now
     // says "unspent" — but the lifetime range still catches it.
     let spent = stale.next_nullifier();
     assert!(vrpc.non_inclusion(spent).verify(&vpub, &spent));
-    let range = vrpc
-        .range_non_inclusion(spent, stale.key_anchor(), tip)
-        .unwrap();
+    let range = vrpc.range_non_inclusion(spent, &stale.anchor()).unwrap();
     assert_eq!(
-        stale.verify_lifetime_uniqueness(&range, &vpub, tip, B),
+        stale.verify_lifetime_uniqueness(&range, &vpub, B),
         Err(WalletError::NotLifetimeUnique)
     );
 }
@@ -214,8 +245,8 @@ async fn filler_block(
 ) {
     let mut w = Wallet::generate(rng);
     w.mint(Value(2)).unwrap();
-    w.anchor_ledger_state(vrpc.signed_root().root);
-    let (_coin, tx) = w.send(Wallet::generate(rng).address(), Value(1)).unwrap();
+    anchor(&mut w, vrpc, tip(vrpc));
+    let (_coin, tx) = pay(&mut w, Wallet::generate(rng).address(), Value(1));
     assert_eq!(publisher.submit(tx.sigil), Ok(()));
     publish_pending(publisher, vrpc, scanner).await;
 }
@@ -275,16 +306,16 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     // Alice consults the vRPC (anchor + unspent check), pays Bob, and hands over
     // one coin code. Anchoring comes first: a genesis account's first ephemeral
     // key exists only once an accumulator is bound.
-    alice.anchor_ledger_state(vrpc.signed_root().root);
+    anchor(&mut alice, &vrpc, tip(&vrpc));
     let nullifier = alice.next_nullifier();
     let proof = vrpc.non_inclusion(nullifier);
     assert!(proof.verify(&vpub, &nullifier));
-    alice.anchor_ledger_state(proof.signed_root.root);
-    let (coin, tx) = alice.send(bob.address(), Value(3)).unwrap();
+    anchor(&mut alice, &vrpc, proof.signed_root.root);
+    let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
     assert_eq!(alice.last_nullifier(), Some(nullifier));
     assert_eq!(publisher.submit(tx.sigil), Ok(()));
     // The handoff string is what actually travels from Alice to Bob.
-    let code: CoinCode = CoinCode::new(&coin, nullifier).to_string().parse().unwrap();
+    let code: CoinCode = CoinCode::new(&coin).to_string().parse().unwrap();
     assert_eq!(code.recipient, bob.address().to_bytes());
 
     // Publish and scan the block into all three nodes.
@@ -314,9 +345,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     for _ in 0..2 {
         let mut w = Wallet::generate(&mut rng);
         w.mint(Value(2)).unwrap();
-        let (_c, t) = w
-            .send(Wallet::generate(&mut rng).address(), Value(1))
-            .unwrap();
+        let (_c, t) = pay(&mut w, Wallet::generate(&mut rng).address(), Value(1));
         assert_eq!(publisher.submit(t.sigil), Ok(()));
         publisher.flush().await.unwrap();
         let block = scanner.next_block().await.unwrap();
@@ -341,9 +370,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     for _ in 0..2 {
         let mut w = Wallet::generate(&mut rng);
         w.mint(Value(2)).unwrap();
-        let (_c, t) = w
-            .send(Wallet::generate(&mut rng).address(), Value(1))
-            .unwrap();
+        let (_c, t) = pay(&mut w, Wallet::generate(&mut rng).address(), Value(1));
         assert_eq!(publisher.submit(t.sigil), Ok(()));
         publisher.flush().await.unwrap();
         let block = scanner.next_block().await.unwrap();
@@ -359,13 +386,22 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     assert!(vrpc.inclusion(nullifier).is_none());
 
     // The archive fallback: the spend is still provable against the *current*
-    // signed root, so Bob verifies the old coin and credits it.
-    let landed = archive.inclusion(code.nullifier).unwrap();
-    assert!(landed.verify(&vpub, &code.nullifier));
-    bob.anchor_ledger_state(landed.signed_root.root);
-    // Bob credits the coin *as Alice addressed it* — he does not stamp his own
-    // address in, so a code naming someone else would be refused here.
-    bob.receive(&code.coin()).unwrap();
+    // signed root, so Alice ratchets on it and hands Bob the proof.
+    let landed = archive.inclusion(nullifier).unwrap();
+    assert!(landed.verify(&vpub, &nullifier));
+    let chain = archive
+        .root_consistency_between(&alice.ledger_state(), &landed.signed_root.root)
+        .unwrap();
+    alice.ratchet(&landed, &vpub, &chain.proof).unwrap();
+    let proof = alice
+        .coin_proof(&code, &MmrConsistencyProof::identity())
+        .unwrap();
+    // Bob moves to the root the publication verifies under and credits the
+    // coin *as Alice recorded it* — the proof names the payee, so one for
+    // someone else would be refused here.
+    anchor(&mut bob, &vrpc, landed.signed_root.root);
+    bob.receive_proof(&proof, &MmrConsistencyProof::identity())
+        .unwrap();
     assert_eq!(bob.balance(), Value(3));
 }
 
@@ -394,11 +430,10 @@ async fn publish_scan_ingest_attributes_the_configured_publisher() {
     let mut rng: rand::rngs::StdRng = rand::make_rng();
     let mut alice = Wallet::generate(&mut rng);
     alice.mint(Value(10)).unwrap();
-    alice.anchor_ledger_state(archive.signed_root().root);
+    // A fresh archive is at the genesis root, which the wallet already holds.
+    assert_eq!(alice.ledger_state(), archive.signed_root().root);
     let nullifier = alice.next_nullifier();
-    let (_coin, tx) = alice
-        .send(Wallet::generate(&mut rng).address(), Value(3))
-        .unwrap();
+    let (_coin, tx) = pay(&mut alice, Wallet::generate(&mut rng).address(), Value(3));
     assert_eq!(publisher.submit(tx.sigil), Ok(()));
 
     // Flush to DA and scan the block back, as an operator's loop would.

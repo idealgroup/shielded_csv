@@ -122,6 +122,8 @@ where
 fn submit_error_status(e: SubmitError) -> StatusCode {
     match e {
         SubmitError::InvalidSignature => StatusCode::BAD_REQUEST,
+        SubmitError::UnknownAnchor => StatusCode::SERVICE_UNAVAILABLE,
+        SubmitError::StaleAnchor => StatusCode::UNPROCESSABLE_ENTITY,
         SubmitError::Spent | SubmitError::AlreadyQueued => StatusCode::CONFLICT,
     }
 }
@@ -130,6 +132,10 @@ fn submit_error_status(e: SubmitError) -> StatusCode {
 fn submit_error_message(e: SubmitError) -> &'static str {
     match e {
         SubmitError::InvalidSignature => "invalid sigil signature",
+        SubmitError::UnknownAnchor => {
+            "sigil anchor is not a root this publisher has seen yet; resend once it has caught up"
+        }
+        SubmitError::StaleAnchor => "sigil anchor is older than the ledger's last A roots",
         SubmitError::Spent => "nullifier already spent within the uniqueness window",
         SubmitError::AlreadyQueued => "nullifier already waiting in the publisher queue",
     }

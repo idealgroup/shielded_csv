@@ -26,16 +26,12 @@ pub mod schnorr_sig;
 pub use account_state::{AccountState, BalanceError};
 
 use crate::{
-    claim::{
-        coin::{self, Coin, CoinId},
-        sigil::{AccountStateCommitment, Sigil},
-    },
+    claim::{coin::Coin, sigil::AccountStateCommitment},
     ledger::StateRoot,
     resource::{
         id::{Address, ID, PrivateKey},
         value::Value,
     },
-    state::{State, ledger::Validator},
 };
 
 /// A client's account: the wallet-side wrapper that owns the private key, the
@@ -60,6 +56,7 @@ impl Account {
     pub fn new(id: ID, blind: u128, ledger_state: StateRoot) -> Self {
         let privkey = id.genesis_privkey();
         let state = AccountState::genesis(
+            crate::state::account::schnorr_sig::random_nonce(&mut rand::make_rng()),
             id.identity(),
             privkey.derive_pubkey(),
             id.ephemeral_privkey(1).derive_pubkey(),
@@ -124,98 +121,6 @@ impl Account {
             .find(|blind| Address::derive(&self.state.identity, blind) == coin.recipient)
             .ok_or(BalanceError::WrongRecipient)?;
         self.state.receive(coin, &blind)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum StateTransitionProof {
-    Genesis,
-    Finalise,
-    UpdateLedgerState,
-    IncomingCoin,
-    OutgoingCoin,
-}
-
-impl StateTransitionProof {
-    pub fn verify(&self) -> bool {
-        // TODO: verify the real recursive account-chain proof.
-        true
-    }
-
-    /// Ingest sigil inclusion and uniqueness proofs
-    pub fn finalise(
-        &self,
-        old_sigil: &Sigil,
-        sigil: &Sigil,
-        validator: &Validator,
-    ) -> (StateTransitionProof, StateRoot) {
-        assert!(self.verify());
-
-        let sigil_inclusion_proof = validator.prove_claim_inclusion(sigil);
-        assert!(sigil_inclusion_proof.verify());
-
-        let sigil_uniqueness_proof =
-            validator.prove_claim_uniqueness(&sigil.pubkey, &old_sigil.pubkey);
-        assert!(
-            sigil_uniqueness_proof
-                .verify_tip(&validator.ledger().root().digest(), &sigil.nullifier())
-        );
-
-        (StateTransitionProof::Finalise, validator.ledger().root())
-    }
-}
-
-impl State for AccountState {
-    type Claim = Coin;
-    type ValidityProof = StateTransitionProof;
-
-    /// Add a coin to the account state, producing a validity proof for the new
-    /// state. A coin addressed to this account is credited (incoming); anything
-    /// else is debited (outgoing).
-    fn update(
-        &mut self,
-        claim: &Coin,
-        coin_validity_proof: &coin::ValidityProof,
-        state_transition_proof: &StateTransitionProof,
-    ) -> Self::ValidityProof {
-        assert!(state_transition_proof.verify());
-
-        // Which transition this is comes from the proof the caller brings, not
-        // from guessing at the payee: an incoming coin arrives with the blind
-        // opening its address as ours (the transition-4 witness). `receive`
-        // still pins the identity, so a wrong blind is rejected there.
-        if let coin::ValidityProof::Receive(.., blind) = coin_validity_proof {
-            // Incoming coin
-            assert!(coin_validity_proof.verify());
-            self.receive(claim, blind).expect("valid incoming coin");
-
-            // TODO: advance account.ledger_state to
-            // max(account.ledger_state, coin.ledger_state) and assert that
-            // both are on the same fork.
-
-            StateTransitionProof::IncomingCoin
-        } else {
-            // Outgoing coin
-            self.sent_coins.push(claim.identifier);
-            self.balance = self
-                .balance
-                .checked_sub(claim.amount)
-                .expect("sufficient balance for outgoing coin");
-            StateTransitionProof::OutgoingCoin
-        }
-    }
-
-    fn prove_claim_inclusion(&self, claim: &Coin) -> coin::InclusionProof {
-        assert!(self.balance >= claim.amount);
-
-        coin::InclusionProof(0)
-    }
-
-    /// The receiver account must not have claimed this coin before.
-    fn prove_claim_uniqueness(&self, identifier: &CoinId, _aux: &()) -> coin::NonInclusionProof {
-        // Incoming coin
-        assert!(!self.received_coins.contains(identifier));
-        coin::NonInclusionProof::Proof(0)
     }
 }
 
@@ -299,12 +204,18 @@ mod tests {
         s.ledger_state = StateRoot([9u8; 32]);
         assert_ne!(base, s.commit(100));
 
-        // The received/sent boundary is unambiguous: the same coin id lands in
+        // The received/sent boundary is unambiguous: the same coin lands in
         // different commitments depending on which list holds it.
+        let coin = Coin {
+            identifier: [9u8; 32],
+            recipient: Address(crate::hash::ZERO_DIGEST),
+            amount: Value(1),
+            anchor: StateRoot::empty(),
+        };
         let mut received = alice.state().clone();
-        received.received_coins.push([9u8; 32]);
+        received.received_coins.push(coin);
         let mut sent = alice.state().clone();
-        sent.sent_coins.push([9u8; 32]);
+        sent.sent_coins.push(coin);
         assert_ne!(base, received.commit(100));
         assert_ne!(base, sent.commit(100));
         assert_ne!(received.commit(100), sent.commit(100));

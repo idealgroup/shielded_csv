@@ -22,9 +22,9 @@ use std::path::PathBuf;
 
 use secp256k1::XOnlyPublicKey;
 
-use crate::hash::Digest;
+use crate::claim::sigil::Nullifier;
 use crate::ledger::{
-    Archival, BlockOutcome, Cursor, HistoryPoint, Ledger, LedgerConfig, SignedRoot, ValidatorKey,
+    Archival, BlockOutcome, Cursor, Ledger, LedgerConfig, SignedRoot, StateRoot, ValidatorKey,
 };
 use crate::vrpc::{InclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse};
 
@@ -118,46 +118,56 @@ impl Archive {
 
     /// A complete, self-verifying *range* non-inclusion response: `nullifier`
     /// was absent from the consensus window across every nullifier-bearing
-    /// block over the history range `[from, to]`. Because the
+    /// block from the account anchor root `anchor` to the tip. Because the
     /// archive retains all history, it tiles a range over *any* gap — the
     /// fallback when a client has been dormant longer than a vRPC's retention
-    /// `B'`. `None` only if the range is empty/out of range.
+    /// `B'`. `None` only if `anchor` is not in this history or there is no
+    /// block to range over.
     pub fn range_non_inclusion(
         &self,
-        nullifier: Digest,
-        from: HistoryPoint,
-        to: HistoryPoint,
+        nullifier: Nullifier,
+        anchor: &StateRoot,
+    ) -> Option<RangeNonInclusionResponse> {
+        self.range_non_inclusion_as_of(nullifier, anchor, &self.ledger.root())
+    }
+
+    /// [`Self::range_non_inclusion`] ending at, and verifying under, the
+    /// root `end` (see
+    /// [`FullVrpc::range_non_inclusion_as_of`](crate::vrpc::FullVrpc::range_non_inclusion_as_of)).
+    pub fn range_non_inclusion_as_of(
+        &self,
+        nullifier: Nullifier,
+        anchor: &StateRoot,
+        end: &StateRoot,
     ) -> Option<RangeNonInclusionResponse> {
         Some(RangeNonInclusionResponse {
             nullifier,
-            range: self.ledger.range_non_inclusion(&nullifier, from, to)?,
-            signed_root: self.signed_root(),
-            window_blocks: self.ledger.config().window_blocks,
+            range: self.ledger.range_non_inclusion(&nullifier, anchor, end)?,
+            signed_root: self.validator.sign(*end),
             tip_height: self.ledger.last_height(),
         })
     }
 
-    /// A root-consistency proof advancing a client's anchor from `from_leaves`
-    /// to `to_leaves` history leaves, over any gap. `None` only if the range
-    /// is empty/out of range.
-    pub fn root_consistency(
+    /// A history consistency proof between two roots this archive has had
+    /// (see
+    /// [`FullVrpc::root_consistency_between`](crate::vrpc::FullVrpc::root_consistency_between)).
+    pub fn root_consistency_between(
         &self,
-        from_leaves: u64,
-        to_leaves: u64,
+        from: &StateRoot,
+        to: &StateRoot,
     ) -> Option<RootConsistencyResponse> {
         Some(RootConsistencyResponse {
             proof: self
                 .ledger
-                .history_consistency_proof(from_leaves, to_leaves)?,
-            to_history_leaves: to_leaves,
-            signed_root: self.signed_root(),
+                .history_consistency_between_roots(&from.digest(), &to.digest())?,
         })
     }
 
     /// A complete, self-verifying inclusion response for `nullifier` against
     /// the full history, or `None` if it was never accepted.
-    pub fn inclusion(&self, nullifier: Digest) -> Option<InclusionResponse> {
+    pub fn inclusion(&self, nullifier: Nullifier) -> Option<InclusionResponse> {
         let (record, block_proof, block) = self.ledger.prove_nullifier_inclusion(&nullifier)?;
+        let signed_root = self.validator.sign(self.ledger.root_after(block.ordinal)?);
         Some(InclusionResponse {
             nullifier,
             commitment: record.commitment,
@@ -165,8 +175,7 @@ impl Archive {
             publisher: record.publisher,
             block_proof,
             block,
-            signed_root: self.signed_root(),
-            history_leaves: self.ledger.history_leaf_count(),
+            signed_root,
             tip_height: self.ledger.last_height(),
         })
     }
@@ -179,20 +188,32 @@ impl Archive {
 pub trait ArchiveApi {
     /// A complete, self-verifying inclusion response for `nullifier` against
     /// the full history, or `None` if it was never accepted.
-    fn inclusion(&self, nullifier: Digest) -> Option<InclusionResponse>;
+    fn inclusion(&self, nullifier: Nullifier) -> Option<InclusionResponse>;
 
     /// Range non-inclusion over any gap (see
     /// [`Archive::range_non_inclusion`]).
     fn range_non_inclusion(
         &self,
-        nullifier: Digest,
-        from: HistoryPoint,
-        to: HistoryPoint,
+        nullifier: Nullifier,
+        anchor: &StateRoot,
     ) -> Option<RangeNonInclusionResponse>;
 
-    /// A root-consistency proof over any gap (see
-    /// [`Archive::root_consistency`]).
-    fn root_consistency(&self, from: u64, to: u64) -> Option<RootConsistencyResponse>;
+    /// Range non-inclusion ending at a given root (see
+    /// [`Archive::range_non_inclusion_as_of`]).
+    fn range_non_inclusion_as_of(
+        &self,
+        nullifier: Nullifier,
+        anchor: &StateRoot,
+        end: &StateRoot,
+    ) -> Option<RangeNonInclusionResponse>;
+
+    /// A root-consistency proof between two roots (see
+    /// [`Archive::root_consistency_between`]).
+    fn root_consistency_between(
+        &self,
+        from: &StateRoot,
+        to: &StateRoot,
+    ) -> Option<RootConsistencyResponse>;
 
     /// The current state root, signed by the validator.
     fn signed_root(&self) -> SignedRoot;
@@ -205,21 +226,33 @@ pub trait ArchiveApi {
 }
 
 impl ArchiveApi for Archive {
-    fn inclusion(&self, nullifier: Digest) -> Option<InclusionResponse> {
+    fn inclusion(&self, nullifier: Nullifier) -> Option<InclusionResponse> {
         Archive::inclusion(self, nullifier)
     }
 
     fn range_non_inclusion(
         &self,
-        nullifier: Digest,
-        from: HistoryPoint,
-        to: HistoryPoint,
+        nullifier: Nullifier,
+        anchor: &StateRoot,
     ) -> Option<RangeNonInclusionResponse> {
-        Archive::range_non_inclusion(self, nullifier, from, to)
+        Archive::range_non_inclusion(self, nullifier, anchor)
     }
 
-    fn root_consistency(&self, from: u64, to: u64) -> Option<RootConsistencyResponse> {
-        Archive::root_consistency(self, from, to)
+    fn range_non_inclusion_as_of(
+        &self,
+        nullifier: Nullifier,
+        anchor: &StateRoot,
+        end: &StateRoot,
+    ) -> Option<RangeNonInclusionResponse> {
+        Archive::range_non_inclusion_as_of(self, nullifier, anchor, end)
+    }
+
+    fn root_consistency_between(
+        &self,
+        from: &StateRoot,
+        to: &StateRoot,
+    ) -> Option<RootConsistencyResponse> {
+        Archive::root_consistency_between(self, from, to)
     }
 
     fn signed_root(&self) -> SignedRoot {

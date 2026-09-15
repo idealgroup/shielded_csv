@@ -7,23 +7,22 @@
 //!   (--new issues a fresh diversified one; addresses are unlinkable, so give
 //!    each payer its own)
 //! wallet mint --amount 10                       # bootstrap a balance (no bridge yet)
-//! wallet send --to <addr-hex> --amount 3        # pay: debit, publish the sigil, emit a coin
+//! wallet send --to <addr-hex> --amount 3        # pay: debit, emit a coin (offline)
+//! wallet finalise                               # sign and publish one sigil over every payment since the last ratchet
 //!   (with --vrpc/--validator, advances the anchor, checks the nullifier is
 //!    unspent over the window B, and proves it unspent over the whole lifetime
 //!    of the current key; --archive covers spans past the vRPC's retention)
-//! wallet coin-proof --coin <code>               # assemble the full coin proof
-//!   (after the sigil lands: coin + exclusion + publication proofs in one
-//!    string the recipient verifies offline)
-//! wallet receive <code｜proof>                  # ingest a coin someone sent you
-//!   (takes either handoff and tells them apart itself; the coin names its
-//!    payee, and one addressed to another wallet is refused. Credited only
-//!    against a verified coin proof — the sender's publication and the
-//!    exclusion of its nullifier from the window before it. A proof carries
-//!    that evidence, so it verifies offline against --validator alone; a bare
-//!    code makes this wallet assemble the same proof from --vrpc, with
-//!    --archive covering spends past its retention)
-//! wallet confirm                                # check the last payment landed
-//!   (via a verified inclusion proof for its nullifier)
+//! wallet ratchet                                # ratchet on the publication
+//!   (via a verified inclusion proof for its nullifier and a consistency
+//!    proof from the wallet's ledger state to the publication root)
+//! wallet coin-proof <code>                      # the coin proof to hand the payee
+//!   (after the ratchet: the timed coin, this account's validity proof, and
+//!    the chain from the coin's time to the account's anchor)
+//! wallet receive <proof>                        # ingest a coin someone sent you
+//!   (only a coin proof is accepted; the coin names its payee, and one
+//!    addressed to another wallet is refused. The sender's anchor is attested
+//!    against --vrpc's signed root and the coin's time placed in this
+//!    wallet's history before it is credited)
 //! wallet balance
 //! wallet status                                 # query the publisher
 //! ```
@@ -39,12 +38,13 @@ use clap::{Args, Subcommand};
 use secp256k1::XOnlyPublicKey;
 
 use crate::archive::client::ArchiveClient;
+use crate::claim::sigil::Nullifier;
 use crate::config::Config;
-use crate::hash::ZERO_DIGEST;
-use crate::ledger::{HistoryPoint, StateRoot, WINDOW_BLOCKS};
+use crate::ledger::{StateRoot, mmr::MmrConsistencyProof};
+use crate::parameters::B;
 use crate::resource::{id::Address, value::Value};
-use crate::transaction::TxProof;
-use crate::vrpc::{InclusionResponse, client::VrpcClient};
+use crate::transaction::Transaction;
+use crate::vrpc::{InclusionResponse, RootConsistencyResponse, client::VrpcClient};
 use crate::wallet::{CoinCode, CoinProof, PublisherClient, Wallet};
 
 #[derive(Args, Debug)]
@@ -71,7 +71,7 @@ pub struct WalletArgs {
     #[arg(long)]
     window: Option<u32>,
     /// Archive REST endpoint. Optional fallback for inclusion lookups
-    /// (`receive`, `confirm`) when a nullifier has expired from the vRPC's
+    /// (`receive`, `ratchet`) when a nullifier has expired from the vRPC's
     /// window: the archive proves inclusion over the full history.
     #[arg(long)]
     archive: Option<String>,
@@ -90,9 +90,9 @@ enum Commands {
     /// `(seed, ledgerAccumulator)`), which fixes both its identity and its
     /// genesis key. That accumulator is a *creation lower bound*, not a
     /// freshness requirement, so this never needs connectivity: it uses the
-    /// vRPC's current root when one is configured and reachable, else the empty
-    /// root. Binding a real root only shortens the lifetime-uniqueness range a
-    /// first spend has to prove.
+    /// vRPC's current root when one is configured and reachable, else the
+    /// ledger's genesis root. Binding a later root only shortens the
+    /// lifetime-uniqueness range a first spend has to prove.
     Init,
     /// Print a receiving address.
     Address {
@@ -113,7 +113,12 @@ enum Commands {
         #[arg(long)]
         amount: u64,
     },
-    /// Send a payment: debit the balance, publish the transition, emit a coin.
+    /// Send a payment: debit the balance and emit a coin for the recipient.
+    ///
+    /// Offline. The coin is not transferable until the account transition
+    /// carrying it is finalised (`finalise`) and ratcheted on (`ratchet`);
+    /// any number of payments can be sent first and finalised together.
+    /// Refused while a finalisation is still awaiting its ratchet.
     Send {
         /// Recipient address (64 hex chars).
         #[arg(long)]
@@ -121,46 +126,41 @@ enum Commands {
         #[arg(long)]
         amount: u64,
     },
+    /// Finalise the account state: sign one sigil over every payment sent
+    /// since the last `ratchet` and submit it to the publisher. The key does
+    /// not rotate until `ratchet` takes up the publication.
+    ///
+    /// With `--vrpc` and `--validator` the wallet first advances its trusted
+    /// root and checks the transition's nullifier unspent, over the consensus
+    /// window and over the key's whole lifetime. Without them the sigil is
+    /// anchored at whatever root the wallet last trusted — the genesis root
+    /// for an account that has never anchored, which consensus accepts only
+    /// in the ledger's first `A` blocks. Refused while an earlier
+    /// finalisation is still awaiting its ratchet.
+    Finalise,
     /// Receive a coin someone sent to this account.
     ///
-    /// Takes whatever the sender handed over — a coin code from their `send`,
-    /// or a full coin proof from their `coin-proof`. Which one it is is read
-    /// off the handoff itself.
+    /// Takes the sender's coin proof, from their `coin-proof`. Nothing less
+    /// is accepted: a coin is credited only against a proof that its sender's
+    /// account is valid, and only that account can produce one.
     ///
-    /// Either way the coin is credited only against a coin proof this wallet
-    /// verifies in full: the publication placing the sender's transition at
-    /// its block ordinal, and the exclusion placing its nullifier outside the
-    /// window immediately before. A coin proof already carries that evidence,
-    /// so it verifies offline against `--validator` alone; a bare coin code
-    /// makes this wallet assemble the same proof from `--vrpc`, with
-    /// `--archive` covering spends past its retention.
+    /// The proof's anchor — the sender's — is checked to be a root
+    /// `--validator` signed, or one its current root extends (`--vrpc`,
+    /// `--archive` past its retention); this wallet moves its own ledger
+    /// state up to that root, places the coin's time in its history, and
+    /// credits the coin.
     Receive {
-        /// The sender's handoff: their `send` coin code, or their
-        /// `coin-proof` output — either the string itself or the path to a
-        /// file holding it. Omit it to pass the coin's fields individually
-        /// instead.
-        #[arg(conflicts_with_all = ["identifier", "recipient", "amount", "nullifier"])]
-        handoff: Option<String>,
-        /// The coin identifier (64 hex chars); alternative to the handoff.
-        #[arg(long)]
-        identifier: Option<String>,
-        /// The address the sender made the coin payable to (64 hex chars);
-        /// alternative to the handoff. Required — it is the sender's statement
-        /// of the payee, checked against this wallet's own address, so it
-        /// cannot be defaulted to "me".
-        #[arg(long)]
-        recipient: Option<String>,
-        /// The coin amount; alternative to the handoff.
-        #[arg(long)]
-        amount: Option<u64>,
-        /// The sender's nullifier (64 hex chars); alternative to the handoff.
-        #[arg(long)]
-        nullifier: Option<String>,
+        /// The sender's coin proof — either the string itself or the path to
+        /// a file holding it.
+        proof: String,
     },
-    /// Assemble the full coin proof for a published payment: the coin code
-    /// plus the sender-side exclusion and publication proofs, as one handoff
-    /// the recipient verifies offline. Requires the payment's sigil to have
-    /// landed (see `confirm`).
+    /// Assemble the coin proof for a ratcheted payment: the coin code, the
+    /// coin's time, and this account's validity proof. Built from the keyfile
+    /// when the coin was timed by the latest `ratchet`; a coin from an
+    /// earlier one also needs `--vrpc` (or `--archive`) for the consistency
+    /// proof chaining its time to the account's current anchor. A coin whose
+    /// publication has not been ratcheted on has no time yet and cannot be
+    /// proven.
     ///
     /// The proof is the only thing on stdout — what it proves is reported on
     /// stderr — so `coin-proof <code> > coin.proof` leaves a file the recipient
@@ -170,10 +170,12 @@ enum Commands {
         /// path to a file holding it.
         coin: String,
     },
-    /// Check the wallet's last published payment landed on the ledger: a
-    /// verified inclusion proof for its nullifier (vRPC window, falling back
-    /// to the archive's full history with `--archive`).
-    Confirm,
+    /// Ratchet the account on its last publication: fetch the verified
+    /// inclusion proof for its nullifier (vRPC window, falling back to the
+    /// archive's full history with `--archive`), prove the publication root
+    /// extends the wallet's ledger state, and finalise — the account anchors
+    /// there and the coins it sent take that root as their time.
+    Ratchet,
     /// Query the publisher's status.
     Status,
 }
@@ -198,7 +200,7 @@ pub fn run(args: WalletArgs) -> anyhow::Result<()> {
     let vrpc = vrpc.or(file.wallet_vrpc());
     let archive = archive.or(file.wallet_archive());
     let validator = validator.or(file.validator);
-    let window = window.or(file.window).unwrap_or(WINDOW_BLOCKS);
+    let window = window.or(file.window).unwrap_or(B);
     let keyfile = keyfile
         .or(file.wallet.keyfile)
         .unwrap_or_else(|| PathBuf::from(".data/wallet.bin"));
@@ -207,42 +209,29 @@ pub fn run(args: WalletArgs) -> anyhow::Result<()> {
         Commands::Address { new, index } => address(&keyfile, new, index),
         Commands::Balance => balance(&keyfile),
         Commands::Mint { amount } => mint(&keyfile, amount),
-        Commands::Send { to, amount } => tokio_block_on(send(
+        Commands::Send { to, amount } => send(&keyfile, &to, amount),
+        Commands::Finalise => tokio_block_on(finalise(
             &publisher,
             vrpc.as_deref(),
             validator.as_deref(),
             archive.as_deref(),
             window,
             &keyfile,
-            &to,
-            amount,
         )),
-        Commands::Receive {
-            handoff,
-            identifier,
-            recipient,
-            amount,
-            nullifier,
-        } => tokio_block_on(receive(
+        Commands::Receive { proof } => tokio_block_on(receive(
             vrpc.as_deref(),
             validator.as_deref(),
             archive.as_deref(),
-            window,
             &keyfile,
-            handoff.as_deref(),
-            identifier.as_deref(),
-            recipient.as_deref(),
-            amount,
-            nullifier.as_deref(),
+            &proof,
         )),
         Commands::CoinProof { coin } => tokio_block_on(coin_proof(
             vrpc.as_deref(),
-            validator.as_deref(),
             archive.as_deref(),
-            window,
+            &keyfile,
             &coin,
         )),
-        Commands::Confirm => tokio_block_on(confirm(
+        Commands::Ratchet => tokio_block_on(ratchet(
             vrpc.as_deref(),
             validator.as_deref(),
             archive.as_deref(),
@@ -268,16 +257,24 @@ async fn init(vrpc: Option<&str>, validator: Option<&str>, keyfile: &Path) -> an
     }
     let mut rng: rand::rngs::StdRng = rand::make_rng();
     // Best root the device can get, degrading quietly: a verified vRPC root,
-    // else the empty accumulator. Never fatal — see the `Init` doc comment.
+    // else the genesis root. Never fatal — see the `Init` doc comment.
     let bound = match (vrpc, validator) {
         (Some(vrpc), Some(validator)) => {
             let validator = parse_validator(validator)?;
-            match VrpcClient::new(vrpc).non_inclusion(&[0u8; 32]).await {
-                Ok(probe) if probe.signed_root.checked_root(&validator).is_some() => {
-                    Some((probe.signed_root.root, probe.history_leaves))
+            // The probe's signed root becomes the account's bound
+            // accumulator and genesis anchor, where every later lifetime
+            // range starts.
+            match VrpcClient::new(vrpc)
+                .non_inclusion(&Nullifier::RESERVED)
+                .await
+            {
+                Ok(probe) if probe.verify(&validator, &Nullifier::RESERVED) => {
+                    Some(probe.signed_root.root)
                 }
                 Ok(_) => {
-                    eprintln!("note: vRPC root is not signed by the pinned validator; ignoring it");
+                    eprintln!(
+                        "note: vRPC root did not verify against the pinned validator; ignoring it"
+                    );
                     None
                 }
                 Err(e) => {
@@ -289,9 +286,7 @@ async fn init(vrpc: Option<&str>, validator: Option<&str>, keyfile: &Path) -> an
         _ => None,
     };
     let wallet = match bound {
-        Some((root, leaves)) => {
-            Wallet::generate_at(&mut rng, root, HistoryPoint::at_leaf_count(leaves))
-        }
+        Some(root) => Wallet::generate_at(&mut rng, root),
         None => Wallet::generate(&mut rng),
     };
     write_keyfile(keyfile, &wallet.to_keyfile())?;
@@ -299,14 +294,15 @@ async fn init(vrpc: Option<&str>, validator: Option<&str>, keyfile: &Path) -> an
     println!("  address:  {}", hex::encode(wallet.address().to_bytes()));
     println!("  identity: {}", hex::encode(wallet.identity()));
     match bound {
-        // A real root, but an empty ledger: bound, yet with no history behind it.
-        Some((_, 0)) => println!(
-            "  ledger:   bound at the empty ledger — a first spend proves uniqueness over all \
+        // A real root, but the ledger's first: bound with no history behind it.
+        Some(root) if root == StateRoot::genesis() => println!(
+            "  ledger:   bound at the genesis root — a first spend proves uniqueness over all \
              history"
         ),
-        Some((_, leaves)) => println!("  ledger:   bound at {leaves} history leaves"),
+        Some(root) => println!("  ledger:   bound at root {}", hex::encode(root.digest())),
         None => println!(
-            "  ledger:   none (created offline) — a first spend proves uniqueness over all history"
+            "  ledger:   genesis root (created offline) — a first spend proves uniqueness over \
+             all history"
         ),
     }
     Ok(())
@@ -352,144 +348,237 @@ fn mint(keyfile: &Path, amount: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn send(
-    publisher: &str,
-    vrpc: Option<&str>,
-    validator: Option<&str>,
-    archive: Option<&str>,
-    window: u32,
-    keyfile: &Path,
-    to: &str,
-    amount: u64,
-) -> anyhow::Result<()> {
+/// Send a payment: the outgoing-coin transition alone. The coin code it
+/// prints is the sender's own handle on the coin, for `coin-proof` once the
+/// payment has been finalised and ratcheted on.
+fn send(keyfile: &Path, to: &str, amount: u64) -> anyhow::Result<()> {
     if amount == 0 {
         anyhow::bail!("--amount must be greater than 0");
     }
     let recipient = parse_address(to)?;
     let mut wallet = load_wallet(keyfile)?;
-
-    // With a vRPC configured, advance the wallet's trusted anchor first — that
-    // both binds a genesis account's ephemeral key (which is a function of the
-    // ledger accumulator, so the nullifier does not exist before it) and gives
-    // the sigil a root proven to succeed the one we already trusted — then
-    // check the resulting nullifier's uniqueness against that same root.
-    let (coin, tx) = match (vrpc, validator) {
-        (Some(vrpc), Some(validator)) => {
-            let validator = parse_validator(validator)?;
-            let client = VrpcClient::new(vrpc);
-
-            // Any non-inclusion query serves as the root/leaf-count source; the
-            // upcoming nullifier is the natural one to ask about, and stays
-            // correct unless binding the genesis anchor rotates it below.
-            let root_probe = client.non_inclusion(&wallet.next_nullifier()).await?;
-            if root_probe.signed_root.checked_root(&validator).is_none() {
-                anyhow::bail!("vRPC returned a root not signed by the pinned validator");
-            }
-            let (root, history_leaves) = (root_probe.signed_root.root, root_probe.history_leaves);
-            advance_anchor(&mut wallet, vrpc, archive, root, history_leaves).await?;
-
-            // Consult the vRPC to sanity-check the (now final) nullifier is
-            // unspent. The proof is NOT attached to the transaction — in the
-            // real protocol its uniqueness is folded into the client PCD, and
-            // the publisher enforces uniqueness from its own consensus view.
-            let nullifier = wallet.next_nullifier();
-            let proof = if nullifier == root_probe.nullifier {
-                root_probe
-            } else {
-                // The genesis anchor bound just now, rotating the key.
-                client.non_inclusion(&nullifier).await?
-            };
-            if !proof.verify(&validator, &nullifier) {
-                anyhow::bail!(
-                    "vRPC returned an invalid or already-spent non-inclusion proof for this \
-                     nullifier — not publishing"
-                );
-            }
-            println!(
-                "  uniqueness: nullifier unspent over the consensus window B={} (vRPC tip {})",
-                proof.window_blocks,
-                proof.tip_height.map_or("none".into(), |h| h.to_string()),
-            );
-            check_lifetime_uniqueness(
-                &wallet,
-                vrpc,
-                archive,
-                &validator,
-                &root,
-                history_leaves,
-                window,
-            )
-            .await?;
-            wallet
-                .send(recipient, Value(amount))
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-        }
-        (Some(_), None) | (None, Some(_)) => {
-            anyhow::bail!("--vrpc and --validator must be set together");
-        }
-        (None, None) => wallet
-            .send(recipient, Value(amount))
-            .map_err(|e| anyhow::anyhow!("{e}"))?,
-    };
-
-    match PublisherClient::new(publisher).submit(&tx).await {
-        Ok(()) => {}
-        // This exact sigil was already accepted (a prior attempt whose response
-        // was lost): the transition already happened, so persist and continue.
-        Err(e) if e.is_already_submitted() => {
-            eprintln!("note: this transaction was already published; recovering wallet state");
-        }
-        // Any other failure (transient network, etc.): do NOT persist, so a
-        // retry reuses the same ephemeral key against a publisher that has not
-        // accepted this sigil yet — no lost key, no stuck wallet.
-        Err(e) => return Err(e.into()),
-    }
-    // Persist only once the transition is known to have landed.
+    let coin = wallet
+        .send(recipient, Value(amount))
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     write_keyfile(keyfile, &wallet.to_keyfile())?;
 
     println!("payment sent");
     println!("  to:        {to}");
     println!("  amount:    {amount}");
     println!("  balance:   {}", wallet.balance().0);
-    println!("  nullifier: {}", hex::encode(tx.sigil.nullifier()));
+    println!(
+        "  nullifier (on next finalise): {}",
+        wallet.next_nullifier()
+    );
     println!();
-    let code = CoinCode::new(&coin, tx.sigil.nullifier());
-    println!("hand this coin code to the recipient (they run `receive <code>`),");
-    println!("or, once the sigil lands, run `coin-proof --coin <code>` to assemble the");
-    println!("proof the recipient can verify offline:");
+    let code = CoinCode::new(&coin);
+    println!("coin code — keep it: once `finalise` and `ratchet` have run,");
+    println!("`coin-proof <code>` produces the proof to hand the recipient:");
     println!("  {code}");
     Ok(())
 }
 
-/// Assemble the spec's coin proof for a published payment: the coin code, the
-/// stub finalisation proof, the exclusion of the sender's nullifier as of the
-/// block before its publication, and the publication proof itself. The
-/// exclusion tile is fetched *after* landing — the historical window
-/// immediately preceding the publication block is the same evidence a
-/// pre-publication fetch would have pinned, so nothing needs persisting
-/// between `send` and here.
-async fn coin_proof(
+/// Finalise the account state: one sigil over it, every pending payment
+/// included, submitted to the publisher.
+///
+/// A state is signed once. A sigil still pending from an earlier attempt is
+/// resent unchanged; only if the publisher answers that its anchor has gone
+/// stale — no block will ever accept it — does the wallet prove it dead
+/// against the validator's root, drop it (redrawing the genesis nonce), and
+/// sign afresh, all in this one command.
+async fn finalise(
+    publisher: &str,
     vrpc: Option<&str>,
     validator: Option<&str>,
     archive: Option<&str>,
     window: u32,
-    coin: &str,
+    keyfile: &Path,
+) -> anyhow::Result<()> {
+    let mut wallet = load_wallet(keyfile)?;
+    let client = PublisherClient::new(publisher);
+    let mut resigned = false;
+    let tx = loop {
+        let tx = match wallet.pending_transaction() {
+            // An earlier attempt signed this sigil and could not confirm the
+            // publisher took it: send exactly that sigil again. Nothing else
+            // can be signed while it is pending, so no second message ever
+            // shares its nonce.
+            Some(tx) => {
+                println!("resubmitting the pending finalisation");
+                tx
+            }
+            None => {
+                let tx = sign_fresh(&mut wallet, vrpc, validator, archive, window).await?;
+                // Persisted before it is submitted: whatever the publisher
+                // answers, this is the one sigil this state ever signs, and a
+                // retry resends it from the keyfile.
+                write_keyfile(keyfile, &wallet.to_keyfile())?;
+                tx
+            }
+        };
+        match client.submit(&tx).await {
+            Ok(()) => break tx,
+            // The publisher already holds a sigil under this nullifier —
+            // queued, or in a bundle it sent to the DA layer. The wallet's is
+            // the only one it ever signed, so that is this sigil, taken on an
+            // earlier attempt whose answer was lost.
+            Err(e) if e.is_already_submitted() => {
+                println!("note: the publisher already holds this finalisation");
+                break tx;
+            }
+            // The publisher has not seen the root the sigil anchors at — it
+            // is behind the vRPC that signed it. Nothing is wrong with the
+            // sigil; it stays pending and is resent later.
+            Err(e) if e.is_unknown_anchor() => {
+                anyhow::bail!(
+                    "the publisher has not yet scanned the block the sigil's anchor names; the \
+                     finalisation stays pending — run `finalise` again once it has caught up"
+                );
+            }
+            // The sigil's anchor is older than the ledger's last `A` roots:
+            // no block will take it. Prove that for ourselves, drop it, and
+            // sign the same state afresh — once.
+            Err(e) if e.is_stale_anchor() && !resigned => {
+                println!("the pending finalisation's anchor has gone stale; re-signing");
+                abandon_dead_finalisation(&mut wallet, vrpc, validator, archive, window).await?;
+                write_keyfile(keyfile, &wallet.to_keyfile())?;
+                resigned = true;
+            }
+            // Anything else: the sigil stays pending in the keyfile, and the
+            // next `finalise` resends it.
+            Err(e) => return Err(e.into()),
+        }
+    };
+
+    println!("state finalised and published");
+    println!("  nullifier: {}", tx.sigil.nullifier());
+    println!("  balance:   {}", wallet.balance().0);
+    println!("run `ratchet` once it lands; the coins it carries are transferable after that");
+    Ok(())
+}
+
+/// Sign the state as it stands. With a vRPC configured, first prove the next
+/// nullifier unspent over the key's lifetime and move onto the root that
+/// range reaches, so the sigil anchors where its exclusion evidence was
+/// checked. The range's last tile is the current window's own non-inclusion,
+/// so it is the one uniqueness check made; the proof is NOT attached to the
+/// transaction — in the real protocol its uniqueness is folded into the
+/// client PCD, and the publisher enforces uniqueness from its own consensus
+/// view.
+async fn sign_fresh(
+    wallet: &mut Wallet,
+    vrpc: Option<&str>,
+    validator: Option<&str>,
+    archive: Option<&str>,
+    window: u32,
+) -> anyhow::Result<Transaction> {
+    match (vrpc, validator) {
+        (Some(vrpc), Some(validator)) => {
+            let validator = parse_validator(validator)?;
+            check_lifetime_uniqueness(wallet, vrpc, archive, &validator, window).await?;
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!("--vrpc and --validator must be set together");
+        }
+        (None, None) => {}
+    }
+    wallet.finalise().map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Prove the pending sigil can never land and drop it
+/// ([`Wallet::abandon_dead_finalisation`]): a lifetime range for its
+/// nullifier from the sigil's own anchor to the validator's current root
+/// shows both that it has not landed and how far the anchor has fallen
+/// behind. Tiles come from the vRPC within its retention, else the archive.
+async fn abandon_dead_finalisation(
+    wallet: &mut Wallet,
+    vrpc: Option<&str>,
+    validator: Option<&str>,
+    archive: Option<&str>,
+    window: u32,
 ) -> anyhow::Result<()> {
     let (Some(vrpc), Some(validator)) = (vrpc, validator) else {
-        anyhow::bail!("--vrpc and --validator are required to assemble a coin proof");
+        anyhow::bail!(
+            "the pending finalisation's anchor has gone stale; --vrpc and --validator are \
+             required to prove it can no longer land before re-signing"
+        );
     };
     let validator = parse_validator(validator)?;
-    // The code may be given literally or as a file holding it.
-    let coin = match Path::new(coin).is_file() {
-        true => fs::read_to_string(coin)
-            .with_context(|| format!("reading the coin code from {coin}"))?
-            .trim()
-            .to_owned(),
-        false => coin.to_owned(),
+    let sigil = *wallet
+        .pending_sigil()
+        .context("no finalisation is pending")?;
+    let (nullifier, anchor) = (sigil.nullifier(), StateRoot(sigil.anchor));
+    let range = match VrpcClient::new(vrpc)
+        .range_non_inclusion(&nullifier, &anchor)
+        .await?
+    {
+        Some(range) => range,
+        None => ArchiveClient::new(archive.context(
+            "the vRPC cannot range from the pending sigil's anchor; configure --archive",
+        )?)
+        .range_non_inclusion(&nullifier, &anchor)
+        .await?
+        .context("the archive could not range from the pending sigil's anchor")?,
     };
+    wallet
+        .abandon_dead_finalisation(&validator, &range, window)
+        .map_err(|e| anyhow::anyhow!("{e} — not re-signing"))
+}
+
+/// The message for a command that would change the account while a
+/// finalisation awaits `ratchet`.
+fn glass_publication_pending() -> String {
+    crate::wallet::WalletError::PublicationPending.to_string()
+}
+
+/// The spec's coin proof for a ratcheted payment: the coin code, the coin's
+/// time, and this account's validity proof at its current anchor. A coin
+/// timed by the latest `ratchet` needs the keyfile alone; one from an
+/// earlier ratchet also needs the consistency proof from its time to
+/// the current anchor, fetched from the vRPC (archive beyond its retention)
+/// and checked by the wallet before it is carried.
+async fn coin_proof(
+    vrpc: Option<&str>,
+    archive: Option<&str>,
+    keyfile: &Path,
+    coin: &str,
+) -> anyhow::Result<()> {
+    let wallet = load_wallet(keyfile)?;
+    let coin = read_handoff(coin)?;
     let code: CoinCode = coin.parse().context("the coin code")?;
-    let proof = assemble_coin_proof(vrpc, archive, &validator, window, code).await?;
+    let chain = match wallet.coin_chain(&code).map_err(|e| {
+        anyhow::anyhow!("{e}: a coin proof needs the payment on the ledger — see `ratchet`")
+    })? {
+        None => MmrConsistencyProof::identity(),
+        Some((from, to)) => {
+            let vrpc = vrpc.context(
+                "--vrpc is required: this coin was finalised before the account's latest \
+                 confirmation, so the proof has to chain its time to the current anchor",
+            )?;
+            eprintln!(
+                "coin finalised at {}, account now at {}",
+                hex::encode(from.digest()),
+                hex::encode(to.digest())
+            );
+            fetch_consistency(vrpc, archive, &from, &to).await?.proof
+        }
+    };
+    let proof = wallet
+        .coin_proof(&code, &chain)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    eprintln!(
+        "coin proof for {} to {}",
+        code.amount,
+        hex::encode(code.recipient)
+    );
+    eprintln!(
+        "  coin's time:    {}",
+        hex::encode(proof.coin.anchor.digest())
+    );
+    eprintln!(
+        "  account anchor: {}",
+        hex::encode(proof.account.anchor.digest())
+    );
     // Only the proof goes to stdout: `coin-proof … > coin.proof` then leaves a
     // file that is exactly the handoff, which `receive` takes by path.
     eprintln!();
@@ -501,297 +590,237 @@ async fn coin_proof(
     Ok(())
 }
 
-/// Build and self-verify the coin proof for `code`, fetching the publication
-/// and the pre-publication exclusion tile from the vRPC, falling back to the
-/// archive beyond the vRPC's retention. Everything needed is derivable from
-/// the coin code, so a recipient can run this as well as the sender.
-async fn assemble_coin_proof(
-    vrpc: &str,
-    archive: Option<&str>,
-    validator: &XOnlyPublicKey,
-    window: u32,
-    code: CoinCode,
-) -> anyhow::Result<CoinProof> {
-    let (publication, provenance) = verified_inclusion(vrpc, archive, validator, &code.nullifier)
-        .await?
-        .context(
-            "the payment's sigil is not on the ledger yet (see `confirm`) — cannot assemble a \
-             coin proof",
-        )?;
-    eprintln!("  publication: {provenance}");
-
-    let before = HistoryPoint::at_leaf_count(publication.block.ordinal);
-    let exclusion = if before > HistoryPoint::GENESIS {
-        let response = match VrpcClient::new(vrpc)
-            .range_non_inclusion(&code.nullifier, before, before)
-            .await?
-        {
-            Some(response) => response,
-            None => {
-                let archive = archive.context(
-                    "the vRPC has pruned the pre-publication window; configure --archive for the \
-                     full-history fallback",
-                )?;
-                ArchiveClient::new(archive)
-                    .range_non_inclusion(&code.nullifier, before, before)
-                    .await?
-                    .context("the archive could not serve the pre-publication window tile")?
-            }
-        };
-        eprintln!(
-            "  exclusion:   unspent as of history ordinal {}",
-            before.leaf_count() - 1
-        );
-        Some(response)
-    } else {
-        eprintln!("  exclusion:   none needed — the publication is the ledger's first block");
-        None
-    };
-
-    let proof = CoinProof {
-        code,
-        finalisation: TxProof,
-        exclusion,
-        publication,
-    };
-    anyhow::ensure!(
-        proof.verify(validator, window),
-        "the assembled coin proof failed verification against the pinned validator"
-    );
-    Ok(proof)
+/// A handoff given literally or as the path of a file holding it — what
+/// `send`/`coin-proof` leave behind when their output is redirected.
+fn read_handoff(s: &str) -> anyhow::Result<String> {
+    Ok(match Path::new(s).is_file() {
+        true => fs::read_to_string(s)
+            .with_context(|| format!("reading the handoff from {s}"))?
+            .trim()
+            .to_owned(),
+        false => s.to_owned(),
+    })
 }
 
-/// What the sender handed over: the whole coin proof, or just the coin.
-enum Handoff {
-    // Boxed: a proof carries whole Merkle paths and dwarfs a bare code.
-    Proof(Box<CoinProof>),
-    Code(CoinCode),
-}
-
-#[allow(clippy::too_many_arguments)]
+/// Receive a coin: verify the sender's coin proof, attest its anchor, place
+/// the coin's time in this wallet's history, and credit it.
 // Open question (maintainer): should the wallet own its service endpoints
 // (vrpc/validator/archive), possibly persisted in the keyfile, instead of
-// threading them per-call? And should the `--coin` vs individual-flag handoff
-// be resolved into one `CoinCode` before this function is called?
+// threading them per-call?
 async fn receive(
     vrpc: Option<&str>,
     validator: Option<&str>,
     archive: Option<&str>,
-    window: u32,
     keyfile: &Path,
-    handoff: Option<&str>,
-    identifier: Option<&str>,
-    recipient: Option<&str>,
-    amount: Option<u64>,
-    nullifier: Option<&str>,
+    proof: &str,
 ) -> anyhow::Result<()> {
     let mut wallet = load_wallet(keyfile)?;
+    anyhow::ensure!(!wallet.ratchet_pending(), "{}", glass_publication_pending());
     let validator = parse_validator(
         validator.context("--validator is required: a coin is credited only against a proof")?,
     )?;
+    let proof: CoinProof = read_handoff(proof)?.parse().context(
+        "the handoff is not a coin proof — ask the sender for their `coin-proof` output; a \
+         bare coin code is not enough to credit a coin",
+    )?;
+    anyhow::ensure!(
+        proof.verify(),
+        "the sender's account validity proof failed verification — not crediting"
+    );
+    println!(
+        "  verified: the sender's coin proof (coin's time {}, account anchor {})",
+        hex::encode(proof.coin.anchor.digest()),
+        hex::encode(proof.account.anchor.digest())
+    );
 
-    // The handoff may be the string itself or a file holding it — what
-    // `send`/`coin-proof` leave behind when their output is redirected.
-    let from_file = match handoff {
-        Some(s) if Path::new(s).is_file() => Some(
-            fs::read_to_string(s)
-                .with_context(|| format!("reading the handoff from {s}"))?
-                .trim()
-                .to_owned(),
-        ),
-        _ => None,
-    };
-    let handoff = from_file.as_deref().or(handoff);
+    // The sender's anchor has to be a root the validator stands behind. That
+    // is settled here, outside the relations, with a signature — and this
+    // wallet moves up to the signed root that settled it.
+    attest_anchor(&mut wallet, vrpc, archive, &validator, &proof).await?;
 
-    // A handoff is either a whole coin proof or the bare coin code, and the
-    // two encodings are disjoint: a proof carries the code plus the evidence,
-    // so a code always runs out of bytes as a proof, and a proof always leaves
-    // trailing bytes as a code (`CoinCode::from_str` rejects those). Reading
-    // the kind off the handoff is what lets the sender choose how much work to
-    // do without the recipient being told which command to run.
-    let handoff = match handoff {
-        Some(s) if s.trim().parse::<CoinProof>().is_ok() => {
-            Handoff::Proof(Box::new(s.trim().parse().expect("just parsed")))
-        }
-        Some(s) => Handoff::Code(s.parse::<CoinCode>().context(
-            "the handoff is neither a coin code (from the sender's `send`) nor a coin proof \
-             (from their `coin-proof`)",
-        )?),
-        // The recipient is part of the handoff either way — it is the
-        // sender's statement of who the coin is for, and `wallet.receive`
-        // below checks it against this wallet's own address. Never substitute
-        // our own address here: that would make any leaked code claimable by
-        // whoever holds it.
-        None => Handoff::Code(CoinCode {
-            identifier: parse_hash32(
-                identifier.context("a handoff, or --identifier, is required")?,
-            )
-            .context("--identifier")?,
-            recipient: parse_hash32(recipient.context(
-                "a handoff, or --recipient, is required: the coin's payee is the sender's to \
-                 state, not the receiver's — ask the sender for the code their `send` printed",
-            )?)
-            .context("--recipient")?,
-            amount: amount.context("a handoff, or --amount, is required")?,
-            nullifier: parse_hash32(nullifier.context("a handoff, or --nullifier, is required")?)
-                .context("--nullifier")?,
-        }),
-    };
+    // Then the coin's own time has to sit in this wallet's history — the
+    // incoming-coin relation's tie, which `receive_proof` makes hash-only
+    // from the consistency proof fetched here.
+    let tie = place_coin_time(&wallet, vrpc, archive, &proof).await?;
 
-    // Either way the coin is credited only against a verified `CoinProof`, so
-    // the same Merkle paths are walked: the publication proving the sender's
-    // transition landed at its block ordinal, and the exclusion proving the
-    // nullifier was absent from the window immediately before it. The kinds
-    // differ only in who fetched that evidence.
-    let proof = match handoff {
-        // The sender assembled it, so this verifies offline — no
-        // proof-service round-trip on the receiving side.
-        Handoff::Proof(proof) => {
-            anyhow::ensure!(
-                proof.verify(&validator, window),
-                "the coin proof failed verification against the pinned validator — not crediting"
-            );
-            println!(
-                "  verified: coin proof, offline (sender's spend at history ordinal {})",
-                proof.publication.block.ordinal
-            );
-            *proof
-        }
-        // Only the coin came over. Every part of the proof is derivable from
-        // it, so this wallet fetches the evidence and verifies the same object.
-        Handoff::Code(code) => {
-            let vrpc = vrpc.context(
-                "--vrpc is required to receive from a coin code: the publication and exclusion \
-                 proofs have to be fetched from somewhere — or ask the sender for a `coin-proof`, \
-                 which needs no service on this side",
-            )?;
-            assemble_coin_proof(vrpc, archive, &validator, window, code).await?
-        }
-    };
-
-    // The coin's ledgerState — the root containing the sender's finalisation —
-    // is the natural root to advance to, and the one its proofs were checked
-    // against. The vRPC is optional here: without it the anchor simply stays.
-    if let Some(vrpc) = vrpc {
-        advance_anchor(
-            &mut wallet,
-            vrpc,
-            archive,
-            proof.ledger_state(),
-            proof.publication.history_leaves,
-        )
-        .await?;
-    }
-
-    let amount = proof.code.amount;
-    // The coin as the *sender* addressed it. `receive` rejects it with
+    let amount = proof.coin.amount.0;
+    // The coin as the *sender* addressed it. `receive_proof` rejects it with
     // `WrongRecipient` unless it is payable to this wallet.
     wallet
-        .receive(&proof.code.coin())
+        .receive_proof(&proof, &tie)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     write_keyfile(keyfile, &wallet.to_keyfile())?;
     println!("received {amount}; balance is now {}", wallet.balance().0);
     Ok(())
 }
 
-/// Advance the wallet's trusted anchor to `new_root` (at `new_leaves`
-/// history leaves), verifying it is an append-only successor of the
-/// wallet's current anchor. On the first anchor (or an unchanged root) no
-/// proof is needed; otherwise a root-consistency proof is fetched — from the
-/// vRPC while the gap is within its retention `B'`, else from the archive
-/// (`--archive`), which retains everything. Persistence is the caller's.
+/// Check the coin's anchor is a root the validator stands behind, and bring
+/// the wallet's ledger state up to a root that contains it.
+///
+/// Nothing to do when the anchor is the very root this wallet already
+/// trusts. Otherwise the vRPC's current signed root must be the anchor or
+/// provably extend it ([`AccountValidityProof::anchor_is_attested`]), and the
+/// wallet then advances onto that same root by its own consistency proof, so
+/// the receiving relation's tie between the coin's anchor and the account's
+/// ledger state holds in whichever direction.
+///
+/// [`AccountValidityProof::anchor_is_attested`]: crate::relations::state_transition::AccountValidityProof::anchor_is_attested
+async fn attest_anchor(
+    wallet: &mut Wallet,
+    vrpc: Option<&str>,
+    archive: Option<&str>,
+    validator: &XOnlyPublicKey,
+    proof: &CoinProof,
+) -> anyhow::Result<()> {
+    let anchor = proof.account.anchor;
+    if wallet.ledger_state() == anchor {
+        println!("  anchor: the root this wallet already trusts");
+        return Ok(());
+    }
+    let vrpc = vrpc.context(
+        "--vrpc is required: the coin's anchor is not the root this wallet trusts, so it has \
+         to be checked against a validator-signed root that extends it",
+    )?;
+    let client = VrpcClient::new(vrpc);
+    // Any non-inclusion query serves as a root probe; the reserved all-zero
+    // nullifier asks nothing about this wallet's keys.
+    let probe = client.non_inclusion(&Nullifier::RESERVED).await?;
+    anyhow::ensure!(
+        probe.verify(validator, &Nullifier::RESERVED),
+        "vRPC returned a root that does not verify against the pinned validator"
+    );
+    let tip_root = probe.signed_root.root;
+    let consistency = match tip_root == proof.account.anchor {
+        true => MmrConsistencyProof::identity(),
+        false => {
+            fetch_consistency(vrpc, archive, &proof.account.anchor, &tip_root)
+                .await?
+                .proof
+        }
+    };
+    anyhow::ensure!(
+        proof
+            .account
+            .anchor_is_attested(validator, &probe.signed_root, &consistency),
+        "the sender's anchor is neither the validator's current root nor one it extends — not \
+         crediting"
+    );
+    println!(
+        "  anchor: attested by the validator's root {}",
+        hex::encode(tip_root.digest())
+    );
+    advance_anchor(wallet, vrpc, archive, tip_root).await
+}
+
+/// The consistency proof [`Wallet::receive_proof`] needs to place the coin's
+/// time in this wallet's history: from the coin's time up to the wallet's
+/// own ledger state, or the identity when the wallet already sits at the
+/// coin's time. [`Wallet::receive_proof`] also takes a proof the other way,
+/// for a wallet behind the coin's time, but [`attest_anchor`] has just moved
+/// this one to a root that extends the sender's anchor, which extends the
+/// coin's, so the fetch is the only direction the tie can need here.
+async fn place_coin_time(
+    wallet: &Wallet,
+    vrpc: Option<&str>,
+    archive: Option<&str>,
+    proof: &CoinProof,
+) -> anyhow::Result<MmrConsistencyProof> {
+    if wallet.ledger_state() == proof.coin.anchor {
+        println!("  coin's time: the root this wallet already trusts");
+        return Ok(MmrConsistencyProof::identity());
+    }
+    let vrpc = vrpc.context(
+        "--vrpc is required: the coin's time is not the root this wallet trusts, so it has to \
+         be placed in this wallet's history by a consistency proof",
+    )?;
+    let consistency =
+        fetch_consistency(vrpc, archive, &proof.coin.anchor, &wallet.ledger_state()).await?;
+    println!("  coin's time: placed within this wallet's history");
+    Ok(consistency.proof)
+}
+
+/// A root-consistency proof from root `from` to root `to`, addressed by the
+/// roots themselves: from the vRPC while both are within its retention
+/// `B'`, else from the archive (`--archive`), which retains everything. The
+/// server looks the roots' points up; the wallet never needs them.
+async fn fetch_consistency(
+    vrpc: &str,
+    archive: Option<&str>,
+    from: &StateRoot,
+    to: &StateRoot,
+) -> anyhow::Result<RootConsistencyResponse> {
+    if let Some(response) = VrpcClient::new(vrpc)
+        .root_consistency_between(from, to)
+        .await?
+    {
+        eprintln!("  consistency: chained via vRPC");
+        return Ok(response);
+    }
+    let archive = archive.context(
+        "the vRPC does not have both roots in its history; configure --archive for the \
+         full-history fallback",
+    )?;
+    let response = ArchiveClient::new(archive)
+        .root_consistency_between(from, to)
+        .await?
+        .context(
+            "the archive could not chain the two roots: one is not in its history, or they are \
+             not in order",
+        )?;
+    eprintln!("  consistency: chained via archive (beyond vRPC retention)");
+    Ok(response)
+}
+
+/// Advance the wallet's trusted ledger state to `new_root`, verifying it is
+/// an append-only successor of the one held. An unchanged root needs no
+/// proof; otherwise a root-consistency proof is fetched
+/// ([`fetch_consistency`]). Persistence is the caller's.
 async fn advance_anchor(
     wallet: &mut Wallet,
     vrpc: &str,
     archive: Option<&str>,
     new_root: StateRoot,
-    new_leaves: u64,
 ) -> anyhow::Result<()> {
-    let from = wallet.anchor().leaf_count();
-    // No prior anchor (trust-on-first-use) or no new blocks: nothing to chain.
-    if !wallet.is_anchored() || from >= new_leaves {
-        return wallet
-            .try_advance_anchor(new_root, HistoryPoint::at_leaf_count(new_leaves), None)
-            .map_err(|e| anyhow::anyhow!("{e}"));
-    }
-
-    // Fetch the consistency proof: vRPC first, then the archive if the vRPC
-    // has pruned the range.
-    let consistency = match VrpcClient::new(vrpc)
-        .root_consistency(from, new_leaves)
-        .await?
-    {
-        Some(response) => {
-            println!("  anchor: +{} blocks, chained via vRPC", new_leaves - from);
-            response
-        }
-        None => {
-            let archive = archive.context(
-                "the vRPC has pruned the range needed to update the wallet's anchor; \
-                 configure --archive for the full-history fallback",
-            )?;
-            let response = ArchiveClient::new(archive)
-                .root_consistency(from, new_leaves)
-                .await?
-                .context("the archive could not produce a consistency proof for the anchor")?;
-            println!(
-                "  anchor: +{} blocks, chained via archive (beyond vRPC retention)",
-                new_leaves - from
-            );
-            response
-        }
+    let consistency = if wallet.ledger_state() == new_root {
+        MmrConsistencyProof::identity()
+    } else {
+        fetch_consistency(vrpc, archive, &wallet.ledger_state(), &new_root)
+            .await?
+            .proof
     };
     wallet
-        .try_advance_anchor(
-            new_root,
-            HistoryPoint::at_leaf_count(new_leaves),
-            Some(&consistency.proof),
-        )
+        .try_advance_anchor(new_root, &consistency)
         .map_err(|e| {
             anyhow::anyhow!(
-                "{e} — the server's root does not provably extend this wallet's last-trusted \
-                 root; refusing to publish"
+                "{e} — the server's root does not provably extend this wallet's last-trusted root; \
+             not trusting it"
             )
         })
 }
 
-/// Prove the upcoming nullifier unspent over the whole lifetime of the wallet's
-/// current ephemeral key — [`Wallet::range_anchor`] up to `tip_leaves`.
+/// Prove the upcoming nullifier unspent over the whole lifetime of the
+/// wallet's current ephemeral key — from the account's anchor
+/// ([`Wallet::anchor`]) to the tip — and move the wallet onto the signed
+/// root the range reaches, so the sigil it is about to sign anchors at the
+/// root its exclusion evidence was checked under. The range's last tile is
+/// the current window's own non-inclusion, so this is also the window check.
 ///
-/// Tiles come from the vRPC while the span is within its retention `B'`, else
-/// from the archive.
+/// Tiles come from the vRPC while the span is within its retention `B'`,
+/// else from the archive.
 ///
-/// A ledger with no nullifier-bearing block yet has no range to tile, which
-/// `signed_root` attests: at size 0 the history MMR roots to `ZERO_DIGEST`.
-/// The served leaf count carries no signature.
+/// Every ledger has at least its genesis leaf to range over, so a range
+/// always exists; a vRPC that cannot serve it has pruned past the anchor.
 async fn check_lifetime_uniqueness(
-    wallet: &Wallet,
+    wallet: &mut Wallet,
     vrpc: &str,
     archive: Option<&str>,
     validator: &XOnlyPublicKey,
-    signed_root: &StateRoot,
-    tip_leaves: u64,
     window_blocks: u32,
 ) -> anyhow::Result<()> {
-    let tip = HistoryPoint::at_leaf_count(tip_leaves);
-    let from = wallet.range_anchor();
-    if signed_root.digest() == ZERO_DIGEST {
-        println!(
-            "  lifetime:   no history to range over — the signed root attests an empty ledger"
-        );
-        return Ok(());
-    }
-    if tip < from {
-        anyhow::bail!(
-            "the vRPC served tip {tip_leaves} behind this wallet's own key anchor {from} on a \
-             non-empty ledger — not publishing"
-        );
-    }
     let nullifier = wallet.next_nullifier();
-    let (range, source) = match VrpcClient::new(vrpc)
-        .range_non_inclusion(&nullifier, from, tip)
-        .await?
-    {
+    let anchor = wallet.anchor();
+    let client = VrpcClient::new(vrpc);
+    let (range, source) = match client.range_non_inclusion(&nullifier, &anchor).await? {
         Some(range) => (range, "vRPC"),
         None => {
             let archive = archive.context(
@@ -799,40 +828,39 @@ async fn check_lifetime_uniqueness(
                  --archive for the full-history fallback",
             )?;
             let range = ArchiveClient::new(archive)
-                .range_non_inclusion(&nullifier, from, tip)
+                .range_non_inclusion(&nullifier, &anchor)
                 .await?
                 .context("the archive could not tile the lifetime range for this nullifier")?;
             (range, "archive")
         }
     };
     wallet
-        .verify_lifetime_uniqueness(&range, validator, tip, window_blocks)
+        .verify_lifetime_uniqueness(&range, validator, window_blocks)
         .map_err(|e| anyhow::anyhow!("{e} — not publishing"))?;
+    // The range ends at the root the server signed; the sigil anchors there.
+    advance_anchor(wallet, vrpc, archive, range.signed_root.root).await?;
     println!(
-        "  lifetime:   nullifier unspent across leaves {from}..={tip} \
-         ({} tiles, via {source})",
+        "  lifetime:   nullifier unspent from the account's anchor to root {} ({} tiles, via \
+         {source})",
+        hex::encode(range.signed_root.root.digest()),
         range.range.tiles.len(),
     );
     Ok(())
 }
 
-/// Look up a *verified* inclusion proof for `nullifier`: the vRPC's window
-/// first, then the archive's full history if one is configured. Returns the
-/// verified response plus a human-readable provenance line, or `None` if
-/// neither service holds the nullifier. Bails if either returns a proof that
-/// fails verification against the pinned validator.
-async fn verified_inclusion(
+/// Look up an inclusion proof for `nullifier`: the vRPC's window first,
+/// then the archive's full history if one is configured. Returns the
+/// response plus a human-readable provenance line, or `None` if neither
+/// service holds the nullifier. Verification is the wallet's
+/// ([`Wallet::ratchet`]).
+async fn fetch_inclusion(
     vrpc: &str,
     archive: Option<&str>,
-    validator: &XOnlyPublicKey,
-    nullifier: &[u8; 32],
+    nullifier: &Nullifier,
 ) -> anyhow::Result<Option<(InclusionResponse, String)>> {
     if let Some(proof) = VrpcClient::new(vrpc).inclusion(nullifier).await? {
-        if !proof.verify(validator, nullifier) {
-            anyhow::bail!("vRPC returned an invalid inclusion proof");
-        }
         let provenance = format!(
-            "vRPC retained block {}, tip {}",
+            "vRPC retained block {}, served at tip {}",
             proof.block.height,
             proof.tip_height.map_or("none".into(), |h| h.to_string()),
         );
@@ -844,39 +872,61 @@ async fn verified_inclusion(
     let Some(proof) = ArchiveClient::new(archive).inclusion(nullifier).await? else {
         return Ok(None);
     };
-    if !proof.verify(validator, nullifier) {
-        anyhow::bail!("archive returned an invalid inclusion proof");
-    }
     let provenance = format!(
-        "archive full history, tip {}",
+        "archive full history, served at tip {}",
         proof.tip_height.map_or("none".into(), |h| h.to_string()),
     );
     Ok(Some((proof, provenance)))
 }
 
-async fn confirm(
+/// Ratchet on the last publication: the wallet-side counterpart of the
+/// ratchet relation (the initialise, for a first publication). The wallet
+/// verifies the publication under the pinned validator — that signature is
+/// the root of trust — and the consistency proof fetched here is what the
+/// relation checks on top of it, that the publication root extends the
+/// ledger state the wallet holds.
+async fn ratchet(
     vrpc: Option<&str>,
     validator: Option<&str>,
     archive: Option<&str>,
     keyfile: &Path,
 ) -> anyhow::Result<()> {
-    let wallet = load_wallet(keyfile)?;
+    let mut wallet = load_wallet(keyfile)?;
     let Some(nullifier) = wallet.last_nullifier() else {
-        anyhow::bail!("nothing to confirm: this wallet has not published a payment yet");
+        anyhow::bail!("nothing to ratchet on: this wallet has no finalisation pending");
     };
     let (Some(vrpc), Some(validator)) = (vrpc, validator) else {
-        anyhow::bail!("--vrpc and --validator are required to confirm");
+        anyhow::bail!("--vrpc and --validator are required to ratchet");
     };
     let validator = parse_validator(validator)?;
-    println!("confirming nullifier {}", hex::encode(nullifier));
-    match verified_inclusion(vrpc, archive, &validator, &nullifier).await? {
-        Some((_, provenance)) => {
-            println!("confirmed: the last payment is on the ledger ({provenance})");
+    println!("ratcheting on nullifier {nullifier}");
+    match fetch_inclusion(vrpc, archive, &nullifier).await? {
+        Some((publication, provenance)) => {
+            // The wallet holds the root its sigil was signed against, which
+            // is before the sigil's block, so the advance onto the block's
+            // root is a real gap and its consistency proof is fetched.
+            let published_at = publication.signed_root.root;
+            let consistency =
+                fetch_consistency(vrpc, archive, &wallet.ledger_state(), &published_at)
+                    .await?
+                    .proof;
+            // Finalisation is a state change: the account is anchored in the
+            // root this proof is verified against, and its sent coins take that
+            // root as their time. Persist it, or the next transition would be
+            // built on a state no relation accepts.
+            wallet.ratchet(&publication, &validator, &consistency)?;
+            write_keyfile(keyfile, &wallet.to_keyfile())?;
+            println!("ratcheted: the last publication is on the ledger ({provenance})");
+            println!(
+                "  anchored at {}",
+                hex::encode(publication.signed_root.root.digest())
+            );
             Ok(())
         }
         None => anyhow::bail!(
             "not (yet) on the ledger — the publisher may still be flushing, the block may not \
-             be scanned yet, or the nullifier expired from the vRPC window (try --archive)"
+             be scanned yet, or the nullifier expired from the vRPC window (try --archive); if \
+             the sigil's anchor went stale before it landed, `finalise` re-signs it"
         ),
     }
 }

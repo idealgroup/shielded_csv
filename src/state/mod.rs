@@ -8,9 +8,12 @@ pub mod ledger;
 // is updated by a claim and emits a validity proof. It is intentionally kept
 // even though the shipping binaries (`node`, `wallet`) don't drive it yet — the
 // recursive circuits will be built against it. The live account struct
-// ([`crate::account::AccountState`]) lives outside this module; only its
-// trait-model wiring (`impl State`, [`crate::state::ledger::Validator`], the
-// stub proofs) lives here.
+// ([`crate::account::AccountState`]) lives outside this module and no longer
+// implements this trait: its own seam-level formalisation is
+// [`crate::relations`], which implements the spec's relations directly rather
+// than through this trait triangle. Only [`crate::state::ledger::Validator`]
+// (real sigil inclusion/exclusion proofs against the ledger) still implements
+// `State` here.
 pub trait State {
     type Claim: Claim;
     type ValidityProof;

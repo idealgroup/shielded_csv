@@ -1,14 +1,12 @@
 //! Coins: the value-bearing objects an account sends and receives.
 //!
 //! A coin has a unique `identifier` (derived from the sending account state),
-//! a `recipient` [`Address`], and an `amount`. The
-//! account-side balance mechanics live on [`AccountState`]; the proofs here are
-//! placeholders for the eventual client-side circuit.
+//! a `recipient` [`Address`], and an `amount`. The account-side balance
+//! mechanics live on [`AccountState`](crate::account::AccountState).
 
 use crate::{
-    account::AccountState,
-    claim::Claim,
     hash::{Digest, hash_bytes},
+    ledger::StateRoot,
     resource::{id::Address, value::Value},
 };
 
@@ -28,12 +26,12 @@ pub type CoinId = Digest;
 ///
 /// # Why recipient and amount are in the preimage
 ///
-/// The identifier is what lands in the sender's `sent_coins`, which
-/// [`AccountState::commit`] binds into `cm(σ)` and the sigil signs onto the DA
-/// layer. Folding the payee and amount in therefore makes the *published*
-/// sigil transitively commit to them, so the eventual coin proof (inclusion of
-/// the coin in the sender's outgoing set, opened against `cm(σ)`) enforces both
-/// for free. Without it a future circuit would have nothing to check them
+/// The identifier names the coin in the sender's `sent_coins`, which
+/// [`AccountState::commit`](crate::account::AccountState::commit) binds into
+/// `cm(σ)` and the sigil signs onto the DA layer. Folding the payee and
+/// amount in ties the name to its terms, so the eventual coin proof (inclusion
+/// of the coin in the sender's outgoing set, opened against `cm(σ)`) enforces
+/// both for free. Without it a future circuit would have nothing to check them
 /// against: the recipient and amount would remain purely receiver-asserted.
 ///
 /// The base construction is `hash(account_state_hash ‖ index)`, extended here
@@ -57,90 +55,54 @@ pub fn coin_identifier(
 }
 
 /// A coin: `amount` sent to `recipient`, identified by `identifier`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Coin {
     pub identifier: CoinId,
     pub recipient: Address,
     pub amount: Value,
+    /// The coin's *time*: the ledger root its sending account was finalised
+    /// in, set when the account ratchets and the coin moves from `sentCoins`
+    /// to `finalisedOutgoingCoins` — the spec's `c.anchor`. The empty root
+    /// ([`StateRoot::empty`]) until then: no finalisation can name it, since
+    /// finalising needs a published sigil and so a block.
+    pub anchor: StateRoot,
 }
 
 impl Coin {
     pub fn recipient(&self) -> Address {
         self.recipient
     }
-}
 
-// Seam-only (maintainer): this proof appears just in `ValidityProof::Receive`
-// and as `Coin`'s `Claim::InclusionProof` assoc type; the shipping binaries
-// never construct it. Kept for the future PCD circuits built on the seam.
-#[derive(Debug, Clone, Copy)]
-pub struct InclusionProof(pub u128);
-
-impl InclusionProof {
-    pub fn verify(&self) -> bool {
-        // TODO: real client-side proof.
-        true
+    /// Whether the coin has been finalised — its anchor is a real root, not
+    /// the empty one.
+    pub fn is_finalised(&self) -> bool {
+        self.anchor != StateRoot::empty()
     }
-}
 
-#[derive(Debug, Clone, Copy)]
-pub enum NonInclusionProof {
-    /// Not implemented yet: still a `u128` placeholder. Eventually this should
-    /// be an SMT Merkle non-inclusion proof against the account's coin-history
-    /// SMT.
-    Proof(u128),
-}
-
-impl NonInclusionProof {
-    pub fn verify(&self) -> bool {
-        // TODO: real client-side proof.
-        true
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum ValidityProof {
-    /// Proof that a coin was minted on the ledger and not received before by
-    /// this account.
-    Mint(NonInclusionProof),
-    /// Proof that a coin came from a valid account's outgoing coins and has not
-    /// been received before by this account, plus the **blind opening its
-    /// address** as the receiving account's own — the spec's transition-4
-    /// witness ("verify recipient: Address belongs to current account").
+    /// The coin's bytes, as an account's coin lists commit to it:
     ///
-    /// Carrying the blind here rather than inferring the payee is what makes the
-    /// check an identity equality against the account being credited: the
-    /// identity half comes from that account's own state, so a caller supplying
-    /// someone else's blind proves nothing. See
-    /// [`AccountState::receive`](crate::account::AccountState::receive).
-    Receive(
-        crate::state::account::StateTransitionProof,
-        InclusionProof,
-        NonInclusionProof,
-        Digest,
-    ),
-    /// Dummy proof for spending a coin held by this account.
-    Spend,
-}
-
-impl ValidityProof {
-    pub fn verify(&self) -> bool {
-        // TODO: real client-side proof.
-        true
+    /// ```text
+    /// identifier ‖ recipient ‖ amount_le ‖ anchor
+    /// //  32     ‖ 32        ‖ 8         ‖ 32 (empty root until finalised)
+    /// ```
+    ///
+    /// **This layout and its ordering are protocol format.** The lists hold
+    /// coins in the clear, so
+    /// [`AccountState::commit`](crate::account::AccountState::commit) binds
+    /// every field of every coin into `cm(σ)`, and the sigil that publishes
+    /// a state signs its coins' payees, amounts and times along with it.
+    pub fn to_bytes(&self) -> [u8; 104] {
+        let mut bytes = [0u8; 104];
+        bytes[..32].copy_from_slice(&self.identifier);
+        bytes[32..64].copy_from_slice(&self.recipient.to_bytes());
+        bytes[64..72].copy_from_slice(&self.amount.0.to_le_bytes());
+        bytes[72..].copy_from_slice(&self.anchor.digest());
+        bytes
     }
-}
 
-// Open question (maintainer): whether `Claim::InclusionProof` is really
-// applicable to a coin — part of the deliberately kept trait seam.
-impl Claim for Coin {
-    type Resource = Value;
-    type State = AccountState;
-
-    type UniquenessProof = NonInclusionProof;
-    type UniquenessProofAux = ();
-
-    type ValidityProof = ValidityProof;
-    type SerialNumber = CoinId;
-
-    type InclusionProof = InclusionProof;
+    /// This coin with its time set to `anchor` — what a ratchet finalises it
+    /// as (`check_advance` in `crate::relations::state_transition`).
+    pub fn anchored(&self, anchor: StateRoot) -> Coin {
+        Coin { anchor, ..*self }
+    }
 }

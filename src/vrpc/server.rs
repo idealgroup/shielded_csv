@@ -10,12 +10,19 @@
 //! - `GET /root`                   — the validator-signed [`SignedRoot`](crate::ledger::SignedRoot) (bincode).
 //! - `GET /non-inclusion/{hex}`    — a [`NonInclusionResponse`](crate::vrpc::NonInclusionResponse) for a nullifier
 //!   given as 64 hex chars (bincode).
-//! - `GET /non-inclusion-range/{hex}/{from}/{to}` — a
+//! - `GET /non-inclusion-range/{hex}/{anchor}` — a
 //!   [`RangeNonInclusionResponse`](crate::vrpc::RangeNonInclusionResponse) tiling
-//!   the history leaf range `[from, to]` (bincode); 404 if pruned.
+//!   history from the account anchor root `anchor` (hex) to the tip
+//!   (bincode); 404 if the anchor is unknown or an older hop is pruned.
+//! - `GET /non-inclusion-range/{hex}/{anchor}/{end}` — the same, ending at
+//!   the root `end` (hex) and verifying under it.
 //! - `GET /inclusion/{hex}`        — an [`InclusionResponse`](crate::vrpc::InclusionResponse) proving the
 //!   nullifier's sigil was accepted, within the retained blocks (bincode);
 //!   404 past them (fall back to an archive).
+//! - `GET /consistency-roots/{from}/{to}` — a
+//!   [`RootConsistencyResponse`](crate::vrpc::RootConsistencyResponse) proving
+//!   root `to` an append-only extension of root `from` (both hex; bincode);
+//!   404 if either is not in this vRPC's history.
 
 use std::sync::Arc;
 
@@ -29,7 +36,8 @@ use axum::{
 use serde::Serialize;
 use tokio::sync::Mutex;
 
-use crate::ledger::{HistoryPoint, SigilStore};
+use crate::claim::sigil::Nullifier;
+use crate::ledger::{SigilStore, StateRoot};
 use crate::rpc::server::{OCTET_STREAM, parse_nullifier};
 use crate::vrpc::VrpcService;
 
@@ -55,11 +63,18 @@ where
         .route("/root", get(root::<S>))
         .route("/non-inclusion/{nullifier}", get(non_inclusion::<S>))
         .route(
-            "/non-inclusion-range/{nullifier}/{from}/{to}",
+            "/non-inclusion-range/{nullifier}/{anchor}/{end}",
+            get(range_non_inclusion_as_of::<S>),
+        )
+        .route(
+            "/non-inclusion-range/{nullifier}/{anchor}",
             get(range_non_inclusion::<S>),
         )
         .route("/inclusion/{nullifier}", get(inclusion::<S>))
-        .route("/consistency/{from}/{to}", get(consistency::<S>))
+        .route(
+            "/consistency-roots/{from}/{to}",
+            get(consistency_roots::<S>),
+        )
         .with_state(vrpc)
 }
 
@@ -104,7 +119,7 @@ where
     S: SigilStore + Send + 'static,
 {
     let nullifier = match parse_nullifier(&nullifier) {
-        Ok(nullifier) => nullifier,
+        Ok(nullifier) => Nullifier(nullifier),
         Err(response) => return response,
     };
     let response = vrpc.lock().await.non_inclusion(nullifier);
@@ -113,24 +128,53 @@ where
 
 async fn range_non_inclusion<S>(
     State(vrpc): State<Arc<Mutex<VrpcService<S>>>>,
-    Path((nullifier, from, to)): Path<(String, u64, u64)>,
+    Path((nullifier, anchor)): Path<(String, String)>,
 ) -> impl IntoResponse
 where
     S: SigilStore + Send + 'static,
 {
-    let nullifier = match parse_nullifier(&nullifier) {
-        Ok(nullifier) => nullifier,
-        Err(response) => return response,
+    let (nullifier, anchor) = match (parse_nullifier(&nullifier), parse_nullifier(&anchor)) {
+        (Ok(nullifier), Ok(anchor)) => (Nullifier(nullifier), StateRoot(anchor)),
+        (Err(response), _) | (_, Err(response)) => return response,
     };
-    match vrpc.lock().await.range_non_inclusion(
-        nullifier,
-        HistoryPoint::at_leaf_count(from),
-        HistoryPoint::at_leaf_count(to),
-    ) {
+    match vrpc.lock().await.range_non_inclusion(nullifier, &anchor) {
         Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
         None => (
             StatusCode::NOT_FOUND,
-            "range is empty or an older hop is pruned beyond retention (try an archive)",
+            "the anchor is not in this ledger's history, there is no block to range over, or an \
+             older hop is pruned beyond retention (try an archive)",
+        )
+            .into_response(),
+    }
+}
+
+async fn range_non_inclusion_as_of<S>(
+    State(vrpc): State<Arc<Mutex<VrpcService<S>>>>,
+    Path((nullifier, anchor, end)): Path<(String, String, String)>,
+) -> impl IntoResponse
+where
+    S: SigilStore + Send + 'static,
+{
+    let (nullifier, anchor, end) = match (
+        parse_nullifier(&nullifier),
+        parse_nullifier(&anchor),
+        parse_nullifier(&end),
+    ) {
+        (Ok(nullifier), Ok(anchor), Ok(end)) => {
+            (Nullifier(nullifier), StateRoot(anchor), StateRoot(end))
+        }
+        (Err(response), _, _) | (_, Err(response), _) | (_, _, Err(response)) => return response,
+    };
+    match vrpc
+        .lock()
+        .await
+        .range_non_inclusion_as_of(nullifier, &anchor, &end)
+    {
+        Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            "a root is not in this ledger's history, the end precedes the anchor, or an older \
+             hop is pruned beyond retention (try an archive)",
         )
             .into_response(),
     }
@@ -144,7 +188,7 @@ where
     S: SigilStore + Send + 'static,
 {
     let nullifier = match parse_nullifier(&nullifier) {
-        Ok(nullifier) => nullifier,
+        Ok(nullifier) => Nullifier(nullifier),
         Err(response) => return response,
     };
     match vrpc.lock().await.inclusion(nullifier) {
@@ -157,18 +201,23 @@ where
     }
 }
 
-async fn consistency<S>(
+async fn consistency_roots<S>(
     State(vrpc): State<Arc<Mutex<VrpcService<S>>>>,
-    Path((from, to)): Path<(u64, u64)>,
+    Path((from, to)): Path<(String, String)>,
 ) -> impl IntoResponse
 where
     S: SigilStore + Send + 'static,
 {
-    match vrpc.lock().await.root_consistency(from, to) {
+    let (from, to) = match (parse_nullifier(&from), parse_nullifier(&to)) {
+        (Ok(from), Ok(to)) => (StateRoot(from), StateRoot(to)),
+        (Err(response), _) | (_, Err(response)) => return response,
+    };
+    match vrpc.lock().await.root_consistency_between(&from, &to) {
         Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
         None => (
             StatusCode::NOT_FOUND,
-            "consistency range is empty or pruned beyond retention (try an archive)",
+            "one of the roots is not in this ledger's history, or the second precedes the first \
+             (try an archive)",
         )
             .into_response(),
     }

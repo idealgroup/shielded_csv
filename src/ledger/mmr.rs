@@ -249,6 +249,61 @@ impl Accumulator for MmrAccumulator {
     }
 }
 
+impl MmrAccumulator {
+    /// The root this MMR had right after exactly `leaf_count` leaves had been
+    /// appended — a historical view over the same (unpruned, append-only)
+    /// node store [`consistency_proof_between`](Self::consistency_proof_between)
+    /// already relies on, not a separate computation: a smaller MMR size
+    /// simply ignores the store's later nodes. [`ZERO_DIGEST`] for
+    /// `leaf_count == 0`; `None` if `leaf_count` is beyond what has actually
+    /// been appended.
+    pub fn root_at_leaf_count(&self, leaf_count: u64) -> Option<Digest> {
+        if leaf_count > self.leaf_count() {
+            return None;
+        }
+        if leaf_count == 0 {
+            return Some(ZERO_DIGEST);
+        }
+        let size = leaf_index_to_mmr_size(leaf_count - 1);
+        let view: MMR<Digest, KeccakMerge, &NodeStore> = MMR::new(size, &self.store);
+        Some(view.get_root().expect("non-empty MMR"))
+    }
+
+    /// Inclusion of leaf `leaf_index` as the **newest** leaf of this MMR: a
+    /// path generated against the MMR as it stood right after that leaf was
+    /// appended, so it verifies under
+    /// [`root_at_leaf_count`](Self::root_at_leaf_count)`(leaf_index + 1)` by
+    /// [`Self::verify_tip_inclusion`]. `None` if there is no such leaf.
+    pub fn tip_inclusion_proof(&self, leaf_index: u64) -> Option<MmrInclusionProof> {
+        self.inclusion_proof_as_of(leaf_index, leaf_index + 1)
+    }
+
+    /// Inclusion of leaf `leaf_index` in this MMR as it stood after
+    /// `leaf_count` leaves — a path that verifies under
+    /// [`root_at_leaf_count`](Self::root_at_leaf_count)`(leaf_count)` rather
+    /// than the current root, so a proof can be served against a historical
+    /// root a client already holds. `None` unless
+    /// `leaf_index < leaf_count <= self.leaf_count()`.
+    pub fn inclusion_proof_as_of(
+        &self,
+        leaf_index: u64,
+        leaf_count: u64,
+    ) -> Option<MmrInclusionProof> {
+        if leaf_index >= leaf_count || leaf_count > self.leaf_count() {
+            return None;
+        }
+        let pos = leaf_index_to_pos(leaf_index);
+        let size = leaf_index_to_mmr_size(leaf_count - 1);
+        let view: MMR<Digest, KeccakMerge, &NodeStore> = MMR::new(size, &self.store);
+        let proof = view.gen_proof(vec![pos]).expect("valid position");
+        Some(MmrInclusionProof {
+            pos,
+            mmr_size: proof.mmr_size(),
+            items: proof.proof_items().to_vec(),
+        })
+    }
+}
+
 impl InclusionAccumulator for MmrAccumulator {
     type InclusionProof = MmrInclusionProof;
 
@@ -287,6 +342,20 @@ pub struct MmrConsistencyProof {
     /// The leaf *node values* appended since `prev_leaves` (as stored in the
     /// MMR, i.e. `hash_bytes(item)`), oldest first.
     incremental: Vec<Digest>,
+}
+
+impl MmrConsistencyProof {
+    /// The proof that a root extends itself: no leaves appended. Verifies
+    /// under [`MmrAccumulator::verify_consistency`] exactly when the two
+    /// roots are equal, so a caller with nothing to chain passes this rather
+    /// than no proof at all.
+    pub fn identity() -> Self {
+        Self {
+            mmr_size: 0,
+            items: Vec::new(),
+            incremental: Vec::new(),
+        }
+    }
 }
 
 impl MmrAccumulator {
