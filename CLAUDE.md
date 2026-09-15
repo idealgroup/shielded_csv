@@ -22,11 +22,16 @@ A Cargo workspace, `crates/*`:
   the vRPC/archive proof services and their `*Response` types. No async, no
   network; builds for `wasm32-unknown-unknown`. Test fixtures in
   `glass_core::testing` behind the `testing` feature.
-- `glass-wallet` — `Wallet` plus the HTTP clients (publisher, vRPC, archive).
-  Builds for wasm32 too; this is what the web and iOS wallets consume.
+- `glass-wallet` — `Wallet`, the HTTP clients (publisher, vRPC, archive), and
+  `WalletService`: the payment flows over a platform-supplied `Transport` and
+  `Storage`, returning values rather than printing. Builds for wasm32 too;
+  this is what the CLI, web and iOS wallets drive.
 - `glass-node` — DA layer, publisher, the axum servers, config, `glass node`.
 - `glass-cli` — the `glass` binary (`glass wallet` lives here) and the e2e
   tests.
+- `glass-wallet-wasm` — wasm-bindgen bindings (`GlassWallet`) over
+  `WalletService` for the browser; `scripts/build-wasm.sh` builds the
+  package the web app loads. Empty on native targets.
 
 The ledger sits in core rather than node because the relation checkers'
 tests need a real ledger to produce proofs against, and a dev-dependency
@@ -359,9 +364,11 @@ HTTP 503): the publisher is most likely behind the vRPC that signed it, so the
 sigil stays pending and `finalise` says to resend later. No other path
 re-signs a state, at any rotation index.
 
-The keyfile stores the committed `AccountState` whole, plus the wallet-only
-material around it (seed, rotation index, state blind, ID accumulator,
-issued-address counter). Nothing secret is *only* in the file —
+The keyfile (format-versioned; `Wallet::from_keyfile` refuses another
+version) stores the committed `AccountState` whole, plus the wallet-only
+material around it (seed, the BIP39 entropy it derives from, rotation index,
+state blind, ID accumulator, issued-address counter, the pending sigil, the
+transfer history). Nothing secret is *only* in the file —
 keys, nonce and blinds all re-derive from `(seed, accumulator, index)`, and
 `Wallet::build` re-derives them on load so a keyfile cannot carry key material
 that disagrees with its seed, and refuses one whose pending sigil is not

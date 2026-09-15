@@ -67,6 +67,7 @@ where
         .route("/status", get(status::<D, S>))
         .route("/tx", post(submit_tx::<D, S>))
         .with_state(AppState { publisher })
+        .layer(crate::rpc::cors())
 }
 
 /// Bind `addr` and serve the publisher API until the process exits.

@@ -2,6 +2,7 @@
 //! `glass_node::publisher::server`).
 
 use crate::rpc::HttpClient;
+use crate::transport::{SharedTransport, TransportError};
 use glass_core::transaction::Transaction;
 
 /// A thin HTTP client for a publisher endpoint. Wraps the shared
@@ -13,7 +14,7 @@ pub struct PublisherClient {
 }
 
 /// Status reported by a publisher's `/status` endpoint.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PublisherStatus {
     /// Transactions accepted but not yet published to the DA layer.
     pub pending: usize,
@@ -25,9 +26,11 @@ pub struct PublisherStatus {
 #[derive(Debug)]
 pub enum ClientError {
     /// The HTTP request failed to send or the response could not be read.
-    Http(reqwest::Error),
+    Http(TransportError),
     /// The publisher rejected the transaction (with its status and message).
     Rejected { status: u16, message: String },
+    /// The response body was not the expected JSON.
+    Malformed,
 }
 
 impl ClientError {
@@ -62,14 +65,15 @@ impl std::fmt::Display for ClientError {
             ClientError::Rejected { message, .. } => {
                 write!(f, "publisher rejected transaction: {message}")
             }
+            ClientError::Malformed => write!(f, "publisher returned a malformed response"),
         }
     }
 }
 
 impl std::error::Error for ClientError {}
 
-impl From<reqwest::Error> for ClientError {
-    fn from(e: reqwest::Error) -> Self {
+impl From<TransportError> for ClientError {
+    fn from(e: TransportError) -> Self {
         ClientError::Http(e)
     }
 }
@@ -82,38 +86,43 @@ impl PublisherClient {
         }
     }
 
+    /// A client targeting `base_url` over `transport`.
+    pub fn with_transport(base_url: impl Into<String>, transport: SharedTransport) -> Self {
+        Self {
+            http: HttpClient::with_transport(base_url, transport),
+        }
+    }
+
     /// Submit a transaction to the publisher's `POST /tx` endpoint.
     pub async fn submit(&self, tx: &Transaction) -> Result<(), ClientError> {
         let res = self
             .http
-            .client()
-            .post(self.http.url("tx"))
-            .header("content-type", "application/octet-stream")
-            .body(tx.to_bytes())
-            .send()
+            .transport()
+            .post(
+                &self.http.url("tx"),
+                "application/octet-stream",
+                tx.to_bytes(),
+            )
             .await?;
-        if res.status().is_success() {
+        if res.is_success() {
             Ok(())
         } else {
-            let status = res.status().as_u16();
             Err(ClientError::Rejected {
-                status,
-                message: res.text().await.unwrap_or_default(),
+                status: res.status,
+                message: String::from_utf8_lossy(&res.body).into_owned(),
             })
         }
     }
 
     /// Fetch the publisher's current status (`GET /status`).
     pub async fn status(&self) -> Result<PublisherStatus, ClientError> {
-        let status = self
-            .http
-            .client()
-            .get(self.http.url("status"))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        Ok(status)
+        let res = self.http.transport().get(&self.http.url("status")).await?;
+        if !res.is_success() {
+            return Err(ClientError::Rejected {
+                status: res.status,
+                message: String::from_utf8_lossy(&res.body).into_owned(),
+            });
+        }
+        serde_json::from_slice(&res.body).map_err(|_| ClientError::Malformed)
     }
 }

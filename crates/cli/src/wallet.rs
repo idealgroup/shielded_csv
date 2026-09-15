@@ -24,6 +24,8 @@
 //!    against --vrpc's signed root and the coin's time placed in this
 //!    wallet's history before it is credited)
 //! wallet balance
+//! wallet history                                # every payment sent and coin received
+//! wallet mnemonic                               # the 12 backup words
 //! wallet status                                 # query the publisher
 //! ```
 //!
@@ -46,7 +48,7 @@ use glass_core::vrpc::{InclusionResponse, RootConsistencyResponse};
 use glass_node::config::Config;
 use glass_wallet::archive::ArchiveClient;
 use glass_wallet::vrpc::VrpcClient;
-use glass_wallet::{CoinCode, CoinProof, PublisherClient, Wallet};
+use glass_wallet::{CoinCode, CoinProof, Direction, PublisherClient, Wallet};
 
 #[derive(Args, Debug)]
 pub struct WalletArgs {
@@ -168,8 +170,8 @@ enum Commands {
     /// passes straight to `receive`.
     CoinProof {
         /// The coin code printed by `send` — either the string itself or the
-        /// path to a file holding it.
-        coin: String,
+        /// path to a file holding it. Defaults to the last payment sent.
+        coin: Option<String>,
     },
     /// Ratchet the account on its last publication: fetch the verified
     /// inclusion proof for its nullifier (vRPC window, falling back to the
@@ -177,6 +179,10 @@ enum Commands {
     /// extends the wallet's ledger state, and finalise — the account anchors
     /// there and the coins it sent take that root as their time.
     Ratchet,
+    /// List every payment sent and coin received.
+    History,
+    /// Print the 12 backup words the wallet's keys derive from.
+    Mnemonic,
     /// Query the publisher's status.
     Status,
 }
@@ -230,7 +236,7 @@ pub fn run(args: WalletArgs) -> anyhow::Result<()> {
             vrpc.as_deref(),
             archive.as_deref(),
             &keyfile,
-            &coin,
+            coin.as_deref(),
         )),
         Commands::Ratchet => tokio_block_on(ratchet(
             vrpc.as_deref(),
@@ -238,6 +244,8 @@ pub fn run(args: WalletArgs) -> anyhow::Result<()> {
             archive.as_deref(),
             &keyfile,
         )),
+        Commands::History => history(&keyfile),
+        Commands::Mnemonic => mnemonic(&keyfile),
         Commands::Status => tokio_block_on(status(&publisher)),
     }
 }
@@ -294,6 +302,9 @@ async fn init(vrpc: Option<&str>, validator: Option<&str>, keyfile: &Path) -> an
     println!("wallet created at {}", keyfile.display());
     println!("  address:  {}", hex::encode(wallet.address().to_bytes()));
     println!("  identity: {}", hex::encode(wallet.identity()));
+    if let Some(mnemonic) = wallet.mnemonic() {
+        println!("  mnemonic: {mnemonic}");
+    }
     match bound {
         // A real root, but the ledger's first: bound with no history behind it.
         Some(root) if root == StateRoot::genesis() => println!(
@@ -339,6 +350,44 @@ fn balance(keyfile: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn history(keyfile: &Path) -> anyhow::Result<()> {
+    let wallet = load_wallet(keyfile)?;
+    if wallet.history().is_empty() {
+        println!("no transfers yet");
+    }
+    for t in wallet.history() {
+        let when = t.timestamp.map_or("-".to_string(), |ts| ts.to_string());
+        let (dir, sign) = match t.direction {
+            Direction::Sent => ("sent", "-"),
+            Direction::Received => ("received", "+"),
+        };
+        println!(
+            "{:>3}  {when:>10}  {dir:<8} {sign}{:<8} {:<9} {}",
+            t.id,
+            t.amount.0,
+            format!("{:?}", t.status).to_lowercase(),
+            hex::encode(t.counterparty.to_bytes()),
+        );
+    }
+    Ok(())
+}
+
+fn mnemonic(keyfile: &Path) -> anyhow::Result<()> {
+    match load_wallet(keyfile)?.mnemonic() {
+        Some(mnemonic) => println!("{mnemonic}"),
+        None => anyhow::bail!("this wallet was built from a raw seed and has no mnemonic"),
+    }
+    Ok(())
+}
+
+/// Unix seconds now, for the history's timestamps.
+fn unix_now() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
 fn mint(keyfile: &Path, amount: u64) -> anyhow::Result<()> {
     let mut wallet = load_wallet(keyfile)?;
     wallet
@@ -361,6 +410,7 @@ fn send(keyfile: &Path, to: &str, amount: u64) -> anyhow::Result<()> {
     let coin = wallet
         .send(recipient, Value(amount))
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    wallet.stamp_last_transfer(unix_now());
     write_keyfile(keyfile, &wallet.to_keyfile())?;
 
     println!("payment sent");
@@ -542,11 +592,19 @@ async fn coin_proof(
     vrpc: Option<&str>,
     archive: Option<&str>,
     keyfile: &Path,
-    coin: &str,
+    coin: Option<&str>,
 ) -> anyhow::Result<()> {
     let wallet = load_wallet(keyfile)?;
-    let coin = read_handoff(coin)?;
-    let code: CoinCode = coin.parse().context("the coin code")?;
+    let code: CoinCode = match coin {
+        Some(coin) => read_handoff(coin)?.parse().context("the coin code")?,
+        None => wallet
+            .history()
+            .iter()
+            .rev()
+            .find(|t| t.direction == Direction::Sent)
+            .context("no payment sent yet")?
+            .coin_code(),
+    };
     let chain = match wallet.coin_chain(&code).map_err(|e| {
         anyhow::anyhow!("{e}: a coin proof needs the payment on the ledger — see `ratchet`")
     })? {
@@ -650,6 +708,7 @@ async fn receive(
     wallet
         .receive_proof(&proof, &tie)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    wallet.stamp_last_transfer(unix_now());
     write_keyfile(keyfile, &wallet.to_keyfile())?;
     println!("received {amount}; balance is now {}", wallet.balance().0);
     Ok(())

@@ -4,29 +4,20 @@
 //! Both services expose the same shape — bincode-encoded, self-verifying proof
 //! responses over `GET`, with `404` meaning "not held" — so their clients
 //! ([`VrpcClient`](crate::vrpc::VrpcClient),
-//! [`ArchiveClient`](glass_core::archive::ArchiveClient)) are thin wrappers
+//! [`ArchiveClient`](crate::archive::ArchiveClient)) are thin wrappers
 //! over one [`HttpClient`]: it owns the reqwest client, timeouts, and the
 //! decode/`404`→`None` logic, and each wrapper just names its endpoints.
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Duration;
-
 use serde::de::DeserializeOwned;
 
+use crate::transport::{ReqwestTransport, SharedTransport, TransportError};
 use glass_core::ledger::SignedRoot;
-
-/// Overall deadline for a request.
-#[cfg(not(target_arch = "wasm32"))]
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// Deadline for establishing the TCP/TLS connection.
-#[cfg(not(target_arch = "wasm32"))]
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Errors talking to a proof RPC (vRPC or archive).
 #[derive(Debug)]
 pub enum ClientError {
     /// The HTTP request failed to send or the response could not be read.
-    Http(reqwest::Error),
+    Http(TransportError),
     /// The RPC returned a non-success status.
     Status(u16),
     /// The response body was not a decodable RPC response.
@@ -45,43 +36,45 @@ impl std::fmt::Display for ClientError {
 
 impl std::error::Error for ClientError {}
 
-impl From<reqwest::Error> for ClientError {
-    fn from(e: reqwest::Error) -> Self {
+impl From<TransportError> for ClientError {
+    fn from(e: TransportError) -> Self {
         ClientError::Http(e)
     }
 }
 
-/// A thin HTTP client for a proof RPC endpoint: the reqwest client, its
-/// timeouts, and the shared decode logic.
-#[derive(Debug, Clone)]
+/// A thin HTTP client for a proof RPC endpoint: the transport, the base URL,
+/// and the shared decode logic.
+#[derive(Clone)]
 pub struct HttpClient {
     base_url: String,
-    http: reqwest::Client,
+    transport: SharedTransport,
+}
+
+impl std::fmt::Debug for HttpClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpClient")
+            .field("base_url", &self.base_url)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpClient {
-    /// A client targeting `base_url`, e.g. `http://127.0.0.1:8090`.
+    /// A client targeting `base_url`, e.g. `http://127.0.0.1:8090`, over the
+    /// default [`ReqwestTransport`].
     pub fn new(base_url: impl Into<String>) -> Self {
-        let builder = reqwest::Client::builder();
-        // Timeouts are a native reqwest feature; on wasm the browser's fetch
-        // governs them.
-        #[cfg(not(target_arch = "wasm32"))]
-        let builder = builder
-            .timeout(REQUEST_TIMEOUT)
-            .connect_timeout(CONNECT_TIMEOUT);
-        let http = builder
-            .build()
-            .expect("reqwest client builds with valid timeouts");
+        Self::with_transport(base_url, ReqwestTransport::shared())
+    }
+
+    /// A client targeting `base_url` over `transport`.
+    pub fn with_transport(base_url: impl Into<String>, transport: SharedTransport) -> Self {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
-            http,
+            transport,
         }
     }
 
-    /// The underlying reqwest client, for callers whose request shape is beyond
-    /// the GET helpers (e.g. the publisher's `POST /tx`).
-    pub fn client(&self) -> &reqwest::Client {
-        &self.http
+    pub fn transport(&self) -> &SharedTransport {
+        &self.transport
     }
 
     /// The absolute URL for `path` under this client's base.
@@ -90,11 +83,11 @@ impl HttpClient {
     }
 
     async fn get_bytes(&self, path: &str) -> Result<Vec<u8>, ClientError> {
-        let res = self.http.get(self.url(path)).send().await?;
-        if !res.status().is_success() {
-            return Err(ClientError::Status(res.status().as_u16()));
+        let res = self.transport.get(&self.url(path)).await?;
+        if !res.is_success() {
+            return Err(ClientError::Status(res.status));
         }
-        Ok(res.bytes().await?.to_vec())
+        Ok(res.body)
     }
 
     /// `GET path` and decode a required, self-verifying response (one that never

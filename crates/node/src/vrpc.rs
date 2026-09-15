@@ -76,6 +76,7 @@ where
             get(consistency_roots::<S>),
         )
         .with_state(vrpc)
+        .layer(crate::rpc::cors())
 }
 
 /// Bind `addr` and serve the vRPC API until the process exits.

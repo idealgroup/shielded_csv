@@ -116,6 +116,7 @@
 //! payment by its identifier, which the account's received-coins accumulator
 //! records, so it is credited once whatever time it is handed over with.
 
+use bip39::Mnemonic;
 use rand::{RngExt, rngs::StdRng};
 use secp256k1::{SecretKey, XOnlyPublicKey};
 use serde::{Deserialize, Serialize};
@@ -132,6 +133,7 @@ use glass_core::state::account::schnorr_sig::random_nonce;
 use glass_core::transaction::{Transaction, TxProof};
 use glass_core::vrpc::{InclusionResponse, RangeNonInclusionResponse};
 
+pub use crate::history::{Direction, Status, Transfer};
 pub use crate::publisher::PublisherClient;
 
 /// A client wallet: a BIP32 seed plus a real [`AccountState`].
@@ -170,8 +172,16 @@ pub struct Wallet {
     /// a second one under the same nonce, and so the ratchet can match the
     /// publication against it.
     pending: Option<Sigil>,
+    /// The BIP39 entropy the seed was derived from, for backup; `None` for a
+    /// wallet built from a raw seed.
+    entropy: Option<[u8; 16]>,
+    history: Vec<Transfer>,
     state: AccountState,
 }
+
+/// The keyfile format [`Persisted`] is written in. [`Wallet::from_keyfile`]
+/// refuses any other.
+const KEYFILE_FORMAT: u32 = 2;
 
 /// The persisted form of a wallet: the committed [`AccountState`] plus the
 /// wallet-only material around it. Also the constructor argument for
@@ -185,6 +195,8 @@ pub struct Wallet {
 /// the state grows its finalisation half.
 #[derive(Serialize, Deserialize)]
 struct Persisted {
+    /// Always [`KEYFILE_FORMAT`].
+    format: u32,
     seed: [u8; 32],
     index: u32,
     /// The state-commitment blind (address blinds derive from the seed).
@@ -204,8 +216,9 @@ struct Persisted {
     /// no derivation reproduces.
     genesis_nonce: Option<SecretKey>,
     /// The finalisation awaiting its ratchet (see [`Wallet`]).
-    #[serde(default)]
     pending: Option<Sigil>,
+    entropy: Option<[u8; 16]>,
+    history: Vec<Transfer>,
 }
 
 impl Wallet {
@@ -219,6 +232,26 @@ impl Wallet {
     /// already known.
     pub fn generate(rng: &mut StdRng) -> Self {
         Self::generate_at(rng, StateRoot::genesis())
+    }
+
+    /// The BIP39 mnemonic (12 words) the seed derives from — the backup
+    /// half beside the account proof. `None` for a wallet built from a raw
+    /// seed.
+    pub fn mnemonic(&self) -> Option<Mnemonic> {
+        self.entropy
+            .map(|entropy| Mnemonic::from_entropy(&entropy).expect("16 bytes of entropy"))
+    }
+
+    /// The account `mnemonic` derives at `root`: the seed is the first 32
+    /// bytes of the BIP39 seed (empty passphrase). Only the keys are
+    /// deterministic; the state is a fresh genesis, so this restores an
+    /// account that never spent or received.
+    pub fn from_mnemonic(rng: &mut StdRng, mnemonic: &Mnemonic, root: StateRoot) -> Self {
+        let mut entropy = [0u8; 16];
+        let (bytes, len) = mnemonic.to_entropy_array();
+        assert_eq!(len, 16, "a 12-word mnemonic");
+        entropy.copy_from_slice(&bytes[..16]);
+        Self::generate_with(rng, entropy, root)
     }
 
     /// A **warm** wallet: as [`Self::generate`], but with its ID bound to
@@ -240,12 +273,23 @@ impl Wallet {
     /// Nothing here needs connectivity — the caller resolves where `root`
     /// came from.
     pub fn generate_at(rng: &mut StdRng, root: StateRoot) -> Self {
+        let entropy: [u8; 16] = rng.random();
+        Self::generate_with(rng, entropy, root)
+    }
+
+    /// [`Self::generate_at`] with the seed derived from `entropy` — the 12
+    /// words' worth [`Self::mnemonic`] shows for backup — as the first 32
+    /// bytes of the BIP39 seed (empty passphrase).
+    fn generate_with(rng: &mut StdRng, entropy: [u8; 16], root: StateRoot) -> Self {
         let (id_accumulator, ledger_state) = (root.digest(), root);
-        let seed: [u8; 32] = rng.random();
+        let mnemonic = Mnemonic::from_entropy(&entropy).expect("16 bytes of entropy");
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&mnemonic.to_seed("")[..32]);
         // Drawn once, here: the genesis state carries the nonce its first
         // sigil will sign with from the moment the account exists.
         let genesis_nonce = random_nonce(rng);
         Self::build(Persisted {
+            format: KEYFILE_FORMAT,
             seed,
             index: 0,
             state_blind: rng.random(),
@@ -265,6 +309,8 @@ impl Wallet {
             addresses_issued: 1,
             genesis_nonce: Some(genesis_nonce),
             pending: None,
+            entropy: Some(entropy),
+            history: Vec::new(),
         })
         .expect("a freshly generated wallet is consistent")
     }
@@ -293,6 +339,8 @@ impl Wallet {
             addresses_issued: p.addresses_issued.max(1),
             genesis_nonce: p.genesis_nonce,
             pending: p.pending,
+            entropy: p.entropy,
+            history: p.history,
             state: p.state,
         };
         // The identity and every key in the state are functions of the seed,
@@ -507,7 +555,60 @@ impl Wallet {
             .ok_or(WalletError::Balance(BalanceError::WrongRecipient))?;
         self.state
             .receive(coin, &blind)
-            .map_err(WalletError::Balance)
+            .map_err(WalletError::Balance)?;
+        self.record(Transfer {
+            id: self.history.len() as u64,
+            direction: Direction::Received,
+            amount: coin.amount,
+            counterparty: coin.recipient,
+            coin: coin.identifier,
+            nullifier: None,
+            status: Status::Confirmed,
+            timestamp: None,
+        });
+        Ok(())
+    }
+
+    /// The transfer history, oldest first.
+    pub fn history(&self) -> &[Transfer] {
+        &self.history
+    }
+
+    /// Sent payments the account has not ratcheted on yet.
+    pub fn unconfirmed_payments(&self) -> impl Iterator<Item = &Transfer> {
+        self.history
+            .iter()
+            .filter(|t| t.direction == Direction::Sent && t.status != Status::Confirmed)
+    }
+
+    /// The most recent transfer.
+    pub fn last_transfer(&self) -> Option<&Transfer> {
+        self.history.last()
+    }
+
+    /// Stamp the most recent transfer with the platform's clock.
+    pub fn stamp_last_transfer(&mut self, timestamp: Option<u64>) {
+        if let Some(last) = self.history.last_mut() {
+            last.timestamp = timestamp;
+        }
+    }
+
+    /// Record that the publisher holds the sigil `nullifier` exposes: every
+    /// payment it finalises is published.
+    pub fn mark_published(&mut self, nullifier: &Nullifier) {
+        self.set_status(nullifier, Status::Published);
+    }
+
+    fn set_status(&mut self, nullifier: &Nullifier, status: Status) {
+        for t in &mut self.history {
+            if t.direction == Direction::Sent && t.nullifier == Some(*nullifier) {
+                t.status = status;
+            }
+        }
+    }
+
+    fn record(&mut self, transfer: Transfer) {
+        self.history.push(transfer);
     }
 
     /// Credit the coin a [`CoinProof`] proves, as the incoming-coin relation
@@ -614,6 +715,9 @@ impl Wallet {
             self.genesis_nonce = Some(nonce);
             self.state.nullifier_nonce = Some(nonce);
         }
+        // The dead sigil finalised nothing: its payments await the next one,
+        // which the same key signs.
+        self.set_status(&sigil.nullifier(), Status::Pending);
         Ok(())
     }
 
@@ -636,9 +740,22 @@ impl Wallet {
         if self.ratchet_pending() {
             return Err(WalletError::PublicationPending);
         }
-        self.state
+        let coin = self
+            .state
             .send(recipient, amount)
-            .map_err(WalletError::Balance)
+            .map_err(WalletError::Balance)?;
+        self.record(Transfer {
+            id: self.history.len() as u64,
+            direction: Direction::Sent,
+            amount,
+            counterparty: recipient,
+            coin: coin.identifier,
+            // The key that will finalise it: stable until the ratchet.
+            nullifier: Some(self.next_nullifier()),
+            status: Status::Pending,
+            timestamp: None,
+        });
+        Ok(coin)
     }
 
     /// Finalise the current state: sign the sigil that publishes it — every
@@ -768,6 +885,7 @@ impl Wallet {
         self.state
             .finalised_sent_coins
             .extend(finalised.iter().copied());
+        self.set_status(&nullifier, Status::Confirmed);
         Ok(finalised)
     }
 
@@ -924,6 +1042,7 @@ impl Wallet {
     /// Serialise for keyfile storage.
     pub fn to_keyfile(&self) -> Vec<u8> {
         let persisted = Persisted {
+            format: KEYFILE_FORMAT,
             seed: self.seed,
             index: self.index,
             state_blind: self.state_blind,
@@ -933,6 +1052,8 @@ impl Wallet {
             addresses_issued: self.addresses_issued,
             genesis_nonce: self.genesis_nonce,
             pending: self.pending,
+            entropy: self.entropy,
+            history: self.history.clone(),
         };
         bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
             .expect("wallet serialises")
@@ -940,7 +1061,8 @@ impl Wallet {
 
     /// Parse a wallet from its keyfile bytes.
     pub fn from_keyfile(bytes: &[u8]) -> Result<Self, WalletError> {
-        glass_core::wire::decode_exact(bytes)
+        glass_core::wire::decode_exact::<Persisted>(bytes)
+            .filter(|p| p.format == KEYFILE_FORMAT)
             .ok_or(WalletError::BadKeyfile)
             .and_then(Self::build)
     }
@@ -1183,6 +1305,7 @@ mod tests {
     fn build_at(seed: [u8; 32], state_blind: u128, accumulator: Digest) -> Wallet {
         let nonce = random_nonce(&mut rand::make_rng());
         Wallet::build(Persisted {
+            format: KEYFILE_FORMAT,
             seed,
             index: 0,
             state_blind,
@@ -1202,8 +1325,77 @@ mod tests {
             addresses_issued: 1,
             genesis_nonce: Some(nonce),
             pending: None,
+            entropy: None,
+            history: Vec::new(),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn keyfile_round_trips_with_history_and_mnemonic() {
+        let mut rng: StdRng = rand::make_rng();
+        let mut w = Wallet::generate(&mut rng);
+        let words = w.mnemonic().expect("generated from a mnemonic");
+        assert_eq!(words.word_count(), 12);
+        w.mint(Value(5)).unwrap();
+        let to = Wallet::generate(&mut rng).address();
+        let coin = w.send(to, Value(2)).unwrap();
+        w.stamp_last_transfer(Some(1_700_000_000));
+        let sent = w.history()[0].clone();
+        assert_eq!(sent.direction, Direction::Sent);
+        assert_eq!(sent.status, Status::Pending);
+        assert_eq!(sent.nullifier, Some(w.next_nullifier()));
+        assert_eq!(sent.coin_code(), CoinCode::new(&coin));
+        assert_eq!(sent.timestamp, Some(1_700_000_000));
+        // A second payment before the finalisation shares its sigil.
+        w.send(to, Value(1)).unwrap();
+        assert_eq!(w.history()[1].nullifier, sent.nullifier);
+        let tx = w.finalise().unwrap();
+        assert_eq!(Some(tx.sigil.nullifier()), sent.nullifier);
+        w.mark_published(&tx.sigil.nullifier());
+        assert!(w.history().iter().all(|t| t.status == Status::Published));
+        assert_eq!(w.unconfirmed_payments().count(), 2);
+
+        let back = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
+        assert_eq!(back, w);
+        assert_eq!(back.mnemonic(), Some(words.clone()));
+
+        // The same words at the same root re-derive the same keys.
+        let again = Wallet::from_mnemonic(&mut rng, &words, StateRoot::genesis());
+        assert_eq!(again.identity(), w.identity());
+        assert_eq!(again.address(), w.address());
+    }
+
+    #[test]
+    fn the_ratchet_confirms_every_payment_the_sigil_finalised() {
+        let mut archive = test_archive();
+        let mut w = wallet(1);
+        w.mint(Value(5)).unwrap();
+        let to = wallet(2).address();
+        w.send(to, Value(2)).unwrap();
+        w.send(to, Value(1)).unwrap();
+        let tx = w.finalise().unwrap();
+        land(&mut w, &mut archive, 0, &tx);
+        assert!(w.history().iter().all(|t| t.status == Status::Confirmed));
+        assert_eq!(w.unconfirmed_payments().count(), 0);
+        // A received coin is recorded confirmed, with no nullifier.
+        let mut r = wallet(2);
+        let coin = w.send(r.address(), Value(1)).unwrap();
+        r.receive(&timed(coin)).unwrap();
+        let got = r.last_transfer().unwrap();
+        assert_eq!(got.direction, Direction::Received);
+        assert_eq!(got.status, Status::Confirmed);
+        assert_eq!(got.nullifier, None);
+        assert_eq!(got.amount, Value(1));
+    }
+
+    #[test]
+    fn an_old_format_keyfile_is_refused() {
+        let w = wallet(1);
+        let mut bytes = w.to_keyfile();
+        // The format is the leading field.
+        bytes[0] ^= 1;
+        assert_eq!(Wallet::from_keyfile(&bytes), Err(WalletError::BadKeyfile));
     }
 
     #[test]

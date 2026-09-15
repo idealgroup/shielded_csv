@@ -4,6 +4,7 @@
 
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use tower_http::cors::CorsLayer;
 
 /// Bincode content-type for the binary proof/root endpoints.
 pub const OCTET_STREAM: (header::HeaderName, &str) =
@@ -25,4 +26,10 @@ pub fn parse_nullifier(s: &str) -> Result<[u8; 32], Response> {
             )
                 .into_response()
         })
+}
+
+/// Browser wallets call the services directly from another origin, so every
+/// router allows cross-origin `GET`/`POST` with any headers.
+pub fn cors() -> CorsLayer {
+    CorsLayer::permissive()
 }

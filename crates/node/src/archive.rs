@@ -67,6 +67,7 @@ pub fn router<A: ArchiveApi + Send + 'static>(archive: Arc<Mutex<A>>) -> Router 
             get(consistency_roots::<A>),
         )
         .with_state(archive)
+        .layer(crate::rpc::cors())
 }
 
 /// Bind `addr` and serve the archive API until the process exits.

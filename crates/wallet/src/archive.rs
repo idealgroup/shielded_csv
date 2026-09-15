@@ -6,6 +6,7 @@
 //! validator's public key — see [`InclusionResponse::verify`].
 
 use crate::rpc::{ClientError, HttpClient};
+use crate::transport::SharedTransport;
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::{SignedRoot, StateRoot};
 use glass_core::vrpc::InclusionResponse;
@@ -22,6 +23,13 @@ impl ArchiveClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
             http: HttpClient::new(base_url),
+        }
+    }
+
+    /// A client targeting `base_url` over `transport`.
+    pub fn with_transport(base_url: impl Into<String>, transport: SharedTransport) -> Self {
+        Self {
+            http: HttpClient::with_transport(base_url, transport),
         }
     }
 
