@@ -11,16 +11,13 @@
 //! ([`CoinProof::anchor_consistency`]) — hash-only, checked by
 //! [`CoinProof::verify`].
 //!
-//! [`AccountState`](crate::account::AccountState) keeps
-//! `finalisedOutgoingCoins` as a flat `Vec<Coin>` rather than a
-//! Merkle accumulator, so there is no inclusion path for a proof to carry
-//! and none for [`CoinProof::verify`] to check: containment of the coin is
-//! **assumed**, pending the accumulator that will make it a Merkle opening
-//! against the state the validity proof attests. Until then
-//! [`Wallet::coin_proof`](crate::wallet::Wallet::coin_proof) checks it
-//! prover-side, against the plaintext account a verifier never sees. The
-//! entries are the coins themselves, so that opening will bind the coin's
-//! payee, amount and time, not just its identifier.
+//! The coin is opened in the sender's `finalisedOutgoingCoins`: the validity
+//! proof carries that accumulator's root as a public input
+//! ([`AccountValidityProof::finalised_root`]), and the coin proof carries
+//! the Merkle path from the coin's leaf ([`Coin::leaf`]) to it
+//! ([`CoinProof::opening`]), which [`CoinProof::verify`] checks. The leaf is
+//! the whole coin, so the opening binds its payee, amount and time to the
+//! attested state, not to the sender's word.
 //!
 //! What a receiver *can* check today is the anchors: that the account's is a
 //! root the ledger's validator stands behind
@@ -42,6 +39,7 @@ use crate::{
         StateRoot,
         mmr::{MmrAccumulator, MmrConsistencyProof},
     },
+    merkle::MerkleProof,
     relations::state_transition::AccountValidityProof,
 };
 
@@ -55,6 +53,10 @@ pub struct CoinProof {
     /// time, the root the sender was finalised in when the coin moved into
     /// its `finalisedOutgoingCoins`.
     pub coin: Coin,
+    /// The Merkle path from `coin`'s leaf to `account.finalised_root`: the
+    /// coin's place in the sender's `finalisedOutgoingCoins` as the validity
+    /// proof attests it.
+    pub opening: MerkleProof,
     /// Proves `account.anchor` an append-only extension of `coin.anchor` —
     /// the identity proof when the two are the same root, the coin having
     /// been finalised by the sender's latest ratchet.
@@ -74,20 +76,23 @@ impl CoinProof {
 
     /// The spec's "recursively verify incoming coin proof π_c": the coin is
     /// finalised, the sender's account validity proof holds (the PCD stub),
-    /// and the account's anchor is the coin's or extends it —
-    /// [`MmrAccumulator::verify_consistency`], hash-only, so a relation can
-    /// make it. Everything about the coin itself
-    /// that the validity proof will one day open is assumed for now (see the
-    /// module docs); whether the anchors are real is the receiver's check,
-    /// out of circuit.
+    /// the coin's leaf opens against the finalised-coins root that proof
+    /// carries ([`crate::merkle::verify`]), and the account's anchor is the
+    /// coin's or extends it ([`MmrAccumulator::verify_consistency`]). All
+    /// hash-only, so a relation can make them; whether the anchors are real
+    /// is the receiver's check, out of circuit.
     pub fn verify(&self) -> bool {
         // A coin's time is a finalisation root, and no finalisation can be at
         // the empty root: a sender must be finalised before its coins can be
-        // received. TODO: replace the assumed containment with the opening of
-        // the coin in the sender's `finalisedOutgoingCoins`, once that is an
-        // accumulator — the opening subsumes this check.
+        // received. The opening implies it for an honest tree, but the leaf
+        // is what the sender put there, so the check stays explicit.
         self.coin.is_finalised()
             && self.account.verify()
+            && crate::merkle::verify(
+                &self.account.finalised_root.digest(),
+                &self.coin.leaf(),
+                &self.opening,
+            )
             && MmrAccumulator::verify_consistency(
                 &self.account.anchor.digest(),
                 &self.coin.anchor.digest(),
@@ -101,27 +106,65 @@ mod tests {
     use super::*;
     use crate::claim::sigil::Nullifier;
     use crate::{
+        claim::coin::CoinAccumulatorRoot,
         relations::state_transition::{RelationProof, ratchet::RatchetProof},
         resource::{id::Address, value::Value},
         testing::{bundle, sigil, validator_key},
     };
 
     /// A proof for a coin finalised at `anchor`, by an account still anchored
-    /// there.
+    /// there, the coin being the only one it has finalised.
     fn proof_anchored_at(anchor: StateRoot) -> CoinProof {
+        let coin = Coin {
+            identifier: [4u8; 32],
+            recipient: Address([3u8; 32]),
+            amount: Value(7),
+            anchor,
+        };
         CoinProof {
-            coin: Coin {
-                identifier: [4u8; 32],
-                recipient: Address([3u8; 32]),
-                amount: Value(7),
-                anchor,
-            },
+            coin,
+            opening: crate::merkle::prove(&[coin.leaf()], 0).expect("in range"),
             anchor_consistency: MmrConsistencyProof::identity(),
             account: AccountValidityProof {
                 relation: RelationProof::Ratchet(RatchetProof),
                 anchor,
+                finalised_root: CoinAccumulatorRoot(coin.leaf()),
             },
         }
+    }
+
+    /// The coin has to open, as the leaf it is, at the position the path
+    /// names, against the root the validity proof carries: another root,
+    /// another position, or a coin with any term changed all fail.
+    #[test]
+    fn the_coin_opens_against_the_attested_finalised_root() {
+        let anchor = StateRoot([2u8; 32]);
+        let other = Coin {
+            identifier: [5u8; 32],
+            recipient: Address([3u8; 32]),
+            amount: Value(1),
+            anchor,
+        };
+        let mut proof = proof_anchored_at(anchor);
+        // A two-leaf tree with the coin second.
+        let leaves = [other.leaf(), proof.coin.leaf()];
+        proof.account.finalised_root = CoinAccumulatorRoot(crate::merkle::root(&leaves));
+        assert!(!proof.verify(), "the one-leaf opening is stale");
+        proof.opening = crate::merkle::prove(&leaves, 1).expect("in range");
+        assert!(proof.verify());
+
+        let mut moved = proof.clone();
+        moved.opening.index = 0;
+        assert!(!moved.verify());
+        let mut retimed = proof.clone();
+        retimed.coin.anchor = StateRoot([9u8; 32]);
+        assert!(!retimed.verify());
+        let mut repriced = proof.clone();
+        repriced.coin.amount = Value(70);
+        assert!(!repriced.verify());
+        let mut elsewhere = proof.clone();
+        elsewhere.account.finalised_root = CoinAccumulatorRoot([8u8; 32]);
+        assert!(!elsewhere.verify());
     }
 
     /// The coin a proof hands over is the finalised form — time set — whose
