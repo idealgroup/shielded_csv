@@ -75,12 +75,14 @@ impl Sponge {
     /// lanes (the lane encoding Keccak defines).
     fn permute(&mut self) {
         let mut lanes = [0u64; 25];
-        for (lane, chunk) in lanes.iter_mut().zip(self.state.chunks_exact(8)) {
-            *lane = u64::from_le_bytes(chunk.try_into().unwrap());
+        let (bytes, _) = self.state.as_chunks::<8>();
+        for (lane, chunk) in lanes.iter_mut().zip(bytes) {
+            *lane = u64::from_le_bytes(*chunk);
         }
         keccak::f1600(&mut lanes);
-        for (lane, chunk) in lanes.iter().zip(self.state.chunks_exact_mut(8)) {
-            chunk.copy_from_slice(&lane.to_le_bytes());
+        let (bytes, _) = self.state.as_chunks_mut::<8>();
+        for (lane, chunk) in lanes.iter().zip(bytes) {
+            *chunk = lane.to_le_bytes();
         }
     }
 
