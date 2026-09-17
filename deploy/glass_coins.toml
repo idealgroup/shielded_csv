@@ -1,8 +1,10 @@
 # glass_coins.toml for the public demo node deployed by .github/workflows/deploy.yml.
-# The browser wallet talks to the three services directly, so they bind on all
-# interfaces; the wallet's endpoints live in the app's network.json.
+# The DA layer is Mutinynet; the funded key is not in this file but passed as
+# `--secret` from /etc/glasscoins/node.env (the GLASS_DA_SECRET repository
+# secret). The browser wallet talks to the three services directly, so they
+# bind on all interfaces; the wallet's endpoints live in the app's network.json.
 
-da = "memory"
+da = "mutinynet"
 window = 8
 marker = "5c03"
 validator = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
@@ -11,7 +13,7 @@ validator = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 enable = true
 addr = "0.0.0.0:8080"
 bundle = 4
-interval = 2
+interval = 5
 data_dir = "/var/lib/glasscoins/node/publisher"
 
 [vrpc]

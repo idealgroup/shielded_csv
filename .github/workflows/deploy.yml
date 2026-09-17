@@ -1,8 +1,10 @@
 # Build the glass binary and roll it out to the demo VPS as a systemd service.
 #
 # Repository settings it needs: the DEPLOY_SSH_KEY secret (a private key in
-# root's authorized_keys on the host) and the DEPLOY_HOST / DEPLOY_HOST_KEY
-# variables (the host's address and its ssh-keyscan line).
+# root's authorized_keys on the host), the GLASS_DA_SECRET secret (the funded
+# Mutinynet key the publisher pays its DA transactions with) and the
+# DEPLOY_HOST / DEPLOY_HOST_KEY variables (the host's address and its
+# ssh-keyscan line).
 name: Deploy
 
 on:
@@ -44,10 +46,12 @@ jobs:
 
       - name: Install and restart the service
         run: |
+          printf 'GLASS_DA_SECRET=%s\n' "${{ secrets.GLASS_DA_SECRET }}" |
+            ssh deploy 'install -d /etc/glasscoins && install -m 640 -o root -g glasscoins /dev/stdin /etc/glasscoins/node.env'
           ssh deploy '
             set -e
             install -m 755 /tmp/glasscoins-node/glass /usr/local/bin/glass
-            install -d -o glasscoins -g glasscoins /etc/glasscoins /var/lib/glasscoins/node
+            install -d -o glasscoins -g glasscoins /var/lib/glasscoins/node
             install -m 644 /tmp/glasscoins-node/glass_coins.toml /etc/glasscoins/glass_coins.toml
             install -m 644 /tmp/glasscoins-node/glasscoins-node.service /etc/systemd/system/glasscoins-node.service
             rm -rf /tmp/glasscoins-node
