@@ -39,20 +39,22 @@ jobs:
             IdentitiesOnly yes
           CFG
 
-      - name: Copy binary, config and unit
+      - name: Copy binary, config, unit and DA key
         run: |
+          printf 'GLASS_DA_SECRET=%s\n' "${{ secrets.GLASS_DA_SECRET }}" > node.env
           ssh deploy 'mkdir -p /tmp/glasscoins-node'
-          scp target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service deploy:/tmp/glasscoins-node/
+          scp target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service node.env deploy:/tmp/glasscoins-node/
+          rm node.env
 
       - name: Install and restart the service
         run: |
-          printf 'GLASS_DA_SECRET=%s\n' "${{ secrets.GLASS_DA_SECRET }}" |
-            ssh deploy 'install -d /etc/glasscoins && install -m 640 -o root -g glasscoins /dev/stdin /etc/glasscoins/node.env'
           ssh deploy '
             set -e
             install -m 755 /tmp/glasscoins-node/glass /usr/local/bin/glass
             install -d -o glasscoins -g glasscoins /var/lib/glasscoins/node
+            install -d /etc/glasscoins
             install -m 644 /tmp/glasscoins-node/glass_coins.toml /etc/glasscoins/glass_coins.toml
+            install -m 640 -o root -g glasscoins /tmp/glasscoins-node/node.env /etc/glasscoins/node.env
             install -m 644 /tmp/glasscoins-node/glasscoins-node.service /etc/systemd/system/glasscoins-node.service
             rm -rf /tmp/glasscoins-node
             systemctl daemon-reload
