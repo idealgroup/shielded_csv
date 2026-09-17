@@ -1,0 +1,15 @@
+[Unit]
+Description=Glass Coins node (publisher, vRPC, archive)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=glasscoins
+Group=glasscoins
+WorkingDirectory=/var/lib/glasscoins/node
+ExecStart=/usr/local/bin/glass node --config /etc/glasscoins/glass_coins.toml
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
