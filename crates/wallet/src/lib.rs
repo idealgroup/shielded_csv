@@ -1,0 +1,17 @@
+//! The Glass Coins wallet: the account state machine ([`Wallet`]), the
+//! clients it talks to (publisher, vRPC, archive), and [`WalletService`],
+//! which drives the payment flows over a platform-supplied
+//! [`Transport`](transport::Transport) and [`Storage`](storage::Storage).
+
+pub mod archive;
+pub mod history;
+pub mod publisher;
+pub mod rpc;
+pub mod service;
+pub mod storage;
+pub mod transport;
+pub mod vrpc;
+mod wallet;
+
+pub use service::{Network, WalletService};
+pub use wallet::*;

@@ -1,0 +1,122 @@
+//! The HTTP seam between the wallet and its platform: the wallet issues
+//! requests through a [`Transport`], which each frontend supplies —
+//! [`ReqwestTransport`] natively and in the browser, or a mock in tests.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+/// A boxed future; `Send` everywhere but on wasm, where futures never are.
+#[cfg(not(target_arch = "wasm32"))]
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+#[cfg(target_arch = "wasm32")]
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
+/// `Send + Sync` everywhere but on wasm.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MaybeSendSync: Send + Sync {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Send + Sync + ?Sized> MaybeSendSync for T {}
+#[cfg(target_arch = "wasm32")]
+pub trait MaybeSendSync {}
+#[cfg(target_arch = "wasm32")]
+impl<T: ?Sized> MaybeSendSync for T {}
+
+/// A request that could not be completed (no response at all).
+pub type TransportError = Box<dyn std::error::Error + Send + Sync>;
+
+/// An HTTP response: status and raw body.
+#[derive(Debug, Clone)]
+pub struct Response {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+}
+
+/// HTTP as the wallet uses it: `GET` a URL, `POST` a body to one.
+pub trait Transport: MaybeSendSync {
+    fn get<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Response, TransportError>>;
+
+    fn post<'a>(
+        &'a self,
+        url: &'a str,
+        content_type: &'static str,
+        body: Vec<u8>,
+    ) -> BoxFuture<'a, Result<Response, TransportError>>;
+}
+
+/// A shared transport handle, as the wallet's clients hold it.
+pub type SharedTransport = Arc<dyn Transport>;
+
+/// Overall deadline for a request.
+#[cfg(not(target_arch = "wasm32"))]
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Deadline for establishing the TCP/TLS connection.
+#[cfg(not(target_arch = "wasm32"))]
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// [`Transport`] over [`reqwest`]: native sockets, or the browser's `fetch`
+/// on wasm.
+#[derive(Debug, Clone)]
+pub struct ReqwestTransport {
+    http: reqwest::Client,
+}
+
+impl Default for ReqwestTransport {
+    fn default() -> Self {
+        let builder = reqwest::Client::builder();
+        // Timeouts are a native reqwest feature; on wasm the browser's fetch
+        // governs them.
+        #[cfg(not(target_arch = "wasm32"))]
+        let builder = builder
+            .timeout(REQUEST_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT);
+        Self {
+            http: builder
+                .build()
+                .expect("reqwest client builds with valid timeouts"),
+        }
+    }
+}
+
+impl ReqwestTransport {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn shared() -> SharedTransport {
+        Arc::new(Self::default())
+    }
+
+    async fn complete(builder: reqwest::RequestBuilder) -> Result<Response, TransportError> {
+        let res = builder.send().await?;
+        let status = res.status().as_u16();
+        let body = res.bytes().await?.to_vec();
+        Ok(Response { status, body })
+    }
+}
+
+impl Transport for ReqwestTransport {
+    fn get<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Response, TransportError>> {
+        Box::pin(Self::complete(self.http.get(url)))
+    }
+
+    fn post<'a>(
+        &'a self,
+        url: &'a str,
+        content_type: &'static str,
+        body: Vec<u8>,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        Box::pin(Self::complete(
+            self.http
+                .post(url)
+                .header("content-type", content_type)
+                .body(body),
+        ))
+    }
+}

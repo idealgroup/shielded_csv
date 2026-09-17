@@ -1,0 +1,66 @@
+# Build the glass binary and roll it out to the demo VPS as a systemd service.
+#
+# Repository settings it needs: the DEPLOY_SSH_KEY secret (a private key in
+# root's authorized_keys on the host), the GLASS_DA_SECRET secret (the funded
+# Mutinynet key the publisher pays its DA transactions with) and the
+# DEPLOY_HOST / DEPLOY_HOST_KEY variables (the host's address and its
+# ssh-keyscan line).
+name: Deploy
+
+on:
+  push:
+    branches: [main, wallet-lib]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p glass-cli
+
+      - name: Set up ssh
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          echo "${{ vars.DEPLOY_HOST_KEY }}" >> ~/.ssh/known_hosts
+          cat >> ~/.ssh/config <<CFG
+          Host deploy
+            HostName ${{ vars.DEPLOY_HOST }}
+            User root
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+          CFG
+
+      - name: Copy binary, config, unit and DA key
+        run: |
+          printf 'GLASS_DA_SECRET=%s\n' "${{ secrets.GLASS_DA_SECRET }}" > node.env
+          ssh deploy 'mkdir -p /tmp/glasscoins-node'
+          scp target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service node.env deploy:/tmp/glasscoins-node/
+          rm node.env
+
+      - name: Install and restart the service
+        run: |
+          ssh deploy '
+            set -e
+            install -m 755 /tmp/glasscoins-node/glass /usr/local/bin/glass
+            install -d -o glasscoins -g glasscoins /var/lib/glasscoins/node
+            install -d /etc/glasscoins
+            install -m 644 /tmp/glasscoins-node/glass_coins.toml /etc/glasscoins/glass_coins.toml
+            install -m 640 -o root -g glasscoins /tmp/glasscoins-node/node.env /etc/glasscoins/node.env
+            install -m 644 /tmp/glasscoins-node/glasscoins-node.service /etc/systemd/system/glasscoins-node.service
+            rm -rf /tmp/glasscoins-node
+            systemctl daemon-reload
+            systemctl enable --now glasscoins-node
+            systemctl restart glasscoins-node
+            sleep 3
+            systemctl is-active glasscoins-node
+            curl -fsS http://127.0.0.1:8090/health
+          '

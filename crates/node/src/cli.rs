@@ -1,0 +1,687 @@
+//! The Glass Coins node: one process running any combination of the three
+//! service roles, selected in the config (`enable = true` per section) —
+//! bitcoind-style.
+//!
+//! ```text
+//!                    ┌── publisher API  ([publisher] addr)
+//! DA --scan--> ONE --┼── vRPC API       ([vrpc] addr)
+//!            ledger  └── archive API    ([archive] addr)
+//! ```
+//!
+//! Every enabled role reads and commits to **one shared ledger** of the most
+//! capable shape they require (`build_services` picks it): a publisher and/or
+//! vRPC share a pruned non-inclusion ledger; adding the archive upgrades it to
+//! a full ledger with unbounded retention (the archive needs the history MMR
+//! and every SMT checkpoint). Exactly one committer (the publisher when
+//! enabled, else the vRPC, else the archive) ingests each scanned block, so
+//! there is a single cursor and no cross-service divergence.
+//!
+//! Compared to one process per role this shares the DA scanner (one esplora
+//! poll instead of three), the validator identity, the ledger state, and —
+//! with `da = "memory"` — the in-process DA log itself, so the whole verified
+//! payment loop works offline in a single process.
+
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use clap::Args;
+use secp256k1::SecretKey;
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
+
+use crate::archive::{self as archive_server, SharedArchive};
+use glass_core::archive::Archive;
+
+use crate::config::Config;
+use crate::da::memory::MemoryDa;
+use crate::da::{NullifierDa, NullifierScanner};
+use crate::publisher::server as publisher_server;
+use crate::publisher::{Publisher, PublisherConfig, server::SharedPublisher};
+use crate::vrpc as vrpc_server;
+use glass_core::claim::sigil::PublisherKey;
+use glass_core::ledger::{
+    Archival, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, ValidatorKey, share,
+};
+use glass_core::vrpc::{FullVrpc, Vrpc, VrpcConfig};
+
+#[derive(Args, Debug)]
+pub struct NodeArgs {
+    /// The shared `glass_coins.toml` config file (see the `config` module).
+    /// Services are enabled per section (`enable = true`); CLI flags below
+    /// override the shared top-level settings.
+    #[arg(long)]
+    config: Option<std::path::PathBuf>,
+    /// DA backend: `memory` (offline, default) or `mutinynet`.
+    #[arg(long)]
+    da: Option<String>,
+    /// Consensus uniqueness window `B`, in nullifier-bearing blocks
+    /// [default: 8]. A protocol parameter — identical on every node.
+    #[arg(long)]
+    window: Option<u32>,
+    /// Funded secret key (hex) — required for `--da mutinynet`.
+    #[arg(long)]
+    secret: Option<String>,
+    /// txid marker prefix (hex); empty disables it.
+    #[arg(long)]
+    marker: Option<String>,
+    /// Validator x-only pubkey (hex) the publisher pins uniqueness proofs
+    /// to; unset disables proof enforcement.
+    #[arg(long)]
+    validator: Option<String>,
+    /// The validator's root-signing key (hex) for the vRPC/archive services;
+    /// unset uses the fixed demo key.
+    #[arg(long)]
+    validator_secret: Option<String>,
+}
+
+/// Everything resolved from CLI + config + defaults.
+struct Settings {
+    da: String,
+    /// Consensus window `B`, shared by every service.
+    window: u32,
+    secret: Option<String>,
+    marker: String,
+    publisher: Option<PublisherSettings>,
+    vrpc: Option<VrpcSettings>,
+    archive: Option<ArchiveSettings>,
+    validator_key: ValidatorKey,
+}
+
+struct PublisherSettings {
+    addr: String,
+    bundle: usize,
+    interval: u64,
+    data_dir: Option<std::path::PathBuf>,
+    /// The identity this publisher signs its DA bundles with.
+    key: PublisherKey,
+}
+
+struct VrpcSettings {
+    addr: String,
+    /// Retention `B'`: how far back historical proofs are served.
+    retention: u32,
+    data_dir: Option<std::path::PathBuf>,
+}
+
+struct ArchiveSettings {
+    addr: String,
+    data_dir: Option<std::path::PathBuf>,
+    persist_snapshots: bool,
+}
+
+pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
+    // Precedence: CLI flag > config file > built-in default.
+    let file = Config::load(opts.config.as_deref())?;
+
+    let validator_secret = match opts.validator_secret.or(file.validator_secret) {
+        Some(hex) => SecretKey::from_str(&hex).context("parsing validator_secret as a hex key")?,
+        None => SecretKey::from_slice(&[0x11; 32]).expect("fixed demo key is valid"),
+    };
+    let validator_key = ValidatorKey::new(validator_secret);
+
+    // The publisher's protocol identity: what it signs bundles with, and what
+    // ingest attributes accepted sigils to. Separate from both the DA funding
+    // key (`secret`) and the root-signing `validator_secret`.
+    let publisher_secret = match file.publisher.secret.clone() {
+        Some(hex) => {
+            SecretKey::from_str(&hex).context("parsing [publisher] secret as a hex key")?
+        }
+        None => SecretKey::from_slice(&[0x22; 32]).expect("fixed demo key is valid"),
+    };
+
+    let settings = Settings {
+        da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
+        window: opts
+            .window
+            .or(file.window)
+            .unwrap_or(glass_core::parameters::B),
+        secret: opts.secret.or(file.secret),
+        marker: opts.marker.or(file.marker).unwrap_or_default(),
+        publisher: file
+            .publisher
+            .enable
+            .unwrap_or(false)
+            .then(|| PublisherSettings {
+                addr: file
+                    .publisher
+                    .addr
+                    .unwrap_or_else(|| "127.0.0.1:8080".into()),
+                bundle: file.publisher.bundle.unwrap_or(4),
+                interval: file.publisher.interval.unwrap_or(2),
+                data_dir: file.publisher.data_dir,
+                key: PublisherKey::new(publisher_secret),
+            }),
+        vrpc: file.vrpc.enable.unwrap_or(false).then(|| VrpcSettings {
+            addr: file.vrpc.addr.unwrap_or_else(|| "127.0.0.1:8090".into()),
+            retention: file.vrpc.retention.unwrap_or(16),
+            data_dir: file.vrpc.data_dir,
+        }),
+        archive: file
+            .archive
+            .enable
+            .unwrap_or(false)
+            .then(|| ArchiveSettings {
+                addr: file.archive.addr.unwrap_or_else(|| "127.0.0.1:8100".into()),
+                data_dir: file.archive.data_dir,
+                persist_snapshots: file.archive.persist_snapshots.unwrap_or(true),
+            }),
+        validator_key,
+    };
+
+    if settings.publisher.is_none() && settings.vrpc.is_none() && settings.archive.is_none() {
+        anyhow::bail!(
+            "no services enabled — set `enable = true` in the [publisher], [vrpc], and/or \
+             [archive] section of the config"
+        );
+    }
+    println!(
+        "node validator pubkey: {} (clients pin roots to this)",
+        hex::encode(settings.validator_key.public().serialize())
+    );
+
+    match settings.da.clone().as_str() {
+        "memory" => run_memory(settings).await,
+        "mutinynet" => run_mutinynet(settings).await,
+        other => anyhow::bail!("unknown da `{other}`, expected `memory` or `mutinynet`"),
+    }
+}
+
+/// The publisher handle, over whichever shared ledger shape the node runs.
+enum PubHandle<D: NullifierDa> {
+    Pruned(SharedPublisher<D, Pruned>),
+    Full(SharedPublisher<D, Archival>),
+}
+
+impl<D: NullifierDa> Clone for PubHandle<D> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Pruned(p) => Self::Pruned(p.clone()),
+            Self::Full(p) => Self::Full(p.clone()),
+        }
+    }
+}
+
+/// The vRPC handle: over the shared pruned ledger, or the shared full one.
+#[derive(Clone)]
+enum WindowHandle {
+    Pruned(Arc<Mutex<Vrpc>>),
+    Full(Arc<Mutex<FullVrpc>>),
+}
+
+/// The archive handle: its own inclusion-only ledger (archive-only node), or
+/// the shared full ledger served through the internal `FullVrpc`.
+#[derive(Clone)]
+enum HistoryHandle {
+    Own(SharedArchive),
+    Shared(Arc<Mutex<FullVrpc>>),
+}
+
+/// Exactly one service commits scanned blocks into the node's ledger; every
+/// other enabled service reads the same instance. The publisher is preferred
+/// (its commit also prunes the publication queue).
+enum Committer<D: NullifierDa> {
+    PublisherPruned(SharedPublisher<D, Pruned>),
+    PublisherFull(SharedPublisher<D, Archival>),
+    VrpcPruned(Arc<Mutex<Vrpc>>),
+    VrpcFull(Arc<Mutex<FullVrpc>>),
+    Archive(SharedArchive),
+}
+
+impl<D: NullifierDa> Clone for Committer<D> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::PublisherPruned(p) => Self::PublisherPruned(p.clone()),
+            Self::PublisherFull(p) => Self::PublisherFull(p.clone()),
+            Self::VrpcPruned(v) => Self::VrpcPruned(v.clone()),
+            Self::VrpcFull(v) => Self::VrpcFull(v.clone()),
+            Self::Archive(a) => Self::Archive(a.clone()),
+        }
+    }
+}
+
+impl<D: NullifierDa> Committer<D> {
+    async fn cursor(&self) -> Option<Cursor> {
+        match self {
+            Self::PublisherPruned(p) => p.lock().await.cursor(),
+            Self::PublisherFull(p) => p.lock().await.cursor(),
+            Self::VrpcPruned(v) => v.lock().await.cursor(),
+            Self::VrpcFull(v) => v.lock().await.cursor(),
+            Self::Archive(a) => a.lock().await.cursor(),
+        }
+    }
+
+    async fn commit(
+        &self,
+        height: u32,
+        block_hash: [u8; 32],
+        payloads: &[Vec<u8>],
+    ) -> std::io::Result<glass_core::ledger::BlockOutcome> {
+        match self {
+            Self::PublisherPruned(p) => {
+                p.lock()
+                    .await
+                    .commit_block(height, block_hash, payloads.iter())
+            }
+            Self::PublisherFull(p) => {
+                p.lock()
+                    .await
+                    .commit_block(height, block_hash, payloads.iter())
+            }
+            Self::VrpcPruned(v) => v
+                .lock()
+                .await
+                .commit_block(height, block_hash, payloads.iter()),
+            Self::VrpcFull(v) => v
+                .lock()
+                .await
+                .commit_block(height, block_hash, payloads.iter()),
+            Self::Archive(a) => a
+                .lock()
+                .await
+                .commit_block(height, block_hash, payloads.iter()),
+        }
+    }
+}
+
+/// The running (shared) service handles: one ledger, several views, one
+/// committer.
+struct Services<D: NullifierDa> {
+    publisher: Option<PubHandle<D>>,
+    vrpc: Option<WindowHandle>,
+    archive: Option<HistoryHandle>,
+    committer: Committer<D>,
+    /// Enabled service names, for the block log.
+    label: String,
+}
+
+impl<D: NullifierDa> Clone for Services<D> {
+    fn clone(&self) -> Self {
+        Self {
+            publisher: self.publisher.clone(),
+            vrpc: self.vrpc.clone(),
+            archive: self.archive.clone(),
+            committer: self.committer.clone(),
+            label: self.label.clone(),
+        }
+    }
+}
+
+/// Build the enabled services over ONE shared ledger of the most capable
+/// shape they require: `Archival` when the archive runs (it needs the sigil
+/// records behind the history leaves), `Pruned` otherwise. An archive-only
+/// node runs a standalone [`Archive`] (itself an `Archival` ledger with
+/// unbounded retention). Persistent state goes to the first configured
+/// `data_dir` (`[archive]` > `[vrpc]` > `[publisher]`).
+// Later (maintainer): one node-level shared data dir for all services, so an
+// enabled-later role can reuse existing state and resync only what it lacks.
+fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<Services<D>> {
+    let key = settings.validator_key.clone();
+    let (p_cfg, v_cfg, a_cfg) = (
+        settings.publisher.as_ref(),
+        settings.vrpc.as_ref(),
+        settings.archive.as_ref(),
+    );
+    let label = [
+        p_cfg.map(|_| "publisher"),
+        v_cfg.map(|_| "vrpc"),
+        a_cfg.map(|_| "archive"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("+");
+
+    // Archive-only: a standalone Archive (full history, unbounded retention),
+    // serving history without a live uniqueness window to publish/attest.
+    if p_cfg.is_none() && v_cfg.is_none() {
+        let a = a_cfg.expect("at least one service is enabled");
+        let archive = match &a.data_dir {
+            Some(dir) => Archive::open(settings.window, key, dir.clone(), a.persist_snapshots)
+                .context("opening archive state")?,
+            None => Archive::new(settings.window, key),
+        };
+        let archive = Arc::new(Mutex::new(archive));
+        println!("services [{label}] use one standalone archive ledger");
+        return Ok(Services {
+            publisher: None,
+            vrpc: None,
+            archive: Some(HistoryHandle::Own(archive.clone())),
+            committer: Committer::Archive(archive),
+            label,
+        });
+    }
+
+    // Every other combination: ONE shared ledger. The vRPC's advertised
+    // retention `B'` sets the deque size, EXCEPT when the archive is also on —
+    // then the shared ledger retains everything (the archive "stores
+    // everything"), and the vRPC served from it can prove over any gap too.
+    let vrpc_config = VrpcConfig {
+        window_blocks: settings.window,
+        retention_blocks: v_cfg.map_or(settings.window, |v| v.retention),
+    };
+    let ledger_config = match a_cfg {
+        Some(a) => LedgerConfig {
+            persist_snapshots: a.persist_snapshots,
+            ..LedgerConfig::unbounded_retention(settings.window)
+        },
+        None => Vrpc::ledger_config(vrpc_config),
+    };
+    let data_dir = a_cfg
+        .and_then(|a| a.data_dir.clone())
+        .or_else(|| v_cfg.and_then(|v| v.data_dir.clone()))
+        .or_else(|| p_cfg.and_then(|p| p.data_dir.clone()));
+    let publisher_config = |p: &PublisherSettings| PublisherConfig {
+        max_bundle_size: p.bundle,
+        window_blocks: settings.window,
+    };
+    println!(
+        "services [{label}] share one {} ledger (B={}, retention {})",
+        if a_cfg.is_some() { "full" } else { "pruned" },
+        settings.window,
+        if a_cfg.is_some() {
+            "unbounded".to_string()
+        } else {
+            format!("B'={}", vrpc_config.retention_blocks)
+        },
+    );
+
+    if a_cfg.is_some() {
+        // The archive needs the MMR + all history: the shared ledger is
+        // Archival with unbounded retention.
+        let ledger: SharedLedger<Archival> = share(match &data_dir {
+            Some(dir) => {
+                Ledger::open(ledger_config, dir.clone()).context("opening shared ledger state")?
+            }
+            None => Ledger::new(ledger_config),
+        });
+        let service = Arc::new(Mutex::new(FullVrpc::with_ledger(
+            vrpc_config,
+            key,
+            ledger.clone(),
+        )));
+        let publisher = p_cfg.map(|p| {
+            Arc::new(Mutex::new(Publisher::with_ledger(
+                da,
+                publisher_config(p),
+                p.key.clone(),
+                ledger.clone(),
+            )))
+        });
+        let committer = match &publisher {
+            Some(p) => Committer::PublisherFull(p.clone()),
+            None => Committer::VrpcFull(service.clone()),
+        };
+        Ok(Services {
+            publisher: publisher.map(PubHandle::Full),
+            vrpc: v_cfg.map(|_| WindowHandle::Full(service.clone())),
+            archive: Some(HistoryHandle::Shared(service)),
+            committer,
+            label,
+        })
+    } else {
+        // No archive: the pruned non-inclusion shape carries everything.
+        let ledger: SharedLedger<Pruned> = share(match &data_dir {
+            Some(dir) => {
+                Ledger::open(ledger_config, dir.clone()).context("opening shared ledger state")?
+            }
+            None => Ledger::new(ledger_config),
+        });
+        let service = Arc::new(Mutex::new(Vrpc::with_ledger(
+            vrpc_config,
+            key,
+            ledger.clone(),
+        )));
+        let publisher = p_cfg.map(|p| {
+            Arc::new(Mutex::new(Publisher::with_ledger(
+                da,
+                publisher_config(p),
+                p.key.clone(),
+                ledger.clone(),
+            )))
+        });
+        let committer = match &publisher {
+            Some(p) => Committer::PublisherPruned(p.clone()),
+            None => Committer::VrpcPruned(service.clone()),
+        };
+        Ok(Services {
+            publisher: publisher.map(PubHandle::Pruned),
+            vrpc: v_cfg.map(|_| WindowHandle::Pruned(service)),
+            archive: None,
+            committer,
+            label,
+        })
+    }
+}
+
+/// The DA height to resume scanning from: one past the committer's cursor
+/// (all services share its ledger), or `default_resume`.
+async fn resume_height<D: NullifierDa>(services: &Services<D>, default_resume: u32) -> u32 {
+    services
+        .committer
+        .cursor()
+        .await
+        .map_or(default_resume, |c| c.height + 1)
+}
+
+/// Commit a scanned block ONCE into the shared ledger (via the committer —
+/// every service sees it), taking the process down on a persistence failure.
+async fn commit_all<D: NullifierDa>(
+    services: &Services<D>,
+    height: u32,
+    block_hash: [u8; 32],
+    payloads: &[Vec<u8>],
+) {
+    match services
+        .committer
+        .commit(height, block_hash, payloads)
+        .await
+    {
+        Ok(o) => println!(
+            "block {height}: accepted {}, rejected {} ({})",
+            o.accepted, o.rejected, services.label
+        ),
+        Err(e) => die(e),
+    }
+}
+
+fn die(e: std::io::Error) -> ! {
+    eprintln!("fatal: commit/persist error: {e:?}");
+    std::process::exit(1);
+}
+
+/// Spawn every enabled service's HTTP server into `set`; the node exits when
+/// any of them stops.
+fn spawn_servers<D>(set: &mut JoinSet<std::io::Result<()>>, services: &Services<D>, s: &Settings)
+where
+    D: NullifierDa + Send + 'static,
+    D::Handle: Send,
+    D::Error: Send,
+    D::Scanner: Send,
+{
+    if let (Some(handle), Some(cfg)) = (&services.publisher, &s.publisher) {
+        let addr = cfg.addr.clone();
+        println!("publisher listening on http://{addr}");
+        match handle.clone() {
+            PubHandle::Pruned(p) => {
+                set.spawn(async move { publisher_server::serve(p, &addr).await });
+            }
+            PubHandle::Full(p) => {
+                set.spawn(async move { publisher_server::serve(p, &addr).await });
+            }
+        }
+    }
+    if let (Some(handle), Some(cfg)) = (&services.vrpc, &s.vrpc) {
+        let addr = cfg.addr.clone();
+        println!("vRPC listening on http://{addr}");
+        match handle.clone() {
+            WindowHandle::Pruned(v) => {
+                set.spawn(async move { vrpc_server::serve(v, &addr).await });
+            }
+            WindowHandle::Full(v) => {
+                set.spawn(async move { vrpc_server::serve(v, &addr).await });
+            }
+        }
+    }
+    if let (Some(handle), Some(cfg)) = (&services.archive, &s.archive) {
+        let addr = cfg.addr.clone();
+        println!("archive listening on http://{addr}");
+        match handle.clone() {
+            HistoryHandle::Own(a) => {
+                set.spawn(async move { archive_server::serve(a, &addr).await });
+            }
+            HistoryHandle::Shared(v) => {
+                set.spawn(async move { archive_server::serve(v, &addr).await });
+            }
+        }
+    }
+}
+
+/// Await the servers; the first to stop (e.g. a bind failure) ends the node.
+async fn join_servers(mut set: JoinSet<std::io::Result<()>>) -> anyhow::Result<()> {
+    match set.join_next().await {
+        Some(result) => {
+            result.context("server task panicked")??;
+            anyhow::bail!("a service's HTTP server stopped unexpectedly");
+        }
+        None => Ok(()),
+    }
+}
+
+/// Spawn the publisher's periodic flush loop (publishing happens outside the
+/// publisher lock; see the publisher module docs).
+fn spawn_flush_loop<D, S>(publisher: SharedPublisher<D, S>, da: D, interval: u64)
+where
+    D: NullifierDa + Clone + Send + 'static,
+    D::Handle: Send,
+    D::Error: Send,
+    D::Scanner: Send,
+    S: glass_core::ledger::SigilStore + Send + 'static,
+{
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(interval)).await;
+            loop {
+                let next = {
+                    let mut publisher = publisher.lock().await;
+                    publisher.next_bundle()
+                };
+                let Some(bundle) = next else { break };
+                let payload = glass_core::claim::sigil::encode_bundle(&bundle);
+                match da.publish(&payload).await {
+                    Ok(_) => println!(
+                        "flushed 1 bundle ({} sigils) to the DA layer",
+                        bundle.sigils.len()
+                    ),
+                    Err(e) => {
+                        publisher.lock().await.requeue(bundle.sigils);
+                        eprintln!("flush error: {e:?}");
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn run_memory(settings: Settings) -> anyhow::Result<()> {
+    // ONE shared in-memory DA: what the publisher flushes is what the
+    // vRPC/archive scan — the full verified loop works offline in-process.
+    let da = MemoryDa::default();
+    let services = build_services(&settings, da.clone())?;
+    let resume = resume_height(&services, 0).await;
+
+    if let (Some(handle), Some(cfg)) = (&services.publisher, &settings.publisher) {
+        match handle {
+            PubHandle::Pruned(p) => spawn_flush_loop(p.clone(), da.clone(), cfg.interval),
+            PubHandle::Full(p) => spawn_flush_loop(p.clone(), da.clone(), cfg.interval),
+        }
+    }
+
+    {
+        let scan_da = da.clone();
+        let services = services.clone();
+        tokio::spawn(async move {
+            let mut scanner = scan_da.scanner(resume);
+            loop {
+                let block = match scanner.next_block().await {
+                    Ok(block) => block,
+                    Err(e) => {
+                        eprintln!("scan error (retrying): {e:?}");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                };
+                // The in-memory DA has no real block hash.
+                commit_all(&services, block.height, [0u8; 32], &block.payloads).await;
+            }
+        });
+    }
+
+    let mut set = JoinSet::new();
+    spawn_servers(&mut set, &services, &settings);
+    join_servers(set).await
+}
+
+async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
+    use crate::da::annex::AnnexDa;
+    use crate::da::network::BitcoinNetwork;
+    use bitcoin::hashes::Hash;
+
+    let secret = settings
+        .secret
+        .as_deref()
+        .context("`secret` (hex) is required for da = \"mutinynet\"")?;
+    let secret_key = SecretKey::from_str(secret).context("parsing secret as a hex key")?;
+    let backend = BitcoinNetwork::mutinynet_esplora()?;
+    let da: &'static AnnexDa = Box::leak(Box::new(AnnexDa::new(
+        secret_key,
+        backend,
+        &settings.marker,
+    )?));
+
+    let start_tip = da.backend().tip_height().await?;
+    let services = build_services(&settings, da)?;
+    let resume = resume_height(&services, start_tip + 1).await;
+
+    if services.publisher.is_some() {
+        println!("publisher address: {}", da.address());
+    }
+    if let (Some(handle), Some(cfg)) = (&services.publisher, &settings.publisher) {
+        match handle {
+            PubHandle::Pruned(p) => spawn_flush_loop(p.clone(), da, cfg.interval),
+            PubHandle::Full(p) => spawn_flush_loop(p.clone(), da, cfg.interval),
+        }
+    }
+
+    {
+        let services = services.clone();
+        tokio::spawn(async move {
+            let mut scanner = da.scanner(resume);
+            loop {
+                let block = match scanner.next_block().await {
+                    Ok(block) => block,
+                    Err(e) => {
+                        eprintln!("scan error (retrying): {e:?}");
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue;
+                    }
+                };
+                let payloads: Vec<Vec<u8>> =
+                    block.publications.iter().map(|p| p.data.clone()).collect();
+                commit_all(
+                    &services,
+                    block.height,
+                    block.hash.to_byte_array(),
+                    &payloads,
+                )
+                .await;
+            }
+        });
+    }
+
+    let mut set = JoinSet::new();
+    spawn_servers(&mut set, &services, &settings);
+    join_servers(set).await
+}

@@ -1,0 +1,305 @@
+//! The whole payment flow driven through the `glass wallet` binary: `send`,
+//! `finalise` (including a failed submission and its retry), `ratchet`,
+//! `coin-proof`, and `receive` — against an in-process publisher, DA layer,
+//! and vRPC, scanned between steps as a node's loops would.
+
+use glass_node::vrpc as vrpc_server;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use secp256k1::SecretKey;
+
+use glass_core::claim::sigil::PublisherKey;
+use glass_core::claim::sigil::{AccountStateCommitment, encode_bundle};
+use glass_core::ledger::ValidatorKey;
+use glass_core::resource::value::Value;
+use glass_core::vrpc::{FullVrpc, VrpcConfig};
+use glass_node::da::memory::MemoryDa;
+use glass_node::da::{NullifierDa, NullifierScanner};
+use glass_node::publisher::{Publisher, PublisherConfig, server as publisher_server};
+use glass_wallet::Wallet;
+use tokio::sync::Mutex;
+
+/// A publisher and a vRPC over one in-memory DA, both served on ephemeral
+/// ports. The handles let the test flush and scan between CLI calls.
+struct Nodes {
+    da: MemoryDa,
+    publisher: Arc<Mutex<Publisher<MemoryDa>>>,
+    vrpc: Arc<Mutex<FullVrpc>>,
+    publisher_url: String,
+    vrpc_url: String,
+    validator: String,
+    scanned: u32,
+}
+
+impl Nodes {
+    async fn spawn() -> Self {
+        let da = MemoryDa::default();
+        let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
+        let validator_hex = hex::encode(validator.public().serialize());
+        let vrpc = Arc::new(Mutex::new(FullVrpc::new(
+            VrpcConfig {
+                window_blocks: 8,
+                retention_blocks: 64,
+            },
+            validator,
+        )));
+        let publisher = Arc::new(Mutex::new(Publisher::new(
+            da.clone(),
+            PublisherConfig {
+                max_bundle_size: 4,
+                window_blocks: 8,
+            },
+            PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
+        )));
+        let vrpc_url = serve(vrpc_server::router(vrpc.clone())).await;
+        let publisher_url = serve(publisher_server::router(publisher.clone())).await;
+        Self {
+            da,
+            publisher,
+            vrpc,
+            publisher_url,
+            vrpc_url,
+            validator: validator_hex,
+            scanned: 0,
+        }
+    }
+
+    /// Flush what the publisher holds to the DA and scan the resulting block
+    /// into both nodes.
+    async fn flush_and_scan(&mut self) {
+        self.publisher.lock().await.flush().await.unwrap();
+        let mut scanner = self.da.scanner(self.scanned);
+        let block = scanner.next_block().await.unwrap();
+        self.publisher
+            .lock()
+            .await
+            .commit_block(block.height, [0u8; 32], block.payloads.clone())
+            .unwrap();
+        self.vrpc
+            .lock()
+            .await
+            .commit_block(block.height, [0u8; 32], block.payloads)
+            .unwrap();
+        self.scanned = block.height + 1;
+    }
+
+    /// Put a block with one unrelated sigil on the DA and scan it in, so the
+    /// ledger has history for a lifetime range to cover.
+    async fn filler_block(&mut self, i: u8) {
+        let mut bytes = [0u8; 32];
+        bytes[0] = i;
+        bytes[31] = 1;
+        let sigil = glass_core::resource::id::IDSeed(bytes)
+            .genesis_privkey(&[0u8; 32])
+            .sign_account_state(
+                &AccountStateCommitment([i; 32]),
+                glass_core::ledger::StateRoot::genesis().digest(),
+            );
+        let bundle = encode_bundle(
+            &PublisherKey::new(SecretKey::from_slice(&[0x33; 32]).unwrap()).sign(vec![sigil]),
+        );
+        self.da.publish(&bundle).await.unwrap();
+        self.flush_and_scan().await;
+    }
+
+    /// The service flags every online command takes. The nodes run a
+    /// window of 8, not the protocol default, so the wallet is told.
+    fn flags(&self) -> Vec<String> {
+        vec![
+            "--publisher".into(),
+            self.publisher_url.clone(),
+            "--vrpc".into(),
+            self.vrpc_url.clone(),
+            "--validator".into(),
+            self.validator.clone(),
+            "--window".into(),
+            "8".into(),
+        ]
+    }
+}
+
+async fn serve(router: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    format!("http://{addr}")
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("glass-flow-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Run `glass wallet --keyfile <keyfile> <flags…> <args…>`.
+async fn glass(
+    dir: &Path,
+    keyfile: &Path,
+    flags: &[String],
+    args: &[&str],
+) -> (bool, String, String) {
+    let dir = dir.to_path_buf();
+    let keyfile = keyfile.to_path_buf();
+    let mut all: Vec<String> = flags.to_vec();
+    all.extend(args.iter().map(|s| s.to_string()));
+    tokio::task::spawn_blocking(move || {
+        let output = Command::new(env!("CARGO_BIN_EXE_glass"))
+            .current_dir(&dir)
+            .arg("wallet")
+            .arg("--keyfile")
+            .arg(&keyfile)
+            .args(&all)
+            .output()
+            .expect("the glass binary runs");
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        )
+    })
+    .await
+    .unwrap()
+}
+
+fn load(path: &Path) -> Wallet {
+    Wallet::from_keyfile(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// The coin code a `send` printed: the one all-hex line of its output.
+fn code_from(send_output: &str) -> String {
+    send_output
+        .lines()
+        .map(str::trim)
+        .rfind(|l| l.len() > 64 && l.chars().all(|c| c.is_ascii_hexdigit()))
+        .unwrap()
+        .to_owned()
+}
+
+/// Alice sends twice offline, publishes once — first against a publisher
+/// that is not there, then for real — ratchets once the block is scanned,
+/// hands Bob two coin proofs, and Bob credits both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payment_goes_end_to_end_through_the_binary() {
+    let mut nodes = Nodes::spawn().await;
+    nodes.filler_block(1).await;
+    let dir = scratch("end-to-end");
+    let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
+    let mut rng: rand::rngs::StdRng = rand::make_rng();
+    let (mut alice, bob) = (Wallet::generate(&mut rng), Wallet::generate(&mut rng));
+    alice.mint(Value(10)).unwrap();
+    std::fs::write(&alice_key, alice.to_keyfile()).unwrap();
+    std::fs::write(&bob_key, bob.to_keyfile()).unwrap();
+    let bob_address = hex::encode(bob.address().to_bytes());
+    let flags = nodes.flags();
+
+    // Two sends, offline: same upcoming nullifier on both codes, and the
+    // coins are not yet transferable.
+    let (ok, out, err) = glass(
+        &dir,
+        &alice_key,
+        &[],
+        &["send", "--to", &bob_address, "--amount", "3"],
+    )
+    .await;
+    assert!(ok, "{err}");
+    assert!(out.contains("nullifier (on next finalise)"), "{out}");
+    let code_a = code_from(&out);
+    let (ok, out, err) = glass(
+        &dir,
+        &alice_key,
+        &[],
+        &["send", "--to", &bob_address, "--amount", "2"],
+    )
+    .await;
+    assert!(ok, "{err}");
+    let code_b = code_from(&out);
+    assert_eq!(load(&alice_key).balance(), Value(5));
+    let (ok, _, err) = glass(&dir, &alice_key, &[], &["coin-proof", &code_a]).await;
+    assert!(!ok);
+    assert!(err.contains("see `ratchet`"), "{err}");
+
+    // A publish against a publisher that is not there fails, but the sigil
+    // was signed and stored first: the wallet is pending on it, nothing
+    // rotated, and the nullifier the codes name is unchanged. The lifetime-
+    // uniqueness check ran over real history, under the nodes' window.
+    let nullifier = load(&alice_key).next_nullifier();
+    let mut unreachable = flags.clone();
+    unreachable[1] = "http://127.0.0.1:1".into();
+    let (ok, out, _) = glass(&dir, &alice_key, &unreachable, &["finalise"]).await;
+    assert!(!ok);
+    assert!(out.contains("lifetime:"), "{out}");
+    assert!(!out.contains("no history to range over"), "{out}");
+    let after = load(&alice_key);
+    assert!(after.ratchet_pending());
+    assert_eq!(after.next_nullifier(), nullifier);
+    let signed = *after.pending_sigil().unwrap();
+
+    // The real publish resends that same sigil: one sigil for both coins,
+    // signed exactly once.
+    let (ok, out, err) = glass(&dir, &alice_key, &flags, &["finalise"]).await;
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("resubmitting the pending finalisation"),
+        "{out}"
+    );
+    assert!(out.contains("state finalised and published"), "{out}");
+    assert!(out.contains(&nullifier.to_string()), "{out}");
+    assert_eq!(load(&alice_key).pending_sigil().copied(), Some(signed));
+    // Nothing more can be sent or published until it is ratcheted on.
+    let (ok, _, err) = glass(
+        &dir,
+        &alice_key,
+        &[],
+        &["send", "--to", &bob_address, "--amount", "1"],
+    )
+    .await;
+    assert!(!ok);
+    assert!(err.contains("run `ratchet` first"), "{err}");
+    // Publishing again resends the same sigil, which the publisher already
+    // holds.
+    let (ok, out, err) = glass(&dir, &alice_key, &flags, &["finalise"]).await;
+    assert!(ok, "{err}");
+    assert!(out.contains("publisher already holds"), "{out}");
+    assert_eq!(load(&alice_key).pending_sigil().copied(), Some(signed));
+    // Not on the ledger yet either.
+    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["ratchet"]).await;
+    assert!(!ok);
+    assert!(err.contains("not (yet) on the ledger"), "{err}");
+
+    // The block lands; Alice ratchets on it.
+    nodes.flush_and_scan().await;
+    let (ok, out, err) = glass(&dir, &alice_key, &flags, &["ratchet"]).await;
+    assert!(ok, "{err}");
+    assert!(out.contains("ratcheted"), "{out}");
+    let alice = load(&alice_key);
+    assert!(!alice.ratchet_pending());
+    assert_eq!(alice.ratcheted().last().copied(), Some(nullifier));
+    // Ratcheting on the same publication again is refused.
+    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["ratchet"]).await;
+    assert!(!ok);
+    assert!(err.contains("already been ratcheted on"), "{err}");
+
+    // Both coins are finalised by the latest ratchet, so both proofs come
+    // from the keyfile alone.
+    let (ok, proof_a, err) = glass(&dir, &alice_key, &[], &["coin-proof", &code_a]).await;
+    assert!(ok, "{err}");
+    let (ok, proof_b, err) = glass(&dir, &alice_key, &[], &["coin-proof", &code_b]).await;
+    assert!(ok, "{err}");
+
+    // Bob credits both, and neither twice.
+    for (proof, expected) in [(&proof_a, 3), (&proof_b, 5)] {
+        let (ok, out, err) = glass(&dir, &bob_key, &flags, &["receive", proof]).await;
+        assert!(ok, "{err}");
+        assert!(out.contains(&format!("balance is now {expected}")), "{out}");
+    }
+    let (ok, _, err) = glass(&dir, &bob_key, &flags, &["receive", &proof_a]).await;
+    assert!(!ok);
+    assert!(err.contains("already received"), "{err}");
+    assert_eq!(load(&bob_key).balance(), Value(5));
+    assert_eq!(load(&alice_key).balance(), Value(5));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,22 @@
+[package]
+name = "glass-wallet"
+description = "Glass Coins wallet: account state machine and proof-service clients"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+glass-core.workspace = true
+rand.workspace = true
+secp256k1.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json = "1"
+bincode.workspace = true
+reqwest.workspace = true
+bip39.workspace = true
+
+[dev-dependencies]
+glass-core = { workspace = true, features = ["testing"] }
+glass-node = { workspace = true, features = ["testing"] }
+tokio.workspace = true
