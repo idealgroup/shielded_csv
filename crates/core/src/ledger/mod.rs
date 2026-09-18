@@ -1451,6 +1451,18 @@ mod tests {
         assert_eq!((outcome.accepted, outcome.rejected), (1, 1));
     }
 
+    /// Consensus recomputes the challenge and refuses a sigil carrying any
+    /// other: the leaf commits `e`, and a relation reads it back.
+    #[test]
+    fn rejects_a_sigil_carrying_a_challenge_other_than_its_own() {
+        let mut node = archival_test_node(2);
+        let mut forged = sigil(5);
+        forged.sig.1.0[0] ^= 1;
+        let outcome = node.ingest_block(1, [bundle(&[forged])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
+        assert_eq!(node.history_leaf_count(), 1);
+    }
+
     #[test]
     fn rejects_a_sigil_whose_anchor_is_a_or_more_blocks_stale() {
         // `window_blocks` well above `A` so nothing expires from the SMT

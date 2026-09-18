@@ -167,15 +167,25 @@ pub struct Sigil {
 
 impl Sigil {
     /// Whether `signature` is a valid Schnorr signature by this sigil's public
-    /// key over its account-state commitment and anchor.
+    /// key over its account-state commitment and anchor, carrying the
+    /// challenge BIP340 derives for it.
+    ///
+    /// The carried challenge is checked, not just the `(R, s)` pair: the
+    /// inclusion leaf commits it, and the Initialise relation takes it as
+    /// the `e` in `k + e·x = s` rather than recomputing the tagged hash. A
+    /// sigil that landed with any other value would let that equation be
+    /// satisfied for a key other than the one the sigil exposes.
     pub fn verify(&self, signature: &Signature) -> bool {
-        SECP256K1
-            .verify_schnorr(
-                &signature.0,
-                &signing_message(&self.msg, self.anchor),
-                &self.pubkey.0,
-            )
-            .is_ok()
+        let message = signing_message(&self.msg, self.anchor);
+        if SECP256K1
+            .verify_schnorr(&signature.0, &message, &self.pubkey.0)
+            .is_err()
+        {
+            return false;
+        }
+        let r: [u8; 32] = signature.0.serialize()[..32].try_into().expect("32 bytes");
+        let e = bip340_challenge(&r, &self.pubkey.to_bytes(), message.as_ref());
+        signature.1 == SchnorrChallenge(e.to_be_bytes())
     }
 
     /// The nullifier this sigil spends: the nullified account state's ephemeral
@@ -483,6 +493,17 @@ impl PublisherKey {
 mod tests {
     use super::*;
     use crate::testing::{publisher_key, sigil, test_publisher};
+
+    /// A sigil verifies only with the challenge BIP340 derives for its
+    /// signature: the `(R, s)` pair alone is not enough, since the carried
+    /// `e` is what the Initialise relation reads.
+    #[test]
+    fn a_sigil_carrying_another_challenge_does_not_verify() {
+        let mut s = sigil(1);
+        assert!(s.verify(&s.sig));
+        s.sig.1.0[0] ^= 1;
+        assert!(!s.verify(&s.sig));
+    }
 
     #[test]
     fn the_inclusion_leaf_binds_every_component() {

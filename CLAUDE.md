@@ -61,7 +61,9 @@ The payload inside a bundle is a **sigil**: an **account-state transition**
 the old ephemeral x-only pubkey `P` — a **commitment to the account state being
 finalised** `cm(Σ)` (the spec's `ξ = (Σ.pubkey, cm(Σ), sig, anchor)`), an
 **anchor** (the signer's most recent `StateRoot::digest()`), and a BIP340 Schnorr
-signature by `P` over commitment + anchor. The commitment is to Σ — the state `P`
+signature by `P` over commitment + anchor, carrying its BIP340 challenge `e`,
+which ingest recomputes and checks (the leaf commits `e`, and the Initialise
+relation reads it as a witness). The commitment is to Σ — the state `P`
 belongs to, with the outgoing coin already in its `sentCoins` — *not* the
 successor: it is what `check_advance` opens against the finalised state, and what
 the `k + e·x = s` challenge `H(P, R, cm(Σ))` hashes. `Wallet::finalise` therefore
