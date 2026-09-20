@@ -204,7 +204,8 @@ Three structures hang off that one root:
 3. **History MMR** itself — authenticates both of the above at a specific block
    **ordinal**, so old proofs check against the current signed root.
 
-An inclusion proof is therefore two levels (`claim::sigil::InclusionProof`): a
+An inclusion proof is therefore two levels (`vrpc::InclusionResponse`, the one
+inclusion proof type, which the `Claim` seam also names): a
 path from the sigil's leaf to its block's `sigil_root`, then the block's
 `BlockCommitment` — height, ordinal, both roots, and an MMR path bound at that
 ordinal via `MmrAccumulator::verify_inclusion_at`. It attests *which transition*

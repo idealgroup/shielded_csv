@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     claim::Claim,
     hash::{Digest, hash_bytes, hash_pair},
-    ledger::{BlockCommitment, HistoricalNonInclusion, StateRoot, block_tree},
+    ledger::HistoricalNonInclusion,
     resource::id::{ID, PrivateKey, PublicKey},
     state::account::schnorr_sig::sign_with_custom_nonce,
     state::ledger::Validator,
@@ -153,8 +153,8 @@ pub struct Sigil {
     pub pubkey: PublicKey,
     /// Commitment to new account state
     pub msg: AccountStateCommitment,
-    /// The most recent ledger [`StateRoot`] before this sigil's publication
-    /// ([`StateRoot::digest`]), signed alongside `msg`. Lets a (future) fork
+    /// The most recent ledger [`StateRoot`](crate::ledger::StateRoot) before this sigil's publication
+    /// ([`StateRoot::digest`](crate::ledger::StateRoot::digest)), signed alongside `msg`. Lets a (future) fork
     /// check reject a sigil anchored to a block not on the canonical chain,
     /// so it can't be replayed onto a different fork.
     ///
@@ -233,8 +233,7 @@ pub const SIGIL_BYTES: usize = 32 + 32 + 32 + 64 + 32;
 /// **This preimage and its ordering are consensus format**: every node computes
 /// the same leaf for the same sigil, and a verifier recomputes it from the four
 /// components a server hands back with the proof paths (see
-/// [`InclusionProof::verify`] /
-/// [`InclusionResponse`](crate::vrpc::InclusionResponse)).
+/// [`InclusionResponse::verify_against_root`](crate::vrpc::InclusionResponse::verify_against_root)).
 ///
 /// Binding the account-state commitment and the signature — the spec's
 /// `H(sig, cm(σ))` — is what makes an inclusion proof say "*this transition*
@@ -358,42 +357,6 @@ pub fn decode_bundle(bytes: &[u8]) -> Option<Bundle> {
     crate::wire::decode_exact(bytes)
 }
 
-/// Inclusion of a whole sigil in ledger history, against a committed
-/// [`StateRoot`]: the record fields are the block-tree leaf's preimage
-/// ([`inclusion_leaf`]), `block_proof` places that leaf in its block's sigil
-/// tree, and `block` authenticates the tree's root at the block's history
-/// ordinal — so the proof attests *which transition* landed, *who submitted
-/// it*, and *in which block*. Tampering with any component — even leaving the
-/// nullifier and the paths untouched — makes [`Self::verify`] fail.
-#[derive(Debug, Clone)]
-pub struct InclusionProof {
-    pub nullifier: Nullifier,
-    /// The account-state commitment the accepted sigil produced.
-    pub commitment: AccountStateCommitment,
-    /// The signature authorising it.
-    pub signature: Signature,
-    /// The publisher whose signed bundle carried it onto the DA layer.
-    pub publisher: PublicKey,
-    /// Path from the record's leaf to `block.sigil_root`.
-    pub block_proof: block_tree::BlockTreeProof,
-    /// The accepting block, authenticated against `root`.
-    pub block: BlockCommitment,
-    pub root: StateRoot,
-}
-
-impl InclusionProof {
-    pub fn verify(&self) -> bool {
-        let leaf = inclusion_leaf(
-            &self.nullifier,
-            &self.commitment,
-            &self.signature,
-            &self.publisher,
-        );
-        block_tree::verify(&self.block.sigil_root, &leaf, &self.block_proof)
-            && self.block.verify(&self.root.digest())
-    }
-}
-
 impl Claim for Sigil {
     type Resource = ID;
     // Open question (maintainer): `Validator` as the sigil's `State` may be
@@ -406,12 +369,14 @@ impl Claim for Sigil {
     type ValidityProof = Signature;
     type SerialNumber = PublicKey;
 
-    type InclusionProof = InclusionProof;
+    /// The one inclusion proof there is: the block-tree path plus the block
+    /// as the newest leaf of the root it is served under.
+    type InclusionProof = crate::vrpc::InclusionResponse;
 }
 
 impl PrivateKey {
     /// Sign an account-state commitment anchored to `anchor` (the most recent
-    /// [`StateRoot::digest`] before publication), producing the [`Sigil`]
+    /// [`StateRoot::digest`](crate::ledger::StateRoot::digest) before publication), producing the [`Sigil`]
     /// that carries the nullifier (this key's x-only pubkey), the commitment,
     /// the anchor, and the Schnorr signature over the commitment + anchor.
     pub fn sign_account_state(
