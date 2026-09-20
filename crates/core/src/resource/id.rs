@@ -72,6 +72,9 @@ pub(crate) mod tag {
     /// The re-hash step of the digest→scalar mapping in
     /// [`IDSeed::genesis_privkey`].
     pub const KEY_RETRY: u8 = 0x05;
+    /// [`IDSeed::master_xpriv`] — the BIP32 master the ephemeral keys after
+    /// genesis descend from.
+    pub const KEY_SCHEDULE: u8 = 0x06;
 }
 
 impl Resource for ID {
@@ -93,9 +96,23 @@ impl IDSeed {
         Self(rng.random())
     }
 
-    /// The BIP32 master key derived from this seed.
-    pub fn master_xpriv(&self) -> Xpriv {
-        Xpriv::new_master(Network::Bitcoin, &self.0).expect("a 32-byte seed is a valid master key")
+    /// The BIP32 master key the ephemeral keys after genesis descend from:
+    ///
+    /// ```text
+    /// master = H(0x06 ‖ seed ‖ ledger_accumulator)
+    /// ```
+    ///
+    /// The accumulator is in the preimage so that one seed bound at two
+    /// accumulators — two identities — has two disjoint key schedules, not
+    /// one shared past the genesis key. **Layout is protocol format.**
+    pub fn master_xpriv(&self, ledger_accumulator: &Digest) -> Xpriv {
+        let entropy = hash_bytes(&Self::tagged(
+            tag::KEY_SCHEDULE,
+            &self.0,
+            ledger_accumulator,
+        ));
+        Xpriv::new_master(Network::Bitcoin, &entropy)
+            .expect("a 32-byte digest is a valid master key")
     }
 
     /// The account's **identity**: the ID hashed — the spec's
@@ -214,9 +231,10 @@ impl IDSeed {
     ///
     /// Index 0 is the genesis key, [`Self::genesis_privkey`], which the spec
     /// fixes as `H(id)`. Every later index is the BIP32 child at `index + 1`
-    /// of the seed's master key. Children 0 and 1 go unused: 0 was the old
-    /// identity key, which an ID-committing address no longer needs, and 1 was
-    /// genesis, which is not BIP32-derived at all.
+    /// of the master key [`Self::master_xpriv`] derives from the seed and the
+    /// accumulator. Children 0 and 1 go unused: 0 was the old identity key,
+    /// which an ID-committing address no longer needs, and 1 was genesis,
+    /// which is not BIP32-derived at all.
     ///
     /// Deriving the whole schedule from `(seed, accumulator, index)` is what
     /// lets an account state carry three consecutive keys — the one it already
@@ -226,7 +244,7 @@ impl IDSeed {
     pub fn ephemeral_privkey(&self, ledger_accumulator: &Digest, index: u32) -> PrivateKey {
         match index {
             0 => self.genesis_privkey(ledger_accumulator),
-            n => PrivateKey::derive(&self.master_xpriv(), n + 1),
+            n => PrivateKey::derive(&self.master_xpriv(ledger_accumulator), n + 1),
         }
     }
 }
@@ -319,5 +337,37 @@ impl Address {
 
     pub fn to_bytes(self) -> Digest {
         self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The whole key schedule is a function of the seed *and* the
+    /// accumulator: one seed bound at two accumulators yields two identities
+    /// with disjoint keys at every index, while the same binding reproduces
+    /// the same schedule.
+    #[test]
+    fn the_key_schedule_binds_the_accumulator_at_every_index() {
+        let seed = IDSeed([7u8; 32]);
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        for index in 0..4 {
+            assert_eq!(
+                seed.ephemeral_privkey(&a, index),
+                seed.ephemeral_privkey(&a, index),
+                "deterministic at {index}"
+            );
+            assert_ne!(
+                seed.ephemeral_privkey(&a, index),
+                seed.ephemeral_privkey(&b, index),
+                "distinct across accumulators at {index}"
+            );
+        }
+        // Consecutive indices are distinct keys, and the genesis key is the
+        // spec's `H(id)` rather than a BIP32 child.
+        assert_ne!(seed.ephemeral_privkey(&a, 1), seed.ephemeral_privkey(&a, 2));
+        assert_eq!(seed.ephemeral_privkey(&a, 0), seed.genesis_privkey(&a));
+        assert_ne!(seed.identity(&a), seed.identity(&b));
     }
 }

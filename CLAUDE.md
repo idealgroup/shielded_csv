@@ -315,13 +315,16 @@ preimages derive from it, domain-separated by a leading tag byte and all
 | genesis key | `H(0x02 ‖ seed ‖ accumulator)` | nullifies the first transition |
 | address blind | `H(0x03 ‖ seed ‖ i_le)` | per-index, so blinds are re-derivable |
 | address | `H(0x04 ‖ identity ‖ blind_i)` | a diversified address |
+| key-schedule master | `H(0x06 ‖ seed ‖ accumulator)` | BIP32 master of the keys after genesis |
 
 (`0x05` tags the re-hash step of the digest→scalar mapping.) Ephemeral keys
-after genesis are the BIP32 children at `index + 1`
+after genesis are the BIP32 children at `index + 1` of that master
 (`IDSeed::ephemeral_privkey`), so the whole key schedule — and with it all three
-keys a state carries — reconstructs from `(seed, accumulator, index)`. The tags
-matter: identity and genesis key hash the *same two inputs*, and
-nothing else keeps the digest and the key scalar apart.
+keys a state carries — reconstructs from `(seed, accumulator, index)`, and one
+seed bound at two accumulators has two disjoint schedules rather than one
+shared past the genesis key. The tags matter: identity, genesis key and
+key-schedule master all hash the *same two inputs*, and nothing else keeps
+them apart.
 
 **Only the genesis transition commits a signing nonce**; every later state has
 `nullifier_nonce = None`. The spec's
@@ -392,7 +395,8 @@ The keyfile (format-versioned; `Wallet::from_keyfile` refuses another
 version) stores the committed `AccountState` whole, plus the wallet-only
 material around it (seed, the BIP39 entropy it derives from, rotation index,
 state blind, ID accumulator, issued-address counter, the pending sigil, the
-transfer history). Nothing secret is *only* in the file —
+transfer history, and the plaintext received and sent coins behind the
+state's accumulator roots). Nothing secret is *only* in the file —
 keys, nonce and blinds all re-derive from `(seed, accumulator, index)`, and
 `Wallet::build` re-derives them on load so a keyfile cannot carry key material
 that disagrees with its seed, and refuses one whose pending sigil is not
