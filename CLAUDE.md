@@ -223,8 +223,13 @@ service and every wallet.
 
 - **A** — anchor freshness. `Ledger::ingest_block` rejects a sigil whose
   `anchor` is not one of the last A roots of its own history.
-- **B = `window_blocks`** — the uniqueness window. An SMT entry expires after B
-  nullifier-bearing blocks. A config `window` overrides it only to stand up a
+- **B = `window_blocks`** — the uniqueness window. A nullifier is admitted
+  into nullifier-bearing block `n` only if it is in none of blocks
+  `(n − B, n]`, so one published in block `j` is spendable again in block
+  `j + B`: ingest checks a candidate block against the SMT minus the block
+  that would leave the window with it (`Ledger::nullifier_is_spent`, which
+  the publisher applies ahead of time), and expires that block before
+  applying the new one. A config `window` overrides `B` only to stand up a
   separate network (tests, devnets).
 - **B' = `retention_blocks` ≥ B** — how far back a server will *serve* historical
   proofs. Retention does **not** change the root; it only bounds reach.
