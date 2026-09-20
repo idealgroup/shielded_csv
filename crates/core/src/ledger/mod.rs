@@ -1108,9 +1108,12 @@ impl<I: SigilStore> Ledger<I> {
     /// Locate the sigil that spent `nullifier` within the retained blocks
     /// (`B'` reach) and prove its inclusion: the record, its path in the
     /// block's sigil tree, and the block's commitment at its history ordinal,
-    /// under [`Self::root_after`] the block. Newest occurrence first (a nullifier can recur once out of the
-    /// uniqueness window). `None` if no retained block accepted it — the
-    /// caller falls back to an archive.
+    /// under [`Self::root_after`] the block. The earliest retained occurrence,
+    /// as the archive's full-history lookup answers: a nullifier can recur
+    /// once out of the uniqueness window, but its first landing is the
+    /// finalisation, and a later sigil under the same key is only ever its
+    /// owner forking the account. `None` if no retained block accepted it —
+    /// the caller falls back to an archive.
     ///
     /// Every shape serves this: the retained blocks carry their records, so
     /// recent inclusion needs no sigil log.
@@ -1119,7 +1122,7 @@ impl<I: SigilStore> Ledger<I> {
         nullifier: &Nullifier,
     ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
         let deque_start = self.history_leaf_count() - self.blocks.len() as u64;
-        for (idx, entry) in self.blocks.iter().enumerate().rev() {
+        for (idx, entry) in self.blocks.iter().enumerate() {
             let Some(position) = entry
                 .records
                 .iter()
@@ -1484,6 +1487,26 @@ mod tests {
         let mut node = archival_test_node(2);
         let outcome = node.ingest_block(1, [block(&[5, 5])]);
         assert_eq!((outcome.accepted, outcome.rejected), (1, 1));
+    }
+
+    /// A nullifier published again once out of the window has two landings;
+    /// both the retained-block lookup and the full-history one answer with
+    /// the first, which is the finalisation.
+    #[test]
+    fn inclusion_lookups_serve_the_first_landing_of_a_recurring_nullifier() {
+        let mut node = Ledger::<Archival>::new(LedgerConfig::with_retention(2, 8));
+        node.ingest_block(1, [block(&[5])]);
+        node.ingest_block(2, [block(&[6])]);
+        // Block 3 is `1 + B`: the same nullifier is admitted again.
+        let outcome = node.ingest_block(3, [block(&[5])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
+
+        let nullifier = sigil(5).nullifier();
+        let (_, _, recent) = node.recent_nullifier_inclusion(&nullifier).unwrap();
+        let (_, _, archived) = node.prove_nullifier_inclusion(&nullifier).unwrap();
+        assert_eq!(recent.ordinal, 1);
+        assert_eq!(archived.ordinal, 1);
+        assert_eq!(recent, archived);
     }
 
     /// Consensus recomputes the challenge and refuses a sigil carrying any
