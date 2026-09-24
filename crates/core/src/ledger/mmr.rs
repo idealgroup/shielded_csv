@@ -19,7 +19,10 @@ use std::path::Path;
 
 use ckb_merkle_mountain_range::{
     Error as MmrError, MMR, MMRStoreReadOps, MMRStoreWriteOps, Merge, MerkleProof,
-    Result as MmrResult, leaf_index_to_mmr_size, leaf_index_to_pos, util::MemStore,
+    Result as MmrResult,
+    helper::{get_peaks, pos_height_in_tree},
+    leaf_index_to_mmr_size, leaf_index_to_pos,
+    util::MemStore,
 };
 use serde::{Deserialize, Serialize};
 
@@ -249,7 +252,106 @@ impl Accumulator for MmrAccumulator {
     }
 }
 
+/// An MMR reduced to its peaks: the root in the one form that still admits
+/// an append. Bagging the peaks gives the root ([`Self::root`]), and
+/// appending a leaf merges it with the peaks of equal height and nothing
+/// else ([`Self::append`]), so a party holding only this — an account state,
+/// a relation — can advance the accumulator without the leaves.
+///
+/// Serialises as the MMR size plus the peak digests, `O(log n)` for `n`
+/// leaves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MmrPeaks {
+    mmr_size: u64,
+    peaks: Vec<Digest>,
+}
+
+impl Default for MmrPeaks {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl MmrPeaks {
+    /// The peaks of an MMR with no leaves.
+    pub fn empty() -> Self {
+        Self {
+            mmr_size: 0,
+            peaks: Vec::new(),
+        }
+    }
+
+    /// The number of leaves appended: every peak of height `h` covers `2^h`.
+    pub fn leaf_count(&self) -> u64 {
+        get_peaks(self.mmr_size)
+            .into_iter()
+            .map(|pos| 1u64 << pos_height_in_tree(pos))
+            .sum()
+    }
+
+    /// An in-memory node store holding just the peaks at their positions:
+    /// all [`MMR::push`] reads to merge a new leaf, and all
+    /// [`MMR::get_root`] reads to bag.
+    fn store(&self) -> MemStore<Digest> {
+        let store = MemStore::default();
+        for (pos, peak) in get_peaks(self.mmr_size).into_iter().zip(&self.peaks) {
+            (&store).append(pos, vec![*peak]).expect("in-memory store");
+        }
+        store
+    }
+
+    /// The bagged root: [`ZERO_DIGEST`] for no leaves, else exactly what the
+    /// full accumulator's [`Accumulator::get_root`] gives over the same
+    /// leaves.
+    pub fn root(&self) -> Digest {
+        if self.mmr_size == 0 {
+            return ZERO_DIGEST;
+        }
+        let store = self.store();
+        MMR::<Digest, KeccakMerge, &MemStore<Digest>>::new(self.mmr_size, &store)
+            .get_root()
+            .expect("peaks are a complete node set for the root")
+    }
+
+    /// The peaks after appending `item` as the next leaf, hashed as
+    /// [`Accumulator::append`] hashes it.
+    pub fn append(&self, item: &Digest) -> Self {
+        let store = self.store();
+        let mut mmr = MMR::<Digest, KeccakMerge, &MemStore<Digest>>::new(self.mmr_size, &store);
+        mmr.push(hash_bytes(item)).expect("peaks suffice to append");
+        let mmr_size = mmr.mmr_size();
+        mmr.commit().expect("in-memory store");
+        let peaks = get_peaks(mmr_size)
+            .into_iter()
+            .map(|pos| {
+                (&store)
+                    .get_elem(pos)
+                    .expect("in-memory store")
+                    .expect("a peak was just written")
+            })
+            .collect();
+        Self { mmr_size, peaks }
+    }
+}
+
 impl MmrAccumulator {
+    /// This accumulator reduced to its peaks ([`MmrPeaks`]).
+    pub fn peaks(&self) -> MmrPeaks {
+        let peaks = get_peaks(self.mmr_size)
+            .into_iter()
+            .map(|pos| {
+                (&self.store)
+                    .get_elem(pos)
+                    .expect("node store")
+                    .expect("a peak is a stored node")
+            })
+            .collect();
+        MmrPeaks {
+            mmr_size: self.mmr_size,
+            peaks,
+        }
+    }
+
     /// The root this MMR had right after exactly `leaf_count` leaves had been
     /// appended — a historical view over the same (unpruned, append-only)
     /// node store [`consistency_proof_between`](Self::consistency_proof_between)
@@ -461,6 +563,28 @@ mod tests {
     #[test]
     fn empty_root_is_zero() {
         assert_eq!(MmrAccumulator::new().get_root(), ZERO_DIGEST);
+        assert_eq!(MmrPeaks::empty().root(), ZERO_DIGEST);
+        assert_eq!(MmrPeaks::empty().leaf_count(), 0);
+    }
+
+    /// Appending through the peaks alone tracks the full accumulator leaf
+    /// for leaf: same peaks, same root, same count, at every size.
+    #[test]
+    fn peaks_append_matches_the_full_accumulator() {
+        let mut acc = MmrAccumulator::new();
+        let mut peaks = MmrPeaks::empty();
+        for i in 0..40u8 {
+            acc.append(item(i));
+            peaks = peaks.append(&item(i));
+            assert_eq!(peaks, acc.peaks(), "after {} leaves", i + 1);
+            assert_eq!(peaks.root(), acc.get_root(), "after {} leaves", i + 1);
+            assert_eq!(peaks.leaf_count(), u64::from(i) + 1);
+        }
+        // A different leaf sequence gives different peaks.
+        assert_ne!(
+            MmrPeaks::empty().append(&item(1)),
+            MmrPeaks::empty().append(&item(2))
+        );
     }
 
     #[test]

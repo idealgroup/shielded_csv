@@ -163,7 +163,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// Accept a client's sigil into the publication queue.
     ///
     /// Uniqueness is enforced from the publisher's own consensus view (the
-    /// [`is_spent`](glass_core::ledger::WindowState::is_spent) check below over its window `B`), not
+    /// [`nullifier_is_spent`](glass_core::ledger::Ledger::nullifier_is_spent) check below, the rule the next block applies), not
     /// from a client-supplied proof: in the real protocol the nullifier's
     /// uniqueness is proven inside the client PCD, so nothing about it is
     /// transported alongside the sigil.
@@ -184,7 +184,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         if !validator.anchor_is_fresh(&sigil.anchor) {
             return Err(SubmitError::StaleAnchor);
         }
-        if validator.window().is_spent(&nullifier) {
+        if validator.nullifier_is_spent(&nullifier) {
             return Err(SubmitError::Spent);
         }
         drop(validator);
@@ -281,12 +281,12 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         Ok(outcome)
     }
 
-    /// Drop queued sigils whose nullifier is now spent within the validator's
-    /// window (e.g. landed on-chain by our own flush or another publisher).
+    /// Drop queued sigils whose nullifier the next block would refuse as
+    /// spent (e.g. landed on-chain by our own flush or another publisher).
     fn prune_queue(&mut self) {
         let validator = self.validator.lock().unwrap();
         self.queue
-            .retain(|sigil| !validator.window().is_spent(&sigil.nullifier()));
+            .retain(|sigil| !validator.nullifier_is_spent(&sigil.nullifier()));
     }
 }
 

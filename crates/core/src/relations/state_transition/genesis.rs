@@ -64,16 +64,14 @@ pub fn genesis(id: ID, state: AccountState) -> super::Account {
         "σ.anchor is not the id's bound ledger accumulator"
     );
     assert_eq!(state.balance, Value::default(), "genesis balance != 0");
-    assert!(
-        state.received_coins.is_empty(),
+    assert_eq!(
+        state.received,
+        crate::claim::coin::CoinAccumulatorRoot::empty(),
         "genesis account has received coins"
     );
-    assert!(
-        state.sent_coins.is_empty(),
-        "genesis account has sent coins"
-    );
-    assert!(
-        state.finalised_sent_coins.is_empty(),
+    assert_eq!(state.sent_count(), 0, "genesis account has sent coins");
+    assert_eq!(
+        state.finalised_index, 0,
         "genesis account has finalised coins"
     );
     assert!(
@@ -84,7 +82,8 @@ pub fn genesis(id: ID, state: AccountState) -> super::Account {
     let proof = super::AccountValidityProof {
         relation: super::RelationProof::Genesis(GenesisProof),
         anchor: state.anchor,
-        finalised_root: state.finalised_root(),
+        sent_root: state.sent_root(),
+        finalised_index: state.finalised_index,
     };
     super::Account { state, proof }
 }
@@ -99,7 +98,7 @@ mod tests {
     fn valid_genesis(seed: IDSeed, ledger_state: StateRoot) -> (ID, AccountState) {
         let (id, mut state) = crate::testing::genesis_account_state_at(seed, ledger_state);
         // A well-formed genesis witness has already drawn its nonce.
-        state.nullifier_nonce = Some(secp256k1::SecretKey::from_slice(&[9u8; 32]).unwrap());
+        state.nullifier_nonce = Some(crate::testing::even_nonce(9));
         (id, state)
     }
 
@@ -110,23 +109,27 @@ mod tests {
         assert!(genesis(id, state).proof.verify());
     }
 
-    /// The proof's public inputs are the state's anchor and finalised-coins
-    /// root, and an account whose proof restates either is not fit to
-    /// advance.
+    /// The proof's public inputs are the state's anchor, sent root and
+    /// finalised index, and an account whose proof restates any of them is
+    /// not fit to advance.
     #[test]
-    fn the_proof_carries_the_states_anchor_and_finalised_root() {
+    fn the_proof_carries_the_states_anchor_sent_root_and_finalised_index() {
         let (id, state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
         let account = genesis(id, state);
         assert_eq!(account.proof.anchor, account.state.anchor);
         assert_eq!(
-            account.proof.finalised_root,
+            account.proof.sent_root,
             crate::claim::coin::CoinAccumulatorRoot::empty()
         );
+        assert_eq!(account.proof.finalised_index, 0);
         assert!(account.verify());
 
         let mut restated = account.clone();
-        restated.proof.finalised_root = crate::claim::coin::CoinAccumulatorRoot([7u8; 32]);
+        restated.proof.sent_root = crate::claim::coin::CoinAccumulatorRoot([7u8; 32]);
         assert!(!restated.verify());
+        let mut finalised = account.clone();
+        finalised.proof.finalised_index = 1;
+        assert!(!finalised.verify());
         let mut moved = account;
         moved.proof.anchor = StateRoot([7u8; 32]);
         assert!(!moved.verify());

@@ -132,9 +132,7 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
         .proof;
     let finalised = wallet.ratchet(&landed, &vpub, &chain).unwrap();
     assert_eq!(finalised, vec![coin.anchored(landed.signed_root.root)]);
-    let proof = wallet
-        .coin_proof(&CoinCode::new(&coin), &MmrConsistencyProof::identity())
-        .unwrap();
+    let proof = wallet.coin_proof(&CoinCode::new(&coin)).unwrap();
     anchor(&mut recipient_wallet, &vrpc, landed.signed_root.root);
     recipient_wallet
         .receive_proof(&proof, &MmrConsistencyProof::identity())
@@ -394,9 +392,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
         .root_consistency_between(&alice.ledger_state(), &landed.signed_root.root)
         .unwrap();
     alice.ratchet(&landed, &vpub, &chain.proof).unwrap();
-    let proof = alice
-        .coin_proof(&code, &MmrConsistencyProof::identity())
-        .unwrap();
+    let proof = alice.coin_proof(&code).unwrap();
     // Bob moves to the root the publication verifies under and credits the
     // coin *as Alice recorded it* — the proof names the payee, so one for
     // someone else would be refused here.

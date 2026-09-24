@@ -687,12 +687,11 @@ impl GlassWallet {
     }
 
     /// The coin proof for a sent payment (by history id), once its
-    /// finalisation is ratcheted on. Returns `{ proof, chain }` — `proof` is
-    /// the handoff string; `chain` names who served the consistency proof
-    /// for a coin from an earlier ratchet, else null.
+    /// finalisation is ratcheted on. Returns `{ proof }`, the handoff
+    /// string; it is built from the keyfile alone.
     pub async fn coin_proof(&self, payment: u64) -> Result<JsValue, JsValue> {
         let service = self.service.clone();
-        let Proven { proof, chain } = service
+        let Proven { proof } = service
             .borrow()
             .coin_proof_for(payment)
             .await
@@ -700,11 +699,9 @@ impl GlassWallet {
         #[derive(Serialize)]
         struct View {
             proof: String,
-            chain: Option<String>,
         }
         to_js(&View {
             proof: proof.to_string(),
-            chain: chain.map(|s| s.to_string()),
         })
     }
 

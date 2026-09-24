@@ -7,7 +7,7 @@ use crate::{
 use bitcoin::Network;
 use bitcoin::bip32::{ChildNumber, Xpriv};
 use rand::{RngExt, rngs::StdRng};
-use secp256k1::{Keypair, SECP256K1, SecretKey, XOnlyPublicKey};
+use secp256k1::{Keypair, Parity, SECP256K1, SecretKey, XOnlyPublicKey};
 use serde::{Deserialize, Serialize};
 
 /// An account identifier: the spec's `id = (seed, com(ledger))`.
@@ -72,6 +72,12 @@ pub(crate) mod tag {
     /// The re-hash step of the digest→scalar mapping in
     /// [`IDSeed::genesis_privkey`].
     pub const KEY_RETRY: u8 = 0x05;
+    /// [`IDSeed::master_xpriv`] — the BIP32 master the ephemeral keys after
+    /// genesis descend from.
+    pub const KEY_SCHEDULE: u8 = 0x06;
+    /// The message a sigil's signature is over: the account commitment and
+    /// the sigil anchor (`claim::sigil`).
+    pub const SIGIL_MESSAGE: u8 = 0x07;
 }
 
 impl Resource for ID {
@@ -93,9 +99,23 @@ impl IDSeed {
         Self(rng.random())
     }
 
-    /// The BIP32 master key derived from this seed.
-    pub fn master_xpriv(&self) -> Xpriv {
-        Xpriv::new_master(Network::Bitcoin, &self.0).expect("a 32-byte seed is a valid master key")
+    /// The BIP32 master key the ephemeral keys after genesis descend from:
+    ///
+    /// ```text
+    /// master = H(0x06 ‖ seed ‖ ledger_accumulator)
+    /// ```
+    ///
+    /// The accumulator is in the preimage so that one seed bound at two
+    /// accumulators — two identities — has two disjoint key schedules, not
+    /// one shared past the genesis key. **Layout is protocol format.**
+    pub fn master_xpriv(&self, ledger_accumulator: &Digest) -> Xpriv {
+        let entropy = hash_bytes(&Self::tagged(
+            tag::KEY_SCHEDULE,
+            &self.0,
+            ledger_accumulator,
+        ));
+        Xpriv::new_master(Network::Bitcoin, &entropy)
+            .expect("a 32-byte digest is a valid master key")
     }
 
     /// The account's **identity**: the ID hashed — the spec's
@@ -172,12 +192,13 @@ impl IDSeed {
     ///
     /// # Digest → secp256k1 scalar
     ///
-    /// A Keccak digest is a uniform 256-bit string, while secp256k1's group
-    /// order `n` is slightly below `2^256`, so a digest can land outside
-    /// `[1, n)` — with probability about `2^-128`, but the mapping still has to
-    /// be total. Re-randomising is not an option (the derivation must stay
-    /// deterministic), so a rejected base digest is re-hashed with an appended
-    /// counter byte, the counter rising until one is valid. The counter is
+    /// The scalar `x` is used as drawn by the Initialise relation's
+    /// `k + e·x = s`, and BIP340 signs under the even-Y representative of
+    /// `[x]G`, so a candidate is accepted only when it is in `[1, n)` *and*
+    /// its point has even Y — the spec's rejection sampling, made
+    /// deterministic: a rejected candidate is re-hashed with an appended
+    /// counter byte, the counter rising until one is accepted. Half of all
+    /// candidates pass the parity test, so the search is short; the counter is
     /// part of the format for the same reason the preimage ordering is.
     ///
     /// Each candidate hashes the *base* digest rather than the previous
@@ -186,15 +207,15 @@ impl IDSeed {
     /// without repeating the search.
     pub fn genesis_privkey(&self, ledger_accumulator: &Digest) -> PrivateKey {
         let base = hash_bytes(&Self::tagged(tag::GENESIS_KEY, &self.0, ledger_accumulator));
-        if let Ok(secret) = SecretKey::from_slice(&base) {
+        if let Some(secret) = even_y_scalar(&base) {
             return PrivateKey(secret);
         }
         for counter in 0u8..=u8::MAX {
-            if let Ok(secret) = SecretKey::from_slice(&Self::genesis_key_at(&base, counter)) {
+            if let Some(secret) = even_y_scalar(&Self::genesis_key_at(&base, counter)) {
                 return PrivateKey(secret);
             }
         }
-        unreachable!("256 consecutive digests outside the secp256k1 group order")
+        unreachable!("256 consecutive candidates rejected")
     }
 
     /// The genesis-key candidate at retry `counter`: `H(0x05 ‖ base ‖
@@ -214,9 +235,10 @@ impl IDSeed {
     ///
     /// Index 0 is the genesis key, [`Self::genesis_privkey`], which the spec
     /// fixes as `H(id)`. Every later index is the BIP32 child at `index + 1`
-    /// of the seed's master key. Children 0 and 1 go unused: 0 was the old
-    /// identity key, which an ID-committing address no longer needs, and 1 was
-    /// genesis, which is not BIP32-derived at all.
+    /// of the master key [`Self::master_xpriv`] derives from the seed and the
+    /// accumulator. Children 0 and 1 go unused: 0 was the old identity key,
+    /// which an ID-committing address no longer needs, and 1 was genesis,
+    /// which is not BIP32-derived at all.
     ///
     /// Deriving the whole schedule from `(seed, accumulator, index)` is what
     /// lets an account state carry three consecutive keys — the one it already
@@ -226,9 +248,18 @@ impl IDSeed {
     pub fn ephemeral_privkey(&self, ledger_accumulator: &Digest, index: u32) -> PrivateKey {
         match index {
             0 => self.genesis_privkey(ledger_accumulator),
-            n => PrivateKey::derive(&self.master_xpriv(), n + 1),
+            n => PrivateKey::derive(&self.master_xpriv(ledger_accumulator), n + 1),
         }
     }
+}
+
+/// `bytes` as a secp256k1 scalar, if it lies in `[1, n)` and its point has
+/// even Y — the scalars the genesis relation uses as drawn, since BIP340
+/// carries points x-only and signs under the even-Y representative.
+pub fn even_y_scalar(bytes: &Digest) -> Option<SecretKey> {
+    SecretKey::from_slice(bytes)
+        .ok()
+        .filter(|secret| secret.x_only_public_key(SECP256K1).1 == Parity::Even)
 }
 
 /// An account's ephemeral private key (a secp256k1 secret key).
@@ -319,5 +350,55 @@ impl Address {
 
     pub fn to_bytes(self) -> Digest {
         self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The whole key schedule is a function of the seed *and* the
+    /// accumulator: one seed bound at two accumulators yields two identities
+    /// with disjoint keys at every index, while the same binding reproduces
+    /// the same schedule.
+    #[test]
+    fn the_key_schedule_binds_the_accumulator_at_every_index() {
+        let seed = IDSeed([7u8; 32]);
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        for index in 0..4 {
+            assert_eq!(
+                seed.ephemeral_privkey(&a, index),
+                seed.ephemeral_privkey(&a, index),
+                "deterministic at {index}"
+            );
+            assert_ne!(
+                seed.ephemeral_privkey(&a, index),
+                seed.ephemeral_privkey(&b, index),
+                "distinct across accumulators at {index}"
+            );
+        }
+        // Consecutive indices are distinct keys, and the genesis key is the
+        // spec's `H(id)` rather than a BIP32 child.
+        assert_ne!(seed.ephemeral_privkey(&a, 1), seed.ephemeral_privkey(&a, 2));
+        assert_eq!(seed.ephemeral_privkey(&a, 0), seed.genesis_privkey(&a));
+        assert_ne!(seed.identity(&a), seed.identity(&b));
+    }
+
+    /// The genesis key's point has even Y for every seed, so the Initialise
+    /// relation can use the scalar as drawn; roughly half the raw digests
+    /// fail that and take the retry path.
+    #[test]
+    fn the_genesis_key_always_has_an_even_y_point() {
+        let mut retried = 0;
+        for byte in 0..64u8 {
+            let seed = IDSeed([byte; 32]);
+            let key = seed.genesis_privkey(&[1u8; 32]);
+            assert_eq!(key.0.x_only_public_key(SECP256K1).1, Parity::Even);
+            let base = hash_bytes(&IDSeed::tagged(tag::GENESIS_KEY, &seed.0, &[1u8; 32]));
+            if even_y_scalar(&base).is_none() {
+                retried += 1;
+            }
+        }
+        assert!(retried > 0, "some seeds take the retry path");
     }
 }

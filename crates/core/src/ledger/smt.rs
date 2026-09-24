@@ -103,6 +103,26 @@ impl SmtAccumulator {
             .expect("in-memory store");
     }
 
+    /// The root the tree rooting to `root` has once `key` is set to `value`,
+    /// given `proof` shows `key` absent from it: the same path recomputed
+    /// with the new leaf. `None` if `proof` does not show `key` absent under
+    /// `root`, or `value` is the all-zero digest that marks an absent key.
+    /// This is how a party holding only a root updates it.
+    pub fn root_after_insert(
+        root: &Digest,
+        key: &Digest,
+        value: &Digest,
+        proof: &CompiledNonInclusionProof,
+    ) -> Option<Digest> {
+        if *value == [0u8; 32] || !Self::verify_compiled_non_inclusion(root, key, proof) {
+            return None;
+        }
+        CompiledMerkleProof(proof.0.clone())
+            .compute_root::<KeccakSmtHasher>(vec![(to_h256(key), to_h256(value))])
+            .ok()
+            .map(|h| to_digest(&h))
+    }
+
     /// Verify a [`CompiledNonInclusionProof`]: recompute the root assuming
     /// `key` maps to the zero (absent) value and compare it to `root`.
     pub fn verify_compiled_non_inclusion(

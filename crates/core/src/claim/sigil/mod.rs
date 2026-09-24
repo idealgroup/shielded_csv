@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     claim::Claim,
-    hash::{Digest, hash_bytes, hash_pair},
-    ledger::{BlockCommitment, HistoricalNonInclusion, StateRoot, block_tree},
-    resource::id::{ID, PrivateKey, PublicKey},
+    hash::{Digest, hash_bytes},
+    ledger::HistoricalNonInclusion,
+    resource::id::{ID, PrivateKey, PublicKey, tag},
     state::account::schnorr_sig::sign_with_custom_nonce,
     state::ledger::Validator,
 };
@@ -65,12 +65,21 @@ impl SchnorrChallenge {
     }
 }
 
-/// The BIP340 message signed by / verified against a sigil: a 32-byte
-/// digest binding the account-state commitment to the anchor (hashed rather
-/// than signed raw, to domain-separate sigil signatures from any other
-/// signature over a digest).
+/// The BIP340 message signed by / verified against a sigil: the tagged hash
+///
+/// ```text
+/// H(0x07 ‖ cm(σ) ‖ anchor)
+/// ```
+///
+/// binding the account-state commitment to the anchor under a domain tag of
+/// its own ([`tag::SIGIL_MESSAGE`]), so a sigil's message can coincide with
+/// no accumulator node or other protocol digest. **Protocol format.**
 fn signing_message(commitment: &AccountStateCommitment, anchor: Digest) -> Message {
-    Message::from_digest(hash_pair(&commitment.0, &anchor))
+    let mut preimage = [0u8; 65];
+    preimage[0] = tag::SIGIL_MESSAGE;
+    preimage[1..33].copy_from_slice(&commitment.0);
+    preimage[33..].copy_from_slice(&anchor);
+    Message::from_digest(hash_bytes(&preimage))
 }
 
 /// BIP340's tagged hash: `SHA256(SHA256(tag) ‖ SHA256(tag) ‖ data)`.
@@ -153,8 +162,8 @@ pub struct Sigil {
     pub pubkey: PublicKey,
     /// Commitment to new account state
     pub msg: AccountStateCommitment,
-    /// The most recent ledger [`StateRoot`] before this sigil's publication
-    /// ([`StateRoot::digest`]), signed alongside `msg`. Lets a (future) fork
+    /// The most recent ledger [`StateRoot`](crate::ledger::StateRoot) before this sigil's publication
+    /// ([`StateRoot::digest`](crate::ledger::StateRoot::digest)), signed alongside `msg`. Lets a (future) fork
     /// check reject a sigil anchored to a block not on the canonical chain,
     /// so it can't be replayed onto a different fork.
     ///
@@ -167,15 +176,25 @@ pub struct Sigil {
 
 impl Sigil {
     /// Whether `signature` is a valid Schnorr signature by this sigil's public
-    /// key over its account-state commitment and anchor.
+    /// key over its account-state commitment and anchor, carrying the
+    /// challenge BIP340 derives for it.
+    ///
+    /// The carried challenge is checked, not just the `(R, s)` pair: the
+    /// inclusion leaf commits it, and the Initialise relation takes it as
+    /// the `e` in `k + e·x = s` rather than recomputing the tagged hash. A
+    /// sigil that landed with any other value would let that equation be
+    /// satisfied for a key other than the one the sigil exposes.
     pub fn verify(&self, signature: &Signature) -> bool {
-        SECP256K1
-            .verify_schnorr(
-                &signature.0,
-                &signing_message(&self.msg, self.anchor),
-                &self.pubkey.0,
-            )
-            .is_ok()
+        let message = signing_message(&self.msg, self.anchor);
+        if SECP256K1
+            .verify_schnorr(&signature.0, &message, &self.pubkey.0)
+            .is_err()
+        {
+            return false;
+        }
+        let r: [u8; 32] = signature.0.serialize()[..32].try_into().expect("32 bytes");
+        let e = bip340_challenge(&r, &self.pubkey.to_bytes(), message.as_ref());
+        signature.1 == SchnorrChallenge(e.to_be_bytes())
     }
 
     /// The nullifier this sigil spends: the nullified account state's ephemeral
@@ -223,8 +242,7 @@ pub const SIGIL_BYTES: usize = 32 + 32 + 32 + 64 + 32;
 /// **This preimage and its ordering are consensus format**: every node computes
 /// the same leaf for the same sigil, and a verifier recomputes it from the four
 /// components a server hands back with the proof paths (see
-/// [`InclusionProof::verify`] /
-/// [`InclusionResponse`](crate::vrpc::InclusionResponse)).
+/// [`InclusionResponse::verify_against_root`](crate::vrpc::InclusionResponse::verify_against_root)).
 ///
 /// Binding the account-state commitment and the signature — the spec's
 /// `H(sig, cm(σ))` — is what makes an inclusion proof say "*this transition*
@@ -238,7 +256,7 @@ pub const SIGIL_BYTES: usize = 32 + 32 + 32 + 64 + 32;
 /// sigil's own signature, which is bound here, but it is not something an
 /// inclusion proof needs to re-open.
 ///
-/// # Why one flat [`hash_bytes`] and not nested [`hash_pair`]s
+/// # Why one flat [`hash_bytes`] and not nested [`hash_pair`](crate::hash::hash_pair)s
 ///
 /// All four components are fixed-width, so concatenating them is already
 /// unambiguous — nesting would buy nothing and cost extra compressions.
@@ -348,42 +366,6 @@ pub fn decode_bundle(bytes: &[u8]) -> Option<Bundle> {
     crate::wire::decode_exact(bytes)
 }
 
-/// Inclusion of a whole sigil in ledger history, against a committed
-/// [`StateRoot`]: the record fields are the block-tree leaf's preimage
-/// ([`inclusion_leaf`]), `block_proof` places that leaf in its block's sigil
-/// tree, and `block` authenticates the tree's root at the block's history
-/// ordinal — so the proof attests *which transition* landed, *who submitted
-/// it*, and *in which block*. Tampering with any component — even leaving the
-/// nullifier and the paths untouched — makes [`Self::verify`] fail.
-#[derive(Debug, Clone)]
-pub struct InclusionProof {
-    pub nullifier: Nullifier,
-    /// The account-state commitment the accepted sigil produced.
-    pub commitment: AccountStateCommitment,
-    /// The signature authorising it.
-    pub signature: Signature,
-    /// The publisher whose signed bundle carried it onto the DA layer.
-    pub publisher: PublicKey,
-    /// Path from the record's leaf to `block.sigil_root`.
-    pub block_proof: block_tree::BlockTreeProof,
-    /// The accepting block, authenticated against `root`.
-    pub block: BlockCommitment,
-    pub root: StateRoot,
-}
-
-impl InclusionProof {
-    pub fn verify(&self) -> bool {
-        let leaf = inclusion_leaf(
-            &self.nullifier,
-            &self.commitment,
-            &self.signature,
-            &self.publisher,
-        );
-        block_tree::verify(&self.block.sigil_root, &leaf, &self.block_proof)
-            && self.block.verify(&self.root.digest())
-    }
-}
-
 impl Claim for Sigil {
     type Resource = ID;
     // Open question (maintainer): `Validator` as the sigil's `State` may be
@@ -396,12 +378,14 @@ impl Claim for Sigil {
     type ValidityProof = Signature;
     type SerialNumber = PublicKey;
 
-    type InclusionProof = InclusionProof;
+    /// The one inclusion proof there is: the block-tree path plus the block
+    /// as the newest leaf of the root it is served under.
+    type InclusionProof = crate::vrpc::InclusionResponse;
 }
 
 impl PrivateKey {
     /// Sign an account-state commitment anchored to `anchor` (the most recent
-    /// [`StateRoot::digest`] before publication), producing the [`Sigil`]
+    /// [`StateRoot::digest`](crate::ledger::StateRoot::digest) before publication), producing the [`Sigil`]
     /// that carries the nullifier (this key's x-only pubkey), the commitment,
     /// the anchor, and the Schnorr signature over the commitment + anchor.
     pub fn sign_account_state(
@@ -483,6 +467,17 @@ impl PublisherKey {
 mod tests {
     use super::*;
     use crate::testing::{publisher_key, sigil, test_publisher};
+
+    /// A sigil verifies only with the challenge BIP340 derives for its
+    /// signature: the `(R, s)` pair alone is not enough, since the carried
+    /// `e` is what the Initialise relation reads.
+    #[test]
+    fn a_sigil_carrying_another_challenge_does_not_verify() {
+        let mut s = sigil(1);
+        assert!(s.verify(&s.sig));
+        s.sig.1.0[0] ^= 1;
+        assert!(!s.verify(&s.sig));
+    }
 
     #[test]
     fn the_inclusion_leaf_binds_every_component() {

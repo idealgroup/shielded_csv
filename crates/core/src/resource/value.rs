@@ -6,10 +6,16 @@ use serde::{Deserialize, Serialize};
 pub struct Value(pub u64);
 
 impl Value {
-    /// Add `rhs`, returning `None` on overflow (a coin can never mint value out
-    /// of an overflow).
+    /// Add `rhs`, returning `None` if the sum wraps or exceeds
+    /// [`MAX_MONEY`](crate::parameters::MAX_MONEY): a coin can never mint
+    /// value out of an overflow, and no balance exceeds the supply bound.
     pub fn checked_add(self, rhs: Value) -> Option<Value> {
-        self.0.checked_add(rhs.0).map(Value)
+        self.0.checked_add(rhs.0).map(Value).filter(Value::in_range)
+    }
+
+    /// Whether the amount is within `[0, MAX_MONEY]`.
+    pub fn in_range(&self) -> bool {
+        self.0 <= crate::parameters::MAX_MONEY
     }
 
     /// Subtract `rhs`, returning `None` if the balance is too small — the guard

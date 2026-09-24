@@ -25,7 +25,10 @@
 //!    whole),
 //! 2. checks the sigil signature,
 //! 3. rejects nullifiers already seen within the window (double spends),
-//!    including duplicates inside the same block,
+//!    including duplicates inside the same block — the window a candidate
+//!    block `n` is checked against is nullifier-bearing blocks `(n − B, n]`,
+//!    so the oldest block still in the SMT, which this block would push out,
+//!    no longer counts ([`Ledger::nullifier_is_spent`]),
 //! 4. appends accepted nullifiers to the accumulators, and
 //! 5. if the block contributed at least one nullifier, enters it into the
 //!    window and expires the oldest window block beyond
@@ -68,11 +71,12 @@ pub use crate::ledger::state::{Archival, Pruned, SigilCheckpoint, SigilStore, Wi
 
 #[derive(Debug, Clone, Copy)]
 pub struct LedgerConfig {
-    /// The *consensus* uniqueness window `B`: nullifiers must be unique among
-    /// the last `window_blocks` DA blocks that contributed at least one
-    /// accepted nullifier. Blocks without accepted nullifiers do not occupy a
-    /// window slot. Every node runs the same `B` — the SMT always expires
-    /// after `B` blocks, so all nodes agree on the SMT root.
+    /// The *consensus* uniqueness window `B`: a nullifier is admitted into
+    /// nullifier-bearing block `n` only if it appears in none of blocks
+    /// `(n − B, n]`, so a nullifier published in block `j` is spendable
+    /// again in block `j + B`. Blocks without accepted nullifiers do not
+    /// occupy a window slot. Every node runs the same `B` — the SMT always
+    /// expires after `B` blocks, so all nodes agree on the SMT root.
     ///
     /// Whether the ledger keeps sigil records is chosen at the type level by
     /// its [`SigilStore`] parameter; the accumulators this value governs are
@@ -742,6 +746,28 @@ impl<I: SigilStore> Ledger<I> {
         self.fresh_anchors().contains(anchor)
     }
 
+    /// The nullifiers of the oldest block still in the SMT, if the next
+    /// nullifier-bearing block would push it out of the window: the SMT
+    /// holds the last `B` blocks, and a candidate block `n` is checked
+    /// against `(n − B, n]`, which that block is no longer in. Empty while
+    /// the window is not yet full.
+    fn leaving_window(&self) -> Vec<Nullifier> {
+        let live = self.blocks.len() - self.expired_prefix;
+        if live >= self.config.window_blocks as usize {
+            self.blocks[self.expired_prefix].nullifiers()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Whether the next nullifier-bearing block would refuse `nullifier` as
+    /// spent: it is in the SMT and not in the block about to leave the
+    /// window. The rule [`Self::ingest_block`]
+    /// applies, for a publisher to refuse ahead of time.
+    pub fn nullifier_is_spent(&self, nullifier: &Nullifier) -> bool {
+        self.window.is_spent(nullifier) && !self.leaving_window().contains(nullifier)
+    }
+
     /// The root this ledger had right after the block at history `ordinal`
     /// — the root a publication proof for a sigil in that block is served
     /// under, so that an account anchoring at it is anchored at the block.
@@ -788,6 +814,7 @@ impl<I: SigilStore> Ledger<I> {
         // Computed once per block, against the history as it stood entering
         // this block.
         let fresh_anchors = self.fresh_anchors();
+        let leaving = self.leaving_window();
         for payload in payloads {
             // An unsigned, mis-signed, or malformed bundle is rejected whole —
             // its sigils are never attributable, so none of them are accepted.
@@ -801,7 +828,7 @@ impl<I: SigilStore> Ledger<I> {
                 // leaves and can never be spent.
                 let valid = nullifier != Nullifier::RESERVED
                     && sigil.verify(&sigil.sig)
-                    && !self.window.is_spent(&nullifier)
+                    && (leaving.contains(&nullifier) || !self.window.is_spent(&nullifier))
                     && !nullifiers.contains(&nullifier)
                     && fresh_anchors.contains(&sigil.anchor);
                 if valid {
@@ -816,12 +843,12 @@ impl<I: SigilStore> Ledger<I> {
             }
         }
 
-        self.window.apply(&nullifiers);
         let accepted_count = accepted.len();
         // Only blocks that contributed a nullifier occupy a window slot, so
-        // empty or fully rejected blocks never advance the window. Expiry
-        // runs after the push: the window at check time was the previous
-        // `window_blocks` nullifier-bearing blocks.
+        // empty or fully rejected blocks never advance the window. The block
+        // leaving the window is expired before this block's nullifiers are
+        // applied: a nullifier accepted here exactly `B` blocks after its
+        // last occurrence must survive that occurrence's expiry.
         if !nullifiers.is_empty() {
             // The block's sigil tree: one leaf per accepted sigil, in order.
             let leaves: Vec<Digest> = accepted.iter().map(SigilRecord::inclusion_leaf).collect();
@@ -841,6 +868,7 @@ impl<I: SigilStore> Ledger<I> {
                 self.window.expire(&expired);
                 self.expired_prefix += 1;
             }
+            self.window.apply(&nullifiers);
             // Retention: drop history-only entries beyond `retention_blocks`.
             while self.blocks.len() > self.config.retention_blocks as usize {
                 self.blocks.pop_front().expect("blocks is non-empty");
@@ -1080,9 +1108,12 @@ impl<I: SigilStore> Ledger<I> {
     /// Locate the sigil that spent `nullifier` within the retained blocks
     /// (`B'` reach) and prove its inclusion: the record, its path in the
     /// block's sigil tree, and the block's commitment at its history ordinal,
-    /// under [`Self::root_after`] the block. Newest occurrence first (a nullifier can recur once out of the
-    /// uniqueness window). `None` if no retained block accepted it — the
-    /// caller falls back to an archive.
+    /// under [`Self::root_after`] the block. The earliest retained occurrence,
+    /// as the archive's full-history lookup answers: a nullifier can recur
+    /// once out of the uniqueness window, but its first landing is the
+    /// finalisation, and a later sigil under the same key is only ever its
+    /// owner forking the account. `None` if no retained block accepted it —
+    /// the caller falls back to an archive.
     ///
     /// Every shape serves this: the retained blocks carry their records, so
     /// recent inclusion needs no sigil log.
@@ -1091,7 +1122,7 @@ impl<I: SigilStore> Ledger<I> {
         nullifier: &Nullifier,
     ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
         let deque_start = self.history_leaf_count() - self.blocks.len() as u64;
-        for (idx, entry) in self.blocks.iter().enumerate().rev() {
+        for (idx, entry) in self.blocks.iter().enumerate() {
             let Some(position) = entry
                 .records
                 .iter()
@@ -1435,13 +1466,20 @@ mod tests {
         let outcome = node.ingest_block(1000, [block(&[1])]);
         assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
 
-        // Two nullifier-bearing blocks push block 1 out of the window (B=2)…
+        // One more nullifier-bearing block makes the next one block `1 + B`
+        // (B=2): the window `(n − B, n]` for that block no longer holds block
+        // 1, so its nullifier is spendable again exactly `B` blocks on, even
+        // though the SMT still holds it until the block is recorded.
         node.ingest_block(1001, [block(&[2])]);
-        node.ingest_block(1002, [block(&[3])]);
-
-        // …making its nullifier spendable again.
-        let outcome = node.ingest_block(1003, [block(&[1])]);
-        assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
+        assert!(node.window().is_spent(&sigil(1).nullifier()));
+        assert!(!node.nullifier_is_spent(&sigil(1).nullifier()));
+        assert!(node.nullifier_is_spent(&sigil(2).nullifier()));
+        let outcome = node.ingest_block(1002, [block(&[1, 2])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (1, 1));
+        // The committed SMT at that block holds exactly the last B blocks.
+        assert!(node.window().is_spent(&sigil(1).nullifier()));
+        assert!(node.window().is_spent(&sigil(2).nullifier()));
+        assert_eq!(node.sigils().log().blocks(), 4);
     }
 
     #[test]
@@ -1449,6 +1487,38 @@ mod tests {
         let mut node = archival_test_node(2);
         let outcome = node.ingest_block(1, [block(&[5, 5])]);
         assert_eq!((outcome.accepted, outcome.rejected), (1, 1));
+    }
+
+    /// A nullifier published again once out of the window has two landings;
+    /// both the retained-block lookup and the full-history one answer with
+    /// the first, which is the finalisation.
+    #[test]
+    fn inclusion_lookups_serve_the_first_landing_of_a_recurring_nullifier() {
+        let mut node = Ledger::<Archival>::new(LedgerConfig::with_retention(2, 8));
+        node.ingest_block(1, [block(&[5])]);
+        node.ingest_block(2, [block(&[6])]);
+        // Block 3 is `1 + B`: the same nullifier is admitted again.
+        let outcome = node.ingest_block(3, [block(&[5])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
+
+        let nullifier = sigil(5).nullifier();
+        let (_, _, recent) = node.recent_nullifier_inclusion(&nullifier).unwrap();
+        let (_, _, archived) = node.prove_nullifier_inclusion(&nullifier).unwrap();
+        assert_eq!(recent.ordinal, 1);
+        assert_eq!(archived.ordinal, 1);
+        assert_eq!(recent, archived);
+    }
+
+    /// Consensus recomputes the challenge and refuses a sigil carrying any
+    /// other: the leaf commits `e`, and a relation reads it back.
+    #[test]
+    fn rejects_a_sigil_carrying_a_challenge_other_than_its_own() {
+        let mut node = archival_test_node(2);
+        let mut forged = sigil(5);
+        forged.sig.1.0[0] ^= 1;
+        let outcome = node.ingest_block(1, [bundle(&[forged])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
+        assert_eq!(node.history_leaf_count(), 1);
     }
 
     #[test]

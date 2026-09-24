@@ -9,10 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     account::AccountState,
-    claim::{
-        coin::{Coin, CoinAccumulatorRoot},
-        sigil::Sigil,
-    },
+    claim::{coin::CoinAccumulatorRoot, sigil::Sigil},
     ledger::{SignedRoot, StateRoot, mmr::MmrAccumulator, mmr::MmrConsistencyProof},
     relations::exclusion::ExclusionEvidence,
     vrpc::InclusionResponse,
@@ -45,37 +42,42 @@ impl RelationProof {
 }
 
 /// An account's validity proof: the [`RelationProof`] of the transition that
-/// last advanced it, together with two fields of the state it attests as the
-/// proof's **public inputs** — the account's **anchor**
-/// ([`AccountState::anchor`]) and the root of its finalised sent coins
-/// ([`AccountState::finalised_root`]).
+/// last advanced it, together with three fields of the state it attests as
+/// the proof's **public inputs** — the account's **anchor**
+/// ([`AccountState::anchor`]), the root of its sent coins
+/// ([`AccountState::sent_root`]) and its finalised index
+/// ([`AccountState::finalised_index`]).
 ///
-/// Both are public because a verifier holding only the proof has to read
+/// They are public because a verifier holding only the proof has to read
 /// them: a coin proof ([`crate::relations::coin::CoinProof`]) carries the
 /// sender's account validity proof, and the receiver opens the coin against
-/// `finalised_root` and checks `anchor` is a root the validator stands behind
-/// *outside* the circuit, by [`Self::anchor_is_attested`] — a signature
-/// check no relation can make. The coin's own time — the root of the ratchet
-/// that finalised it — is that anchor or an earlier one the proof chains to
-/// it, so it follows.
+/// `sent_root`, checks its index is below `finalised_index`, takes `anchor`
+/// as the coin's time, and checks `anchor` is a root the validator stands
+/// behind *outside* the circuit, by [`Self::anchor_is_attested`] — a
+/// signature check no relation can make.
 ///
 /// Inside the circuit each public input is constrained equal to the field of
 /// the state being attested; [`Account::verify`] is that constraint, made on
 /// the stub. Every relation produces the same proof type, so every one
-/// carries both: [`genesis::genesis`] sets them, [`initialise::initialise`]
-/// and [`ratchet::ratchet`] move them, and the rest pass them through
-/// ([`Self::advanced_by`]).
+/// carries all three: [`genesis::genesis`] sets them,
+/// [`initialise::initialise`] and [`ratchet::ratchet`] move the anchor and
+/// the index, [`outgoing_coin`] moves the root, and the rest pass them
+/// through ([`Self::advanced_by`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountValidityProof {
     pub relation: RelationProof,
     /// The attested state's `anchor`: the root its finalising sigil's
     /// publication proof was verified under, or, for an account that has never
-    /// published, the accumulator its ID is bound to.
+    /// published, the accumulator its ID is bound to. The time of every coin
+    /// a proof at this anchor hands over.
     pub anchor: StateRoot,
-    /// The attested state's finalised-sent-coins root: what a coin proof
-    /// opens the coin's leaf against. The all-zero digest until the account
-    /// has finalised a coin.
-    pub finalised_root: CoinAccumulatorRoot,
+    /// The attested state's sent-coins root: what a coin proof opens the
+    /// coin's leaf against. The all-zero digest until the account has sent a
+    /// coin.
+    pub sent_root: CoinAccumulatorRoot,
+    /// How many leading sent coins the attested state has finalised: a coin
+    /// proof's coin must sit below this index.
+    pub finalised_index: u64,
 }
 
 impl AccountValidityProof {
@@ -84,11 +86,19 @@ impl AccountValidityProof {
         self.relation.verify()
     }
 
-    /// The proof of a transition that leaves both public inputs where they
-    /// are: neither the anchor nor the finalised coins move outside a
-    /// publication.
+    /// The proof of a transition that leaves every public input where it is.
     pub fn advanced_by(self, relation: RelationProof) -> Self {
         Self { relation, ..self }
+    }
+
+    /// The proof of a transition that appended a sent coin, moving the sent
+    /// root and nothing else.
+    pub fn with_sent_root(self, relation: RelationProof, sent_root: CoinAccumulatorRoot) -> Self {
+        Self {
+            relation,
+            sent_root,
+            ..self
+        }
     }
 
     /// Whether `anchor` is a root the ledger's validator stands behind:
@@ -124,9 +134,11 @@ impl AccountValidityProof {
 /// publication verifies under — the one the ledger had right after the
 /// sigil's block, which
 /// [`crate::vrpc::InclusionResponse::verify_against_root`] proves that
-/// root's newest leaf. `proof.finalised_root` likewise tracks
-/// `state.finalised_root()`, which only those two relations change. Every
-/// other relation passes all of it through untouched.
+/// root's newest leaf. `proof.finalised_index` likewise tracks
+/// `state.finalised_index`, which only those two relations change, and
+/// `proof.sent_root` tracks `state.sent_root()`, which only
+/// [`outgoing_coin`] changes. Every other relation passes all of it through
+/// untouched.
 /// Where a later relation needs the anchor's place in history — the start of
 /// an exclusion range — it takes a proof locating the root, never a number.
 #[derive(Debug, Clone)]
@@ -137,14 +149,15 @@ pub struct Account {
 
 impl Account {
     /// Whether this account is fit to be advanced: its proof verifies, and
-    /// the public inputs the proof carries — anchor and finalised-coins root
-    /// — are the state's own. They are set together by every relation, but
-    /// each is a witness on its own, and the proof's are the ones a third
-    /// party reads.
+    /// the public inputs the proof carries — anchor, sent root and finalised
+    /// index — are the state's own. They are set together by every relation,
+    /// but each is a witness on its own, and the proof's are the ones a
+    /// third party reads.
     pub fn verify(&self) -> bool {
         self.proof.verify()
             && self.proof.anchor == self.state.anchor
-            && self.proof.finalised_root == self.state.finalised_root()
+            && self.proof.sent_root == self.state.sent_root()
+            && self.proof.finalised_index == self.state.finalised_index
     }
 }
 
@@ -172,7 +185,7 @@ impl Account {
 ///   published on-chain. (ξ commits to the state it nullifies; `claimed`'s
 ///   own commitment is opened by the *next* sigil.)
 /// - key schedule shifted down one slot, state anchored where ξ actually
-///   landed, its outgoing coins moved into the finalised set.
+///   landed, every sent coin finalised.
 ///
 /// `claimed.nullifier_pubkey` is picked at random and so has no formula to
 /// check against: it is copied from `claimed` into the expected state before
@@ -195,9 +208,10 @@ impl Account {
 /// it does not move. Every account holds a real root from birth, the genesis
 /// root at the least, so there is no first move exempt from that proof.
 ///
-/// `finalising` carries the plaintext of the coins moving from `sentCoins`
-/// into `finalisedOutgoingCoins`, whose anchors this sets to the same root
-/// the account anchors at.
+/// Finalising the sent coins is one assignment: `finalisedIndex` becomes
+/// the sent count, read off the accumulator's peaks. The accumulator does
+/// not move — a coin's leaf is fixed when it is sent — and the coins take the
+/// account's anchor as their time from the proof that hands them over.
 ///
 /// `window_blocks` is the consensus uniqueness window `B`, the one public
 /// input the evidence checks need: the ledger's rule, held by the verifier,
@@ -211,7 +225,6 @@ fn check_advance(
     sigil: &Sigil,
     exclusion: &ExclusionEvidence,
     publication: &InclusionResponse,
-    finalising: &[Coin],
     blind: u128,
     ledger_consistency: &MmrConsistencyProof,
     window_blocks: u32,
@@ -268,16 +281,10 @@ fn check_advance(
     );
     expected.anchor = published_at;
     expected.ledger_state = ledger_state;
-    // Move coins from sentCoins to finalisedOutgoingCoins, setting each one's
-    // anchor: `finalising` must be exactly those coins, in order.
-    let sent = std::mem::take(&mut expected.sent_coins);
-    assert_eq!(
-        sent, finalising,
-        "the coins presented for finalisation are not this state's sent coins"
-    );
-    expected
-        .finalised_sent_coins
-        .extend(finalising.iter().map(|coin| coin.anchored(published_at)));
+    // Every coin sent so far is finalised by this publication: the sigil
+    // committed to the whole sent accumulator, so the watermark moves to its
+    // count.
+    expected.finalised_index = expected.sent_count();
 
     assert_eq!(
         *claimed, expected,
@@ -287,6 +294,7 @@ fn check_advance(
     AccountValidityProof {
         relation,
         anchor: published_at,
-        finalised_root: claimed.finalised_root(),
+        sent_root: claimed.sent_root(),
+        finalised_index: claimed.finalised_index,
     }
 }

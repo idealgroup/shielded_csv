@@ -38,6 +38,7 @@ pub fn update_outgoing_coin_accumulator(
     coin: Coin,
 ) -> super::Account {
     assert!(state.verify(), "account validity proof does not verify");
+    assert!(coin.amount.in_range(), "coin value out of range");
     assert!(state.state.balance >= coin.amount, "insufficient balance");
     // A coin's anchor is set by the ratchet that finalises it, so an outgoing
     // one has none yet. `coin_identifier` does not cover the anchor but the
@@ -48,7 +49,7 @@ pub fn update_outgoing_coin_accumulator(
         "an outgoing coin already carries an anchor"
     );
 
-    let index = state.state.sent_coins.len() as u32;
+    let index = state.state.sent_count();
 
     let mut expected = state.state;
     expected.balance = expected
@@ -62,17 +63,23 @@ pub fn update_outgoing_coin_accumulator(
         coin_identifier(expected.hash(), index, coin.recipient, coin.amount),
         "coin identifier does not match its derivation"
     );
-    expected.sent_coins.push(coin);
+    // The leaf joins the sent accumulator through its peaks: the one
+    // append this relation makes, and the only way the sent root moves.
+    expected.sent = expected.sent.append(&coin.outgoing_leaf());
     assert_eq!(
         claimed, expected,
         "claimed state does not match the outgoing-coin update"
     );
 
+    // Appending a coin moves the sent root, the one public input this
+    // relation changes.
+    let sent_root = claimed.sent_root();
     super::Account {
         state: claimed,
-        proof: state
-            .proof
-            .advanced_by(super::RelationProof::OutgoingCoin(OutgoingCoinProof)),
+        proof: state.proof.with_sent_root(
+            super::RelationProof::OutgoingCoin(OutgoingCoinProof),
+            sent_root,
+        ),
     }
 }
 
@@ -107,7 +114,14 @@ mod tests {
         assert!(account.proof.verify());
         assert_eq!(account.state, claimed);
         assert_eq!(claimed.balance, Value(6));
-        assert_eq!(claimed.sent_coins, vec![coin]);
+        assert_eq!(claimed.sent_count(), 1);
+        assert_eq!(
+            claimed.sent_root().digest(),
+            crate::ledger::accumulator::Accumulator::get_root(
+                &crate::state::account::account_state::sent_coins_mmr(&[coin])
+            )
+        );
+        assert_eq!(account.proof.sent_root, claimed.sent_root());
     }
 
     #[test]
@@ -124,7 +138,7 @@ mod tests {
         };
         let mut claimed = state.state.clone();
         claimed.balance = Value(0);
-        claimed.sent_coins.push(coin);
+        claimed.sent = claimed.sent.append(&coin.outgoing_leaf());
 
         update_outgoing_coin_accumulator(state, claimed, coin);
     }
@@ -166,7 +180,7 @@ mod tests {
         };
         let mut claimed = state.state.clone();
         claimed.balance = Value(6);
-        claimed.sent_coins.push(coin);
+        claimed.sent = claimed.sent.append(&coin.outgoing_leaf());
 
         update_outgoing_coin_accumulator(state, claimed, coin);
     }

@@ -37,8 +37,6 @@ pub use state::account;
 pub mod archive;
 pub mod ledger;
 
-pub mod merkle;
-
 pub mod hash;
 
 pub mod parameters;

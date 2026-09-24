@@ -3,29 +3,15 @@
 //! first: the account's derived genesis key must be the one that actually
 //! signed the published point.
 
-use secp256k1::{Parity, SECP256K1, Scalar, SecretKey};
+use secp256k1::Scalar;
 
 use crate::{
-    claim::{coin::Coin, sigil::Sigil},
+    claim::sigil::Sigil,
     hash::hash_bytes,
     relations::exclusion::ExclusionEvidence,
     resource::id::{ID, IDSeed, tag},
     vrpc::InclusionResponse,
 };
-
-/// A scalar as BIP340 effectively signs with it: negated when its own point
-/// has odd Y, since the scheme carries points x-only and so commits to the
-/// even-Y representative of each.
-///
-/// Both the nonce and the key go through this. Without it `k + e·x = s` holds
-/// only when both points happen to have even Y — a coin flip either way, so
-/// three quarters of genuine signatures would be rejected.
-fn x_only_scalar(secret: SecretKey) -> SecretKey {
-    match secret.x_only_public_key(SECP256K1).1 {
-        Parity::Even => secret,
-        Parity::Odd => secret.negate(),
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InitialiseProof;
@@ -44,7 +30,7 @@ impl InitialiseProof {
 /// not necessarily a pristine genesis account: genesis needs no on-chain
 /// publication, so an account can update its ledger state and receive and
 /// send coins any number of times before it ever initialises, by which point
-/// its balance and coin lists have moved on from the blank ones
+/// its balance and coin accumulators have moved on from the blank ones
 /// [`super::genesis::genesis`] checks. Its validity is carried by
 /// `genesis.proof` instead, covering whichever chain of relations produced it.
 /// What makes this transition *the* initialising one is the key it spends —
@@ -85,7 +71,6 @@ pub fn initialise(
     sigil: Sigil,
     exclusion: ExclusionEvidence,
     publication: InclusionResponse,
-    finalising: Vec<Coin>,
     ledger_consistency: impl Into<crate::ledger::mmr::MmrConsistencyProof>,
     window_blocks: u32,
 ) -> super::Account {
@@ -131,15 +116,15 @@ pub fn initialise(
         "sigil's exposed pubkey is not [H(id)]G"
     );
 
-    // Constraint 2: k + e·x = s (mod r), over the x-only forms of both
-    // scalars — see `x_only_scalar`.
-    let nonce = x_only_scalar(
-        genesis
-            .state
-            .nullifier_nonce
-            .expect("genesis state must commit a nonce before its first spend"),
-    );
-    let x = x_only_scalar(x.0);
+    // Constraint 2: k + e·x = s (mod r), with both scalars as drawn: the key
+    // derivation and the nonce draw accept only scalars whose points have
+    // even Y, which is the representative BIP340 signs under, so no parity
+    // step is needed here.
+    let nonce = genesis
+        .state
+        .nullifier_nonce
+        .expect("genesis state must commit a nonce before its first spend");
+    let x = x.0;
     let s: [u8; 32] = sigil.sig.0.serialize()[32..].try_into().unwrap();
     let challenge = sigil.sig.1.to_scalar();
 
@@ -161,7 +146,6 @@ pub fn initialise(
         &sigil,
         &exclusion,
         &publication,
-        &finalising,
         blind,
         &ledger_consistency.into(),
         window_blocks,
@@ -176,6 +160,7 @@ pub fn initialise(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::claim::coin::Coin;
     use crate::{account::AccountState, ledger::StateRoot, relations::state_transition::Account};
     use secp256k1::SecretKey;
 
@@ -211,7 +196,7 @@ mod tests {
     #[test]
     fn ties_the_genesis_key_to_the_signature_it_published() {
         let (id, mut genesis, root) = genesis_fixture();
-        let nonce = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let nonce = crate::testing::even_nonce(9);
         // The genesis state's spend has picked its nonce before it commits.
         genesis.state.nullifier_nonce = Some(nonce);
 
@@ -229,12 +214,8 @@ mod tests {
         let publication_root = publication.signed_root.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
-        let initialised = crate::testing::advanced_account_state(
-            &genesis.state,
-            new_nullifier,
-            publication_root,
-            &[],
-        );
+        let initialised =
+            crate::testing::advanced_account_state(&genesis.state, new_nullifier, publication_root);
 
         let exclusion =
             evidence_from_birth(&vrpc, genesis.state.pubkey, &publication.signed_root.root);
@@ -249,7 +230,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -270,7 +250,7 @@ mod tests {
     #[should_panic(expected = "already been initialised")]
     fn rejects_an_account_that_has_already_initialised() {
         let (id, mut genesis, root) = genesis_fixture();
-        genesis.state.nullifier_nonce = Some(SecretKey::from_slice(&[9u8; 32]).unwrap());
+        genesis.state.nullifier_nonce = Some(crate::testing::even_nonce(9));
         genesis.state.initialised = true;
 
         let mut vrpc = crate::testing::test_vrpc();
@@ -285,7 +265,6 @@ mod tests {
             &genesis.state,
             id.ephemeral_privkey(2).derive_pubkey(),
             publication.signed_root.root,
-            &[],
         );
 
         let exclusion =
@@ -301,7 +280,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -318,7 +296,7 @@ mod tests {
     #[should_panic(expected = "not the accumulator its ID binds")]
     fn rejects_an_id_bound_to_a_root_other_than_the_anchor() {
         let (_, mut genesis, root) = genesis_fixture();
-        let nonce = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let nonce = crate::testing::even_nonce(9);
         genesis.state.nullifier_nonce = Some(nonce);
 
         let mut vrpc = crate::testing::test_vrpc();
@@ -352,12 +330,8 @@ mod tests {
         let publication_root = publication.signed_root.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
-        let initialised = crate::testing::advanced_account_state(
-            &genesis.state,
-            new_nullifier,
-            publication_root,
-            &[],
-        );
+        let initialised =
+            crate::testing::advanced_account_state(&genesis.state, new_nullifier, publication_root);
         let exclusion = evidence_from_birth(&vrpc, genesis.state.pubkey, &publication_root);
         let ledger_consistency = vrpc
             .root_consistency_between(&StateRoot::genesis(), &publication_root)
@@ -370,7 +344,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -380,7 +353,7 @@ mod tests {
     #[should_panic(expected = "identity != H(id)")]
     fn rejects_an_identity_not_derived_from_the_id() {
         let (id, mut genesis, root) = genesis_fixture();
-        let nonce = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let nonce = crate::testing::even_nonce(9);
         genesis.state.nullifier_nonce = Some(nonce);
         genesis.state.identity = [9u8; 32];
 
@@ -398,12 +371,8 @@ mod tests {
         let publication_root = publication.signed_root.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
-        let initialised = crate::testing::advanced_account_state(
-            &genesis.state,
-            new_nullifier,
-            publication_root,
-            &[],
-        );
+        let initialised =
+            crate::testing::advanced_account_state(&genesis.state, new_nullifier, publication_root);
 
         let exclusion =
             evidence_from_birth(&vrpc, genesis.state.pubkey, &publication.signed_root.root);
@@ -418,7 +387,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -428,7 +396,7 @@ mod tests {
     #[should_panic(expected = "k + e")]
     fn rejects_a_sigil_not_signed_with_the_committed_nonce() {
         let (id, mut genesis, root) = genesis_fixture();
-        let nonce = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let nonce = crate::testing::even_nonce(9);
         let wrong_nonce = SecretKey::from_slice(&[1u8; 32]).unwrap();
         // The state commits to `nonce`...
         genesis.state.nullifier_nonce = Some(nonce);
@@ -448,12 +416,8 @@ mod tests {
         let publication_root = publication.signed_root.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
-        let initialised = crate::testing::advanced_account_state(
-            &genesis.state,
-            new_nullifier,
-            publication_root,
-            &[],
-        );
+        let initialised =
+            crate::testing::advanced_account_state(&genesis.state, new_nullifier, publication_root);
 
         let exclusion =
             evidence_from_birth(&vrpc, genesis.state.pubkey, &publication.signed_root.root);
@@ -468,7 +432,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -478,7 +441,7 @@ mod tests {
     #[should_panic(expected = "[H(id)]G")]
     fn rejects_a_sigil_exposing_a_different_key() {
         let (id, mut genesis, root) = genesis_fixture();
-        let nonce = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let nonce = crate::testing::even_nonce(9);
         genesis.state.nullifier_nonce = Some(nonce);
 
         let mut vrpc = crate::testing::test_vrpc();
@@ -499,12 +462,8 @@ mod tests {
         let publication_root = publication.signed_root.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
-        let initialised = crate::testing::advanced_account_state(
-            &genesis.state,
-            new_nullifier,
-            publication_root,
-            &[],
-        );
+        let initialised =
+            crate::testing::advanced_account_state(&genesis.state, new_nullifier, publication_root);
 
         let exclusion =
             evidence_from_birth(&vrpc, genesis.state.pubkey, &publication.signed_root.root);
@@ -519,7 +478,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -531,7 +489,7 @@ mod tests {
     #[should_panic(expected = "does not chain to the claimed anchor")]
     fn rejects_a_initialised_state_with_the_wrong_anchor() {
         let (id, mut genesis, root) = genesis_fixture();
-        let nonce = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let nonce = crate::testing::even_nonce(9);
         genesis.state.nullifier_nonce = Some(nonce);
 
         let mut vrpc = crate::testing::test_vrpc();
@@ -548,12 +506,8 @@ mod tests {
         let publication_root = publication.signed_root.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
-        let mut initialised: AccountState = crate::testing::advanced_account_state(
-            &genesis.state,
-            new_nullifier,
-            publication_root,
-            &[],
-        );
+        let mut initialised: AccountState =
+            crate::testing::advanced_account_state(&genesis.state, new_nullifier, publication_root);
         initialised.anchor = StateRoot([1u8; 32]);
 
         let exclusion =
@@ -569,7 +523,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -579,7 +532,7 @@ mod tests {
     #[should_panic(expected = "does not open to the finalised state")]
     fn rejects_a_sigil_whose_commitment_does_not_match_the_genesis_state() {
         let (id, mut genesis, root) = genesis_fixture();
-        let nonce = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let nonce = crate::testing::even_nonce(9);
         genesis.state.nullifier_nonce = Some(nonce);
 
         let mut vrpc = crate::testing::test_vrpc();
@@ -598,12 +551,8 @@ mod tests {
         let publication_root = publication.signed_root.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
-        let initialised = crate::testing::advanced_account_state(
-            &genesis.state,
-            new_nullifier,
-            publication_root,
-            &[],
-        );
+        let initialised =
+            crate::testing::advanced_account_state(&genesis.state, new_nullifier, publication_root);
 
         let exclusion =
             evidence_from_birth(&vrpc, genesis.state.pubkey, &publication.signed_root.root);
@@ -618,7 +567,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -628,7 +576,7 @@ mod tests {
     #[should_panic(expected = "publication proof")]
     fn rejects_a_publication_proof_for_a_different_transition() {
         let (id, mut genesis, root) = genesis_fixture();
-        let nonce = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let nonce = crate::testing::even_nonce(9);
         genesis.state.nullifier_nonce = Some(nonce);
 
         let mut vrpc = crate::testing::test_vrpc();
@@ -647,12 +595,8 @@ mod tests {
         let publication_root = publication.signed_root.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
-        let initialised = crate::testing::advanced_account_state(
-            &genesis.state,
-            new_nullifier,
-            publication_root,
-            &[],
-        );
+        let initialised =
+            crate::testing::advanced_account_state(&genesis.state, new_nullifier, publication_root);
 
         let exclusion =
             evidence_from_birth(&vrpc, genesis.state.pubkey, &publication.signed_root.root);
@@ -667,7 +611,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -686,8 +629,12 @@ mod tests {
             amount: crate::resource::value::Value(1_000_000),
             anchor: root,
         };
-        genesis.state.received_coins.push(received);
-        let nonce = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        genesis.state.received = crate::claim::coin::CoinAccumulatorRoot(
+            crate::ledger::accumulator::Accumulator::get_root(
+                &crate::state::account::account_state::received_coins_smt(&[received]),
+            ),
+        );
+        let nonce = crate::testing::even_nonce(9);
         genesis.state.nullifier_nonce = Some(nonce);
 
         let mut vrpc = crate::testing::test_vrpc();
@@ -704,18 +651,15 @@ mod tests {
         let publication_root = publication.signed_root.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
-        let initialised = crate::testing::advanced_account_state(
-            &genesis.state,
-            new_nullifier,
-            publication_root,
-            &[],
-        );
+        let initialised =
+            crate::testing::advanced_account_state(&genesis.state, new_nullifier, publication_root);
 
         let exclusion =
             evidence_from_birth(&vrpc, genesis.state.pubkey, &publication.signed_root.root);
         let ledger_consistency = vrpc
             .root_consistency_between(&StateRoot::genesis(), &publication.signed_root.root)
             .expect("a proof from the genesis root");
+        let genesis_received = genesis.state.received;
         let account = initialise(
             id,
             genesis,
@@ -724,7 +668,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -734,7 +677,7 @@ mod tests {
             account.state.balance,
             crate::resource::value::Value(1_000_000)
         );
-        assert_eq!(account.state.received_coins, vec![received]);
+        assert_eq!(account.state.received, genesis_received);
         assert_eq!(account.state, initialised);
     }
 
