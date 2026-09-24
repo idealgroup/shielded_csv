@@ -729,21 +729,13 @@ tracked together:
   sigil could no longer ratchet on an old publication, for a saving the demo
   doesn't need; revisit if archive disk
   pressure becomes real or once the PCD settles the query patterns.
-- **TODO (decide): bundle annotation — publisher pubkey vs. address.** The
-  protocol spec's Sigil-bundle section now says sigils are annotated with the
-  publisher's *address* (earlier revisions said "ID"); the code annotates with
-  the publisher's x-only **pubkey**, which the bundle signature is verified
-  under. An address annotation would let a future fee-claim circuit open the
-  annotation against the publisher's own account (the same address-equality
-  check as receiving a coin), but an address cannot verify a signature — and a
-  leaf binding an address *not* cryptographically tied to the verified signing
-  key would let any publisher attribute its sigils to someone else's address,
-  breaking preconfirmation accountability. If the spec wording is deliberate,
-  the sound shape is additive: carry both the signing key and a fee address in
-  the bundle (address inside the signed preimage) and bind both in the
-  inclusion leaf — a consensus-format change, so do it together with the fee
-  design, not before. Pending: confirm intent with the spec authors (publishers
-  also have no accounts/addresses in the demo yet).
+- **Publisher fees are not built.** Bundles annotate sigils with the
+  publisher's x-only signing key, which is what ingest verifies the bundle
+  signature under and what the inclusion leaf binds; the spec says the same.
+  A fee would be an ordinary coin the sender addresses to the publisher, whose
+  proof the publisher can complete itself from Σ's validity proof and the
+  publication proof of Σ's sigil once the incoming-coin relation accepts that
+  form; none of that exists yet, and publishers have no accounts.
 
 ## Conventions
 
