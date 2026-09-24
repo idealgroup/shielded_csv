@@ -7,7 +7,7 @@ use crate::{
 use bitcoin::Network;
 use bitcoin::bip32::{ChildNumber, Xpriv};
 use rand::{RngExt, rngs::StdRng};
-use secp256k1::{Keypair, SECP256K1, SecretKey, XOnlyPublicKey};
+use secp256k1::{Keypair, Parity, SECP256K1, SecretKey, XOnlyPublicKey};
 use serde::{Deserialize, Serialize};
 
 /// An account identifier: the spec's `id = (seed, com(ledger))`.
@@ -189,12 +189,13 @@ impl IDSeed {
     ///
     /// # Digest → secp256k1 scalar
     ///
-    /// A Keccak digest is a uniform 256-bit string, while secp256k1's group
-    /// order `n` is slightly below `2^256`, so a digest can land outside
-    /// `[1, n)` — with probability about `2^-128`, but the mapping still has to
-    /// be total. Re-randomising is not an option (the derivation must stay
-    /// deterministic), so a rejected base digest is re-hashed with an appended
-    /// counter byte, the counter rising until one is valid. The counter is
+    /// The scalar `x` is used as drawn by the Initialise relation's
+    /// `k + e·x = s`, and BIP340 signs under the even-Y representative of
+    /// `[x]G`, so a candidate is accepted only when it is in `[1, n)` *and*
+    /// its point has even Y — the spec's rejection sampling, made
+    /// deterministic: a rejected candidate is re-hashed with an appended
+    /// counter byte, the counter rising until one is accepted. Half of all
+    /// candidates pass the parity test, so the search is short; the counter is
     /// part of the format for the same reason the preimage ordering is.
     ///
     /// Each candidate hashes the *base* digest rather than the previous
@@ -203,15 +204,15 @@ impl IDSeed {
     /// without repeating the search.
     pub fn genesis_privkey(&self, ledger_accumulator: &Digest) -> PrivateKey {
         let base = hash_bytes(&Self::tagged(tag::GENESIS_KEY, &self.0, ledger_accumulator));
-        if let Ok(secret) = SecretKey::from_slice(&base) {
+        if let Some(secret) = even_y_scalar(&base) {
             return PrivateKey(secret);
         }
         for counter in 0u8..=u8::MAX {
-            if let Ok(secret) = SecretKey::from_slice(&Self::genesis_key_at(&base, counter)) {
+            if let Some(secret) = even_y_scalar(&Self::genesis_key_at(&base, counter)) {
                 return PrivateKey(secret);
             }
         }
-        unreachable!("256 consecutive digests outside the secp256k1 group order")
+        unreachable!("256 consecutive candidates rejected")
     }
 
     /// The genesis-key candidate at retry `counter`: `H(0x05 ‖ base ‖
@@ -247,6 +248,15 @@ impl IDSeed {
             n => PrivateKey::derive(&self.master_xpriv(ledger_accumulator), n + 1),
         }
     }
+}
+
+/// `bytes` as a secp256k1 scalar, if it lies in `[1, n)` and its point has
+/// even Y — the scalars the genesis relation uses as drawn, since BIP340
+/// carries points x-only and signs under the even-Y representative.
+pub fn even_y_scalar(bytes: &Digest) -> Option<SecretKey> {
+    SecretKey::from_slice(bytes)
+        .ok()
+        .filter(|secret| secret.x_only_public_key(SECP256K1).1 == Parity::Even)
 }
 
 /// An account's ephemeral private key (a secp256k1 secret key).
@@ -369,5 +379,23 @@ mod tests {
         assert_ne!(seed.ephemeral_privkey(&a, 1), seed.ephemeral_privkey(&a, 2));
         assert_eq!(seed.ephemeral_privkey(&a, 0), seed.genesis_privkey(&a));
         assert_ne!(seed.identity(&a), seed.identity(&b));
+    }
+
+    /// The genesis key's point has even Y for every seed, so the Initialise
+    /// relation can use the scalar as drawn; roughly half the raw digests
+    /// fail that and take the retry path.
+    #[test]
+    fn the_genesis_key_always_has_an_even_y_point() {
+        let mut retried = 0;
+        for byte in 0..64u8 {
+            let seed = IDSeed([byte; 32]);
+            let key = seed.genesis_privkey(&[1u8; 32]);
+            assert_eq!(key.0.x_only_public_key(SECP256K1).1, Parity::Even);
+            let base = hash_bytes(&IDSeed::tagged(tag::GENESIS_KEY, &seed.0, &[1u8; 32]));
+            if even_y_scalar(&base).is_none() {
+                retried += 1;
+            }
+        }
+        assert!(retried > 0, "some seeds take the retry path");
     }
 }

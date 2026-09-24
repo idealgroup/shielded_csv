@@ -98,7 +98,7 @@ mod tests {
     fn valid_genesis(seed: IDSeed, ledger_state: StateRoot) -> (ID, AccountState) {
         let (id, mut state) = crate::testing::genesis_account_state_at(seed, ledger_state);
         // A well-formed genesis witness has already drawn its nonce.
-        state.nullifier_nonce = Some(secp256k1::SecretKey::from_slice(&[9u8; 32]).unwrap());
+        state.nullifier_nonce = Some(crate::testing::even_nonce(9));
         (id, state)
     }
 

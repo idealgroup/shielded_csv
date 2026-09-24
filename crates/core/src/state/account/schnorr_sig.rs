@@ -26,9 +26,17 @@ use secp256k1_sys::{CPtr, SchnorrSigExtraParams};
 use std::ptr;
 
 pub fn random_nonce(rng: &mut StdRng) -> SecretKey {
-    let mut nonce = [0u8; 32];
-    rng.fill_bytes(&mut nonce);
-    SecretKey::from_slice(&nonce).expect("valid nonce")
+    // Sampled until `[k]G` has even Y: the Initialise relation uses `k` as
+    // drawn in `k + e·x = s`, and BIP340 signs under the even-Y nonce point,
+    // so a nonce whose point had odd Y would be negated at signing and the
+    // relation would fail. Half of all draws pass.
+    loop {
+        let mut nonce = [0u8; 32];
+        rng.fill_bytes(&mut nonce);
+        if let Some(nonce) = crate::resource::id::even_y_scalar(&nonce) {
+            return nonce;
+        }
+    }
 }
 
 /// Called by libsecp256k1 in place of its default BIP340 nonce function.

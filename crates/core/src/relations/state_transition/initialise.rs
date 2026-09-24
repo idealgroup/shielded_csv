@@ -3,7 +3,7 @@
 //! first: the account's derived genesis key must be the one that actually
 //! signed the published point.
 
-use secp256k1::{Parity, SECP256K1, Scalar, SecretKey};
+use secp256k1::Scalar;
 
 use crate::{
     claim::sigil::Sigil,
@@ -12,20 +12,6 @@ use crate::{
     resource::id::{ID, IDSeed, tag},
     vrpc::InclusionResponse,
 };
-
-/// A scalar as BIP340 effectively signs with it: negated when its own point
-/// has odd Y, since the scheme carries points x-only and so commits to the
-/// even-Y representative of each.
-///
-/// Both the nonce and the key go through this. Without it `k + e·x = s` holds
-/// only when both points happen to have even Y — a coin flip either way, so
-/// three quarters of genuine signatures would be rejected.
-fn x_only_scalar(secret: SecretKey) -> SecretKey {
-    match secret.x_only_public_key(SECP256K1).1 {
-        Parity::Even => secret,
-        Parity::Odd => secret.negate(),
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InitialiseProof;
@@ -130,15 +116,15 @@ pub fn initialise(
         "sigil's exposed pubkey is not [H(id)]G"
     );
 
-    // Constraint 2: k + e·x = s (mod r), over the x-only forms of both
-    // scalars — see `x_only_scalar`.
-    let nonce = x_only_scalar(
-        genesis
-            .state
-            .nullifier_nonce
-            .expect("genesis state must commit a nonce before its first spend"),
-    );
-    let x = x_only_scalar(x.0);
+    // Constraint 2: k + e·x = s (mod r), with both scalars as drawn: the key
+    // derivation and the nonce draw accept only scalars whose points have
+    // even Y, which is the representative BIP340 signs under, so no parity
+    // step is needed here.
+    let nonce = genesis
+        .state
+        .nullifier_nonce
+        .expect("genesis state must commit a nonce before its first spend");
+    let x = x.0;
     let s: [u8; 32] = sigil.sig.0.serialize()[32..].try_into().unwrap();
     let challenge = sigil.sig.1.to_scalar();
 
@@ -210,7 +196,7 @@ mod tests {
     #[test]
     fn ties_the_genesis_key_to_the_signature_it_published() {
         let (id, mut genesis, root) = genesis_fixture();
-        let nonce = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let nonce = crate::testing::even_nonce(9);
         // The genesis state's spend has picked its nonce before it commits.
         genesis.state.nullifier_nonce = Some(nonce);
 
@@ -264,7 +250,7 @@ mod tests {
     #[should_panic(expected = "already been initialised")]
     fn rejects_an_account_that_has_already_initialised() {
         let (id, mut genesis, root) = genesis_fixture();
-        genesis.state.nullifier_nonce = Some(SecretKey::from_slice(&[9u8; 32]).unwrap());
+        genesis.state.nullifier_nonce = Some(crate::testing::even_nonce(9));
         genesis.state.initialised = true;
 
         let mut vrpc = crate::testing::test_vrpc();
@@ -310,7 +296,7 @@ mod tests {
     #[should_panic(expected = "not the accumulator its ID binds")]
     fn rejects_an_id_bound_to_a_root_other_than_the_anchor() {
         let (_, mut genesis, root) = genesis_fixture();
-        let nonce = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let nonce = crate::testing::even_nonce(9);
         genesis.state.nullifier_nonce = Some(nonce);
 
         let mut vrpc = crate::testing::test_vrpc();
@@ -367,7 +353,7 @@ mod tests {
     #[should_panic(expected = "identity != H(id)")]
     fn rejects_an_identity_not_derived_from_the_id() {
         let (id, mut genesis, root) = genesis_fixture();
-        let nonce = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let nonce = crate::testing::even_nonce(9);
         genesis.state.nullifier_nonce = Some(nonce);
         genesis.state.identity = [9u8; 32];
 
@@ -410,7 +396,7 @@ mod tests {
     #[should_panic(expected = "k + e")]
     fn rejects_a_sigil_not_signed_with_the_committed_nonce() {
         let (id, mut genesis, root) = genesis_fixture();
-        let nonce = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let nonce = crate::testing::even_nonce(9);
         let wrong_nonce = SecretKey::from_slice(&[1u8; 32]).unwrap();
         // The state commits to `nonce`...
         genesis.state.nullifier_nonce = Some(nonce);
@@ -455,7 +441,7 @@ mod tests {
     #[should_panic(expected = "[H(id)]G")]
     fn rejects_a_sigil_exposing_a_different_key() {
         let (id, mut genesis, root) = genesis_fixture();
-        let nonce = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let nonce = crate::testing::even_nonce(9);
         genesis.state.nullifier_nonce = Some(nonce);
 
         let mut vrpc = crate::testing::test_vrpc();
@@ -503,7 +489,7 @@ mod tests {
     #[should_panic(expected = "does not chain to the claimed anchor")]
     fn rejects_a_initialised_state_with_the_wrong_anchor() {
         let (id, mut genesis, root) = genesis_fixture();
-        let nonce = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let nonce = crate::testing::even_nonce(9);
         genesis.state.nullifier_nonce = Some(nonce);
 
         let mut vrpc = crate::testing::test_vrpc();
@@ -546,7 +532,7 @@ mod tests {
     #[should_panic(expected = "does not open to the finalised state")]
     fn rejects_a_sigil_whose_commitment_does_not_match_the_genesis_state() {
         let (id, mut genesis, root) = genesis_fixture();
-        let nonce = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let nonce = crate::testing::even_nonce(9);
         genesis.state.nullifier_nonce = Some(nonce);
 
         let mut vrpc = crate::testing::test_vrpc();
@@ -590,7 +576,7 @@ mod tests {
     #[should_panic(expected = "publication proof")]
     fn rejects_a_publication_proof_for_a_different_transition() {
         let (id, mut genesis, root) = genesis_fixture();
-        let nonce = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let nonce = crate::testing::even_nonce(9);
         genesis.state.nullifier_nonce = Some(nonce);
 
         let mut vrpc = crate::testing::test_vrpc();
@@ -648,7 +634,7 @@ mod tests {
                 &crate::state::account::account_state::received_coins_smt(&[received]),
             ),
         );
-        let nonce = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let nonce = crate::testing::even_nonce(9);
         genesis.state.nullifier_nonce = Some(nonce);
 
         let mut vrpc = crate::testing::test_vrpc();

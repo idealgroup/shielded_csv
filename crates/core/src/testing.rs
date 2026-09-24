@@ -130,6 +130,14 @@ pub fn sigil_committing_to_key(key: &PrivateKey, commitment: AccountStateCommitm
     key.sign_account_state(&commitment, StateRoot::genesis().digest())
 }
 
+/// A deterministic genesis nonce from a seed byte, with an even-Y point as
+/// [`random_nonce`](crate::state::account::schnorr_sig::random_nonce) draws.
+pub fn even_nonce(byte: u8) -> secp256k1::SecretKey {
+    (byte..=u8::MAX)
+        .find_map(|b| crate::resource::id::even_y_scalar(&[b; 32]))
+        .expect("an even-Y scalar within 256 candidates")
+}
+
 /// A deterministic [`ValidatorKey`] from a single seed byte.
 pub fn validator_key(byte: u8) -> ValidatorKey {
     ValidatorKey::new(SecretKey::from_slice(&[byte; 32]).unwrap())
