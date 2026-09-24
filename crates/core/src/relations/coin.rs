@@ -1,35 +1,35 @@
-//! Coin proofs: a coin is among the sending account's finalised outgoing
-//! coins, and that account is itself valid.
+//! Coin proofs: a coin is among the sending account's finalised sent coins,
+//! and that account is itself valid.
 //!
-//! A [`CoinProof`] is the finalised [`Coin`] — plaintext, its time set —
-//! and the sender's [`AccountValidityProof`]: the recursive proof that the
-//! account which finalised the coin is valid, carrying that account's current
-//! anchor. The coin's time is the ledger root the sender was finalised in by
-//! the ratchet that moved the coin into `finalisedOutgoingCoins`. The account
-//! has ratcheted zero or more times since, so its anchor is that root or a
-//! later one, and the proof carries the MMR consistency proof between the two
-//! ([`CoinProof::anchor_consistency`]) — hash-only, checked by
-//! [`CoinProof::verify`].
+//! A [`CoinProof`] is the [`Coin`] as its sender appended it to its
+//! sent-coin accumulator, the coin's opening in that accumulator at its
+//! index, and the sender's [`AccountValidityProof`] — the recursive proof
+//! that the account is valid, carrying as public inputs the account's
+//! current anchor, its sent root, and how many leading sent coins it has
+//! finalised. [`CoinProof::verify`] opens the leaf against the root and
+//! checks the index is below the finalised count: the coin was in the
+//! state a published sigil committed to, and the account ratcheted on that
+//! publication. The leaf is the whole coin, so the opening binds its payee
+//! and amount to the attested state, not to the sender's word.
 //!
-//! The coin is opened in the sender's `finalisedOutgoingCoins`: the validity
-//! proof carries that accumulator's root as a public input
-//! ([`AccountValidityProof::finalised_root`]), and the coin proof carries
-//! the Merkle path from the coin's leaf ([`Coin::leaf`]) to it
-//! ([`CoinProof::opening`]), which [`CoinProof::verify`] checks. The leaf is
-//! the whole coin, so the opening binds its payee, amount and time to the
-//! attested state, not to the sender's word.
+//! The coin's time is the sender's anchor ([`CoinProof::time`]): a root
+//! containing the finalisation of every coin below the finalised index,
+//! since the ratchet that finalised the coin verified its publication under
+//! that anchor or an earlier one. [`CoinProof::credited`] is the coin so
+//! timed — what a receiver holds. A finalisation older than the latest thus
+//! carries a later time than the root it actually landed under; a fork
+//! rollback that loses that later root rolls the coin back too, and the
+//! sender can reissue its proof.
 //!
-//! What a receiver *can* check today is the anchors: that the account's is a
-//! root the ledger's validator stands behind
+//! What a receiver *can* check today is the anchor: that it is a root the
+//! ledger's validator stands behind
 //! ([`AccountValidityProof::anchor_is_attested`], a signature check made
-//! outside the relations — the coin's follows, being an ancestor), and that
-//! the coin's sits in the receiving account's own history
-//! ([`super::state_transition::incoming_coin`] in the relation,
-//! [`Wallet::receive_proof`](crate::wallet::Wallet::receive_proof) in the
-//! wallet, both hash-only).
+//! outside the relations), and that it sits in the receiving account's own
+//! history ([`super::state_transition::incoming_coin`] in the relation, the
+//! wallet's `receive_proof` outside it, both hash-only).
 //!
-//! Coins drawn from the same account's `finalisedOutgoingCoins` are linkable:
-//! nothing here hides which account a coin proof opens.
+//! Coins drawn from the same account's sent coins are linkable: nothing here
+//! hides which account a coin proof opens.
 
 use serde::{Deserialize, Serialize};
 
@@ -37,66 +37,68 @@ use crate::{
     claim::coin::Coin,
     ledger::{
         StateRoot,
-        mmr::{MmrAccumulator, MmrConsistencyProof},
+        mmr::{MmrAccumulator, MmrInclusionProof},
     },
-    merkle::MerkleProof,
     relations::state_transition::AccountValidityProof,
 };
 
 /// The spec's coin proof, as handed from a sender to a receiver.
 ///
 /// Serialises to a hex string (like a coin code, just larger) for the
-/// handoff; see the `Display`/`FromStr` impls in [`crate::wallet`].
+/// handoff; see the `Display`/`FromStr` impls below.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoinProof {
-    /// The coin as its sender addressed it and finalised it: `anchor` is its
-    /// time, the root the sender was finalised in when the coin moved into
-    /// its `finalisedOutgoingCoins`.
+    /// The coin as its sender addressed it and appended it to its sent
+    /// coins: untimed, the leaf the opening proves.
     pub coin: Coin,
-    /// The Merkle path from `coin`'s leaf to `account.finalised_root`: the
-    /// coin's place in the sender's `finalisedOutgoingCoins` as the validity
-    /// proof attests it.
-    pub opening: MerkleProof,
-    /// Proves `account.anchor` an append-only extension of `coin.anchor` —
-    /// the identity proof when the two are the same root, the coin having
-    /// been finalised by the sender's latest ratchet.
-    pub anchor_consistency: MmrConsistencyProof,
-    /// The validity proof of the account that finalised the coin, at its
-    /// current anchor.
+    /// The coin's index in the sender's sent coins.
+    pub index: u64,
+    /// The MMR opening of `coin`'s leaf at `index` under
+    /// `account.sent_root`.
+    pub opening: MmrInclusionProof,
+    /// The validity proof of the account that sent the coin, at its current
+    /// anchor, sent root and finalised index.
     pub account: AccountValidityProof,
 }
 
 impl CoinProof {
+    /// The coin's time: the sender's current anchor, a ledger state that
+    /// contains the sender's finalisation of this coin.
+    pub fn time(&self) -> StateRoot {
+        self.account.anchor
+    }
+
     /// The coin's `ledgerState` (the spec's Coin field): a ledger state that
     /// contains the sender's finalisation. Fork rollback — the field's
     /// consumer in the spec — waits on fork handling.
     pub fn ledger_state(&self) -> StateRoot {
-        self.coin.anchor
+        self.time()
     }
 
-    /// The spec's "recursively verify incoming coin proof π_c": the coin is
-    /// finalised, the sender's account validity proof holds (the PCD stub),
-    /// the coin's leaf opens against the finalised-coins root that proof
-    /// carries ([`crate::merkle::verify`]), and the account's anchor is the
-    /// coin's or extends it ([`MmrAccumulator::verify_consistency`]). All
-    /// hash-only, so a relation can make them; whether the anchors are real
-    /// is the receiver's check, out of circuit.
+    /// The coin as a receiver credits and holds it: timed at
+    /// [`Self::time`].
+    pub fn credited(&self) -> Coin {
+        self.coin.anchored(self.time())
+    }
+
+    /// The spec's "recursively verify incoming coin proof π_c": the sender's
+    /// account validity proof holds (the PCD stub), the coin's leaf opens at
+    /// `index` against the sent root that proof carries
+    /// ([`MmrAccumulator::verify_inclusion_at`]), and `index` is below the
+    /// finalised index it carries, so the coin was finalised. All hash-only,
+    /// so a relation can make them; whether the anchor is real is the
+    /// receiver's check, out of circuit.
     pub fn verify(&self) -> bool {
-        // A coin's time is a finalisation root, and no finalisation can be at
-        // the empty root: a sender must be finalised before its coins can be
-        // received. The opening implies it for an honest tree, but the leaf
-        // is what the sender put there, so the check stays explicit.
-        self.coin.is_finalised()
+        // The coin is handed over untimed, as its sender holds it; the leaf
+        // carries no time either, and the proof supplies it.
+        !self.coin.is_finalised()
             && self.account.verify()
-            && crate::merkle::verify(
-                &self.account.finalised_root.digest(),
-                &self.coin.leaf(),
+            && self.index < self.account.finalised_index
+            && MmrAccumulator::verify_inclusion_at(
+                &self.account.sent_root.digest(),
+                &self.coin.outgoing_leaf(),
+                self.index,
                 &self.opening,
-            )
-            && MmrAccumulator::verify_consistency(
-                &self.account.anchor.digest(),
-                &self.coin.anchor.digest(),
-                &self.anchor_consistency,
             )
     }
 }
@@ -107,120 +109,114 @@ mod tests {
     use crate::claim::sigil::Nullifier;
     use crate::{
         claim::coin::CoinAccumulatorRoot,
+        ledger::accumulator::Accumulator,
+        ledger::mmr::MmrConsistencyProof,
         relations::state_transition::{RelationProof, ratchet::RatchetProof},
         resource::{id::Address, value::Value},
         testing::{bundle, sigil, validator_key},
     };
 
-    /// A proof for a coin finalised at `anchor`, by an account still anchored
-    /// there, the coin being the only one it has finalised.
-    fn proof_anchored_at(anchor: StateRoot) -> CoinProof {
-        let coin = Coin {
-            identifier: [4u8; 32],
+    fn coin(i: u8) -> Coin {
+        Coin {
+            identifier: [i; 32],
             recipient: Address([3u8; 32]),
-            amount: Value(7),
-            anchor,
-        };
+            amount: Value(u64::from(i)),
+            anchor: StateRoot::empty(),
+        }
+    }
+
+    /// A proof for `coins[index]`, sent by an account anchored at `anchor`
+    /// that has finalised the first `finalised` of `coins`.
+    fn proof_for(coins: &[Coin], index: usize, finalised: u64, anchor: StateRoot) -> CoinProof {
+        let mut mmr = MmrAccumulator::new();
+        mmr.batch_append(coins.iter().map(Coin::outgoing_leaf));
         CoinProof {
-            coin,
-            opening: crate::merkle::prove(&[coin.leaf()], 0).expect("in range"),
-            anchor_consistency: MmrConsistencyProof::identity(),
+            coin: coins[index],
+            index: index as u64,
+            opening: mmr
+                .inclusion_proof_as_of(index as u64, coins.len() as u64)
+                .expect("in range"),
             account: AccountValidityProof {
                 relation: RelationProof::Ratchet(RatchetProof),
                 anchor,
-                finalised_root: CoinAccumulatorRoot(coin.leaf()),
+                sent_root: CoinAccumulatorRoot(mmr.get_root()),
+                finalised_index: finalised,
             },
         }
     }
 
-    /// The coin has to open, as the leaf it is, at the position the path
-    /// names, against the root the validity proof carries: another root,
-    /// another position, or a coin with any term changed all fail.
+    /// A proof for a coin finalised by an account anchored at `anchor`, the
+    /// coin being the only one it has sent.
+    fn proof_anchored_at(anchor: StateRoot) -> CoinProof {
+        proof_for(&[coin(4)], 0, 1, anchor)
+    }
+
+    /// The coin has to open, as the untimed leaf it is, at the index the
+    /// proof names, against the sent root the validity proof carries:
+    /// another root, another index, or a coin with any term changed all
+    /// fail.
     #[test]
-    fn the_coin_opens_against_the_attested_finalised_root() {
-        let anchor = StateRoot([2u8; 32]);
-        let other = Coin {
-            identifier: [5u8; 32],
-            recipient: Address([3u8; 32]),
-            amount: Value(1),
-            anchor,
-        };
-        let mut proof = proof_anchored_at(anchor);
-        // A two-leaf tree with the coin second.
-        let leaves = [other.leaf(), proof.coin.leaf()];
-        proof.account.finalised_root = CoinAccumulatorRoot(crate::merkle::root(&leaves));
-        assert!(!proof.verify(), "the one-leaf opening is stale");
-        proof.opening = crate::merkle::prove(&leaves, 1).expect("in range");
+    fn the_coin_opens_against_the_attested_sent_root() {
+        let coins = [coin(5), coin(4), coin(6)];
+        let proof = proof_for(&coins, 1, 3, StateRoot([2u8; 32]));
         assert!(proof.verify());
 
         let mut moved = proof.clone();
-        moved.opening.index = 0;
+        moved.index = 0;
         assert!(!moved.verify());
-        let mut retimed = proof.clone();
-        retimed.coin.anchor = StateRoot([9u8; 32]);
-        assert!(!retimed.verify());
+        let mut swapped = proof.clone();
+        swapped.coin = coins[0];
+        assert!(!swapped.verify());
         let mut repriced = proof.clone();
         repriced.coin.amount = Value(70);
         assert!(!repriced.verify());
         let mut elsewhere = proof.clone();
-        elsewhere.account.finalised_root = CoinAccumulatorRoot([8u8; 32]);
+        elsewhere.account.sent_root = CoinAccumulatorRoot([8u8; 32]);
         assert!(!elsewhere.verify());
+        // A timed coin is not a leaf a sender's accumulator holds.
+        let mut timed = proof.clone();
+        timed.coin.anchor = StateRoot([9u8; 32]);
+        assert!(!timed.verify());
     }
 
-    /// The coin a proof hands over is the finalised form — time set — whose
-    /// form the sender's account holds; that time is the coin's
-    /// `ledgerState`.
+    /// Only a coin below the finalised index is finalised: the watermark is
+    /// what says a published, ratcheted sigil committed to the coin.
     #[test]
-    fn the_coin_carries_its_time() {
+    fn only_coins_below_the_finalised_index_are_finalised() {
+        let coins = [coin(4), coin(5), coin(6)];
+        // Two of three finalised: the third is still pending.
+        assert!(proof_for(&coins, 0, 2, StateRoot([2u8; 32])).verify());
+        assert!(proof_for(&coins, 1, 2, StateRoot([2u8; 32])).verify());
+        assert!(!proof_for(&coins, 2, 2, StateRoot([2u8; 32])).verify());
+        // Nothing finalised yet: no coin can be proven.
+        assert!(!proof_for(&coins, 0, 0, StateRoot([2u8; 32])).verify());
+        // An opening is made against one root: after a later append the
+        // sender regenerates it against the new root, and the old one no
+        // longer verifies there.
+        let earlier = proof_for(&coins[..2], 0, 2, StateRoot([2u8; 32]));
+        let mut stale = earlier.clone();
+        stale.account.sent_root = proof_for(&coins, 0, 3, StateRoot([2u8; 32]))
+            .account
+            .sent_root;
+        stale.account.finalised_index = 3;
+        assert!(!stale.verify());
+        assert!(proof_for(&coins, 0, 3, StateRoot([2u8; 32])).verify());
+    }
+
+    /// The coin a proof hands over is timed at the sender's anchor — a
+    /// ledger state containing its finalisation — and that time is the
+    /// coin's `ledgerState`.
+    #[test]
+    fn the_coin_is_timed_at_the_senders_anchor() {
         let anchor = StateRoot([2u8; 32]);
         let proof = proof_anchored_at(anchor);
 
-        assert!(proof.coin.is_finalised());
-        assert_eq!(proof.coin.anchor, anchor);
-        assert_eq!(proof.ledger_state(), anchor);
-        assert!(proof.verify());
-    }
-
-    /// A coin timed at the empty root was never finalised — no finalisation
-    /// can be there — so even a proof whose account is likewise unanchored
-    /// (a sender that never published) is refused.
-    #[test]
-    fn a_coin_from_an_unfinalised_sender_is_refused() {
-        let proof = proof_anchored_at(StateRoot::empty());
         assert!(!proof.coin.is_finalised());
-        assert!(!proof.verify());
-    }
-
-    /// An account that ratcheted again after finalising the coin carries a
-    /// later anchor, and the proof has to chain the coin's to it.
-    #[test]
-    fn the_accounts_anchor_must_be_the_coins_or_extend_it() {
-        let mut vrpc = crate::testing::test_vrpc();
-        vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
-        let at_coin = vrpc.non_inclusion(Nullifier::RESERVED);
-        vrpc.ingest_block(2, [bundle(&[sigil(2)])]);
-        let at_account = vrpc.non_inclusion(Nullifier::RESERVED);
-        let consistency = vrpc
-            .root_consistency_between(&at_coin.signed_root.root, &at_account.signed_root.root)
-            .expect("a real gap");
-
-        let mut proof = proof_anchored_at(at_coin.signed_root.root);
-        proof.account.anchor = at_account.signed_root.root;
-
-        // Different roots with nothing chaining them.
-        assert!(!proof.verify());
-        // The real extension.
-        proof.anchor_consistency = consistency.proof.clone();
+        assert_eq!(proof.time(), anchor);
+        assert_eq!(proof.ledger_state(), anchor);
+        assert_eq!(proof.credited(), proof.coin.anchored(anchor));
+        assert!(proof.credited().is_finalised());
         assert!(proof.verify());
-        assert_eq!(proof.coin.anchor, at_coin.signed_root.root);
-        // The wrong way round: the coin cannot be later than the account.
-        let mut reversed = proof.clone();
-        std::mem::swap(&mut reversed.coin.anchor, &mut reversed.account.anchor);
-        assert!(!reversed.verify());
-        // A coin anchor the ledger never had.
-        let mut forged = proof.clone();
-        forged.coin.anchor = StateRoot([0xab; 32]);
-        assert!(!forged.verify());
     }
 
     /// A receiver holds roots, not their points, and asks the ledger for a
@@ -293,12 +289,12 @@ mod tests {
         assert!(proof.account.anchor_is_attested(
             &vpub,
             &at_anchor.signed_root,
-            &crate::ledger::mmr::MmrConsistencyProof::identity()
+            &MmrConsistencyProof::identity()
         ));
         assert!(!proof.account.anchor_is_attested(
             &validator_key(6).public(),
             &at_anchor.signed_root,
-            &crate::ledger::mmr::MmrConsistencyProof::identity()
+            &MmrConsistencyProof::identity()
         ));
 
         // The ledger moves on: the tip is signed, and extends the anchor.

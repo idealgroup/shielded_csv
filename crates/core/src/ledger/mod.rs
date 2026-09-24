@@ -762,7 +762,7 @@ impl<I: SigilStore> Ledger<I> {
 
     /// Whether the next nullifier-bearing block would refuse `nullifier` as
     /// spent: it is in the SMT and not in the block about to leave the
-    /// window ([`Self::leaving_window`]). The rule [`Self::ingest_block`]
+    /// window. The rule [`Self::ingest_block`]
     /// applies, for a publisher to refuse ahead of time.
     pub fn nullifier_is_spent(&self, nullifier: &Nullifier) -> bool {
         self.window.is_spent(nullifier) && !self.leaving_window().contains(nullifier)

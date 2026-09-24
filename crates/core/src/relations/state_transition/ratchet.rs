@@ -3,9 +3,7 @@
 //! the finalised set.
 
 use crate::{
-    account::AccountState,
-    claim::{coin::Coin, sigil::Sigil},
-    relations::exclusion::ExclusionEvidence,
+    account::AccountState, claim::sigil::Sigil, relations::exclusion::ExclusionEvidence,
     vrpc::InclusionResponse,
 };
 
@@ -42,7 +40,6 @@ pub fn ratchet(
     sigil: Sigil,
     exclusion: ExclusionEvidence,
     publication: InclusionResponse,
-    finalising: Vec<Coin>,
     ledger_consistency: impl Into<crate::ledger::mmr::MmrConsistencyProof>,
     window_blocks: u32,
 ) -> super::Account {
@@ -63,7 +60,6 @@ pub fn ratchet(
         &sigil,
         &exclusion,
         &publication,
-        &finalising,
         blind,
         &ledger_consistency.into(),
         window_blocks,
@@ -78,6 +74,7 @@ pub fn ratchet(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::claim::coin::Coin;
     use crate::claim::sigil::Nullifier;
     use crate::vrpc::RangeNonInclusionResponse;
     use crate::{
@@ -187,7 +184,6 @@ mod tests {
             &finalised.state,
             id.ephemeral_privkey(2).derive_pubkey(),
             published_at,
-            &[],
         );
 
         let account = ratchet(
@@ -197,7 +193,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             consistency,
             crate::parameters::B,
         );
@@ -253,7 +248,6 @@ mod tests {
             &finalised.state,
             id.ephemeral_privkey(2).derive_pubkey(),
             published_at,
-            &[],
         );
 
         let account = ratchet(
@@ -266,7 +260,6 @@ mod tests {
                 chain: consistency.proof.clone(),
             },
             publication,
-            vec![],
             consistency,
             crate::parameters::B,
         );
@@ -286,7 +279,6 @@ mod tests {
             &finalised.state,
             id.ephemeral_privkey(2).derive_pubkey(),
             publication.signed_root.root,
-            &[],
         );
 
         ratchet(
@@ -296,7 +288,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             crate::ledger::mmr::MmrConsistencyProof::identity(),
             crate::parameters::B,
         );
@@ -340,7 +331,6 @@ mod tests {
             &finalised.state,
             id.ephemeral_privkey(2).derive_pubkey(),
             publication_root,
-            &[],
         );
 
         let ledger_consistency = vrpc
@@ -353,7 +343,6 @@ mod tests {
             sigil,
             evidence(&vrpc, exclusion, &publication_root),
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -365,7 +354,8 @@ mod tests {
         let root = StateRoot::genesis();
         let (id, mut finalised) = crate::testing::initialised_account_at(seed, root);
         let coin = unfinalised_coin();
-        finalised.state.sent_coins.push(coin);
+        finalised.state.sent = finalised.state.sent.append(&coin.outgoing_leaf());
+        finalised.proof.sent_root = finalised.state.sent_root();
 
         let (mut vrpc, exclusion) =
             exclusion_over_one_filler_block(Nullifier::from(finalised.state.pubkey));
@@ -387,7 +377,6 @@ mod tests {
             &finalised.state,
             new_nullifier,
             publication_root,
-            &[coin],
         );
 
         let ledger_consistency = vrpc
@@ -400,7 +389,6 @@ mod tests {
             sigil,
             evidence(&vrpc, exclusion, &publication_root),
             publication,
-            vec![coin],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -412,13 +400,13 @@ mod tests {
         assert_eq!(claimed.nullifier_pubkey, new_nullifier);
         assert_eq!(claimed.anchor, publication_root);
         assert_eq!(claimed.ledger_state, publication_root);
-        assert!(claimed.sent_coins.is_empty());
-        // The coin moved with its time set to the account's new anchor.
-        assert_eq!(
-            claimed.finalised_sent_coins,
-            vec![coin.anchored(publication_root)]
-        );
-        assert_ne!(coin.anchored(publication_root), coin);
+        // The coin stays where it was sent; the watermark moves past it, and
+        // it is timed at the account's new anchor from here on.
+        assert_eq!(claimed.sent_count(), 1);
+        assert_eq!(claimed.sent_root(), finalised.state.sent_root());
+        assert_eq!(claimed.finalised_index, 1);
+        assert_eq!(account.proof.finalised_index, 1);
+        assert_eq!(account.proof.sent_root, claimed.sent_root());
     }
 
     #[test]
@@ -428,7 +416,8 @@ mod tests {
         let root = StateRoot::genesis();
         let (id, mut finalised) = crate::testing::initialised_account_at(seed, root);
         let coin = unfinalised_coin();
-        finalised.state.sent_coins.push(coin);
+        finalised.state.sent = finalised.state.sent.append(&coin.outgoing_leaf());
+        finalised.proof.sent_root = finalised.state.sent_root();
 
         let (mut vrpc, exclusion) =
             exclusion_over_one_filler_block(Nullifier::from(finalised.state.pubkey));
@@ -449,10 +438,8 @@ mod tests {
             &finalised.state,
             new_nullifier,
             publication_root,
-            &[],
         );
-        claimed.sent_coins.push(coin);
-        claimed.finalised_sent_coins.clear();
+        claimed.finalised_index = 0;
 
         let ledger_consistency = vrpc
             .root_consistency_between(&StateRoot::genesis(), &publication.signed_root.root)
@@ -464,7 +451,6 @@ mod tests {
             sigil,
             evidence(&vrpc, exclusion, &publication_root),
             publication,
-            vec![coin],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -497,7 +483,6 @@ mod tests {
             &finalised.state,
             new_nullifier,
             publication_root,
-            &[],
         );
 
         let ledger_consistency = vrpc
@@ -510,7 +495,6 @@ mod tests {
             sigil,
             evidence(&vrpc, exclusion, &publication_root),
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -543,7 +527,6 @@ mod tests {
             &finalised.state,
             new_nullifier,
             publication_root,
-            &[],
         );
 
         let ledger_consistency = vrpc
@@ -556,7 +539,6 @@ mod tests {
             sigil,
             evidence(&vrpc, exclusion, &publication_root),
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );

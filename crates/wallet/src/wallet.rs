@@ -99,20 +99,22 @@
 //! publishes that state — every pending coin included — and records the
 //! state it signed. [`Wallet::ratchet`] (the CLI's
 //! `ratchet`) takes up its publication: the account moves to the root the
-//! publication proof verifies under, the coins take that root as their
-//! time, and the key schedule rotates. Until then, every transition on the
+//! publication proof verifies under, every sent coin is finalised (the
+//! finalised index moves to the sent count), and the key schedule
+//! rotates. Until then, every transition on the
 //! state — `send`, `finalise`, receiving a coin, advancing the ledger state —
 //! is refused ([`WalletError::PublicationPending`]): the pending sigil
 //! commits to a fixed state, and the next state's anchor is the root it
 //! lands in, so nothing can be built on top of it before it is ratcheted on. Ratcheting records the key the sigil exposed ([`Wallet::ratcheted`]),
 //! so no publication is ratcheted on twice
-//! ([`WalletError::AlreadyRatcheted`]); a coin's time is on the coin itself.
+//! ([`WalletError::AlreadyRatcheted`]).
 //!
-//! A coin proof ([`Wallet::coin_proof`]) is the finalised coin, the
-//! account's validity proof at its current anchor, and the consistency proof
-//! chaining the coin's time to that anchor ([`Wallet::coin_chain`] says what
-//! to fetch). Receiving one ([`Wallet::receive_proof`]) checks the proof and
-//! places the coin's time in this wallet's own history. A coin is one
+//! A coin proof ([`Wallet::coin_proof`]) is the coin, its opening in the
+//! account's sent coins, and the account's validity proof at its current
+//! anchor, sent root and finalised index; the anchor is the coin's time, so
+//! the proof needs nothing fetched. Receiving one
+//! ([`Wallet::receive_proof`]) checks the proof and places that time in
+//! this wallet's own history. A coin is one
 //! payment by its identifier, which the account's received-coins accumulator
 //! records, so it is credited once whatever time it is handed over with.
 
@@ -129,6 +131,9 @@ use glass_core::ledger::StateRoot;
 use glass_core::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
 use glass_core::resource::id::{Address, IDSeed, PrivateKey};
 use glass_core::resource::value::Value;
+use glass_core::state::account::account_state::{
+    received_coin_absence, received_coins_smt, sent_coin_opening, sent_coins_mmr,
+};
 use glass_core::state::account::schnorr_sig::random_nonce;
 use glass_core::transaction::{Transaction, TxProof};
 use glass_core::vrpc::{InclusionResponse, RangeNonInclusionResponse};
@@ -177,11 +182,18 @@ pub struct Wallet {
     entropy: Option<[u8; 16]>,
     history: Vec<Transfer>,
     state: AccountState,
+    /// The coins received, in order: the witnesses `state.received` is
+    /// updated from, and what a fork rollback would read.
+    received_coins: Vec<Coin>,
+    /// Every coin sent, in order: the leaves of `state.sent`, from which a
+    /// coin proof's opening is made. Those below `state.finalised_index`
+    /// are finalised.
+    sent_coins: Vec<Coin>,
 }
 
 /// The keyfile format [`Persisted`] is written in. [`Wallet::from_keyfile`]
 /// refuses any other.
-const KEYFILE_FORMAT: u32 = 2;
+const KEYFILE_FORMAT: u32 = 4;
 
 /// The persisted form of a wallet: the committed [`AccountState`] plus the
 /// wallet-only material around it. Also the constructor argument for
@@ -201,7 +213,8 @@ struct Persisted {
     index: u32,
     /// The state-commitment blind (address blinds derive from the seed).
     state_blind: u128,
-    /// The committed account state: balance, coin lists, and ledger anchors.
+    /// The committed account state: balance, coin accumulator roots, and
+    /// ledger anchors.
     state: AccountState,
     /// The nullifiers the account has ratcheted on, oldest first.
     ratcheted: Vec<Nullifier>,
@@ -219,6 +232,9 @@ struct Persisted {
     pending: Option<Sigil>,
     entropy: Option<[u8; 16]>,
     history: Vec<Transfer>,
+    /// The plaintext coins behind the state's accumulator roots.
+    received_coins: Vec<Coin>,
+    sent_coins: Vec<Coin>,
 }
 
 impl Wallet {
@@ -311,6 +327,8 @@ impl Wallet {
             pending: None,
             entropy: Some(entropy),
             history: Vec::new(),
+            received_coins: Vec::new(),
+            sent_coins: Vec::new(),
         })
         .expect("a freshly generated wallet is consistent")
     }
@@ -330,6 +348,17 @@ impl Wallet {
         if p.ratcheted.is_empty() && p.state.anchor.digest() != p.id_accumulator {
             return Err(WalletError::BadKeyfile);
         }
+        // The plaintext coins are the witnesses behind the state's roots, so
+        // the roots have to be theirs, and the watermark within the list.
+        if p.state.received.digest()
+            != glass_core::ledger::accumulator::Accumulator::get_root(&received_coins_smt(
+                &p.received_coins,
+            ))
+            || p.state.sent != sent_coins_mmr(&p.sent_coins).peaks()
+            || p.state.finalised_index as usize > p.sent_coins.len()
+        {
+            return Err(WalletError::BadKeyfile);
+        }
         let mut wallet = Self {
             seed: p.seed,
             index: p.index,
@@ -342,6 +371,8 @@ impl Wallet {
             entropy: p.entropy,
             history: p.history,
             state: p.state,
+            received_coins: p.received_coins,
+            sent_coins: p.sent_coins,
         };
         // The identity and every key in the state are functions of the seed,
         // the ID accumulator and the rotation counter, so re-derive them: a
@@ -553,9 +584,12 @@ impl Wallet {
         let blind = self
             .blind_for(coin.recipient)
             .ok_or(WalletError::Balance(BalanceError::WrongRecipient))?;
+        let absence = received_coin_absence(&self.received_coins, &coin.identifier)
+            .ok_or(WalletError::Balance(BalanceError::AlreadyReceived))?;
         self.state
-            .receive(coin, &blind)
+            .receive(coin, &blind, &absence)
             .map_err(WalletError::Balance)?;
+        self.received_coins.push(*coin);
         self.record(Transfer {
             id: self.history.len() as u64,
             direction: Direction::Received,
@@ -634,9 +668,9 @@ impl Wallet {
             return Err(WalletError::CoinProofRejected);
         }
         let placed = self
-            .placed_ledger_state(proof.coin.anchor, consistency)
+            .placed_ledger_state(proof.time(), consistency)
             .ok_or(WalletError::UnchainableRoot)?;
-        self.receive(&proof.coin)?;
+        self.receive(&proof.credited())?;
         self.state.ledger_state = placed;
         Ok(())
     }
@@ -744,6 +778,7 @@ impl Wallet {
             .state
             .send(recipient, amount)
             .map_err(WalletError::Balance)?;
+        self.sent_coins.push(coin);
         self.record(Transfer {
             id: self.history.len() as u64,
             direction: Direction::Sent,
@@ -875,41 +910,55 @@ impl Wallet {
         self.state.initialised = true;
         self.state.anchor = published_at;
         self.state.ledger_state = published_at;
-        // The coins being finalised are exactly the state's `sentCoins`:
-        // `send` is refused while a ratchet is pending, so nothing joined
-        // the list since the sigil committed to it.
-        let finalised: Vec<Coin> = std::mem::take(&mut self.state.sent_coins)
-            .into_iter()
+        // Every coin sent so far is finalised by this publication: `send` is
+        // refused while a ratchet is pending, so the list is exactly what
+        // the sigil committed to, and the watermark moves to its end.
+        let first = self.state.finalised_index as usize;
+        self.state.finalised_index = self.sent_coins.len() as u64;
+        let finalised: Vec<Coin> = self.sent_coins[first..]
+            .iter()
             .map(|coin| coin.anchored(published_at))
             .collect();
-        self.state
-            .finalised_sent_coins
-            .extend(finalised.iter().copied());
         self.set_status(&nullifier, Status::Confirmed);
         Ok(finalised)
     }
 
-    /// The coin `code` names as this account finalised it — timed — with
-    /// its position in `finalisedOutgoingCoins`, or `None` for a coin not
-    /// among the finalised sent coins: never sent by this account, or its
-    /// publication not yet ratcheted on ([`Self::ratchet`]).
-    fn finalised_coin_at(&self, code: &CoinCode) -> Option<(usize, Coin)> {
-        self.state
-            .finalised_sent_coins
+    /// The index in the sent coins of the coin `code` names, if this account
+    /// has finalised it: sent, published in a sigil, and ratcheted on
+    /// ([`Self::ratchet`]). `None` for a coin never sent by this account or
+    /// still pending.
+    fn finalised_coin_index(&self, code: &CoinCode) -> Option<usize> {
+        self.sent_coins[..self.state.finalised_index as usize]
             .iter()
             .position(|c| c.identifier == code.identifier)
-            .map(|index| (index, self.state.finalised_sent_coins[index]))
     }
 
-    /// The coin `code` names as this account finalised it — timed — or
-    /// `None` for a coin not among its finalised sent coins: never sent by
-    /// it, or its publication not yet ratcheted on ([`Self::ratchet`]).
-    pub fn finalised_coin(&self, code: &CoinCode) -> Option<Coin> {
-        self.state
-            .finalised_sent_coins
+    /// The coins this account has received, in order.
+    pub fn received_coins(&self) -> &[Coin] {
+        &self.received_coins
+    }
+
+    /// Every coin this account has sent, in order; those below the state's
+    /// finalised index are finalised.
+    pub fn sent_coins(&self) -> &[Coin] {
+        &self.sent_coins
+    }
+
+    /// The sent coins this account has finalised, timed at its anchor: the
+    /// form a coin proof hands over and a receiver credits.
+    pub fn finalised_coins(&self) -> impl Iterator<Item = Coin> + '_ {
+        self.sent_coins[..self.state.finalised_index as usize]
             .iter()
-            .find(|c| c.identifier == code.identifier)
-            .copied()
+            .map(|coin| coin.anchored(self.state.anchor))
+    }
+
+    /// The coin `code` names as this account hands it over — timed at the
+    /// account's current anchor — or `None` for a coin not among its
+    /// finalised sent coins: never sent by it, or its publication not yet
+    /// ratcheted on ([`Self::ratchet`]).
+    pub fn finalised_coin(&self, code: &CoinCode) -> Option<Coin> {
+        self.finalised_coin_index(code)
+            .map(|index| self.sent_coins[index].anchored(self.state.anchor))
     }
 
     /// The keys this account has ratcheted on, oldest first — the
@@ -918,61 +967,27 @@ impl Wallet {
         &self.ratcheted
     }
 
-    /// The consistency proof a coin proof for `code` has to carry, as the
-    /// roots to fetch it between: from the coin's time to the current anchor,
-    /// or `None` when the two are one root and the identity proof will do.
-    /// `Err` for a coin this account has not finalised.
-    pub fn coin_chain(
-        &self,
-        code: &CoinCode,
-    ) -> Result<Option<(StateRoot, StateRoot)>, WalletError> {
-        let coin = self.finalised_coin(code).ok_or(WalletError::NotFinalised)?;
-        let current = self.state.anchor;
-        Ok((coin.anchor != current).then_some((coin.anchor, current)))
-    }
-
     /// The spec's coin proof for a coin this account has sent and finalised:
-    /// the coin, its opening in this account's `finalisedOutgoingCoins`, and
-    /// this account's validity proof at its current anchor and finalised
-    /// root. What the payee is given, and what `receive` verifies.
+    /// the coin as it sits in the sent coins, its opening there, and this
+    /// account's validity proof at its current anchor, sent root and
+    /// finalised index. What the payee is given, and what `receive`
+    /// verifies; the anchor is the coin's time, so nothing is fetched.
     ///
-    /// The opening is the Merkle path from the coin's leaf to the current
-    /// finalised root, rebuilt from the list each time: the tree grows with
-    /// every ratchet, and the proof opens against the root the validity
-    /// proof carries now.
-    ///
-    /// The coin's time is the root of the ratchet that finalised it
-    /// ([`Self::finalised_coin`]). `chain` must prove the current anchor
-    /// extends it — the identity proof for a coin finalised by the latest
-    /// ratchet, else a consistency proof between the two roots
-    /// [`Self::coin_chain`] names, fetched from any node — and is checked
-    /// here before it is carried.
+    /// The opening is made against the current sent root, from the list the
+    /// wallet holds, so a proof issued now is good under the root the
+    /// validity proof carries now.
     ///
     /// The relation named is the one that last finalised this account: its
     /// initialising publication if it has been finalised once, a ratchet
     /// after that.
-    pub fn coin_proof(
-        &self,
-        code: &CoinCode,
-        chain: &MmrConsistencyProof,
-    ) -> Result<CoinProof, WalletError> {
+    pub fn coin_proof(&self, code: &CoinCode) -> Result<CoinProof, WalletError> {
         use glass_core::relations::state_transition::{
             AccountValidityProof, RelationProof, initialise::InitialiseProof, ratchet::RatchetProof,
         };
-        let (index, coin) = self
-            .finalised_coin_at(code)
+        let index = self
+            .finalised_coin_index(code)
             .ok_or(WalletError::NotFinalised)?;
-        let current = self.state.anchor;
-        if !MmrAccumulator::verify_consistency(&current.digest(), &coin.anchor.digest(), chain) {
-            return Err(WalletError::UnchainableRoot);
-        }
-        let leaves: Vec<Digest> = self
-            .state
-            .finalised_sent_coins
-            .iter()
-            .map(Coin::leaf)
-            .collect();
-        let opening = glass_core::merkle::prove(&leaves, index).expect("the coin is in the list");
+        let opening = sent_coin_opening(&self.sent_coins, index).expect("the coin is in the list");
         // The first sigil to finalise the account is its initialising
         // publication; every later one is a ratchet.
         let relation = match self.ratcheted.len() {
@@ -982,13 +997,14 @@ impl Wallet {
         Ok(CoinProof {
             // The coin as this account recorded it, not as the code restates
             // it: the proof carries the sender's own terms.
-            coin,
+            coin: self.sent_coins[index],
+            index: index as u64,
             opening,
-            anchor_consistency: chain.clone(),
             account: AccountValidityProof {
                 relation,
-                anchor: current,
-                finalised_root: self.state.finalised_root(),
+                anchor: self.state.anchor,
+                sent_root: self.state.sent_root(),
+                finalised_index: self.state.finalised_index,
             },
         })
     }
@@ -1054,6 +1070,8 @@ impl Wallet {
             pending: self.pending,
             entropy: self.entropy,
             history: self.history.clone(),
+            received_coins: self.received_coins.clone(),
+            sent_coins: self.sent_coins.clone(),
         };
         bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
             .expect("wallet serialises")
@@ -1327,6 +1345,8 @@ mod tests {
             pending: None,
             entropy: None,
             history: Vec::new(),
+            received_coins: Vec::new(),
+            sent_coins: Vec::new(),
         })
         .unwrap()
     }
@@ -1520,7 +1540,7 @@ mod tests {
         assert_eq!(w.genesis_nonce, w.state.nullifier_nonce);
         // The coins are still pending, and the fresh sigil commits a
         // different message under the new nonce.
-        assert_eq!(w.state.sent_coins.len(), 1);
+        assert_eq!(w.sent_coins().len(), 1);
         let tip = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
         w.try_advance_anchor(
             tip,
@@ -1591,26 +1611,32 @@ mod tests {
 
         // --- an incoming coin ------------------------------------------
         let address_blind = IDSeed(w.seed).address_blind(0);
-        let incoming = Coin {
+        // The sender's only sent coin, finalised; its validity proof is
+        // anchored at root 1, the root the wallet will adopt as the coin's
+        // time.
+        let sent = Coin {
             identifier: [7u8; 32],
             recipient: w.address(),
             amount: Value(10),
-            // Finalised by its sender at the root the wallet will adopt.
-            anchor: root1,
+            anchor: StateRoot::empty(),
         };
-        // The sender's validity proof, anchored where it finalised the coin.
+        use glass_core::ledger::accumulator::Accumulator;
+        let mut senders_coins = glass_core::ledger::mmr::MmrAccumulator::new();
+        senders_coins.append(sent.outgoing_leaf());
         let coin_proof = glass_core::relations::coin::CoinProof {
-            coin: incoming,
-            opening: glass_core::merkle::prove(&[incoming.leaf()], 0).unwrap(),
-            anchor_consistency: glass_core::ledger::mmr::MmrConsistencyProof::identity(),
+            coin: sent,
+            index: 0,
+            opening: senders_coins.inclusion_proof_as_of(0, 1).unwrap(),
             account: glass_core::relations::state_transition::AccountValidityProof {
                 relation: glass_core::relations::state_transition::RelationProof::Ratchet(
                     glass_core::relations::state_transition::ratchet::RatchetProof,
                 ),
                 anchor: root1,
-                finalised_root: glass_core::claim::coin::CoinAccumulatorRoot(incoming.leaf()),
+                sent_root: glass_core::claim::coin::CoinAccumulatorRoot(senders_coins.get_root()),
+                finalised_index: 1,
             },
         };
+        let incoming = coin_proof.credited();
         w.receive(&incoming).unwrap();
         // The coin's root is where the relation moves the ledger state, by
         // consistency from the genesis root; the wallet makes the same move.
@@ -1678,9 +1704,7 @@ mod tests {
         let initialised_state = w.state.clone();
 
         // --- relations 0, 4, 5, 1 --------------------------------------
-        let absence = genesis_state
-            .received_absence(&incoming.identifier)
-            .expect("not yet received");
+        let absence = received_coin_absence(&[], &incoming.identifier).expect("not yet received");
         let account = genesis(id, genesis_state);
         let account = update_incoming_coin_accumulator(
             account,
@@ -1703,7 +1727,6 @@ mod tests {
                 chain: first_consistency.proof.clone(),
             },
             first_publication,
-            vec![sent, sent_more],
             first_consistency,
             glass_core::parameters::B,
         );
@@ -1763,7 +1786,6 @@ mod tests {
                 chain: second_consistency.proof.clone(),
             },
             second_publication,
-            vec![sent_again],
             second_consistency,
             glass_core::parameters::B,
         );
@@ -1851,7 +1873,11 @@ mod tests {
             handed_over,
             vec![coin.anchored(publication.signed_root.root)]
         );
-        assert_eq!(w.state.finalised_sent_coins, vec![handed_over[0]]);
+        assert_eq!(w.state.finalised_index, 1);
+        assert_eq!(
+            w.finalised_coins().collect::<Vec<_>>(),
+            vec![handed_over[0]]
+        );
         assert!(handed_over[0].is_finalised());
         assert!(!coin.is_finalised());
 
@@ -1859,7 +1885,8 @@ mod tests {
             proof: AccountValidityProof {
                 relation: RelationProof::Initialise(InitialiseProof),
                 anchor: with_coin.anchor,
-                finalised_root: with_coin.finalised_root(),
+                sent_root: with_coin.sent_root(),
+                finalised_index: with_coin.finalised_index,
             },
             state: with_coin,
         };
@@ -1878,14 +1905,13 @@ mod tests {
                 chain: advance.proof.clone(),
             },
             publication,
-            vec![coin],
             advance,
             glass_core::parameters::B,
         );
         assert_eq!(accepted.state, w.state);
         assert_eq!(w.state.anchor, w.state.ledger_state);
-        assert!(w.state.sent_coins.is_empty());
-        assert_eq!(w.state.finalised_sent_coins.len(), 1);
+        assert_eq!(w.sent_coins(), &[coin]);
+        assert_eq!(w.state.finalised_index, 1);
     }
 
     /// The sigil commits to Σ — the state it *finalises*, coin already in
@@ -2130,9 +2156,11 @@ mod tests {
             Err(WalletError::Balance(BalanceError::WrongRecipient))
         );
         assert_eq!(
-            mallory
-                .state
-                .receive(&coin, &IDSeed(bob.seed).address_blind(1)),
+            mallory.state.receive(
+                &coin,
+                &IDSeed(bob.seed).address_blind(1),
+                &received_coin_absence(&[], &coin.identifier).unwrap()
+            ),
             Err(BalanceError::WrongRecipient)
         );
         assert_eq!(mallory.balance(), Value(0));
@@ -2553,13 +2581,7 @@ mod tests {
 
         // Unconfirmed, the coin has no time and cannot be proven.
         assert_eq!(alice.finalised_coin(&code), None);
-        assert_eq!(
-            alice.coin_proof(
-                &code,
-                &glass_core::ledger::mmr::MmrConsistencyProof::identity()
-            ),
-            Err(WalletError::NotFinalised)
-        );
+        assert_eq!(alice.coin_proof(&code), Err(WalletError::NotFinalised));
 
         let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
         assert!(publication.verify(&vpub, &tx.sigil.nullifier()));
@@ -2570,25 +2592,19 @@ mod tests {
                 &chain(&archive, &alice, &publication),
             )
             .unwrap();
-        let proof = alice
-            .coin_proof(
-                &code,
-                &glass_core::ledger::mmr::MmrConsistencyProof::identity(),
-            )
-            .unwrap();
+        let proof = alice.coin_proof(&code).unwrap();
 
-        // The coin was finalised by the latest ratchet, so its anchor is the
-        // account's, at the publication's point, with nothing to chain; the
-        // coin it hands over is the finalised one.
-        assert_eq!(proof.coin.anchor, alice.state.anchor);
-        assert_eq!(proof.anchor_consistency, MmrConsistencyProof::identity());
+        // The coin's time is the account's anchor, at the publication's
+        // point; the coin it hands over, timed, is the finalised one.
+        assert_eq!(proof.time(), alice.state.anchor);
+        assert!(!proof.coin.is_finalised());
         assert_eq!(proof.account.anchor, alice.state.anchor);
         assert_eq!(proof.account.anchor, publication.signed_root.root);
         assert_eq!(
             proof.account.relation,
             RelationProof::Initialise(InitialiseProof)
         );
-        assert_eq!(proof.coin, finalised[0]);
+        assert_eq!(proof.credited(), finalised[0]);
         assert_eq!(proof.ledger_state(), publication.signed_root.root);
 
         // The receiver verifies the handoff string, checks the anchor against
@@ -2606,9 +2622,9 @@ mod tests {
             &publication.signed_root,
             &glass_core::ledger::mmr::MmrConsistencyProof::identity()
         ));
-        bob.receive(&wire.coin).unwrap();
+        bob.receive(&wire.credited()).unwrap();
         assert_eq!(bob.balance(), Value(3));
-        assert_eq!(bob.state.received_coins, vec![finalised[0]]);
+        assert_eq!(bob.received_coins(), &[finalised[0]]);
 
         // The proof carries the coin as this account recorded it: a code
         // restating the amount is answered with the real terms...
@@ -2616,25 +2632,14 @@ mod tests {
             amount: 1000,
             ..code
         };
-        let proof = alice
-            .coin_proof(
-                &inflated,
-                &glass_core::ledger::mmr::MmrConsistencyProof::identity(),
-            )
-            .unwrap();
+        let proof = alice.coin_proof(&inflated).unwrap();
         assert_eq!(proof.coin.amount, Value(3));
         // ...and a coin this account never finalised has no proof.
         let stranger = CoinCode {
             identifier: [0xab; 32],
             ..code
         };
-        assert_eq!(
-            alice.coin_proof(
-                &stranger,
-                &glass_core::ledger::mmr::MmrConsistencyProof::identity()
-            ),
-            Err(WalletError::NotFinalised)
-        );
+        assert_eq!(alice.coin_proof(&stranger), Err(WalletError::NotFinalised));
 
         // Garbage does not parse.
         assert_eq!(
@@ -2683,12 +2688,7 @@ mod tests {
         alice.try_advance_anchor(tip, &consistency.proof).unwrap();
         assert_eq!(alice.state.ledger_state, tip);
         // The coin is still provable from the root it was finalised at.
-        alice
-            .coin_proof(
-                &CoinCode::new(&_coin),
-                &glass_core::ledger::mmr::MmrConsistencyProof::identity(),
-            )
-            .unwrap();
+        alice.coin_proof(&CoinCode::new(&_coin)).unwrap();
     }
 
     /// A coin finalised by an earlier ratchet keeps that ratchet's root as
@@ -2732,41 +2732,23 @@ mod tests {
         assert_ne!(root1, root2);
         assert_eq!(alice.state.anchor, root2);
 
-        // The old coin's time is still root 1...
-        assert_eq!(alice.finalised_coin(&old_code).unwrap().anchor, root1);
-        assert_eq!(alice.state.anchor, root2);
-        // ...so its proof needs the chain from root 1 to root 2.
-        assert_eq!(
-            alice.coin_proof(
-                &old_code,
-                &glass_core::ledger::mmr::MmrConsistencyProof::identity()
-            ),
-            Err(WalletError::UnchainableRoot)
-        );
-        let consistency = archive.root_consistency_between(&root1, &root2).unwrap();
-        let proof = alice.coin_proof(&old_code, &consistency.proof).unwrap();
-        assert_eq!(proof.coin.anchor, root1);
+        // The old coin is timed at the account's current anchor, root 2 — a
+        // root containing its finalisation at root 1 — so its proof needs
+        // nothing chained.
+        assert_eq!(alice.finalised_coin(&old_code).unwrap().anchor, root2);
+        let proof = alice.coin_proof(&old_code).unwrap();
+        assert_eq!(proof.time(), root2);
         assert_eq!(proof.account.anchor, root2);
-        assert_eq!(proof.anchor_consistency, consistency.proof);
-        // The old coin opens against the current two-coin root, at its own
-        // position, and the proof carries that root.
-        assert_eq!(proof.account.finalised_root, alice.state.finalised_root());
-        assert_eq!(proof.opening.leaf_count, 2);
-        assert_eq!(proof.opening.index, 0);
+        // The old coin opens at its own index against the current two-coin
+        // sent root, below the finalised index, and the proof carries both.
+        assert_eq!(proof.account.sent_root, alice.state.sent_root());
+        assert_eq!(proof.account.finalised_index, 2);
+        assert_eq!(proof.index, 0);
         assert!(proof.verify());
-        // The coin credited is the one finalised at root 1.
-        assert_eq!(proof.coin, old_coin.anchored(root1));
-        bob.receive(&proof.coin).unwrap();
+        // The coin credited is the old coin, timed at root 2.
+        assert_eq!(proof.credited(), old_coin.anchored(root2));
+        bob.receive(&proof.credited()).unwrap();
         assert_eq!(bob.balance(), Value(3));
-
-        // A proof that does not chain the two roots is refused.
-        let unrelated = archive
-            .root_consistency_between(&StateRoot::genesis(), &root1)
-            .unwrap();
-        assert_eq!(
-            alice.coin_proof(&old_code, &unrelated.proof),
-            Err(WalletError::UnchainableRoot)
-        );
     }
 
     /// The relation a coin proof names is the one that last finalised the
@@ -2800,14 +2782,7 @@ mod tests {
         // account has been finalised exactly once — by its initialise.
         let (_, tx2) = pay(&mut alice, bob.address(), Value(1));
         assert_eq!(
-            alice
-                .coin_proof(
-                    &code,
-                    &glass_core::ledger::mmr::MmrConsistencyProof::identity()
-                )
-                .unwrap()
-                .account
-                .relation,
+            alice.coin_proof(&code).unwrap().account.relation,
             RelationProof::Initialise(InitialiseProof)
         );
 
@@ -2821,18 +2796,8 @@ mod tests {
                 &chain(&archive, &alice, &publication2),
             )
             .unwrap();
-        let consistency = archive
-            .root_consistency_between(
-                &publication1.signed_root.root,
-                &publication2.signed_root.root,
-            )
-            .unwrap();
         assert_eq!(
-            alice
-                .coin_proof(&code, &consistency.proof)
-                .unwrap()
-                .account
-                .relation,
+            alice.coin_proof(&code).unwrap().account.relation,
             RelationProof::Ratchet(RatchetProof)
         );
     }
@@ -2953,11 +2918,7 @@ mod tests {
         assert_eq!(alice.state.anchor, publication.signed_root.root);
         let code = CoinCode::new(&coin);
         assert_eq!(
-            alice
-                .coin_proof(&code, &MmrConsistencyProof::identity())
-                .unwrap()
-                .account
-                .relation,
+            alice.coin_proof(&code).unwrap().account.relation,
             RelationProof::Initialise(InitialiseProof)
         );
     }
@@ -3032,8 +2993,8 @@ mod tests {
         assert!(!w.ratchet_pending());
         assert!(w.state.initialised);
         assert_eq!(w.state.anchor, publication.signed_root.root);
-        assert!(w.state.sent_coins.is_empty());
-        assert!(w.state.finalised_sent_coins.is_empty());
+        assert!(w.sent_coins().is_empty());
+        assert_eq!(w.state.finalised_index, 0);
         assert_eq!(w.ratcheted().len(), 1);
         // And the account can go on to pay.
         w.mint(Value(5)).unwrap();
@@ -3124,9 +3085,7 @@ mod tests {
                 &chain(&archive, &alice, &publication_a),
             )
             .unwrap();
-        let proof = alice
-            .coin_proof(&CoinCode::new(&coin), &MmrConsistencyProof::identity())
-            .unwrap();
+        let proof = alice.coin_proof(&CoinCode::new(&coin)).unwrap();
         let advance = archive
             .root_consistency_between(&root1, &archive.signed_root().root)
             .unwrap();
@@ -3158,7 +3117,7 @@ mod tests {
         bob.ratchet(&publication_b, &archive.validator_pubkey(), &advance.proof)
             .unwrap();
         assert_eq!(bob.state.anchor, publication_b.signed_root.root);
-        assert_eq!(bob.state.anchor, proof.coin.anchor);
+        assert_eq!(bob.state.anchor, proof.time());
         bob.receive_proof(&proof, &MmrConsistencyProof::identity())
             .unwrap();
         assert_eq!(bob.balance(), Value(7));
@@ -3188,12 +3147,7 @@ mod tests {
             )
             .unwrap();
         let root2 = publication.signed_root.root;
-        let proof = alice
-            .coin_proof(
-                &CoinCode::new(&coin),
-                &glass_core::ledger::mmr::MmrConsistencyProof::identity(),
-            )
-            .unwrap();
+        let proof = alice.coin_proof(&CoinCode::new(&coin)).unwrap();
 
         // Bob holds root 1, before the coin's time: the identity chains
         // nothing, and the forward proof moves him onto the coin's time.
@@ -3221,12 +3175,7 @@ mod tests {
                 &chain(&archive, &alice, &publication_c),
             )
             .unwrap();
-        let proof_c = alice
-            .coin_proof(
-                &CoinCode::new(&coin_c),
-                &glass_core::ledger::mmr::MmrConsistencyProof::identity(),
-            )
-            .unwrap();
+        let proof_c = alice.coin_proof(&CoinCode::new(&coin_c)).unwrap();
         assert_eq!(carol.ledger_state(), StateRoot::genesis());
         let from_genesis = archive
             .root_consistency_between(&StateRoot::genesis(), &publication_c.signed_root.root)
@@ -3259,12 +3208,7 @@ mod tests {
             )
             .unwrap();
         let root1 = publication.signed_root.root;
-        let proof = alice
-            .coin_proof(
-                &CoinCode::new(&coin),
-                &glass_core::ledger::mmr::MmrConsistencyProof::identity(),
-            )
-            .unwrap();
+        let proof = alice.coin_proof(&CoinCode::new(&coin)).unwrap();
 
         // Bob is ahead of the coin's time.
         archive.ingest_block(2, [bundle(&[sigil(2)])]);
@@ -3316,12 +3260,7 @@ mod tests {
                 &chain(&archive, &alice, &publication_c),
             )
             .unwrap();
-        let proof_c = alice
-            .coin_proof(
-                &CoinCode::new(&coin_c),
-                &glass_core::ledger::mmr::MmrConsistencyProof::identity(),
-            )
-            .unwrap();
+        let proof_c = alice.coin_proof(&CoinCode::new(&coin_c)).unwrap();
         carol.anchor_ledger_state(publication_c.signed_root.root);
         carol
             .receive_proof(

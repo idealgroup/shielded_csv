@@ -112,36 +112,53 @@ issued indices.) Receiving the *same* coin twice stays a separate check, unaffec
 by which address was used.
 The code itself is plaintext and unsigned, so an interceptor can rewrite fields;
 what a rewrite cannot survive is the pair of bindings over it. The `identifier` is
-`H(account_state_hash ‖ index_be ‖ recipient ‖ amount_le)`
+`H(account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le)`
 (`claim::coin::coin_identifier`, protocol format) — a deliberate departure from
 the spec's "coinID is a random string whose construction the circuit need not
-check". The account's three coin sets are **accumulators over coin leaves**,
-each leaf the tagged hash of the coin in the clear — identifier, payee,
-amount and `anchor` (`Coin::to_bytes` / `Coin::leaf`, protocol format) — and
-`cm(σ)` binds their three roots (`AccountState::{received_root, sent_root,
-finalised_root}`), so the sigil signs a state's coins' terms onto DA through
-them. `received_coins` (the spec's `incomingCoinAccumulator`) is a sparse
-Merkle tree keyed by `key_of(identifier)` and holding each coin's whole leaf
-(`SmtAccumulator::insert`, the primitive the window SMT's `append` also
-goes through), so the root binds every received coin's terms and time —
-what a fork rollback needs to find the credits that sat in the rolled-back
-history; `sent_coins` (`outgoingCoins`) and
-`finalised_sent_coins` (`finalisedOutgoingCoins`) are complete binary Merkle
-trees (`src/merkle.rs`, the same tree as the per-block sigil tree) over the
-leaves in order. The state still carries the plaintext lists as the witnesses
-those roots are computed from; only the roots are committed.
-The `anchor` is the coin's *time*, the empty root until the sending account
-ratchets and set to that account's own new anchor there. A coin is the same
-coin by its `identifier`: the incoming-coin relation takes a non-inclusion
-proof of `key_of(identifier)` under the received root
+check". The account's two coin sets are **accumulators over coin leaves**,
+and `cm(σ)` binds their roots (`AccountState::{received_root, sent_root}`)
+and the **finalised index**, so the sigil signs a state's coins' terms onto
+DA through them. A coin has two leaf forms, both protocol format: its
+**outgoing leaf** `H(identifier ‖ payee ‖ amount)` (`Coin::outgoing_leaf`),
+immutable and untimed, which the sender's accumulator holds and a coin proof
+opens; and its **received leaf** `H(identifier ‖ payee ‖ amount ‖ anchor)`
+(`Coin::received_leaf`), the coin as credited, time included, which the
+receiver's accumulator holds. `received_coins` (the spec's `incomingCoinAccumulator`) is a
+sparse Merkle tree keyed by `key_of(identifier)` and holding each coin's
+whole leaf (`SmtAccumulator::insert`, the primitive the window SMT's
+`append` also goes through), so the root binds every received coin's terms
+and time — what a fork rollback needs to find the credits that sat in the
+rolled-back history. `sent_coins` is one append-only MMR over every coin the
+account has ever sent, in order, and `finalised_index` is the watermark:
+coins below it are the spec's `finalisedOutgoingCoins`, the rest its
+`outgoingCoins`. A ratchet moves the watermark to the end of the list and
+touches no leaf, so a coin's leaf is fixed when it is sent (its `anchor`
+field is the empty root in the sender's accumulator, always). The state
+holds **no coins**: `AccountState::received` is the SMT root,
+`AccountState::sent` the MMR reduced to its peaks (`MmrPeaks`, the root in
+the form that admits an append), and the plaintext lists live in the wallet
+(`Wallet::{received_coins, sent_coins}`, persisted in the keyfile) as the
+witnesses. A send appends to the peaks with no witness at all; a receive
+takes the coin's non-inclusion proof and recomputes the SMT root with the
+leaf inserted (`SmtAccumulator::root_after_insert`), so the relation moves
+the root from the same proof that showed the coin unreceived. `Wallet::build`
+refuses a keyfile whose lists do not reproduce the state's roots.
+A coin's *time* is supplied by the coin proof, not the leaf: the sender's
+current anchor, a root containing the finalisation of every coin below its
+finalised index (`CoinProof::time`, `CoinProof::credited`). It may be later
+than the root the coin actually landed under, which makes a fork rollback
+conservative and never unsafe. A coin is the same coin by its `identifier`:
+the incoming-coin relation takes a non-inclusion proof of
+`key_of(identifier)` under the received root
 (`AccountState::received_absence`), so a repeated identifier is refused
-whatever payee or time it is presented with. Re-deriving the identifier needs the
-sending account's state hash and the coin's index within it, which a receiver
-never has; what a receiver credits is the coin the proof carries
-(`CoinProof::coin`), as the sender recorded it, opened by a Merkle path
-(`CoinProof::opening`) against the sender's `finalisedOutgoingCoins` root,
-which the validity proof carries as a public input — so the terms credited
-are bound to the attested state rather than to the sender's word.
+whatever payee or time it is presented with. Re-deriving the identifier needs
+the sending account's state hash and the coin's index within it, which a
+receiver never has; what a receiver credits is the coin the proof carries
+(`CoinProof::coin`), as the sender recorded it, opened by an MMR path
+(`CoinProof::opening` at `CoinProof::index`) against the sender's sent root,
+below the sender's finalised index — both public inputs of the validity
+proof — so the terms credited, and the fact of finalisation, are bound to the
+attested state rather than to the sender's word.
 
 The abstract `Claim`/`Resource`/`State` model in `crates/core/src/lib.rs` (the seam in
 `crates/core/src/state`) frames *both* as "claims" — **coins** (serial number = coin id, unique
@@ -465,10 +482,11 @@ leaf makes that root one a consistency proof can extend.
 
 Relations thread an `Account { state, proof }` forward — each recursively
 verifies the prior `proof` (the stub) and returns its own. The proof's public
-inputs are the state's `anchor` and its `finalisedOutgoingCoins` root; every
-relation carries both (`genesis` sets them, `initialise`/`ratchet` move them,
-the rest pass them through) and `Account::verify` holds each equal to the
-state's field, the stand-in for the in-circuit constraint. Where a relation
+inputs are the state's `anchor`, its sent-coins root and its finalised index;
+every relation carries all three (`genesis` sets them, `initialise`/`ratchet`
+move the anchor and the index, `outgoing_coin` moves the root, the rest pass
+them through) and `Account::verify` holds each equal to the state's field,
+the stand-in for the in-circuit constraint. Where a relation
 needs the anchor's place in history — the start of the next exclusion range —
 it takes a proof locating the root (its newest block, opened under it), never
 a number.
@@ -596,74 +614,65 @@ The consensus layer is faithful; these account-model gaps are all PCD-blocked an
 tracked together:
 
 - ~~No `finalisedOutgoingCoins` / `incomingCoinAccumulator` / `outgoingCoins`~~
-  **Built**: the three coin sets are accumulators whose roots `commit()`
-  binds (see "What a client posts"), the sender's validity proof carries the
-  `finalisedOutgoingCoins` root as a public input beside the anchor
-  (`AccountValidityProof::finalised_root`, a `CoinAccumulatorRoot`, held
-  equal to the state's by
-  `Account::verify`), and a coin proof opens the coin's leaf against it
-  (`CoinProof::opening`, a `merkle::MerkleProof`). The incoming-coin relation
-  proves the coin unreceived by SMT non-inclusion. What remains interim: the
-  state carries the plaintext lists as witnesses and the relations recompute
-  roots from them, and the opening's `index`/`leaf_count` reveal the sender's
-  finalised-coin count and this coin's position, on top of the linkability
-  the anchor already gives.
-- ~~No coin `time`~~ **Built**: a coin carries `Coin::anchor`, set at the ratchet that
-  finalises it to the same `Π_publish.ledgerState` the account anchors at, and hashed
-  into `cm(σ)` with the rest of the coin — so the move into `finalised_sent_coins`
-  changes the state commitment rather than relabelling an entry.
-  `check_advance` therefore takes the coins being finalised as a witness, and
-  `Wallet::ratchet` (run by `wallet ratchet`, which also proves the
+  **Built**: the coin sets are accumulators whose roots `commit()` binds,
+  with the sent coins as one append-only MMR plus a finalised index in place
+  of two lists (see "What a client posts"). The sender's validity proof
+  carries the anchor, the sent root and the finalised index as public inputs
+  (`AccountValidityProof::{anchor, sent_root, finalised_index}`, held equal
+  to the state's by `Account::verify`), and a coin proof opens the coin's
+  leaf against the root at an index below the watermark
+  (`CoinProof::{index, opening}`). The incoming-coin relation proves the coin
+  unreceived by SMT non-inclusion and moves the root by the same proof; the
+  outgoing relation appends to the sent MMR's peaks. No relation and no state
+  holds a coin list; the wallet keeps the plaintext coins as witnesses. What
+  remains interim: a proof reveals the coin's index and the sender's
+  finalised count, on top of the linkability the anchor already gives.
+- ~~No coin `time`~~ **Built**: a coin's time is the sender's anchor as carried
+  by the coin proof (`CoinProof::time`), a root containing the finalisation;
+  the leaf in the sender's accumulator is never re-timed, so a ratchet is
+  one assignment to `finalised_index` and `check_advance` takes no coin
+  witness. `Wallet::ratchet` (run by `wallet ratchet`, which also proves the
   publication root extends the wallet's ledger state and rotates the key
-  schedule) sets them wallet-side; `Wallet::finalise` is the signing step.
-  The `Coin` object also has no bare `ledgerState` field: that root — the
-  ledger state containing the sender's finalisation, which a fork rollback
-  would consult — travels authenticated inside the coin proof's publication
-  response instead, and nothing can consume it for rollback until fork
-  handling exists. (`memo` was dropped from the spec.)
+  schedule) moves the index and hands back the newly finalised coins timed at
+  the new anchor; `Wallet::finalise` is the signing step. A coin finalised by
+  an earlier ratchet is timed later than the root it landed under, so a fork
+  rollback that loses the later root rolls it back too, conservatively; the
+  sender reissues the proof. The `Coin` object has no bare `ledgerState`
+  field: that root is the time itself. (`memo` was dropped from the spec.)
 - ~~Coin proofs travel receiver-side, not sender-side~~ **Built (interim)**:
-  `CoinProof` (`src/relations/coin.rs`, re-exported by `src/wallet`) is the
-  spec's sender-assembled coin proof — the finalised `Coin` (its `anchor`
-  the spec's `c.anchor`: the root of the ratchet that finalised it,
-  `CoinProof::ledger_state`) and the sender's `AccountValidityProof`. Proofs
-  carry roots only, never their leaf counts: a receiver that needs a
-  consistency proof asks the vRPC or archive *by root*
-  (`GET /consistency-roots/{from}/{to}`, `Ledger::history_leaf_count_of`),
-  so nothing unverified rides along. Every `AccountValidityProof` carries the
-  account's **anchor** (`AccountState::anchor`); since the sender
-  may have ratcheted again, that anchor is the coin's or later, and the proof
-  carries the MMR consistency proof between the two (`anchor_consistency`,
-  `MmrConsistencyProof::identity()` when equal — no consistency argument
-  anywhere is optional; the identity proof is the no-move witness, which
-  `verify_consistency` accepts only between equal roots), which
-  `CoinProof::verify` checks hash-only along with `Coin::is_finalised`: a
-  coin timed at the empty root was never finalised, and `Wallet::receive`
-  refuses such a coin too. Each relation checks `Account::verify`, which
-  holds the proof's anchor equal to the state's.
-  `wallet coin-proof <code>` builds it from the keyfile once `ratchet` has
-  run — a coin's time is on the coin itself in `finalisedOutgoingCoins`
-  (`Wallet::finalised_coin`) — fetching the chaining proof from the
-  vRPC/archive only for a coin from an earlier ratchet (`Wallet::coin_proof`,
-  which builds the coin's Merkle opening against the current finalised root
-  from the list it holds); `receive <proof>` verifies that, then
-  checks the anchor is the validator's current signed root or one it
-  provably extends (`AccountValidityProof::anchor_is_attested`, via `--vrpc`,
-  archive beyond retention) and advances its own ledger state to that tip —
-  then fetches a second consistency proof from the coin's own anchor root
-  and hands it to `Wallet::receive_proof`, which makes the relation's tie
-  between the *coin's* anchor and the receiving account's ledger state
+  `CoinProof` (`relations/coin.rs`, re-exported by the wallet crate) is the
+  spec's sender-assembled coin proof — the `Coin` as it sits in the sender's
+  sent coins, its MMR opening there, and the sender's `AccountValidityProof`
+  at its current anchor, sent root and finalised index. The anchor is the
+  coin's time (`CoinProof::time`, the spec's `c.anchor`), so the proof names
+  one root and carries no consistency argument; `CoinProof::verify` checks
+  the opening and `index < finalised_index` hash-only, and refuses a leaf
+  carrying a time, since no sender's accumulator holds one. `Wallet::receive`
+  credits only a timed coin, which `CoinProof::credited` produces.
+  `wallet coin-proof <code>` builds it from the keyfile alone once `ratchet`
+  has run, for a coin from any past ratchet (`Wallet::coin_proof`,
+  `Wallet::finalised_coin`); `receive <proof>` verifies it, then checks the
+  anchor is the validator's current signed root or one it provably extends
+  (`AccountValidityProof::anchor_is_attested`, via `--vrpc`, archive beyond
+  retention) and advances its own ledger state to that tip — then fetches a
+  consistency proof from the coin's time and hands it to
+  `Wallet::receive_proof`, which makes the relation's tie between the coin's
+  time and the receiving account's ledger state
   (`incoming_coin::check_coin_anchor`, hash-only) before crediting. A receiver
-  already at both roots needs no service. `tests/cli_receive.rs` drives this
+  already at that root needs no service. `tests/cli_receive.rs` drives this
   through the binary against a real vRPC server. `receive` accepts only a
   coin proof; a bare coin code is refused, since only the sender's account can
   produce the proof. A coin is one payment by its identifier, so the committed
-  `receivedCoins` list, and the relation's check on it, refuse it a second
-  time whatever time it carries. The wallet keeps the keys it has ratcheted
-  on (`Wallet::ratcheted`) so no publication is ratcheted on twice, and
-  refuses a keyfile whose rotation index is not that count. The coin's
-  membership in the sender's `finalisedOutgoingCoins` is a real Merkle
-  opening against the root the validity proof carries; only the proof's
-  claim that the root is the attested state's is the PCD stub.
+  `receivedCoins` accumulator, and the relation's check on it, refuse it a
+  second time whatever time it carries. The wallet keeps the keys it has
+  ratcheted on (`Wallet::ratcheted`) so no publication is ratcheted on twice,
+  and refuses a keyfile whose rotation index is not that count. The coin's
+  membership in the sender's sent coins below the finalised index is a real
+  opening against the public inputs; only the proof's claim that those
+  inputs are the attested state's is the PCD stub. A publisher paid in a fee
+  coin can complete the same proof from Σ's validity proof and the
+  publication proof of Σ's sigil, without the sender's help; accepting that
+  form in the incoming-coin relation is not built yet.
 - ~~Pruned nodes drop the inclusion accumulator~~ **Resolved**: every shape
   maintains the same history MMR, so all node shapes sign identical roots;
   `/inclusion` proof *service* stays on `Archival`/archive, per spec.

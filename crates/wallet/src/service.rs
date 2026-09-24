@@ -214,9 +214,6 @@ pub struct Ratcheted {
 #[derive(Debug, Clone)]
 pub struct Proven {
     pub proof: CoinProof,
-    /// Who served the consistency proof chaining the coin's time to the
-    /// account's anchor; `None` when the two are one root.
-    pub chain: Option<Source>,
 }
 
 /// A coin credited.
@@ -895,14 +892,12 @@ impl WalletService {
             .ratchet(&publication, &proofs.validator, &consistency)?;
         self.persist().await?;
         // Every coin the sigil finalised is timed at the root the account
-        // now anchors at, so its proof needs no chain.
+        // now anchors at.
         let confirmed: Vec<Confirmation> = self
             .payments_under(nullifier)
             .into_iter()
             .map(|transfer| {
-                let proof = self
-                    .wallet
-                    .coin_proof(&transfer.coin_code(), &MmrConsistencyProof::identity())?;
+                let proof = self.wallet.coin_proof(&transfer.coin_code())?;
                 Ok(Confirmation { transfer, proof })
             })
             .collect::<Result<_, WalletError>>()?;
@@ -1056,28 +1051,16 @@ impl WalletService {
         Ok(Some((proof, publication)))
     }
 
-    /// The coin proof for a ratcheted payment: the timed coin, this
-    /// account's validity proof at its current anchor, and the chain from
-    /// the coin's time to that anchor. A coin timed by the latest ratchet
-    /// needs the keyfile alone; one from an earlier ratchet also needs the
-    /// consistency proof between the two roots, fetched from the vRPC
-    /// (archive beyond its retention) and checked by the wallet before it
-    /// is carried. A coin whose publication has not been ratcheted on has
-    /// no time yet and cannot be proven.
+    /// The spec's coin proof for a sent payment: the coin, its opening in
+    /// the account's sent coins, and the account's validity proof at its
+    /// current anchor, sent root and finalised index. The anchor is the
+    /// coin's time, so the proof is built from the keyfile alone once the
+    /// payment's publication has been ratcheted on; a coin still pending sits
+    /// at or beyond the finalised index and cannot be proven.
     pub async fn coin_proof(&self, code: CoinCode) -> Result<Proven, Error> {
-        let (chain, via) = match self.wallet.coin_chain(&code)? {
-            None => (MmrConsistencyProof::identity(), None),
-            Some((from, to)) => {
-                let proofs = self.proofs()?.ok_or(Error::MissingConfig(
-                    "vrpc is required: this coin was finalised before the account's latest \
-                     ratchet, so the proof has to chain its time to the current anchor",
-                ))?;
-                let (proof, via) = Self::fetch_consistency(&proofs, &from, &to).await?;
-                (proof, Some(via))
-            }
-        };
-        let proof = self.wallet.coin_proof(&code, &chain)?;
-        Ok(Proven { proof, chain: via })
+        Ok(Proven {
+            proof: self.wallet.coin_proof(&code)?,
+        })
     }
 
     /// [`Self::coin_proof`] for a payment in the history, by its id.
@@ -1192,14 +1175,14 @@ impl WalletService {
     /// need.
     async fn place_coin_time(&self, proof: &CoinProof) -> Result<MmrConsistencyProof, Error> {
         let held = self.wallet.ledger_state();
-        if held == proof.coin.anchor {
+        if held == proof.time() {
             return Ok(MmrConsistencyProof::identity());
         }
         let proofs = self.proofs()?.ok_or(Error::MissingConfig(
             "vrpc is required: the coin's time is not the root this wallet trusts, so it has to \
              be placed in this wallet's history by a consistency proof",
         ))?;
-        Ok(Self::fetch_consistency(&proofs, &proof.coin.anchor, &held)
+        Ok(Self::fetch_consistency(&proofs, &proof.time(), &held)
             .await?
             .0)
     }

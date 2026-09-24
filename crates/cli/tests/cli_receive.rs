@@ -114,10 +114,11 @@ fn load(path: &Path) -> Wallet {
 
 /// Alice pays Bob, confirms, then pays again and confirms again: the coin
 /// Bob is given was finalised at root 1 by an account now anchored at root
-/// 2. Receiving it through the CLI has to attest Alice's anchor against the
-/// vRPC's tip, move Bob to that tip, and then place the coin's *own* time in
-/// Bob's history with a second consistency proof — the witness the
-/// incoming-coin relation needs — or `receive_proof` refuses the coin.
+/// 2, and is timed at root 2. Receiving it through the CLI has to attest
+/// Alice's anchor against the vRPC's tip, move Bob to that tip, and then
+/// place the coin's time in Bob's history with a second consistency proof —
+/// the witness the incoming-coin relation needs — or `receive_proof` refuses
+/// the coin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
     let (vrpc, url, validator) = spawn_vrpc().await;
@@ -166,12 +167,14 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
     save(&alice_key, &alice);
     save(&bob_key, &bob);
 
-    // Alice's coin proof for the older coin: the chain from root 1 to root 2
-    // comes from the vRPC.
-    let (ok, proof, err) = glass(&dir, &alice_key, &["--vrpc", &url, "coin-proof", &code]).await;
+    // Alice's coin proof for the older coin needs no service: the coin is
+    // timed at her current anchor, root 2.
+    let (ok, proof, err) = glass(&dir, &alice_key, &["coin-proof", &code]).await;
     assert!(ok, "coin-proof failed: {err}");
-    assert!(err.contains("account now at"), "{err}");
-    assert!(err.contains("chained via vRPC"), "{err}");
+    assert!(
+        err.contains(&format!("coin's time:    {}", hex::encode(root2.digest()))),
+        "{err}"
+    );
 
     // Bob receives it cold. Without a vRPC nothing can be attested or placed.
     let (ok, _, err) = glass(

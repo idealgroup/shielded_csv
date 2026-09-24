@@ -17,8 +17,8 @@ pub type CoinId = Digest;
 /// within that state's outgoing coins, and **the payee and amount**:
 ///
 /// ```text
-/// identifier = H(account_state_hash ‖ index_be ‖ recipient ‖ amount_le)
-///            //  32                 ‖ 4        ‖ 32        ‖ 8
+/// identifier = H(account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le)
+///            //  32                 ‖ 8          ‖ 32        ‖ 8
 /// ```
 ///
 /// **This preimage and its ordering are protocol format** — a future circuit
@@ -42,15 +42,15 @@ pub type CoinId = Digest;
 /// per-state `index` keeps identifiers distinct within one account state.
 pub fn coin_identifier(
     account_state_hash: Digest,
-    index: u32,
+    index: u64,
     recipient: Address,
     amount: Value,
 ) -> CoinId {
-    let mut preimage = [0u8; 76];
+    let mut preimage = [0u8; 80];
     preimage[..32].copy_from_slice(&account_state_hash);
-    preimage[32..36].copy_from_slice(&index.to_be_bytes());
-    preimage[36..68].copy_from_slice(&recipient.to_bytes());
-    preimage[68..].copy_from_slice(&amount.0.to_le_bytes());
+    preimage[32..40].copy_from_slice(&index.to_be_bytes());
+    preimage[40..72].copy_from_slice(&recipient.to_bytes());
+    preimage[72..].copy_from_slice(&amount.0.to_le_bytes());
     hash_bytes(&preimage)
 }
 
@@ -60,24 +60,26 @@ pub struct Coin {
     pub identifier: CoinId,
     pub recipient: Address,
     pub amount: Value,
-    /// The coin's *time*: the ledger root its sending account was finalised
-    /// in, set when the account ratchets and the coin moves from `sentCoins`
-    /// to `finalisedOutgoingCoins` — the spec's `c.anchor`. The empty root
-    /// ([`StateRoot::empty`]) until then: no finalisation can name it, since
-    /// finalising needs a published sigil and so a block.
+    /// The coin's *time*: a ledger root containing the finalisation of the
+    /// account that sent it — the spec's `c.anchor`. In the sender's
+    /// sent-coin accumulator every coin is untimed (the empty root,
+    /// [`StateRoot::empty`]): a leaf never changes once appended, and
+    /// finalisation is recorded by the account's finalised index instead. A
+    /// coin proof times the coin with the sender's current anchor, and that
+    /// is the form a receiver credits and holds.
     pub anchor: StateRoot,
 }
 
 /// The root of one of an account's coin accumulators (see
 /// [`AccountState`](crate::account::AccountState)): what `cm(σ)` binds for
-/// each of the three coin sets, and, for `finalisedOutgoingCoins`, the
-/// public input a coin proof opens a leaf against.
+/// each coin set, and, for the sent coins, the public input a coin proof
+/// opens a leaf against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CoinAccumulatorRoot(pub Digest);
 
 impl CoinAccumulatorRoot {
-    /// The root of an empty accumulator: the all-zero digest, for the binary
-    /// tree and the sparse Merkle tree alike.
+    /// The root of an empty accumulator: the all-zero digest, for the MMR
+    /// and the sparse Merkle tree alike.
     pub fn empty() -> Self {
         Self(crate::hash::ZERO_DIGEST)
     }
@@ -92,27 +94,25 @@ impl Coin {
         self.recipient
     }
 
-    /// Whether the coin has been finalised — its anchor is a real root, not
-    /// the empty one.
+    /// Whether the coin carries a time — a real root, not the empty one. A
+    /// coin as a receiver holds it does; a coin in its sender's accumulator
+    /// never does.
     pub fn is_finalised(&self) -> bool {
         self.anchor != StateRoot::empty()
     }
 
-    /// The coin's bytes, the preimage of its accumulator leaf
-    /// ([`Self::leaf`]):
+    /// The coin's bytes as a receiver holds it, the preimage of its leaf in
+    /// the received-coins accumulator ([`Self::received_leaf`]):
     ///
     /// ```text
     /// identifier ‖ recipient ‖ amount_le ‖ anchor
-    /// //  32     ‖ 32        ‖ 8         ‖ 32 (empty root until finalised)
+    /// //  32     ‖ 32        ‖ 8         ‖ 32 (the coin's time)
     /// ```
     ///
-    /// **This layout and its ordering are protocol format.** An account's
-    /// coin accumulators hold these leaves, so
-    /// [`AccountState::commit`](crate::account::AccountState::commit) binds
-    /// every field of every coin into `cm(σ)` through their roots, the
-    /// sigil that publishes a state signs its coins' payees, amounts and
-    /// times along with it, and a coin proof that opens a leaf pins all
-    /// four.
+    /// **This layout and its ordering are protocol format.** The received
+    /// root binds every field of every received coin, time included, so
+    /// [`AccountState::commit`](crate::account::AccountState::commit) does
+    /// too.
     pub fn to_bytes(&self) -> [u8; 104] {
         let mut bytes = [0u8; 104];
         bytes[..32].copy_from_slice(&self.identifier);
@@ -122,10 +122,30 @@ impl Coin {
         bytes
     }
 
-    /// The coin's leaf in an account's coin accumulators: the tagged hash of
+    /// The coin's leaf in its receiver's accumulator: the tagged hash of
     /// [`Self::to_bytes`]. Protocol format.
-    pub fn leaf(&self) -> Digest {
+    pub fn received_leaf(&self) -> Digest {
         crate::hash::hash_bytes(&self.to_bytes())
+    }
+
+    /// The coin's immutable leaf in its sender's accumulator: the tagged
+    /// hash of
+    ///
+    /// ```text
+    /// identifier ‖ recipient ‖ amount_le
+    /// //  32     ‖ 32        ‖ 8
+    /// ```
+    ///
+    /// with no time, which a coin proof supplies instead. **Protocol
+    /// format.** The sent root binds every sent coin's terms, so
+    /// [`AccountState::commit`](crate::account::AccountState::commit) does
+    /// too, and a coin proof that opens a leaf pins all three.
+    pub fn outgoing_leaf(&self) -> Digest {
+        let mut bytes = [0u8; 72];
+        bytes[..32].copy_from_slice(&self.identifier);
+        bytes[32..64].copy_from_slice(&self.recipient.to_bytes());
+        bytes[64..].copy_from_slice(&self.amount.0.to_le_bytes());
+        crate::hash::hash_bytes(&bytes)
     }
 
     /// This coin with its time set to `anchor` — what a ratchet finalises it

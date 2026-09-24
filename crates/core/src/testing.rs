@@ -70,7 +70,8 @@ pub fn genesis_account_at(
             crate::relations::state_transition::genesis::GenesisProof,
         ),
         anchor: state.anchor,
-        finalised_root: state.finalised_root(),
+        sent_root: state.sent_root(),
+        finalised_index: state.finalised_index,
     };
     let account = crate::relations::state_transition::Account { state, proof };
     (id, account)
@@ -104,13 +105,12 @@ pub fn initialised_account_at(
 ///
 /// Both ledger fields end at `publication_root`, the publication proof's own
 /// ledger state — the spec's
-/// `σ.anchor = σ.ledgerState = Π_publish.ledgerState` — and `finalising`'s
-/// coins move out of `sentCoins` with their times set to that same root.
+/// `σ.anchor = σ.ledgerState = Π_publish.ledgerState` — and every sent coin
+/// is finalised.
 pub fn advanced_account_state(
     finalised: &AccountState,
     new_nullifier: PublicKey,
     publication_root: StateRoot,
-    finalising: &[crate::claim::coin::Coin],
 ) -> AccountState {
     let mut state = finalised.clone();
     state.initialised = true;
@@ -119,12 +119,7 @@ pub fn advanced_account_state(
     state.nullifier_nonce = None;
     state.anchor = publication_root;
     state.ledger_state = publication_root;
-    state.sent_coins.clear();
-    state.finalised_sent_coins.extend(
-        finalising
-            .iter()
-            .map(|coin| coin.anchored(publication_root)),
-    );
+    state.finalised_index = state.sent_count();
     state
 }
 

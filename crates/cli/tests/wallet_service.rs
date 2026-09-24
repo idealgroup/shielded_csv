@@ -160,7 +160,6 @@ async fn pays_and_receives_through_the_service() {
     // The sender proves the coin from the keyfile alone; the recipient
     // verifies it offline and moves onto the sender's anchor.
     let proven = alice.coin_proof(sent.code).await.unwrap();
-    assert_eq!(proven.chain, None);
     let handoff: Handoff = proven.proof.to_string().parse().unwrap();
     assert!(matches!(handoff, Handoff::Proof(_)));
     let received = bob.receive(handoff).await.unwrap();
@@ -206,10 +205,11 @@ async fn pays_and_receives_through_the_service() {
     assert!(matches!(received.anchor, AnchorAdvance::Advanced { .. }));
     assert_eq!(alice.balance(), Value(5));
 
-    // The first coin, timed by the earlier ratchet, now chains its time to
-    // the account's current anchor through the vRPC.
+    // The first coin, finalised by the earlier ratchet, is proven from the
+    // keyfile alone, timed at the account's current anchor.
     let older = alice.coin_proof_for(0).await.unwrap();
-    assert_eq!(older.chain, Some(Source::Vrpc));
+    assert_eq!(older.proof.index, 0);
+    assert_eq!(older.proof.account.finalised_index, 2);
     assert!(older.proof.verify());
 }
 

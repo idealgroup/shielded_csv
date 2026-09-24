@@ -48,6 +48,9 @@ pub struct Account {
     /// Blinding factor opening the account's address.
     blind: u128,
     state: AccountState,
+    /// The coins received, kept beside the state as the witness its
+    /// received root is updated from.
+    received: Vec<Coin>,
 }
 
 impl Account {
@@ -67,6 +70,7 @@ impl Account {
             privkey,
             blind,
             state,
+            received: Vec::new(),
         }
     }
 
@@ -120,7 +124,11 @@ impl Account {
             .map(|index| self.id.randomness.address_blind(index))
             .find(|blind| Address::derive(&self.state.identity, blind) == coin.recipient)
             .ok_or(BalanceError::WrongRecipient)?;
-        self.state.receive(coin, &blind)
+        let absence = account_state::received_coin_absence(&self.received, &coin.identifier)
+            .ok_or(BalanceError::AlreadyReceived)?;
+        self.state.receive(coin, &blind, &absence)?;
+        self.received.push(*coin);
+        Ok(())
     }
 }
 
@@ -213,9 +221,13 @@ mod tests {
             anchor: StateRoot::empty(),
         };
         let mut received = alice.state().clone();
-        received.received_coins.push(coin);
+        received.received = crate::claim::coin::CoinAccumulatorRoot(
+            crate::ledger::accumulator::Accumulator::get_root(&account_state::received_coins_smt(
+                &[coin],
+            )),
+        );
         let mut sent = alice.state().clone();
-        sent.sent_coins.push(coin);
+        sent.sent = sent.sent.append(&coin.outgoing_leaf());
         assert_ne!(base, received.commit(100));
         assert_ne!(base, sent.commit(100));
         assert_ne!(received.commit(100), sent.commit(100));

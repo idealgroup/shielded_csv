@@ -6,7 +6,7 @@
 use secp256k1::{Parity, SECP256K1, Scalar, SecretKey};
 
 use crate::{
-    claim::{coin::Coin, sigil::Sigil},
+    claim::sigil::Sigil,
     hash::hash_bytes,
     relations::exclusion::ExclusionEvidence,
     resource::id::{ID, IDSeed, tag},
@@ -44,7 +44,7 @@ impl InitialiseProof {
 /// not necessarily a pristine genesis account: genesis needs no on-chain
 /// publication, so an account can update its ledger state and receive and
 /// send coins any number of times before it ever initialises, by which point
-/// its balance and coin lists have moved on from the blank ones
+/// its balance and coin accumulators have moved on from the blank ones
 /// [`super::genesis::genesis`] checks. Its validity is carried by
 /// `genesis.proof` instead, covering whichever chain of relations produced it.
 /// What makes this transition *the* initialising one is the key it spends —
@@ -85,7 +85,6 @@ pub fn initialise(
     sigil: Sigil,
     exclusion: ExclusionEvidence,
     publication: InclusionResponse,
-    finalising: Vec<Coin>,
     ledger_consistency: impl Into<crate::ledger::mmr::MmrConsistencyProof>,
     window_blocks: u32,
 ) -> super::Account {
@@ -161,7 +160,6 @@ pub fn initialise(
         &sigil,
         &exclusion,
         &publication,
-        &finalising,
         blind,
         &ledger_consistency.into(),
         window_blocks,
@@ -176,6 +174,7 @@ pub fn initialise(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::claim::coin::Coin;
     use crate::{account::AccountState, ledger::StateRoot, relations::state_transition::Account};
     use secp256k1::SecretKey;
 
@@ -229,12 +228,8 @@ mod tests {
         let publication_root = publication.signed_root.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
-        let initialised = crate::testing::advanced_account_state(
-            &genesis.state,
-            new_nullifier,
-            publication_root,
-            &[],
-        );
+        let initialised =
+            crate::testing::advanced_account_state(&genesis.state, new_nullifier, publication_root);
 
         let exclusion =
             evidence_from_birth(&vrpc, genesis.state.pubkey, &publication.signed_root.root);
@@ -249,7 +244,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -285,7 +279,6 @@ mod tests {
             &genesis.state,
             id.ephemeral_privkey(2).derive_pubkey(),
             publication.signed_root.root,
-            &[],
         );
 
         let exclusion =
@@ -301,7 +294,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -352,12 +344,8 @@ mod tests {
         let publication_root = publication.signed_root.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
-        let initialised = crate::testing::advanced_account_state(
-            &genesis.state,
-            new_nullifier,
-            publication_root,
-            &[],
-        );
+        let initialised =
+            crate::testing::advanced_account_state(&genesis.state, new_nullifier, publication_root);
         let exclusion = evidence_from_birth(&vrpc, genesis.state.pubkey, &publication_root);
         let ledger_consistency = vrpc
             .root_consistency_between(&StateRoot::genesis(), &publication_root)
@@ -370,7 +358,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -398,12 +385,8 @@ mod tests {
         let publication_root = publication.signed_root.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
-        let initialised = crate::testing::advanced_account_state(
-            &genesis.state,
-            new_nullifier,
-            publication_root,
-            &[],
-        );
+        let initialised =
+            crate::testing::advanced_account_state(&genesis.state, new_nullifier, publication_root);
 
         let exclusion =
             evidence_from_birth(&vrpc, genesis.state.pubkey, &publication.signed_root.root);
@@ -418,7 +401,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -448,12 +430,8 @@ mod tests {
         let publication_root = publication.signed_root.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
-        let initialised = crate::testing::advanced_account_state(
-            &genesis.state,
-            new_nullifier,
-            publication_root,
-            &[],
-        );
+        let initialised =
+            crate::testing::advanced_account_state(&genesis.state, new_nullifier, publication_root);
 
         let exclusion =
             evidence_from_birth(&vrpc, genesis.state.pubkey, &publication.signed_root.root);
@@ -468,7 +446,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -499,12 +476,8 @@ mod tests {
         let publication_root = publication.signed_root.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
-        let initialised = crate::testing::advanced_account_state(
-            &genesis.state,
-            new_nullifier,
-            publication_root,
-            &[],
-        );
+        let initialised =
+            crate::testing::advanced_account_state(&genesis.state, new_nullifier, publication_root);
 
         let exclusion =
             evidence_from_birth(&vrpc, genesis.state.pubkey, &publication.signed_root.root);
@@ -519,7 +492,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -548,12 +520,8 @@ mod tests {
         let publication_root = publication.signed_root.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
-        let mut initialised: AccountState = crate::testing::advanced_account_state(
-            &genesis.state,
-            new_nullifier,
-            publication_root,
-            &[],
-        );
+        let mut initialised: AccountState =
+            crate::testing::advanced_account_state(&genesis.state, new_nullifier, publication_root);
         initialised.anchor = StateRoot([1u8; 32]);
 
         let exclusion =
@@ -569,7 +537,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -598,12 +565,8 @@ mod tests {
         let publication_root = publication.signed_root.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
-        let initialised = crate::testing::advanced_account_state(
-            &genesis.state,
-            new_nullifier,
-            publication_root,
-            &[],
-        );
+        let initialised =
+            crate::testing::advanced_account_state(&genesis.state, new_nullifier, publication_root);
 
         let exclusion =
             evidence_from_birth(&vrpc, genesis.state.pubkey, &publication.signed_root.root);
@@ -618,7 +581,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -647,12 +609,8 @@ mod tests {
         let publication_root = publication.signed_root.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
-        let initialised = crate::testing::advanced_account_state(
-            &genesis.state,
-            new_nullifier,
-            publication_root,
-            &[],
-        );
+        let initialised =
+            crate::testing::advanced_account_state(&genesis.state, new_nullifier, publication_root);
 
         let exclusion =
             evidence_from_birth(&vrpc, genesis.state.pubkey, &publication.signed_root.root);
@@ -667,7 +625,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -686,7 +643,11 @@ mod tests {
             amount: crate::resource::value::Value(1_000_000),
             anchor: root,
         };
-        genesis.state.received_coins.push(received);
+        genesis.state.received = crate::claim::coin::CoinAccumulatorRoot(
+            crate::ledger::accumulator::Accumulator::get_root(
+                &crate::state::account::account_state::received_coins_smt(&[received]),
+            ),
+        );
         let nonce = SecretKey::from_slice(&[9u8; 32]).unwrap();
         genesis.state.nullifier_nonce = Some(nonce);
 
@@ -704,18 +665,15 @@ mod tests {
         let publication_root = publication.signed_root.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
-        let initialised = crate::testing::advanced_account_state(
-            &genesis.state,
-            new_nullifier,
-            publication_root,
-            &[],
-        );
+        let initialised =
+            crate::testing::advanced_account_state(&genesis.state, new_nullifier, publication_root);
 
         let exclusion =
             evidence_from_birth(&vrpc, genesis.state.pubkey, &publication.signed_root.root);
         let ledger_consistency = vrpc
             .root_consistency_between(&StateRoot::genesis(), &publication.signed_root.root)
             .expect("a proof from the genesis root");
+        let genesis_received = genesis.state.received;
         let account = initialise(
             id,
             genesis,
@@ -724,7 +682,6 @@ mod tests {
             sigil,
             exclusion,
             publication,
-            vec![],
             ledger_consistency,
             crate::parameters::B,
         );
@@ -734,7 +691,7 @@ mod tests {
             account.state.balance,
             crate::resource::value::Value(1_000_000)
         );
-        assert_eq!(account.state.received_coins, vec![received]);
+        assert_eq!(account.state.received, genesis_received);
         assert_eq!(account.state, initialised);
     }
 

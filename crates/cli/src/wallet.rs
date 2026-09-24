@@ -232,12 +232,7 @@ pub fn run(args: WalletArgs) -> anyhow::Result<()> {
             &keyfile,
             &proof,
         )),
-        Commands::CoinProof { coin } => tokio_block_on(coin_proof(
-            vrpc.as_deref(),
-            archive.as_deref(),
-            &keyfile,
-            coin.as_deref(),
-        )),
+        Commands::CoinProof { coin } => coin_proof(&keyfile, coin.as_deref()),
         Commands::Ratchet => tokio_block_on(ratchet(
             vrpc.as_deref(),
             validator.as_deref(),
@@ -588,12 +583,7 @@ fn glass_publication_pending() -> String {
 /// earlier ratchet also needs the consistency proof from its time to
 /// the current anchor, fetched from the vRPC (archive beyond its retention)
 /// and checked by the wallet before it is carried.
-async fn coin_proof(
-    vrpc: Option<&str>,
-    archive: Option<&str>,
-    keyfile: &Path,
-    coin: Option<&str>,
-) -> anyhow::Result<()> {
+fn coin_proof(keyfile: &Path, coin: Option<&str>) -> anyhow::Result<()> {
     let wallet = load_wallet(keyfile)?;
     let code: CoinCode = match coin {
         Some(coin) => read_handoff(coin)?.parse().context("the coin code")?,
@@ -605,35 +595,15 @@ async fn coin_proof(
             .context("no payment sent yet")?
             .coin_code(),
     };
-    let chain = match wallet.coin_chain(&code).map_err(|e| {
+    let proof = wallet.coin_proof(&code).map_err(|e| {
         anyhow::anyhow!("{e}: a coin proof needs the payment on the ledger — see `ratchet`")
-    })? {
-        None => MmrConsistencyProof::identity(),
-        Some((from, to)) => {
-            let vrpc = vrpc.context(
-                "--vrpc is required: this coin was finalised before the account's latest \
-                 confirmation, so the proof has to chain its time to the current anchor",
-            )?;
-            eprintln!(
-                "coin finalised at {}, account now at {}",
-                hex::encode(from.digest()),
-                hex::encode(to.digest())
-            );
-            fetch_consistency(vrpc, archive, &from, &to).await?.proof
-        }
-    };
-    let proof = wallet
-        .coin_proof(&code, &chain)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    })?;
     eprintln!(
         "coin proof for {} to {}",
         code.amount,
         hex::encode(code.recipient)
     );
-    eprintln!(
-        "  coin's time:    {}",
-        hex::encode(proof.coin.anchor.digest())
-    );
+    eprintln!("  coin's time:    {}", hex::encode(proof.time().digest()));
     eprintln!(
         "  account anchor: {}",
         hex::encode(proof.account.anchor.digest())
@@ -688,7 +658,7 @@ async fn receive(
     );
     println!(
         "  verified: the sender's coin proof (coin's time {}, account anchor {})",
-        hex::encode(proof.coin.anchor.digest()),
+        hex::encode(proof.time().digest()),
         hex::encode(proof.account.anchor.digest())
     );
 
@@ -785,7 +755,7 @@ async fn place_coin_time(
     archive: Option<&str>,
     proof: &CoinProof,
 ) -> anyhow::Result<MmrConsistencyProof> {
-    if wallet.ledger_state() == proof.coin.anchor {
+    if wallet.ledger_state() == proof.time() {
         println!("  coin's time: the root this wallet already trusts");
         return Ok(MmrConsistencyProof::identity());
     }
@@ -794,7 +764,7 @@ async fn place_coin_time(
          be placed in this wallet's history by a consistency proof",
     )?;
     let consistency =
-        fetch_consistency(vrpc, archive, &proof.coin.anchor, &wallet.ledger_state()).await?;
+        fetch_consistency(vrpc, archive, &proof.time(), &wallet.ledger_state()).await?;
     println!("  coin's time: placed within this wallet's history");
     Ok(consistency.proof)
 }
