@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     claim::Claim,
-    hash::{Digest, hash_bytes, hash_pair},
+    hash::{Digest, hash_bytes},
     ledger::HistoricalNonInclusion,
-    resource::id::{ID, PrivateKey, PublicKey},
+    resource::id::{ID, PrivateKey, PublicKey, tag},
     state::account::schnorr_sig::sign_with_custom_nonce,
     state::ledger::Validator,
 };
@@ -65,12 +65,21 @@ impl SchnorrChallenge {
     }
 }
 
-/// The BIP340 message signed by / verified against a sigil: a 32-byte
-/// digest binding the account-state commitment to the anchor (hashed rather
-/// than signed raw, to domain-separate sigil signatures from any other
-/// signature over a digest).
+/// The BIP340 message signed by / verified against a sigil: the tagged hash
+///
+/// ```text
+/// H(0x07 ‖ cm(σ) ‖ anchor)
+/// ```
+///
+/// binding the account-state commitment to the anchor under a domain tag of
+/// its own ([`tag::SIGIL_MESSAGE`]), so a sigil's message can coincide with
+/// no accumulator node or other protocol digest. **Protocol format.**
 fn signing_message(commitment: &AccountStateCommitment, anchor: Digest) -> Message {
-    Message::from_digest(hash_pair(&commitment.0, &anchor))
+    let mut preimage = [0u8; 65];
+    preimage[0] = tag::SIGIL_MESSAGE;
+    preimage[1..33].copy_from_slice(&commitment.0);
+    preimage[33..].copy_from_slice(&anchor);
+    Message::from_digest(hash_bytes(&preimage))
 }
 
 /// BIP340's tagged hash: `SHA256(SHA256(tag) ‖ SHA256(tag) ‖ data)`.
@@ -247,7 +256,7 @@ pub const SIGIL_BYTES: usize = 32 + 32 + 32 + 64 + 32;
 /// sigil's own signature, which is bound here, but it is not something an
 /// inclusion proof needs to re-open.
 ///
-/// # Why one flat [`hash_bytes`] and not nested [`hash_pair`]s
+/// # Why one flat [`hash_bytes`] and not nested [`hash_pair`](crate::hash::hash_pair)s
 ///
 /// All four components are fixed-width, so concatenating them is already
 /// unambiguous — nesting would buy nothing and cost extra compressions.

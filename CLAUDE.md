@@ -61,7 +61,7 @@ The payload inside a bundle is a **sigil**: an **account-state transition**
 the old ephemeral x-only pubkey `P` — a **commitment to the account state being
 finalised** `cm(Σ)` (the spec's `ξ = (Σ.pubkey, cm(Σ), sig, anchor)`), an
 **anchor** (the signer's most recent `StateRoot::digest()`), and a BIP340 Schnorr
-signature by `P` over commitment + anchor, carrying its BIP340 challenge `e`,
+signature by `P` over `H(0x07 ‖ cm(Σ) ‖ anchor)`, carrying its BIP340 challenge `e`,
 which ingest recomputes and checks (the leaf commits `e`, and the Initialise
 relation reads it as a witness). The commitment is to Σ — the state `P`
 belongs to, with the outgoing coin already in its `sentCoins` — *not* the
@@ -317,6 +317,7 @@ preimages derive from it, domain-separated by a leading tag byte and all
 | address blind | `H(0x03 ‖ seed ‖ i_le)` | per-index, so blinds are re-derivable |
 | address | `H(0x04 ‖ identity ‖ blind_i)` | a diversified address |
 | key-schedule master | `H(0x06 ‖ seed ‖ accumulator)` | BIP32 master of the keys after genesis |
+| sigil message | `H(0x07 ‖ cm(σ) ‖ anchor)` | what a sigil's signature is over |
 
 (`0x05` tags the re-hash step of the digest→scalar mapping.) Ephemeral keys
 after genesis are the BIP32 children at `index + 1` of that master

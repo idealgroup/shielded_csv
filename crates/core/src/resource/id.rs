@@ -75,6 +75,9 @@ pub(crate) mod tag {
     /// [`IDSeed::master_xpriv`] — the BIP32 master the ephemeral keys after
     /// genesis descend from.
     pub const KEY_SCHEDULE: u8 = 0x06;
+    /// The message a sigil's signature is over: the account commitment and
+    /// the sigil anchor (`claim::sigil`).
+    pub const SIGIL_MESSAGE: u8 = 0x07;
 }
 
 impl Resource for ID {
