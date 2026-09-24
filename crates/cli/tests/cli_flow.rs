@@ -53,7 +53,7 @@ impl Nodes {
             },
             PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
         )));
-        let vrpc_url = serve(vrpc_server::router(vrpc.clone())).await;
+        let vrpc_url = serve(vrpc_server::router(vrpc.clone(), Default::default())).await;
         let publisher_url = serve(publisher_server::router(publisher.clone())).await;
         Self {
             da,

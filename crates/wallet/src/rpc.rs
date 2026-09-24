@@ -8,10 +8,11 @@
 //! over one [`HttpClient`]: it owns the reqwest client, timeouts, and the
 //! decode/`404`→`None` logic, and each wrapper just names its endpoints.
 
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::transport::{ReqwestTransport, SharedTransport, TransportError};
-use glass_core::ledger::SignedRoot;
+use glass_core::claim::sigil::Nullifier;
+use glass_core::ledger::{SignedRoot, StateRoot};
 
 /// Errors talking to a proof RPC (vRPC or archive).
 #[derive(Debug)]
@@ -40,6 +41,25 @@ impl From<TransportError> for ClientError {
     fn from(e: TransportError) -> Self {
         ClientError::Http(e)
     }
+}
+
+/// Where a sigil sits on the DA layer (`GET /publication/{nullifier}`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PublicationLocation {
+    /// The transaction carrying the sigil's bundle, display hex.
+    pub txid: String,
+    pub height: u32,
+    pub block_hash: String,
+}
+
+/// The publications of the block a ledger root came out of
+/// (`GET /publications/{root}`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct BlockPublications {
+    pub height: u32,
+    pub block_hash: String,
+    /// The transactions carrying the block's bundles, display hex.
+    pub txids: Vec<String>,
 }
 
 /// A thin HTTP client for a proof RPC endpoint: the transport, the base URL,
@@ -112,9 +132,45 @@ impl HttpClient {
         }
     }
 
+    /// `GET path` and decode an optional JSON response; `404` → `Ok(None)`.
+    pub async fn get_json_optional<T: DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<Option<T>, ClientError> {
+        match self.get_bytes(path).await {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|_| ClientError::Malformed),
+            Err(ClientError::Status(404)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Fetch the current validator-signed state root (`GET /root`). The caller
     /// should check [`SignedRoot::verify`] and that the validator is expected.
     pub async fn root(&self) -> Result<SignedRoot, ClientError> {
         self.get_one("root").await
+    }
+
+    /// Where the sigil with `nullifier` sits on the DA layer
+    /// (`GET /publication/{hex}`); `Ok(None)` if the node has not indexed
+    /// it (HTTP 404).
+    pub async fn publication(
+        &self,
+        nullifier: &Nullifier,
+    ) -> Result<Option<PublicationLocation>, ClientError> {
+        self.get_json_optional(&format!("publication/{}", hex::encode(nullifier.0)))
+            .await
+    }
+
+    /// The publications of the block whose commit produced `root`
+    /// (`GET /publications/{root}`); `Ok(None)` if the node has not indexed
+    /// it (HTTP 404).
+    pub async fn publications_at(
+        &self,
+        root: &StateRoot,
+    ) -> Result<Option<BlockPublications>, ClientError> {
+        self.get_json_optional(&format!("publications/{}", hex::encode(root.digest())))
+            .await
     }
 }

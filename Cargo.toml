@@ -26,6 +26,7 @@ sparse-merkle-tree = "0.6.1"
 keccak = "0.1"
 bitcoincore-rpc = "0.19.0"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 bincode = { version = "2", features = ["serde"] }
 axum = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

@@ -46,9 +46,22 @@ pub struct Transfer {
     pub status: Status,
     /// Unix seconds, if the platform supplied a clock.
     pub timestamp: Option<u64>,
+    /// The DA transaction carrying the sigil (display hex), once a node has
+    /// located it: for a sent payment the finalising sigil, at the ratchet;
+    /// for a received coin the sender's sigil at the coin proof's anchor,
+    /// when that block carries exactly one publication.
+    pub txid: Option<String>,
 }
 
 impl Transfer {
+    /// The block-explorer page of the transaction carrying the sigil, under
+    /// `explorer` (e.g. `https://mutinynet.com`).
+    pub fn explorer_url(&self, explorer: &str) -> Option<String> {
+        self.txid
+            .as_ref()
+            .map(|txid| format!("{}/tx/{txid}", explorer.trim_end_matches('/')))
+    }
+
     /// The handoff code for a sent payment.
     pub fn coin_code(&self) -> CoinCode {
         CoinCode {

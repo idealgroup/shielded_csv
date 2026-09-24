@@ -53,7 +53,13 @@ pub struct Network {
     pub validator: Option<XOnlyPublicKey>,
     /// The consensus uniqueness window `B`.
     pub window_blocks: u32,
+    /// The block explorer of the DA chain, e.g. [`MUTINYNET_EXPLORER`], for
+    /// [`WalletService::explorer_url`]; `None` links nothing.
+    pub explorer: Option<String>,
 }
+
+/// The Mutinynet block explorer, for [`Network::explorer`].
+pub const MUTINYNET_EXPLORER: &str = "https://mutinynet.com";
 
 /// Which service served a proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -542,6 +548,13 @@ impl WalletService {
         self.wallet.history()
     }
 
+    /// The block-explorer page of the DA transaction carrying a transfer's
+    /// sigil: `None` until a node has located it
+    /// ([`Transfer::txid`]) or without a configured explorer.
+    pub fn explorer_url(&self, transfer: &Transfer) -> Option<String> {
+        transfer.explorer_url(self.network.explorer.as_deref()?)
+    }
+
     fn transfer(&self, id: u64) -> Option<Transfer> {
         self.wallet.history().get(id as usize).cloned()
     }
@@ -885,6 +898,9 @@ impl WalletService {
         let consistency = self.consistency_to(proofs, published_at).await?;
         self.wallet
             .ratchet(&publication, &proofs.validator, &consistency)?;
+        if let Some(txid) = Self::locate_publication(proofs, &nullifier).await {
+            self.wallet.link_publication(&nullifier, &txid);
+        }
         self.persist().await?;
         // Every coin the sigil finalised is timed at the root the account
         // now anchors at.
@@ -1046,6 +1062,39 @@ impl WalletService {
         Ok(Some((proof, publication)))
     }
 
+    /// The DA transaction carrying the sigil with `nullifier`, from the
+    /// vRPC's index or the archive's. A link is a convenience, so a node
+    /// that cannot answer — offline, or on a DA layer without
+    /// transactions — leaves it unset rather than failing the flow.
+    async fn locate_publication(proofs: &Proofs, nullifier: &Nullifier) -> Option<String> {
+        if let Ok(Some(location)) = proofs.vrpc.publication(nullifier).await {
+            return Some(location.txid);
+        }
+        let location = proofs.archive.as_ref()?.publication(nullifier).await;
+        location.ok().flatten().map(|l| l.txid)
+    }
+
+    /// The DA transaction carrying the sender's sigil at `anchor`: the
+    /// block that root came out of, when it carries exactly one
+    /// publication. Best-effort like [`Self::locate_publication`].
+    async fn locate_sender_publication(&self, anchor: &StateRoot) -> Option<String> {
+        let proofs = self.proofs().ok()??;
+        let block = match proofs.vrpc.publications_at(anchor).await {
+            Ok(Some(block)) => Some(block),
+            _ => proofs
+                .archive
+                .as_ref()?
+                .publications_at(anchor)
+                .await
+                .ok()
+                .flatten(),
+        }?;
+        match block.txids.as_slice() {
+            [txid] => Some(txid.clone()),
+            _ => None,
+        }
+    }
+
     /// The spec's coin proof for a sent payment: the coin, its opening in
     /// the account's sent coins, and the account's validity proof at its
     /// current anchor, sent root and finalised index. The anchor is the
@@ -1106,6 +1155,9 @@ impl WalletService {
         self.wallet.receive_proof(&proof, &tie)?;
         let now = self.now();
         self.wallet.stamp_last_transfer(now);
+        if let Some(txid) = self.locate_sender_publication(&proof.time()).await {
+            self.wallet.link_last_transfer(txid);
+        }
         self.persist().await?;
         self.emit_anchor(anchor);
         if let Some(transfer) = self.wallet.last_transfer() {

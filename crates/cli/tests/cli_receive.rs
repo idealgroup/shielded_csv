@@ -52,7 +52,7 @@ async fn spawn_vrpc() -> (Arc<Mutex<FullVrpc>>, String, String) {
     )));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let router = server::router(vrpc.clone());
+    let router = server::router(vrpc.clone(), Default::default());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     (vrpc, format!("http://{addr}"), validator_hex)
 }

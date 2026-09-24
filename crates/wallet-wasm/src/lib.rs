@@ -148,6 +148,8 @@ struct NetworkConfig {
     archive: Option<String>,
     validator: Option<String>,
     window_blocks: u32,
+    /// The DA chain's block explorer, e.g. `https://mutinynet.com`.
+    explorer: Option<String>,
 }
 
 fn parse_network(config: JsValue) -> Result<Network, JsValue> {
@@ -166,6 +168,7 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         archive: config.archive,
         validator,
         window_blocks: config.window_blocks,
+        explorer: config.explorer,
     })
 }
 
@@ -181,6 +184,9 @@ struct TransferView {
     nullifier: Option<String>,
     status: &'static str,
     timestamp: Option<u64>,
+    /// The DA transaction carrying the sigil (hex), once located; see
+    /// `explorer_url`.
+    txid: Option<String>,
 }
 
 impl From<&Transfer> for TransferView {
@@ -201,6 +207,7 @@ impl From<&Transfer> for TransferView {
                 Status::Confirmed => "confirmed",
             },
             timestamp: t.timestamp,
+            txid: t.txid.clone(),
         }
     }
 }
@@ -509,6 +516,15 @@ impl GlassWallet {
         let service = self.service.borrow();
         let views: Vec<TransferView> = service.history().iter().rev().map(Into::into).collect();
         to_js(&views)
+    }
+
+    /// The block-explorer page of the DA transaction carrying transfer
+    /// `id`'s sigil, or `undefined` until a node has located it or without
+    /// an `explorer` in the network config.
+    pub fn explorer_url(&self, id: u64) -> Option<String> {
+        let service = self.service.borrow();
+        let transfer = service.history().iter().find(|t| t.id == id)?;
+        service.explorer_url(transfer)
     }
 
     /// The keyfile, for backup.

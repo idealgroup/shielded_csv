@@ -14,6 +14,7 @@ use glass_core::resource::value::Value;
 use glass_core::vrpc::{Vrpc, VrpcConfig};
 use glass_node::da::memory::MemoryDa;
 use glass_node::da::{NullifierDa, NullifierScanner};
+use glass_node::publications::{PublicationIndex, PublishedBlock};
 use glass_node::publisher::{Publisher, PublisherConfig};
 use glass_node::testing::spawn_router;
 use glass_wallet::service::{AnchorAdvance, Binding, Error, Event, Handoff, Source};
@@ -28,8 +29,16 @@ struct Nodes {
     publisher: Arc<Mutex<Publisher<MemoryDa>>>,
     vrpc: Arc<Mutex<Vrpc>>,
     archive: Arc<Mutex<Archive>>,
+    /// Stands in for the scan loop's index: the memory DA has no
+    /// transactions, so each block's one publication gets a made-up txid.
+    index: PublicationIndex,
     network: Network,
     scanned: u32,
+}
+
+/// The txid the test index gives the publication at `height`.
+fn fake_txid(height: u32) -> String {
+    format!("{height:064x}")
 }
 
 impl Nodes {
@@ -53,18 +62,23 @@ impl Nodes {
             validator.clone(),
         )));
         let archive = Arc::new(Mutex::new(Archive::new(B, validator)));
+        let index = PublicationIndex::default();
         let network = Network {
             publisher: spawn_router(glass_node::publisher::server::router(publisher.clone())).await,
-            vrpc: Some(spawn_router(glass_node::vrpc::router(vrpc.clone())).await),
-            archive: Some(spawn_router(glass_node::archive::router(archive.clone())).await),
+            vrpc: Some(spawn_router(glass_node::vrpc::router(vrpc.clone(), index.clone())).await),
+            archive: Some(
+                spawn_router(glass_node::archive::router(archive.clone(), index.clone())).await,
+            ),
             validator: Some(vpub),
             window_blocks: B,
+            explorer: Some("https://explorer.test/".into()),
         };
         Self {
             da,
             publisher,
             vrpc,
             archive,
+            index,
             network,
             scanned: 0,
         }
@@ -88,11 +102,23 @@ impl Nodes {
                 .await
                 .commit_block(block.height, [0u8; 32], payloads.clone())
                 .unwrap();
-            self.archive
+            let outcome = self
+                .archive
                 .lock()
                 .await
-                .commit_block(block.height, [0u8; 32], payloads)
+                .commit_block(block.height, [0u8; 32], payloads.clone())
                 .unwrap();
+            if outcome.accepted > 0 {
+                let indexed = PublishedBlock::new(
+                    block.height,
+                    [0u8; 32],
+                    outcome.root,
+                    payloads
+                        .iter()
+                        .map(|p| (fake_txid(block.height), p.as_slice())),
+                );
+                self.index.record(indexed).unwrap();
+            }
             self.scanned = block.height + 1;
         }
     }
@@ -156,6 +182,14 @@ async fn pays_and_receives_through_the_service() {
     assert_eq!(ratcheted.confirmed[0].transfer.id, 0);
     assert_eq!(alice.history()[0].status, Status::Confirmed);
     assert!(matches!(alice.ratchet().await, Err(Error::NothingPending)));
+    // The ratchet links the payment to the DA transaction carrying the
+    // sigil (the first block on the memory DA is height 0).
+    assert_eq!(alice.history()[0].txid, Some(fake_txid(0)));
+    assert_eq!(ratcheted.confirmed[0].transfer.txid, Some(fake_txid(0)));
+    assert_eq!(
+        alice.explorer_url(&alice.history()[0]).unwrap(),
+        format!("https://explorer.test/tx/{}", fake_txid(0))
+    );
 
     // The sender proves the coin from the keyfile alone; the recipient
     // verifies it offline and moves onto the sender's anchor.
@@ -172,6 +206,8 @@ async fn pays_and_receives_through_the_service() {
             via: Source::Vrpc
         }
     );
+    // The receiver links the coin to the sender's sigil at the coin's time.
+    assert_eq!(bob.history()[0].txid, Some(fake_txid(0)));
 
     // The same coin is refused a second time; a bare code never credits.
     let again: Handoff = proven.proof.to_string().parse().unwrap();
