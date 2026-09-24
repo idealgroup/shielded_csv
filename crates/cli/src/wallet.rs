@@ -48,7 +48,7 @@ use glass_core::vrpc::{InclusionResponse, RootConsistencyResponse};
 use glass_node::config::Config;
 use glass_wallet::archive::ArchiveClient;
 use glass_wallet::vrpc::VrpcClient;
-use glass_wallet::{CoinCode, CoinProof, Direction, PublisherClient, Wallet};
+use glass_wallet::{CoinCode, CoinProof, Direction, PublisherClient, Transfer, Wallet};
 
 #[derive(Args, Debug)]
 pub struct WalletArgs {
@@ -81,6 +81,10 @@ pub struct WalletArgs {
     /// Path to the wallet keyfile [default: .data/wallet.bin].
     #[arg(long)]
     keyfile: Option<PathBuf>,
+    /// The DA chain's block explorer (e.g. https://mutinynet.com): `history`,
+    /// `ratchet` and `receive` link the transactions carrying the sigils.
+    #[arg(long)]
+    explorer: Option<String>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -196,6 +200,7 @@ pub fn run(args: WalletArgs) -> anyhow::Result<()> {
         window,
         archive,
         keyfile,
+        explorer,
         command,
     } = args;
     // Precedence: CLI flag > config file (endpoints derive from the service
@@ -211,6 +216,7 @@ pub fn run(args: WalletArgs) -> anyhow::Result<()> {
     let keyfile = keyfile
         .or(file.wallet.keyfile)
         .unwrap_or_else(|| PathBuf::from(".data/wallet.bin"));
+    let explorer = explorer.or(file.wallet.explorer);
     match command {
         Commands::Init => tokio_block_on(init(vrpc.as_deref(), validator.as_deref(), &keyfile)),
         Commands::Address { new, index } => address(&keyfile, new, index),
@@ -229,6 +235,7 @@ pub fn run(args: WalletArgs) -> anyhow::Result<()> {
             vrpc.as_deref(),
             validator.as_deref(),
             archive.as_deref(),
+            explorer.as_deref(),
             &keyfile,
             &proof,
         )),
@@ -237,9 +244,10 @@ pub fn run(args: WalletArgs) -> anyhow::Result<()> {
             vrpc.as_deref(),
             validator.as_deref(),
             archive.as_deref(),
+            explorer.as_deref(),
             &keyfile,
         )),
-        Commands::History => history(&keyfile),
+        Commands::History => history(&keyfile, explorer.as_deref()),
         Commands::Mnemonic => mnemonic(&keyfile),
         Commands::Status => tokio_block_on(status(&publisher)),
     }
@@ -345,7 +353,7 @@ fn balance(keyfile: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn history(keyfile: &Path) -> anyhow::Result<()> {
+fn history(keyfile: &Path, explorer: Option<&str>) -> anyhow::Result<()> {
     let wallet = load_wallet(keyfile)?;
     if wallet.history().is_empty() {
         println!("no transfers yet");
@@ -363,8 +371,20 @@ fn history(keyfile: &Path) -> anyhow::Result<()> {
             format!("{:?}", t.status).to_lowercase(),
             hex::encode(t.counterparty.to_bytes()),
         );
+        if let Some(link) = publication_link(t, explorer) {
+            println!("{:>3}  {link}", "");
+        }
     }
     Ok(())
+}
+
+/// A transfer's DA transaction: its explorer page when one is configured,
+/// else the bare txid.
+fn publication_link(t: &Transfer, explorer: Option<&str>) -> Option<String> {
+    match explorer {
+        Some(explorer) => t.explorer_url(explorer),
+        None => t.txid.clone(),
+    }
 }
 
 fn mnemonic(keyfile: &Path) -> anyhow::Result<()> {
@@ -637,6 +657,7 @@ async fn receive(
     vrpc: Option<&str>,
     validator: Option<&str>,
     archive: Option<&str>,
+    explorer: Option<&str>,
     keyfile: &Path,
     proof: &str,
 ) -> anyhow::Result<()> {
@@ -676,8 +697,33 @@ async fn receive(
         .receive_proof(&proof, &tie)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     wallet.stamp_last_transfer(unix_now());
+    // The sender's publication at the coin's time: the block that root came
+    // out of, when it carries one transaction. A link only, so a node that
+    // cannot answer leaves it out.
+    if let Some(vrpc) = vrpc {
+        let block = match VrpcClient::new(vrpc).publications_at(&proof.time()).await {
+            Ok(Some(block)) => Some(block),
+            _ => match archive {
+                Some(archive) => ArchiveClient::new(archive)
+                    .publications_at(&proof.time())
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            },
+        };
+        if let Some([txid]) = block.as_ref().map(|b| b.txids.as_slice()) {
+            wallet.link_last_transfer(txid.clone());
+        }
+    }
     write_keyfile(keyfile, &wallet.to_keyfile())?;
     println!("received {amount}; balance is now {}", wallet.balance().0);
+    if let Some(link) = wallet
+        .last_transfer()
+        .and_then(|t| publication_link(t, explorer))
+    {
+        println!("  sender's publication: {link}");
+    }
     Ok(())
 }
 
@@ -916,6 +962,7 @@ async fn ratchet(
     vrpc: Option<&str>,
     validator: Option<&str>,
     archive: Option<&str>,
+    explorer: Option<&str>,
     keyfile: &Path,
 ) -> anyhow::Result<()> {
     let mut wallet = load_wallet(keyfile)?;
@@ -942,12 +989,38 @@ async fn ratchet(
             // root as their time. Persist it, or the next transition would be
             // built on a state no relation accepts.
             wallet.ratchet(&publication, &validator, &consistency)?;
+            // The transaction that carried the sigil, for the payments it
+            // finalised. A link only, so a node that cannot answer leaves
+            // it out.
+            let location = match VrpcClient::new(vrpc).publication(&nullifier).await {
+                Ok(Some(location)) => Some(location),
+                _ => match archive {
+                    Some(archive) => ArchiveClient::new(archive)
+                        .publication(&nullifier)
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => None,
+                },
+            };
+            if let Some(location) = &location {
+                wallet.link_publication(&nullifier, &location.txid);
+            }
             write_keyfile(keyfile, &wallet.to_keyfile())?;
             println!("ratcheted: the last publication is on the ledger ({provenance})");
             println!(
                 "  anchored at {}",
                 hex::encode(publication.signed_root.root.digest())
             );
+            if let Some(link) = wallet
+                .history()
+                .iter()
+                .rev()
+                .find(|t| t.nullifier == Some(nullifier))
+                .and_then(|t| publication_link(t, explorer))
+            {
+                println!("  published in {link}");
+            }
             Ok(())
         }
         None => anyhow::bail!(

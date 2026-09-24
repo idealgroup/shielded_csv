@@ -38,3 +38,4 @@ data_dir = ".data/archive"
 
 [wallet]
 keyfile = ".data/wallet.bin"
+explorer = "https://mutinynet.com"
