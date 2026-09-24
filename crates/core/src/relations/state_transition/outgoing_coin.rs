@@ -38,6 +38,7 @@ pub fn update_outgoing_coin_accumulator(
     coin: Coin,
 ) -> super::Account {
     assert!(state.verify(), "account validity proof does not verify");
+    assert!(coin.amount.in_range(), "coin value out of range");
     assert!(state.state.balance >= coin.amount, "insufficient balance");
     // A coin's anchor is set by the ratchet that finalises it, so an outgoing
     // one has none yet. `coin_identifier` does not cover the anchor but the

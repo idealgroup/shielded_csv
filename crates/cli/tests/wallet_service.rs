@@ -365,10 +365,6 @@ async fn a_failed_submit_leaves_the_finalisation_pending() {
     let to = alice.address();
     alice.send(to, Value(1)).await.unwrap();
     let before = alice.wallet().clone();
-    assert!(matches!(
-        alice.send(to, Value(0)).await,
-        Err(Error::ZeroAmount)
-    ));
 
     // Reopen the same wallet against a publisher that is not there: the
     // finalisation is signed and persisted, then fails to submit, and stays

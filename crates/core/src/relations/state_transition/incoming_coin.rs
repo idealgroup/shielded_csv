@@ -140,10 +140,11 @@ pub fn update_incoming_coin_accumulator(
         )
         .expect("verified above"),
     );
+    assert!(coin.amount.in_range(), "coin value out of range");
     expected.balance = expected
         .balance
         .checked_add(coin.amount)
-        .expect("balance overflow");
+        .expect("balance out of range");
     assert_eq!(
         claimed, expected,
         "claimed state does not match the incoming-coin update"

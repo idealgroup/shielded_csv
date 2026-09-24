@@ -29,7 +29,8 @@ use crate::resource::value::Value;
 pub enum BalanceError {
     /// Spending more than the account holds.
     InsufficientBalance,
-    /// Receiving a coin would overflow the balance.
+    /// An amount, or the balance it would produce, is outside
+    /// `[0, MAX_MONEY]`.
     Overflow,
     /// The coin is addressed to a different account.
     WrongRecipient,
@@ -44,7 +45,7 @@ impl std::fmt::Display for BalanceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let msg = match self {
             BalanceError::InsufficientBalance => "insufficient balance",
-            BalanceError::Overflow => "balance overflow",
+            BalanceError::Overflow => "amount or balance out of range",
             BalanceError::WrongRecipient => "coin is addressed to a different account",
             BalanceError::AlreadyReceived => "coin already received",
             BalanceError::NotProvenUnreceived => {
@@ -316,6 +317,9 @@ impl AccountState {
     /// leaf is appended to the sent accumulator through its peaks; the coin
     /// itself is the caller's to keep.
     pub fn send(&mut self, recipient: Address, amount: Value) -> Result<Coin, BalanceError> {
+        if !amount.in_range() {
+            return Err(BalanceError::Overflow);
+        }
         self.balance = self
             .balance
             .checked_sub(amount)
@@ -557,6 +561,23 @@ mod tests {
             Err(BalanceError::WrongRecipient)
         );
         assert_eq!(s.received_root(), root);
+    }
+
+    /// Amounts are bounded by `MAX_MONEY` on top of never wrapping: a mint or
+    /// a receive that would exceed it is refused, as is a coin worth more.
+    #[test]
+    fn amounts_are_bounded_by_max_money() {
+        use crate::parameters::MAX_MONEY;
+        let mut s = state();
+        s.mint(Value(MAX_MONEY)).unwrap();
+        assert_eq!(s.mint(Value(1)), Err(BalanceError::Overflow));
+        assert_eq!(
+            s.send(Address([2u8; 32]), Value(MAX_MONEY + 1)),
+            Err(BalanceError::Overflow)
+        );
+        // Zero is a permitted value.
+        s.send(Address([2u8; 32]), Value(0)).unwrap();
+        assert_eq!(s.balance, Value(MAX_MONEY));
     }
 
     /// The commitment binds every coin's fields through the roots, and the

@@ -397,9 +397,6 @@ fn mint(keyfile: &Path, amount: u64) -> anyhow::Result<()> {
 /// prints is the sender's own handle on the coin, for `coin-proof` once the
 /// payment has been finalised and ratcheted on.
 fn send(keyfile: &Path, to: &str, amount: u64) -> anyhow::Result<()> {
-    if amount == 0 {
-        anyhow::bail!("--amount must be greater than 0");
-    }
     let recipient = parse_address(to)?;
     let mut wallet = load_wallet(keyfile)?;
     let coin = wallet

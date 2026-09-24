@@ -302,7 +302,6 @@ pub enum Error {
         index: u32,
         issued: u32,
     },
-    ZeroAmount,
     /// The operation needs services the [`Network`] does not configure.
     MissingConfig(&'static str),
     /// The vRPC's root is not signed by the pinned validator.
@@ -344,7 +343,6 @@ impl std::fmt::Display for Error {
                 f,
                 "index {index} has not been issued (issued: 0..{issued}); use `address --new`"
             ),
-            Error::ZeroAmount => write!(f, "amount must be greater than 0"),
             Error::MissingConfig(what) => write!(f, "{what}"),
             Error::UntrustedRoot => {
                 write!(f, "vRPC returned a root not signed by the pinned validator")
@@ -614,9 +612,6 @@ impl WalletService {
     /// any number of payments can be sent first and finalised together.
     /// Refused while a finalisation awaits its ratchet.
     pub async fn send(&mut self, recipient: Address, amount: Value) -> Result<Sent, Error> {
-        if amount.0 == 0 {
-            return Err(Error::ZeroAmount);
-        }
         let coin = self.wallet.send(recipient, amount)?;
         let now = self.now();
         self.wallet.stamp_last_transfer(now);
