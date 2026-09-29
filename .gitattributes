@@ -1,0 +1,3 @@
+# Preserve imported Markdown bytes for provenance checks, including whitespace.
+docs/spec/glass-coins.md -text -whitespace
+docs/spec/design-notes.md -text -whitespace

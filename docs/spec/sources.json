@@ -1,0 +1,29 @@
+{
+  "retrieved": "2026-09-29",
+  "files": [
+    {
+      "path": "glass-coins.md",
+      "source": "https://hackmd.io/H7BO61ART0CazAh752K2eQ/download",
+      "source_sha256": "d132d020afd9d4c8dbb6dfc5deba213689a78fa605285bdf1de2a2595260a4d9",
+      "sha256": "00cd319ac2c122afb1ac344fa46e909dac7ce2f780e4a22fd2e394d31198e23a"
+    },
+    {
+      "path": "design-notes.md",
+      "source": "https://hackmd.io/0m_lNUfnTju2dciJCg9ZUA/download",
+      "source_sha256": "4aff9df1e138b0b5cffd9f77f6d9b5270506c856ecb8eb737f60054d1e238b5b",
+      "sha256": "4aff9df1e138b0b5cffd9f77f6d9b5270506c856ecb8eb737f60054d1e238b5b"
+    },
+    {
+      "path": "sigils.png",
+      "source": "https://hackmd.io/_uploads/SkUWaADdGg.png",
+      "source_sha256": "73a5e9d12f7fad5701c9a235eaa3226e888e85c025a71f79c8de00ad8b79ad6a",
+      "sha256": "73a5e9d12f7fad5701c9a235eaa3226e888e85c025a71f79c8de00ad8b79ad6a"
+    },
+    {
+      "path": "ledger.png",
+      "source": "https://hackmd.io/_uploads/B1l1QaSvGe.png",
+      "source_sha256": "c5faf4fc0a266cab9ae881877fd3b56344b4579949d6c2774bff94ba2d44ec01",
+      "sha256": "c5faf4fc0a266cab9ae881877fd3b56344b4579949d6c2774bff94ba2d44ec01"
+    }
+  ]
+}
