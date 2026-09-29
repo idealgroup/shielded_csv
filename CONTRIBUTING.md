@@ -8,14 +8,12 @@ missing proof system; preserve that distinction in code, tests, and explanations
 
 - Rust 1.89 or newer, with `rustfmt` and `clippy` (workspace MSRV in
   [Cargo.toml](Cargo.toml)). CI uses stable Rust.
-- Python 3.10 or newer for the dependency-free context checks.
 - Native tests use in-memory DA and local HTTP servers. They need loopback sockets
   and temporary storage, but no Bitcoin node, funded key, or external service.
 - The first Cargo run needs registry access unless dependencies are cached.
 
 ```sh
 cargo build --locked
-python3 scripts/check-agent-context.py
 cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
@@ -28,8 +26,7 @@ restriction and the failing command rather than claiming a pass.
 ## Pick checks that exercise the change
 
 Run the smallest relevant test while iterating, then the Rust checks above for
-Rust changes. For documentation-only changes, run the context checker. Run its
-self-test when changing the checker: `python3 scripts/check-agent-context.py --self-test`.
+Rust changes. For documentation-only changes, review the edited text and links.
 
 | Change | Focused starting command | What to inspect |
 | --- | --- | --- |

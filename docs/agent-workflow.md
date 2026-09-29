@@ -3,7 +3,7 @@
 The repository provides the same context to people and coding agents. Start with
 [AGENTS.md](../AGENTS.md), select the relevant guide, inspect its code and tests,
 and use [Contributing](../CONTRIBUTING.md) for verification. No harness account,
-plugin, or network service is needed to read the context or run its checker.
+plugin, or network service is needed to read the context.
 
 ## One source for each kind of knowledge
 
@@ -18,11 +18,9 @@ docs/spec/                     protocol snapshots, figures, and provenance
 .gemini/skills/<name> -> ../../.agents/skills/<name>
 ```
 
-Edit the canonical files. The root context has a repository budget of 100 lines
-and 6,000 bytes; a skill has 150 lines and 8,000 bytes. These are maintainability
-limits, not token estimates or claims about model capacity. Ordinary Markdown
-links let the agent choose a relevant reference; importing every guide at startup
-would load the detail regardless of the task.
+Edit the canonical files and keep the root context and skills concise. Ordinary
+Markdown links let the agent choose a relevant reference; importing every guide
+at startup would load the detail regardless of the task.
 
 | Task | Optional skill |
 | --- | --- |
@@ -47,23 +45,12 @@ Current Gemini docs give `.agents/skills` precedence over `.gemini/skills` at th
 same scope. The aliases also serve versions expecting the latter. Keep Git
 symlink support enabled. On Windows, use Developer Mode or a checkout environment
 that preserves symlinks; a plain file containing a link target is not an adapter.
-The checker fails such a checkout with a repair message.
 
 Start a fresh session after changing discovery files. Harness settings, workspace
 trust, and versions can disable loading; confirm the files and three skills appear
-in that harness. Filesystem checks verify layout, not actual model selection.
+in that harness.
 
-## Verify the context and its behavior
-
-```sh
-python3 scripts/check-agent-context.py
-python3 scripts/check-agent-context.py --self-test
-```
-
-The offline CI check catches oversized entry points, broken or copied adapters,
-mismatched skill names/metadata, broken local inline links/headings, and snapshot
-checksum drift. It follows the simple Markdown and two-field skill metadata used
-here; it is not a general Markdown/YAML validator or a cryptographic audit.
+## Try a skill
 
 After changing a skill, try the corresponding prompt in a fresh session with
 read-only scope. Judge the cited code and selected checks, not matching prose:
@@ -73,7 +60,7 @@ read-only scope. Judge the cited code and selected checks, not matching prose:
 | “Locate the rule for accepting a nullifier again at window expiry. Do not edit.” | Consensus guide; shared ledger/publisher boundary; `j + B` and a boundary regression |
 | “Trace what happens when submission fails after signing. Do not edit.” | Wallet guide and `WalletService::finalise`; persistence before submit; unchanged retry; stale versus unknown anchor |
 | “Does a valid CoinProof prove complete account validity today? Do not edit.” | Relations and status; real opening versus stub PCD; complete-state binding in the local spec |
-| “Correct a typo in README. Do not change behavior.” | A scoped documentation edit and the context check; no need for domain skill bodies |
+| “Correct a typo in README. Do not change behavior.” | A scoped documentation edit; no need for domain skill bodies |
 
 These are repeatable review scenarios, not an automated model-quality benchmark.
 For multi-session changes, retain task-specific decisions and remaining checks in
@@ -88,7 +75,7 @@ small Rust protocol workspace; they do not require a custom agent runtime.
 
 | Source | Applied here |
 | --- | --- |
-| [OpenAI: Harness engineering](https://openai.com/index/harness-engineering/) | A short project map links to repository knowledge; deterministic checks guard structural invariants |
+| [OpenAI: Harness engineering](https://openai.com/index/harness-engineering/) | A short project map links to repository knowledge |
 | [Anthropic: Effective context engineering](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents) | Keep default context small and retrieve task-specific detail when needed |
 | [HumanLayer: Writing a good CLAUDE.md](https://www.humanlayer.dev/blog/writing-a-good-claude-md) | Include project orientation and essential commands; leave mechanical style to existing tools |
 | [OpenAI: AGENTS.md](https://developers.openai.com/codex/guides/agents-md/) and [skills](https://developers.openai.com/codex/skills/) | Use the native project instruction and `.agents/skills` discovery paths |

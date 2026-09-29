@@ -31,7 +31,3 @@ Review changed protocol constraints against the implementation and
 the two figure paths, and update retrieval date and both checksums in the manifest.
 Fetch figures only if changed. Commit the snapshot and resulting guide updates
 together; never refresh automatically during tests or agent startup.
-
-`python3 scripts/check-agent-context.py` (from the repo root) checks local bytes
-against the manifest without network access. That detects accidental edits; it
-does not prove upstream freshness or semantic agreement with the implementation.

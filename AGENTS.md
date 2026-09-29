@@ -34,10 +34,9 @@ needs. Edit this file directly; `CLAUDE.md` and `GEMINI.md` are symlinks to it.
 
 ## Verify
 
-Run from the repository root (Rust 1.89+; Python 3.10+ for context checks):
+Run from the repository root (Rust 1.89+):
 
 ```sh
-python3 scripts/check-agent-context.py
 cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked

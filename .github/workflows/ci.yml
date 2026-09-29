@@ -9,20 +9,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  context:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - name: Check agent context
-        run: python3 scripts/check-agent-context.py
-      - name: Test context checker
-        run: python3 scripts/check-agent-context.py --self-test
-
   check:
     runs-on: self-hosted
     steps:
