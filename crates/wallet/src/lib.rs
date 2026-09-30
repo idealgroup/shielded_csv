@@ -4,6 +4,7 @@
 //! [`Transport`](transport::Transport) and [`Storage`](storage::Storage).
 
 pub mod archive;
+pub mod courier;
 pub mod history;
 pub mod publisher;
 pub mod rpc;

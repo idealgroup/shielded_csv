@@ -12,6 +12,7 @@ use glass_core::claim::sigil::PublisherKey;
 use glass_core::ledger::{StateRoot, ValidatorKey};
 use glass_core::resource::value::Value;
 use glass_core::vrpc::{Vrpc, VrpcConfig};
+use glass_node::courier::{CourierLimits, CourierStore};
 use glass_node::da::memory::MemoryDa;
 use glass_node::da::{NullifierDa, NullifierScanner};
 use glass_node::publications::{PublicationIndex, PublishedBlock};
@@ -69,6 +70,7 @@ impl Nodes {
             archive: Some(
                 spawn_router(glass_node::archive::router(archive.clone(), index.clone())).await,
             ),
+            courier: None,
             validator: Some(vpub),
             window_blocks: B,
             explorer: Some("https://explorer.test/".into()),
@@ -82,6 +84,15 @@ impl Nodes {
             network,
             scanned: 0,
         }
+    }
+
+    async fn courier_url(&self) -> (String, Arc<CourierStore>, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("glass-service-courier-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(CourierStore::open(dir.clone(), CourierLimits::default()).unwrap());
+        let url = spawn_router(glass_node::courier::router(store.clone())).await;
+        (url, store, dir)
     }
 
     /// Flush the publisher's queue to the DA and scan every new block into
@@ -457,4 +468,61 @@ async fn an_empty_store_has_no_wallet() {
     )
     .await;
     assert!(matches!(opened, Err(Error::NoWallet(_))));
+}
+
+#[tokio::test]
+async fn exchange_moves_proofs_through_the_courier() {
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    let (alice, _) = nodes.wallet().await;
+    let (bob, _) = nodes.wallet().await;
+    let network = Network {
+        courier: Some(url),
+        ..nodes.network.clone()
+    };
+    let reopen = async |wallet: WalletService| {
+        let storage = MemoryStorage::new();
+        storage.save(&wallet.wallet().to_keyfile()).await.unwrap();
+        WalletService::open(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(storage),
+        )
+        .await
+        .unwrap()
+    };
+    let mut alice = reopen(alice).await;
+    let mut bob = reopen(bob).await;
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = events.clone();
+    alice.subscribe(Box::new(move |e| sink.lock().unwrap().push(e.clone())));
+    alice.mint(Value(10)).await.unwrap();
+    let to = bob.new_address().await.unwrap();
+    let payment = alice.pay(to, Value(3)).await.unwrap();
+    nodes.flush_and_scan().await;
+    alice.sync().await.unwrap();
+    let report = alice.exchange().await.unwrap();
+    assert_eq!(report.delivered, vec![0]);
+    assert!(report.failed.is_empty());
+    assert_eq!(alice.history()[0].status, Status::Delivered);
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, Event::PaymentDelivered(t) if t.id == 0))
+    );
+    let mut unknown = alice.coin_proof(payment.code).await.unwrap().proof;
+    unknown.account.anchor = StateRoot([0xab; 32]);
+    let first = courier.list(&to, 0).unwrap()[0].posted_at;
+    courier
+        .post(&to, &glass_core::wire::encode(&unknown), first - 1)
+        .unwrap();
+    let report = bob.exchange().await.unwrap();
+    assert_eq!(report.received.len(), 1);
+    assert_eq!(report.deferred, 1);
+    assert_eq!(bob.balance(), Value(3));
+    assert!(bob.exchange().await.unwrap().received.is_empty());
+    assert!(alice.exchange().await.unwrap().delivered.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
 }

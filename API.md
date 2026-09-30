@@ -1,7 +1,7 @@
 # HTTP API
 
 One service per config section, each on its own `addr` (defaults: publisher
-`:8080`, vRPC `:8090`, archive `:8100`). `/status` is JSON; proof/root
+`:8080`, vRPC `:8090`, archive `:8100`, courier `:8110`). `/status` is JSON; proof/root
 endpoints return bincode `*Response` types (`crates/core/src/vrpc/mod.rs`,
 `crates/core/src/archive/mod.rs`) that bundle the validator-signed root they verify
 under — verify client-side with a pinned validator key. The one exception is
@@ -50,3 +50,25 @@ Full history, any gap. Standalone `Archive` or co-located `FullVrpc`.
 | `GET /consistency-roots/{from}/{to}` | History-MMR consistency between two roots, any gap. |
 | `GET /publication/{nullifier}` | JSON `{ txid, height, block_hash }`: the DA transaction carrying the sigil with this nullifier, from the node's index of scanned publications — what `ratchet` records on a payment so a wallet can link it to a block explorer. `404` if the node has not indexed it (never scanned, or a DA layer without transactions, such as `memory`). |
 | `GET /publications/{root}` | JSON `{ height, block_hash, txids }`: the publications of the block whose commit produced the ledger root `{root}` — what `receive` looks up at the coin proof's anchor to link a received coin to the sender's publication. `404` if the node has not indexed it. |
+
+## Courier
+
+Opaque, persistent mailboxes on default port `:8110`. Addresses and entry ids
+are 64-character hex digests; an entry's id is the hash of its raw body.
+
+| Route | Returns |
+|---|---|
+| `GET /health` | `200`, `OK` |
+| `POST /courier/{address}` | Octet-stream body; `201` new or `200` already held, JSON `{ id, new }`. `400` bad address or empty body; `413` body over `MAX_PROOF_BYTES`; `507` mailbox or store full; `500` I/O error. |
+| `GET /courier/{address}` | `200`, JSON `{ entries: [{ id, size, posted_at }] }`, oldest first; an unknown mailbox is empty. `400` bad address; `500` I/O error. |
+| `GET /courier/{address}/{id}` | `200` octet-stream bytes or `404` absent/expired. `400` bad address or id; `500` I/O error. |
+
+`MAX_PROOF_BYTES` is 512 KiB. Defaults are 64 entries per mailbox, 1 GiB
+store-wide, and a 7-day TTL, configurable through `[courier] mailbox_cap`,
+`store_cap_mb` (MiB), and `ttl_hours`. Full mailboxes/stores refuse new entries
+without evicting existing ones. Expiry is checked on mailbox access and by an
+hourly sweep; `[courier] data_dir` is required.
+
+The courier may lose or withhold proofs; receivers verify every proof themselves,
+with the same caveat as the rest of this demo: the client-side PCD proof system
+is still stubbed and does not yet enforce account validity cryptographically.

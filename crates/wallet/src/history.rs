@@ -19,11 +19,14 @@ pub enum Direction {
 /// publisher), becomes `Published` once the publisher holds the sigil that
 /// finalises it, and `Confirmed` once the account has ratcheted on that
 /// sigil's publication — the coin is timed and provable from then on.
+/// Only a sent, confirmed payment becomes `Delivered`, once its proof has
+/// been handed to a courier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     Pending,
     Published,
     Confirmed,
+    Delivered,
 }
 
 /// One transfer. A sent record carries everything `coin-proof` needs, so
@@ -69,5 +72,21 @@ impl Transfer {
             recipient: self.counterparty.0,
             amount: self.amount.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Status;
+
+    #[test]
+    fn existing_status_encodings_are_unchanged() {
+        assert_eq!(glass_core::wire::encode(&Status::Pending), vec![0]);
+        assert_eq!(glass_core::wire::encode(&Status::Published), vec![1]);
+        assert_eq!(glass_core::wire::encode(&Status::Confirmed), vec![2]);
+        assert_eq!(
+            glass_core::wire::decode_exact::<Status>(&[2]),
+            Some(Status::Confirmed)
+        );
     }
 }

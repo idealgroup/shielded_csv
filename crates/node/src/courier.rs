@@ -1,0 +1,526 @@
+//! Persistent, opaque proof mailboxes.
+//!
+//! Routes:
+//! - `GET /health` — liveness.
+//! - `POST /courier/{address}` — store bytes, deduplicated by content hash.
+//! - `GET /courier/{address}` — list entries oldest first.
+//! - `GET /courier/{address}/{id}` — fetch the stored bytes.
+
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path as RoutePath, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use glass_core::hash::{Digest, hash_bytes};
+use glass_core::resource::id::Address;
+use serde::Serialize;
+
+use crate::rpc::{OCTET_STREAM, parse_address};
+
+/// Largest body a mailbox accepts: room for a PCD-sized proof.
+pub const MAX_PROOF_BYTES: usize = 512 * 1024;
+/// Seconds between sweeps of expired entries.
+pub const SWEEP_SECS: u64 = 3600;
+
+/// How much the courier holds, and for how long.
+#[derive(Debug, Clone, Copy)]
+pub struct CourierLimits {
+    /// Entries per mailbox; a full mailbox refuses new ones.
+    pub mailbox_cap: usize,
+    /// Body bytes across every mailbox, since anyone can open one.
+    pub store_cap_bytes: u64,
+    /// Seconds an entry is kept after it was posted.
+    pub ttl_secs: u64,
+}
+
+impl Default for CourierLimits {
+    fn default() -> Self {
+        Self {
+            mailbox_cap: 64,
+            store_cap_bytes: 1024 * 1024 * 1024,
+            ttl_secs: 7 * 24 * 3600,
+        }
+    }
+}
+
+/// One stored body: its content hash, size and posting time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub id: Digest,
+    pub size: u64,
+    pub posted_at: u64,
+}
+
+/// A post's entry id, and whether the body was new to the mailbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Posted {
+    pub id: Digest,
+    pub new: bool,
+}
+
+/// Why a post was refused.
+#[derive(Debug)]
+pub enum PostError {
+    Empty,
+    MailboxFull,
+    StoreFull,
+    Io(io::Error),
+}
+
+impl From<io::Error> for PostError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+struct Store {
+    dir: PathBuf,
+    bytes: u64,
+}
+
+/// Mailboxes on disk: `<dir>/<address>/<posted_at>-<id>.proof`, one lock
+/// around every operation so dedup, caps and expiry stay consistent.
+pub struct CourierStore {
+    store: Mutex<Store>,
+    limits: CourierLimits,
+}
+
+fn entries(dir: &Path) -> io::Result<Vec<Entry>> {
+    let files = match fs::read_dir(dir) {
+        Ok(files) => files,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut entries = Vec::new();
+    for file in files {
+        let file = file?;
+        let name = file.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some((posted_at, id)) = name.strip_suffix(".proof").and_then(|s| s.split_once('-'))
+        else {
+            continue;
+        };
+        let (Ok(posted_at), Some(id)) = (
+            posted_at.parse(),
+            hex::decode(id).ok().and_then(|b| b.try_into().ok()),
+        ) else {
+            continue;
+        };
+        entries.push(Entry {
+            id,
+            posted_at,
+            size: file.metadata()?.len(),
+        });
+    }
+    entries.sort_by_key(|e| (e.posted_at, e.id));
+    Ok(entries)
+}
+
+fn entry_path(dir: &Path, entry: &Entry) -> PathBuf {
+    dir.join(format!(
+        "{:020}-{}.proof",
+        entry.posted_at,
+        hex::encode(entry.id)
+    ))
+}
+
+fn expire(store: &mut Store, dir: &Path, ttl: u64, now: u64) -> io::Result<(Vec<Entry>, usize)> {
+    let mut kept = Vec::new();
+    let mut removed = 0;
+    for entry in entries(dir)? {
+        if now >= entry.posted_at.saturating_add(ttl) {
+            fs::remove_file(entry_path(dir, &entry))?;
+            store.bytes -= entry.size;
+            removed += 1;
+        } else {
+            kept.push(entry);
+        }
+    }
+    Ok((kept, removed))
+}
+
+impl CourierStore {
+    /// Open the store under `dir`, dropping interrupted writes.
+    pub fn open(dir: PathBuf, limits: CourierLimits) -> io::Result<Self> {
+        fs::create_dir_all(&dir)?;
+        let mut bytes = 0;
+        for mailbox in fs::read_dir(&dir)? {
+            let mailbox = mailbox?;
+            if !mailbox.file_type()?.is_dir() {
+                continue;
+            }
+            for file in fs::read_dir(mailbox.path())? {
+                let file = file?;
+                if file.file_name().to_string_lossy().starts_with(".tmp-") {
+                    fs::remove_file(file.path())?;
+                }
+            }
+            bytes += entries(&mailbox.path())?
+                .iter()
+                .map(|e| e.size)
+                .sum::<u64>();
+        }
+        Ok(Self {
+            store: Mutex::new(Store { dir, bytes }),
+            limits,
+        })
+    }
+
+    /// Store `body` in `address`'s mailbox, durably, unless it is already there.
+    pub fn post(&self, address: &Address, body: &[u8], now: u64) -> Result<Posted, PostError> {
+        let mut store = self.store.lock().unwrap();
+        if body.is_empty() {
+            return Err(PostError::Empty);
+        }
+        let dir = store.dir.join(hex::encode(address.0));
+        let (entries, _) = expire(&mut store, &dir, self.limits.ttl_secs, now)?;
+        let id = hash_bytes(body);
+        if entries.iter().any(|e| e.id == id) {
+            File::open(&dir)?.sync_all()?;
+            return Ok(Posted { id, new: false });
+        }
+        if entries.len() >= self.limits.mailbox_cap {
+            return Err(PostError::MailboxFull);
+        }
+        let size = body.len() as u64;
+        if size > self.limits.store_cap_bytes.saturating_sub(store.bytes) {
+            return Err(PostError::StoreFull);
+        }
+        fs::create_dir_all(&dir)?;
+        File::open(&store.dir)?.sync_all()?;
+        let tmp = dir.join(format!(".tmp-{}", hex::encode(id)));
+        let mut file = File::create(&tmp)?;
+        file.write_all(body)?;
+        file.sync_all()?;
+        fs::rename(
+            &tmp,
+            entry_path(
+                &dir,
+                &Entry {
+                    id,
+                    size,
+                    posted_at: now,
+                },
+            ),
+        )?;
+        store.bytes += size;
+        File::open(&dir)?.sync_all()?;
+        Ok(Posted { id, new: true })
+    }
+
+    /// The unexpired entries of `address`'s mailbox, oldest first.
+    pub fn list(&self, address: &Address, now: u64) -> io::Result<Vec<Entry>> {
+        let mut store = self.store.lock().unwrap();
+        let dir = store.dir.join(hex::encode(address.0));
+        Ok(expire(&mut store, &dir, self.limits.ttl_secs, now)?.0)
+    }
+
+    /// The body of entry `id`, if present and unexpired.
+    pub fn fetch(&self, address: &Address, id: &Digest, now: u64) -> io::Result<Option<Vec<u8>>> {
+        let mut store = self.store.lock().unwrap();
+        let dir = store.dir.join(hex::encode(address.0));
+        let (entries, _) = expire(&mut store, &dir, self.limits.ttl_secs, now)?;
+        entries
+            .iter()
+            .find(|e| &e.id == id)
+            .map(|e| fs::read(entry_path(&dir, e)))
+            .transpose()
+    }
+
+    /// Remove every expired entry and empty mailbox; returns the entries removed.
+    pub fn sweep(&self, now: u64) -> io::Result<usize> {
+        let mut store = self.store.lock().unwrap();
+        let mut removed = 0;
+        for mailbox in fs::read_dir(&store.dir)? {
+            let mailbox = mailbox?;
+            if !mailbox.file_type()?.is_dir() {
+                continue;
+            }
+            removed += expire(&mut store, &mailbox.path(), self.limits.ttl_secs, now)?.1;
+            if fs::read_dir(mailbox.path())?.next().is_none() {
+                fs::remove_dir(mailbox.path())?;
+            }
+        }
+        Ok(removed)
+    }
+}
+
+#[derive(Serialize)]
+struct PostedResponse {
+    id: String,
+    new: bool,
+}
+#[derive(Serialize)]
+struct EntryResponse {
+    id: String,
+    size: u64,
+    posted_at: u64,
+}
+#[derive(Serialize)]
+struct ListResponse {
+    entries: Vec<EntryResponse>,
+}
+
+/// The courier's HTTP API.
+pub fn router(store: Arc<CourierStore>) -> Router {
+    Router::new()
+        .route("/health", get(|| async { "OK" }))
+        .route("/courier/{address}", get(list).post(post))
+        .route("/courier/{address}/{id}", get(fetch))
+        .with_state(store)
+        .layer(DefaultBodyLimit::max(MAX_PROOF_BYTES))
+        .layer(crate::rpc::cors())
+}
+
+/// Serve the courier on `addr`.
+pub async fn serve(store: Arc<CourierStore>, addr: &str) -> io::Result<()> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, router(store)).await
+}
+
+/// Sweep expired entries every [`SWEEP_SECS`].
+pub fn spawn_sweeper(store: Arc<CourierStore>) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(SWEEP_SECS)).await;
+            if let Err(e) = blocking(store.clone(), |s| s.sweep(now())).await {
+                eprintln!("courier sweep failed: {e}");
+            }
+        }
+    });
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Run a store operation on tokio's blocking pool: it does file I/O, fsyncs
+/// included, under the store's lock.
+async fn blocking<T: Send + 'static>(
+    store: Arc<CourierStore>,
+    f: impl FnOnce(&CourierStore) -> T + Send + 'static,
+) -> T {
+    tokio::task::spawn_blocking(move || f(&store))
+        .await
+        .expect("courier store task panicked")
+}
+
+fn io_error(e: io::Error) -> Response {
+    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+}
+
+async fn post(
+    State(store): State<Arc<CourierStore>>,
+    RoutePath(address): RoutePath<String>,
+    body: Bytes,
+) -> Response {
+    let address = match parse_address(&address) {
+        Ok(a) => Address(a),
+        Err(r) => return r,
+    };
+    match blocking(store, move |s| s.post(&address, &body, now())).await {
+        Ok(p) => (
+            if p.new {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            },
+            Json(PostedResponse {
+                id: hex::encode(p.id),
+                new: p.new,
+            }),
+        )
+            .into_response(),
+        Err(PostError::Empty) => (StatusCode::BAD_REQUEST, "empty body").into_response(),
+        Err(PostError::MailboxFull) => {
+            (StatusCode::INSUFFICIENT_STORAGE, "mailbox full").into_response()
+        }
+        Err(PostError::StoreFull) => {
+            (StatusCode::INSUFFICIENT_STORAGE, "store full").into_response()
+        }
+        Err(PostError::Io(e)) => io_error(e),
+    }
+}
+
+async fn list(
+    State(store): State<Arc<CourierStore>>,
+    RoutePath(address): RoutePath<String>,
+) -> Response {
+    let address = match parse_address(&address) {
+        Ok(a) => Address(a),
+        Err(r) => return r,
+    };
+    match blocking(store, move |s| s.list(&address, now())).await {
+        Ok(entries) => Json(ListResponse {
+            entries: entries
+                .into_iter()
+                .map(|e| EntryResponse {
+                    id: hex::encode(e.id),
+                    size: e.size,
+                    posted_at: e.posted_at,
+                })
+                .collect(),
+        })
+        .into_response(),
+        Err(e) => io_error(e),
+    }
+}
+
+async fn fetch(
+    State(store): State<Arc<CourierStore>>,
+    RoutePath((address, id)): RoutePath<(String, String)>,
+) -> Response {
+    let address = match parse_address(&address) {
+        Ok(a) => Address(a),
+        Err(r) => return r,
+    };
+    let Some(id) = hex::decode(id).ok().and_then(|b| b.try_into().ok()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "id must be 64 hex chars (32 bytes)",
+        )
+            .into_response();
+    };
+    match blocking(store, move |s| s.fetch(&address, &id, now())).await {
+        Ok(Some(body)) => ([OCTET_STREAM], body).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => io_error(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn scratch() -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "glass-courier-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+    fn limits() -> CourierLimits {
+        CourierLimits {
+            mailbox_cap: 2,
+            store_cap_bytes: 64,
+            ttl_secs: 10,
+        }
+    }
+
+    #[test]
+    fn courier_dedup_opaque_bodies_and_caps() {
+        let dir = scratch();
+        let store = CourierStore::open(dir.clone(), limits()).unwrap();
+        let address = Address([1; 32]);
+        assert!(matches!(
+            store.post(&address, &[], 1),
+            Err(PostError::Empty)
+        ));
+        let first = store.post(&address, b"not a proof", 1).unwrap();
+        assert!(first.new);
+        assert!(!store.post(&address, b"not a proof", 2).unwrap().new);
+        assert_eq!(
+            store.fetch(&address, &first.id, 2).unwrap().unwrap(),
+            b"not a proof"
+        );
+        store.post(&address, b"second", 2).unwrap();
+        assert!(matches!(
+            store.post(&address, b"third", 3),
+            Err(PostError::MailboxFull)
+        ));
+        assert!(matches!(
+            store.post(&Address([2; 32]), &[0; 64], 3),
+            Err(PostError::StoreFull)
+        ));
+        assert_eq!(store.list(&address, 3).unwrap()[0].posted_at, 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn courier_expiry_fetch_list_and_sweep() {
+        let dir = scratch();
+        let store = CourierStore::open(dir.clone(), limits()).unwrap();
+        let address = Address([1; 32]);
+        let first = store.post(&address, b"first", 1).unwrap();
+        assert_eq!(store.fetch(&address, &first.id, 11).unwrap(), None);
+        store.post(&address, b"second", 12).unwrap();
+        assert!(store.list(&address, 22).unwrap().is_empty());
+        store.post(&address, b"third", 23).unwrap();
+        assert_eq!(store.sweep(33).unwrap(), 1);
+        assert!(fs::read_dir(&dir).unwrap().next().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn courier_reopen_cleans_temporary_files_and_restores_total() {
+        let dir = scratch();
+        let address = Address([1; 32]);
+        let store = CourierStore::open(dir.clone(), limits()).unwrap();
+        store.post(&address, &[1; 64], 1).unwrap();
+        let tmp = dir.join(hex::encode(address.0)).join(".tmp-leftover");
+        fs::write(&tmp, b"partial").unwrap();
+        drop(store);
+        let store = CourierStore::open(dir.clone(), limits()).unwrap();
+        assert!(!tmp.exists());
+        assert!(matches!(
+            store.post(&Address([2; 32]), b"x", 2),
+            Err(PostError::StoreFull)
+        ));
+        assert_eq!(store.sweep(11).unwrap(), 1);
+        assert!(store.post(&address, &[2; 64], 11).unwrap().new);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn courier_router_rejects_bad_address_and_oversized_body() {
+        let dir = scratch();
+        let store = Arc::new(CourierStore::open(dir.clone(), limits()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server =
+            tokio::spawn(async move { axum::serve(listener, router(store)).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let cases = [
+                ("bad".to_string(), 1, "400"),
+                (hex::encode([0; 32]), MAX_PROOF_BYTES + 1, "413"),
+            ];
+            for (path, length, expected) in cases {
+                let mut stream = std::net::TcpStream::connect(addr).unwrap();
+                write!(
+                    stream,
+                    "POST /courier/{path} HTTP/1.1\r\nHost: localhost\r\n\
+                     Content-Length: {length}\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                let _ = stream.write_all(&vec![1; length]);
+                let mut response = String::new();
+                let _ = stream.read_to_string(&mut response);
+                assert!(
+                    response.starts_with(&format!("HTTP/1.1 {expected}")),
+                    "{response}"
+                );
+            }
+        })
+        .await
+        .unwrap();
+        server.abort();
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

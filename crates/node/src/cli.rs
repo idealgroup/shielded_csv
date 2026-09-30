@@ -1,4 +1,4 @@
-//! The Glass Coins node: one process running any combination of the three
+//! The Glass Coins node: one process running any combination of the four
 //! service roles, selected in the config (`enable = true` per section) —
 //! bitcoind-style.
 //!
@@ -6,9 +6,10 @@
 //!                    ┌── publisher API  ([publisher] addr)
 //! DA --scan--> ONE --┼── vRPC API       ([vrpc] addr)
 //!            ledger  └── archive API    ([archive] addr)
+//! courier mailbox ───── courier API    ([courier] addr)
 //! ```
 //!
-//! Every enabled role reads and commits to **one shared ledger** of the most
+//! Every enabled ledger role reads and commits to **one shared ledger** of the most
 //! capable shape they require (`build_services` picks it): a publisher and/or
 //! vRPC share a pruned non-inclusion ledger; adding the archive upgrades it to
 //! a full ledger with unbounded retention (the archive needs the history MMR
@@ -21,6 +22,7 @@
 //! with `da = "memory"` — the in-process DA log itself, so the whole verified
 //! payment loop works offline in a single process.
 
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +37,7 @@ use crate::archive::{self as archive_server, SharedArchive};
 use glass_core::archive::Archive;
 
 use crate::config::Config;
+use crate::courier::{self, CourierLimits, CourierStore};
 use crate::da::memory::MemoryDa;
 use crate::da::{NullifierDa, NullifierScanner};
 use crate::publications::{PublicationIndex, PublishedBlock};
@@ -87,6 +90,7 @@ struct Settings {
     publisher: Option<PublisherSettings>,
     vrpc: Option<VrpcSettings>,
     archive: Option<ArchiveSettings>,
+    courier: Option<CourierSettings>,
     validator_key: ValidatorKey,
 }
 
@@ -112,6 +116,12 @@ struct ArchiveSettings {
     persist_snapshots: bool,
 }
 
+struct CourierSettings {
+    addr: String,
+    data_dir: PathBuf,
+    limits: CourierLimits,
+}
+
 pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     // Precedence: CLI flag > config file > built-in default.
     let file = Config::load(opts.config.as_deref())?;
@@ -130,6 +140,32 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             SecretKey::from_str(&hex).context("parsing [publisher] secret as a hex key")?
         }
         None => SecretKey::from_slice(&[0x22; 32]).expect("fixed demo key is valid"),
+    };
+
+    let courier = if file.courier.enable.unwrap_or(false) {
+        let Some(data_dir) = file.courier.data_dir else {
+            anyhow::bail!("[courier] data_dir is required");
+        };
+        let defaults = CourierLimits::default();
+        Some(CourierSettings {
+            addr: file.courier.addr.unwrap_or_else(|| "127.0.0.1:8110".into()),
+            data_dir,
+            limits: CourierLimits {
+                mailbox_cap: file.courier.mailbox_cap.unwrap_or(defaults.mailbox_cap),
+                store_cap_bytes: file
+                    .courier
+                    .store_cap_mb
+                    .map(|mb| mb.saturating_mul(1024 * 1024))
+                    .unwrap_or(defaults.store_cap_bytes),
+                ttl_secs: file
+                    .courier
+                    .ttl_hours
+                    .map(|hours| hours.saturating_mul(3600))
+                    .unwrap_or(defaults.ttl_secs),
+            },
+        })
+    } else {
+        None
     };
 
     let settings = Settings {
@@ -169,11 +205,15 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                 persist_snapshots: file.archive.persist_snapshots.unwrap_or(true),
             }),
         validator_key,
+        courier,
     };
 
     if settings.publisher.is_none() && settings.vrpc.is_none() && settings.archive.is_none() {
+        if settings.courier.is_some() {
+            return run_courier_only(settings).await;
+        }
         anyhow::bail!(
-            "no services enabled — set `enable = true` in the [publisher], [vrpc], and/or \
+            "no services enabled — set `enable = true` in the [publisher], [vrpc], [courier], and/or \
              [archive] section of the config"
         );
     }
@@ -512,7 +552,11 @@ fn die(e: std::io::Error) -> ! {
 
 /// Spawn every enabled service's HTTP server into `set`; the node exits when
 /// any of them stops.
-fn spawn_servers<D>(set: &mut JoinSet<std::io::Result<()>>, services: &Services<D>, s: &Settings)
+fn spawn_servers<D>(
+    set: &mut JoinSet<std::io::Result<()>>,
+    services: &Services<D>,
+    s: &Settings,
+) -> std::io::Result<()>
 where
     D: NullifierDa + Send + 'static,
     D::Handle: Send,
@@ -557,6 +601,31 @@ where
             }
         }
     }
+    if let Some(cfg) = &s.courier {
+        spawn_courier(set, cfg)?;
+    }
+    Ok(())
+}
+
+fn spawn_courier(
+    set: &mut JoinSet<std::io::Result<()>>,
+    cfg: &CourierSettings,
+) -> std::io::Result<()> {
+    let store = Arc::new(CourierStore::open(cfg.data_dir.clone(), cfg.limits)?);
+    courier::spawn_sweeper(store.clone());
+    let addr = cfg.addr.clone();
+    println!("courier listening on http://{addr}");
+    set.spawn(async move { courier::serve(store, &addr).await });
+    Ok(())
+}
+
+async fn run_courier_only(settings: Settings) -> anyhow::Result<()> {
+    let mut set = JoinSet::new();
+    spawn_courier(
+        &mut set,
+        settings.courier.as_ref().expect("courier is enabled"),
+    )?;
+    join_servers(set).await
 }
 
 /// Await the servers; the first to stop (e.g. a bind failure) ends the node.
@@ -641,7 +710,7 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
     }
 
     let mut set = JoinSet::new();
-    spawn_servers(&mut set, &services, &settings);
+    spawn_servers(&mut set, &services, &settings)?;
     join_servers(set).await
 }
 
@@ -712,6 +781,6 @@ async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
     }
 
     let mut set = JoinSet::new();
-    spawn_servers(&mut set, &services, &settings);
+    spawn_servers(&mut set, &services, &settings)?;
     join_servers(set).await
 }

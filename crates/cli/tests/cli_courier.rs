@@ -1,0 +1,246 @@
+//! Courier delivery and pulls driven through the wallet binary.
+
+use glass_node::vrpc as vrpc_server;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use secp256k1::SecretKey;
+
+use glass_core::claim::sigil::PublisherKey;
+use glass_core::ledger::ValidatorKey;
+use glass_core::resource::value::Value;
+use glass_core::vrpc::{FullVrpc, VrpcConfig};
+use glass_node::da::memory::MemoryDa;
+use glass_node::da::{NullifierDa, NullifierScanner};
+use glass_node::publisher::{Publisher, PublisherConfig, server as publisher_server};
+use glass_wallet::Wallet;
+use tokio::sync::Mutex;
+
+/// A publisher and a vRPC over one in-memory DA, both served on ephemeral
+/// ports. The handles let the test flush and scan between CLI calls.
+struct Nodes {
+    da: MemoryDa,
+    publisher: Arc<Mutex<Publisher<MemoryDa>>>,
+    vrpc: Arc<Mutex<FullVrpc>>,
+    publisher_url: String,
+    courier_url: String,
+    courier_dir: PathBuf,
+    vrpc_url: String,
+    validator: String,
+    scanned: u32,
+}
+
+impl Nodes {
+    async fn spawn() -> Self {
+        let da = MemoryDa::default();
+        let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
+        let validator_hex = hex::encode(validator.public().serialize());
+        let vrpc = Arc::new(Mutex::new(FullVrpc::new(
+            VrpcConfig {
+                window_blocks: 8,
+                retention_blocks: 64,
+            },
+            validator,
+        )));
+        let publisher = Arc::new(Mutex::new(Publisher::new(
+            da.clone(),
+            PublisherConfig {
+                max_bundle_size: 4,
+                window_blocks: 8,
+            },
+            PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
+        )));
+        let vrpc_url = serve(vrpc_server::router(
+            vrpc.clone(),
+            glass_node::publications::PublicationIndex::default(),
+        ))
+        .await;
+        let publisher_url = serve(publisher_server::router(publisher.clone())).await;
+        let courier_dir = scratch("courier-store");
+        let store = Arc::new(
+            glass_node::courier::CourierStore::open(
+                courier_dir.clone(),
+                glass_node::courier::CourierLimits::default(),
+            )
+            .unwrap(),
+        );
+        let courier_url = serve(glass_node::courier::router(store)).await;
+        Self {
+            courier_url,
+            courier_dir,
+            da,
+            publisher,
+            vrpc,
+            publisher_url,
+            vrpc_url,
+            validator: validator_hex,
+            scanned: 0,
+        }
+    }
+
+    /// Flush what the publisher holds to the DA and scan the resulting block
+    /// into both nodes.
+    async fn flush_and_scan(&mut self) {
+        self.publisher.lock().await.flush().await.unwrap();
+        let mut scanner = self.da.scanner(self.scanned);
+        let block = scanner.next_block().await.unwrap();
+        self.publisher
+            .lock()
+            .await
+            .commit_block(block.height, [0u8; 32], block.payloads.clone())
+            .unwrap();
+        self.vrpc
+            .lock()
+            .await
+            .commit_block(block.height, [0u8; 32], block.payloads)
+            .unwrap();
+        self.scanned = block.height + 1;
+    }
+
+    /// The service flags every online command takes. The nodes run a
+    /// window of 8, not the protocol default, so the wallet is told.
+    fn flags(&self) -> Vec<String> {
+        vec![
+            "--courier".into(),
+            self.courier_url.clone(),
+            "--publisher".into(),
+            self.publisher_url.clone(),
+            "--vrpc".into(),
+            self.vrpc_url.clone(),
+            "--validator".into(),
+            self.validator.clone(),
+            "--window".into(),
+            "8".into(),
+        ]
+    }
+}
+
+async fn serve(router: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    format!("http://{addr}")
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("glass-cli-courier-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Run `glass wallet --keyfile <keyfile> <flags…> <args…>`.
+async fn glass(
+    dir: &Path,
+    keyfile: &Path,
+    flags: &[String],
+    args: &[&str],
+) -> (bool, String, String) {
+    let dir = dir.to_path_buf();
+    let keyfile = keyfile.to_path_buf();
+    let mut all: Vec<String> = flags.to_vec();
+    all.extend(args.iter().map(|s| s.to_string()));
+    tokio::task::spawn_blocking(move || {
+        let output = Command::new(env!("CARGO_BIN_EXE_glass"))
+            .current_dir(&dir)
+            .arg("wallet")
+            .arg("--keyfile")
+            .arg(&keyfile)
+            .args(&all)
+            .output()
+            .expect("the glass binary runs");
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        )
+    })
+    .await
+    .unwrap()
+}
+
+fn load(path: &Path) -> Wallet {
+    Wallet::from_keyfile(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// The coin code a `send` printed: the one all-hex line of its output.
+fn code_from(send_output: &str) -> String {
+    send_output
+        .lines()
+        .map(str::trim)
+        .rfind(|l| l.len() > 64 && l.chars().all(|c| c.is_ascii_hexdigit()))
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn courier_delivery_and_receive_through_the_binary() {
+    let mut nodes = Nodes::spawn().await;
+    let dir = scratch("flow");
+    let (alice_key, bob_key, carol_key) = (
+        dir.join("alice.bin"),
+        dir.join("bob.bin"),
+        dir.join("carol.bin"),
+    );
+    let mut rng: rand::rngs::StdRng = rand::make_rng();
+    let (mut alice, bob, carol) = (
+        Wallet::generate(&mut rng),
+        Wallet::generate(&mut rng),
+        Wallet::generate(&mut rng),
+    );
+    alice.mint(Value(10)).unwrap();
+    for (path, wallet) in [(&alice_key, &alice), (&bob_key, &bob), (&carol_key, &carol)] {
+        std::fs::write(path, wallet.to_keyfile()).unwrap();
+    }
+    let flags = nodes.flags();
+    let to = hex::encode(bob.address().to_bytes());
+    let (ok, out, err) = glass(
+        &dir,
+        &alice_key,
+        &flags,
+        &["send", "--to", &to, "--amount", "3"],
+    )
+    .await;
+    assert!(ok, "{err}");
+    let code = code_from(&out);
+    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["finalise"]).await;
+    assert!(ok, "{err}");
+    nodes.flush_and_scan().await;
+    let (ok, out, err) = glass(&dir, &alice_key, &flags, &["ratchet"]).await;
+    assert!(ok, "{err}");
+    assert!(out.contains("delivered 1 coin proof"), "{out}");
+    assert_eq!(
+        load(&alice_key).history()[0].status,
+        glass_wallet::Status::Delivered
+    );
+    let (ok, out, err) = glass(&dir, &bob_key, &flags, &["receive"]).await;
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("received 3 from the courier; balance is now 3"),
+        "{out}"
+    );
+    let (ok, out, err) = glass(&dir, &bob_key, &flags, &["receive"]).await;
+    assert!(ok, "{err}");
+    assert!(out.contains("nothing new at the courier"), "{out}");
+    let (ok, _, err) = glass(
+        &dir,
+        &alice_key,
+        &flags,
+        &["coin-proof", &code, "--deliver"],
+    )
+    .await;
+    assert!(ok, "{err}");
+    assert!(err.contains("already holds"), "{err}");
+    for key in [&bob_key, &carol_key] {
+        let (ok, out, err) = glass(&dir, key, &flags, &["receive"]).await;
+        assert!(ok, "{err}");
+        assert!(out.contains("nothing new at the courier"), "{out}");
+    }
+    let (ok, _, err) = glass(&dir, &bob_key, &[], &["receive"]).await;
+    assert!(!ok);
+    assert!(err.contains("no courier configured"), "{err}");
+    assert_eq!(load(&bob_key).balance(), Value(3));
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(nodes.courier_dir).unwrap();
+}
