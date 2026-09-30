@@ -11,7 +11,6 @@
 //! [`Validator`](crate::state::ledger::Validator), and the genesis/transition
 //! stubs — lives in [`crate::state`], the seam for the future PCD circuits.
 
-use secp256k1::SecretKey;
 use serde::{Deserialize, Serialize};
 
 use crate::claim::coin::{Coin, CoinAccumulatorRoot, CoinId, coin_identifier};
@@ -63,9 +62,7 @@ impl std::error::Error for BalanceError {}
 /// It holds **no private key**. Two ephemeral keys pass through it as public
 /// halves — [`Self::pubkey`] (exposed by this state's own spend) and
 /// [`Self::nullifier_pubkey`] (the one after) — while the secrets stay with
-/// whoever can derive them: the wallet, from its seed and rotation index. The
-/// single secret here is [`Self::nullifier_nonce`], which a relation has to
-/// open and nothing can recompute.
+/// whoever can derive them: the wallet, from its seed and rotation index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountState {
     /// The account's **identity**: its ID hashed
@@ -78,20 +75,6 @@ pub struct AccountState {
     /// *equality against this account* rather than "any opening the caller can
     /// produce"; see [`Self::receive`].
     pub identity: Digest,
-    /// Whether this account has published its first sigil.
-    ///
-    /// An account's ID-derived fields — [`Self::identity`] and its genesis
-    /// [`Self::pubkey`] — are constrained by exactly one relation, the
-    /// initialising transition. Every other transition an account can make
-    /// before then (advancing its ledger state, receiving a coin, sending
-    /// one) leaves them unchecked, so the flag records that the check
-    /// happened rather than which relation ran last. A ratchet requires it,
-    /// which is what keeps an account whose fields never derived from its own
-    /// ID from ever spending.
-    ///
-    /// It is part of the commitment, so a sigil attests it like any other
-    /// field.
-    pub initialised: bool,
     /// Account balance in the current account state.
     pub balance: Value,
     /// The ephemeral public key this state's own spend exposes — the
@@ -111,34 +94,10 @@ pub struct AccountState {
     /// already contained it, so the exclusion range proving it unspent starts
     /// somewhere both sides can pin.
     ///
-    /// Only the public half is here. The matching secret is not a field of any
-    /// state: Initialise recomputes the genesis one in-circuit as `H(id)` from
-    /// the committed `id`, and no other relation uses a private key at all.
-    /// The wallet re-derives the whole schedule from its seed and rotation
-    /// index (`IDSeed::ephemeral_privkey`).
+    /// Only the public half is here: no relation uses a private key. The
+    /// wallet re-derives the whole schedule from its seed and rotation index
+    /// (`IDSeed::ephemeral_privkey`).
     pub nullifier_pubkey: PublicKey,
-    /// The nonce `k` the Schnorr signature exposing [`Self::pubkey`] signs
-    /// with. The one secret a state holds, and it has to be: `k + e·x = s`
-    /// binds only against a *committed* `k`, and unlike the private key `x`
-    /// there is nothing a circuit could recompute it from. The matching
-    /// nonce commitment `R = [k]G` needs no separate storage: it is already
-    /// bound into the Schnorr challenge `e = h(P, R, cm(Σ))`, which the
-    /// sigil's [`Signature`](crate::claim::sigil::Signature) carries
-    /// alongside the raw `(R, s)` signature.
-    ///
-    /// Present from the moment a **genesis** state exists ([`Self::genesis`]
-    /// draws it), since the account can receive coins before it ever spends —
-    /// a well-formed genesis witness has it in hand regardless. Genesis is
-    /// the single transition whose proof constrains a nonce: Initialise ties
-    /// the derived scalar `H(id)` to the point published on-chain as
-    /// `k + e·x = s`, which binds only if `k` was committed *before* signing
-    /// — it is drawn once, at wallet generation, and
-    /// the wallet's `finalise` signs with the value
-    /// committed here, exactly once: a retry resends the sigil it signed.
-    /// Ratchet has no such check — later keys move forward as points — so
-    /// every later signature picks its own nonce and this is `None`,
-    /// committing 32 zero bytes.
-    pub nullifier_nonce: Option<SecretKey>,
     /// The latest ledger root this account knows of. Moves only forward, and
     /// only against a proof that the new root contains it — the spec's
     /// *"constrain `σ.ledgerState` to be in the history of `ℓ`"*, checked by
@@ -194,20 +153,12 @@ impl AccountState {
     /// `ledger_state` both set to `ledger_state` — there is no previous
     /// finalisation to distinguish them yet.
     ///
-    /// `pubkey` is the key this state's own spend exposes — the public half of
-    /// the spec's `H(id)` — and `upcoming` the key that succeeds it. Both come
+    /// `pubkey` is the key this state's own spend exposes — the genesis key
+    /// `identity` binds — and `upcoming` the key that succeeds it. Both come
     /// from the account's key schedule
     /// ([`IDSeed::ephemeral_privkey`](crate::resource::id::IDSeed::ephemeral_privkey)),
     /// which the wallet re-derives at will; only the public halves are state.
-    ///
-    /// `nonce` is the `k` this state commits to
-    /// ([`AccountState::nullifier_nonce`]), drawn by the caller that will also
-    /// keep it: the genesis relation requires one present from the moment the
-    /// state exists — it can receive coins before it ever spends — so it
-    /// cannot be left `None` here the way every later state's is, and the
-    /// value must be the one the first sigil actually signs with.
     pub fn genesis(
-        nonce: SecretKey,
         identity: Digest,
         pubkey: PublicKey,
         upcoming: PublicKey,
@@ -215,11 +166,9 @@ impl AccountState {
     ) -> Self {
         Self {
             identity,
-            initialised: false,
             balance: Value::default(),
             pubkey,
             nullifier_pubkey: upcoming,
-            nullifier_nonce: Some(nonce),
             ledger_state,
             anchor: ledger_state,
             received: CoinAccumulatorRoot::empty(),
@@ -245,9 +194,8 @@ impl AccountState {
     }
 
     /// Commitment to this account state, hidden by `blind`: a Keccak hash
-    /// binding every committed field — the **identity**, the initialised
-    /// flag, the current (post-transition) public key, the balance, the
-    /// nonce, the two ledger roots, the roots of the two coin accumulators
+    /// binding every committed field — the **identity**, the current
+    /// (post-transition) public key, the balance, the two ledger roots, the roots of the two coin accumulators
     /// ([`Self::received_root`], [`Self::sent_root`]) and the finalised
     /// index. This is the value a
     /// [`Sigil`](crate::claim::sigil::Sigil) signs, and the value a
@@ -262,11 +210,9 @@ impl AccountState {
     pub fn commit(&self, blind: u128) -> AccountStateCommitment {
         let mut preimage = Vec::with_capacity(
             32 // identity
-            + 1 // initialised
             + 8 // balance
             + 32 // pubkey
             + 32 // nullifier_pubkey
-            + 32 // nullifier_nonce := k
             + 32 // ledger_state
             + 32 // anchor
             + 2 * 32 // coin accumulator roots
@@ -274,14 +220,9 @@ impl AccountState {
             + 16, // blind
         );
         preimage.extend_from_slice(&self.identity);
-        preimage.push(u8::from(self.initialised));
         preimage.extend_from_slice(&self.balance.0.to_le_bytes());
         preimage.extend_from_slice(&self.pubkey.to_bytes());
         preimage.extend_from_slice(&self.nullifier_pubkey.to_bytes());
-        match &self.nullifier_nonce {
-            Some(k) => preimage.extend_from_slice(k.as_ref()),
-            None => preimage.extend_from_slice(&[0u8; 32]),
-        }
         preimage.extend_from_slice(&self.ledger_state.digest());
         preimage.extend_from_slice(&self.anchor.digest());
         preimage.extend_from_slice(&self.received_root().digest());
@@ -448,7 +389,6 @@ mod tests {
             .0,
         );
         AccountState::genesis(
-            SecretKey::from_slice(&[9u8; 32]).unwrap(),
             IDSeed([1u8; 32]).identity(&ZERO_DIGEST),
             key,
             key,

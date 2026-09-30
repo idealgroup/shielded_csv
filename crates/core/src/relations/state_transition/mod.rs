@@ -1,6 +1,5 @@
 pub mod genesis;
 pub mod incoming_coin;
-pub mod initialise;
 pub mod outgoing_coin;
 pub mod ratchet;
 pub mod update_ledger_state;
@@ -21,7 +20,6 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RelationProof {
     Genesis(genesis::GenesisProof),
-    Initialise(initialise::InitialiseProof),
     UpdateLedgerState(update_ledger_state::UpdateLedgerStateProof),
     Ratchet(ratchet::RatchetProof),
     IncomingCoin(incoming_coin::IncomingCoinProof),
@@ -32,7 +30,6 @@ impl RelationProof {
     pub fn verify(&self) -> bool {
         match self {
             Self::Genesis(proof) => proof.verify(),
-            Self::Initialise(proof) => proof.verify(),
             Self::UpdateLedgerState(proof) => proof.verify(),
             Self::Ratchet(proof) => proof.verify(),
             Self::IncomingCoin(proof) => proof.verify(),
@@ -59,9 +56,8 @@ impl RelationProof {
 /// Inside the circuit each public input is constrained equal to the field of
 /// the state being attested; [`Account::verify`] is that constraint, made on
 /// the stub. Every relation produces the same proof type, so every one
-/// carries all three: [`genesis::genesis`] sets them,
-/// [`initialise::initialise`] and [`ratchet::ratchet`] move the anchor and
-/// the index, [`outgoing_coin`] moves the root, and the rest pass them
+/// carries all three: [`genesis::genesis`] sets them, [`ratchet::ratchet`]
+/// moves the anchor and the index, [`outgoing_coin`] moves the root, and the rest pass them
 /// through ([`Self::advanced_by`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountValidityProof {
@@ -130,12 +126,11 @@ impl AccountValidityProof {
 ///
 /// `state.anchor` and `proof.anchor` are set together: by
 /// [`genesis::genesis`] to the root the account's ID binds, and by
-/// [`initialise::initialise`] and [`ratchet::ratchet`] to the root the
-/// publication verifies under — the one the ledger had right after the
+/// [`ratchet::ratchet`] to the root the publication verifies under — the one the ledger had right after the
 /// sigil's block, which
 /// [`crate::vrpc::InclusionResponse::verify_against_root`] proves that
 /// root's newest leaf. `proof.finalised_index` likewise tracks
-/// `state.finalised_index`, which only those two relations change, and
+/// `state.finalised_index`, which only a ratchet changes, and
 /// `proof.sent_root` tracks `state.sent_root()`, which only
 /// [`outgoing_coin`] changes. Every other relation passes all of it through
 /// untouched.
@@ -161,8 +156,7 @@ impl Account {
     }
 }
 
-/// The check [`initialise::initialise`] and [`ratchet::ratchet`] both make on
-/// their claimed output state, once the sigil (ξ) finalising `finalised` (Σ)
+/// The check [`ratchet::ratchet`] makes on its claimed output state, once the sigil (ξ) finalising `finalised` (Σ)
 /// has published, with `blind` opening ξ's commitment.
 ///
 /// The evidence about ξ comes first, in the order the two pieces compose:
@@ -172,9 +166,8 @@ impl Account {
 /// `claimed.anchor`, and returns the authenticated end of that range;
 /// [`publication::check_publication`](crate::relations::publication::check_publication)
 /// then proves ξ itself landed under `claimed.anchor`, close enough after
-/// that range for the two to compose. Both live here rather than in the two
-/// callers so neither can run one without the other, or against a different
-/// history.
+/// that range for the two to compose. Both live here so neither can run
+/// without the other, or against a different history.
 ///
 /// The state constraints follow:
 ///
@@ -264,11 +257,6 @@ fn check_advance(
     // The next nullifier key is picked at random: unconstrained, so the claim
     // passes through.
     expected.nullifier_pubkey = claimed.nullifier_pubkey;
-    // Only a genesis state ever carries a committed nonce.
-    expected.nullifier_nonce = None;
-    // Publishing a sigil is what initialises an account, and this is the only
-    // path that publishes one. Already true for a ratchet, which requires it.
-    expected.initialised = true;
     // Both ledger fields end at the root the claim anchors at. That root is
     // a witness like any other: what constrains it is the publication proof
     // verifying under it (`check_publication`, run by the caller) and the

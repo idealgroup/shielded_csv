@@ -9,18 +9,20 @@
 //!
 //! # Account ID, addresses, and keys
 //!
-//! Everything hangs off an [`ID`](glass_core::resource::id::ID) — the spec's
-//! `(randomSeed, ledgerAccumulator)` — fixed once at [`Wallet::generate`] and
+//! Everything hangs off an [`ID`](glass_core::resource::id::ID) — a seed
+//! bound to a ledger accumulator — fixed once at [`Wallet::generate`] and
 //! never moved:
 //!
-//! - the **identity** digest ([`IDSeed::identity`]), which the committed
+//! - the **identity** digest ([`IDSeed::identity`]), which hashes the account
+//!   id `H(accumulator ‖ genesis pubkey ‖ salt)` and which the committed
 //!   [`AccountState::identity`] pins and every address opens to;
 //! - the account's **diversified addresses**, `H(identity ‖ blind_i)` with
 //!   per-index blinds derived from the seed — see [`Wallet::new_address`]. Many
 //!   are valid at once and are mutually unlinkable, so a payer holding one
 //!   cannot link it to payments made to another;
 //! - the **genesis ephemeral key** `H(seed ‖ ledgerAccumulator)`
-//!   ([`IDSeed::genesis_privkey`]), which nullifies the first transition;
+//!   ([`IDSeed::genesis_privkey`]), which nullifies the first transition and
+//!   which the account id binds;
 //! - the **key schedule** ([`IDSeed::ephemeral_privkey`]), which supplies the
 //!   three consecutive keys an account state carries.
 //!
@@ -39,47 +41,22 @@
 //! Keys after genesis keep the demo's BIP32 rotation (child `index + 1`);
 //! sending bumps the index. Addresses never change with it. The whole
 //! [`AccountState`] is persisted as a bincode keyfile, but nothing secret in it
-//! is *only* there: keys, nonces and address blinds all re-derive from the seed
-//! plus the two counters, with the single exception of the genesis signing
-//! nonce discussed below, so a seed-plus-counter recovery restores them.
+//! is *only* there: keys, the salt and address blinds all re-derive from the
+//! seed plus the two counters, so a seed-plus-counter recovery restores them.
 //!
-//! # Which nonce signs
+//! # One sigil per key
 //!
-//! Only the **genesis** transition signs with the nonce its state committed
-//! to. That is the one whose proof has to tie the *derived scalar* `H(id)` to
-//! the point published on-chain, and it does so as `k + e·x = s` — cheap,
-//! because it keeps curve arithmetic out of the circuit, and sound only
-//! because `k` was fixed before `e = h(P, R, cm(σ))` could be known. Every
-//! later transition carries its key forward as a point (`pubkey` = the
-//! previous state's `nullifier`), needs no scalar-to-point tie, and constrains
-//! no nonce, so [`Wallet::finalise`] signs those with BIP340's own message-derived
-//! nonce, which cannot repeat across two different states.
-//!
-//! That leaves one nonce that must not be reused, and it is drawn **once, at
-//! [`Wallet::generate`]**: the genesis state carries it from birth, which is
-//! what the relations require — an account can receive coins before it ever
-//! spends, so the state cannot wait until signing time to commit one.
-//! [`Wallet::finalise`] signs with whatever nonce the state it finalises commits
-//! to. It is kept on the wallet as `genesis_nonce`, the sole piece of key
-//! material the seed cannot reproduce, and the witness the Initialise proof
-//! opens.
-//!
-//! Because that `k` is fixed for the life of the genesis state, two
-//! *different* first payments signed under it would share a nonce across two
-//! messages and leak the key. The wallet therefore never signs a second
-//! message under it: [`Wallet::finalise`] stores the sigil it signed, every
+//! Two publications under one key would leave the account unable to prove
+//! exclusion at its next spend, and consensus cannot stop them once they land
+//! more than `B` blocks apart. The wallet therefore keeps at most one sigil
+//! under a key alive: [`Wallet::finalise`] stores the sigil it signed, every
 //! transition is refused until that sigil is ratcheted on, and a retry after
 //! a failed submission resends the stored sigil
 //! ([`Wallet::pending_transaction`]) rather than signing again. The one way
 //! out of a pending sigil is proving it dead — its anchor older than the
 //! protocol's `A` roots, so no block will ever accept it, and its nullifier
-//! unpublished since — after which
-//! [`Wallet::abandon_dead_finalisation`] drops it and, at genesis, draws a
-//! fresh `k`: the dead sigil's commitment was accepted nowhere, so the state
-//! is free to commit another.
-//!
-//! Every state after the genesis one commits **no** nonce at all
-//! ([`AccountState::nullifier_nonce`] is `None`), since none is constrained.
+//! unpublished since — after which [`Wallet::abandon_dead_finalisation`]
+//! drops it.
 //!
 //! # Lifetime-uniqueness anchor
 //!
@@ -120,7 +97,7 @@
 
 use bip39::Mnemonic;
 use rand::{RngExt, rngs::StdRng};
-use secp256k1::{SecretKey, XOnlyPublicKey};
+use secp256k1::XOnlyPublicKey;
 use serde::{Deserialize, Serialize};
 
 use glass_core::account::{AccountState, BalanceError};
@@ -134,7 +111,6 @@ use glass_core::resource::value::Value;
 use glass_core::state::account::account_state::{
     received_coin_absence, received_coins_smt, sent_coin_opening, sent_coins_mmr,
 };
-use glass_core::state::account::schnorr_sig::random_nonce;
 use glass_core::transaction::{Transaction, TxProof};
 use glass_core::vrpc::{InclusionResponse, RangeNonInclusionResponse};
 
@@ -164,17 +140,12 @@ pub struct Wallet {
     /// How many diversified addresses have been issued; blind indices
     /// `0..addresses_issued` are this account's.
     addresses_issued: u32,
-    /// The nonce the genesis transition signs with, drawn at generation and
-    /// kept: it is the only key material the seed cannot reproduce, and the
-    /// witness the Initialise proof opens. [`Self::rotate_keys`] puts it back
-    /// into the state at index 0, so a reload rebuilds the same commitment.
-    genesis_nonce: Option<SecretKey>,
     /// The sigil [`Self::finalise`] signed over `state`, until
     /// [`Self::ratchet`] takes its publication up. Every transition on the
     /// account is refused meanwhile ([`WalletError::PublicationPending`]),
     /// so `state` stays the Σ it commits to. It is kept so a failed
-    /// submission is retried with exactly the message already signed, never
-    /// a second one under the same nonce, and so the ratchet can match the
+    /// submission is retried with exactly the sigil already signed, never a
+    /// second one under the same key, and so the ratchet can match the
     /// publication against it.
     pending: Option<Sigil>,
     /// The BIP39 entropy the seed was derived from, for backup; `None` for a
@@ -200,8 +171,8 @@ const KEYFILE_FORMAT: u32 = 5;
 /// [`Wallet::build`], so there is one list of fields rather than two.
 ///
 /// The state is stored whole rather than as the handful of fields a reload
-/// cannot re-derive. Every secret in it — the nullifying key, the signing
-/// nonce — still derives from `(seed, id_accumulator, index)`
+/// cannot re-derive. Every secret in it — the nullifying keys — still
+/// derives from `(seed, id_accumulator, index)`
 /// ([`Wallet::rotate_keys`]), so what is *recoverable* from a seed is
 /// unchanged; carrying the struct just keeps one field list instead of two as
 /// the state grows its finalisation half.
@@ -225,9 +196,6 @@ struct Persisted {
     /// worth persisting — the blinds themselves re-derive from the seed, so a
     /// seed-plus-counter recovery restores every address.
     addresses_issued: u32,
-    /// The nonce the genesis transition signed with — the one value here that
-    /// no derivation reproduces.
-    genesis_nonce: Option<SecretKey>,
     /// The finalisation awaiting its ratchet (see [`Wallet`]).
     pending: Option<Sigil>,
     entropy: Option<[u8; 16]>,
@@ -301,16 +269,12 @@ impl Wallet {
         let mnemonic = Mnemonic::from_entropy(&entropy).expect("16 bytes of entropy");
         let mut seed = [0u8; 32];
         seed.copy_from_slice(&mnemonic.to_seed("")[..32]);
-        // Drawn once, here: the genesis state carries the nonce its first
-        // sigil will sign with from the moment the account exists.
-        let genesis_nonce = random_nonce(rng);
         Self::build(Persisted {
             format: KEYFILE_FORMAT,
             seed,
             index: 0,
             state_blind: rng.random(),
             state: AccountState::genesis(
-                genesis_nonce,
                 IDSeed(seed).identity(&id_accumulator),
                 IDSeed(seed)
                     .ephemeral_privkey(&id_accumulator, 0)
@@ -323,7 +287,6 @@ impl Wallet {
             ratcheted: Vec::new(),
             id_accumulator,
             addresses_issued: 1,
-            genesis_nonce: Some(genesis_nonce),
             pending: None,
             entropy: Some(entropy),
             history: Vec::new(),
@@ -343,8 +306,8 @@ impl Wallet {
         if p.index as usize != p.ratcheted.len() {
             return Err(WalletError::BadKeyfile);
         }
-        // Until the first ratchet moves it, the anchor is the root the ID
-        // binds — what `initialise` will hold the account to.
+        // Until the first ratchet moves it, the anchor is the root the
+        // identity binds — what the genesis relation holds the account to.
         if p.ratcheted.is_empty() && p.state.anchor.digest() != p.id_accumulator {
             return Err(WalletError::BadKeyfile);
         }
@@ -366,7 +329,6 @@ impl Wallet {
             id_accumulator: p.id_accumulator,
             ratcheted: p.ratcheted,
             addresses_issued: p.addresses_issued.max(1),
-            genesis_nonce: p.genesis_nonce,
             pending: p.pending,
             entropy: p.entropy,
             history: p.history,
@@ -394,8 +356,7 @@ impl Wallet {
     }
 
     /// Point the state's key material at the current rotation index: the two
-    /// consecutive keys the account keeps in flight, and the `(k, R)` that
-    /// signs with the first one.
+    /// consecutive keys the account keeps in flight.
     ///
     /// ```text
     /// pubkey           = key(index)       exposed by the next spend
@@ -408,9 +369,7 @@ impl Wallet {
     /// [`Self::last_nullifier`] for how it is recovered. All of it is
     /// derived, never drawn — the account reconstructs whole from
     /// `(seed, id_accumulator, index)`, where the spec draws a fresh key per
-    /// finalisation. The signing nonce is not part of the schedule: only the
-    /// genesis transition commits one, drawn when it signs (see
-    /// [`Self::send`]).
+    /// finalisation.
     ///
     /// Called from exactly two places: [`Self::build`], which re-derives what
     /// the index already implies, and [`Self::send`], which bumps it first.
@@ -420,14 +379,6 @@ impl Wallet {
         self.state.nullifier_pubkey = seed
             .ephemeral_privkey(&self.id_accumulator, self.index + 1)
             .derive_pubkey();
-        // A ratcheted state constrains no nonce, so it commits none. Only the
-        // genesis state carries one, drawn at generation and kept in
-        // `genesis_nonce`, so re-deriving the schedule restores it too.
-        self.state.nullifier_nonce = if self.index == 0 {
-            self.genesis_nonce
-        } else {
-            None
-        };
     }
 
     /// The account's identity digest — what all of its addresses open to, and
@@ -732,12 +683,6 @@ impl Wallet {
     /// own anchor — the sigil did not land — and that at least the
     /// protocol's `A` blocks have since, so no block will ever accept it:
     /// the same rule ingest applies, read off the range's two ends.
-    ///
-    /// At genesis the nonce is redrawn: the dead sigil's signature under it
-    /// is public, so the state must commit a different one before it is
-    /// signed again, and it may, since the dead sigil's commitment was
-    /// accepted nowhere. Every later state signs with a message-derived
-    /// nonce and needs nothing.
     pub fn abandon_dead_finalisation(
         &mut self,
         validator: &XOnlyPublicKey,
@@ -763,11 +708,6 @@ impl Wallet {
             return Err(WalletError::FinalisationLive);
         }
         self.pending = None;
-        if self.index == 0 {
-            let nonce = random_nonce(&mut rand::make_rng());
-            self.genesis_nonce = Some(nonce);
-            self.state.nullifier_nonce = Some(nonce);
-        }
         // The dead sigil finalised nothing: its payments await the next one,
         // which the same key signs.
         self.set_status(&sigil.nullifier(), Status::Pending);
@@ -827,42 +767,19 @@ impl Wallet {
         if self.ratchet_pending() {
             return Err(WalletError::PublicationPending);
         }
-        // Whatever nonce this state commits to is what signs it: `Some` for
-        // the genesis transition, drawn at generation, and `None` for every
-        // later one, which constrains no nonce and signs with BIP340's own.
-        let committed_nonce = self.state.nullifier_nonce;
         // The sigil signs Σ — the state being finalised, coins already in
         // `sentCoins` — with Σ's own key (`ξ = (Σ.pubkey, cm(Σ), sig,
-        // anchor)`); that commitment is what `k + e·x = s` hashes into its
-        // challenge and what
+        // anchor)`); that commitment is what
         // [`check_advance`](glass_core::relations::state_transition) opens.
-        let commitment = self.commitment();
-        let anchor = self.state.ledger_state.digest();
-        let sigil = match committed_nonce {
-            // First transition: the proof ties the *derived* genesis scalar
-            // `H(id)` to the point published on-chain, and does it as
-            // `k + e·x = s` to keep curve arithmetic out of the circuit. That
-            // binds only because `k` was fixed before `e` could be known —
-            // at generation, and committed by the state being signed.
-            Some(k) => {
-                self.ephemeral_privkey()
-                    .sign_account_state_with_nonce(&commitment, anchor, &k)
-            }
-            // Every later transition carries its key forward as a *point*
-            // (`pubkey = prev nullifier`), so it needs no scalar-to-point tie
-            // and constrains no nonce. BIP340's own nonce derives from the
-            // message, which cannot repeat across two different states — the
-            // reuse hazard a committed nonce carries simply does not arise.
-            None => self
-                .ephemeral_privkey()
-                .sign_account_state(&commitment, anchor),
-        };
+        let sigil = self
+            .ephemeral_privkey()
+            .sign_account_state(&self.commitment(), self.state.ledger_state.digest());
         self.pending = Some(sigil);
         Ok(Transaction::new(sigil, TxProof))
     }
 
     /// Ratchet on the publication of the pending finalisation: the spec's
-    /// *Ratchet* (the *Initialise*, for a first publication). The account is
+    /// *Ratchet*. The account is
     /// finalised in `publication`'s own ledger state, so
     /// [`AccountState::anchor`] and [`AccountState::ledger_state`] both move
     /// there, every pending sent coin takes that root as its time, and the
@@ -927,7 +844,6 @@ impl Wallet {
         self.ratcheted.push(nullifier);
         self.index += 1;
         self.rotate_keys();
-        self.state.initialised = true;
         self.state.anchor = published_at;
         self.state.ledger_state = published_at;
         // Every coin sent so far is finalised by this publication: `send` is
@@ -996,24 +912,14 @@ impl Wallet {
     /// The opening is made against the current sent root, from the list the
     /// wallet holds, so a proof issued now is good under the root the
     /// validity proof carries now.
-    ///
-    /// The relation named is the one that last finalised this account: its
-    /// initialising publication if it has been finalised once, a ratchet
-    /// after that.
     pub fn coin_proof(&self, code: &CoinCode) -> Result<CoinProof, WalletError> {
         use glass_core::relations::state_transition::{
-            AccountValidityProof, RelationProof, initialise::InitialiseProof, ratchet::RatchetProof,
+            AccountValidityProof, RelationProof, ratchet::RatchetProof,
         };
         let index = self
             .finalised_coin_index(code)
             .ok_or(WalletError::NotFinalised)?;
         let opening = sent_coin_opening(&self.sent_coins, index).expect("the coin is in the list");
-        // The first sigil to finalise the account is its initialising
-        // publication; every later one is a ratchet.
-        let relation = match self.ratcheted.len() {
-            1 => RelationProof::Initialise(InitialiseProof),
-            _ => RelationProof::Ratchet(RatchetProof),
-        };
         Ok(CoinProof {
             // The coin as this account recorded it, not as the code restates
             // it: the proof carries the sender's own terms.
@@ -1021,7 +927,7 @@ impl Wallet {
             index: index as u64,
             opening,
             account: AccountValidityProof {
-                relation,
+                relation: RelationProof::Ratchet(RatchetProof),
                 anchor: self.state.anchor,
                 sent_root: self.state.sent_root(),
                 finalised_index: self.state.finalised_index,
@@ -1086,7 +992,6 @@ impl Wallet {
             ratcheted: self.ratcheted.clone(),
             id_accumulator: self.id_accumulator,
             addresses_issued: self.addresses_issued,
-            genesis_nonce: self.genesis_nonce,
             pending: self.pending,
             entropy: self.entropy,
             history: self.history.clone(),
@@ -1341,14 +1246,12 @@ mod tests {
     /// the state's identity and key material, so this passes the genesis state
     /// through the same construction [`Wallet::generate_at`] uses.
     fn build_at(seed: [u8; 32], state_blind: u128, accumulator: Digest) -> Wallet {
-        let nonce = random_nonce(&mut rand::make_rng());
         Wallet::build(Persisted {
             format: KEYFILE_FORMAT,
             seed,
             index: 0,
             state_blind,
             state: AccountState::genesis(
-                nonce,
                 IDSeed(seed).identity(&accumulator),
                 IDSeed(seed)
                     .ephemeral_privkey(&accumulator, 0)
@@ -1361,7 +1264,6 @@ mod tests {
             id_accumulator: accumulator,
             ratcheted: Vec::new(),
             addresses_issued: 1,
-            genesis_nonce: Some(nonce),
             pending: None,
             entropy: None,
             history: Vec::new(),
@@ -1480,8 +1382,7 @@ mod tests {
 
     /// A finalisation keeps the sigil it signed: a retry resends exactly that
     /// message, nothing else can be signed meanwhile, and the stored sigil
-    /// survives the keyfile — so no two messages are ever signed under the
-    /// genesis nonce.
+    /// survives the keyfile — so no two sigils are ever alive under one key.
     #[test]
     fn a_pending_finalisation_is_resent_unchanged() {
         let mut w = wallet(21);
@@ -1502,10 +1403,10 @@ mod tests {
     /// A pending sigil is abandoned only once it is provably dead: its
     /// nullifier unpublished since its anchor, and the anchor `A` or more
     /// blocks behind the signed tip, so no block will take it. Until then it
-    /// is live and must be resent; once abandoned, the genesis nonce is
-    /// redrawn and a fresh sigil commits a different state.
+    /// is live and must be resent; once abandoned, a fresh sigil commits a
+    /// different state.
     #[test]
-    fn a_dead_finalisation_is_abandoned_with_a_fresh_nonce() {
+    fn a_dead_finalisation_is_abandoned() {
         use glass_core::parameters::A;
         use glass_core::testing::{bundle, sigil};
 
@@ -1520,7 +1421,6 @@ mod tests {
         let (_, tx) = pay(&mut w, wallet(2).address(), Value(1));
         let nullifier = tx.sigil.nullifier();
         assert_eq!(tx.sigil.anchor, root1.digest());
-        let nonce_before = w.state.nullifier_nonce;
 
         // One block on: unpublished, but still fresh — live.
         let mut anchor = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
@@ -1556,10 +1456,8 @@ mod tests {
         );
         w.abandon_dead_finalisation(&vpub, &range, window).unwrap();
         assert!(!w.ratchet_pending());
-        assert_ne!(w.state.nullifier_nonce, nonce_before);
-        assert_eq!(w.genesis_nonce, w.state.nullifier_nonce);
-        // The coins are still pending, and the fresh sigil commits a
-        // different message under the new nonce.
+        // The coins are still pending, and the fresh sigil, anchored at the
+        // new tip, commits a different message.
         assert_eq!(w.sent_coins().len(), 1);
         let tip = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
         w.try_advance_anchor(
@@ -1588,7 +1486,7 @@ mod tests {
 
     /// A wallet driven through every relation in the chain, in the order a
     /// real account meets them: genesis, an incoming coin, an outgoing coin,
-    /// the initialising publication, a ledger-state advance, a second
+    /// the ratchet on the first publication, a ledger-state advance, a second
     /// outgoing coin, and the ratchet that finalises it.
     ///
     /// Each step feeds the relation the wallet's *own* state, sigil and coins,
@@ -1608,10 +1506,10 @@ mod tests {
     fn a_wallet_satisfies_the_whole_relation_chain() {
         use glass_core::relations::state_transition::{
             genesis::genesis, incoming_coin::update_incoming_coin_accumulator,
-            initialise::initialise, outgoing_coin::update_outgoing_coin_accumulator,
-            ratchet::ratchet, update_ledger_state::update_ledger_state,
+            outgoing_coin::update_outgoing_coin_accumulator, ratchet::ratchet,
+            update_ledger_state::update_ledger_state,
         };
-        use glass_core::resource::id::{ID, IDSeed};
+        use glass_core::resource::id::IDSeed;
 
         let mut vrpc = glass_core::testing::range_vrpc();
         let filler = |n: u128| glass_core::testing::bundle(&[glass_core::testing::sigil(n)]);
@@ -1622,10 +1520,7 @@ mod tests {
         let root1 = root_now(&vrpc);
 
         let mut w = wallet(11);
-        let id = ID {
-            randomness: IDSeed(w.seed),
-            ledger_accumulator: w.id_accumulator,
-        };
+        let salt = IDSeed(w.seed).salt(&w.id_accumulator);
         let blind = w.state_blind;
         let genesis_state = w.state.clone();
 
@@ -1721,11 +1616,11 @@ mod tests {
                 sent_more.anchored(first_publication_root)
             ]
         );
-        let initialised_state = w.state.clone();
+        let first_ratcheted_state = w.state.clone();
 
-        // --- relations 0, 4, 5, 1 --------------------------------------
+        // --- relations 0, 4, 5, 3 --------------------------------------
         let absence = received_coin_absence(&[], &incoming.identifier).expect("not yet received");
-        let account = genesis(id, genesis_state);
+        let account = genesis(salt, genesis_state);
         let account = update_incoming_coin_accumulator(
             account,
             received_state,
@@ -1736,10 +1631,9 @@ mod tests {
         );
         let account = update_outgoing_coin_accumulator(account, sent_state, sent);
         let account = update_outgoing_coin_accumulator(account, sent_more_state, sent_more);
-        let account = initialise(
-            id,
+        let account = ratchet(
             account,
-            initialised_state.clone(),
+            first_ratcheted_state.clone(),
             blind,
             first_sigil,
             ExclusionEvidence {
@@ -1811,7 +1705,6 @@ mod tests {
         );
 
         assert_eq!(account.state, w.state);
-        assert!(account.state.initialised);
         // 10 received, 4 + 1 + 3 sent.
         assert_eq!(account.state.balance, Value(2));
     }
@@ -1831,17 +1724,11 @@ mod tests {
     #[test]
     fn a_finalised_wallet_state_satisfies_the_ratchet_relation() {
         use glass_core::relations::state_transition::{
-            Account, AccountValidityProof, RelationProof, initialise::InitialiseProof,
-            ratchet::ratchet,
+            Account, AccountValidityProof, RelationProof, genesis::GenesisProof, ratchet::ratchet,
         };
 
         let mut w = wallet(3);
         w.mint(Value(10)).unwrap();
-        // A wallet's first spend is really an initialise; this one is checked
-        // against `ratchet`, so it stands in for a wallet that has already
-        // published a sigil. The flag is inside the commitment, so it has to
-        // be set before the wallet signs.
-        w.state.initialised = true;
 
         let mut vrpc = glass_core::testing::range_vrpc();
         vrpc.ingest_block(
@@ -1903,7 +1790,7 @@ mod tests {
 
         let prior = Account {
             proof: AccountValidityProof {
-                relation: RelationProof::Initialise(InitialiseProof),
+                relation: RelationProof::Genesis(GenesisProof),
                 anchor: with_coin.anchor,
                 sent_root: with_coin.sent_root(),
                 finalised_index: with_coin.finalised_index,
@@ -1937,7 +1824,7 @@ mod tests {
     /// The sigil commits to Σ — the state it *finalises*, coin already in
     /// `sentCoins` and keys not yet rotated — not to the successor the send
     /// leaves behind. That is what `check_advance` opens against the finalised
-    /// state and what the `k + e·x = s` challenge hashes.
+    /// state.
     #[test]
     fn sigil_commits_to_the_state_being_finalised() {
         let mut w = wallet(1);
@@ -1960,55 +1847,6 @@ mod tests {
         assert_ne!(tx.sigil.msg, w.state.commit(w.state_blind));
         // It is hidden by the wallet's blind — a different opening fails.
         assert_ne!(tx.sigil.msg, finalised.commit(w.state_blind ^ 1));
-    }
-
-    /// The genesis transition signs with the nonce it commits — the one
-    /// signature a proof constrains — and every later one signs with BIP340's
-    /// message-derived nonce, which no committed value has to match.
-    #[test]
-    fn only_the_genesis_transition_signs_with_the_committed_nonce() {
-        let mut w = wallet(1);
-        w.mint(Value(10)).unwrap();
-
-        let (_, first) = pay(&mut w, wallet(2).address(), Value(3));
-        // BIP340 puts R in the first 32 bytes of the signature, and it is the
-        // R of the k the wallet kept as the Initialise witness.
-        let witness = PrivateKey(w.genesis_nonce.expect("genesis nonce kept"));
-        assert_eq!(
-            first.sigil.sig.0.serialize()[..32],
-            witness.derive_pubkey().to_bytes()[..]
-        );
-        assert!(first.sigil.verify(&first.sigil.sig));
-
-        // The ratcheted state commits no nonce at all — nothing constrains
-        // one — and the next signature picks its own.
-        land(&mut w, &mut test_archive(), 1, &first);
-        assert_eq!(w.state.nullifier_nonce, None);
-        let (_, second) = pay(&mut w, wallet(2).address(), Value(3));
-        assert_eq!(w.state.nullifier_nonce, None);
-        assert!(second.sigil.verify(&second.sigil.sig));
-        assert_ne!(
-            second.sigil.sig.0.serialize()[..32],
-            first.sigil.sig.0.serialize()[..32]
-        );
-    }
-
-    /// A retried genesis send draws a *new* nonce, so two attempts by the same
-    /// wallet never sign different messages under one `k` — the reuse that
-    /// would hand over the genesis key.
-    #[test]
-    fn a_retried_genesis_send_signs_under_a_fresh_nonce() {
-        let attempt = |amount: u64| {
-            let mut w = wallet(1);
-            w.mint(Value(10)).unwrap();
-            let (_, tx) = pay(&mut w, wallet(2).address(), Value(amount));
-            tx.sigil
-        };
-        // Same wallet state, a retry with different terms: same key exposed...
-        let (first, retry) = (attempt(3), attempt(4));
-        assert_eq!(first.nullifier(), retry.nullifier());
-        // ...under a different nonce, which is what keeps the key secret.
-        assert_ne!(first.sig.0.serialize()[..32], retry.sig.0.serialize()[..32]);
     }
 
     /// The account keeps two consecutive committed keys, and a send shifts
@@ -2077,7 +1915,6 @@ mod tests {
         let mut finalised = w.state.clone();
         finalised.send(wallet(2).address(), Value(3)).unwrap();
         let (_, tx) = pay(&mut w, wallet(2).address(), Value(3));
-        finalised.nullifier_nonce = w.genesis_nonce;
         assert_eq!(tx.sigil.nullifier(), expected_nullifier);
         // ...and is remembered for a later `ratchet`.
         assert_eq!(w.last_nullifier(), Some(expected_nullifier));
@@ -2582,7 +2419,7 @@ mod tests {
     #[test]
     fn a_coin_proof_carries_the_senders_anchor_and_round_trips() {
         use glass_core::archive::Archive;
-        use glass_core::relations::state_transition::{RelationProof, initialise::InitialiseProof};
+        use glass_core::relations::state_transition::{RelationProof, ratchet::RatchetProof};
         use glass_core::testing::{bundle, sigil, validator_key};
 
         const B: u32 = 2;
@@ -2620,10 +2457,7 @@ mod tests {
         assert!(!proof.coin.is_finalised());
         assert_eq!(proof.account.anchor, alice.state.anchor);
         assert_eq!(proof.account.anchor, publication.signed_root.root);
-        assert_eq!(
-            proof.account.relation,
-            RelationProof::Initialise(InitialiseProof)
-        );
+        assert_eq!(proof.account.relation, RelationProof::Ratchet(RatchetProof));
         assert_eq!(proof.credited(), finalised[0]);
         assert_eq!(proof.ledger_state(), publication.signed_root.root);
 
@@ -2771,57 +2605,6 @@ mod tests {
         assert_eq!(bob.balance(), Value(3));
     }
 
-    /// The relation a coin proof names is the one that last finalised the
-    /// account, counted in finalisations — not in key rotations, which a
-    /// `send` bumps before its sigil has landed.
-    #[test]
-    fn the_coin_proofs_relation_counts_ratchets_not_sends() {
-        use glass_core::archive::Archive;
-        use glass_core::relations::state_transition::{
-            RelationProof, initialise::InitialiseProof, ratchet::RatchetProof,
-        };
-        use glass_core::testing::{bundle, validator_key};
-
-        let mut archive = Archive::new(2, validator_key(5));
-        let (mut alice, bob) = (wallet(1), wallet(2));
-        alice.mint(Value(10)).unwrap();
-
-        let (coin, tx1) = pay(&mut alice, bob.address(), Value(3));
-        archive.ingest_block(1, [bundle(&[tx1.sigil])]);
-        let publication1 = archive.inclusion(tx1.sigil.nullifier()).unwrap();
-        alice
-            .ratchet(
-                &publication1,
-                &archive.validator_pubkey(),
-                &chain(&archive, &alice, &publication1),
-            )
-            .unwrap();
-        let code = CoinCode::new(&coin);
-
-        // A second, still unconfirmed send: the rotation index is 2, but the
-        // account has been finalised exactly once — by its initialise.
-        let (_, tx2) = pay(&mut alice, bob.address(), Value(1));
-        assert_eq!(
-            alice.coin_proof(&code).unwrap().account.relation,
-            RelationProof::Initialise(InitialiseProof)
-        );
-
-        // Once that lands too, the last finalisation is a ratchet.
-        archive.ingest_block(2, [bundle(&[tx2.sigil])]);
-        let publication2 = archive.inclusion(tx2.sigil.nullifier()).unwrap();
-        alice
-            .ratchet(
-                &publication2,
-                &archive.validator_pubkey(),
-                &chain(&archive, &alice, &publication2),
-            )
-            .unwrap();
-        assert_eq!(
-            alice.coin_proof(&code).unwrap().account.relation,
-            RelationProof::Ratchet(RatchetProof)
-        );
-    }
-
     /// A ratchet takes up the pending sigil itself: a publication of another
     /// transition under the same key — a different commitment — is refused,
     /// as the relations' publication check refuses it.
@@ -2901,7 +2684,7 @@ mod tests {
     #[test]
     fn a_sigil_cannot_finalise_the_account_twice() {
         use glass_core::archive::Archive;
-        use glass_core::relations::state_transition::{RelationProof, initialise::InitialiseProof};
+        use glass_core::relations::state_transition::{RelationProof, ratchet::RatchetProof};
         use glass_core::testing::{bundle, sigil, validator_key};
 
         let mut archive = Archive::new(2, validator_key(5));
@@ -2939,7 +2722,7 @@ mod tests {
         let code = CoinCode::new(&coin);
         assert_eq!(
             alice.coin_proof(&code).unwrap().account.relation,
-            RelationProof::Initialise(InitialiseProof)
+            RelationProof::Ratchet(RatchetProof)
         );
     }
 
@@ -3011,7 +2794,6 @@ mod tests {
         let mut archive = test_archive();
         let publication = land(&mut w, &mut archive, 1, &tx);
         assert!(!w.ratchet_pending());
-        assert!(w.state.initialised);
         assert_eq!(w.state.anchor, publication.signed_root.root);
         assert!(w.sent_coins().is_empty());
         assert_eq!(w.state.finalised_index, 0);

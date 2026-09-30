@@ -447,8 +447,8 @@ fn send(keyfile: &Path, to: &str, amount: u64) -> anyhow::Result<()> {
 /// A state is signed once. A sigil still pending from an earlier attempt is
 /// resent unchanged; only if the publisher answers that its anchor has gone
 /// stale — no block will ever accept it — does the wallet prove it dead
-/// against the validator's root, drop it (redrawing the genesis nonce), and
-/// sign afresh, all in this one command.
+/// against the validator's root, drop it, and sign afresh, all in this one
+/// command.
 async fn finalise(
     publisher: &str,
     vrpc: Option<&str>,
@@ -464,8 +464,8 @@ async fn finalise(
         let tx = match wallet.pending_transaction() {
             // An earlier attempt signed this sigil and could not confirm the
             // publisher took it: send exactly that sigil again. Nothing else
-            // can be signed while it is pending, so no second message ever
-            // shares its nonce.
+            // can be signed while it is pending, so no second sigil is ever
+            // alive under its key.
             Some(tx) => {
                 println!("resubmitting the pending finalisation");
                 tx
@@ -953,7 +953,7 @@ async fn fetch_inclusion(
 }
 
 /// Ratchet on the last publication: the wallet-side counterpart of the
-/// ratchet relation (the initialise, for a first publication). The wallet
+/// ratchet relation. The wallet
 /// verifies the publication under the pinned validator — that signature is
 /// the root of trust — and the consistency proof fetched here is what the
 /// relation checks on top of it, that the publication root extends the

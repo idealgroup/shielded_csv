@@ -13,7 +13,6 @@ testing = []
 rand.workspace = true
 bitcoin.workspace = true
 secp256k1.workspace = true
-secp256k1-sys.workspace = true
 hex.workspace = true
 ckb-merkle-mountain-range.workspace = true
 sparse-merkle-tree.workspace = true

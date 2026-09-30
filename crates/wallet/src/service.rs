@@ -728,8 +728,7 @@ impl WalletService {
     /// A state is signed once. A sigil still pending from an earlier attempt
     /// is resent unchanged; only if the publisher answers that its anchor
     /// has gone stale — no block will ever accept it — does the wallet prove
-    /// it dead against the validator's root, drop it (redrawing the genesis
-    /// nonce), and sign afresh, once. A sigil is persisted before it is
+    /// it dead against the validator's root, drop it, and sign afresh, once. A sigil is persisted before it is
     /// submitted, so whatever the publisher answers a retry resends that
     /// same sigil; any other submit failure leaves it pending.
     ///
