@@ -13,8 +13,8 @@
 //! bound to a ledger accumulator — fixed once at [`Wallet::generate`] and
 //! never moved:
 //!
-//! - the **identity** digest ([`IDSeed::identity`]), which hashes the account
-//!   id `H(accumulator ‖ genesis pubkey ‖ salt)` and which the committed
+//! - the **identity** ([`IDSeed::identity`]), the account id
+//!   `H(accumulator ‖ genesis pubkey ‖ salt)`, which the committed
 //!   [`AccountState::identity`] pins and every address opens to;
 //! - the account's **diversified addresses**, `H(identity ‖ blind_i)` with
 //!   per-index blinds derived from the seed — see [`Wallet::new_address`]. Many
@@ -22,7 +22,7 @@
 //!   cannot link it to payments made to another;
 //! - the **genesis ephemeral key** `H(seed ‖ ledgerAccumulator)`
 //!   ([`IDSeed::genesis_privkey`]), which nullifies the first transition and
-//!   which the account id binds;
+//!   which the identity binds;
 //! - the **key schedule** ([`IDSeed::ephemeral_privkey`]), which supplies the
 //!   three consecutive keys an account state carries.
 //!
@@ -1520,7 +1520,7 @@ mod tests {
         let root1 = root_now(&vrpc);
 
         let mut w = wallet(11);
-        let salt = IDSeed(w.seed).salt(&w.id_accumulator);
+        let salt = IDSeed(w.seed).salt();
         let blind = w.state_blind;
         let genesis_state = w.state.clone();
 

@@ -6,10 +6,7 @@
 use crate::{
     account::AccountState,
     hash::Digest,
-    resource::{
-        id::{account_id, identity},
-        value::Value,
-    },
+    resource::{id::identity, value::Value},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -29,8 +26,8 @@ impl GenesisProof {
 ///   lifetime exclusion range, which locates it in history by that root's
 ///   own newest block. No validator signature is verified anywhere in this
 ///   module.
-/// - `σ.identity = H(0x01 ‖ H(0x08 ‖ σ.anchor ‖ σ.pubkey ‖ salt))`
-///   ([`identity`] of [`account_id`]): the identity binds the root the
+/// - `σ.identity = H(0x01 ‖ σ.anchor ‖ σ.pubkey ‖ salt)` ([`identity`]):
+///   the identity binds the root the
 ///   exclusion range starts at and the genesis key. `check_advance` carries
 ///   `identity` forward unchanged and only a ratchet moves `anchor`, so an
 ///   identity fixes one first nullifier and one range start: a coin credited
@@ -50,7 +47,7 @@ pub fn genesis(salt: Digest, state: AccountState) -> super::Account {
     );
     assert_eq!(
         state.identity,
-        identity(&account_id(&state.anchor.digest(), &state.pubkey, &salt)),
+        identity(&state.anchor.digest(), &state.pubkey, &salt),
         "σ.identity does not bind σ.anchor and σ.pubkey"
     );
     assert_eq!(state.balance, Value::default(), "genesis balance != 0");
@@ -83,7 +80,7 @@ mod tests {
 
     fn valid_genesis(seed: IDSeed, ledger_state: StateRoot) -> (Digest, AccountState) {
         let (_, state) = crate::testing::genesis_account_state_at(seed, ledger_state);
-        (seed.salt(&ledger_state.digest()), state)
+        (seed.salt(), state)
     }
 
     #[test]

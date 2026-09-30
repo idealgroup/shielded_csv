@@ -13,10 +13,9 @@ use serde::{Deserialize, Serialize};
 /// The wallet-side root of an account: a seed bound to a ledger accumulator.
 ///
 /// Everything account-side derives from this pair — the genesis key
-/// ([`Self::genesis_privkey`]), the salt, and from those the protocol's
-/// account id ([`account_id`]) and the [`Self::identity`] digest an
-/// [`Address`] commits to. All are fixed when the account is created and
-/// never move.
+/// ([`Self::genesis_privkey`]), the salt, and from those the account's
+/// [`Self::identity`], which an [`Address`] commits to. All are fixed when the
+/// account is created and never move.
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub struct ID {
     pub randomness: IDSeed,
@@ -54,15 +53,15 @@ impl ID {
 }
 
 /// Domain-separation tags for the account-side preimages below. Several of
-/// them hash the same `seed ‖ ledger_accumulator` — the genesis key, the salt
-/// and the key-schedule master — so without distinct tags two different
-/// quantities could collide.
+/// them hash the same `seed ‖ ledger_accumulator` — the genesis key and the
+/// key-schedule master — so without distinct tags two different quantities
+/// could collide.
 ///
 /// **These tags are protocol format.** They are inside the byte string that
 /// [`hash_bytes`] absorbs, which itself carries the hash-level tag separating a
 /// byte-string hash from an accumulator node merge (see [`crate::hash`]).
 pub(crate) mod tag {
-    /// [`identity`] — the hashed account id addresses are built on.
+    /// [`identity`] — the account id addresses are built on.
     pub const IDENTITY: u8 = 0x01;
     /// [`IDSeed::genesis_privkey`] — the genesis nullifying key.
     pub const GENESIS_KEY: u8 = 0x02;
@@ -79,55 +78,33 @@ pub(crate) mod tag {
     /// The message a sigil's signature is over: the account commitment and
     /// the sigil anchor (`claim::sigil`).
     pub const SIGIL_MESSAGE: u8 = 0x07;
-    /// [`account_id`] — the account id binding its root and genesis key.
-    pub const ACCOUNT_ID: u8 = 0x08;
-    /// [`IDSeed::salt`] — the secret that hides the account id.
-    pub const SALT: u8 = 0x09;
+    /// [`IDSeed::salt`] — the secret that hides the identity.
+    pub const SALT: u8 = 0x08;
 }
 
-/// The protocol's **account id**: the ledger accumulator the account is bound
-/// to, its genesis key, and a salt.
+/// The account's **identity** — its account id: the ledger accumulator the
+/// account is bound to, its genesis key, and a salt.
 ///
 /// ```text
-/// id = H(0x08 ‖ ledger_accumulator ‖ genesis_pubkey ‖ salt)
+/// identity = H(0x01 ‖ ledger_accumulator ‖ genesis_pubkey ‖ salt)
 /// ```
 ///
-/// Hashing the genesis key in is what fixes an account's first nullifier:
-/// two genesis states of one identity carry the same key, so at most one of
-/// them is ever finalised, and a coin credited to both is spent at most once.
-/// The genesis relation checks it with hashing alone. The salt keeps the id
+/// Every address of the account opens to it; the blind that makes an address
+/// unlinkable enters at [`Address::derive`]. Hashing the genesis key in is
+/// what fixes an account's first nullifier: two genesis states of one
+/// identity carry the same key, so at most one of them is ever finalised, and
+/// a coin credited to both is spent at most once. The salt keeps the identity
 /// unguessable from the published key and the public roots.
-///
-/// **Layout is protocol format** — the genesis relation recomputes it.
-pub fn account_id(
-    ledger_accumulator: &Digest,
-    genesis_pubkey: &PublicKey,
-    salt: &Digest,
-) -> Digest {
-    let mut preimage = [0u8; 97];
-    preimage[0] = tag::ACCOUNT_ID;
-    preimage[1..33].copy_from_slice(ledger_accumulator);
-    preimage[33..65].copy_from_slice(&genesis_pubkey.to_bytes());
-    preimage[65..].copy_from_slice(salt);
-    hash_bytes(&preimage)
-}
-
-/// The **identity** of the account `account_id` names: the value every one of
-/// its addresses is built on.
-///
-/// ```text
-/// identity = H(0x01 ‖ account_id)
-/// ```
-///
-/// The blind that makes an address unlinkable enters at [`Address::derive`].
 ///
 /// **Layout is protocol format** — the genesis relation recomputes it, and the
 /// transition-4 circuit ("verify recipient: Address belongs to current
 /// account") opens addresses against it.
-pub fn identity(account_id: &Digest) -> Digest {
-    let mut preimage = [0u8; 33];
+pub fn identity(ledger_accumulator: &Digest, genesis_pubkey: &PublicKey, salt: &Digest) -> Digest {
+    let mut preimage = [0u8; 97];
     preimage[0] = tag::IDENTITY;
-    preimage[1..].copy_from_slice(account_id);
+    preimage[1..33].copy_from_slice(ledger_accumulator);
+    preimage[33..65].copy_from_slice(&genesis_pubkey.to_bytes());
+    preimage[65..].copy_from_slice(salt);
     hash_bytes(&preimage)
 }
 
@@ -170,25 +147,31 @@ impl IDSeed {
     }
 
     /// The account's **identity** at `ledger_accumulator`: the [`identity`]
-    /// of the [`account_id`] binding that accumulator, this seed's genesis key
-    /// there and its [`Self::salt`].
+    /// binding that accumulator, this seed's genesis key there and its
+    /// [`Self::salt`].
     pub fn identity(&self, ledger_accumulator: &Digest) -> Digest {
-        identity(&account_id(
+        identity(
             ledger_accumulator,
             &self.genesis_privkey(ledger_accumulator).derive_pubkey(),
-            &self.salt(ledger_accumulator),
-        ))
+            &self.salt(),
+        )
     }
 
-    /// The salt hiding the account id:
+    /// The salt hiding the identity:
     ///
     /// ```text
-    /// salt = H(0x09 ‖ seed ‖ ledger_accumulator)
+    /// salt = H(0x08 ‖ seed)
     /// ```
     ///
-    /// Derived rather than drawn, so seed-only recovery restores the id.
-    pub fn salt(&self, ledger_accumulator: &Digest) -> Digest {
-        hash_bytes(&Self::tagged(tag::SALT, &self.0, ledger_accumulator))
+    /// Derived rather than drawn, so seed-only recovery restores the
+    /// identity. The accumulator and the genesis key already make each
+    /// account's identity distinct, so one salt serves every account of a
+    /// seed.
+    pub fn salt(&self) -> Digest {
+        let mut preimage = [0u8; 33];
+        preimage[0] = tag::SALT;
+        preimage[1..].copy_from_slice(&self.0);
+        hash_bytes(&preimage)
     }
 
     /// The blinding factor for the account's address at `index`:
@@ -230,8 +213,7 @@ impl IDSeed {
     /// Binding the accumulator in keeps one seed's genesis keys at two
     /// accumulators apart, so a wallet never reuses a published key as the
     /// genesis key of a later account. No relation checks this derivation:
-    /// the account id binds the resulting public key directly
-    /// ([`account_id`]).
+    /// the identity binds the resulting public key directly ([`identity`]).
     ///
     /// # Digest → secp256k1 scalar
     ///
