@@ -279,6 +279,99 @@ mod tests {
         );
     }
 
+    /// Two genesis states of one identity — alike but for their next key, so
+    /// a coin addressed to that identity can be credited to both — share one
+    /// genesis key, and only the first publication of it can be ratcheted on.
+    /// The second lands once the first has left the uniqueness window, but
+    /// its exclusion range has to start at the anchor the identity binds,
+    /// which the first publication falls inside; a range started after it
+    /// is refused.
+    #[test]
+    #[should_panic(expected = "exclusion proof does not verify under its own root")]
+    fn a_second_genesis_state_of_one_identity_cannot_finalise() {
+        let window = 2;
+        let mut vrpc = crate::vrpc::FullVrpc::new(
+            crate::vrpc::VrpcConfig {
+                window_blocks: window,
+                retention_blocks: 3,
+            },
+            crate::testing::validator_key(0xaa),
+        );
+        let root_now =
+            |v: &crate::vrpc::FullVrpc| v.non_inclusion(Nullifier::RESERVED).signed_root.root;
+
+        let seed = IDSeed([5u8; 32]);
+        let root = StateRoot::genesis();
+        let (id, first) = crate::testing::genesis_account_at(seed, root);
+        let mut twin = first.state.clone();
+        twin.nullifier_pubkey = id.ephemeral_privkey(7).derive_pubkey();
+        let twin = super::super::genesis::genesis(seed.salt(), twin);
+        assert_eq!(twin.state.identity, first.state.identity);
+        assert_eq!(twin.state.pubkey, first.state.pubkey);
+
+        // The first state publishes the genesis key, which leaves the window
+        // two blocks later.
+        let blind = 7u128;
+        let key = id.genesis_privkey();
+        let first_sigil = key.sign_account_state(&first.state.commit(blind), root.digest());
+        vrpc.ingest_block(1, [crate::testing::bundle(&[first_sigil])]);
+        vrpc.ingest_block(
+            2,
+            [crate::testing::bundle(&[crate::testing::sigil(1_000_002)])],
+        );
+        let after_filler = root_now(&vrpc);
+        vrpc.ingest_block(
+            3,
+            [crate::testing::bundle(&[crate::testing::sigil(1_000_003)])],
+        );
+        let signed_against = root_now(&vrpc);
+
+        // Consensus accepts the twin's publication under the same key.
+        let twin_sigil = key.sign_account_state(&twin.state.commit(blind), signed_against.digest());
+        let outcome = vrpc.ingest_block(4, [crate::testing::bundle(&[twin_sigil])]);
+        assert_eq!(outcome.accepted, 1);
+        let publication = vrpc
+            .inclusion(twin_sigil.nullifier())
+            .expect("the twin's sigil is the retained publication");
+        assert_eq!(publication.commitment, twin_sigil.msg);
+        let published_at = publication.signed_root.root;
+
+        // The only exclusion range the key has starts after its first
+        // publication, not at the anchor the identity binds.
+        let range = vrpc
+            .range_non_inclusion_as_of(twin_sigil.nullifier(), &after_filler, &signed_against)
+            .expect("the key is absent after its first publication");
+        assert!(range.verify_against_root(
+            &signed_against,
+            &twin_sigil.nullifier(),
+            &after_filler,
+            window,
+        ));
+        let chain = vrpc
+            .root_consistency_between(&signed_against, &published_at)
+            .expect("a real gap")
+            .proof;
+        let consistency = vrpc
+            .root_consistency_between(&root, &published_at)
+            .expect("a proof from the genesis root");
+        let claimed = crate::testing::advanced_account_state(
+            &twin.state,
+            id.ephemeral_privkey(8).derive_pubkey(),
+            published_at,
+        );
+
+        ratchet(
+            twin,
+            claimed,
+            blind,
+            twin_sigil,
+            ExclusionEvidence { range, chain },
+            publication,
+            consistency,
+            window,
+        );
+    }
+
     /// An account's first publication is an ordinary ratchet, whatever
     /// transitions it made before: genesis already bound its identity to its
     /// key. The account here has moved past its `Genesis` marker.

@@ -156,8 +156,9 @@ impl Account {
     }
 }
 
-/// The check [`ratchet::ratchet`] makes on its claimed output state, once the sigil (ξ) finalising `finalised` (Σ)
-/// has published, with `blind` opening ξ's commitment.
+/// The check [`ratchet::ratchet`] makes on its claimed output state, once the
+/// sigil (ξ) finalising `finalised` (Σ) has published, with `blind` opening
+/// ξ's commitment.
 ///
 /// The evidence about ξ comes first, in the order the two pieces compose:
 /// [`exclusion::check_exclusion`](crate::relations::exclusion::check_exclusion)

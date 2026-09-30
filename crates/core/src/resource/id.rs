@@ -19,12 +19,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub struct ID {
     pub randomness: IDSeed,
-    /// The ledger accumulator the account was created against — `com(ledger)`
-    /// in the spec's `id`. The signed history-MMR root
+    /// The ledger accumulator the account was created against, which its
+    /// [`identity`] binds: the signed history-MMR root
     /// ([`StateRoot::digest`](crate::ledger::StateRoot::digest)) at that
     /// point — append-only, so the bound root stays provably an ancestor of
-    /// every later signed root — or
-    /// [`ZERO_DIGEST`](crate::hash::ZERO_DIGEST) for a cold-created account.
+    /// every later signed root.
     pub ledger_accumulator: Digest,
 }
 
@@ -333,5 +332,47 @@ mod tests {
         assert_ne!(seed.ephemeral_privkey(&a, 1), seed.ephemeral_privkey(&a, 2));
         assert_eq!(seed.ephemeral_privkey(&a, 0), seed.genesis_privkey(&a));
         assert_ne!(seed.identity(&a), seed.identity(&b));
+    }
+
+    /// The account-side derivations are protocol format — a circuit and
+    /// every wallet recompute them — so their outputs are pinned for one
+    /// seed and accumulator.
+    #[test]
+    fn the_account_derivations_are_pinned() {
+        let seed = IDSeed([7u8; 32]);
+        let accumulator = [1u8; 32];
+        let hex = |bytes: &[u8]| hex::encode(bytes);
+
+        assert_eq!(
+            hex(&seed.salt()),
+            "f38302a325afb8852490bfdafe741cff8310a2ad19c06930164c17e489777de8"
+        );
+        assert_eq!(
+            hex(&seed
+                .genesis_privkey(&accumulator)
+                .derive_pubkey()
+                .to_bytes()),
+            "3ff64486ff2bbf5213819603c1fc4f1e86ebe19563865284e4c9d9a2ae7001b5"
+        );
+        assert_eq!(
+            hex(&seed
+                .ephemeral_privkey(&accumulator, 1)
+                .derive_pubkey()
+                .to_bytes()),
+            "9a223830169aafae37baf9ac11574ace28d4c387d8ef992b01ea966175e31a6d"
+        );
+        let identity = seed.identity(&accumulator);
+        assert_eq!(
+            hex(&identity),
+            "1fac9267f988348d54766c39607c8eebb2cd8966820e517eb0b33f00f881759e"
+        );
+        assert_eq!(
+            hex(&seed.address_blind(0)),
+            "674631f74160bed2e8248a7a5f1948d70ae3002745658c77e1f3ccba27358772"
+        );
+        assert_eq!(
+            hex(&Address::derive(&identity, &seed.address_blind(0)).0),
+            "3d56fc214a8f81732b7d4150dc93e777918f28769f4ec0934ded16c50ef9b501"
+        );
     }
 }
