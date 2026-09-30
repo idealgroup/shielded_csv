@@ -20,11 +20,11 @@
 //!   per-index blinds derived from the seed — see [`Wallet::new_address`]. Many
 //!   are valid at once and are mutually unlinkable, so a payer holding one
 //!   cannot link it to payments made to another;
-//! - the **genesis ephemeral key** `H(seed ‖ ledgerAccumulator)`
-//!   ([`IDSeed::genesis_privkey`]), which nullifies the first transition and
-//!   which the identity binds;
-//! - the **key schedule** ([`IDSeed::ephemeral_privkey`]), which supplies the
-//!   three consecutive keys an account state carries.
+//! - the **key schedule** ([`IDSeed::ephemeral_privkey`]), BIP32 children of
+//!   a master hashed from the seed and the accumulator, which supplies the
+//!   three consecutive keys an account state carries. Its first is the
+//!   **genesis key** ([`IDSeed::genesis_privkey`]), which nullifies the first
+//!   transition and which the identity binds.
 //!
 //! The ID's accumulator is the **ledger's [`StateRoot`] digest** at creation —
 //! the history MMR root, the one append-only, consistency-provable commitment
@@ -38,8 +38,8 @@
 //! offline in every case, and [`Wallet::next_nullifier`] is stable from
 //! birth: later anchoring never moves it.
 //!
-//! Keys after genesis keep the demo's BIP32 rotation (child `index + 1`);
-//! sending bumps the index. Addresses never change with it. The whole
+//! The key at rotation index `i` is BIP32 child `i`; a ratchet bumps the
+//! index. Addresses never change with it. The whole
 //! [`AccountState`] is persisted as a bincode keyfile, but nothing secret in it
 //! is *only* there: keys, the salt and address blinds all re-derive from the
 //! seed plus the two counters, so a seed-plus-counter recovery restores them.
@@ -455,10 +455,8 @@ impl Wallet {
     /// The account's anchor ([`AccountState::anchor`]): the root the ledger
     /// had right after the block the current ephemeral key became spendable
     /// in, and the start of its lifetime-uniqueness range. For a genesis key
-    /// that is the root the ID bound — per spec
-    /// `gen_privkey = H(seed, com(ledger))`, so the key postdates that root
-    /// — and for every later key the root the publication proof verified
-    /// under at [`Self::ratchet`].
+    /// that is the root the identity binds, and for every later key the root
+    /// the publication proof verified under at [`Self::ratchet`].
     pub fn anchor(&self) -> StateRoot {
         self.state.anchor
     }

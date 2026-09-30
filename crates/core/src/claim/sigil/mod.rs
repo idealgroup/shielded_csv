@@ -34,7 +34,7 @@ pub struct Signature(pub schnorr::Signature);
 /// The BIP340 message signed by / verified against a sigil: the tagged hash
 ///
 /// ```text
-/// H(0x07 ‖ cm(σ) ‖ anchor)
+/// H(0x06 ‖ cm(σ) ‖ anchor)
 /// ```
 ///
 /// binding the account-state commitment to the anchor under a domain tag of
