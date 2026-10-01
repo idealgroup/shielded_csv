@@ -27,7 +27,7 @@ Window proofs within retention `B'`; same routes for pruned and full shapes.
 | `GET /health` | `OK` |
 | `GET /status` | `{ window_blocks, tip_height, validator }` |
 | `GET /root` | `SignedRoot` |
-| `GET /non-inclusion/{nullifier}` | Unspent *now* (window SMT), under the signed tip — fetched by `init` for the root the account's ID binds and by `receive` for the root the sender's anchor is attested against; `finalise` gets the same statement as the last tile of its lifetime range. |
+| `GET /non-inclusion/{nullifier}` | Unspent *now* (window SMT), under the signed tip — used by `receive` to obtain the root the sender's anchor is attested against; `finalise` gets the same statement as the last tile of its lifetime range. Wallet `init` creates an account offline. |
 | `GET /non-inclusion-range/{nullifier}/{anchor}` | Tiled lifetime-uniqueness range from the account anchor root `{anchor}` to the tip — fetched by `finalise` with the wallet's own anchor; the response opens the anchor's newest block under that root and ends at the signed root's newest leaf. `404` if the anchor is not in the vRPC's history or an older hop is out of reach (use archive). |
 | `GET /non-inclusion-range/{nullifier}/{anchor}/{end}` | The same, ending at the root `{end}` and verifying under it — what a prover fetches after its sigil landed, to reach a root within `B` of the landing block; the signed root is `{end}`. |
 | `GET /inclusion/{nullifier}` | Inclusion of the `(sigil, publisher)` tuple within the retained blocks — what `ratchet` takes up: the publication proof of the wallet's own sigil, served under the root the ledger had right after the sigil's block (the account's anchor); `404` past `B'` (use archive). Same response type and verification as the archive's. |

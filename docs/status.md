@@ -1,0 +1,72 @@
+# Implementation status and spec differences
+
+This is an experimental demo: unaudited, incomplete, and unsuitable for real
+money. Compare implementation behavior with the [local protocol snapshot](spec/glass-coins.md).
+Its [provenance](spec/README.md) records the source and retrieval date. The list
+below is an implementation guide, not an exhaustive conformance or security audit.
+
+## Implemented checks
+
+- The block-structured history MMR, window SMT, per-block sigil tree, Keccak
+  commitments, BIP340 verification, and Merkle/MMR openings are executable.
+  All ledger shapes maintain the same root. Persistence has checkpoint/reopen
+  and crash-recovery tests. See [consensus](consensus.md).
+- The account relations check concrete witnesses and output states in Rust.
+  Amount checks use `MAX_MONEY` and checked arithmetic. Received coins occupy
+  an SMT keyed by identifier; sent coins occupy an append-only MMR with a
+  `finalised_index`. See [relations](relations.md) and [coin formats](protocol.md).
+- A sender constructs `CoinProof` after ratcheting. It opens an untimed outgoing
+  leaf below the finalised index; the sender's current anchor supplies the coin's
+  time. The receiver verifies the opening, recipient, absence, and history tie.
+  `CoinCode` alone cannot credit a receiver. The wallet records ratcheted keys
+  and refuses a keyfile whose rotation index differs from that count.
+- Publisher bundles authenticate attribution without an allowlist. The annex
+  DA implementation can publish to Mutinynet. A local test pass does not prove
+  a live-chain publication.
+
+## Missing security and functionality
+
+- **Recursive PCD remains a stub.** `TxProof` and relation proof markers do not
+  cryptographically prove account validity. `Account::verify` compares three
+  exposed fields (`anchor`, `sent_root`, `finalised_index`) and calls the stub.
+  The spec requires a recursive proof bound to the **complete account state**.
+  A valid coin opening or a signed ledger root does not supply this missing
+  binding. See [the proof types](../crates/core/src/relations/state_transition/mod.rs).
+- **Window consensus is not lifetime account validity.** The ledger enforces
+  uniqueness within `B`. The wallet checks a range from its own account anchor;
+  the publisher cannot authenticate a client-chosen account anchor without PCD.
+  Tiled range evidence is an unbounded `Vec`; recursive folding into a fixed-size
+  proof is future work. See [lifetime uniqueness](consensus.md#lifetime-uniqueness-range-non-inclusion).
+- **No bridge or fees.** `mint` creates demo value without a deposit. Publishers
+  have no accounts or fee-coin completion flow. Publisher attribution is present,
+  but payment to that publisher is not implemented.
+- **No fork recovery.** Ingest requires a recent root from the local ledger's
+  history. Reorganisation handling, account rollback/migration, and recovery of
+  received credits across forks remain future work.
+- **Validator trust remains.** Wallets pin the validator key and authenticate
+  roots outside the relations. Consistency proofs establish extension; they do
+  not establish honest consensus execution or prevent validator equivocation.
+- **Coin proofs reveal metadata.** They expose the sent index, finalised count,
+  sent root, and account anchor. Coins from the same account can be linked;
+  the planned private proof wrapper is absent.
+
+## Deliberate differences and unresolved work
+
+| Topic | Current implementation | Spec / next decision |
+| --- | --- | --- |
+| Post-genesis keys | BIP32 children derived from `(seed, ID accumulator, index)` | Spec requests freshly sampled keys; retain this difference explicitly until key generation is changed |
+| Coin identifiers | Relation enforces `coin_identifier` over the post-debit state, index, recipient, amount | Spec permits a recipient-unique identifier without prescribing this derivation |
+| Publication lookup | `/inclusion/{nullifier}` returns the first matching stored publication | Spec lookup also takes the account anchor and returns the first publication at or after it; the endpoint has no anchor parameter |
+| Genesis retry | Wallet proves a pending sigil dead, clears it, and draws a fresh nonce | Real PCD must regenerate the genesis proof and replay pre-initialisation transitions; no recursive prover exists yet |
+
+The snapshot already specifies the received SMT, immutable sent accumulator with
+a finalised watermark, proof-supplied coin time, genesis nonce policy, history
+MMR genesis leaf, and archive publication serving. These are not open divergences.
+Use [historical design notes](spec/design-notes.md) only for design history.
+
+Archive storage still involves a deliberate tradeoff: it keeps 192-byte sigil
+records (nullifier, commitment, signature, challenge, publisher) plus block
+metadata so it can reconstruct publication proofs from a nullifier alone. A
+64-byte `(nullifier, leaf_hash)` log would require the requester to supply the
+missing preimage. Revisit only if disk pressure or settled proof query patterns
+justify giving up recovery from a nullifier-only request.

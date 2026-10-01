@@ -1,0 +1,35 @@
+---
+name: glass-wallet
+description: Change or debug Glass Coins send, finalise, ratchet, receive, keyfile recovery, or shared CLI/WASM payment flows. Use for wallet state and payment orchestration work.
+---
+
+# Wallet flow changes
+
+Read [wallet lifecycle](../../../docs/wallet.md) and the relevant part of
+[payment objects](../../../docs/protocol.md). Commands run from the repo root.
+
+1. Trace the caller through `WalletService` in `crates/wallet/src/service.rs`,
+   `Wallet` in `wallet.rs`, and the account transition in core. CLI and WASM
+   delegate to the same service; place shared behavior there.
+2. Trace persistence around every external call. `finalise` stores the signed
+   pending sigil before submission. A retry sends identical bytes; account
+   mutation while pending is refused. `UnknownAnchor` keeps it pending;
+   `StaleAnchor` requires authenticated death evidence before replacement.
+   Genesis replacement draws a new nonce. Never clear pending state merely
+   because a request timed out.
+3. Trace receipt through `CoinProof`, the pinned validator and history proof,
+   recipient opening, and identifier-based replay check. A `CoinCode` is only
+   the sender's handle. A coin's time comes from the proof's account anchor.
+4. For recovery changes, preserve the persisted genesis nonce, pending sigil,
+   coin witnesses, and counters. The seed does not restore the full wallet.
+   `Wallet::build` reconstructs keys and validates coin roots and pending fields;
+   a keyfile schema change needs an explicit version/compatibility decision.
+5. Reproduce the affected flow with in-memory DA and local storage. Run
+   `cargo test --locked -p glass-wallet` and
+   `cargo test --locked -p glass-cli --test wallet_service`.
+   For handoff or CLI changes also run the `cli_flow` and `cli_receive` targets;
+   for portability changes follow the [WASM check](../../../CONTRIBUTING.md#browser-target).
+
+Report the observable behavior, retry/reload failure case, and checks run. Avoid
+printing keyfile contents or secrets. Keep the [proof limitations](../../../docs/status.md)
+explicit when describing what a successful payment demonstrates.

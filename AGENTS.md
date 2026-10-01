@@ -1,0 +1,47 @@
+# Glass Coins: working context
+
+Rust workspace implementing an experimental private payment protocol over the
+Bitcoin Taproot annex. Start with this map; open only the references your task
+needs. Edit this file directly; `CLAUDE.md` and `GEMINI.md` are symlinks to it.
+
+## Non-negotiables
+
+- Keep the security claims honest: recursive PCD proofs are stubs, `mint` is
+  unbacked demo issuance, and this is unaudited software for test funds only.
+- Preserve protocol commitments and verification boundaries. Changes to hash
+  preimages, wire/persistence formats, consensus, or signing need explicit
+  compatibility reasoning and regression evidence. Use the existing primitives.
+- Protect wallet secrets and pending signed state. Never log seeds, keys, nonces,
+  or keyfile contents. Live publication and deployment need task authorization.
+- Keep `glass-core` synchronous and network-free; keep core and wallet usable on
+  wasm32. Shared payment orchestration belongs in `glass-wallet::WalletService`.
+- Verify changed behavior and update its local documentation. Report checks
+  actually run and any gaps; a passing demo does not establish protocol security.
+- Keep tracked explanations self-contained. Describe current behavior and its
+  rationale; private conversations and ignored scratch notes are not references.
+
+## Find the context
+
+| Task | Read | Code |
+| --- | --- | --- |
+| Locate a component / change a service | [Architecture](docs/architecture.md), [HTTP API](API.md) | `crates/{core,wallet,node,cli,wallet-wasm}` |
+| Change bundles, sigils, coins, hashing | [Protocol formats](docs/protocol.md) | `crates/core/src/{claim,hash.rs,wire.rs}` |
+| Change consensus, history, proof serving | [Consensus](docs/consensus.md) | `crates/core/src/{ledger,vrpc,archive}` |
+| Change payments, retries, keys, recovery | [Wallet lifecycle](docs/wallet.md) | `crates/wallet/src/{wallet,service,storage}.rs` |
+| Change relations / check spec conformance | [Relations](docs/relations.md), [local spec](docs/spec/glass-coins.md), [status and gaps](docs/status.md) | `crates/core/src/relations` |
+| Build, test, or contribute | [Contributing](CONTRIBUTING.md) | `.github/workflows/ci.yml`, `crates/cli/tests` |
+| Configure a harness / maintain skills | [Agent workflow](docs/agent-workflow.md) | `.agents/skills` |
+
+## Verify
+
+Run from the repository root (Rust 1.89+):
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+```
+
+Choose focused tests and additional target checks from [CONTRIBUTING.md](CONTRIBUTING.md).
+The three optional domain skills in [.agents/skills](.agents/skills) guide consensus
+changes, wallet flows, and spec reviews; their bodies load only when needed.

@@ -5,8 +5,9 @@
 Glass Coins keeps balances, amounts, addresses and the payment graph off-chain.
 Payments are validated by the payer and the payee, client-side; the only thing
 that ever reaches Bitcoin is a small *sigil* tucked into the Taproot
-annex of an ordinary transaction, which spends one account state and commits to
-the next. Consensus never learns who paid whom, or how much.
+annex of an ordinary transaction, which nullifies an account's publication key
+and commits to the state being finalised. Consensus never learns who paid whom,
+or how much.
 
 This repository is a WIP demo of the protocol with the proof system
 still stubbed out. See [Status](#status).
@@ -71,12 +72,15 @@ cargo test            # unit plus end-to-end wallet ↔ node flows
 
 What exists today is the node side: the consensus accumulator, the proofs
 served over it, the publishing path onto Bitcoin, and a wallet that drives all
-three. The client-side proof system is stubbed so nothing is enforced
-cryptographically until it lands. The demo also has no bridge (`mint` credits a
+three. The client-side proof system is stubbed, so complete account validity is
+not cryptographically established. The demo also has no bridge (`mint` credits a
 balance out of thin air) and no fee handling.
 
 ## Links
 
-- [Glass Coins protocol specification](https://hackmd.io/H7BO61ART0CazAh752K2eQ)
+- [Glass Coins protocol specification](docs/spec/glass-coins.md) — local snapshot with [provenance](docs/spec/README.md)
 - [API.md](API.md) — the services' HTTP endpoints
+- [Architecture](docs/architecture.md) and [implementation status](docs/status.md)
+- [Contributing](CONTRIBUTING.md) — build, test, and review guidance
+- [Agent workflow](docs/agent-workflow.md) — shared context and domain skills for coding agents
 - [Mutinynet](https://mutinynet.com/) — the signet the publishing path is tested on

@@ -1,0 +1,164 @@
+# Protocol formats and payment objects
+
+Read for bundle, sigil, coin, or hashing changes. See the local
+[protocol specification](spec/glass-coins.md) and [implementation status](status.md).
+
+## Vocabulary
+
+The spec calls non-inclusion proofs **exclusion proofs**, inclusion proofs
+**publication proofs**, and the old Finalise relation **Ratchet**. Ledger and
+HTTP APIs retain `non_inclusion` / `inclusion`; relation and coin-proof types use
+the spec's vocabulary. Keep these names at their existing boundaries until an
+API change warrants a coordinated migration. Wallet `finalise` signs/submits;
+wallet `ratchet` applies the published transition and rotates keys.
+
+## What a client posts
+
+The unit written to DA is a **bundle**: `Bundle { publisher, sigils, sig }`
+(`claim::sigil`) — the sigils a publisher collected, annotated with its x-only
+identity and BIP340-signed over a fixed canonical preimage
+(`bundle_signing_message`, protocol format: `publisher ‖ count_le ‖ sigil…`, each
+sigil in its 192-byte `canonical_bytes` form, including the anchor and the
+signature's BIP340 challenge). Ingest verifies
+the signature under the key the bundle *names* and rejects the whole payload if it
+fails, exactly like an undecodable one. There is deliberately **no allowlist** —
+the DA layer is open, so consensus cannot stop foreign publications; what the
+signature buys is that every accepted sigil has a cryptographically attributable
+submitter, which is what the `(sigil, publisher)` leaf, fee attribution, and future
+preconfirmation accountability need. `BlockOutcome::publishers` reports the
+attribution per block; the sigil log records it per sigil. The DA format is
+versioned by the txid **marker prefix** (`marker = "5c03"` = bundle v3, the
+Keccak-hashed protocol; "5c02" was the SHA-256-hashed v2), so scanners of
+different versions never see each other's publications.
+
+The payload inside a bundle is a **sigil**: an **account-state transition**
+(`crates/core/src/claim/sigil/mod.rs`). It carries the **nullifier** of the state it spends —
+the old ephemeral x-only pubkey `P` — a **commitment to the account state being
+finalised** `cm(Σ)` (the spec's `ξ = (Σ.pubkey, cm(Σ), sig, anchor)`), an
+**anchor** (the signer's most recent `StateRoot::digest()`), and a BIP340 Schnorr
+signature by `P` over `H(0x07 ‖ cm(Σ) ‖ anchor)`, carrying its BIP340 challenge `e`,
+which ingest recomputes and checks (the leaf commits `e`, and the Initialise
+relation reads it as a witness). The commitment is to Σ — the state `P`
+belongs to, with the outgoing coin already in its `sentCoins` — *not* the
+successor: it is what `check_advance` opens against the finalised state. The
+challenge in `k + e·x = s` is BIP340's tagged SHA-256 challenge over the nonce
+point, public key, and signing message (which binds commitment and anchor).
+`Wallet::finalise` therefore
+commits the state it signs; the keys rotate at the ratchet. Publishing it atomically
+nullifies the old state (by exposing `P`) and finalises it; the publisher
+bundles sigils onto the DA layer and consensus tracks their nullifiers. A sigil's
+nullifier is therefore *always* an x-only pubkey. The anchor is checked at
+ingest for **freshness** — it must name one of the last `A` roots of this
+ledger's own history. Fork recovery and account rollback are not implemented.
+
+**Coins are not posted to DA.** A coin is the value object that moves between
+accounts: `send` emits one (the spec's outgoing-coin transition, signing
+nothing — any number accumulate on the current state until `finalise` signs
+the one sigil that publishes them together; while a publication awaits
+`ratchet`, every transition on the account — `send`, `finalise`, `receive`,
+advancing the ledger state — is refused, since the sigil commits to the state
+as it stands). `send` returns a
+`CoinCode { identifier, recipient, amount, nullifier }` for the sender to use
+after publication and ratcheting. The recipient handoff is the **coin proof**
+(`CoinProof`, `crates/core/src/relations/coin.rs`): the untimed outgoing coin,
+its MMR opening and index, and the sender's `AccountValidityProof`. The sender's
+**current anchor** supplies the coin's time (`CoinProof::time`);
+`CoinProof::credited` produces the timed received coin. The coin proof carries
+no separate history consistency proof. The receiver checks the
+account's anchor is a root the pinned validator signed, or one its current
+signed root extends (`AccountValidityProof::anchor_is_attested`, a signature
+check made outside the relations), moves its own ledger state up to that
+root, and then places the coin's time in its own history
+(`Wallet::receive_proof`, the incoming-coin relation's tie, hash-only).
+Nothing less than the sender's proof credits a coin: the bare `CoinCode` a
+`send` prints is the sender's own handle for `coin-proof`, carrying no time
+and no proof, and a receiver refuses it. A coin's validity/uniqueness lives in
+the account's client-side PCD (stubbed here), not in a DA publication.
+
+The code names its **payee**, and the receiver checks that against its own
+identity (`BalanceError::WrongRecipient`) rather than asserting it — a receiver
+that stamped itself in would make any leaked code claimable by whoever holds it.
+The check is the spec's transition 4 ("verify recipient: Address belongs to current
+account") as an **identity-equality opening**: `coin.recipient` must equal
+`H(0x04 ‖ identity ‖ blind)` for the identity pinned in the state *being credited*, with
+only the blind free. Knowing another account's identity digest and blinds therefore
+does not let you credit a coin addressed to them — knowledge is not the credential,
+the account being mutated is. (`Wallet::receive` finds the blind by scanning its
+issued indices.) Receiving the *same* coin twice stays a separate check, unaffected
+by which address was used.
+The code itself is plaintext and unsigned, so an interceptor can rewrite fields;
+what a rewrite cannot survive is the pair of bindings over it. The `identifier` is
+`H(account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le)`
+(`claim::coin::coin_identifier`, protocol format) — a deliberate departure from
+the spec's recipient-unique identifier with no prescribed derivation.
+The account's two coin sets are **accumulators over coin leaves**,
+and `cm(σ)` binds their roots (`AccountState::{received_root, sent_root}`)
+and the **finalised index**, so the sigil signs a state's coins' terms onto
+DA through them. A coin has two leaf forms, both protocol format: its
+**outgoing leaf** `H(identifier ‖ payee ‖ amount)` (`Coin::outgoing_leaf`),
+immutable and untimed, which the sender's accumulator holds and a coin proof
+opens; and its **received leaf** `H(identifier ‖ payee ‖ amount ‖ anchor)`
+(`Coin::received_leaf`), the coin as credited, time included, which the
+receiver's accumulator holds. `received_coins` (the spec's `receivedCoins`) is a
+sparse Merkle tree keyed by `key_of(identifier)` and holding each coin's
+whole leaf (`SmtAccumulator::insert`, the primitive the window SMT's
+`append` also goes through), so the root binds every received coin's terms
+and time — what a fork rollback needs to find the credits that sat in the
+rolled-back history. `sent_coins` is one append-only MMR over every coin the
+account has ever sent, in order, and `finalised_index` is the watermark:
+coins below it are finalised, and the rest are pending outgoing coins.
+A ratchet moves the watermark to the end of the list and
+touches no leaf, so a coin's leaf is fixed when it is sent (its `anchor`
+field is the empty root in the sender's accumulator, always). The state
+holds **no coins**: `AccountState::received` is the SMT root,
+`AccountState::sent` the MMR reduced to its peaks (`MmrPeaks`, the root in
+the form that admits an append), and the plaintext lists live in the wallet
+(`Wallet::{received_coins, sent_coins}`, persisted in the keyfile) as the
+witnesses. A send appends to the peaks with no witness at all; a receive
+takes the coin's non-inclusion proof and recomputes the SMT root with the
+leaf inserted (`SmtAccumulator::root_after_insert`), so the relation moves
+the root from the same proof that showed the coin unreceived. `Wallet::build`
+refuses a keyfile whose lists do not reproduce the state's roots.
+A coin's *time* is supplied by the coin proof, not the leaf: the sender's
+current anchor, a root containing the finalisation of every coin below its
+finalised index (`CoinProof::time`, `CoinProof::credited`). It may be later
+than the root the coin actually landed under, which makes a fork rollback
+conservative and never unsafe. A coin is the same coin by its `identifier`:
+the incoming-coin relation takes a non-inclusion proof of
+`key_of(identifier)` under the received root
+(`AccountState::received_absence`), so a repeated identifier is refused
+whatever payee or time it is presented with. Re-deriving the identifier needs
+the sending account's state hash and the coin's index within it, which a
+receiver never has; what a receiver credits is the coin the proof carries
+(`CoinProof::coin`), as the sender recorded it, opened by an MMR path
+(`CoinProof::opening` at `CoinProof::index`) against the sender's sent root,
+below the sender's finalised index — both public inputs of the validity
+proof — so the terms credited, and the fact of finalisation, are bound to the
+attested state rather than to the sender's word.
+
+The abstract `Claim`/`Resource`/`State` model in `crates/core/src/lib.rs` (the seam in
+`crates/core/src/state`) frames *both* as "claims" — **coins** (serial number = coin id, unique
+relative to the receiving account) and **accounts** (serial number = pubkey, unique
+relative to the ledger) — but that is the theory the seam is shaped for; concretely
+only account-transition sigils reach the DA layer.
+
+Validity is a client-side PCD proof; on the ledger side, validity is just the
+validator's signature over the state root.
+
+## Hashing
+
+- **Hashing is MORPS Keccak everywhere** — `crates/core/src/hash.rs` (`hash_bytes` /
+  `hash_pair`), a bit-exact port of the MORPS proof system's `morps-hash`:
+  an overwrite-mode duplex sponge over Keccak-f[1600] (rate 1088 bits,
+  capacity 512), **no `pad10*1`** — collision safety comes from domain tags
+  and length framing instead. Every commitment,
+  coin id, address, accumulator node, and BIP340 signing message goes through
+  those two functions, which are **domain separated by a leading tag byte**
+  from the MORPS domain registry: `hash_bytes` is `H(0x10 ‖ len_le ‖ data)`
+  (morps `hash_leaf`) and `hash_pair` is `H(0x11 ‖ l ‖ r)` (morps
+  `hash_node`), so a node merge can never collide with a byte-string hash.
+  Both layouts are consensus format, pinned in tests against digests computed
+  by morps-hash itself; the bit-compatibility is what lets the MORPS GKR
+  prover prove these digests with no new domain entry. (BIP340 signatures
+  still hash with SHA-256 internally — that is part of the signature scheme,
+  not of these preimages.)

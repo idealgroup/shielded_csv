@@ -1,0 +1,84 @@
+# Contributing
+
+Start with the [project map](AGENTS.md), then read the guide for the component you
+are changing. [Status](docs/status.md) distinguishes executable checks from the
+missing proof system; preserve that distinction in code, tests, and explanations.
+
+## Environment
+
+- Rust 1.89 or newer, with `rustfmt` and `clippy` (workspace MSRV in
+  [Cargo.toml](Cargo.toml)). CI uses stable Rust.
+- Native tests use in-memory DA and local HTTP servers. They need loopback sockets
+  and temporary storage, but no Bitcoin node, funded key, or external service.
+- The first Cargo run needs registry access unless dependencies are cached.
+
+```sh
+cargo build --locked
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+```
+
+These match the [CI checks](.github/workflows/ci.yml). A sandbox that prohibits
+loopback can fail integration tests before exercising the code; report that
+restriction and the failing command rather than claiming a pass.
+
+## Pick checks that exercise the change
+
+Run the smallest relevant test while iterating, then the Rust checks above for
+Rust changes. For documentation-only changes, review the edited text and links.
+
+| Change | Focused starting command | What to inspect |
+| --- | --- | --- |
+| Hash / canonical encoding | `cargo test --locked -p glass-core hash::tests` | MORPS vectors, framing, domain separation; also test the changed serializer |
+| Consensus / persistence | `cargo test --locked -p glass-core ledger::` | Window expiry, empty blocks, identical node roots, malformed proofs, reopen/crash cases |
+| Relation / witness | `cargo test --locked -p glass-core relations::` | Valid chain and a rejected violating witness |
+| Account state / keys | `cargo test --locked -p glass-wallet` | Frozen pending state, nonce policy, keyfile reconstruction, replay and recipient checks |
+| Shared payment flow | `cargo test --locked -p glass-cli --test wallet_service` | Persistence before submit, retry, service events |
+| CLI handoff | `cargo test --locked -p glass-cli --test cli_flow --test cli_receive` | Full payment and bare-code rejection through the binary |
+| Publisher / HTTP / DA | `cargo test --locked -p glass-node` | Submit error classes, publisher identity, scanning and config |
+
+Reuse [core fixtures](crates/core/src/testing.rs) and
+[node fixtures](crates/node/src/testing.rs) through their `testing` features.
+Regression tests should fail for the broken behavior. Formatters and Clippy own
+mechanical style; comments explain the code and constraints that are not visible
+from it. Avoid duplicating payment logic in the CLI or WASM wrapper.
+
+For a consensus benchmark, run
+`cargo run --locked --release -p glass-core --example snapshot_bench` and record
+hardware, parameters, and revision. Existing timing anecdotes are not a baseline
+for a different machine.
+
+## Browser target
+
+Native tests do not compile the WASM binding's target-specific code. Changes to
+core, wallet portability, or the binding should also build the browser package:
+
+```sh
+rustup target add wasm32-unknown-unknown
+scripts/build-wasm.sh
+```
+
+[The build script](scripts/build-wasm.sh) documents the required WASM-capable C
+compiler, libc headers, and `wasm-bindgen-cli` version matching
+[the binding crate](crates/wallet-wasm/Cargo.toml). It can provision its toolchain
+with Nix; outside Nix, set the documented compiler/header variables. Report a
+missing toolchain as an unrun check. A build alone is not a browser runtime test.
+
+## Changes and handoffs
+
+1. State the intended behavior and acceptance check. Trace callers across the
+   relevant crate boundaries before editing a shared function.
+2. Keep the change scoped. For a multi-session task, put a short plan in the PR
+   description or a task document linked there: scope, decisions, current evidence,
+   remaining work. Update it at handoff, including the commit and exact commands.
+3. Update the owning guide when an invariant, flow, or limitation changes. Add a
+   regression test for a behavior change; update format vectors deliberately.
+4. In the PR, explain the problem, resulting behavior, checks run, and remaining
+   limitations. For protocol changes, include the local spec section, affected
+   encodings/versions and compatibility impact. Keep private discussion out.
+
+Use memory DA for development (the default in
+[the example config](config/glass_coins.example.toml)).
+[Mutinynet config](config/mutinynet.toml) and [deployment](.github/workflows/deploy.yml)
+perform real external operations; running tests does not authorize either.

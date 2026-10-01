@@ -1,0 +1,195 @@
+# Consensus and proof services
+
+Read for ledger, accumulator, retention, persistence, or proof-serving changes.
+See [HTTP routes](../API.md) and the [protocol snapshot](spec/glass-coins.md).
+The history accumulator also has a [design paper](history-accumulator.pdf)
+and its [LaTeX source](history-accumulator.tex).
+
+## Consensus state (one accumulator, block-structured)
+
+Maintained per DA block; the demo lives in `crates/core/src/ledger`. Only **nullifier-bearing**
+blocks advance the window. `StateRoot(Digest)` (`ledger/mod.rs`) is what the
+validator signs — the **history MMR** root, and nothing else.
+
+The history MMR holds one leaf per nullifier-bearing block:
+
+```
+history_leaf = H(height ‖ smt_root ‖ sigil_root)
+```
+
+so it transitively commits to every accepted sigil *and* every historical window
+root. Being append-only, any older root is provably an ancestor of a newer one by
+an MMR consistency proof — which is what lets an account advance the accumulator
+it is bound to, and why the whole signed root (not one hand-picked field of it)
+can be the value an ID binds.
+
+Three structures hang off that one root:
+
+1. **Per-block sigil tree** (`ledger/block_tree.rs`) — a binary Merkle tree over
+   the block's accepted sigils, its root in that block's history leaf. The leaf is
+   the spec's `(sigil, publisher)` tuple:
+   `H(nullifier ‖ cm(σ) ‖ sig ‖ e ‖ publisher)`, where `e` is the signature's
+   BIP340 challenge — one flat tagged `hash_bytes`
+   (`claim::sigil::inclusion_leaf`) over fixed-width components. The tree is `merkle_cbt`'s complete binary tree — its shape is
+   fixed by the leaf count, with no duplicated trailing node — and
+   `hash_bytes`/`hash_pair` tag separation rules out leaf/inner-node ambiguity.
+   Answers "was this ever accepted?" → **finality**.
+2. **Non-inclusion SMT** — sorted, merklized set of the nullifiers in the last
+   `window_blocks` (**B**), its post-block root in that block's history leaf.
+   Answers "is this unspent right now?" → **uniqueness** within the window.
+3. **History MMR** itself — authenticates both of the above at a specific block
+   **ordinal**, so old proofs check against the current signed root.
+
+An inclusion proof is therefore two levels (`vrpc::InclusionResponse`, the one
+inclusion proof type, which the `Claim` seam also names): a
+path from the sigil's leaf to its block's `sigil_root`, then the block's
+`BlockCommitment` — height, ordinal, both roots, and an MMR path bound at that
+ordinal via `MmrAccumulator::verify_inclusion_at`. It attests *which transition*
+landed, *who submitted it*, and *in which block* — the last of which is what the
+account-chain PCD needs and a flat all-sigils MMR cannot express.
+
+A current-window non-inclusion proof is just a tip-anchored historical one, so
+both share the `HistoricalNonInclusion` type. Every history MMR starts with a
+**genesis leaf** at ordinal 0 (`ledger::genesis_leaf`: height 0, the empty
+SMT root, the empty sigil root — a synthetic block with no sigils), so every
+root, the very first included, has a newest leaf to anchor a proof at.
+`StateRoot::genesis()` is that first root, a protocol constant every node
+computes identically; the all-zero `StateRoot::empty()` is never a ledger root
+and survives only as the "untimed" sentinel on a coin that has not been
+finalised.
+
+Node shapes differ along exactly one axis, which `ledger/state.rs` makes
+type-level. Every `Ledger` owns the same `WindowState` (the SMT and the history
+MMR), so **all shapes sign identical roots**. The `SigilStore` parameter decides
+only whether a node can *serve* sigil inclusion proofs: `Pruned` keeps no sigil
+records; `Archival` keeps the block-structured **sigil log**
+(`ledger/sigil_log.rs`, fixed-width records plus block boundaries so per-block
+trees are rebuildable) and so gains `Ledger::prove_nullifier_inclusion`. Asking a
+pruned ledger for an inclusion proof is a compile error, not a runtime `None`.
+The two shapes' on-disk checkpoints are not interchangeable; the sidecar carries
+a format version and `Ledger::open` refuses a directory written by another shape
+or an incompatible version.
+
+### System parameters and the two windows
+
+`A` and `B` are protocol constants in `crates/core/src/parameters.rs`, identical for every
+service and every wallet.
+
+- **A** — anchor freshness. `Ledger::ingest_block` rejects a sigil whose
+  `anchor` is not one of the last A roots of its own history.
+- **B = `window_blocks`** — the uniqueness window. A nullifier is admitted
+  into nullifier-bearing block `n` only if it is in none of blocks
+  `(n − B, n]`, so one published in block `j` is spendable again in block
+  `j + B`: ingest checks a candidate block against the SMT minus the block
+  that would leave the window with it (`Ledger::nullifier_is_spent`, which
+  the publisher applies ahead of time), and expires that block before
+  applying the new one. A config `window` overrides `B` only to stand up a
+  separate network (tests, devnets).
+- **B' = `retention_blocks` ≥ B** — how far back a server will *serve* historical
+  proofs. Retention does **not** change the root; it only bounds reach.
+
+The relations bound the gap between an exclusion range's end and the block a
+sigil lands in by `B`: within `B` blocks the window still covers the gap, so
+consensus itself rules out a publication there. A sigil that lands later than
+that is not stuck — its prover fetches a range reaching further, ending at
+any root within `B` of the landing block and chained to the anchor the claim
+names (`/non-inclusion-range/{nullifier}/{anchor}/{end}`) — so `A` and `B`
+need no relation to each other for provability. There is no rangeless case:
+an account bound to the genesis root ranges from the genesis leaf, like any
+other account from its anchor's newest leaf.
+
+## Lifetime uniqueness (range non-inclusion)
+
+The publisher enforces uniqueness only within the **window B**. Full **lifetime**
+uniqueness is non-inclusion over the whole range from the account's anchor to
+now, where the anchor is the root the account's current key became spendable
+under — the spec's `AccountState` field of the same name (`AccountState::anchor`,
+"the ledger MMR root in which this account was finalised"). For the genesis key
+that is the root the **ID** bound at `generate` (which per spec *is*
+`H(seed, com(ledger))`, so the key cannot predate that root); for every later
+key it is the root the ledger had right after the block the sigil committing
+it landed in. **Both ends of a range are roots, and each is located in
+history by a proof rather than by a number**: the range carries the anchor
+root's newest block commitment, verified as that root's newest leaf
+(`BlockCommitment::verify_tip`), and ends at the newest leaf of the root the
+tiles are checked under. The account supplies roots rather than an unauthenticated
+ordinal as its history bounds; the servers look roots up by
+root (`Ledger::history_leaf_count_of`). An account bound to the genesis root
+has the genesis leaf as its anchor's newest block: its range starts there —
+the widest span any account can be asked for. Note this is a property of the
+accumulator an account *binds*, not of how it was created: an offline wallet
+binds whatever root its device already knows (`Wallet::generate_at`), and
+only `Wallet::generate` — no root at all — falls back to the genesis root.
+The anchor is the root the account's *own* proof
+chain attests — the ID binding for genesis, the previous transition's
+publication after that — so successive range proofs stay consistent with the
+account's history and need no server trust. The wallet still keeps one
+advancing `ledger_state` (the spec's `ledgerState`) for root freshness; the
+anchor is the pinned finalisation-side root, and the two coincide right after
+a ratchet.
+
+**An account's anchor is the root the ledger had right after the block its
+sigil landed in.** A publication proof (`InclusionResponse`) is served under
+that root, not the tip at query time — `Ledger::root_after`, with the block's
+history path generated at that size (`MmrAccumulator::tip_inclusion_proof`)
+— and `InclusionResponse::verify_against_root` requires the block to be the
+root's *newest* leaf (`BlockCommitment::verify_tip`), so a proof re-signed at
+a later tip fails. `relations::state_transition::check_advance` follows the
+spec's `σ.anchor = σ.ledgerState = Π_publish.ledgerState` with that root, and
+the next exclusion range starts at that root's newest block.
+
+The spec's
+construction ("extend range given overlapping non-incl proof") tiles the range with
+**B-wide hops**: a window SMT root as of ordinal `o` proves non-inclusion over the B
+blocks `[o-B+1, o]`, so tiles spaced ≤ B apart cover `[anchor, now]` contiguously —
+`⌈(now − anchor)/B⌉` hops, each a `HistoricalNonInclusion` authenticated through the
+tree of old states. The server pins tiles to a **fixed B-grid** (ordinals ≡ B−1
+mod B, plus one tile at the tip): the verifier only needs ≤ B spacing, so grid
+tiles cover any anchor, and every client's range then addresses the *same*
+snapshots. Serving tiers (`tile_at_ordinal`): the live SMT (tip tile), a small
+in-`Ledger` RAM cache (LRU, newest ordinals protected from eviction), a
+**write-once disk store** (`<dir>/snapshots/<ordinal>.smt`, saved at commit time
+when the live SMT *is* the grid snapshot — serialization only, no re-hashing;
+loads authenticated against the history MMR), and last an O(B) deque rebuild.
+The disk store is **archive-only** (`LedgerConfig::persist_snapshots`, set by
+`unbounded_retention`, operator-tunable via `[archive] persist_snapshots` for
+disk-constrained archives) — it grows without bound, so a vRPC persists nothing
+and stays B′-bounded. The original implementation notes reported rebuilds of
+roughly 0.2 ms/nullifier with SMT work dominating, but did not record the machine
+or revision. Measure with `crates/core/examples/snapshot_bench.rs` before making
+a performance claim; disk reloads avoid rebuilding the tree.
+
+**Built (interim, no PCD):** `RangeNonInclusion { anchor_block:
+BlockCommitment, tiles: Vec<HistoricalNonInclusion> }` in
+`ledger/mod.rs` — the unbounded `Vec` of window tiles, `verify` opening the
+anchor block under the anchor root, walking every tile, checking overlap
+coverage from the anchor block's ordinal (the tile ordinal is bound via
+`MmrAccumulator::verify_inclusion_at`), and requiring the last tile to be the
+newest leaf of the root the tiles verify under. Produced by
+`Ledger::range_non_inclusion` on every ledger shape; served by the vRPC (within
+B') and the archive (any gap — the dormant-client fallback) as
+`RangeNonInclusionResponse` over `GET /non-inclusion-range/{hex}/{anchor}`,
+with clients on both. The verifier re-checks every tile; this gives executable
+range verification, not a proof of end-to-end protocol soundness. The growing
+vector does not fit the intended fixed-size recursive proof interface.
+
+**Consumed client-side by a spend:** `Wallet::verify_lifetime_uniqueness` checks a
+`RangeNonInclusionResponse` for the wallet's next nullifier against the wallet's *own*
+anchor root and its own known `B` — the anchor is never read out of the
+response, which is what stops a server shrinking the range (by opening a later
+block, or by stopping short of the tip) to trivialise it. `crates/wallet/src/service.rs`'s
+`finalise` runs it before fresh signing when a vRPC is configured, tiles from the vRPC within B' and the
+archive beyond, and then moves the wallet onto the range's signed root so the
+sigil anchors where its exclusion evidence was checked.
+
+**Still not enforced by the publisher.** Consensus keeps enforcing uniqueness over `B`
+only. A publisher-side check would mean trusting a *client-supplied* anchor, which is
+exactly the trivialisable case: the wallet's anchor is trustworthy to the wallet
+because it is its own verified key history, but nothing transported alongside a sigil
+binds an anchor to the account. That binding is the account-chain PCD — the
+recursive `AccountValidityProof` the relations thread forward, still a stub — so
+wire enforcement in once it exists.
+
+**Later (with PCD):** replace the growing `Vec` with a **fixed-size** proof that folds
+one B-hop at a time into a single constant-size object, produced by the archival node's
+recursive prover. The `Vec` can't enter a circuit; the fold is what makes it bounded.

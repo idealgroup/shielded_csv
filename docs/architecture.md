@@ -1,0 +1,73 @@
+# Architecture
+
+Crate boundaries and node roles. Start here when locating a change.
+
+## Layout
+
+A Cargo workspace, `crates/*`:
+
+- `glass-core` — the protocol: hashing, IDs/keys/addresses, account state,
+  sigils, coins, relations, the consensus ledger (accumulators, persistence),
+  the vRPC/archive proof services and their `*Response` types. No async, no
+  network; builds for `wasm32-unknown-unknown`. Test fixtures in
+  `glass_core::testing` behind the `testing` feature.
+- `glass-wallet` — `Wallet`, the HTTP clients (publisher, vRPC, archive), and
+  `WalletService`: the payment flows over a platform-supplied `Transport` and
+  `Storage`, returning values rather than printing. Builds for wasm32 too;
+  this is what the CLI, web and iOS wallets drive.
+- `glass-node` — DA layer, publisher, the axum servers, config, `glass node`.
+- `glass-cli` — the `glass` binary (`glass wallet` lives here) and the e2e
+  tests.
+- `glass-wallet-wasm` — wasm-bindgen bindings (`GlassWallet`) over
+  `WalletService` for the browser; `scripts/build-wasm.sh` builds the
+  package the web app loads. Empty on native targets.
+
+The ledger sits in core rather than node because the relation checkers'
+tests need a real ledger to produce proofs against, and a dev-dependency
+cycle would compile core twice with incompatible types.
+
+```mermaid
+flowchart LR
+    CLI[glass-cli] --> Wallet[glass-wallet: WalletService]
+    WASM[glass-wallet-wasm] --> Wallet
+    Wallet --> Core[glass-core: states, relations, ledger]
+    Wallet -- HTTP --> Node[glass-node: publisher, vRPC, archive]
+    Node --> Core
+    Node -- bundles --> DA[Memory DA / Bitcoin Taproot annex]
+```
+
+The browser and iOS applications are consumers of the wallet library; their
+application source is outside this repository. Native builds leave the WASM
+binding empty; see [target validation](../CONTRIBUTING.md#browser-target).
+
+## Services (one binary, `glass node`; `crates/node/src/cli.rs`)
+
+`glass node` runs one shared `Ledger<S>`, one DA scan loop, one committer. Config sections
+toggle roles (`[publisher] enable = true`, `[vrpc]`, `[archive]`), bitcoin.conf
+style. The ledger takes the most capable shape any enabled role needs:
+
+- **Publisher** (`crates/node/src/publisher`) — accepts client transactions, enforces uniqueness
+  and anchor freshness (a sigil no block would take is refused at submit),
+  bundles sigils to DA, and commits scanned blocks into its ledger view. Rejects a
+  uniqueness proof whose SMT root isn't among the last B. It holds a `PublisherKey`
+  — its **protocol identity**, which signs the bundles it publishes — but **no
+  root-signing key**: the `ValidatorKey` that attests roots for clients lives on the
+  vRPC/archive, and `glass node` mints one of those and shares it across the enabled
+  serving services. Three distinct keys are in play: the DA *funding* key (`secret`,
+  signs the Bitcoin tx — pure plumbing), the publisher identity
+  (`[publisher] secret`), and the validator's root-signing key
+  (`validator_secret`).
+- **vRPC** (`crates/core/src/vrpc`, HTTP in `crates/node/src/vrpc.rs`) — signs the state root and serves non-inclusion / inclusion /
+  range / consistency proofs. `Vrpc` = `Pruned` (window queries only);
+  `FullVrpc` = `Archival`.
+- **Archive** (`crates/core/src/archive`, HTTP in `crates/node/src/archive.rs`) — `Ledger<Archival>` with unbounded retention; keeps
+  all sigils and serves full-history inclusion + historical/range non-inclusion.
+  `ArchiveApi`.
+
+HTTP endpoints for all three services are listed in [API.md](../API.md).
+
+Config: one `glass_coins.toml`, CLI > file > default, `deny_unknown_fields`. See
+the [example config](../config/glass_coins.example.toml) and
+[Mutinynet config](../config/mutinynet.toml).
+The Mutinynet config references a **test-only** key that must only ever be funded
+on Mutinynet.
