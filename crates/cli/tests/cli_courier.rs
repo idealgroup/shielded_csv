@@ -8,13 +8,14 @@ use std::sync::Arc;
 use secp256k1::SecretKey;
 
 use glass_core::claim::sigil::PublisherKey;
-use glass_core::ledger::ValidatorKey;
+use glass_core::ledger::{StateRoot, ValidatorKey};
 use glass_core::resource::value::Value;
 use glass_core::vrpc::{FullVrpc, VrpcConfig};
+use glass_node::courier::{CourierLimits, CourierStore};
 use glass_node::da::memory::MemoryDa;
 use glass_node::da::{NullifierDa, NullifierScanner};
 use glass_node::publisher::{Publisher, PublisherConfig, server as publisher_server};
-use glass_wallet::Wallet;
+use glass_wallet::{CoinProof, Wallet};
 use tokio::sync::Mutex;
 
 /// A publisher and a vRPC over one in-memory DA, both served on ephemeral
@@ -24,6 +25,7 @@ struct Nodes {
     publisher: Arc<Mutex<Publisher<MemoryDa>>>,
     vrpc: Arc<Mutex<FullVrpc>>,
     publisher_url: String,
+    courier: Arc<CourierStore>,
     courier_url: String,
     courier_dir: PathBuf,
     vrpc_url: String,
@@ -58,15 +60,11 @@ impl Nodes {
         .await;
         let publisher_url = serve(publisher_server::router(publisher.clone())).await;
         let courier_dir = scratch("courier-store");
-        let store = Arc::new(
-            glass_node::courier::CourierStore::open(
-                courier_dir.clone(),
-                glass_node::courier::CourierLimits::default(),
-            )
-            .unwrap(),
-        );
-        let courier_url = serve(glass_node::courier::router(store)).await;
+        let courier =
+            Arc::new(CourierStore::open(courier_dir.clone(), CourierLimits::default()).unwrap());
+        let courier_url = serve(glass_node::courier::router(courier.clone())).await;
         Self {
+            courier,
             courier_url,
             courier_dir,
             da,
@@ -214,8 +212,22 @@ async fn courier_delivery_and_receive_through_the_binary() {
         load(&alice_key).history()[0].status,
         glass_wallet::Status::Delivered
     );
+    let (ok, proof, err) = glass(&dir, &alice_key, &flags, &["coin-proof", &code]).await;
+    assert!(ok, "{err}");
+    let mut forged: CoinProof = proof.parse().unwrap();
+    forged.account.anchor = StateRoot([0xab; 32]);
+    let first = nodes.courier.list(&bob.address(), 0).unwrap()[0].posted_at;
+    nodes
+        .courier
+        .post(
+            &bob.address(),
+            &glass_core::wire::encode(&forged),
+            first - 1,
+        )
+        .unwrap();
     let (ok, out, err) = glass(&dir, &bob_key, &flags, &["receive"]).await;
     assert!(ok, "{err}");
+    assert!(err.contains("skipped"), "{err}");
     assert!(
         out.contains("received 3 from the courier; balance is now 3"),
         "{out}"

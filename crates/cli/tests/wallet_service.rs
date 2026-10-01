@@ -518,11 +518,15 @@ async fn exchange_moves_proofs_through_the_courier() {
     courier
         .post(&to, &glass_core::wire::encode(&unknown), first - 1)
         .unwrap();
+    courier.post(&to, b"not a coin proof", first).unwrap();
     let report = bob.exchange().await.unwrap();
     assert_eq!(report.received.len(), 1);
     assert_eq!(report.deferred, 1);
+    assert_eq!(report.rejected, 1);
     assert_eq!(bob.balance(), Value(3));
-    assert!(bob.exchange().await.unwrap().received.is_empty());
+    let again = bob.exchange().await.unwrap();
+    assert!(again.received.is_empty());
+    assert_eq!(again.rejected, 0);
     assert!(alice.exchange().await.unwrap().delivered.is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }

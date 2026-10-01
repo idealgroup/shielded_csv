@@ -19,8 +19,9 @@ pub enum Direction {
 /// publisher), becomes `Published` once the publisher holds the sigil that
 /// finalises it, and `Confirmed` once the account has ratcheted on that
 /// sigil's publication — the coin is timed and provable from then on.
-/// Only a sent, confirmed payment becomes `Delivered`, once its proof has
-/// been handed to a courier.
+/// Only a sent, confirmed payment becomes `Delivered`: its proof was handed
+/// to the courier once, and the courier drops it after its TTL;
+/// `wallet coin-proof --deliver` sends it again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     Pending,

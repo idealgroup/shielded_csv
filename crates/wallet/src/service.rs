@@ -1074,6 +1074,7 @@ impl WalletService {
                         self.seen.insert(entry.id);
                         exchange.rejected += 1;
                     }
+                    Err(e @ (Error::MissingConfig(_) | Error::UntrustedRoot)) => return Err(e),
                     Err(_) => exchange.deferred += 1,
                 }
             }

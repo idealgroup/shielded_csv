@@ -617,14 +617,15 @@ impl Wallet {
         })
     }
 
-    /// Sent payments ratcheted on whose proof no courier holds yet.
+    /// Sent payments ratcheted on whose proof has not been handed to a courier.
     pub fn undelivered_payments(&self) -> impl Iterator<Item = &Transfer> {
         self.history
             .iter()
             .filter(|t| t.direction == Direction::Sent && t.status == Status::Confirmed)
     }
 
-    /// Mark sent payment `id` delivered; false unless it is confirmed.
+    /// Mark sent payment `id` delivered, its proof handed to the courier
+    /// once; false unless it is confirmed.
     pub fn mark_delivered(&mut self, id: u64) -> bool {
         if let Some(t) = self
             .history

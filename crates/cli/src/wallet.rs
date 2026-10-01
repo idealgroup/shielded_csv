@@ -29,9 +29,10 @@
 //! wallet status                                 # query the publisher
 //! ```
 //!
-//! With a configured `--courier`, `ratchet` delivers every newly finalised
-//! proof, `coin-proof --deliver` retries a delivery, and `receive` without
-//! a proof pulls every issued address's mailbox.
+//! With a configured `--courier`, `ratchet` delivers every confirmed
+//! payment's proof not yet delivered, `coin-proof --deliver` retries a
+//! delivery, and `receive` without a proof pulls every issued address's
+//! mailbox.
 //!
 //! The account state (seed, balance, coins) is persisted to `--keyfile`.
 
@@ -691,8 +692,6 @@ fn read_handoff(s: &str) -> anyhow::Result<String> {
     })
 }
 
-/// Receive a coin: verify the sender's coin proof, attest its anchor, place
-/// the coin's time in this wallet's history, and credit it.
 fn require_courier(courier: Option<&str>) -> anyhow::Result<&str> {
     courier.context("no courier configured: pass --courier or set [wallet] courier")
 }
@@ -709,6 +708,8 @@ fn mark_delivered(wallet: &mut Wallet, identifier: &[u8; 32]) {
     }
 }
 
+/// Receive a coin: verify the sender's coin proof, attest its anchor, place
+/// the coin's time in this wallet's history, and credit it.
 // Open question (maintainer): should the wallet own its service endpoints
 // (vrpc/validator/archive), possibly persisted in the keyfile, instead of
 // threading them per-call?
@@ -1107,7 +1108,7 @@ async fn ratchet(
             // root this proof is verified against, and its sent coins take that
             // root as their time. Persist it, or the next transition would be
             // built on a state no relation accepts.
-            let coins = wallet.ratchet(&publication, &validator, &consistency)?;
+            wallet.ratchet(&publication, &validator, &consistency)?;
             // The transaction that carried the sigil, for the payments it
             // finalised. A link only, so a node that cannot answer leaves
             // it out.
@@ -1126,11 +1127,12 @@ async fn ratchet(
                 wallet.link_publication(&nullifier, &location.txid);
             }
             write_keyfile(keyfile, &wallet.to_keyfile())?;
-            if let Some(courier) = courier {
+            let pending: Vec<_> = wallet.undelivered_payments().cloned().collect();
+            if let Some(courier) = courier.filter(|_| !pending.is_empty()) {
                 let client = CourierClient::new(courier);
                 let mut delivered = 0;
-                for coin in coins {
-                    let code = CoinCode::new(&coin);
+                for transfer in pending {
+                    let code = transfer.coin_code();
                     let result = async {
                         let proof = wallet.coin_proof(&code)?;
                         client.deliver(&proof).await?;
@@ -1139,7 +1141,7 @@ async fn ratchet(
                     .await;
                     match result {
                         Ok(()) => {
-                            mark_delivered(&mut wallet, &coin.identifier);
+                            wallet.mark_delivered(transfer.id);
                             write_keyfile(keyfile, &wallet.to_keyfile())?;
                             delivered += 1;
                         }
