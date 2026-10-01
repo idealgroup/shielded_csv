@@ -14,8 +14,8 @@ upstream guidance. Commands run from the repo root.
    equal. Distinguish the account anchor, latest ledger state, sigil anchor, and
    publication root. A proof endpoint chosen by a witness is not a trusted bound.
 2. Trace it through `crates/core/src/relations`, `state/account`, and the wallet
-   constructor/caller. For Initialise/Ratchet, inspect the shared `check_advance`
-   plus exclusion and publication checks before editing either relation.
+   constructor/caller. For Ratchet, inspect `check_advance` plus the exclusion
+   and publication checks before editing it.
 3. Classify evidence: Rust witness assertions, hash/Merkle verification, external
    validator authentication, or the recursive PCD stub. `AccountValidityProof`
    currently exposes three fields; it does not cryptographically certify the

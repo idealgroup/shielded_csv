@@ -54,18 +54,18 @@ below is an implementation guide, not an exhaustive conformance or security audi
 
 | Topic | Current implementation | Spec / next decision |
 | --- | --- | --- |
-| Post-genesis keys | BIP32 children derived from `(seed, ID accumulator, index)` | Spec requests freshly sampled keys; retain this difference explicitly until key generation is changed |
+| Ephemeral keys | BIP32 children derived from `(seed, ID accumulator, index)`, the genesis key included | Spec requests freshly sampled keys; retain this difference explicitly until key generation is changed |
+| Genesis key binding | Identity is `H(accumulator ‖ P ‖ salt)`; the genesis relation checks it by hashing, with no Initialise relation, committed nonce, or stored challenge | Spec derives `x = H(id)` and checks `k + e·x = s` against a nonce committed at genesis; see [wallet keys](wallet.md) for why hashing the key in is sound |
 | Coin identifiers | Relation enforces `coin_identifier` over the post-debit state, index, recipient, amount | Spec permits a recipient-unique identifier without prescribing this derivation |
 | Publication lookup | `/inclusion/{nullifier}` returns the first matching stored publication | Spec lookup also takes the account anchor and returns the first publication at or after it; the endpoint has no anchor parameter |
-| Genesis retry | Wallet proves a pending sigil dead, clears it, and draws a fresh nonce | Real PCD must regenerate the genesis proof and replay pre-initialisation transitions; no recursive prover exists yet |
 
 The snapshot already specifies the received SMT, immutable sent accumulator with
-a finalised watermark, proof-supplied coin time, genesis nonce policy, history
+a finalised watermark, proof-supplied coin time, history
 MMR genesis leaf, and archive publication serving. These are not open divergences.
 Use [historical design notes](spec/design-notes.md) only for design history.
 
-Archive storage still involves a deliberate tradeoff: it keeps 192-byte sigil
-records (nullifier, commitment, signature, challenge, publisher) plus block
+Archive storage still involves a deliberate tradeoff: it keeps 160-byte sigil
+records (nullifier, commitment, signature, publisher) plus block
 metadata so it can reconstruct publication proofs from a nullifier alone. A
 64-byte `(nullifier, leaf_hash)` log would require the requester to supply the
 missing preimage. Revisit only if disk pressure or settled proof query patterns

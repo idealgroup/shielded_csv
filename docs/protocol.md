@@ -18,8 +18,7 @@ The unit written to DA is a **bundle**: `Bundle { publisher, sigils, sig }`
 (`claim::sigil`) — the sigils a publisher collected, annotated with its x-only
 identity and BIP340-signed over a fixed canonical preimage
 (`bundle_signing_message`, protocol format: `publisher ‖ count_le ‖ sigil…`, each
-sigil in its 192-byte `canonical_bytes` form, including the anchor and the
-signature's BIP340 challenge). Ingest verifies
+sigil in its 160-byte `canonical_bytes` form, including the anchor). Ingest verifies
 the signature under the key the bundle *names* and rejects the whole payload if it
 fails, exactly like an undecodable one. There is deliberately **no allowlist** —
 the DA layer is open, so consensus cannot stop foreign publications; what the
@@ -27,8 +26,9 @@ signature buys is that every accepted sigil has a cryptographically attributable
 submitter, which is what the `(sigil, publisher)` leaf, fee attribution, and future
 preconfirmation accountability need. `BlockOutcome::publishers` reports the
 attribution per block; the sigil log records it per sigil. The DA format is
-versioned by the txid **marker prefix** (`marker = "5c03"` = bundle v3, the
-Keccak-hashed protocol; "5c02" was the SHA-256-hashed v2), so scanners of
+versioned by the txid **marker prefix** (`marker = "5c04"` = bundle v4, sigils
+without a stored Schnorr challenge; "5c03" carried the challenge, "5c02" was
+the SHA-256-hashed v2), so scanners of
 different versions never see each other's publications.
 
 The payload inside a bundle is a **sigil**: an **account-state transition**
@@ -36,13 +36,9 @@ The payload inside a bundle is a **sigil**: an **account-state transition**
 the old ephemeral x-only pubkey `P` — a **commitment to the account state being
 finalised** `cm(Σ)` (the spec's `ξ = (Σ.pubkey, cm(Σ), sig, anchor)`), an
 **anchor** (the signer's most recent `StateRoot::digest()`), and a BIP340 Schnorr
-signature by `P` over `H(0x07 ‖ cm(Σ) ‖ anchor)`, carrying its BIP340 challenge `e`,
-which ingest recomputes and checks (the leaf commits `e`, and the Initialise
-relation reads it as a witness). The commitment is to Σ — the state `P`
-belongs to, with the outgoing coin already in its `sentCoins` — *not* the
-successor: it is what `check_advance` opens against the finalised state. The
-challenge in `k + e·x = s` is BIP340's tagged SHA-256 challenge over the nonce
-point, public key, and signing message (which binds commitment and anchor).
+signature by `P` over `H(0x06 ‖ cm(Σ) ‖ anchor)`. The commitment is to Σ — the
+state `P` belongs to, with the outgoing coin already in its `sentCoins` — *not*
+the successor: it is what `check_advance` opens against the finalised state.
 `Wallet::finalise` therefore
 commits the state it signs; the keys rotate at the ratchet. Publishing it atomically
 nullifies the old state (by exposing `P`) and finalises it; the publisher
