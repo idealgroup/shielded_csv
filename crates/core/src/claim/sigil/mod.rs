@@ -89,12 +89,14 @@ pub struct Sigil {
     /// Commitment to new account state
     pub msg: AccountStateCommitment,
     /// The most recent ledger [`StateRoot`](crate::ledger::StateRoot) before this sigil's publication
-    /// ([`StateRoot::digest`](crate::ledger::StateRoot::digest)), signed alongside `msg`. Lets a (future) fork
-    /// check reject a sigil anchored to a block not on the canonical chain,
-    /// so it can't be replayed onto a different fork.
+    /// ([`StateRoot::digest`](crate::ledger::StateRoot::digest)), signed alongside `msg`. Must be
+    /// one of the last `A` roots of the ledger's history, which the publisher
+    /// checks at submit and ingest checks per block; a bundle groups its
+    /// sigils by it on the wire. Lets a (future) fork check reject a sigil
+    /// anchored to a block not on the canonical chain, so it can't be
+    /// replayed onto a different fork.
     ///
-    /// TODO: not yet enforced anywhere — no fork handling exists yet, so this
-    /// is carried but unchecked. Wire in once fork detection lands.
+    /// TODO: fork-consistency is not checked — no fork handling exists yet.
     pub anchor: Digest,
     /// Signature
     pub sig: Signature,
@@ -329,20 +331,24 @@ pub fn decode_bundle(bytes: &[u8]) -> Option<Bundle> {
         for entry in entries.as_chunks::<ENTRY_BYTES>().0 {
             let (pubkey, entry) = entry.split_first_chunk::<32>()?;
             let (msg, sig) = entry.split_first_chunk::<32>()?;
-            sigils.push(Sigil {
+            let sigil = Sigil {
                 pubkey: PublicKey::from_bytes(*pubkey).ok()?,
                 msg: AccountStateCommitment(*msg),
                 anchor: *anchor,
                 sig: Signature(schnorr::Signature::from_slice(sig).ok()?),
-            });
+            };
+            if sigils
+                .last()
+                .is_some_and(|last| publication_order(last) >= publication_order(&sigil))
+            {
+                return None;
+            }
+            sigils.push(sigil);
         }
         previous = Some((anchor, count));
         rest = tail;
     }
-    let ordered = sigils
-        .windows(2)
-        .all(|pair| publication_order(&pair[0]) < publication_order(&pair[1]));
-    if sigils.is_empty() || !ordered {
+    if sigils.is_empty() {
         return None;
     }
     Some(Bundle {

@@ -238,9 +238,10 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         Some(self.key.sign(self.queue.drain(..take).collect()))
     }
 
-    /// Return a drained-but-unpublished bundle to the front of the queue. A
-    /// sigil whose nullifier was submitted again while the bundle was out is
-    /// not returned: a bundle carrying one nullifier twice is rejected whole.
+    /// Return a drained-but-unpublished bundle to the front of the queue. The
+    /// queue holds one sigil per nullifier ([`Self::submit`] refuses a
+    /// second), so a sigil whose nullifier was submitted again while the
+    /// bundle was out is not returned.
     pub fn requeue(&mut self, sigils: Vec<Sigil>) {
         let sigils: Vec<Sigil> = sigils
             .into_iter()
