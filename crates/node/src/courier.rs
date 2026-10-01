@@ -30,13 +30,17 @@ use crate::rpc::{OCTET_STREAM, parse_address};
 pub const MAX_PROOF_BYTES: usize = 512 * 1024;
 /// Seconds between sweeps of expired entries.
 pub const SWEEP_SECS: u64 = 3600;
+/// Least an entry is charged against the store cap, so tiny bodies cannot
+/// fill the disk with files and mailbox directories.
+pub const ENTRY_FLOOR: u64 = 4096;
 
 /// How much the courier holds, and for how long.
 #[derive(Debug, Clone, Copy)]
 pub struct CourierLimits {
     /// Entries per mailbox; a full mailbox refuses new ones.
     pub mailbox_cap: usize,
-    /// Body bytes across every mailbox, since anyone can open one.
+    /// Bytes across every mailbox, since anyone can open one; each entry
+    /// counts at least [`ENTRY_FLOOR`].
     pub store_cap_bytes: u64,
     /// Seconds an entry is kept after it was posted.
     pub ttl_secs: u64,
@@ -125,6 +129,11 @@ fn entries(dir: &Path) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
+/// What `entry` counts against the store cap.
+fn charge(entry: &Entry) -> u64 {
+    entry.size.max(ENTRY_FLOOR)
+}
+
 fn entry_path(dir: &Path, entry: &Entry) -> PathBuf {
     dir.join(format!(
         "{:020}-{}.proof",
@@ -139,7 +148,7 @@ fn expire(store: &mut Store, dir: &Path, ttl: u64, now: u64) -> io::Result<(Vec<
     for entry in entries(dir)? {
         if now >= entry.posted_at.saturating_add(ttl) {
             fs::remove_file(entry_path(dir, &entry))?;
-            store.bytes -= entry.size;
+            store.bytes -= charge(&entry);
             removed += 1;
         } else {
             kept.push(entry);
@@ -164,10 +173,7 @@ impl CourierStore {
                     fs::remove_file(file.path())?;
                 }
             }
-            bytes += entries(&mailbox.path())?
-                .iter()
-                .map(|e| e.size)
-                .sum::<u64>();
+            bytes += entries(&mailbox.path())?.iter().map(charge).sum::<u64>();
         }
         Ok(Self {
             store: Mutex::new(Store { dir, bytes }),
@@ -191,8 +197,12 @@ impl CourierStore {
         if entries.len() >= self.limits.mailbox_cap {
             return Err(PostError::MailboxFull);
         }
-        let size = body.len() as u64;
-        if size > self.limits.store_cap_bytes.saturating_sub(store.bytes) {
+        let entry = Entry {
+            id,
+            size: body.len() as u64,
+            posted_at: now,
+        };
+        if charge(&entry) > self.limits.store_cap_bytes.saturating_sub(store.bytes) {
             return Err(PostError::StoreFull);
         }
         fs::create_dir_all(&dir)?;
@@ -201,18 +211,8 @@ impl CourierStore {
         let mut file = File::create(&tmp)?;
         file.write_all(body)?;
         file.sync_all()?;
-        fs::rename(
-            &tmp,
-            entry_path(
-                &dir,
-                &Entry {
-                    id,
-                    size,
-                    posted_at: now,
-                },
-            ),
-        )?;
-        store.bytes += size;
+        fs::rename(&tmp, entry_path(&dir, &entry))?;
+        store.bytes += charge(&entry);
         File::open(&dir)?.sync_all()?;
         Ok(Posted { id, new: true })
     }
@@ -419,7 +419,7 @@ mod tests {
     fn limits() -> CourierLimits {
         CourierLimits {
             mailbox_cap: 2,
-            store_cap_bytes: 64,
+            store_cap_bytes: 2 * ENTRY_FLOOR,
             ttl_secs: 10,
         }
     }
@@ -472,12 +472,16 @@ mod tests {
     fn courier_reopen_cleans_temporary_files_and_restores_total() {
         let dir = scratch();
         let address = Address([1; 32]);
-        let store = CourierStore::open(dir.clone(), limits()).unwrap();
+        let limits = CourierLimits {
+            store_cap_bytes: ENTRY_FLOOR,
+            ..limits()
+        };
+        let store = CourierStore::open(dir.clone(), limits).unwrap();
         store.post(&address, &[1; 64], 1).unwrap();
         let tmp = dir.join(hex::encode(address.0)).join(".tmp-leftover");
         fs::write(&tmp, b"partial").unwrap();
         drop(store);
-        let store = CourierStore::open(dir.clone(), limits()).unwrap();
+        let store = CourierStore::open(dir.clone(), limits).unwrap();
         assert!(!tmp.exists());
         assert!(matches!(
             store.post(&Address([2; 32]), b"x", 2),
@@ -485,6 +489,20 @@ mod tests {
         ));
         assert_eq!(store.sweep(11).unwrap(), 1);
         assert!(store.post(&address, &[2; 64], 11).unwrap().new);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn courier_charges_tiny_entries_the_floor() {
+        let dir = scratch();
+        let store = CourierStore::open(dir.clone(), limits()).unwrap();
+        for i in 0..2 {
+            store.post(&Address([i; 32]), b"x", 1).unwrap();
+        }
+        assert!(matches!(
+            store.post(&Address([2; 32]), b"x", 1),
+            Err(PostError::StoreFull)
+        ));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -512,6 +530,43 @@ mod tests {
                 let _ = stream.write_all(&vec![1; length]);
                 let mut response = String::new();
                 let _ = stream.read_to_string(&mut response);
+                assert!(
+                    response.starts_with(&format!("HTTP/1.1 {expected}")),
+                    "{response}"
+                );
+            }
+        })
+        .await
+        .unwrap();
+        server.abort();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn courier_router_rejects_bad_id_and_isolates_mailboxes() {
+        let dir = scratch();
+        let store = Arc::new(CourierStore::open(dir.clone(), limits()).unwrap());
+        let id = hex::encode(store.post(&Address([1; 32]), b"proof", now()).unwrap().id);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server =
+            tokio::spawn(async move { axum::serve(listener, router(store)).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let cases = [
+                (hex::encode([1; 32]), id.clone(), "200"),
+                (hex::encode([1; 32]), "bad".to_string(), "400"),
+                (hex::encode([2; 32]), id, "404"),
+            ];
+            for (address, id, expected) in cases {
+                let mut stream = std::net::TcpStream::connect(addr).unwrap();
+                write!(
+                    stream,
+                    "GET /courier/{address}/{id} HTTP/1.1\r\nHost: localhost\r\n\
+                     Connection: close\r\n\r\n"
+                )
+                .unwrap();
+                let mut response = String::new();
+                stream.read_to_string(&mut response).unwrap();
                 assert!(
                     response.starts_with(&format!("HTTP/1.1 {expected}")),
                     "{response}"

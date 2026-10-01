@@ -72,7 +72,7 @@ addr = "127.0.0.1:8110"
 data_dir = ".data/courier"
 # Maximum proofs per mailbox
 mailbox_cap = 64
-# Maximum total stored body bytes in MiB
+# Maximum total stored bytes in MiB; each proof counts at least 4 KiB
 store_cap_mb = 1024
 # Proof lifetime in hours
 ttl_hours = 168

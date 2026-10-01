@@ -65,9 +65,17 @@ are 64-character hex digests; an entry's id is the hash of its raw body.
 
 `MAX_PROOF_BYTES` is 512 KiB. Defaults are 64 entries per mailbox, 1 GiB
 store-wide, and a 7-day TTL, configurable through `[courier] mailbox_cap`,
-`store_cap_mb` (MiB), and `ttl_hours`. Full mailboxes/stores refuse new entries
-without evicting existing ones. Expiry is checked on mailbox access and by an
-hourly sweep; `[courier] data_dir` is required.
+`store_cap_mb` (MiB), and `ttl_hours`; each entry counts at least 4 KiB against
+the store cap. Full mailboxes/stores refuse new entries without evicting
+existing ones. Expiry is checked on mailbox access and by an hourly sweep;
+`[courier] data_dir` is required.
+
+An address is the read capability for its mailbox: anyone holding it can list
+and fetch every proof posted to it, and coin proofs are stored in plaintext.
+Hand each payer its own address (`wallet address --new`). Posting is open and
+unpriced, so anyone can fill the store, after which deliveries are refused
+(`507`) until entries expire. A wallet pulling lists every address it has
+issued from one client, so the courier can link them.
 
 The courier may lose or withhold proofs; receivers verify every proof themselves,
 with the same caveat as the rest of this demo: the client-side PCD proof system
