@@ -528,5 +528,25 @@ async fn exchange_moves_proofs_through_the_courier() {
     assert!(again.received.is_empty());
     assert_eq!(again.rejected, 0);
     assert!(alice.exchange().await.unwrap().delivered.is_empty());
+
+    // A failure of the wallet's own services, here an unreachable vRPC, fails
+    // the exchange rather than deferring the entry.
+    alice.pay(to, Value(2)).await.unwrap();
+    nodes.flush_and_scan().await;
+    alice.sync().await.unwrap();
+    assert_eq!(alice.exchange().await.unwrap().delivered, vec![1]);
+    let storage = MemoryStorage::new();
+    storage.save(&bob.wallet().to_keyfile()).await.unwrap();
+    let mut offline = WalletService::open(
+        Network {
+            vrpc: Some("http://127.0.0.1:1".into()),
+            ..network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(offline.exchange().await, Err(Error::Rpc(_))));
     std::fs::remove_dir_all(dir).unwrap();
 }

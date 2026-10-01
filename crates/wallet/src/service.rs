@@ -286,8 +286,8 @@ pub struct Exchange {
     pub received: Vec<Transfer>,
     /// Entries that can never be credited; not fetched again this session.
     pub rejected: usize,
-    /// Entries not creditable yet (e.g. an anchor no service can chain);
-    /// retried next exchange.
+    /// Entries whose anchor or coin time no configured proof service can
+    /// chain yet; retried next exchange.
     pub deferred: usize,
 }
 
@@ -1074,8 +1074,8 @@ impl WalletService {
                         self.seen.insert(entry.id);
                         exchange.rejected += 1;
                     }
-                    Err(e @ (Error::MissingConfig(_) | Error::UntrustedRoot)) => return Err(e),
-                    Err(_) => exchange.deferred += 1,
+                    Err(Error::Pruned(_)) => exchange.deferred += 1,
+                    Err(e) => return Err(e),
                 }
             }
         }
