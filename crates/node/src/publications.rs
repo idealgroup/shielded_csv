@@ -1,0 +1,305 @@
+//! Where scanned publications sit on the DA layer: the transaction that
+//! carried each sigil, and the block each ledger root came out of. Wallets
+//! link their transfers to a block explorer through it.
+//!
+//! The scan loop records one [`PublishedBlock`] per nullifier-bearing block
+//! it commits; the index is persisted as JSON lines under the node's data
+//! dir and reloaded on start. The memory DA has no transactions, so a node
+//! running on it leaves the index empty and every lookup answers `404`.
+//!
+//! Routes (merged into the vRPC and archive routers, JSON):
+//! - `GET /publication/{nullifier}` — `{ txid, height, block_hash }` of the
+//!   transaction carrying the sigil with that nullifier.
+//! - `GET /publications/{root}` — `{ height, block_hash, txids }` of the
+//!   block whose commit produced the ledger root `root`.
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use axum::{
+    Json, Router,
+    extract::{Path as UrlPath, State},
+    http::StatusCode,
+    response::IntoResponse,
+    routing::get,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::rpc::parse_nullifier;
+use glass_core::claim::sigil::decode_bundle;
+use glass_core::ledger::StateRoot;
+
+/// Basename of the JSON-lines file the index persists to.
+pub const INDEX_FILE: &str = "publications.jsonl";
+
+/// One DA block's publications, keyed by the transaction that carried each.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedBlock {
+    pub height: u32,
+    /// The block hash, display hex.
+    pub block_hash: String,
+    /// The ledger root after this block, hex.
+    pub root: String,
+    pub txs: Vec<PublishedTx>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedTx {
+    /// The transaction id, display hex.
+    pub txid: String,
+    /// The nullifiers of the sigils in the transaction's bundle, hex.
+    pub nullifiers: Vec<String>,
+}
+
+impl PublishedBlock {
+    /// Index a scanned block from its publications' payloads: each is a
+    /// bundle whose sigils' nullifiers the transaction is recorded under.
+    /// Undecodable payloads are skipped, as ingest rejects them.
+    pub fn new<'a>(
+        height: u32,
+        block_hash: [u8; 32],
+        root: StateRoot,
+        publications: impl IntoIterator<Item = (String, &'a [u8])>,
+    ) -> Self {
+        let txs = publications
+            .into_iter()
+            .filter_map(|(txid, payload)| {
+                let bundle = decode_bundle(payload)?;
+                Some(PublishedTx {
+                    txid,
+                    nullifiers: bundle
+                        .sigils
+                        .iter()
+                        .map(|s| hex::encode(s.nullifier().0))
+                        .collect(),
+                })
+            })
+            .collect();
+        Self {
+            height,
+            block_hash: hex::encode(block_hash),
+            root: hex::encode(root.digest()),
+            txs,
+        }
+    }
+}
+
+/// `GET /publication/{nullifier}`: the transaction carrying a sigil.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicationLocation {
+    pub txid: String,
+    pub height: u32,
+    pub block_hash: String,
+}
+
+/// `GET /publications/{root}`: the publications of the block a root came
+/// out of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockPublications {
+    pub height: u32,
+    pub block_hash: String,
+    pub txids: Vec<String>,
+}
+
+#[derive(Default)]
+struct Inner {
+    blocks: Vec<PublishedBlock>,
+    /// Root hex → index into `blocks`.
+    by_root: HashMap<String, usize>,
+    /// Nullifier hex → (block, tx) indices; the latest publication wins.
+    by_nullifier: HashMap<String, (usize, usize)>,
+    file: Option<File>,
+}
+
+/// A shared, cloneable index handle.
+#[derive(Clone, Default)]
+pub struct PublicationIndex(Arc<Mutex<Inner>>);
+
+impl std::fmt::Debug for PublicationIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublicationIndex").finish_non_exhaustive()
+    }
+}
+
+impl PublicationIndex {
+    /// An index persisted to `<dir>/publications.jsonl`, loading whatever
+    /// the file already holds.
+    pub fn open(dir: &Path) -> io::Result<Self> {
+        let path: PathBuf = dir.join(INDEX_FILE);
+        std::fs::create_dir_all(dir)?;
+        let mut inner = Inner::default();
+        if let Ok(file) = File::open(&path) {
+            for line in BufReader::new(file).lines() {
+                let block = serde_json::from_str(&line?)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                inner.insert(block);
+            }
+        }
+        inner.file = Some(OpenOptions::new().append(true).create(true).open(&path)?);
+        Ok(Self(Arc::new(Mutex::new(inner))))
+    }
+
+    /// Record a committed block, appending it to the file when persisted.
+    pub fn record(&self, block: PublishedBlock) -> io::Result<()> {
+        let mut inner = self.0.lock().unwrap();
+        if let Some(file) = &mut inner.file {
+            let mut line = serde_json::to_string(&block)?;
+            line.push('\n');
+            file.write_all(line.as_bytes())?;
+            file.flush()?;
+        }
+        inner.insert(block);
+        Ok(())
+    }
+
+    /// The transaction carrying the sigil with this nullifier.
+    pub fn publication(&self, nullifier: &[u8; 32]) -> Option<PublicationLocation> {
+        let inner = self.0.lock().unwrap();
+        let &(b, t) = inner.by_nullifier.get(&hex::encode(nullifier))?;
+        let block = &inner.blocks[b];
+        Some(PublicationLocation {
+            txid: block.txs[t].txid.clone(),
+            height: block.height,
+            block_hash: block.block_hash.clone(),
+        })
+    }
+
+    /// The publications of the block whose commit produced `root`.
+    pub fn publications_at(&self, root: &StateRoot) -> Option<BlockPublications> {
+        let inner = self.0.lock().unwrap();
+        let block = &inner.blocks[*inner.by_root.get(&hex::encode(root.digest()))?];
+        Some(BlockPublications {
+            height: block.height,
+            block_hash: block.block_hash.clone(),
+            txids: block.txs.iter().map(|t| t.txid.clone()).collect(),
+        })
+    }
+
+    /// The JSON routes over this index, to merge into a service's router.
+    pub fn router(&self) -> Router {
+        Router::new()
+            .route("/publication/{nullifier}", get(publication))
+            .route("/publications/{root}", get(publications_at))
+            .with_state(self.clone())
+    }
+}
+
+impl Inner {
+    fn insert(&mut self, block: PublishedBlock) {
+        let b = self.blocks.len();
+        self.by_root.insert(block.root.clone(), b);
+        for (t, tx) in block.txs.iter().enumerate() {
+            for nullifier in &tx.nullifiers {
+                self.by_nullifier.insert(nullifier.clone(), (b, t));
+            }
+        }
+        self.blocks.push(block);
+    }
+}
+
+async fn publication(
+    State(index): State<PublicationIndex>,
+    UrlPath(nullifier): UrlPath<String>,
+) -> impl IntoResponse {
+    let nullifier = match parse_nullifier(&nullifier) {
+        Ok(nullifier) => nullifier,
+        Err(response) => return response,
+    };
+    match index.publication(&nullifier) {
+        Some(location) => Json(location).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            "no publication carries this nullifier",
+        )
+            .into_response(),
+    }
+}
+
+async fn publications_at(
+    State(index): State<PublicationIndex>,
+    UrlPath(root): UrlPath<String>,
+) -> impl IntoResponse {
+    let root = match parse_nullifier(&root) {
+        Ok(root) => StateRoot(root),
+        Err(response) => return response,
+    };
+    match index.publications_at(&root) {
+        Some(block) => Json(block).into_response(),
+        None => (StatusCode::NOT_FOUND, "no indexed block produced this root").into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glass_core::testing::{bundle, sigil};
+
+    fn block(height: u32, root: u8) -> PublishedBlock {
+        let payload = bundle(&[sigil(height as u128)]);
+        PublishedBlock::new(
+            height,
+            [height as u8; 32],
+            StateRoot([root; 32]),
+            [(format!("{height:064x}"), payload.as_slice())],
+        )
+    }
+
+    #[test]
+    fn indexes_nullifiers_and_roots() {
+        let index = PublicationIndex::default();
+        let first = block(1, 0xa1);
+        index.record(first.clone()).unwrap();
+        index.record(block(2, 0xa2)).unwrap();
+
+        let nullifier = hex::decode(&first.txs[0].nullifiers[0]).unwrap();
+        let location = index.publication(nullifier.as_slice().try_into().unwrap());
+        assert_eq!(
+            location,
+            Some(PublicationLocation {
+                txid: format!("{:064x}", 1),
+                height: 1,
+                block_hash: hex::encode([1u8; 32]),
+            })
+        );
+        assert_eq!(
+            index.publications_at(&StateRoot([0xa2; 32])),
+            Some(BlockPublications {
+                height: 2,
+                block_hash: hex::encode([2u8; 32]),
+                txids: vec![format!("{:064x}", 2)],
+            })
+        );
+        assert_eq!(index.publication(&[0u8; 32]), None);
+        assert_eq!(index.publications_at(&StateRoot([0; 32])), None);
+    }
+
+    #[test]
+    fn reloads_from_disk() {
+        let dir = std::env::temp_dir().join(format!("publications-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let index = PublicationIndex::open(&dir).unwrap();
+        index.record(block(1, 0xa1)).unwrap();
+        index.record(block(2, 0xa2)).unwrap();
+        drop(index);
+
+        let reloaded = PublicationIndex::open(&dir).unwrap();
+        assert_eq!(
+            reloaded
+                .publications_at(&StateRoot([0xa1; 32]))
+                .unwrap()
+                .height,
+            1
+        );
+        assert_eq!(
+            reloaded
+                .publications_at(&StateRoot([0xa2; 32]))
+                .unwrap()
+                .height,
+            2
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

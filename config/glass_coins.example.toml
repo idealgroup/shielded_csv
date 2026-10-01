@@ -70,3 +70,6 @@ keyfile = ".data/wallet.bin"
 #publisher = "http://127.0.0.1:8080"
 #vrpc = "http://127.0.0.1:8090"
 #archive = "http://127.0.0.1:8100"
+# Block explorer of the DA chain, for links to the transactions carrying
+# the wallet's sigils (`history`, `ratchet`, `receive`)
+#explorer = "https://mutinynet.com"

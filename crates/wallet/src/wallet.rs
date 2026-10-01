@@ -193,7 +193,7 @@ pub struct Wallet {
 
 /// The keyfile format [`Persisted`] is written in. [`Wallet::from_keyfile`]
 /// refuses any other.
-const KEYFILE_FORMAT: u32 = 4;
+const KEYFILE_FORMAT: u32 = 5;
 
 /// The persisted form of a wallet: the committed [`AccountState`] plus the
 /// wallet-only material around it. Also the constructor argument for
@@ -599,6 +599,7 @@ impl Wallet {
             nullifier: None,
             status: Status::Confirmed,
             timestamp: None,
+            txid: None,
         });
         Ok(())
     }
@@ -624,6 +625,24 @@ impl Wallet {
     pub fn stamp_last_transfer(&mut self, timestamp: Option<u64>) {
         if let Some(last) = self.history.last_mut() {
             last.timestamp = timestamp;
+        }
+    }
+
+    /// Link the most recent transfer to the DA transaction carrying its
+    /// sigil.
+    pub fn link_last_transfer(&mut self, txid: String) {
+        if let Some(last) = self.history.last_mut() {
+            last.txid = Some(txid);
+        }
+    }
+
+    /// Link every payment the sigil `nullifier` exposes finalises to the DA
+    /// transaction that carried it.
+    pub fn link_publication(&mut self, nullifier: &Nullifier, txid: &str) {
+        for t in &mut self.history {
+            if t.direction == Direction::Sent && t.nullifier == Some(*nullifier) {
+                t.txid = Some(txid.to_string());
+            }
         }
     }
 
@@ -789,6 +808,7 @@ impl Wallet {
             nullifier: Some(self.next_nullifier()),
             status: Status::Pending,
             timestamp: None,
+            txid: None,
         });
         Ok(coin)
     }

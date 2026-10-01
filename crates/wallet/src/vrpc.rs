@@ -6,7 +6,7 @@
 //! that verifies against it. A caller pins the validator's public key and
 //! checks it — see [`NonInclusionResponse::verify`].
 
-use crate::rpc::HttpClient;
+use crate::rpc::{BlockPublications, HttpClient, PublicationLocation};
 use crate::transport::SharedTransport;
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::{SignedRoot, StateRoot};
@@ -41,6 +41,26 @@ impl VrpcClient {
     /// should check [`SignedRoot::verify`] and that the validator is expected.
     pub async fn root(&self) -> Result<SignedRoot, ClientError> {
         self.http.root().await
+    }
+
+    /// Where the sigil with `nullifier` sits on the DA layer
+    /// (`GET /publication/{hex}`); `Ok(None)` if the vRPC has not indexed
+    /// it (HTTP 404).
+    pub async fn publication(
+        &self,
+        nullifier: &Nullifier,
+    ) -> Result<Option<PublicationLocation>, ClientError> {
+        self.http.publication(nullifier).await
+    }
+
+    /// The publications of the block whose commit produced `root`
+    /// (`GET /publications/{root}`); `Ok(None)` if the vRPC has not indexed
+    /// it (HTTP 404).
+    pub async fn publications_at(
+        &self,
+        root: &StateRoot,
+    ) -> Result<Option<BlockPublications>, ClientError> {
+        self.http.publications_at(root).await
     }
 
     /// Fetch a non-inclusion proof for `nullifier`
@@ -152,7 +172,11 @@ mod tests {
         );
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
 
-        let base = spawn_router(server::router(Arc::new(Mutex::new(vrpc)))).await;
+        let base = spawn_router(server::router(
+            Arc::new(Mutex::new(vrpc)),
+            Default::default(),
+        ))
+        .await;
         (base, pubkey)
     }
 
@@ -206,7 +230,11 @@ mod tests {
         let fresh = sigil(99).nullifier();
         let empty = StateRoot::genesis();
 
-        let base = spawn_router(server::router(Arc::new(Mutex::new(vrpc)))).await;
+        let base = spawn_router(server::router(
+            Arc::new(Mutex::new(vrpc)),
+            Default::default(),
+        ))
+        .await;
         let client = VrpcClient::new(base);
 
         // The range from the start of history to the tip round-trips and
@@ -256,7 +284,11 @@ mod tests {
             .try_advance_anchor(root_at_1, &from_genesis.proof)
             .unwrap();
 
-        let base = spawn_router(server::router(Arc::new(Mutex::new(vrpc)))).await;
+        let base = spawn_router(server::router(
+            Arc::new(Mutex::new(vrpc)),
+            Default::default(),
+        ))
+        .await;
         let client = VrpcClient::new(base);
 
         // Fetch the consistency proof over HTTP and advance the wallet's anchor

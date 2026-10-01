@@ -32,6 +32,8 @@ Window proofs within retention `B'`; same routes for pruned and full shapes.
 | `GET /non-inclusion-range/{nullifier}/{anchor}/{end}` | The same, ending at the root `{end}` and verifying under it — what a prover fetches after its sigil landed, to reach a root within `B` of the landing block; the signed root is `{end}`. |
 | `GET /inclusion/{nullifier}` | Inclusion of the `(sigil, publisher)` tuple within the retained blocks — what `ratchet` takes up: the publication proof of the wallet's own sigil, served under the root the ledger had right after the sigil's block (the account's anchor); `404` past `B'` (use archive). Same response type and verification as the archive's. |
 | `GET /consistency-roots/{from}/{to}` | History-MMR append-only proof between two roots — anchors a newer root to a trusted one; `404` if either root is not in the vRPC's history. |
+| `GET /publication/{nullifier}` | JSON `{ txid, height, block_hash }`: the DA transaction carrying the sigil with this nullifier, from the node's index of scanned publications — what `ratchet` records on a payment so a wallet can link it to a block explorer. `404` if the node has not indexed it (never scanned, or a DA layer without transactions, such as `memory`). |
+| `GET /publications/{root}` | JSON `{ height, block_hash, txids }`: the publications of the block whose commit produced the ledger root `{root}` — what `receive` looks up at the coin proof's anchor to link a received coin to the sender's publication. `404` if the node has not indexed it. |
 
 ## Archive
 
@@ -46,3 +48,5 @@ Full history, any gap. Standalone `Archive` or co-located `FullVrpc`.
 | `GET /non-inclusion-range/{nullifier}/{anchor}` | Range non-inclusion from the anchor root, any gap. |
 | `GET /non-inclusion-range/{nullifier}/{anchor}/{end}` | Range non-inclusion from the anchor root ending at `{end}`, any gap. |
 | `GET /consistency-roots/{from}/{to}` | History-MMR consistency between two roots, any gap. |
+| `GET /publication/{nullifier}` | JSON `{ txid, height, block_hash }`: the DA transaction carrying the sigil with this nullifier, from the node's index of scanned publications — what `ratchet` records on a payment so a wallet can link it to a block explorer. `404` if the node has not indexed it (never scanned, or a DA layer without transactions, such as `memory`). |
+| `GET /publications/{root}` | JSON `{ height, block_hash, txids }`: the publications of the block whose commit produced the ledger root `{root}` — what `receive` looks up at the coin proof's anchor to link a received coin to the sender's publication. `404` if the node has not indexed it. |

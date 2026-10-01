@@ -119,6 +119,9 @@ pub struct WalletSection {
     pub archive: Option<String>,
     /// Path to the wallet keyfile.
     pub keyfile: Option<PathBuf>,
+    /// The DA chain's block explorer (e.g. `https://mutinynet.com`), for
+    /// links to the transactions carrying the wallet's sigils.
+    pub explorer: Option<String>,
 }
 
 impl Config {

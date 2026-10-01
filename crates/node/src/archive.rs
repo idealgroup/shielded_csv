@@ -17,6 +17,9 @@
 //!   the root `end` (hex) and verifying under it.
 //! - `GET /consistency-roots/{from}/{to}` — a root-consistency proof between
 //!   two roots (hex), over any gap.
+//! - `GET /publication/{hex}`, `GET /publications/{root}` — where a sigil
+//!   and a root's block sit on the DA layer (JSON); see
+//!   [`PublicationIndex`].
 
 use std::sync::Arc;
 
@@ -30,6 +33,7 @@ use axum::{
 use serde::Serialize;
 use tokio::sync::Mutex;
 
+use crate::publications::PublicationIndex;
 use crate::rpc::{OCTET_STREAM, parse_nullifier};
 use glass_core::archive::{Archive, ArchiveApi};
 use glass_core::claim::sigil::Nullifier;
@@ -47,8 +51,12 @@ struct StatusResponse {
 }
 
 /// Build the archive API router over any shared [`ArchiveApi`] provider —
-/// a standalone [`Archive`] or a [`FullVrpc`](glass_core::vrpc::FullVrpc).
-pub fn router<A: ArchiveApi + Send + 'static>(archive: Arc<Mutex<A>>) -> Router {
+/// a standalone [`Archive`] or a [`FullVrpc`](glass_core::vrpc::FullVrpc) —
+/// and the node's publication index.
+pub fn router<A: ArchiveApi + Send + 'static>(
+    archive: Arc<Mutex<A>>,
+    index: PublicationIndex,
+) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/status", get(status::<A>))
@@ -67,16 +75,18 @@ pub fn router<A: ArchiveApi + Send + 'static>(archive: Arc<Mutex<A>>) -> Router 
             get(consistency_roots::<A>),
         )
         .with_state(archive)
+        .merge(index.router())
         .layer(crate::rpc::cors())
 }
 
 /// Bind `addr` and serve the archive API until the process exits.
 pub async fn serve<A: ArchiveApi + Send + 'static>(
     archive: Arc<Mutex<A>>,
+    index: PublicationIndex,
     addr: &str,
 ) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(archive)).await
+    axum::serve(listener, router(archive, index)).await
 }
 
 async fn health() -> &'static str {

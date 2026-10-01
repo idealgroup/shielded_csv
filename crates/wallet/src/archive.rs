@@ -5,7 +5,7 @@
 //! verifies against a validator-signed root, and the caller pins the
 //! validator's public key — see [`InclusionResponse::verify`].
 
-use crate::rpc::{ClientError, HttpClient};
+use crate::rpc::{BlockPublications, ClientError, HttpClient, PublicationLocation};
 use crate::transport::SharedTransport;
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::{SignedRoot, StateRoot};
@@ -37,6 +37,26 @@ impl ArchiveClient {
     /// should check [`SignedRoot::verify`] and that the validator is expected.
     pub async fn root(&self) -> Result<SignedRoot, ClientError> {
         self.http.root().await
+    }
+
+    /// Where the sigil with `nullifier` sits on the DA layer
+    /// (`GET /publication/{hex}`); `Ok(None)` if the archive has not indexed
+    /// it (HTTP 404).
+    pub async fn publication(
+        &self,
+        nullifier: &Nullifier,
+    ) -> Result<Option<PublicationLocation>, ClientError> {
+        self.http.publication(nullifier).await
+    }
+
+    /// The publications of the block whose commit produced `root`
+    /// (`GET /publications/{root}`); `Ok(None)` if the archive has not indexed
+    /// it (HTTP 404).
+    pub async fn publications_at(
+        &self,
+        root: &StateRoot,
+    ) -> Result<Option<BlockPublications>, ClientError> {
+        self.http.publications_at(root).await
     }
 
     /// Fetch a full-history inclusion proof for `nullifier`
@@ -125,7 +145,11 @@ mod tests {
         let mut archive = Archive::new(4, validator);
         archive.ingest_block(1, [bundle(&[sigil(1)])]);
 
-        let base = spawn_router(server::router(Arc::new(Mutex::new(archive)))).await;
+        let base = spawn_router(server::router(
+            Arc::new(Mutex::new(archive)),
+            Default::default(),
+        ))
+        .await;
         (base, pubkey)
     }
 
@@ -162,7 +186,11 @@ mod tests {
         }
         let fresh = sigil(99).nullifier();
 
-        let base = spawn_router(server::router(Arc::new(Mutex::new(archive)))).await;
+        let base = spawn_router(server::router(
+            Arc::new(Mutex::new(archive)),
+            Default::default(),
+        ))
+        .await;
         let client = ArchiveClient::new(base);
 
         // The archive tiles the whole gap from the very first leaf to the tip

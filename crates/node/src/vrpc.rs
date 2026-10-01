@@ -23,6 +23,9 @@
 //!   [`RootConsistencyResponse`](glass_core::vrpc::RootConsistencyResponse) proving
 //!   root `to` an append-only extension of root `from` (both hex; bincode);
 //!   404 if either is not in this vRPC's history.
+//! - `GET /publication/{hex}`, `GET /publications/{root}` — where a sigil
+//!   and a root's block sit on the DA layer (JSON); see
+//!   [`PublicationIndex`].
 
 use std::sync::Arc;
 
@@ -36,6 +39,7 @@ use axum::{
 use serde::Serialize;
 use tokio::sync::Mutex;
 
+use crate::publications::PublicationIndex;
 use crate::rpc::{OCTET_STREAM, parse_nullifier};
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::{SigilStore, StateRoot};
@@ -52,8 +56,8 @@ struct StatusResponse {
 }
 
 /// Build the vRPC API router over a shared [`VrpcService`] of either ledger
-/// shape (pruned `Vrpc` or `FullVrpc`).
-pub fn router<S>(vrpc: Arc<Mutex<VrpcService<S>>>) -> Router
+/// shape (pruned `Vrpc` or `FullVrpc`), and the node's publication index.
+pub fn router<S>(vrpc: Arc<Mutex<VrpcService<S>>>, index: PublicationIndex) -> Router
 where
     S: SigilStore + Send + 'static,
 {
@@ -76,16 +80,21 @@ where
             get(consistency_roots::<S>),
         )
         .with_state(vrpc)
+        .merge(index.router())
         .layer(crate::rpc::cors())
 }
 
 /// Bind `addr` and serve the vRPC API until the process exits.
-pub async fn serve<S>(vrpc: Arc<Mutex<VrpcService<S>>>, addr: &str) -> std::io::Result<()>
+pub async fn serve<S>(
+    vrpc: Arc<Mutex<VrpcService<S>>>,
+    index: PublicationIndex,
+    addr: &str,
+) -> std::io::Result<()>
 where
     S: SigilStore + Send + 'static,
 {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(vrpc)).await
+    axum::serve(listener, router(vrpc, index)).await
 }
 
 async fn health() -> &'static str {

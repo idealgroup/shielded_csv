@@ -37,6 +37,7 @@ use glass_core::archive::Archive;
 use crate::config::Config;
 use crate::da::memory::MemoryDa;
 use crate::da::{NullifierDa, NullifierScanner};
+use crate::publications::{PublicationIndex, PublishedBlock};
 use crate::publisher::server as publisher_server;
 use crate::publisher::{Publisher, PublisherConfig, server::SharedPublisher};
 use crate::vrpc as vrpc_server;
@@ -292,6 +293,8 @@ struct Services<D: NullifierDa> {
     vrpc: Option<WindowHandle>,
     archive: Option<HistoryHandle>,
     committer: Committer<D>,
+    /// Where each committed block's publications sit on the DA layer.
+    index: PublicationIndex,
     /// Enabled service names, for the block log.
     label: String,
 }
@@ -303,6 +306,7 @@ impl<D: NullifierDa> Clone for Services<D> {
             vrpc: self.vrpc.clone(),
             archive: self.archive.clone(),
             committer: self.committer.clone(),
+            index: self.index.clone(),
             label: self.label.clone(),
         }
     }
@@ -349,6 +353,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             vrpc: None,
             archive: Some(HistoryHandle::Own(archive.clone())),
             committer: Committer::Archive(archive),
+            index: open_index(a.data_dir.as_deref())?,
             label,
         });
     }
@@ -372,6 +377,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         .and_then(|a| a.data_dir.clone())
         .or_else(|| v_cfg.and_then(|v| v.data_dir.clone()))
         .or_else(|| p_cfg.and_then(|p| p.data_dir.clone()));
+    let index = open_index(data_dir.as_deref())?;
     let publisher_config = |p: &PublisherSettings| PublisherConfig {
         max_bundle_size: p.bundle,
         window_blocks: settings.window,
@@ -418,6 +424,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             vrpc: v_cfg.map(|_| WindowHandle::Full(service.clone())),
             archive: Some(HistoryHandle::Shared(service)),
             committer,
+            index,
             label,
         })
     } else {
@@ -450,9 +457,18 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             vrpc: v_cfg.map(|_| WindowHandle::Pruned(service)),
             archive: None,
             committer,
+            index,
             label,
         })
     }
+}
+
+/// The publication index persisted under `dir`, or an in-memory one.
+fn open_index(dir: Option<&std::path::Path>) -> anyhow::Result<PublicationIndex> {
+    Ok(match dir {
+        Some(dir) => PublicationIndex::open(dir).context("opening the publication index")?,
+        None => PublicationIndex::default(),
+    })
 }
 
 /// The DA height to resume scanning from: one past the committer's cursor
@@ -472,16 +488,19 @@ async fn commit_all<D: NullifierDa>(
     height: u32,
     block_hash: [u8; 32],
     payloads: &[Vec<u8>],
-) {
+) -> glass_core::ledger::BlockOutcome {
     match services
         .committer
         .commit(height, block_hash, payloads)
         .await
     {
-        Ok(o) => println!(
-            "block {height}: accepted {}, rejected {} ({})",
-            o.accepted, o.rejected, services.label
-        ),
+        Ok(o) => {
+            println!(
+                "block {height}: accepted {}, rejected {} ({})",
+                o.accepted, o.rejected, services.label
+            );
+            o
+        }
         Err(e) => die(e),
     }
 }
@@ -514,25 +533,27 @@ where
     }
     if let (Some(handle), Some(cfg)) = (&services.vrpc, &s.vrpc) {
         let addr = cfg.addr.clone();
+        let index = services.index.clone();
         println!("vRPC listening on http://{addr}");
         match handle.clone() {
             WindowHandle::Pruned(v) => {
-                set.spawn(async move { vrpc_server::serve(v, &addr).await });
+                set.spawn(async move { vrpc_server::serve(v, index, &addr).await });
             }
             WindowHandle::Full(v) => {
-                set.spawn(async move { vrpc_server::serve(v, &addr).await });
+                set.spawn(async move { vrpc_server::serve(v, index, &addr).await });
             }
         }
     }
     if let (Some(handle), Some(cfg)) = (&services.archive, &s.archive) {
         let addr = cfg.addr.clone();
+        let index = services.index.clone();
         println!("archive listening on http://{addr}");
         match handle.clone() {
             HistoryHandle::Own(a) => {
-                set.spawn(async move { archive_server::serve(a, &addr).await });
+                set.spawn(async move { archive_server::serve(a, index, &addr).await });
             }
             HistoryHandle::Shared(v) => {
-                set.spawn(async move { archive_server::serve(v, &addr).await });
+                set.spawn(async move { archive_server::serve(v, index, &addr).await });
             }
         }
     }
@@ -670,13 +691,22 @@ async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
                 };
                 let payloads: Vec<Vec<u8>> =
                     block.publications.iter().map(|p| p.data.clone()).collect();
-                commit_all(
-                    &services,
-                    block.height,
-                    block.hash.to_byte_array(),
-                    &payloads,
-                )
-                .await;
+                let block_hash = block.hash.to_byte_array();
+                let outcome = commit_all(&services, block.height, block_hash, &payloads).await;
+                if outcome.accepted > 0 {
+                    let indexed = PublishedBlock::new(
+                        block.height,
+                        block_hash,
+                        outcome.root,
+                        block
+                            .publications
+                            .iter()
+                            .map(|p| (p.handle.0.to_string(), p.data.as_slice())),
+                    );
+                    if let Err(e) = services.index.record(indexed) {
+                        die(e);
+                    }
+                }
             }
         });
     }
