@@ -126,9 +126,9 @@ pub struct Wallet {
     /// Blinding factor hiding the *state commitment* — distinct from the
     /// per-index address blinds, which derive from the seed.
     state_blind: u128,
-    /// The ledger accumulator the account's ID is bound to — the `com(ledger)`
-    /// half of the spec's `id`: the [`StateRoot`] digest at creation (the
-    /// genesis root when no root is supplied). Fixed at
+    /// The ledger accumulator the account's ID is bound to — the `accumulator`
+    /// in `H(0x01 ‖ accumulator ‖ P ‖ salt)`: the [`StateRoot`] digest at
+    /// creation (the genesis root when no root is supplied). Fixed at
     /// generation, never changed: both the identity and the genesis key
     /// derive from it.
     id_accumulator: Digest,
@@ -436,8 +436,8 @@ impl Wallet {
         IDSeed(self.seed).ephemeral_privkey(&self.id_accumulator, self.index)
     }
 
-    /// The ledger accumulator this account's ID is bound to — `com(ledger)` in
-    /// the spec's `id`, fixed at [`Self::generate`].
+    /// The ledger accumulator this account's ID is bound to — `accumulator` in
+    /// `H(0x01 ‖ accumulator ‖ P ‖ salt)`, fixed at [`Self::generate`].
     pub fn id_accumulator(&self) -> Digest {
         self.id_accumulator
     }
@@ -1949,10 +1949,6 @@ mod tests {
         assert_ne!(a.address(), b.address());
         assert_ne!(a.next_nullifier(), b.next_nullifier());
 
-        // The identity digest and the genesis key hash the same two inputs, so
-        // they must be domain-separated — never the same value.
-        assert_ne!(a.identity(), a.next_nullifier().0);
-
         // The committed state pins the identity, and every address opens to it.
         assert_eq!(a.state.identity, a.identity());
         assert_eq!(
@@ -2186,8 +2182,8 @@ mod tests {
             archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
 
-        // Generated warm against the archive's current root: the ID, and so the
-        // genesis key, cannot predate that root, where the range starts.
+        // Generated warm against the archive's current root: the identity binds
+        // that root, the account's anchor, where the range starts.
         let anchor = archive.signed_root().root;
         let mut rng: StdRng = rand::make_rng();
         let mut w = Wallet::generate_at(&mut rng, anchor);

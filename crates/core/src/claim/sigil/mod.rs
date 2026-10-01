@@ -347,6 +347,28 @@ mod tests {
     use super::*;
     use crate::testing::{publisher_key, sigil, test_publisher};
 
+    /// The sigil message and the inclusion leaf are protocol format, so their
+    /// outputs are pinned for fixed inputs.
+    #[test]
+    fn the_sigil_digests_are_pinned() {
+        let commitment = AccountStateCommitment([1u8; 32]);
+        assert_eq!(
+            hex::encode(signing_message(&commitment, [2u8; 32]).as_ref()),
+            "8237b1fee8286d4a9217bc10ca9d7882f6cec6f207d4111a5e14a7fb680cdca0"
+        );
+        let publisher = PrivateKey(SecretKey::from_slice(&[4u8; 32]).unwrap()).derive_pubkey();
+        let signature = Signature(schnorr::Signature::from_slice(&[3u8; 64]).unwrap());
+        assert_eq!(
+            hex::encode(inclusion_leaf(
+                &Nullifier(publisher.to_bytes()),
+                &commitment,
+                &signature,
+                &publisher,
+            )),
+            "f7afca6fb7e65dfbc576aeb7cfb77c028ad733db527e6b0227dbca6f21d90e45"
+        );
+    }
+
     #[test]
     fn the_inclusion_leaf_binds_every_component() {
         let (a, b) = (sigil(1), sigil(2));

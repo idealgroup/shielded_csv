@@ -297,6 +297,7 @@ mod tests {
             },
             crate::testing::validator_key(0xaa),
         );
+        let mut archive = crate::archive::Archive::new(window, crate::testing::validator_key(0xaa));
         let root_now =
             |v: &crate::vrpc::FullVrpc| v.non_inclusion(Nullifier::RESERVED).signed_root.root;
 
@@ -314,16 +315,19 @@ mod tests {
         let blind = 7u128;
         let key = id.genesis_privkey();
         let first_sigil = key.sign_account_state(&first.state.commit(blind), root.digest());
-        vrpc.ingest_block(1, [crate::testing::bundle(&[first_sigil])]);
-        vrpc.ingest_block(
-            2,
-            [crate::testing::bundle(&[crate::testing::sigil(1_000_002)])],
-        );
-        let after_filler = root_now(&vrpc);
-        vrpc.ingest_block(
-            3,
-            [crate::testing::bundle(&[crate::testing::sigil(1_000_003)])],
-        );
+        let blocks = [
+            crate::testing::bundle(&[first_sigil]),
+            crate::testing::bundle(&[crate::testing::sigil(1_000_002)]),
+            crate::testing::bundle(&[crate::testing::sigil(1_000_003)]),
+        ];
+        let mut after_filler = root;
+        for (height, block) in (1..).zip(blocks) {
+            vrpc.ingest_block(height, [block.clone()]);
+            archive.ingest_block(height, [block]);
+            if height == 2 {
+                after_filler = root_now(&vrpc);
+            }
+        }
         let signed_against = root_now(&vrpc);
 
         // Consensus accepts the twin's publication under the same key.
@@ -336,8 +340,17 @@ mod tests {
         assert_eq!(publication.commitment, twin_sigil.msg);
         let published_at = publication.signed_root.root;
 
-        // The only exclusion range the key has starts after its first
-        // publication, not at the anchor the identity binds.
+        // A range from the anchor the identity binds catches the first
+        // publication; the only one that verifies starts after it.
+        let from_bound = archive
+            .range_non_inclusion_as_of(twin_sigil.nullifier(), &root, &signed_against)
+            .expect("a full-history range from the bound anchor");
+        assert!(!from_bound.verify_against_root(
+            &signed_against,
+            &twin_sigil.nullifier(),
+            &root,
+            window,
+        ));
         let range = vrpc
             .range_non_inclusion_as_of(twin_sigil.nullifier(), &after_filler, &signed_against)
             .expect("the key is absent after its first publication");

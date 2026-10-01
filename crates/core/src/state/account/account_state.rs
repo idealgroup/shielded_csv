@@ -65,9 +65,9 @@ impl std::error::Error for BalanceError {}
 /// whoever can derive them: the wallet, from its seed and rotation index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountState {
-    /// The account's **identity**: its ID hashed
-    /// ([`IDSeed::identity`](crate::resource::id::IDSeed::identity)), which all
-    /// of its addresses open to.
+    /// The account's **identity**: its account id `H(0x01 ‖ accumulator ‖ P ‖
+    /// salt)` ([`IDSeed::identity`](crate::resource::id::IDSeed::identity)),
+    /// which all of its addresses open to.
     ///
     /// This is one pinned value, not one address — an account has arbitrarily
     /// many diversified addresses, and each is `H(identity ‖ blind_i)`. Pinning
