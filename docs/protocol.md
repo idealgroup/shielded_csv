@@ -25,10 +25,17 @@ the DA layer is open, so consensus cannot stop foreign publications; what the
 signature buys is that every accepted sigil has a cryptographically attributable
 submitter, which is what the `(sigil, publisher)` leaf, fee attribution, and future
 preconfirmation accountability need. `BlockOutcome::publishers` reports the
-attribution per block; the sigil log records it per sigil. The DA format is
-versioned by the txid **marker prefix** (`marker = "5c04"` = bundle v4, sigils
-without a stored Schnorr challenge; "5c03" carried the challenge, "5c02" was
-the SHA-256-hashed v2), so scanners of
+attribution per block; the sigil log records it per sigil. On the wire
+(`encode_bundle`, protocol format, hand-rolled rather than bincode since every
+node must agree on it byte for byte) each anchor is written once per group of
+sigils sharing it: `publisher ‖ sig ‖ (anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖
+sig){count})+`. `Bundle::signed` sorts the sigils by anchor, then nullifier, and
+`decode_bundle` admits only that unique encoding — strictly increasing sigils,
+groups of 1 to 255, an anchor starting a second group only after a full one —
+so the publisher's order is also the block tree's leaf order. The DA format is
+versioned by the txid **marker prefix** (`marker = "5c05"` = bundle v5, anchors
+grouped; "5c04" carried an anchor per sigil, "5c03" a stored Schnorr challenge,
+"5c02" was the SHA-256-hashed v2), so scanners of
 different versions never see each other's publications.
 
 The payload inside a bundle is a **sigil**: an **account-state transition**

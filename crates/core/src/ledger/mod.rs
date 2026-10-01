@@ -362,7 +362,7 @@ const SIDECAR_FILE: &str = "state.bin";
 /// The sidecar's on-disk format version. [`Sidecar::load`] refuses any other
 /// value, so a data directory written by an incompatible version fails with a
 /// clear error instead of a decode artifact.
-const SIDECAR_FORMAT: u32 = 5;
+const SIDECAR_FORMAT: u32 = 6;
 
 /// One retained nullifier-bearing block.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1485,7 +1485,7 @@ mod tests {
     #[test]
     fn duplicates_within_one_block_are_rejected() {
         let mut node = archival_test_node(2);
-        let outcome = node.ingest_block(1, [block(&[5, 5])]);
+        let outcome = node.ingest_block(1, [block(&[5]), block(&[5])]);
         assert_eq!((outcome.accepted, outcome.rejected), (1, 1));
     }
 
