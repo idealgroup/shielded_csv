@@ -55,13 +55,12 @@ below is an implementation guide, not an exhaustive conformance or security audi
 | Topic | Current implementation | Spec / next decision |
 | --- | --- | --- |
 | Ephemeral keys | BIP32 children derived from `(seed, ID accumulator, index)`, the genesis key included | Spec requests freshly sampled keys; retain this difference explicitly until key generation is changed |
-| Genesis key binding | Identity is `H(accumulator ‖ P ‖ salt)`; the genesis relation checks it by hashing, with no Initialise relation, committed nonce, or stored challenge | Spec derives `x = H(id)` and checks `k + e·x = s` against a nonce committed at genesis; see [wallet keys](wallet.md) for why hashing the key in is sound |
 | Coin identifiers | Relation enforces `coin_identifier` over the post-debit state, index, recipient, amount | Spec permits a recipient-unique identifier without prescribing this derivation |
 | Publication lookup | `/inclusion/{nullifier}` returns the first matching stored publication | Spec lookup also takes the account anchor and returns the first publication at or after it; the endpoint has no anchor parameter |
 
 The snapshot already specifies the received SMT, immutable sent accumulator with
-a finalised watermark, proof-supplied coin time, history
-MMR genesis leaf, and archive publication serving. These are not open divergences.
+a finalised watermark, proof-supplied coin time, the hash-bound genesis key,
+history MMR genesis leaf, and archive publication serving. These are not open divergences.
 Use [historical design notes](spec/design-notes.md) only for design history.
 
 Archive storage still involves a deliberate tradeoff: it keeps 160-byte sigil

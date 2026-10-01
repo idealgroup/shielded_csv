@@ -52,17 +52,15 @@ since the second spend of that key fails its exclusion range from the bound
 root. No relation ties the key to a scalar derived from the id, so no
 signing nonce is committed and every sigil is an ordinary BIP340 signature.
 
-This departs from the spec's `x = H(id)`, whose Initialise relation checks
-`k + e·x = s` against a nonce committed at genesis. With the key hashed into
-the id, `P` could be a key already published before the bound root — the
-genesis key is no longer forced fresh by derivation. That is sound: every
+With the key hashed into the id, `P` could be a key already published before
+the bound root — nothing forces the genesis key fresh. That is sound: every
 sigil committing to a state of this identity postdates the bound root (the
 commitment hashes the identity, which hashes the root), so the exclusion
 range from that root still catches any second spend of the account, and a
 publication under another identity can neither be ratcheted on here (its
 commitment differs) nor credit this identity's coins. It is the same argument
 the spec already relies on for every key after genesis, which the prover
-draws freely. Only the holder of `x` can make a key recur, and the only
+draws freely. Only the holder of a key's secret can make it recur, and the only
 account it can hurt is one spendable by that key; the wallet derives the
 genesis key from the bound root so its own accounts never reuse one.
 

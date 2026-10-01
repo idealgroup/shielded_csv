@@ -1,11 +1,11 @@
 {
-  "retrieved": "2026-09-29",
+  "retrieved": "2026-10-01",
   "files": [
     {
       "path": "glass-coins.md",
       "source": "https://hackmd.io/H7BO61ART0CazAh752K2eQ/download",
-      "source_sha256": "d132d020afd9d4c8dbb6dfc5deba213689a78fa605285bdf1de2a2595260a4d9",
-      "sha256": "00cd319ac2c122afb1ac344fa46e909dac7ce2f780e4a22fd2e394d31198e23a"
+      "source_sha256": "3d2e0aa7faf4d7ab59536cf4075f16d6510e0997388ca706375bd68c443aa45c",
+      "sha256": "fe98cc0c92fc82e77916dbf04b0d7754321a60c067e9483999e4568beb170f8f"
     },
     {
       "path": "design-notes.md",
