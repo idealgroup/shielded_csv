@@ -207,7 +207,7 @@ pub fn inclusion_leaf(
 /// `(sigil, publisher)` leaf, fee attribution, and future preconf
 /// accountability all need that and nothing more. A pinned-publisher
 /// (permissioned) mode is a config option someone can add later.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Bundle {
     /// The publishing identity: a BIP340 x-only key, distinct from both the DA
     /// funding key and the validator's root-signing key.
@@ -342,7 +342,7 @@ pub fn decode_bundle(bytes: &[u8]) -> Option<Bundle> {
     let ordered = sigils
         .windows(2)
         .all(|pair| publication_order(&pair[0]) < publication_order(&pair[1]));
-    if !ordered {
+    if sigils.is_empty() || !ordered {
         return None;
     }
     Some(Bundle {
