@@ -15,13 +15,12 @@ Read [wallet lifecycle](../../../docs/wallet.md) and the relevant part of
    pending sigil before submission. A retry sends identical bytes; account
    mutation while pending is refused. `UnknownAnchor` keeps it pending;
    `StaleAnchor` requires authenticated death evidence before replacement.
-   Genesis replacement draws a new nonce. Never clear pending state merely
-   because a request timed out.
+   Never clear pending state merely because a request timed out.
 3. Trace receipt through `CoinProof`, the pinned validator and history proof,
    recipient opening, and identifier-based replay check. A `CoinCode` is only
    the sender's handle. A coin's time comes from the proof's account anchor.
-4. For recovery changes, preserve the persisted genesis nonce, pending sigil,
-   coin witnesses, and counters. The seed does not restore the full wallet.
+4. For recovery changes, preserve the persisted pending sigil, coin witnesses,
+   and counters. The seed does not restore the full wallet.
    `Wallet::build` reconstructs keys and validates coin roots and pending fields;
    a keyfile schema change needs an explicit version/compatibility decision.
 5. Reproduce the affected flow with in-memory DA and local storage. Run

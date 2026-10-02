@@ -17,7 +17,6 @@ glass-node = { path = "crates/node" }
 rand = { version = "0.10.0", features = ["std_rng", "sys_rng"] }
 bitcoin = "0.32"
 secp256k1 = { version = "0.29", features = ["global-context", "serde"] }
-secp256k1-sys = "0.10"
 esplora-client = { version = "0.12", default-features = false, features = ["async-https-rustls", "tokio"] }
 hex = "0.4"
 tokio = { version = "1", features = ["time", "macros", "rt", "rt-multi-thread", "net", "sync"] }

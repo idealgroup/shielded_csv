@@ -28,8 +28,7 @@ Three structures hang off that one root:
 1. **Per-block sigil tree** (`ledger/block_tree.rs`) — a binary Merkle tree over
    the block's accepted sigils, its root in that block's history leaf. The leaf is
    the spec's `(sigil, publisher)` tuple:
-   `H(nullifier ‖ cm(σ) ‖ sig ‖ e ‖ publisher)`, where `e` is the signature's
-   BIP340 challenge — one flat tagged `hash_bytes`
+   `H(nullifier ‖ cm(σ) ‖ sig ‖ publisher)` — one flat tagged `hash_bytes`
    (`claim::sigil::inclusion_leaf`) over fixed-width components. The tree is `merkle_cbt`'s complete binary tree — its shape is
    fixed by the leaf count, with no duplicated trailing node — and
    `hash_bytes`/`hash_pair` tag separation rules out leaf/inner-node ambiguity.
@@ -105,8 +104,7 @@ uniqueness is non-inclusion over the whole range from the account's anchor to
 now, where the anchor is the root the account's current key became spendable
 under — the spec's `AccountState` field of the same name (`AccountState::anchor`,
 "the ledger MMR root in which this account was finalised"). For the genesis key
-that is the root the **ID** bound at `generate` (which per spec *is*
-`H(seed, com(ledger))`, so the key cannot predate that root); for every later
+that is the root the identity binds; for every later
 key it is the root the ledger had right after the block the sigil committing
 it landed in. **Both ends of a range are roots, and each is located in
 history by a proof rather than by a number**: the range carries the anchor

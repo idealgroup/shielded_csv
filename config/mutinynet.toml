@@ -8,10 +8,10 @@ window = 8
 # Shared TEST-ONLY key (public in this repo); fund via https://faucet.mutinynet.com/
 secret = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
 
-# Protocol version marker: "5c03" = sigil-bundle v3 (Keccak duplex-sponge
-# hashing). Publications are mined to this txid prefix, so a v2 scanner never
-# sees them and this scanner never sees v2's.
-marker = "5c03"
+# Protocol version marker: "5c04" = sigil-bundle v4 (sigils without a stored
+# Schnorr challenge). Publications are mined to this txid prefix, so a v3
+# scanner never sees them and this scanner never sees v3's.
+marker = "5c04"
 
 # Demo validator pubkey; services sign with the matching demo key
 validator = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"

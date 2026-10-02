@@ -33,7 +33,7 @@ Rust changes. For documentation-only changes, review the edited text and links.
 | Hash / canonical encoding | `cargo test --locked -p glass-core hash::tests` | MORPS vectors, framing, domain separation; also test the changed serializer |
 | Consensus / persistence | `cargo test --locked -p glass-core ledger::` | Window expiry, empty blocks, identical node roots, malformed proofs, reopen/crash cases |
 | Relation / witness | `cargo test --locked -p glass-core relations::` | Valid chain and a rejected violating witness |
-| Account state / keys | `cargo test --locked -p glass-wallet` | Frozen pending state, nonce policy, keyfile reconstruction, replay and recipient checks |
+| Account state / keys | `cargo test --locked -p glass-wallet` | Frozen pending state, keyfile reconstruction, replay and recipient checks |
 | Shared payment flow | `cargo test --locked -p glass-cli --test wallet_service` | Persistence before submit, retry, service events |
 | CLI handoff | `cargo test --locked -p glass-cli --test cli_flow --test cli_receive` | Full payment and bare-code rejection through the binary |
 | Publisher / HTTP / DA | `cargo test --locked -p glass-node` | Submit error classes, publisher identity, scanning and config |

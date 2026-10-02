@@ -16,9 +16,9 @@ use glass_core::{
 use rand::{RngExt, rngs::StdRng};
 
 fn account(rng: &mut StdRng) -> Account {
-    // The account's genesis key binds the seed *and* the ledger accumulator it
-    // is created against (the spec's `id = (seed, com(ledger))`), so the two
-    // are chosen together.
+    // The account's identity and genesis key both derive from the seed *and*
+    // the ledger accumulator it is created against, so the two are chosen
+    // together.
     let ledger_state = StateRoot::empty();
     let id = ID {
         randomness: IDSeed::random(rng),
