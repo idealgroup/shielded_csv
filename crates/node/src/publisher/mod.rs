@@ -238,9 +238,20 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         Some(self.key.sign(self.queue.drain(..take).collect()))
     }
 
-    /// Return a drained-but-unpublished bundle to the front of the queue, in
-    /// submission order.
+    /// Return a drained-but-unpublished bundle to the front of the queue. The
+    /// queue holds one sigil per nullifier ([`Self::submit`] refuses a
+    /// second), so a sigil whose nullifier was submitted again while the
+    /// bundle was out is not returned.
     pub fn requeue(&mut self, sigils: Vec<Sigil>) {
+        let sigils: Vec<Sigil> = sigils
+            .into_iter()
+            .filter(|sigil| {
+                !self
+                    .queue
+                    .iter()
+                    .any(|t| t.nullifier() == sigil.nullifier())
+            })
+            .collect();
         for (index, sigil) in sigils.into_iter().enumerate() {
             self.queue.insert(index, sigil);
         }
@@ -411,6 +422,22 @@ mod tests {
         assert_eq!(publisher.submit(sigil(1)), Ok(()));
         assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::AlreadyQueued));
         assert_eq!(publisher.pending(), 1);
+    }
+
+    /// A wallet resending its sigil while the bundle carrying it is out to
+    /// the DA layer queues it again; a failed publish must not return a
+    /// second copy.
+    #[test]
+    fn requeue_skips_nullifiers_queued_meanwhile() {
+        let mut publisher = publisher(8);
+        publisher.submit(sigil(1)).unwrap();
+        publisher.submit(sigil(2)).unwrap();
+        let bundle = publisher.next_bundle().unwrap();
+        assert_eq!(publisher.submit(sigil(1)), Ok(()));
+        publisher.requeue(bundle.sigils);
+        assert_eq!(publisher.pending(), 2);
+        let bundle = publisher.next_bundle().unwrap();
+        assert!(decode_bundle(&encode_bundle(&bundle)).is_some());
     }
 
     #[test]

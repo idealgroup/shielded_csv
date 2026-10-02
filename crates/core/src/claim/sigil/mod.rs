@@ -89,12 +89,14 @@ pub struct Sigil {
     /// Commitment to new account state
     pub msg: AccountStateCommitment,
     /// The most recent ledger [`StateRoot`](crate::ledger::StateRoot) before this sigil's publication
-    /// ([`StateRoot::digest`](crate::ledger::StateRoot::digest)), signed alongside `msg`. Lets a (future) fork
-    /// check reject a sigil anchored to a block not on the canonical chain,
-    /// so it can't be replayed onto a different fork.
+    /// ([`StateRoot::digest`](crate::ledger::StateRoot::digest)), signed alongside `msg`. Must be
+    /// one of the last `A` roots of the ledger's history, which the publisher
+    /// checks at submit and ingest checks per block; a bundle groups its
+    /// sigils by it on the wire. Lets a (future) fork check reject a sigil
+    /// anchored to a block not on the canonical chain, so it can't be
+    /// replayed onto a different fork.
     ///
-    /// TODO: not yet enforced anywhere — no fork handling exists yet, so this
-    /// is carried but unchecked. Wire in once fork detection lands.
+    /// TODO: fork-consistency is not checked — no fork handling exists yet.
     pub anchor: Digest,
     /// Signature
     pub sig: Signature,
@@ -207,7 +209,7 @@ pub fn inclusion_leaf(
 /// `(sigil, publisher)` leaf, fee attribution, and future preconf
 /// accountability all need that and nothing more. A pinned-publisher
 /// (permissioned) mode is a config option someone can add later.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Bundle {
     /// The publishing identity: a BIP340 x-only key, distinct from both the DA
     /// funding key and the validator's root-signing key.
@@ -240,8 +242,10 @@ pub fn bundle_signing_message(publisher: &PublicKey, sigils: &[Sigil]) -> Messag
 }
 
 impl Bundle {
-    /// Sign `sigils` as `keypair`'s bundle.
-    pub fn signed(keypair: &Keypair, sigils: Vec<Sigil>) -> Self {
+    /// Sign `sigils` as `keypair`'s bundle, sorted into the order
+    /// [`encode_bundle`] publishes them in: by anchor, then nullifier.
+    pub fn signed(keypair: &Keypair, mut sigils: Vec<Sigil>) -> Self {
+        sigils.sort_by_key(publication_order);
         let publisher = PublicKey(XOnlyPublicKey::from_keypair(keypair).0);
         let message = bundle_signing_message(&publisher, &sigils);
         let sig = SECP256K1.sign_schnorr_no_aux_rand(&message, keypair);
@@ -265,16 +269,93 @@ impl Bundle {
     }
 }
 
-/// Serialise a bundle for publication on the DA layer.
+/// The order a bundle's sigils are signed and published in.
+fn publication_order(sigil: &Sigil) -> (Digest, Nullifier) {
+    (sigil.anchor, sigil.nullifier())
+}
+
+/// Most sigils one anchor group holds: its count is a single byte.
+const GROUP_MAX: usize = u8::MAX as usize;
+
+/// Bytes per sigil inside an anchor group: its canonical form minus the anchor.
+const ENTRY_BYTES: usize = 32 + 32 + 64;
+
+/// Serialise a bundle for publication on the DA layer, each anchor written
+/// once per group of sigils sharing it:
+///
+/// ```text
+/// bundle = publisher ‖ sig ‖ group+                      // 32 ‖ 64
+/// group  = anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖ sig){count}
+///                                                        // 32 ‖ 1 ‖ 128 each
+/// ```
+///
+/// **This layout is protocol format.** A bundle's encoding is unique, which
+/// [`decode_bundle`] enforces: the sigils strictly increase by anchor, then
+/// nullifier (the order [`Bundle::signed`] sorts them into), every group
+/// holds 1 to 255 of them, and an anchor starts a second group only after a
+/// full one.
 pub fn encode_bundle(bundle: &Bundle) -> Vec<u8> {
-    crate::wire::encode(bundle)
+    let mut bytes = Vec::with_capacity(96 + bundle.sigils.len() * (33 + ENTRY_BYTES));
+    bytes.extend_from_slice(&bundle.publisher.to_bytes());
+    bytes.extend_from_slice(&bundle.sig.0.serialize());
+    for run in bundle.sigils.chunk_by(|a, b| a.anchor == b.anchor) {
+        for group in run.chunks(GROUP_MAX) {
+            bytes.extend_from_slice(&group[0].anchor);
+            bytes.push(group.len() as u8);
+            for sigil in group {
+                bytes.extend_from_slice(&sigil.nullifier().0);
+                bytes.extend_from_slice(&sigil.msg.0);
+                bytes.extend_from_slice(&sigil.sig.0.serialize());
+            }
+        }
+    }
+    bytes
 }
 
 /// Deserialise a DA-layer payload back into a bundle; `None` unless `bytes` is
-/// exactly one bincode-encoded bundle with no trailing data. **Does not check
+/// exactly one bundle in its unique [`encode_bundle`] form. **Does not check
 /// the signature** — see [`Bundle::verify`], which ingest applies.
 pub fn decode_bundle(bytes: &[u8]) -> Option<Bundle> {
-    crate::wire::decode_exact(bytes)
+    let (publisher, rest) = bytes.split_first_chunk::<32>()?;
+    let (sig, mut rest) = rest.split_first_chunk::<64>()?;
+    let mut sigils = Vec::new();
+    let mut previous: Option<(&Digest, usize)> = None;
+    while !rest.is_empty() {
+        let (anchor, tail) = rest.split_first_chunk::<32>()?;
+        let (&count, tail) = tail.split_first()?;
+        let count = count as usize;
+        if count == 0 || previous.is_some_and(|(a, n)| a == anchor && n < GROUP_MAX) {
+            return None;
+        }
+        let (entries, tail) = tail.split_at_checked(count * ENTRY_BYTES)?;
+        for entry in entries.as_chunks::<ENTRY_BYTES>().0 {
+            let (pubkey, entry) = entry.split_first_chunk::<32>()?;
+            let (msg, sig) = entry.split_first_chunk::<32>()?;
+            let sigil = Sigil {
+                pubkey: PublicKey::from_bytes(*pubkey).ok()?,
+                msg: AccountStateCommitment(*msg),
+                anchor: *anchor,
+                sig: Signature(schnorr::Signature::from_slice(sig).ok()?),
+            };
+            if sigils
+                .last()
+                .is_some_and(|last| publication_order(last) >= publication_order(&sigil))
+            {
+                return None;
+            }
+            sigils.push(sigil);
+        }
+        previous = Some((anchor, count));
+        rest = tail;
+    }
+    if sigils.is_empty() {
+        return None;
+    }
+    Some(Bundle {
+        publisher: PublicKey::from_bytes(*publisher).ok()?,
+        sigils,
+        sig: Signature(schnorr::Signature::from_slice(sig).ok()?),
+    })
 }
 
 impl Claim for Sigil {
@@ -345,7 +426,8 @@ impl PublisherKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{publisher_key, sigil, test_publisher};
+    use crate::ledger::StateRoot;
+    use crate::testing::{publisher_key, sigil, sigil_anchored, test_publisher};
 
     /// The sigil message and the inclusion leaf are protocol format, so their
     /// outputs are pinned for fixed inputs.
@@ -449,5 +531,89 @@ mod tests {
         let other = publisher_key(9).sign(bundle.sigils.clone());
         assert!(other.verify());
         assert_ne!(other.publisher, bundle.publisher);
+    }
+
+    fn anchored(i: u128, anchor: u8) -> Sigil {
+        sigil_anchored(i, StateRoot([anchor; 32]))
+    }
+
+    fn entry(sigil: &Sigil) -> Vec<u8> {
+        [
+            &sigil.nullifier().0[..],
+            &sigil.msg.0,
+            &sigil.sig.0.serialize(),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn a_bundle_publishes_each_anchor_once_per_group() {
+        let bundle = test_publisher().sign(vec![anchored(1, 2), anchored(2, 1), anchored(3, 2)]);
+        let [a, b, c] = bundle.sigils[..] else {
+            panic!("three sigils")
+        };
+        assert_eq!((a.anchor, b.anchor, c.anchor), ([1; 32], [2; 32], [2; 32]));
+        assert!(b.nullifier() < c.nullifier());
+
+        let expected = [
+            &bundle.publisher.to_bytes()[..],
+            &bundle.sig.0.serialize(),
+            &[1; 32],
+            &[1],
+            &entry(&a),
+            &[2; 32],
+            &[2],
+            &entry(&b),
+            &entry(&c),
+        ]
+        .concat();
+        assert_eq!(encode_bundle(&bundle), expected);
+        assert_eq!(decode_bundle(&expected), Some(bundle));
+    }
+
+    #[test]
+    fn an_anchor_shared_by_more_than_255_sigils_takes_another_group() {
+        let bundle = test_publisher().sign((0..300).map(|i| anchored(i, 1)).collect());
+        let bytes = encode_bundle(&bundle);
+        assert_eq!(bytes.len(), 96 + 2 * 33 + 300 * ENTRY_BYTES);
+        assert_eq!(bytes[96 + 32], 255);
+        assert_eq!(bytes[96 + 33 + 255 * ENTRY_BYTES + 32], 45);
+        assert_eq!(decode_bundle(&bytes), Some(bundle));
+    }
+
+    #[test]
+    fn a_bundle_has_one_encoding() {
+        let key = test_publisher();
+        let bundle = key.sign(vec![anchored(1, 1), anchored(2, 1), anchored(3, 2)]);
+        let [a, b, c] = bundle.sigils[..] else {
+            panic!("three sigils")
+        };
+        let head = [&bundle.publisher.to_bytes()[..], &bundle.sig.0.serialize()].concat();
+        let group = |anchor: u8, sigils: &[Sigil]| {
+            let mut bytes = vec![anchor; 32];
+            bytes.push(sigils.len() as u8);
+            sigils.iter().for_each(|sigil| bytes.extend(entry(sigil)));
+            bytes
+        };
+        let decode = |groups: &[Vec<u8>]| decode_bundle(&[head.clone(), groups.concat()].concat());
+        assert_eq!(decode(&[group(1, &[a, b]), group(2, &[c])]), Some(bundle));
+
+        // Out of order within a group, or across groups.
+        assert!(decode(&[group(1, &[b, a]), group(2, &[c])]).is_none());
+        assert!(decode(&[group(2, &[c]), group(1, &[a, b])]).is_none());
+        // A sigil repeated.
+        assert!(decode(&[group(1, &[a, a, b]), group(2, &[c])]).is_none());
+        // An anchor split across groups short of a full one.
+        assert!(decode(&[group(1, &[a]), group(1, &[b]), group(2, &[c])]).is_none());
+        // An empty group.
+        assert!(decode(&[group(1, &[a, b]), group(2, &[c]), group(3, &[])]).is_none());
+        // A nullifier that is no x-only key.
+        let mut bad = group(2, &[c]);
+        bad[33..65].fill(0);
+        assert!(decode(&[group(1, &[a, b]), bad]).is_none());
+        // Truncated, or with trailing bytes.
+        let bytes = encode_bundle(&key.sign(vec![a, b, c]));
+        assert!(decode_bundle(&bytes[..bytes.len() - 1]).is_none());
+        assert!(decode_bundle(&[&bytes[..], &[0]].concat()).is_none());
     }
 }
