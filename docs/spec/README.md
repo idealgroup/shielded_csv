@@ -1,11 +1,11 @@
 # Protocol source snapshots
 
 [Glass Coins](glass-coins.md) is the protocol reference. Its title records
-ideal.group as author and 24 September 2026 as its last revision. The
+ideal.group as author and 1 October 2026 as its last revision. The
 [older design notes](design-notes.md) are historical background and contain
 superseded terminology and proposals. Use the protocol reference when they differ.
 
-Retrieved on **29 September 2026** from the two sources previously referenced by
+Retrieved on **1 October 2026** from the two sources previously referenced by
 the repository. [sources.json](sources.json) records each source URL, the SHA-256
 of downloaded bytes, and the SHA-256 of the checked-in file. These are retrieval
 snapshots of mutable documents, not immutable upstream revision identifiers.

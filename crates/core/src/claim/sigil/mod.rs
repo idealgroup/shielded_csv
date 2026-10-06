@@ -1,5 +1,4 @@
-use bitcoin::hashes::{Hash as _, sha256};
-use secp256k1::{Keypair, Message, SECP256K1, Scalar, SecretKey, XOnlyPublicKey, schnorr};
+use secp256k1::{Keypair, Message, SECP256K1, SecretKey, XOnlyPublicKey, schnorr};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -7,7 +6,6 @@ use crate::{
     hash::{Digest, hash_bytes},
     ledger::HistoricalNonInclusion,
     resource::id::{ID, PrivateKey, PublicKey, tag},
-    state::account::schnorr_sig::sign_with_custom_nonce,
     state::ledger::Validator,
 };
 
@@ -29,46 +27,14 @@ impl AccountStateCommitment {
 }
 
 /// A BIP340 Schnorr signature over the account-state commitment, made with
-/// the nullified state's ephemeral key, paired with its Fiat–Shamir
-/// challenge `e = h(P, R, msg)` (protocol format: every signature carries
-/// its `e`, not only the genesis one).
-///
-/// Consensus independently re-derives `e` when it verifies the underlying
-/// `(R, s)` signature ([`Sigil::verify`]), so this stored copy is carried but
-/// not (yet) cross-checked against that derivation — mirroring
-/// [`Sigil::anchor`]'s "signed but unchecked" status. What it is for: the
-/// Initialise relation's `k + e·x = s` check
-/// (`relations::state_transition::initialise`) takes `e` as a witness
-/// instead of recomputing the tagged hash in-circuit, since consensus's own
-/// verification already covers it.
+/// the nullified state's ephemeral key.
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
-pub struct Signature(pub schnorr::Signature, pub SchnorrChallenge);
-
-/// A BIP340 challenge `e = H(R ‖ P ‖ m)`, big-endian, as it rides alongside
-/// the signature it was computed for.
-///
-/// Big-endian because that is how BIP340 serialises it and how
-/// [`Scalar::from_be_bytes`] reads it back; [`Self::to_scalar`] is the one
-/// place that conversion happens.
-#[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
-pub struct SchnorrChallenge(pub [u8; 32]);
-
-impl SchnorrChallenge {
-    /// The challenge as a secp256k1 scalar, for the arithmetic an Initialise
-    /// proof does with it.
-    pub fn to_scalar(self) -> Scalar {
-        Scalar::from_be_bytes(self.0).expect("negligible: stored challenge >= curve order")
-    }
-
-    pub fn to_bytes(self) -> [u8; 32] {
-        self.0
-    }
-}
+pub struct Signature(pub schnorr::Signature);
 
 /// The BIP340 message signed by / verified against a sigil: the tagged hash
 ///
 /// ```text
-/// H(0x07 ‖ cm(σ) ‖ anchor)
+/// H(0x06 ‖ cm(σ) ‖ anchor)
 /// ```
 ///
 /// binding the account-state commitment to the anchor under a domain tag of
@@ -80,46 +46,6 @@ fn signing_message(commitment: &AccountStateCommitment, anchor: Digest) -> Messa
     preimage[1..33].copy_from_slice(&commitment.0);
     preimage[33..].copy_from_slice(&anchor);
     Message::from_digest(hash_bytes(&preimage))
-}
-
-/// BIP340's tagged hash: `SHA256(SHA256(tag) ‖ SHA256(tag) ‖ data)`.
-fn tagged_hash(tag: &[u8], data: &[u8]) -> [u8; 32] {
-    let tag_hash = sha256::Hash::hash(tag).to_byte_array();
-    let mut preimage = Vec::with_capacity(64 + data.len());
-    preimage.extend_from_slice(&tag_hash);
-    preimage.extend_from_slice(&tag_hash);
-    preimage.extend_from_slice(data);
-    sha256::Hash::hash(&preimage).to_byte_array()
-}
-
-/// BIP340's challenge scalar for a signature `(R, s)` by public key `P` over
-/// message `m`: `e = int(taggedHash("BIP0340/challenge", R ‖ P ‖ m)) mod n`,
-/// `n` the secp256k1 group order.
-fn bip340_challenge(r: &[u8; 32], p: &[u8; 32], m: &[u8; 32]) -> Scalar {
-    let mut preimage = [0u8; 96];
-    preimage[..32].copy_from_slice(r);
-    preimage[32..64].copy_from_slice(p);
-    preimage[64..].copy_from_slice(m);
-    let e = tagged_hash(b"BIP0340/challenge", &preimage);
-    // `e` is a uniform 256-bit string, so it lands outside `[0, n)` with
-    // probability ~2^-128 — the same negligible case
-    // `IDSeed::genesis_privkey` retries around for a private key; a public
-    // challenge scalar has no secrecy to lose by not retrying here.
-    Scalar::from_be_bytes(e).expect("negligible: BIP340 challenge scalar >= curve order")
-}
-
-/// Pair a raw BIP340 `sig` (produced by `keypair` over `message`) with its
-/// challenge `e`, into a [`Signature`].
-fn signature_with_challenge(
-    sig: schnorr::Signature,
-    keypair: &Keypair,
-    message: &Message,
-) -> Signature {
-    let (pubkey, _) = keypair.x_only_public_key();
-    let r: [u8; 32] = sig.serialize()[..32].try_into().expect("32 bytes");
-    let m: [u8; 32] = *message.as_ref();
-    let e = bip340_challenge(&r, &pubkey.serialize(), &m);
-    Signature(sig, SchnorrChallenge(e.to_be_bytes()))
 }
 
 /// A nullifier: the x-only bytes of the ephemeral key a sigil exposes, which
@@ -163,12 +89,14 @@ pub struct Sigil {
     /// Commitment to new account state
     pub msg: AccountStateCommitment,
     /// The most recent ledger [`StateRoot`](crate::ledger::StateRoot) before this sigil's publication
-    /// ([`StateRoot::digest`](crate::ledger::StateRoot::digest)), signed alongside `msg`. Lets a (future) fork
-    /// check reject a sigil anchored to a block not on the canonical chain,
-    /// so it can't be replayed onto a different fork.
+    /// ([`StateRoot::digest`](crate::ledger::StateRoot::digest)), signed alongside `msg`. Must be
+    /// one of the last `A` roots of the ledger's history, which the publisher
+    /// checks at submit and ingest checks per block; a bundle groups its
+    /// sigils by it on the wire. Lets a (future) fork check reject a sigil
+    /// anchored to a block not on the canonical chain, so it can't be
+    /// replayed onto a different fork.
     ///
-    /// TODO: not yet enforced anywhere — no fork handling exists yet, so this
-    /// is carried but unchecked. Wire in once fork detection lands.
+    /// TODO: fork-consistency is not checked — no fork handling exists yet.
     pub anchor: Digest,
     /// Signature
     pub sig: Signature,
@@ -176,25 +104,12 @@ pub struct Sigil {
 
 impl Sigil {
     /// Whether `signature` is a valid Schnorr signature by this sigil's public
-    /// key over its account-state commitment and anchor, carrying the
-    /// challenge BIP340 derives for it.
-    ///
-    /// The carried challenge is checked, not just the `(R, s)` pair: the
-    /// inclusion leaf commits it, and the Initialise relation takes it as
-    /// the `e` in `k + e·x = s` rather than recomputing the tagged hash. A
-    /// sigil that landed with any other value would let that equation be
-    /// satisfied for a key other than the one the sigil exposes.
+    /// key over its account-state commitment and anchor.
     pub fn verify(&self, signature: &Signature) -> bool {
         let message = signing_message(&self.msg, self.anchor);
-        if SECP256K1
+        SECP256K1
             .verify_schnorr(&signature.0, &message, &self.pubkey.0)
-            .is_err()
-        {
-            return false;
-        }
-        let r: [u8; 32] = signature.0.serialize()[..32].try_into().expect("32 bytes");
-        let e = bip340_challenge(&r, &self.pubkey.to_bytes(), message.as_ref());
-        signature.1 == SchnorrChallenge(e.to_be_bytes())
+            .is_ok()
     }
 
     /// The nullifier this sigil spends: the nullified account state's ephemeral
@@ -213,7 +128,7 @@ impl Sigil {
     /// commits to (see [`bundle_signing_message`]):
     ///
     /// ```text
-    /// nullifier ‖ cm(σ) ‖ anchor ‖ sig ‖ e   // 32 + 32 + 32 + 64 + 32 = 192 bytes
+    /// nullifier ‖ cm(σ) ‖ anchor ‖ sig   // 32 + 32 + 32 + 64 = 160 bytes
     /// ```
     ///
     /// Unlike [`Self::inclusion_leaf`] this includes the `anchor`: a publisher
@@ -223,20 +138,19 @@ impl Sigil {
         bytes[..32].copy_from_slice(&self.nullifier().0);
         bytes[32..64].copy_from_slice(&self.msg.0);
         bytes[64..96].copy_from_slice(&self.anchor);
-        bytes[96..160].copy_from_slice(&self.sig.0.serialize());
-        bytes[160..].copy_from_slice(&self.sig.1.to_bytes());
+        bytes[96..].copy_from_slice(&self.sig.0.serialize());
         bytes
     }
 }
 
 /// Bytes in a sigil's canonical form ([`Sigil::canonical_bytes`]).
-pub const SIGIL_BYTES: usize = 32 + 32 + 32 + 64 + 32;
+pub const SIGIL_BYTES: usize = 32 + 32 + 32 + 64;
 
 /// The block-tree leaf committing to a whole sigil *and its publisher* — the
 /// spec's `(sigil, publisher)` tuple:
 ///
 /// ```text
-/// leaf = H(nullifier ‖ cm(σ) ‖ sig ‖ e ‖ publisher)   // 32+32+64+32+32 = 192 bytes
+/// leaf = H(nullifier ‖ cm(σ) ‖ sig ‖ publisher)   // 32+32+64+32 = 160 bytes
 /// ```
 ///
 /// **This preimage and its ordering are consensus format**: every node computes
@@ -268,12 +182,11 @@ pub fn inclusion_leaf(
     signature: &Signature,
     publisher: &PublicKey,
 ) -> Digest {
-    let mut preimage = [0u8; 192];
+    let mut preimage = [0u8; 160];
     preimage[..32].copy_from_slice(&nullifier.0);
     preimage[32..64].copy_from_slice(&commitment.0);
     preimage[64..128].copy_from_slice(&signature.0.serialize());
-    preimage[128..160].copy_from_slice(&signature.1.to_bytes());
-    preimage[160..].copy_from_slice(&publisher.to_bytes());
+    preimage[128..].copy_from_slice(&publisher.to_bytes());
     hash_bytes(&preimage)
 }
 
@@ -296,7 +209,7 @@ pub fn inclusion_leaf(
 /// `(sigil, publisher)` leaf, fee attribution, and future preconf
 /// accountability all need that and nothing more. A pinned-publisher
 /// (permissioned) mode is a config option someone can add later.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Bundle {
     /// The publishing identity: a BIP340 x-only key, distinct from both the DA
     /// funding key and the validator's root-signing key.
@@ -311,7 +224,7 @@ pub struct Bundle {
 ///
 /// ```text
 /// publisher ‖ count_le_u32 ‖ sigil_0 ‖ … ‖ sigil_{count-1}
-/// //   32   ‖      4       ‖  192 each
+/// //   32   ‖      4       ‖  160 each
 /// ```
 ///
 /// with each sigil in its [`Sigil::canonical_bytes`] form. **This layout is
@@ -329,14 +242,16 @@ pub fn bundle_signing_message(publisher: &PublicKey, sigils: &[Sigil]) -> Messag
 }
 
 impl Bundle {
-    /// Sign `sigils` as `keypair`'s bundle.
-    pub fn signed(keypair: &Keypair, sigils: Vec<Sigil>) -> Self {
+    /// Sign `sigils` as `keypair`'s bundle, sorted into the order
+    /// [`encode_bundle`] publishes them in: by anchor, then nullifier.
+    pub fn signed(keypair: &Keypair, mut sigils: Vec<Sigil>) -> Self {
+        sigils.sort_by_key(publication_order);
         let publisher = PublicKey(XOnlyPublicKey::from_keypair(keypair).0);
         let message = bundle_signing_message(&publisher, &sigils);
         let sig = SECP256K1.sign_schnorr_no_aux_rand(&message, keypair);
         Self {
             publisher,
-            sig: signature_with_challenge(sig, keypair, &message),
+            sig: Signature(sig),
             sigils,
         }
     }
@@ -354,16 +269,93 @@ impl Bundle {
     }
 }
 
-/// Serialise a bundle for publication on the DA layer.
+/// The order a bundle's sigils are signed and published in.
+fn publication_order(sigil: &Sigil) -> (Digest, Nullifier) {
+    (sigil.anchor, sigil.nullifier())
+}
+
+/// Most sigils one anchor group holds: its count is a single byte.
+const GROUP_MAX: usize = u8::MAX as usize;
+
+/// Bytes per sigil inside an anchor group: its canonical form minus the anchor.
+const ENTRY_BYTES: usize = 32 + 32 + 64;
+
+/// Serialise a bundle for publication on the DA layer, each anchor written
+/// once per group of sigils sharing it:
+///
+/// ```text
+/// bundle = publisher ‖ sig ‖ group+                      // 32 ‖ 64
+/// group  = anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖ sig){count}
+///                                                        // 32 ‖ 1 ‖ 128 each
+/// ```
+///
+/// **This layout is protocol format.** A bundle's encoding is unique, which
+/// [`decode_bundle`] enforces: the sigils strictly increase by anchor, then
+/// nullifier (the order [`Bundle::signed`] sorts them into), every group
+/// holds 1 to 255 of them, and an anchor starts a second group only after a
+/// full one.
 pub fn encode_bundle(bundle: &Bundle) -> Vec<u8> {
-    crate::wire::encode(bundle)
+    let mut bytes = Vec::with_capacity(96 + bundle.sigils.len() * (33 + ENTRY_BYTES));
+    bytes.extend_from_slice(&bundle.publisher.to_bytes());
+    bytes.extend_from_slice(&bundle.sig.0.serialize());
+    for run in bundle.sigils.chunk_by(|a, b| a.anchor == b.anchor) {
+        for group in run.chunks(GROUP_MAX) {
+            bytes.extend_from_slice(&group[0].anchor);
+            bytes.push(group.len() as u8);
+            for sigil in group {
+                bytes.extend_from_slice(&sigil.nullifier().0);
+                bytes.extend_from_slice(&sigil.msg.0);
+                bytes.extend_from_slice(&sigil.sig.0.serialize());
+            }
+        }
+    }
+    bytes
 }
 
 /// Deserialise a DA-layer payload back into a bundle; `None` unless `bytes` is
-/// exactly one bincode-encoded bundle with no trailing data. **Does not check
+/// exactly one bundle in its unique [`encode_bundle`] form. **Does not check
 /// the signature** — see [`Bundle::verify`], which ingest applies.
 pub fn decode_bundle(bytes: &[u8]) -> Option<Bundle> {
-    crate::wire::decode_exact(bytes)
+    let (publisher, rest) = bytes.split_first_chunk::<32>()?;
+    let (sig, mut rest) = rest.split_first_chunk::<64>()?;
+    let mut sigils = Vec::new();
+    let mut previous: Option<(&Digest, usize)> = None;
+    while !rest.is_empty() {
+        let (anchor, tail) = rest.split_first_chunk::<32>()?;
+        let (&count, tail) = tail.split_first()?;
+        let count = count as usize;
+        if count == 0 || previous.is_some_and(|(a, n)| a == anchor && n < GROUP_MAX) {
+            return None;
+        }
+        let (entries, tail) = tail.split_at_checked(count * ENTRY_BYTES)?;
+        for entry in entries.as_chunks::<ENTRY_BYTES>().0 {
+            let (pubkey, entry) = entry.split_first_chunk::<32>()?;
+            let (msg, sig) = entry.split_first_chunk::<32>()?;
+            let sigil = Sigil {
+                pubkey: PublicKey::from_bytes(*pubkey).ok()?,
+                msg: AccountStateCommitment(*msg),
+                anchor: *anchor,
+                sig: Signature(schnorr::Signature::from_slice(sig).ok()?),
+            };
+            if sigils
+                .last()
+                .is_some_and(|last| publication_order(last) >= publication_order(&sigil))
+            {
+                return None;
+            }
+            sigils.push(sigil);
+        }
+        previous = Some((anchor, count));
+        rest = tail;
+    }
+    if sigils.is_empty() {
+        return None;
+    }
+    Some(Bundle {
+        publisher: PublicKey::from_bytes(*publisher).ok()?,
+        sigils,
+        sig: Signature(schnorr::Signature::from_slice(sig).ok()?),
+    })
 }
 
 impl Claim for Sigil {
@@ -399,39 +391,7 @@ impl PrivateKey {
             pubkey: self.derive_pubkey(),
             msg: *account_state_commitment,
             anchor,
-            sig: signature_with_challenge(sig, &self.keypair(), &message),
-        }
-    }
-
-    /// As [`Self::sign_account_state`], but with the nonce `k` the spent
-    /// account state committed to, rather than BIP340's message-derived one
-    /// (see `schnorr_sig::sign_with_custom_nonce`). The signature is an ordinary BIP340
-    /// signature either way — only the nonce's provenance differs.
-    ///
-    /// Used for an account's **first** transition, the one whose proof ties
-    /// the derived genesis scalar to the published point via `k + e·x = s`;
-    /// that relation binds only if `k` was committed in advance. Later
-    /// transitions need no such tie and use
-    /// [`Self::sign_account_state`].
-    ///
-    /// `k` must sign exactly one message under this key: two signatures
-    /// sharing a nonce reveal the key. The wallet gets that by drawing a fresh
-    /// `k` for every genesis attempt, since nothing outside it has pinned the
-    /// genesis state's commitment (see
-    /// `Wallet::send`).
-    pub fn sign_account_state_with_nonce(
-        &self,
-        account_state_commitment: &AccountStateCommitment,
-        anchor: Digest,
-        nonce: &SecretKey,
-    ) -> Sigil {
-        let message = signing_message(account_state_commitment, anchor);
-        let sig = sign_with_custom_nonce(&message, &self.keypair(), &nonce.secret_bytes());
-        Sigil {
-            pubkey: self.derive_pubkey(),
-            msg: *account_state_commitment,
-            anchor,
-            sig: signature_with_challenge(sig, &self.keypair(), &message),
+            sig: Signature(sig),
         }
     }
 }
@@ -466,17 +426,29 @@ impl PublisherKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{publisher_key, sigil, test_publisher};
+    use crate::ledger::StateRoot;
+    use crate::testing::{publisher_key, sigil, sigil_anchored, test_publisher};
 
-    /// A sigil verifies only with the challenge BIP340 derives for its
-    /// signature: the `(R, s)` pair alone is not enough, since the carried
-    /// `e` is what the Initialise relation reads.
+    /// The sigil message and the inclusion leaf are protocol format, so their
+    /// outputs are pinned for fixed inputs.
     #[test]
-    fn a_sigil_carrying_another_challenge_does_not_verify() {
-        let mut s = sigil(1);
-        assert!(s.verify(&s.sig));
-        s.sig.1.0[0] ^= 1;
-        assert!(!s.verify(&s.sig));
+    fn the_sigil_digests_are_pinned() {
+        let commitment = AccountStateCommitment([1u8; 32]);
+        assert_eq!(
+            hex::encode(signing_message(&commitment, [2u8; 32]).as_ref()),
+            "8237b1fee8286d4a9217bc10ca9d7882f6cec6f207d4111a5e14a7fb680cdca0"
+        );
+        let publisher = PrivateKey(SecretKey::from_slice(&[4u8; 32]).unwrap()).derive_pubkey();
+        let signature = Signature(schnorr::Signature::from_slice(&[3u8; 64]).unwrap());
+        assert_eq!(
+            hex::encode(inclusion_leaf(
+                &Nullifier(publisher.to_bytes()),
+                &commitment,
+                &signature,
+                &publisher,
+            )),
+            "f7afca6fb7e65dfbc576aeb7cfb77c028ad733db527e6b0227dbca6f21d90e45"
+        );
     }
 
     #[test]
@@ -559,5 +531,89 @@ mod tests {
         let other = publisher_key(9).sign(bundle.sigils.clone());
         assert!(other.verify());
         assert_ne!(other.publisher, bundle.publisher);
+    }
+
+    fn anchored(i: u128, anchor: u8) -> Sigil {
+        sigil_anchored(i, StateRoot([anchor; 32]))
+    }
+
+    fn entry(sigil: &Sigil) -> Vec<u8> {
+        [
+            &sigil.nullifier().0[..],
+            &sigil.msg.0,
+            &sigil.sig.0.serialize(),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn a_bundle_publishes_each_anchor_once_per_group() {
+        let bundle = test_publisher().sign(vec![anchored(1, 2), anchored(2, 1), anchored(3, 2)]);
+        let [a, b, c] = bundle.sigils[..] else {
+            panic!("three sigils")
+        };
+        assert_eq!((a.anchor, b.anchor, c.anchor), ([1; 32], [2; 32], [2; 32]));
+        assert!(b.nullifier() < c.nullifier());
+
+        let expected = [
+            &bundle.publisher.to_bytes()[..],
+            &bundle.sig.0.serialize(),
+            &[1; 32],
+            &[1],
+            &entry(&a),
+            &[2; 32],
+            &[2],
+            &entry(&b),
+            &entry(&c),
+        ]
+        .concat();
+        assert_eq!(encode_bundle(&bundle), expected);
+        assert_eq!(decode_bundle(&expected), Some(bundle));
+    }
+
+    #[test]
+    fn an_anchor_shared_by_more_than_255_sigils_takes_another_group() {
+        let bundle = test_publisher().sign((0..300).map(|i| anchored(i, 1)).collect());
+        let bytes = encode_bundle(&bundle);
+        assert_eq!(bytes.len(), 96 + 2 * 33 + 300 * ENTRY_BYTES);
+        assert_eq!(bytes[96 + 32], 255);
+        assert_eq!(bytes[96 + 33 + 255 * ENTRY_BYTES + 32], 45);
+        assert_eq!(decode_bundle(&bytes), Some(bundle));
+    }
+
+    #[test]
+    fn a_bundle_has_one_encoding() {
+        let key = test_publisher();
+        let bundle = key.sign(vec![anchored(1, 1), anchored(2, 1), anchored(3, 2)]);
+        let [a, b, c] = bundle.sigils[..] else {
+            panic!("three sigils")
+        };
+        let head = [&bundle.publisher.to_bytes()[..], &bundle.sig.0.serialize()].concat();
+        let group = |anchor: u8, sigils: &[Sigil]| {
+            let mut bytes = vec![anchor; 32];
+            bytes.push(sigils.len() as u8);
+            sigils.iter().for_each(|sigil| bytes.extend(entry(sigil)));
+            bytes
+        };
+        let decode = |groups: &[Vec<u8>]| decode_bundle(&[head.clone(), groups.concat()].concat());
+        assert_eq!(decode(&[group(1, &[a, b]), group(2, &[c])]), Some(bundle));
+
+        // Out of order within a group, or across groups.
+        assert!(decode(&[group(1, &[b, a]), group(2, &[c])]).is_none());
+        assert!(decode(&[group(2, &[c]), group(1, &[a, b])]).is_none());
+        // A sigil repeated.
+        assert!(decode(&[group(1, &[a, a, b]), group(2, &[c])]).is_none());
+        // An anchor split across groups short of a full one.
+        assert!(decode(&[group(1, &[a]), group(1, &[b]), group(2, &[c])]).is_none());
+        // An empty group.
+        assert!(decode(&[group(1, &[a, b]), group(2, &[c]), group(3, &[])]).is_none());
+        // A nullifier that is no x-only key.
+        let mut bad = group(2, &[c]);
+        bad[33..65].fill(0);
+        assert!(decode(&[group(1, &[a, b]), bad]).is_none());
+        // Truncated, or with trailing bytes.
+        let bytes = encode_bundle(&key.sign(vec![a, b, c]));
+        assert!(decode_bundle(&bytes[..bytes.len() - 1]).is_none());
+        assert!(decode_bundle(&[&bytes[..], &[0]].concat()).is_none());
     }
 }

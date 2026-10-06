@@ -22,7 +22,6 @@
 //!
 
 pub mod account_state;
-pub mod schnorr_sig;
 pub use account_state::{AccountState, BalanceError};
 
 use crate::{
@@ -59,7 +58,6 @@ impl Account {
     pub fn new(id: ID, blind: u128, ledger_state: StateRoot) -> Self {
         let privkey = id.genesis_privkey();
         let state = AccountState::genesis(
-            crate::state::account::schnorr_sig::random_nonce(&mut rand::make_rng()),
             id.identity(),
             privkey.derive_pubkey(),
             id.ephemeral_privkey(1).derive_pubkey(),

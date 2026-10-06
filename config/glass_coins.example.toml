@@ -10,10 +10,11 @@ window = 8
 
 # txid marker prefix (hex); empty disables marker mining. This is the protocol
 # version marker: a breaking DA-format change picks a new prefix, so old and new
-# scanners never see each other's publications. "5c03" = sigil-bundle v3
-# (Keccak duplex-sponge hashing); v2 hashed with SHA-256, v1 bundles were bare
-# sigil lists.
-marker = "5c03"
+# scanners never see each other's publications. "5c05" = sigil-bundle v5
+# (each anchor written once per group of sigils sharing it); v4 carried an
+# anchor per sigil, v3 a stored Schnorr challenge, v2 hashed with SHA-256, v1
+# bundles were bare sigil lists.
+marker = "5c05"
 
 # Funded secret key (hex, 32 bytes); required for da = "mutinynet". Testnet keys only!
 #secret = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"

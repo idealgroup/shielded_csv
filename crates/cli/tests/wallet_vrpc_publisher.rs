@@ -83,8 +83,9 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
     let mut recipient_wallet = Wallet::generate(&mut rng);
     let recipient = recipient_wallet.address();
 
-    // Anchoring comes first: a genesis account's first ephemeral key is
-    // `H(seed, com(ledger))`, so it exists only once an accumulator is bound.
+    // Anchoring comes first: the wallet moves its ledger state onto the vRPC's
+    // current root by consistency proof. Its next nullifier, fixed at
+    // generation, does not move.
     anchor(&mut wallet, &vrpc, tip(&vrpc));
     // The wallet consults the vRPC for its *upcoming* nullifier: it is unspent
     // (empty ledger), and the proof's signed root is what the new account state
@@ -181,8 +182,8 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
     // be anchored *after*.
     filler_block(&mut publisher, &mut vrpc, &mut scanner, &mut rng).await;
 
-    // Alice's account is created against that root, so her ID, and with it her
-    // genesis key, cannot predate leaf 1. She then spends it.
+    // Alice's account is created against that root, so her identity binds it
+    // and her exclusion range starts at leaf 1. She then spends her genesis key.
     let root = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
     let mut alice = Wallet::generate_at(&mut rng, root);
     alice.mint(Value(10)).unwrap();

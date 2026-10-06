@@ -21,14 +21,6 @@ impl RatchetProof {
 /// Σ_i's plaintext fields. The state constraints themselves are
 /// `check_advance`.
 ///
-/// `finalised.state` must carry `initialised`. Its ID-derived fields —
-/// `identity` and the genesis `pubkey` — are checked nowhere else, so letting
-/// an uninitialised state ratchet straight through would leave an account
-/// that never derived from its own ID able to spend. The flag, rather than
-/// the proof marker, is what records the check: an account can advance its
-/// ledger state or move coins before initialising, and any of those would
-/// replace a `Genesis` marker while leaving the ID-derived fields unchecked.
-///
 /// `exclusion` and `publication` are the evidence about ξ_i, checked against
 /// the consensus window `window_blocks` (`B`, a public input);
 /// `check_advance` is what checks them, and in which order.
@@ -46,12 +38,6 @@ pub fn ratchet(
     assert!(
         finalised.verify(),
         "finalised account validity proof does not verify"
-    );
-    // An uninitialised account has never had its ID-derived fields checked —
-    // that is `initialise`'s job, and the flag is what records it happened.
-    assert!(
-        finalised.state.initialised,
-        "account has not been initialised"
     );
 
     let proof = super::check_advance(
@@ -145,7 +131,7 @@ mod tests {
         let held = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
 
         // The account is anchored at, and knows, the root after block 1.
-        let (id, finalised) = crate::testing::initialised_account_at(IDSeed([8u8; 32]), held);
+        let (id, finalised) = crate::testing::genesis_account_at(IDSeed([8u8; 32]), held);
 
         // A second block moves the ledger on; the sigil signs against *that*
         // root, so ratcheting advances `ledgerState` from `held` to it.
@@ -214,7 +200,7 @@ mod tests {
             [crate::testing::bundle(&[crate::testing::sigil(2_000_001)])],
         );
         let held = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
-        let (id, finalised) = crate::testing::initialised_account_at(IDSeed([3u8; 32]), held);
+        let (id, finalised) = crate::testing::genesis_account_at(IDSeed([3u8; 32]), held);
         let exclusion = vrpc
             .range_non_inclusion(Nullifier::from(finalised.state.pubkey), &held)
             .expect("a real range within retention");
@@ -293,17 +279,117 @@ mod tests {
         );
     }
 
-    /// `identity` and the genesis `pubkey` are checked only by `initialise`,
-    /// so an uninitialised state cannot ratchet: that is what stops an account
-    /// whose fields never derived from its own ID from spending what it was
-    /// sent.
-    ///
-    /// The account here has already made another transition — its proof marker
-    /// says `IncomingCoin`, not `Genesis` — which is exactly the case a check
-    /// on the marker alone would let through.
+    /// Two genesis states of one identity — alike but for their next key, so
+    /// a coin addressed to that identity can be credited to both — share one
+    /// genesis key, and only the first publication of it can be ratcheted on.
+    /// The second lands once the first has left the uniqueness window, but
+    /// its exclusion range has to start at the anchor the identity binds,
+    /// which the first publication falls inside; a range started after it
+    /// is refused.
     #[test]
-    #[should_panic(expected = "account has not been initialised")]
-    fn rejects_an_uninitialised_account_that_skips_initialise() {
+    #[should_panic(expected = "exclusion proof does not verify under its own root")]
+    fn a_second_genesis_state_of_one_identity_cannot_finalise() {
+        let window = 2;
+        let mut vrpc = crate::vrpc::FullVrpc::new(
+            crate::vrpc::VrpcConfig {
+                window_blocks: window,
+                retention_blocks: 3,
+            },
+            crate::testing::validator_key(0xaa),
+        );
+        let mut archive = crate::archive::Archive::new(window, crate::testing::validator_key(0xaa));
+        let root_now =
+            |v: &crate::vrpc::FullVrpc| v.non_inclusion(Nullifier::RESERVED).signed_root.root;
+
+        let seed = IDSeed([5u8; 32]);
+        let root = StateRoot::genesis();
+        let (id, first) = crate::testing::genesis_account_at(seed, root);
+        let mut twin = first.state.clone();
+        twin.nullifier_pubkey = id.ephemeral_privkey(7).derive_pubkey();
+        let twin = super::super::genesis::genesis(seed.salt(), twin);
+        assert_eq!(twin.state.identity, first.state.identity);
+        assert_eq!(twin.state.pubkey, first.state.pubkey);
+
+        // The first state publishes the genesis key, which leaves the window
+        // two blocks later.
+        let blind = 7u128;
+        let key = id.genesis_privkey();
+        let first_sigil = key.sign_account_state(&first.state.commit(blind), root.digest());
+        let blocks = [
+            crate::testing::bundle(&[first_sigil]),
+            crate::testing::bundle(&[crate::testing::sigil(1_000_002)]),
+            crate::testing::bundle(&[crate::testing::sigil(1_000_003)]),
+        ];
+        let mut after_filler = root;
+        for (height, block) in (1..).zip(blocks) {
+            vrpc.ingest_block(height, [block.clone()]);
+            archive.ingest_block(height, [block]);
+            if height == 2 {
+                after_filler = root_now(&vrpc);
+            }
+        }
+        let signed_against = root_now(&vrpc);
+
+        // Consensus accepts the twin's publication under the same key.
+        let twin_sigil = key.sign_account_state(&twin.state.commit(blind), signed_against.digest());
+        let outcome = vrpc.ingest_block(4, [crate::testing::bundle(&[twin_sigil])]);
+        assert_eq!(outcome.accepted, 1);
+        let publication = vrpc
+            .inclusion(twin_sigil.nullifier())
+            .expect("the twin's sigil is the retained publication");
+        assert_eq!(publication.commitment, twin_sigil.msg);
+        let published_at = publication.signed_root.root;
+
+        // A range from the anchor the identity binds catches the first
+        // publication; the only one that verifies starts after it.
+        let from_bound = archive
+            .range_non_inclusion_as_of(twin_sigil.nullifier(), &root, &signed_against)
+            .expect("a full-history range from the bound anchor");
+        assert!(!from_bound.verify_against_root(
+            &signed_against,
+            &twin_sigil.nullifier(),
+            &root,
+            window,
+        ));
+        let range = vrpc
+            .range_non_inclusion_as_of(twin_sigil.nullifier(), &after_filler, &signed_against)
+            .expect("the key is absent after its first publication");
+        assert!(range.verify_against_root(
+            &signed_against,
+            &twin_sigil.nullifier(),
+            &after_filler,
+            window,
+        ));
+        let chain = vrpc
+            .root_consistency_between(&signed_against, &published_at)
+            .expect("a real gap")
+            .proof;
+        let consistency = vrpc
+            .root_consistency_between(&root, &published_at)
+            .expect("a proof from the genesis root");
+        let claimed = crate::testing::advanced_account_state(
+            &twin.state,
+            id.ephemeral_privkey(8).derive_pubkey(),
+            published_at,
+        );
+
+        ratchet(
+            twin,
+            claimed,
+            blind,
+            twin_sigil,
+            ExclusionEvidence { range, chain },
+            publication,
+            consistency,
+            window,
+        );
+    }
+
+    /// An account's first publication is an ordinary ratchet, whatever
+    /// transitions it made before: genesis already bound its identity to its
+    /// key. The account here has moved past its `Genesis` marker.
+    #[test]
+    fn ratchets_a_first_publication_after_other_transitions() {
         let seed = IDSeed([5u8; 32]);
         let root = StateRoot::genesis();
         let (id, mut finalised) = crate::testing::genesis_account_at(seed, root);
@@ -312,7 +398,6 @@ mod tests {
             .advanced_by(super::super::RelationProof::IncomingCoin(
                 super::super::incoming_coin::IncomingCoinProof,
             ));
-        assert!(!finalised.state.initialised);
 
         let (mut vrpc, exclusion) =
             exclusion_over_one_filler_block(Nullifier::from(finalised.state.pubkey));
@@ -336,9 +421,9 @@ mod tests {
         let ledger_consistency = vrpc
             .root_consistency_between(&StateRoot::genesis(), &publication.signed_root.root)
             .expect("a proof from the genesis root");
-        ratchet(
+        let account = ratchet(
             finalised,
-            claimed,
+            claimed.clone(),
             blind,
             sigil,
             evidence(&vrpc, exclusion, &publication_root),
@@ -346,13 +431,15 @@ mod tests {
             ledger_consistency,
             crate::parameters::B,
         );
+        assert!(account.verify());
+        assert_eq!(account.state, claimed);
     }
 
     #[test]
     fn ratchet_shifts_keys_and_finalises_sent_coins() {
         let seed = IDSeed([5u8; 32]);
         let root = StateRoot::genesis();
-        let (id, mut finalised) = crate::testing::initialised_account_at(seed, root);
+        let (id, mut finalised) = crate::testing::genesis_account_at(seed, root);
         let coin = unfinalised_coin();
         finalised.state.sent = finalised.state.sent.append(&coin.outgoing_leaf());
         finalised.proof.sent_root = finalised.state.sent_root();
@@ -362,7 +449,6 @@ mod tests {
 
         let blind = 7u128;
         let anchor = exclusion.signed_root.root.digest();
-        // Later sigils are ordinary BIP340 signatures (no committed nonce).
         let sigil = id
             .genesis_privkey()
             .sign_account_state(&finalised.state.commit(blind), anchor);
@@ -414,7 +500,7 @@ mod tests {
     fn rejects_a_claimed_state_that_keeps_sent_coins_unfinalised() {
         let seed = IDSeed([5u8; 32]);
         let root = StateRoot::genesis();
-        let (id, mut finalised) = crate::testing::initialised_account_at(seed, root);
+        let (id, mut finalised) = crate::testing::genesis_account_at(seed, root);
         let coin = unfinalised_coin();
         finalised.state.sent = finalised.state.sent.append(&coin.outgoing_leaf());
         finalised.proof.sent_root = finalised.state.sent_root();
@@ -461,7 +547,7 @@ mod tests {
     fn rejects_a_sigil_that_nullifies_a_different_key() {
         let seed = IDSeed([5u8; 32]);
         let root = StateRoot::genesis();
-        let (id, finalised) = crate::testing::initialised_account_at(seed, root);
+        let (id, finalised) = crate::testing::genesis_account_at(seed, root);
 
         let (mut vrpc, exclusion) =
             exclusion_over_one_filler_block(Nullifier::from(finalised.state.pubkey));
@@ -505,7 +591,7 @@ mod tests {
     fn rejects_a_sigil_whose_commitment_does_not_open_to_the_finalised_state() {
         let seed = IDSeed([5u8; 32]);
         let root = StateRoot::genesis();
-        let (id, finalised) = crate::testing::initialised_account_at(seed, root);
+        let (id, finalised) = crate::testing::genesis_account_at(seed, root);
 
         let (mut vrpc, exclusion) =
             exclusion_over_one_filler_block(Nullifier::from(finalised.state.pubkey));

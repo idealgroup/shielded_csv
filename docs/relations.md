@@ -8,12 +8,12 @@ Read for relation or witness changes alongside the corresponding section of the
 The spec's relations as executable checkers. Each takes the witnesses a prover
 would present — the claimed output state included — and constrains them against
 each other, panicking on the first violated constraint. `state_transition` holds
-the six account transitions (genesis, initialise, update ledgerState, ratchet,
-incoming coin, outgoing coin); `exclusion`, `publication` and `coin` hold the
+the five account transitions (genesis, update ledgerState, ratchet, incoming
+coin, outgoing coin); `exclusion`, `publication` and `coin` hold the
 evidence checks they share.
 
-**The consensus window `B` is a public input to the relations.** `initialise`
-and `ratchet` take `window_blocks`, which `check_exclusion` and
+**The consensus window `B` is a public input to the relations.** `ratchet`
+takes `window_blocks`, which `check_exclusion` and
 `check_publication` check the evidence against: the verifier holds it as the
 rule of the ledger the account lives on, the same value the ledger, publisher
 and wallet are configured with, and never reads it off a witness. Nothing in
@@ -36,31 +36,27 @@ consensus validity; the [validator trust boundary](status.md) still applies.
 Relations thread an `Account { state, proof }` forward — each recursively
 verifies the prior `proof` (the stub) and returns its own. The proof's public
 inputs are the state's `anchor`, its sent-coins root and its finalised index;
-every relation carries all three (`genesis` sets them, `initialise`/`ratchet`
-move the anchor and the index, `outgoing_coin` moves the root, the rest pass
+every relation carries all three (`genesis` sets them, `ratchet` moves the
+anchor and the index, `outgoing_coin` moves the root, the rest pass
 them through) and `Account::verify` holds each equal to the state's field,
 the stand-in for the in-circuit constraint. Where a relation
 needs the anchor's place in history — the start of the next exclusion range —
 it takes a proof locating the root (its newest block, opened under it), never
 a number.
 
-`AccountState.initialised` records that an account's ID-derived fields —
-`identity` and its genesis `pubkey` — have been checked. Only `initialise`
-checks them, only a sigil publication sets the flag, and `ratchet` requires it.
-The flag rather than the proof marker, because an account can advance its ledger
-state or move coins before initialising, and any of those would replace a
-`Genesis` marker while leaving those fields unchecked. An account whose fields
-do not derive from its ID can therefore still be built and can still receive
-coins — it just can never spend them.
+`genesis` checks an account's identity against its anchor and genesis
+`pubkey` (with the salt as witness), and `check_advance` carries `identity`
+forward unchanged, so every later state is bound by that one check. An
+account's first publication is an ordinary `ratchet`.
 
 `wallet::tests::a_wallet_satisfies_the_whole_relation_chain` drives one real
-wallet through all six in order, each relation's output feeding the next, and
+wallet through all five in order, each relation's output feeding the next, and
 ends by asserting the chain's account equals the wallet's own state.
 
 ## Proof boundary
 
 `TxProof` and the relation proof markers have stub verification. Hash derivations,
-Merkle/MMR openings, scalar checks, and output-state assertions execute; recursive
+Merkle/MMR openings, and output-state assertions execute; recursive
 proof soundness is not implemented. Validator signatures are checked by callers
 outside the relations. The [spec's complete-state binding](spec/glass-coins.md)
 is a stronger requirement than the three exposed fields in the current stub.

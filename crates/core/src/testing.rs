@@ -39,13 +39,7 @@ pub fn genesis_account_state_at(seed: IDSeed, ledger_state: StateRoot) -> (ID, A
     };
     let pubkey = id.genesis_privkey().derive_pubkey();
     let nullifier = id.ephemeral_privkey(1).derive_pubkey();
-    let state = AccountState::genesis(
-        crate::state::account::schnorr_sig::random_nonce(&mut rand::make_rng()),
-        id.identity(),
-        pubkey,
-        nullifier,
-        ledger_state,
-    );
+    let state = AccountState::genesis(id.identity(), pubkey, nullifier, ledger_state);
     (id, state)
 }
 
@@ -77,31 +71,10 @@ pub fn genesis_account_at(
     (id, account)
 }
 
-/// [`genesis_account_at`] relabelled as an account that has already
-/// initialised — the prior
-/// [`ratchet`](crate::relations::state_transition::ratchet::ratchet) requires,
-/// since a genesis account's first spend has to go through
-/// [`initialise`](crate::relations::state_transition::initialise::initialise).
-/// The state is identical; only the proof it carries differs.
-pub fn initialised_account_at(
-    seed: IDSeed,
-    ledger_state: StateRoot,
-) -> (ID, crate::relations::state_transition::Account) {
-    let (id, mut account) = genesis_account_at(seed, ledger_state);
-    account.state.initialised = true;
-    account.proof = account.proof.advanced_by(
-        crate::relations::state_transition::RelationProof::Initialise(
-            crate::relations::state_transition::initialise::InitialiseProof,
-        ),
-    );
-    (id, account)
-}
-
-/// The state [`crate::relations::state_transition::initialise::initialise`]
-/// / [`crate::relations::state_transition::ratchet::ratchet`] should accept
-/// as the claimed successor of `finalised`, once the finalising sigil actually
-/// landed under `publication_root` and `new_nullifier` was freshly drawn for
-/// the next slot — the witness a real prover would present to either relation.
+/// The state [`crate::relations::state_transition::ratchet::ratchet`] should
+/// accept as the claimed successor of `finalised`, once the finalising sigil
+/// actually landed under `publication_root` and `new_nullifier` was freshly
+/// drawn for the next slot — the witness a real prover would present to it.
 ///
 /// Both ledger fields end at `publication_root`, the publication proof's own
 /// ledger state — the spec's
@@ -113,10 +86,8 @@ pub fn advanced_account_state(
     publication_root: StateRoot,
 ) -> AccountState {
     let mut state = finalised.clone();
-    state.initialised = true;
     state.pubkey = state.nullifier_pubkey;
     state.nullifier_pubkey = new_nullifier;
-    state.nullifier_nonce = None;
     state.anchor = publication_root;
     state.ledger_state = publication_root;
     state.finalised_index = state.sent_count();
@@ -128,14 +99,6 @@ pub fn advanced_account_state(
 /// used, for tests of what a publication has to match.
 pub fn sigil_committing_to_key(key: &PrivateKey, commitment: AccountStateCommitment) -> Sigil {
     key.sign_account_state(&commitment, StateRoot::genesis().digest())
-}
-
-/// A deterministic genesis nonce from a seed byte, with an even-Y point as
-/// [`random_nonce`](crate::state::account::schnorr_sig::random_nonce) draws.
-pub fn even_nonce(byte: u8) -> secp256k1::SecretKey {
-    (byte..=u8::MAX)
-        .find_map(|b| crate::resource::id::even_y_scalar(&[b; 32]))
-        .expect("an even-Y scalar within 256 candidates")
 }
 
 /// A deterministic [`ValidatorKey`] from a single seed byte.

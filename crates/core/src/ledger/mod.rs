@@ -344,7 +344,7 @@ impl BlockCommitment {
 /// submitter — see [`Bundle`].
 fn parse_bundle(data: &[u8]) -> Option<Bundle> {
     let bundle = decode_bundle(data)?;
-    (!bundle.sigils.is_empty() && bundle.verify()).then_some(bundle)
+    bundle.verify().then_some(bundle)
 }
 
 /// The scan cursor: the last DA block a node ingested, for resume and reorg
@@ -362,7 +362,7 @@ const SIDECAR_FILE: &str = "state.bin";
 /// The sidecar's on-disk format version. [`Sidecar::load`] refuses any other
 /// value, so a data directory written by an incompatible version fails with a
 /// clear error instead of a decode artifact.
-const SIDECAR_FORMAT: u32 = 4;
+const SIDECAR_FORMAT: u32 = 6;
 
 /// One retained nullifier-bearing block.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1379,11 +1379,11 @@ mod tests {
 
         let mut node = archival_test_node(4);
 
-        // A bundle whose sigils were swapped after signing: the signature no
-        // longer covers them, so the *whole* payload is dropped — none of its
+        // A bundle whose sigil was altered after signing: the signature no
+        // longer covers it, so the *whole* payload is dropped — none of its
         // sigils are accepted, exactly like an undecodable one.
         let mut tampered = test_publisher().sign(vec![sigil(1), sigil(2)]);
-        tampered.sigils[1] = sigil(3);
+        tampered.sigils[1].msg.0[0] ^= 1;
         let outcome = node.ingest_block(1, [encode_bundle(&tampered)]);
         assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
         assert!(outcome.publishers.is_empty());
@@ -1485,8 +1485,12 @@ mod tests {
     #[test]
     fn duplicates_within_one_block_are_rejected() {
         let mut node = archival_test_node(2);
-        let outcome = node.ingest_block(1, [block(&[5, 5])]);
+        let outcome = node.ingest_block(1, [block(&[5]), block(&[5])]);
         assert_eq!((outcome.accepted, outcome.rejected), (1, 1));
+        // Within one bundle the repeat breaks the bundle's encoding, so the
+        // whole bundle is rejected.
+        let outcome = node.ingest_block(2, [block(&[6, 6])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
     }
 
     /// A nullifier published again once out of the window has two landings;
@@ -1507,18 +1511,6 @@ mod tests {
         assert_eq!(recent.ordinal, 1);
         assert_eq!(archived.ordinal, 1);
         assert_eq!(recent, archived);
-    }
-
-    /// Consensus recomputes the challenge and refuses a sigil carrying any
-    /// other: the leaf commits `e`, and a relation reads it back.
-    #[test]
-    fn rejects_a_sigil_carrying_a_challenge_other_than_its_own() {
-        let mut node = archival_test_node(2);
-        let mut forged = sigil(5);
-        forged.sig.1.0[0] ^= 1;
-        let outcome = node.ingest_block(1, [bundle(&[forged])]);
-        assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
-        assert_eq!(node.history_leaf_count(), 1);
     }
 
     #[test]
