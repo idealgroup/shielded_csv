@@ -43,9 +43,9 @@ $ALICE mint --amount 10           # bootstrap a balance
 $BOB address --new                # a fresh, unlinkable receiving address
 $ALICE send --to <address> --amount 3   # offline; repeat for more payments
 $ALICE finalise                         # one sigil for everything sent
-$ALICE ratchet                          # once the sigil lands
-$ALICE coin-proof <code> > coin.proof
-$BOB receive coin.proof
+$ALICE ratchet                          # once the sigil lands; delivers to the courier
+$BOB receive                            # pull proofs from the courier
+# Manual handoff: $ALICE coin-proof <code> > coin.proof; $BOB receive coin.proof
 $ALICE balance && $BOB balance
 ```
 

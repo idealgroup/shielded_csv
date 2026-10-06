@@ -56,6 +56,8 @@ pub struct Config {
     pub archive: ArchiveSection,
     #[serde(default)]
     pub wallet: WalletSection,
+    #[serde(default)]
+    pub courier: CourierSection,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -110,6 +112,23 @@ pub struct ArchiveSection {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct CourierSection {
+    /// Whether the node runs this service.
+    pub enable: Option<bool>,
+    /// Address the courier binds its REST API on.
+    pub addr: Option<String>,
+    /// Directory holding the mailboxes; required when enabled.
+    pub data_dir: Option<PathBuf>,
+    /// Entries per mailbox (default 64).
+    pub mailbox_cap: Option<usize>,
+    /// Total stored bytes in MiB (default 1024).
+    pub store_cap_mb: Option<u64>,
+    /// Hours an entry is kept (default 168).
+    pub ttl_hours: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WalletSection {
     /// Publisher endpoint override; defaults to `[publisher] addr`.
     pub publisher: Option<String>,
@@ -117,6 +136,8 @@ pub struct WalletSection {
     pub vrpc: Option<String>,
     /// Archive endpoint override; defaults to `[archive] addr`.
     pub archive: Option<String>,
+    /// Courier endpoint override; defaults to `[courier] addr`.
+    pub courier: Option<String>,
     /// Path to the wallet keyfile.
     pub keyfile: Option<PathBuf>,
     /// The DA chain's block explorer (e.g. `https://mutinynet.com`), for
@@ -176,6 +197,15 @@ impl Config {
             "127.0.0.1:8100",
         )
     }
+
+    pub fn wallet_courier(&self) -> Option<String> {
+        endpoint(
+            &self.wallet.courier,
+            &self.courier.addr,
+            self.courier.enable.unwrap_or(false),
+            "127.0.0.1:8110",
+        )
+    }
 }
 
 /// An explicit endpoint override, else `http://{bind_addr}`, else — when the
@@ -211,6 +241,16 @@ mod tests {
         assert_eq!(config.window, Some(8));
         assert_eq!(config.vrpc.retention, Some(16));
         assert!(config.archive.data_dir.is_some());
+        assert_eq!(config.courier.enable, Some(true));
+        assert_eq!(config.courier.addr.as_deref(), Some("127.0.0.1:8110"));
+        assert_eq!(
+            config.courier.data_dir,
+            Some(PathBuf::from(".data/courier"))
+        );
+        assert_eq!(
+            config.wallet_courier().as_deref(),
+            Some("http://127.0.0.1:8110")
+        );
         // The wallet derives every endpoint from the service sections.
         assert_eq!(
             config.wallet_publisher().as_deref(),
@@ -244,12 +284,25 @@ mod tests {
         let shipped: Config = toml::from_str(&text).expect("shipped example parses");
         assert_eq!(shipped.da.as_deref(), Some("memory"));
         assert_eq!(shipped.marker.as_deref(), Some("5c05"));
-        // The default node runs all three services, verified (the pinned
+        // The default node runs all four services, verified (the pinned
         // demo validator is active — one in-process node can serve its own
         // proofs).
         assert_eq!(shipped.publisher.enable, Some(true));
         assert_eq!(shipped.vrpc.enable, Some(true));
         assert_eq!(shipped.archive.enable, Some(true));
+        assert_eq!(shipped.courier.enable, Some(true));
+        assert_eq!(shipped.courier.addr.as_deref(), Some("127.0.0.1:8110"));
+        assert_eq!(
+            shipped.courier.data_dir,
+            Some(PathBuf::from(".data/courier"))
+        );
+        assert_eq!(shipped.courier.mailbox_cap, Some(64));
+        assert_eq!(shipped.courier.store_cap_mb, Some(1024));
+        assert_eq!(shipped.courier.ttl_hours, Some(168));
+        assert_eq!(
+            shipped.wallet_courier().as_deref(),
+            Some("http://127.0.0.1:8110")
+        );
         assert!(shipped.validator.is_some());
         assert_eq!(shipped.publisher.addr.as_deref(), Some("127.0.0.1:8080"));
         assert_eq!(shipped.window, Some(8));
@@ -303,6 +356,13 @@ mod tests {
         assert!(full.wallet.publisher.is_some());
         assert!(full.wallet.vrpc.is_some());
         assert!(full.wallet.archive.is_some());
+        assert!(full.wallet.courier.is_some());
+        assert!(full.courier.enable.is_some());
+        assert!(full.courier.addr.is_some());
+        assert!(full.courier.data_dir.is_some());
+        assert!(full.courier.mailbox_cap.is_some());
+        assert!(full.courier.store_cap_mb.is_some());
+        assert!(full.courier.ttl_hours.is_some());
     }
 
     #[test]
@@ -311,12 +371,25 @@ mod tests {
             r#"
             [vrpc]
             addr = "127.0.0.1:9999"
+            [courier]
+            addr = "127.0.0.1:9998"
             [wallet]
+            courier = "http://remote:8110"
             vrpc = "http://remote:8090"
             "#,
         )
         .unwrap();
         assert_eq!(config.wallet_vrpc().as_deref(), Some("http://remote:8090"));
+        assert_eq!(
+            config.wallet_courier().as_deref(),
+            Some("http://remote:8110")
+        );
+        assert_eq!(Config::default().wallet_courier(), None);
+        let courier: Config = toml::from_str("[courier]\nenable = true").unwrap();
+        assert_eq!(
+            courier.wallet_courier().as_deref(),
+            Some("http://127.0.0.1:8110")
+        );
         // Nothing configured anywhere: no endpoint.
         assert_eq!(Config::default().wallet_publisher(), None);
         // Enabled without an addr: the default bind address is derived.

@@ -64,6 +64,20 @@ data_dir = ".data/archive"
 # nullifier history; set false to save disk (cold queries then rebuild).
 persist_snapshots = true
 
+[courier]
+# Run this service: true | false
+enable = true
+# REST API bind address
+addr = "127.0.0.1:8110"
+# Required persistent mailbox directory
+data_dir = ".data/courier"
+# Maximum proofs per mailbox
+mailbox_cap = 64
+# Maximum total stored bytes in MiB; each proof counts at least 4 KiB
+store_cap_mb = 1024
+# Proof lifetime in hours
+ttl_hours = 168
+
 [wallet]
 # Wallet keyfile path
 keyfile = ".data/wallet.bin"
@@ -71,6 +85,7 @@ keyfile = ".data/wallet.bin"
 #publisher = "http://127.0.0.1:8080"
 #vrpc = "http://127.0.0.1:8090"
 #archive = "http://127.0.0.1:8100"
+#courier = "http://127.0.0.1:8110"
 # Block explorer of the DA chain, for links to the transactions carrying
 # the wallet's sigils (`history`, `ratchet`, `receive`)
 #explorer = "https://mutinynet.com"

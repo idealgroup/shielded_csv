@@ -36,6 +36,11 @@ enable = true
 addr = "127.0.0.1:8100"
 data_dir = ".data/archive"
 
+[courier]
+enable = true
+addr = "127.0.0.1:8110"
+data_dir = ".data/courier"
+
 [wallet]
 keyfile = ".data/wallet.bin"
 explorer = "https://mutinynet.com"

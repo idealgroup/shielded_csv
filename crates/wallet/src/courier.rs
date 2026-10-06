@@ -1,0 +1,237 @@
+//! HTTP client for opaque courier mailboxes; proof decoding belongs to the wallet.
+
+use crate::rpc::HttpClient;
+use crate::transport::{Response, SharedTransport, TransportError};
+use glass_core::hash::Digest;
+use glass_core::relations::coin::CoinProof;
+use glass_core::resource::id::Address;
+use glass_core::wire;
+use serde::Deserialize;
+
+/// A courier's mailboxes, addressed by recipient address digest.
+#[derive(Debug, Clone)]
+pub struct CourierClient {
+    http: HttpClient,
+}
+
+/// A mailbox entry as listed: content hash, size, posting time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub id: Digest,
+    pub size: u64,
+    pub posted_at: u64,
+}
+
+/// A delivery's entry id, and whether the courier lacked it before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delivered {
+    pub id: Digest,
+    pub new: bool,
+}
+
+/// A courier request that failed.
+#[derive(Debug)]
+pub enum ClientError {
+    Http(TransportError),
+    Rejected { status: u16, message: String },
+    Malformed,
+}
+
+impl std::fmt::Display for ClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http(e) => write!(f, "courier request failed: {e}"),
+            Self::Rejected { status, message } => write!(f, "courier returned {status}: {message}"),
+            Self::Malformed => write!(f, "courier returned a malformed response"),
+        }
+    }
+}
+impl std::error::Error for ClientError {}
+impl From<TransportError> for ClientError {
+    fn from(e: TransportError) -> Self {
+        Self::Http(e)
+    }
+}
+
+fn digest(s: &str) -> Result<Digest, ClientError> {
+    hex::decode(s)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or(ClientError::Malformed)
+}
+
+fn body(response: Response) -> Result<Vec<u8>, ClientError> {
+    if response.is_success() {
+        Ok(response.body)
+    } else {
+        Err(ClientError::Rejected {
+            status: response.status,
+            message: String::from_utf8_lossy(&response.body).into_owned(),
+        })
+    }
+}
+
+impl CourierClient {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        Self {
+            http: HttpClient::new(base_url),
+        }
+    }
+
+    pub fn with_transport(base_url: impl Into<String>, transport: SharedTransport) -> Self {
+        Self {
+            http: HttpClient::with_transport(base_url, transport),
+        }
+    }
+
+    /// Post `proof` to its recipient's mailbox.
+    pub async fn deliver(&self, proof: &CoinProof) -> Result<Delivered, ClientError> {
+        let response = self
+            .http
+            .transport()
+            .post(
+                &self
+                    .http
+                    .url(&format!("courier/{}", hex::encode(proof.coin.recipient.0))),
+                "application/octet-stream",
+                wire::encode(proof),
+            )
+            .await?;
+        #[derive(Deserialize)]
+        struct Posted {
+            id: String,
+            new: bool,
+        }
+        let posted: Posted =
+            serde_json::from_slice(&body(response)?).map_err(|_| ClientError::Malformed)?;
+        Ok(Delivered {
+            id: digest(&posted.id)?,
+            new: posted.new,
+        })
+    }
+
+    /// The entries in `address`'s mailbox, oldest first.
+    pub async fn list(&self, address: &Address) -> Result<Vec<Entry>, ClientError> {
+        let response = self
+            .http
+            .transport()
+            .get(
+                &self
+                    .http
+                    .url(&format!("courier/{}", hex::encode(address.0))),
+            )
+            .await?;
+        #[derive(Deserialize)]
+        struct WireEntry {
+            id: String,
+            size: u64,
+            posted_at: u64,
+        }
+        #[derive(Deserialize)]
+        struct Listed {
+            entries: Vec<WireEntry>,
+        }
+        let listed: Listed =
+            serde_json::from_slice(&body(response)?).map_err(|_| ClientError::Malformed)?;
+        listed
+            .entries
+            .into_iter()
+            .map(|e| {
+                Ok(Entry {
+                    id: digest(&e.id)?,
+                    size: e.size,
+                    posted_at: e.posted_at,
+                })
+            })
+            .collect()
+    }
+
+    /// Entry `id` decoded as a coin proof; `None` if absent or expired.
+    pub async fn fetch(
+        &self,
+        address: &Address,
+        id: &Digest,
+    ) -> Result<Option<CoinProof>, ClientError> {
+        let response = self
+            .http
+            .transport()
+            .get(&self.http.url(&format!(
+                "courier/{}/{}",
+                hex::encode(address.0),
+                hex::encode(id)
+            )))
+            .await?;
+        if response.status == 404 {
+            return Ok(None);
+        }
+        wire::decode_exact(&body(response)?)
+            .map(Some)
+            .ok_or(ClientError::Malformed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glass_core::claim::coin::{Coin, CoinAccumulatorRoot};
+    use glass_core::ledger::{StateRoot, accumulator::Accumulator, mmr::MmrAccumulator};
+    use glass_core::relations::state_transition::{
+        AccountValidityProof, RelationProof, ratchet::RatchetProof,
+    };
+    use glass_core::resource::value::Value;
+    use glass_node::courier::{CourierLimits, CourierStore};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn courier_round_trip() {
+        let dir = std::env::temp_dir().join(format!("glass-wallet-courier-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(CourierStore::open(dir.clone(), CourierLimits::default()).unwrap());
+        let url =
+            glass_node::testing::spawn_router(glass_node::courier::router(store.clone())).await;
+        let client = CourierClient::new(url);
+        let coin = Coin {
+            identifier: [1; 32],
+            recipient: Address([2; 32]),
+            amount: Value(3),
+            anchor: StateRoot::empty(),
+        };
+        let mut mmr = MmrAccumulator::new();
+        mmr.append(coin.outgoing_leaf());
+        let proof = CoinProof {
+            coin,
+            index: 0,
+            opening: mmr.inclusion_proof_as_of(0, 1).unwrap(),
+            account: AccountValidityProof {
+                relation: RelationProof::Ratchet(RatchetProof),
+                anchor: StateRoot([3; 32]),
+                sent_root: CoinAccumulatorRoot(mmr.get_root()),
+                finalised_index: 1,
+            },
+        };
+        let delivered = client.deliver(&proof).await.unwrap();
+        assert!(delivered.new);
+        let again = client.deliver(&proof).await.unwrap();
+        assert!(!again.new);
+        assert_eq!(again.id, delivered.id);
+        let entries = client.list(&coin.recipient).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, delivered.id);
+        assert_eq!(entries[0].size, wire::encode(&proof).len() as u64);
+        assert_eq!(
+            client.fetch(&coin.recipient, &delivered.id).await.unwrap(),
+            Some(proof)
+        );
+        assert_eq!(client.fetch(&coin.recipient, &[0; 32]).await.unwrap(), None);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let garbage = store.post(&coin.recipient, b"garbage", now).unwrap();
+        assert!(matches!(
+            client.fetch(&coin.recipient, &garbage.id).await,
+            Err(ClientError::Malformed)
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -4,6 +4,7 @@
 pub mod archive;
 pub mod cli;
 pub mod config;
+pub mod courier;
 pub mod da;
 pub mod publications;
 pub mod publisher;

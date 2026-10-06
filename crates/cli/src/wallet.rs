@@ -29,6 +29,11 @@
 //! wallet status                                 # query the publisher
 //! ```
 //!
+//! With a configured `--courier`, `ratchet` delivers every confirmed
+//! payment's proof not yet delivered, `coin-proof --deliver` retries a
+//! delivery, and `receive` without a proof pulls every issued address's
+//! mailbox.
+//!
 //! The account state (seed, balance, coins) is persisted to `--keyfile`.
 
 use std::fs;
@@ -47,6 +52,7 @@ use glass_core::transaction::Transaction;
 use glass_core::vrpc::{InclusionResponse, RootConsistencyResponse};
 use glass_node::config::Config;
 use glass_wallet::archive::ArchiveClient;
+use glass_wallet::courier::CourierClient;
 use glass_wallet::vrpc::VrpcClient;
 use glass_wallet::{CoinCode, CoinProof, Direction, PublisherClient, Transfer, Wallet};
 
@@ -78,6 +84,9 @@ pub struct WalletArgs {
     /// window: the archive proves inclusion over the full history.
     #[arg(long)]
     archive: Option<String>,
+    /// Courier REST endpoint for proof delivery and mailbox pulls.
+    #[arg(long)]
+    courier: Option<String>,
     /// Path to the wallet keyfile [default: .data/wallet.bin].
     #[arg(long)]
     keyfile: Option<PathBuf>,
@@ -159,7 +168,7 @@ enum Commands {
     Receive {
         /// The sender's coin proof — either the string itself or the path to
         /// a file holding it.
-        proof: String,
+        proof: Option<String>,
     },
     /// Assemble the coin proof for a ratcheted payment: the coin code, the
     /// coin's time, and this account's validity proof. Built from the keyfile
@@ -176,6 +185,9 @@ enum Commands {
         /// The coin code printed by `send` — either the string itself or the
         /// path to a file holding it. Defaults to the last payment sent.
         coin: Option<String>,
+        /// Deliver the proof to the configured courier.
+        #[arg(long)]
+        deliver: bool,
     },
     /// Ratchet the account on its last publication: fetch the verified
     /// inclusion proof for its nullifier (vRPC window, falling back to the
@@ -199,6 +211,7 @@ pub fn run(args: WalletArgs) -> anyhow::Result<()> {
         validator,
         window,
         archive,
+        courier,
         keyfile,
         explorer,
         command,
@@ -211,6 +224,7 @@ pub fn run(args: WalletArgs) -> anyhow::Result<()> {
         .unwrap_or_else(|| "http://127.0.0.1:8080".into());
     let vrpc = vrpc.or(file.wallet_vrpc());
     let archive = archive.or(file.wallet_archive());
+    let courier = courier.or(file.wallet_courier());
     let validator = validator.or(file.validator);
     let window = window.or(file.window).unwrap_or(B);
     let keyfile = keyfile
@@ -235,15 +249,22 @@ pub fn run(args: WalletArgs) -> anyhow::Result<()> {
             vrpc.as_deref(),
             validator.as_deref(),
             archive.as_deref(),
+            courier.as_deref(),
             explorer.as_deref(),
             &keyfile,
-            &proof,
+            proof.as_deref(),
         )),
-        Commands::CoinProof { coin } => coin_proof(&keyfile, coin.as_deref()),
+        Commands::CoinProof { coin, deliver } => tokio_block_on(coin_proof(
+            &keyfile,
+            coin.as_deref(),
+            deliver,
+            courier.as_deref(),
+        )),
         Commands::Ratchet => tokio_block_on(ratchet(
             vrpc.as_deref(),
             validator.as_deref(),
             archive.as_deref(),
+            courier.as_deref(),
             explorer.as_deref(),
             &keyfile,
         )),
@@ -600,8 +621,18 @@ fn glass_publication_pending() -> String {
 /// earlier ratchet also needs the consistency proof from its time to
 /// the current anchor, fetched from the vRPC (archive beyond its retention)
 /// and checked by the wallet before it is carried.
-fn coin_proof(keyfile: &Path, coin: Option<&str>) -> anyhow::Result<()> {
-    let wallet = load_wallet(keyfile)?;
+async fn coin_proof(
+    keyfile: &Path,
+    coin: Option<&str>,
+    deliver: bool,
+    courier: Option<&str>,
+) -> anyhow::Result<()> {
+    let client = if deliver {
+        Some(CourierClient::new(require_courier(courier)?))
+    } else {
+        None
+    };
+    let mut wallet = load_wallet(keyfile)?;
     let code: CoinCode = match coin {
         Some(coin) => read_handoff(coin)?.parse().context("the coin code")?,
         None => wallet
@@ -633,6 +664,19 @@ fn coin_proof(keyfile: &Path, coin: Option<&str>) -> anyhow::Result<()> {
          redirected it into (they run `receive <proof|file>`)"
     );
     println!("{proof}");
+    if let Some(client) = client {
+        let delivered = client.deliver(&proof).await?;
+        mark_delivered(&mut wallet, &proof.coin.identifier);
+        write_keyfile(keyfile, &wallet.to_keyfile())?;
+        eprintln!(
+            "{}",
+            if delivered.new {
+                "delivered to the courier"
+            } else {
+                "the courier already holds this proof"
+            }
+        );
+    }
     Ok(())
 }
 
@@ -648,6 +692,22 @@ fn read_handoff(s: &str) -> anyhow::Result<String> {
     })
 }
 
+fn require_courier(courier: Option<&str>) -> anyhow::Result<&str> {
+    courier.context("no courier configured: pass --courier or set [wallet] courier")
+}
+
+/// Record that the courier holds the proof of the sent coin `identifier`.
+fn mark_delivered(wallet: &mut Wallet, identifier: &[u8; 32]) {
+    if let Some(id) = wallet
+        .history()
+        .iter()
+        .find(|t| t.direction == Direction::Sent && &t.coin == identifier)
+        .map(|t| t.id)
+    {
+        wallet.mark_delivered(id);
+    }
+}
+
 /// Receive a coin: verify the sender's coin proof, attest its anchor, place
 /// the coin's time in this wallet's history, and credit it.
 // Open question (maintainer): should the wallet own its service endpoints
@@ -657,19 +717,79 @@ async fn receive(
     vrpc: Option<&str>,
     validator: Option<&str>,
     archive: Option<&str>,
+    courier: Option<&str>,
     explorer: Option<&str>,
     keyfile: &Path,
-    proof: &str,
+    proof: Option<&str>,
 ) -> anyhow::Result<()> {
+    let client = if proof.is_none() {
+        Some(CourierClient::new(require_courier(courier)?))
+    } else {
+        None
+    };
     let mut wallet = load_wallet(keyfile)?;
     anyhow::ensure!(!wallet.ratchet_pending(), "{}", glass_publication_pending());
     let validator = parse_validator(
         validator.context("--validator is required: a coin is credited only against a proof")?,
     )?;
-    let proof: CoinProof = read_handoff(proof)?.parse().context(
-        "the handoff is not a coin proof — ask the sender for their `coin-proof` output; a \
-         bare coin code is not enough to credit a coin",
-    )?;
+    if let Some(proof) = proof {
+        let proof: CoinProof = read_handoff(proof)?.parse().context(
+            "the handoff is not a coin proof — ask the sender for their `coin-proof` output; a \
+             bare coin code is not enough to credit a coin",
+        )?;
+        let amount = credit(&mut wallet, vrpc, archive, &validator, &proof).await?;
+        write_keyfile(keyfile, &wallet.to_keyfile())?;
+        println!("received {amount}; balance is now {}", wallet.balance().0);
+        print_sender_publication(&wallet, explorer);
+        return Ok(());
+    }
+    let client = client.expect("courier resolved for a pull");
+    let mut received = 0;
+    for index in 0..wallet.addresses_issued() {
+        let address = wallet.address_at(index);
+        for entry in client.list(&address).await? {
+            let proof = match client.fetch(&address, &entry.id).await {
+                Ok(Some(proof)) => proof,
+                Ok(None) => continue,
+                Err(e) => {
+                    eprintln!("skipped {}: {e}", hex::encode(entry.id));
+                    continue;
+                }
+            };
+            if wallet.has_received(&proof.coin.identifier) {
+                continue;
+            }
+            let snapshot = wallet.clone();
+            match credit(&mut wallet, vrpc, archive, &validator, &proof).await {
+                Ok(amount) => {
+                    write_keyfile(keyfile, &wallet.to_keyfile())?;
+                    received += 1;
+                    println!(
+                        "received {amount} from the courier; balance is now {}",
+                        wallet.balance().0
+                    );
+                    print_sender_publication(&wallet, explorer);
+                }
+                Err(e) => {
+                    wallet = snapshot;
+                    eprintln!("skipped {}: {e}", hex::encode(entry.id));
+                }
+            }
+        }
+    }
+    if received == 0 {
+        println!("nothing new at the courier");
+    }
+    Ok(())
+}
+
+async fn credit(
+    wallet: &mut Wallet,
+    vrpc: Option<&str>,
+    archive: Option<&str>,
+    validator: &XOnlyPublicKey,
+    proof: &CoinProof,
+) -> anyhow::Result<u64> {
     anyhow::ensure!(
         proof.verify(),
         "the sender's account validity proof failed verification — not crediting"
@@ -683,19 +803,17 @@ async fn receive(
     // The sender's anchor has to be a root the validator stands behind. That
     // is settled here, outside the relations, with a signature — and this
     // wallet moves up to the signed root that settled it.
-    attest_anchor(&mut wallet, vrpc, archive, &validator, &proof).await?;
+    attest_anchor(wallet, vrpc, archive, validator, proof).await?;
 
     // Then the coin's own time has to sit in this wallet's history — the
     // incoming-coin relation's tie, which `receive_proof` makes hash-only
     // from the consistency proof fetched here.
-    let tie = place_coin_time(&wallet, vrpc, archive, &proof).await?;
+    let tie = place_coin_time(wallet, vrpc, archive, proof).await?;
 
     let amount = proof.coin.amount.0;
     // The coin as the *sender* addressed it. `receive_proof` rejects it with
     // `WrongRecipient` unless it is payable to this wallet.
-    wallet
-        .receive_proof(&proof, &tie)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    wallet.receive_proof(proof, &tie)?;
     wallet.stamp_last_transfer(unix_now());
     // The sender's publication at the coin's time: the block that root came
     // out of, when it carries one transaction. A link only, so a node that
@@ -716,15 +834,16 @@ async fn receive(
             wallet.link_last_transfer(txid.clone());
         }
     }
-    write_keyfile(keyfile, &wallet.to_keyfile())?;
-    println!("received {amount}; balance is now {}", wallet.balance().0);
+    Ok(amount)
+}
+
+fn print_sender_publication(wallet: &Wallet, explorer: Option<&str>) {
     if let Some(link) = wallet
         .last_transfer()
         .and_then(|t| publication_link(t, explorer))
     {
         println!("  sender's publication: {link}");
     }
-    Ok(())
 }
 
 /// Check the coin's anchor is a root the validator stands behind, and bring
@@ -962,6 +1081,7 @@ async fn ratchet(
     vrpc: Option<&str>,
     validator: Option<&str>,
     archive: Option<&str>,
+    courier: Option<&str>,
     explorer: Option<&str>,
     keyfile: &Path,
 ) -> anyhow::Result<()> {
@@ -1007,6 +1127,32 @@ async fn ratchet(
                 wallet.link_publication(&nullifier, &location.txid);
             }
             write_keyfile(keyfile, &wallet.to_keyfile())?;
+            let pending: Vec<_> = wallet.undelivered_payments().cloned().collect();
+            if let Some(courier) = courier.filter(|_| !pending.is_empty()) {
+                let client = CourierClient::new(courier);
+                let mut delivered = 0;
+                for transfer in pending {
+                    let code = transfer.coin_code();
+                    let result = async {
+                        let proof = wallet.coin_proof(&code)?;
+                        client.deliver(&proof).await?;
+                        Ok::<_, anyhow::Error>(())
+                    }
+                    .await;
+                    match result {
+                        Ok(()) => {
+                            wallet.mark_delivered(transfer.id);
+                            write_keyfile(keyfile, &wallet.to_keyfile())?;
+                            delivered += 1;
+                        }
+                        Err(e) => eprintln!(
+                            "warning: courier delivery failed ({e}); \
+                             run `coin-proof {code} --deliver` later"
+                        ),
+                    }
+                }
+                println!("delivered {delivered} coin proof(s) to the courier");
+            }
             println!("ratcheted: the last publication is on the ledger ({provenance})");
             println!(
                 "  anchored at {}",

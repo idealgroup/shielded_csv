@@ -5,11 +5,16 @@
 //!
 //! ```js
 //! const wallet = await GlassWallet.open(network);   // or .create
-//! wallet.subscribe((e) => {                        // the handoff, once it lands
-//!   if (e.type === "payment_confirmed") deliver(e.transfer.counterparty, e.proof);
-//! });
-//! setInterval(() => wallet.sync(), 4_000);
 //! const payment = await wallet.send(address, 5);   // published; pending until synced
+//! async function tick() {
+//!   try {
+//!     await wallet.sync();
+//!     await wallet.exchange();
+//!   } finally {
+//!     setTimeout(tick, 4_000);
+//!   }
+//! }
+//! await tick();
 //! ```
 //!
 //! A payment is a coin sent offline plus one sigil finalising it, which the
@@ -18,12 +23,15 @@
 //! ratcheted on that sigil's publication, which a node can show only after
 //! the sigil's block is scanned: `sync` does that ratchet and hands back
 //! the proof of every payment it confirmed, also as a `payment_confirmed`
-//! event, for the frontend to deliver. `send_and_prove` does the whole
+//! event. `exchange` delivers confirmed proofs and pulls incoming ones. `send_and_prove` does the whole
 //! sender side in one blocking call instead. Nothing else can move the
 //! account while a finalisation awaits its ratchet; `finalise` retries a
 //! finalisation the publisher did not take.
 //!
-//! `network` is `{ publisher, vrpc, archive?, validator, window_blocks }`.
+//! Calls must not overlap, including other wallet actions: schedule the next
+//! timer tick only after the previous call resolves.
+//!
+//! `network` is `{ publisher, vrpc, archive?, courier?, validator, window_blocks }`.
 
 // Only meaningful in the browser; natively the crate is empty so workspace
 // builds stay green.
@@ -146,6 +154,7 @@ struct NetworkConfig {
     publisher: String,
     vrpc: Option<String>,
     archive: Option<String>,
+    courier: Option<String>,
     validator: Option<String>,
     window_blocks: u32,
     /// The DA chain's block explorer, e.g. `https://mutinynet.com`.
@@ -166,6 +175,7 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         publisher: config.publisher,
         vrpc: config.vrpc,
         archive: config.archive,
+        courier: config.courier,
         validator,
         window_blocks: config.window_blocks,
         explorer: config.explorer,
@@ -205,6 +215,7 @@ impl From<&Transfer> for TransferView {
                 Status::Pending => "pending",
                 Status::Published => "published",
                 Status::Confirmed => "confirmed",
+                Status::Delivered => "delivered",
             },
             timestamp: t.timestamp,
             txid: t.txid.clone(),
@@ -338,6 +349,13 @@ impl From<&Event> for EventView {
                 balance: None,
                 transfer: Some((&c.transfer).into()),
                 proof: Some(c.proof.to_string()),
+                anchor: None,
+            },
+            Event::PaymentDelivered(t) => Self {
+                r#type: "payment_delivered",
+                balance: None,
+                transfer: Some(t.into()),
+                proof: None,
                 anchor: None,
             },
             Event::CoinReceived(t) => Self {
@@ -761,6 +779,27 @@ impl GlassWallet {
             ratcheted: report.ratcheted.as_ref().map(Into::into),
             confirmed: report.confirmed.iter().map(Into::into).collect(),
             unconfirmed: report.unconfirmed.iter().map(Into::into).collect(),
+        })
+    }
+
+    /// Deliver confirmed payments and pull incoming proofs from the courier.
+    pub async fn exchange(&self) -> Result<JsValue, JsValue> {
+        let service = self.service.clone();
+        let report = service.borrow_mut().exchange().await.map_err(error)?;
+        #[derive(Serialize)]
+        struct View {
+            delivered: Vec<u64>,
+            failed: Vec<u64>,
+            received: Vec<TransferView>,
+            rejected: usize,
+            deferred: usize,
+        }
+        to_js(&View {
+            delivered: report.delivered,
+            failed: report.failed,
+            received: report.received.iter().map(Into::into).collect(),
+            rejected: report.rejected,
+            deferred: report.deferred,
         })
     }
 

@@ -16,13 +16,23 @@ pub const OCTET_STREAM: (header::HeaderName, &str) =
 // just move the allocation and complicate the `return response` callers.
 #[allow(clippy::result_large_err)]
 pub fn parse_nullifier(s: &str) -> Result<[u8; 32], Response> {
+    parse_hex32(s, "nullifier")
+}
+
+#[allow(clippy::result_large_err)]
+pub fn parse_address(s: &str) -> Result<[u8; 32], Response> {
+    parse_hex32(s, "address")
+}
+
+#[allow(clippy::result_large_err)]
+fn parse_hex32(s: &str, what: &str) -> Result<[u8; 32], Response> {
     hex::decode(s)
         .ok()
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or_else(|| {
             (
                 StatusCode::BAD_REQUEST,
-                "nullifier must be 64 hex chars (32 bytes)",
+                format!("{what} must be 64 hex chars (32 bytes)"),
             )
                 .into_response()
         })

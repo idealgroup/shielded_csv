@@ -101,7 +101,7 @@ use secp256k1::XOnlyPublicKey;
 use serde::{Deserialize, Serialize};
 
 use glass_core::account::{AccountState, BalanceError};
-use glass_core::claim::coin::Coin;
+use glass_core::claim::coin::{Coin, CoinId};
 use glass_core::claim::sigil::{AccountStateCommitment, Nullifier, Sigil};
 use glass_core::hash::Digest;
 use glass_core::ledger::StateRoot;
@@ -560,9 +560,39 @@ impl Wallet {
 
     /// Sent payments the account has not ratcheted on yet.
     pub fn unconfirmed_payments(&self) -> impl Iterator<Item = &Transfer> {
+        self.history.iter().filter(|t| {
+            t.direction == Direction::Sent
+                && matches!(t.status, Status::Pending | Status::Published)
+        })
+    }
+
+    /// Sent payments ratcheted on whose proof has not been handed to a courier.
+    pub fn undelivered_payments(&self) -> impl Iterator<Item = &Transfer> {
         self.history
             .iter()
-            .filter(|t| t.direction == Direction::Sent && t.status != Status::Confirmed)
+            .filter(|t| t.direction == Direction::Sent && t.status == Status::Confirmed)
+    }
+
+    /// Mark sent payment `id` delivered, its proof handed to the courier
+    /// once; false unless it is confirmed.
+    pub fn mark_delivered(&mut self, id: u64) -> bool {
+        if let Some(t) = self
+            .history
+            .iter_mut()
+            .find(|t| t.id == id && t.direction == Direction::Sent && t.status == Status::Confirmed)
+        {
+            t.status = Status::Delivered;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether a coin with this identifier has been credited.
+    pub fn has_received(&self, identifier: &CoinId) -> bool {
+        self.received_coins
+            .iter()
+            .any(|coin| &coin.identifier == identifier)
     }
 
     /// The most recent transfer.

@@ -15,14 +15,20 @@
 //! what a frontend runs on a timer — ratchets on whatever landed and
 //! advances the trusted anchor.
 //!
+//! [`WalletService::exchange`] separately delivers confirmed payments to the
+//! courier and pulls proofs for every issued address through verified receive.
+//! Frontends call it on their own timer, serialised with their other wallet calls.
+//!
 //! Every method returns what happened as a value; the frontends (CLI, web,
 //! iOS) render it. Nothing here prints.
 
+use std::collections::HashSet;
 use std::future::Future;
 
 use secp256k1::XOnlyPublicKey;
 
 use crate::archive::ArchiveClient;
+use crate::courier::{self, CourierClient};
 use crate::publisher::{self, PublisherClient, PublisherStatus};
 use crate::rpc;
 use crate::storage::{Storage, StorageError};
@@ -49,6 +55,8 @@ pub struct Network {
     /// Archive REST endpoint: the full-history fallback once a vRPC has
     /// pruned what a proof needs.
     pub archive: Option<String>,
+    /// Courier REST endpoint: where proofs are delivered and pulled.
+    pub courier: Option<String>,
     /// The validator whose signed roots proofs are pinned to.
     pub validator: Option<XOnlyPublicKey>,
     /// The consensus uniqueness window `B`.
@@ -239,6 +247,7 @@ pub enum Event {
     /// hand over. Boxed: a proof carries whole Merkle paths.
     PaymentConfirmed(Box<Confirmation>),
     CoinReceived(Transfer),
+    PaymentDelivered(Transfer),
     AnchorAdvanced(AnchorAdvance),
 }
 
@@ -264,6 +273,22 @@ pub struct SyncReport {
     pub confirmed: Vec<Confirmation>,
     /// Payments still awaiting their finalisation's publication or ratchet.
     pub unconfirmed: Vec<Transfer>,
+}
+
+/// What an [`WalletService::exchange`] did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Exchange {
+    /// Payments whose proof the courier now holds.
+    pub delivered: Vec<u64>,
+    /// Payments whose delivery failed; retried next exchange.
+    pub failed: Vec<u64>,
+    /// Coins credited from the courier.
+    pub received: Vec<Transfer>,
+    /// Entries that can never be credited; not fetched again this session.
+    pub rejected: usize,
+    /// Entries whose anchor or coin time no configured proof service can
+    /// chain yet; retried next exchange.
+    pub deferred: usize,
 }
 
 /// What a sender handed a recipient.
@@ -298,6 +323,7 @@ pub enum Error {
     Storage(StorageError),
     Rpc(rpc::ClientError),
     Publisher(publisher::ClientError),
+    Courier(courier::ClientError),
     Wallet(WalletError),
     Balance(BalanceError),
     /// No keyfile in storage.
@@ -341,6 +367,7 @@ impl std::fmt::Display for Error {
             Error::Storage(e) => write!(f, "keyfile storage: {e}"),
             Error::Rpc(e) => e.fmt(f),
             Error::Publisher(e) => e.fmt(f),
+            Error::Courier(e) => e.fmt(f),
             Error::Wallet(e) => e.fmt(f),
             Error::Balance(e) => e.fmt(f),
             Error::NoWallet(at) => write!(f, "no wallet at {at} (run `init` first)"),
@@ -406,6 +433,11 @@ impl From<publisher::ClientError> for Error {
         Error::Publisher(e)
     }
 }
+impl From<courier::ClientError> for Error {
+    fn from(e: courier::ClientError) -> Self {
+        Error::Courier(e)
+    }
+}
 impl From<WalletError> for Error {
     fn from(e: WalletError) -> Self {
         Error::Wallet(e)
@@ -432,6 +464,7 @@ pub struct WalletService {
     storage: Box<dyn Storage>,
     clock: Option<Clock>,
     listeners: Vec<Listener>,
+    seen: HashSet<Digest>,
 }
 
 impl WalletService {
@@ -483,6 +516,7 @@ impl WalletService {
             storage,
             clock: default_clock(),
             listeners: Vec::new(),
+            seen: HashSet::new(),
         };
         service.persist().await?;
         let created = Created {
@@ -512,6 +546,7 @@ impl WalletService {
             storage,
             clock: default_clock(),
             listeners: Vec::new(),
+            seen: HashSet::new(),
         })
     }
 
@@ -963,6 +998,87 @@ impl WalletService {
             confirmed,
             unconfirmed: self.wallet.unconfirmed_payments().cloned().collect(),
         })
+    }
+
+    /// Deliver every confirmed, undelivered payment's proof to the courier,
+    /// then pull each issued address's mailbox and credit what verifies.
+    pub async fn exchange(&mut self) -> Result<Exchange, Error> {
+        let url = self
+            .network
+            .courier
+            .as_ref()
+            .ok_or(Error::MissingConfig("courier is not configured"))?;
+        let client = CourierClient::with_transport(url, self.transport.clone());
+        let mut exchange = Exchange::default();
+        let pending: Vec<_> = self.wallet.undelivered_payments().cloned().collect();
+        for transfer in pending {
+            let delivery = async {
+                let proof = self.wallet.coin_proof(&transfer.coin_code())?;
+                client.deliver(&proof).await?;
+                Ok::<_, Error>(())
+            }
+            .await;
+            if delivery.is_err() {
+                exchange.failed.push(transfer.id);
+                continue;
+            }
+            self.wallet.mark_delivered(transfer.id);
+            self.persist().await?;
+            self.emit(Event::PaymentDelivered(
+                self.transfer(transfer.id).expect("existing payment"),
+            ));
+            exchange.delivered.push(transfer.id);
+        }
+        if self.ratchet_pending() {
+            return Ok(exchange);
+        }
+        for index in 0..self.wallet.addresses_issued() {
+            let address = self.wallet.address_at(index);
+            for entry in client.list(&address).await? {
+                if self.seen.contains(&entry.id) {
+                    continue;
+                }
+                let outcome = match client.fetch(&address, &entry.id).await {
+                    Ok(None) => continue,
+                    Ok(Some(proof)) if self.wallet.has_received(&proof.coin.identifier) => {
+                        self.seen.insert(entry.id);
+                        continue;
+                    }
+                    Ok(Some(proof)) => self
+                        .receive(Handoff::Proof(Box::new(proof)))
+                        .await
+                        .map(|_| ()),
+                    Err(e) => Err(Error::Courier(e)),
+                };
+                match outcome {
+                    Ok(()) => {
+                        exchange.received.push(
+                            self.wallet
+                                .last_transfer()
+                                .expect("received transfer")
+                                .clone(),
+                        );
+                        self.seen.insert(entry.id);
+                    }
+                    Err(
+                        Error::Courier(courier::ClientError::Malformed)
+                        | Error::InvalidProof(_)
+                        | Error::Wallet(
+                            WalletError::BadCoinProof
+                            | WalletError::CoinProofRejected
+                            | WalletError::Balance(BalanceError::WrongRecipient),
+                        )
+                        | Error::Balance(BalanceError::WrongRecipient),
+                    ) => {
+                        self.seen.insert(entry.id);
+                        exchange.rejected += 1;
+                    }
+                    Err(Error::Pruned(_)) => exchange.deferred += 1,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(exchange)
     }
 
     /// Advance the wallet's trusted ledger state to `new_root`, verifying it

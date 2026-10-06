@@ -27,3 +27,8 @@ enable = true
 addr = "0.0.0.0:8100"
 data_dir = "/var/lib/glasscoins/node/archive"
 persist_snapshots = true
+
+[courier]
+enable = true
+addr = "0.0.0.0:8110"
+data_dir = "/var/lib/glasscoins/node/courier"
