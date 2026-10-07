@@ -1,0 +1,25 @@
+# TLS terminator for the demo VPS. Caddy requests a Let's Encrypt certificate
+# for the bare IP address (only issued under the short-lived profile, about
+# six days, renewed automatically) and serves the app and the three node
+# services from one origin, so the HTTPS page can reach them without mixed
+# content. DEPLOY_HOST is substituted by .github/workflows/deploy.yml.
+https://DEPLOY_HOST {
+	tls {
+		issuer acme {
+			profile shortlived
+		}
+	}
+
+	handle_path /publisher/* {
+		reverse_proxy 127.0.0.1:8080
+	}
+	handle_path /vrpc/* {
+		reverse_proxy 127.0.0.1:8090
+	}
+	handle_path /archive/* {
+		reverse_proxy 127.0.0.1:8100
+	}
+	handle {
+		reverse_proxy 127.0.0.1:3000
+	}
+}

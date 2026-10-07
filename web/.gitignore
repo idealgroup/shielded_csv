@@ -1,0 +1,9 @@
+node_modules/
+.env
+.env.*
+!.env.example
+key.pem
+cert.pem
+.DS_Store
+client/pkg/
+client/client-wallet.bundle.js
