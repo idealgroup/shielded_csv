@@ -54,3 +54,11 @@ To deploy only the frontend, build `client/pkg` and the bundle as above and publ
 The demo VPS runs this server behind Caddy next to the node; [the deploy workflow](../.github/workflows/deploy.yml) builds and rolls out both, with the unit files and Caddyfile in [`deploy/`](../deploy).
 
 The wallet keeps its keyfile and mnemonic in browser local storage.
+
+## Prototype leftovers
+
+The app began as a Lightning wallet UI and still carries its shape:
+
+- `client/src/client-wallet.js` presents the wallet to `app.js` through Lightning-style calls (`createLightningInvoice`, `payLightningInvoice`), with a payment request encoded as an `lnbcglass1…` "invoice". `app.js` still passes options the adapter ignores (`max_fee_sats`, `prefer_spark`, `include_spark`), handles Spark stream events and on-chain deposit entries the adapter never produces, and rejects BOLT12 offers by name.
+- The server's coin mailbox (`/api/coins`) does the job of the node's proof courier, which the app does not use yet; moving to the courier would remove the mailbox and the adapter's delivery code.
+- `server.js` sets CORS headers and can serve HTTPS from `key.pem`/`cert.pem`, though the app and its API share one origin and Caddy terminates TLS on the demo host.
