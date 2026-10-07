@@ -90,9 +90,7 @@ impl CourierClient {
             .http
             .transport()
             .post(
-                &self
-                    .http
-                    .url(&format!("courier/{}", hex::encode(proof.coin.recipient.0))),
+                &self.http.url(&hex::encode(proof.coin.recipient.0)),
                 "application/octet-stream",
                 wire::encode(proof),
             )
@@ -115,11 +113,7 @@ impl CourierClient {
         let response = self
             .http
             .transport()
-            .get(
-                &self
-                    .http
-                    .url(&format!("courier/{}", hex::encode(address.0))),
-            )
+            .get(&self.http.url(&hex::encode(address.0)))
             .await?;
         #[derive(Deserialize)]
         struct WireEntry {
@@ -155,11 +149,11 @@ impl CourierClient {
         let response = self
             .http
             .transport()
-            .get(&self.http.url(&format!(
-                "courier/{}/{}",
-                hex::encode(address.0),
-                hex::encode(id)
-            )))
+            .get(
+                &self
+                    .http
+                    .url(&format!("{}/{}", hex::encode(address.0), hex::encode(id))),
+            )
             .await?;
         if response.status == 404 {
             return Ok(None);

@@ -59,9 +59,9 @@ are 64-character hex digests; an entry's id is the hash of its raw body.
 | Route | Returns |
 |---|---|
 | `GET /health` | `200`, `OK` |
-| `POST /courier/{address}` | Octet-stream body; `201` new or `200` already held, JSON `{ id, new }`. `400` bad address or empty body; `413` body over `MAX_PROOF_BYTES`; `507` mailbox or store full; `500` I/O error. |
-| `GET /courier/{address}` | `200`, JSON `{ entries: [{ id, size, posted_at }] }`, oldest first; an unknown mailbox is empty. `400` bad address; `500` I/O error. |
-| `GET /courier/{address}/{id}` | `200` octet-stream bytes or `404` absent/expired. `400` bad address or id; `500` I/O error. |
+| `POST /{address}` | Octet-stream body; `201` new or `200` already held, JSON `{ id, new }`. `400` bad address or empty body; `413` body over `MAX_PROOF_BYTES`; `507` mailbox or store full; `500` I/O error. |
+| `GET /{address}` | `200`, JSON `{ entries: [{ id, size, posted_at }] }`, oldest first; an unknown mailbox is empty. `400` bad address; `500` I/O error. |
+| `GET /{address}/{id}` | `200` octet-stream bytes or `404` absent/expired. `400` bad address or id; `500` I/O error. |
 
 `MAX_PROOF_BYTES` is 512 KiB. Defaults are 64 entries per mailbox, 1 GiB
 store-wide, and a 7-day TTL, configurable through `[courier] mailbox_cap`,

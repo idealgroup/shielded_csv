@@ -2,9 +2,9 @@
 //!
 //! Routes:
 //! - `GET /health` — liveness.
-//! - `POST /courier/{address}` — store bytes, deduplicated by content hash.
-//! - `GET /courier/{address}` — list entries oldest first.
-//! - `GET /courier/{address}/{id}` — fetch the stored bytes.
+//! - `POST /{address}` — store bytes, deduplicated by content hash.
+//! - `GET /{address}` — list entries oldest first.
+//! - `GET /{address}/{id}` — fetch the stored bytes.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -274,8 +274,8 @@ struct ListResponse {
 pub fn router(store: Arc<CourierStore>) -> Router {
     Router::new()
         .route("/health", get(|| async { "OK" }))
-        .route("/courier/{address}", get(list).post(post))
-        .route("/courier/{address}/{id}", get(fetch))
+        .route("/{address}", get(list).post(post))
+        .route("/{address}/{id}", get(fetch))
         .with_state(store)
         .layer(DefaultBodyLimit::max(MAX_PROOF_BYTES))
         .layer(crate::rpc::cors())
@@ -523,7 +523,7 @@ mod tests {
                 let mut stream = std::net::TcpStream::connect(addr).unwrap();
                 write!(
                     stream,
-                    "POST /courier/{path} HTTP/1.1\r\nHost: localhost\r\n\
+                    "POST /{path} HTTP/1.1\r\nHost: localhost\r\n\
                      Content-Length: {length}\r\nConnection: close\r\n\r\n"
                 )
                 .unwrap();
@@ -561,7 +561,7 @@ mod tests {
                 let mut stream = std::net::TcpStream::connect(addr).unwrap();
                 write!(
                     stream,
-                    "GET /courier/{address}/{id} HTTP/1.1\r\nHost: localhost\r\n\
+                    "GET /{address}/{id} HTTP/1.1\r\nHost: localhost\r\n\
                      Connection: close\r\n\r\n"
                 )
                 .unwrap();
