@@ -492,36 +492,30 @@ async function sendNext() {
         return;
     }
     $suggestions.hidden = true;
-    if (address.startsWith('lno1')) {
-        $sendStatus1.textContent = 'BOLT12 offers not supported. Use a BOLT11 invoice (starts with lnbc).';
+    let request;
+    try {
+        request = await (await getClientWallet()).parseRequest(address);
+    } catch(e) {
+        $sendStatus1.textContent = uiError(e, 'Enter a payment request');
+        renderSuggestions(address.toLowerCase());
         focusSendAddress();
         return;
     }
-    // Invoices with embedded amounts skip the amount screen
-    const isInvoice = address.toLowerCase().startsWith('lnbc') || address.toLowerCase().startsWith('lntb') || /^[0-9a-f]{64}$/i.test(address);
-    if (isInvoice) {
-        if (lightningInvoiceHasAmount(address)) {
-            send();
-            return;
-        }
-        amountStr = '';
-        amountInUsd = false;
-        amountSats = 0;
-        resetAmountFeedback();
-        $numpadDot.hidden = true;
-        setSlideText('Slide to send');
-        updateAmountDisplay();
-        $sendStep1.hidden = true;
-        $sendStep2.hidden = false;
+    // A request naming its amount skips the amount screen
+    if (request.amount) {
+        amountSats = Number(request.amount);
+        send();
         return;
     }
-    $sendStatus1.textContent = 'Enter a payment request';
-    renderSuggestions(address.toLowerCase());
-    focusSendAddress();
-}
-
-function lightningInvoiceHasAmount(invoice) {
-    return /^ln(?:bc|tb|bcrt)\d+[munp]?1/i.test(String(invoice || '').trim());
+    amountStr = '';
+    amountInUsd = false;
+    amountSats = 0;
+    resetAmountFeedback();
+    $numpadDot.hidden = true;
+    setSlideText('Slide to send');
+    updateAmountDisplay();
+    $sendStep1.hidden = true;
+    $sendStep2.hidden = false;
 }
 
 function sendBack() {
@@ -873,7 +867,9 @@ async function handleReceiverOnboardingMessage(data) {
     } else if (data.type === 'wallet_ready') {
         $receiverStatus.textContent = 'Wallet saved. Waiting for payment';
     } else if (data.type === 'paid') {
-        $receiverStatus.textContent = 'Paid!';
+        // Sent, not yet credited: the coin lands once the payment confirms
+        // and this wallet next pulls its courier.
+        $receiverStatus.textContent = 'Sent';
         $receiverOpenWallet.hidden = false;
     } else if (data.type === 'error') {
         $receiverStatus.textContent = uiError(data.error, 'Onboarding failed');
@@ -899,13 +895,11 @@ async function openRequest() {
     $requestStatus.textContent = 'Creating invoice...';
     try {
         const wallet = await getClientWallet();
-        const [data, onchainAddress] = await Promise.all([
-            wallet.createLightningInvoice({ amount_sats: 0, memo: '' }),
-            wallet.getStaticDepositAddress(),
-        ]);
+        const data = await wallet.createLightningInvoice({ amount_sats: 0 });
         currentInvoice = data.encoded_invoice;
-        currentRequestUri = `bitcoin:${onchainAddress}?lightning=${encodeURIComponent(currentInvoice)}`;
-        renderQrWithLogo(currentRequestUri, $qrCode, 320);
+        currentRequestUri = `scsv:${currentInvoice}`;
+        // Uppercase fits QR's denser alphanumeric mode; bech32m reads either case.
+        renderQrWithLogo(currentRequestUri.toUpperCase(), $qrCode, 320);
         $requestStatus.textContent = 'Tap to copy';
         $requestShare.hidden = false;
     } catch(e) { $requestStatus.textContent = uiError(e, 'Could not create invoice'); }

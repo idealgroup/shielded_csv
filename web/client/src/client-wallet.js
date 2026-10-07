@@ -3,12 +3,12 @@
 // is the one the app already speaks — a Lightning-shaped API — mapped onto
 // Glass Coins:
 //
-// - an "invoice" is a receiving address, encoded `lnbcglass1<64 hex>` so the
-//   app routes it through its invoice flow;
-// - paying it sends a coin to that address; once the wallet's sync sees
-//   the payment on the ledger it drops the coin proof in the server's
-//   mailbox for the recipient, whose wallet polls the mailbox for its own
-//   addresses and credits what arrives;
+// - an "invoice" is a payment request (`tscsv1…`, see docs/protocol.md) on a
+//   fresh address, naming this wallet's courier from network.json;
+// - paying it sends a coin to that address; once the wallet's sync sees the
+//   payment on the ledger, `exchange` delivers the coin proof to the courier
+//   the request named, and the recipient's `exchange` pulls its addresses'
+//   mailboxes from its courier and credits what verifies;
 // - the keyfile (the whole wallet, mnemonic included) is kept by the wasm
 //   wallet itself, in localStorage.
 //
@@ -19,8 +19,7 @@ import init, { GlassWallet } from "../pkg/glass_wallet.js";
 import jsQR from "jsqr";
 
 const NETWORK_URL = "/network.json";
-const INVOICE_PREFIX = "lnbcglass1";
-const MAILBOX_POLL_MS = 3000;
+const EXCHANGE_MS = 5000;
 const SYNC_MS = 4000;
 const DEMO_STARTING_BALANCE = 100;
 
@@ -28,9 +27,8 @@ let wallet = null;
 let network = null;
 let ready = null;
 let queue = Promise.resolve();
-let mailboxTimer = null;
+let exchangeTimer = null;
 let syncTimer = null;
-let polling = false;
 const eventSubscribers = new Set();
 
 function isLocalDebugOrigin() {
@@ -85,20 +83,6 @@ async function storedMnemonic() {
   return GlassWallet.stored_mnemonic() || "";
 }
 
-function encodeInvoice(address) {
-  return `${INVOICE_PREFIX}${address}`;
-}
-
-function decodeInvoice(invoice) {
-  const text = String(invoice || "").trim().toLowerCase();
-  if (text.startsWith(INVOICE_PREFIX)) {
-    const address = text.slice(INVOICE_PREFIX.length);
-    if (/^[0-9a-f]{64}$/.test(address)) return address;
-  }
-  if (/^[0-9a-f]{64}$/.test(text)) return text;
-  throw new Error("Not a Glass Coins address or request");
-}
-
 function attach(instance) {
   wallet = instance;
   wallet.set_clock(() => Math.floor(Date.now() / 1000));
@@ -124,27 +108,25 @@ function forwardEvent(event) {
     });
   } else if (event.type === "payment_confirmed") {
     emitWalletEvent({ type: "payment_confirmed", transfer_id: String(event.transfer?.id ?? "") });
-    // The proof exists from this moment; it is the recipient's handoff.
-    deliverCoin(event.transfer.counterparty, event.proof).catch((err) =>
-      console.warn("payment confirmed, but the coin could not be delivered", err),
-    );
+  } else if (event.type === "payment_delivered") {
+    emitWalletEvent({ type: "payment_delivered", transfer_id: String(event.transfer?.id ?? "") });
   }
 }
 
 function startBackground() {
   stopBackground();
   syncTimer = setInterval(() => sync().catch(() => {}), SYNC_MS);
-  mailboxTimer = setInterval(() => pollMailbox().catch(() => {}), MAILBOX_POLL_MS);
+  exchangeTimer = setInterval(() => exchange().catch(() => {}), EXCHANGE_MS);
   sync().catch(() => {});
-  pollMailbox().catch(() => {});
+  exchange().catch(() => {});
   emitWalletEvent({ type: "stream_connected" });
 }
 
 function stopBackground() {
   if (syncTimer) clearInterval(syncTimer);
-  if (mailboxTimer) clearInterval(mailboxTimer);
+  if (exchangeTimer) clearInterval(exchangeTimer);
   syncTimer = null;
-  mailboxTimer = null;
+  exchangeTimer = null;
 }
 
 // Advance the anchor and confirm pending payments; the wallet emits events
@@ -153,68 +135,10 @@ function sync() {
   return serialized(() => requireWallet().sync());
 }
 
-// Coins fetched from the mailbox but not yet credited: the mailbox hands
-// each out once, and a proof can still be a poll or two ahead of this
-// wallet's view of the ledger, so they are kept here and retried.
-const PENDING_COINS_KEY = "glass_pending_coins";
-
-function pendingCoins() {
-  try {
-    return JSON.parse(localStorage.getItem(PENDING_COINS_KEY) || "[]");
-  } catch {
-    return [];
-  }
-}
-
-function savePendingCoins(coins) {
-  localStorage.setItem(PENDING_COINS_KEY, JSON.stringify(coins));
-}
-
-// Fetch what the mailbox holds for our addresses and credit every coin
-// whose sender has landed.
-async function pollMailbox() {
-  if (!wallet || polling) return;
-  polling = true;
-  try {
-    const addresses = await serialized(() => requireWallet().addresses());
-    let coins = pendingCoins();
-    if (addresses.length) {
-      const res = await fetch(`/api/coins?addresses=${encodeURIComponent(addresses.join(","))}`, { cache: "no-store" });
-      if (res.ok) {
-        const data = await res.json();
-        for (const entry of data.coins || []) {
-          if (!coins.includes(entry.coin)) coins.push(entry.coin);
-        }
-        savePendingCoins(coins);
-      }
-    }
-    for (const coin of [...coins]) {
-      try {
-        await serialized(() => requireWallet().receive(coin));
-        coins = coins.filter((c) => c !== coin);
-      } catch (err) {
-        const message = String(err?.message || err);
-        // Already ours, or not for us: drop it; anything else is retried.
-        if (/already received|different account|neither a coin code|not enough to credit/i.test(message)) {
-          coins = coins.filter((c) => c !== coin);
-        } else {
-          console.debug("coin not receivable yet", message);
-        }
-      }
-      savePendingCoins(coins);
-    }
-  } finally {
-    polling = false;
-  }
-}
-
-async function deliverCoin(address, coin) {
-  const res = await fetch("/api/coins", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ address, coin }),
-  });
-  if (!res.ok) throw new Error("Payment sent, but the coin could not be delivered to the recipient");
+// Deliver confirmed payments' proofs to their requests' couriers and credit
+// what this wallet's courier holds for its addresses.
+function exchange() {
+  return serialized(() => requireWallet().exchange());
 }
 
 async function openStored() {
@@ -254,7 +178,6 @@ async function initialize(mnemonic) {
 async function createWallet() {
   await ensureReady();
   GlassWallet.clear_keyfile();
-  localStorage.removeItem(PENDING_COINS_KEY);
   const created = await createFresh();
   return { mnemonic: created.mnemonic };
 }
@@ -279,7 +202,7 @@ async function getHistory(limit = 20) {
       id: String(t.id),
       direction: incoming ? "INCOMING" : "OUTGOING",
       amount: Number(t.amount),
-      status: t.status === "confirmed" ? "COMPLETED" : "PENDING",
+      status: t.status === "confirmed" || t.status === "delivered" ? "COMPLETED" : "PENDING",
       type: "TRANSFER",
       created: t.timestamp ? new Date(Number(t.timestamp) * 1000).toISOString() : null,
       memo: null,
@@ -289,36 +212,37 @@ async function getHistory(limit = 20) {
   return { transfers: transfers.slice(0, limit) };
 }
 
-// A payment request: a fresh diversified address, as an "invoice".
+// A payment request on a fresh diversified address, as an "invoice".
 async function createLightningInvoice({ amount_sats = 0 } = {}) {
-  const address = await serialized(() => requireWallet().new_address());
+  const request = await serialized(() => requireWallet().new_request(undefined, undefined));
   return {
-    id: address,
-    encoded_invoice: encodeInvoice(address),
+    id: request,
+    encoded_invoice: request,
     amount_sats,
   };
+}
+
+// `{ address, courier, amount, memo }` of a request, or a bare address;
+// throws for anything else.
+function parseRequest(request) {
+  return serialized(() => requireWallet().parse_request(String(request || "").trim()));
 }
 
 async function payLightningInvoice({ invoice, amount_sats } = {}) {
   if (!invoice) {
     throw new Error("invoice is required");
   }
-  const address = decodeInvoice(invoice);
   const amount = Number(amount_sats || 0);
   if (!Number.isSafeInteger(amount) || amount <= 0) {
     throw new Error("amount_sats is required");
   }
   // Sent and published; the sync delivers the proof once it is on the ledger.
-  const payment = await serialized(() => requireWallet().send(address, BigInt(amount)));
+  const payment = await serialized(() => requireWallet().send(String(invoice).trim(), BigInt(amount)));
   return {
     id: String(payment.id),
     transfer_id: String(payment.id),
     status: "PENDING",
   };
-}
-
-async function getStaticDepositAddress() {
-  return serialized(() => requireWallet().address());
 }
 
 async function getSparkAddress() {
@@ -364,9 +288,9 @@ globalThis.clientWallet = {
   getBalance,
   getHistory,
   getSparkAddress,
-  getStaticDepositAddress,
   initialize,
   mint,
+  parseRequest,
   payLightningInvoice,
   receive,
   setTransferMeta,

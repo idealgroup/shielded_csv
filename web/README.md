@@ -1,6 +1,6 @@
 # Glass Coins web app
 
-Browser wallet over `crates/wallet-wasm`, plus a small Node.js server (`server.js`) for the static files, the coin mailbox and onboarding rendezvous.
+Browser wallet over `crates/wallet-wasm`, plus a small Node.js server (`server.js`) for the static files and onboarding rendezvous. Coin proofs travel through the node's courier.
 
 ## Build
 
@@ -24,7 +24,7 @@ cargo run -p glass-cli --bin glass -- node --config config/glass_coins.example.t
 cd web && npm start
 ```
 
-Open http://localhost:3000. `client/network.json` points the wallet at that node.
+Open http://localhost:3000. `client/network.json` points the wallet at that node and its courier.
 
 ## Deploy
 
