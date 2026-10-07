@@ -143,8 +143,11 @@ A payee hands out an address inside a [payment request](protocol.md#payment-requ
 naming its own courier; the payer's sent `Transfer` keeps that courier, and
 `WalletService::exchange` (or the CLI's `ratchet`) delivers the coin proof
 there once the payment is confirmed. The payee pulls its issued addresses'
-mailboxes from its own courier. A payment to a bare address, or a request
-without a courier, is delivered by hand (`coin-proof`).
+mailboxes from its own courier — `exchange` only those of addresses issued
+within `REQUEST_WATCH_SECS` (the courier's 7-day TTL) and the first address,
+so a request older than that is no longer watched. A payment to a bare
+address, or a request without a courier, is delivered by hand (`coin-proof`;
+the web app downloads the proof as a file).
 
 **The accumulator is a creation lower bound, not a freshness requirement**, so
 `generate` never needs connectivity. `Wallet::generate_at` binds the best root the

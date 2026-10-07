@@ -210,6 +210,9 @@ struct TransferView {
     /// The DA transaction carrying the sigil (hex), once located; see
     /// `explorer_url`.
     txid: Option<String>,
+    /// For a sent payment, the courier its request named; `null` when the
+    /// proof is the sender's to hand over.
+    courier: Option<String>,
 }
 
 impl From<&Transfer> for TransferView {
@@ -232,6 +235,7 @@ impl From<&Transfer> for TransferView {
             },
             timestamp: t.timestamp,
             txid: t.txid.clone(),
+            courier: t.courier.clone(),
         }
     }
 }

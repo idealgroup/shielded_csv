@@ -288,6 +288,7 @@ function focusSendAddress() {
 
 function openSend(prefillAddress = '', onboardingRoomId = null) {
     currentOnboardingRoomId = onboardingRoomId;
+    requestedAmount = null;
     $send.hidden = false;
     $sendStep1.hidden = !!prefillAddress;
     $sendStep2.hidden = !prefillAddress;
@@ -312,6 +313,8 @@ function closeSend() { $send.hidden = true; currentOnboardingRoomId = null; stop
 let amountStr = '';
 let amountInUsd = false;
 let amountSats = 0;
+// The amount a request named, which the payer cannot change.
+let requestedAmount = null;
 let currentOnboardingRoomId = null;
 let slideActive = false;
 let slideStartX = 0;
@@ -393,6 +396,10 @@ function finishSlideSend(pointerId = null) {
 }
 
 function numpad(key) {
+    if (requestedAmount !== null) {
+        shakeAmount();
+        return;
+    }
     if (key === 'del') {
         if ((parseInt(amountStr) || 0) === 0) {
             shakeAmount();
@@ -501,16 +508,13 @@ async function sendNext() {
         focusSendAddress();
         return;
     }
-    // A request naming its amount skips the amount screen
-    if (request.amount) {
-        amountSats = Number(request.amount);
-        send();
-        return;
-    }
-    amountStr = '';
+    // A request naming its amount fixes it; the slide still confirms.
+    requestedAmount = request.amount ? Number(request.amount) : null;
+    amountStr = requestedAmount ? String(requestedAmount) : '';
     amountInUsd = false;
-    amountSats = 0;
+    amountSats = requestedAmount || 0;
     resetAmountFeedback();
+    $sendStatus2.textContent = request.memo || '';
     $numpadDot.hidden = true;
     setSlideText('Slide to send');
     updateAmountDisplay();
@@ -519,6 +523,7 @@ async function sendNext() {
 }
 
 function sendBack() {
+    requestedAmount = null;
     $sendStep2.hidden = true;
     $sendStep1.hidden = false;
     resetSlideSend();

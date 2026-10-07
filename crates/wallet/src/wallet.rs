@@ -140,6 +140,10 @@ pub struct Wallet {
     /// How many diversified addresses have been issued; blind indices
     /// `0..addresses_issued` are this account's.
     addresses_issued: u32,
+    /// When each address was issued (Unix seconds), by index, where the
+    /// platform supplied a clock; shorter than `addresses_issued` when the
+    /// later ones were not stamped, and empty after a seed recovery.
+    address_times: Vec<Option<u64>>,
     /// The sigil [`Self::finalise`] signed over `state`, until
     /// [`Self::ratchet`] takes its publication up. Every transition on the
     /// account is refused meanwhile ([`WalletError::PublicationPending`]),
@@ -196,6 +200,8 @@ struct Persisted {
     /// worth persisting — the blinds themselves re-derive from the seed, so a
     /// seed-plus-counter recovery restores every address.
     addresses_issued: u32,
+    /// When each address was issued, by index (see [`Wallet`]).
+    address_times: Vec<Option<u64>>,
     /// The finalisation awaiting its ratchet (see [`Wallet`]).
     pending: Option<Sigil>,
     entropy: Option<[u8; 16]>,
@@ -287,6 +293,7 @@ impl Wallet {
             ratcheted: Vec::new(),
             id_accumulator,
             addresses_issued: 1,
+            address_times: Vec::new(),
             pending: None,
             entropy: Some(entropy),
             history: Vec::new(),
@@ -329,6 +336,7 @@ impl Wallet {
             id_accumulator: p.id_accumulator,
             ratcheted: p.ratcheted,
             addresses_issued: p.addresses_issued.max(1),
+            address_times: p.address_times,
             pending: p.pending,
             entropy: p.entropy,
             history: p.history,
@@ -407,6 +415,30 @@ impl Wallet {
         let index = self.addresses_issued;
         self.addresses_issued += 1;
         self.address_at(index)
+    }
+
+    /// Stamp the most recently issued address with the platform's clock.
+    pub fn stamp_last_address(&mut self, timestamp: Option<u64>) {
+        let last = self.addresses_issued as usize - 1;
+        self.address_times
+            .resize(self.addresses_issued as usize, None);
+        self.address_times[last] = timestamp;
+    }
+
+    /// The issued address indices handed out within `window` seconds of
+    /// `now`: the first address, which is handed out again and again, plus
+    /// every later one issued in the window or at an unknown time. All of
+    /// them without a clock.
+    pub fn recent_address_indices(&self, now: Option<u64>, window: u64) -> Vec<u32> {
+        (0..self.addresses_issued)
+            .filter(|&i| {
+                let issued = self.address_times.get(i as usize).copied().flatten();
+                match (i, now, issued) {
+                    (0, _, _) | (_, None, _) | (_, _, None) => true,
+                    (_, Some(now), Some(issued)) => now.saturating_sub(issued) < window,
+                }
+            })
+            .collect()
     }
 
     /// How many addresses this wallet has issued — the only address state the
@@ -1030,6 +1062,7 @@ impl Wallet {
             ratcheted: self.ratcheted.clone(),
             id_accumulator: self.id_accumulator,
             addresses_issued: self.addresses_issued,
+            address_times: self.address_times.clone(),
             pending: self.pending,
             entropy: self.entropy,
             history: self.history.clone(),
@@ -1302,6 +1335,7 @@ mod tests {
             id_accumulator: accumulator,
             ratcheted: Vec::new(),
             addresses_issued: 1,
+            address_times: Vec::new(),
             pending: None,
             entropy: None,
             history: Vec::new(),
@@ -2010,6 +2044,23 @@ mod tests {
         assert_eq!(w.next_nullifier(), nullifier);
         assert_eq!(w.address(), address);
         assert_eq!(w.identity(), identity);
+    }
+
+    /// Only addresses issued within the window are watched, plus the first
+    /// one and any issued at an unknown time; the times survive a reload.
+    #[test]
+    fn recent_addresses_are_those_issued_within_the_window() {
+        let mut w = wallet(1);
+        w.new_address();
+        w.stamp_last_address(Some(100));
+        w.new_address();
+        w.stamp_last_address(Some(1_000));
+        w.new_address();
+        w.stamp_last_address(None);
+        let w = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
+        assert_eq!(w.recent_address_indices(Some(1_050), 100), vec![0, 2, 3]);
+        assert_eq!(w.recent_address_indices(Some(150), 100), vec![0, 1, 2, 3]);
+        assert_eq!(w.recent_address_indices(None, 100), vec![0, 1, 2, 3]);
     }
 
     /// Diversified addresses: many valid at once, all receivable, none of them

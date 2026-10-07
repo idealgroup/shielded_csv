@@ -72,6 +72,12 @@ pub struct Network {
     pub explorer: Option<String>,
 }
 
+/// How long [`WalletService::exchange`] keeps pulling the mailbox of an
+/// address after issuing it: the courier's default TTL. A request older than
+/// this is no longer watched, so a payment to it is picked up only by
+/// pulling that address explicitly (the CLI's `receive`).
+pub const REQUEST_WATCH_SECS: u64 = 7 * 24 * 3600;
+
 /// The Mutinynet block explorer, for [`Network::explorer`].
 pub const MUTINYNET_EXPLORER: &str = "https://mutinynet.com";
 
@@ -644,6 +650,8 @@ impl WalletService {
     /// out.
     pub async fn new_address(&mut self) -> Result<Address, Error> {
         let address = self.wallet.new_address();
+        let now = self.now();
+        self.wallet.stamp_last_address(now);
         self.persist().await?;
         Ok(address)
     }
@@ -1037,7 +1045,8 @@ impl WalletService {
     }
 
     /// Deliver every confirmed, undelivered payment's proof to the courier
-    /// its request named, then pull each issued address's mailbox from this
+    /// its request named, then pull the mailboxes of the addresses issued
+    /// within [`REQUEST_WATCH_SECS`] (and the first address) from this
     /// wallet's courier and credit what verifies. A payment whose request
     /// named no courier is left for its sender to hand over; without a
     /// courier of its own, the wallet pulls nothing.
@@ -1077,7 +1086,10 @@ impl WalletService {
             return Ok(exchange);
         }
         let client = CourierClient::with_transport(url, self.transport.clone());
-        for index in 0..self.wallet.addresses_issued() {
+        for index in self
+            .wallet
+            .recent_address_indices(self.now(), REQUEST_WATCH_SECS)
+        {
             let address = self.wallet.address_at(index);
             for entry in client.list(&address).await? {
                 if self.seen.contains(&entry.id) {

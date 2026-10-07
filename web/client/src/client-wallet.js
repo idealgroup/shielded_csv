@@ -20,6 +20,8 @@ import jsQR from "jsqr";
 
 const NETWORK_URL = "/network.json";
 const EXCHANGE_MS = 5000;
+// Failed deliveries in a row before a payment shows it in the history.
+const FAILED_DELIVERY_NOTICE = 3;
 const SYNC_MS = 4000;
 const DEMO_STARTING_BALANCE = 100;
 
@@ -30,6 +32,8 @@ let queue = Promise.resolve();
 let exchangeTimer = null;
 let syncTimer = null;
 const eventSubscribers = new Set();
+// Payment id → deliveries to its request's courier that failed in a row.
+const deliveryFailures = new Map();
 
 function isLocalDebugOrigin() {
   const host = globalThis.location?.hostname || "";
@@ -108,6 +112,8 @@ function forwardEvent(event) {
     });
   } else if (event.type === "payment_confirmed") {
     emitWalletEvent({ type: "payment_confirmed", transfer_id: String(event.transfer?.id ?? "") });
+    // No courier to deliver to: hand the proof to the user as a file.
+    if (!event.transfer?.courier && event.proof) downloadProof(event.transfer.id, event.proof);
   } else if (event.type === "payment_delivered") {
     emitWalletEvent({ type: "payment_delivered", transfer_id: String(event.transfer?.id ?? "") });
   }
@@ -137,8 +143,25 @@ function sync() {
 
 // Deliver confirmed payments' proofs to their requests' couriers and credit
 // what this wallet's courier holds for its addresses.
-function exchange() {
-  return serialized(() => requireWallet().exchange());
+async function exchange() {
+  const report = await serialized(() => requireWallet().exchange());
+  for (const id of report.delivered) deliveryFailures.delete(String(id));
+  for (const id of report.failed) {
+    const failures = (deliveryFailures.get(String(id)) || 0) + 1;
+    deliveryFailures.set(String(id), failures);
+    if (failures === FAILED_DELIVERY_NOTICE) emitWalletEvent({ type: "delivery_failed", transfer_id: String(id) });
+  }
+  return report;
+}
+
+// Save a coin proof as a file the payer hands the payee, who receives it.
+function downloadProof(id, proof) {
+  const url = URL.createObjectURL(new Blob([proof], { type: "text/plain" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `glass-coin-proof-${id}.txt`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 async function openStored() {
@@ -185,7 +208,14 @@ async function createWallet() {
 async function unlockStored() {
   await ensureReady();
   if (!GlassWallet.exists()) return { unlocked: false };
-  await openStored();
+  try {
+    await openStored();
+  } catch (err) {
+    if (/keyfile is not a valid wallet/.test(String(err?.message || err))) {
+      throw new Error("This wallet was saved by an older version of the app and can't be opened. Create a new wallet.");
+    }
+    throw err;
+  }
   return { unlocked: true };
 }
 
@@ -205,7 +235,10 @@ async function getHistory(limit = 20) {
       status: t.status === "confirmed" || t.status === "delivered" ? "COMPLETED" : "PENDING",
       type: "TRANSFER",
       created: t.timestamp ? new Date(Number(t.timestamp) * 1000).toISOString() : null,
-      memo: null,
+      memo:
+        (deliveryFailures.get(String(t.id)) || 0) >= FAILED_DELIVERY_NOTICE
+          ? "Couldn't reach the recipient's courier; retrying"
+          : null,
       recipient: null,
     };
   });
