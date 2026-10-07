@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "build:client": "esbuild client/src/client-wallet.js --bundle --format=esm --platform=browser --target=es2022 --outfile=client/client-wallet.bundle.js",
+    "build:client": "esbuild client/src/client-wallet.js --bundle --format=esm --platform=browser --target=es2022 --minify --outfile=client/client-wallet.bundle.js",
     "start": "node server.js"
   },
   "dependencies": {
