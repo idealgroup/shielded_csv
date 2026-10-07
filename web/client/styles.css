@@ -489,17 +489,6 @@ input {
     text-transform: uppercase;
 }
 
-.suggestion-name,
-.suggestion-meta {
-    display: block;
-}
-
-.suggestion-meta {
-    margin-top: 3px;
-    color: var(--color-muted);
-    font-size: var(--font-small);
-}
-
 .numpad {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
@@ -648,41 +637,6 @@ input {
 
 .onboard-qr .qr-container {
     min-height: 320px;
-}
-
-.giftcard-content {
-    padding: 0 var(--space-6) var(--space-6);
-}
-
-.giftcard-barcode {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: min(100%, 360px);
-    min-height: 140px;
-}
-
-.giftcard-barcode img,
-.giftcard-barcode svg,
-.giftcard-barcode canvas {
-    max-width: 100%;
-    padding: var(--space-3);
-    border-radius: var(--radius-lg);
-    background: var(--color-text);
-}
-
-.giftcard-code {
-    max-width: 100%;
-    font-size: 24px;
-    font-weight: 700;
-    word-break: break-all;
-}
-
-.giftcard-pin,
-.giftcard-instructions {
-    max-width: 360px;
-    color: var(--color-muted);
-    line-height: 1.35;
 }
 
 .receive-overlay {

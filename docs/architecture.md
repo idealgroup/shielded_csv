@@ -23,8 +23,8 @@ A Cargo workspace, `crates/*`:
   package the web app loads. Empty on native targets.
 
 Outside the workspace, `web/` is the browser wallet app: static files that
-load that package, and a small Node.js server for the coin mailbox, gift
-cards and rendezvous ([its README](../web/README.md)).
+load that package, and a small Node.js server for the coin mailbox and
+onboarding rendezvous ([its README](../web/README.md)).
 
 The ledger sits in core rather than node because the relation checkers'
 tests need a real ledger to produce proofs against, and a dev-dependency

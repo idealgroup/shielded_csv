@@ -70,7 +70,7 @@
             <div id="$sendStep1" class="screen">
                 <div class="screen__header"><a class="button button--ghost" onclick="closeSend()">‹</a><span class="screen__title">Send</span></div>
                 <div class="recipient-field">
-                    <input id="$sendAddress" placeholder="Lightning address or invoice" oninput="updateSuggestions()" onfocus="updateSuggestions()" onblur="hideSuggestionsSoon()" autocomplete="off" spellcheck="false">
+                    <input id="$sendAddress" placeholder="Payment request" oninput="updateSuggestions()" onfocus="updateSuggestions()" onblur="hideSuggestionsSoon()" autocomplete="off" spellcheck="false">
                     <a class="button button--input-icon" onclick="openScanner()" aria-label="Scan QR code">
                         <svg class="icon" aria-hidden="true" focusable="false">
                             <use href="#scan"></use>
@@ -111,19 +111,6 @@
             <div id="$sendingScreen" class="sending-screen" hidden>
                 <div class="pulse"></div>
                 <div class="label">Sending...</div>
-            </div>
-        </div>
-
-        <div id="$giftCard" class="overlay" hidden>
-            <div class="screen">
-                <div class="screen__header"><a class="button button--ghost" onclick="closeGiftCard()">‹</a><span id="$giftCardTitle" class="screen__title">Gift card</span></div>
-                <div class="screen__content--center giftcard-content">
-                    <div id="$giftCardBarcode" class="giftcard-barcode"></div>
-                    <div id="$giftCardCode" class="giftcard-code"></div>
-                    <a id="$giftCardCopy" class="button button--primary" onclick="copyGiftCardCode()" hidden>Copy</a>
-                    <div id="$giftCardPin" class="giftcard-pin"></div>
-                    <div id="$giftCardInstructions" class="giftcard-instructions"></div>
-                </div>
             </div>
         </div>
 
@@ -189,7 +176,6 @@
         </div>
     </div>
     <script src="qr-encoder.js"></script>
-    <script src="/jsqr.js?v=2026051201"></script>
     <script src="app.js?v=2026051311"></script>
 
 </body>

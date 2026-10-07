@@ -16,6 +16,7 @@
 // second call while one is in flight would fail.
 
 import init, { GlassWallet } from "../pkg/glass_wallet.js";
+import jsQR from "jsqr";
 
 const NETWORK_URL = "/network.json";
 const INVOICE_PREFIX = "lnbcglass1";
@@ -283,9 +284,6 @@ async function getHistory(limit = 20) {
       created: t.timestamp ? new Date(Number(t.timestamp) * 1000).toISOString() : null,
       memo: null,
       recipient: null,
-      onchain_withdrawal: false,
-      onchain_txid: null,
-      onchain_status: null,
     };
   });
   return { transfers: transfers.slice(0, limit) };
@@ -317,23 +315,6 @@ async function payLightningInvoice({ invoice, amount_sats } = {}) {
     transfer_id: String(payment.id),
     status: "PENDING",
   };
-}
-
-function validateBitcoinAddress(address) {
-  const text = String(address || "").trim();
-  if (!text) {
-    throw new Error("Address is required");
-  }
-  decodeInvoice(text);
-  return true;
-}
-
-async function withdrawOnchain() {
-  throw new Error("Bitcoin withdrawals are not available yet");
-}
-
-async function estimateOnchainFee() {
-  throw new Error("Bitcoin withdrawals are not available yet");
 }
 
 async function getStaticDepositAddress() {
@@ -372,11 +353,13 @@ function mint(amount) {
   return serialized(() => requireWallet().mint(BigInt(amount)));
 }
 
+// app.js scans QR codes with the global jsQR.
+globalThis.jsQR = jsQR;
+
 globalThis.clientWallet = {
   coinProof,
   createLightningInvoice,
   createWallet,
-  estimateOnchainFee,
   exportKeyfile,
   getBalance,
   getHistory,
@@ -391,6 +374,4 @@ globalThis.clientWallet = {
   subscribeEvents,
   sync,
   unlockStored,
-  validateBitcoinAddress,
-  withdrawOnchain,
 };
