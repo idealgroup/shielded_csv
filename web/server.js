@@ -338,6 +338,8 @@ server.on("upgrade", (req, socket, head) => {
   });
 });
 
-server.listen(PORT, () => {
+// HOST narrows the interface (the demo host binds loopback behind Caddy);
+// unset, the server listens on all of them.
+server.listen(PORT, process.env.HOST, () => {
   console.log(`Listening on ${TLS ? "https" : "http"}://localhost:${PORT}`);
 });

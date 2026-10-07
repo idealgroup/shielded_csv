@@ -8,6 +8,7 @@ User=glasscoins
 Group=glasscoins
 WorkingDirectory=/opt/glasscoins/app
 Environment=PORT=3000
+Environment=HOST=127.0.0.1
 ExecStart=/usr/bin/node server.js
 Restart=always
 RestartSec=2
