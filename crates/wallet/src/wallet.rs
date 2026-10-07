@@ -164,7 +164,7 @@ pub struct Wallet {
 
 /// The keyfile format [`Persisted`] is written in. [`Wallet::from_keyfile`]
 /// refuses any other.
-const KEYFILE_FORMAT: u32 = 5;
+const KEYFILE_FORMAT: u32 = 6;
 
 /// The persisted form of a wallet: the committed [`AccountState`] plus the
 /// wallet-only material around it. Also the constructor argument for
@@ -549,6 +549,7 @@ impl Wallet {
             status: Status::Confirmed,
             timestamp: None,
             txid: None,
+            courier: None,
         });
         Ok(())
     }
@@ -604,6 +605,14 @@ impl Wallet {
     pub fn stamp_last_transfer(&mut self, timestamp: Option<u64>) {
         if let Some(last) = self.history.last_mut() {
             last.timestamp = timestamp;
+        }
+    }
+
+    /// Name the courier the most recent transfer's coin proof is delivered
+    /// to: the one its payment request named.
+    pub fn route_last_transfer(&mut self, courier: Option<String>) {
+        if let Some(last) = self.history.last_mut() {
+            last.courier = courier;
         }
     }
 
@@ -777,6 +786,7 @@ impl Wallet {
             status: Status::Pending,
             timestamp: None,
             txid: None,
+            courier: None,
         });
         Ok(coin)
     }

@@ -7,6 +7,7 @@ pub mod archive;
 pub mod courier;
 pub mod history;
 pub mod publisher;
+pub mod request;
 pub mod rpc;
 pub mod service;
 pub mod storage;

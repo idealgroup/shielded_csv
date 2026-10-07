@@ -3,11 +3,15 @@
 //!
 //! ```text
 //! wallet init                                  # create an account
-//! wallet address [--new｜--index N]             # show a receiving address
-//!   (--new issues a fresh diversified one; addresses are unlinkable, so give
-//!    each payer its own)
+//! wallet address [--new｜--index N]             # show a payment request
+//!   (a bech32m `tscsv1…`/`rscsv1…` string naming a receiving address and,
+//!    with --courier configured, the courier to deliver to; --amount and
+//!    --memo add those. --new issues a fresh diversified address; addresses
+//!    are unlinkable, so give each payer its own)
 //! wallet mint --amount 10                       # bootstrap a balance (no bridge yet)
-//! wallet send --to <addr-hex> --amount 3        # pay: debit, emit a coin (offline)
+//! wallet send --to <request> [--amount 3]       # pay: debit, emit a coin (offline)
+//!   (a payment request, or a bare 64-hex address; --amount is required
+//!    unless the request names one)
 //! wallet finalise                               # sign and publish one sigil over every payment since the last ratchet
 //!   (with --vrpc/--validator, advances the anchor, checks the nullifier is
 //!    unspent over the window B, and proves it unspent over the whole lifetime
@@ -29,10 +33,12 @@
 //! wallet status                                 # query the publisher
 //! ```
 //!
-//! With a configured `--courier`, `ratchet` delivers every confirmed
-//! payment's proof not yet delivered, `coin-proof --deliver` retries a
-//! delivery, and `receive` without a proof pulls every issued address's
-//! mailbox.
+//! `ratchet` delivers every confirmed payment's proof not yet delivered to the
+//! courier its request named, and `coin-proof --deliver` retries a delivery;
+//! a payment to a request without a courier, or to a bare address, is handed
+//! over with `coin-proof`. The configured `--courier` is this wallet's own:
+//! `address` names it in requests, and `receive` without a proof pulls every
+//! issued address's mailbox from it.
 //!
 //! The account state (seed, balance, coins) is persisted to `--keyfile`.
 
@@ -47,12 +53,13 @@ use secp256k1::XOnlyPublicKey;
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::{StateRoot, mmr::MmrConsistencyProof};
 use glass_core::parameters::B;
-use glass_core::resource::{id::Address, value::Value};
+use glass_core::resource::value::Value;
 use glass_core::transaction::Transaction;
 use glass_core::vrpc::{InclusionResponse, RootConsistencyResponse};
 use glass_node::config::Config;
 use glass_wallet::archive::ArchiveClient;
 use glass_wallet::courier::CourierClient;
+use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::vrpc::VrpcClient;
 use glass_wallet::{CoinCode, CoinProof, Direction, PublisherClient, Transfer, Wallet};
 
@@ -84,7 +91,9 @@ pub struct WalletArgs {
     /// window: the archive proves inclusion over the full history.
     #[arg(long)]
     archive: Option<String>,
-    /// Courier REST endpoint for proof delivery and mailbox pulls.
+    /// This wallet's courier: named in its payment requests, and where
+    /// `receive` pulls from. Payments are delivered to the courier of the
+    /// request they paid.
     #[arg(long)]
     courier: Option<String>,
     /// Path to the wallet keyfile [default: .data/wallet.bin].
@@ -110,7 +119,7 @@ enum Commands {
     /// ledger's genesis root. Binding a later root only shortens the
     /// lifetime-uniqueness range a first spend has to prove.
     Init,
-    /// Print a receiving address.
+    /// Print a payment request for a receiving address.
     Address {
         /// Issue a *fresh* diversified address instead of printing the first
         /// one. Hand a different address to every payer: they are mutually
@@ -121,6 +130,12 @@ enum Commands {
         /// Print the address at this blind index (already-issued indices only).
         #[arg(long, conflicts_with = "new")]
         index: Option<u32>,
+        /// Ask for this amount.
+        #[arg(long)]
+        amount: Option<u64>,
+        /// A note for the payer.
+        #[arg(long)]
+        memo: Option<String>,
     },
     /// Print the account balance.
     Balance,
@@ -136,11 +151,12 @@ enum Commands {
     /// any number of payments can be sent first and finalised together.
     /// Refused while a finalisation is still awaiting its ratchet.
     Send {
-        /// Recipient address (64 hex chars).
+        /// The payee's payment request, or a bare address (64 hex chars).
         #[arg(long)]
         to: String,
+        /// Required unless the request names an amount.
         #[arg(long)]
-        amount: u64,
+        amount: Option<u64>,
     },
     /// Finalise the account state: sign one sigil over every payment sent
     /// since the last `ratchet` and submit it to the publisher. The key does
@@ -185,7 +201,7 @@ enum Commands {
         /// The coin code printed by `send` — either the string itself or the
         /// path to a file holding it. Defaults to the last payment sent.
         coin: Option<String>,
-        /// Deliver the proof to the configured courier.
+        /// Deliver the proof to the courier the payment's request named.
         #[arg(long)]
         deliver: bool,
     },
@@ -231,12 +247,21 @@ pub fn run(args: WalletArgs) -> anyhow::Result<()> {
         .or(file.wallet.keyfile)
         .unwrap_or_else(|| PathBuf::from(".data/wallet.bin"));
     let explorer = explorer.or(file.wallet.explorer);
+    let chain = match file.da.as_deref() {
+        Some("mutinynet") => Chain::Test,
+        _ => Chain::Local,
+    };
     match command {
         Commands::Init => tokio_block_on(init(vrpc.as_deref(), validator.as_deref(), &keyfile)),
-        Commands::Address { new, index } => address(&keyfile, new, index),
+        Commands::Address {
+            new,
+            index,
+            amount,
+            memo,
+        } => address(&keyfile, new, index, chain, courier, amount, memo),
         Commands::Balance => balance(&keyfile),
         Commands::Mint { amount } => mint(&keyfile, amount),
-        Commands::Send { to, amount } => send(&keyfile, &to, amount),
+        Commands::Send { to, amount } => send(&keyfile, chain, &to, amount),
         Commands::Finalise => tokio_block_on(finalise(
             &publisher,
             vrpc.as_deref(),
@@ -254,17 +279,13 @@ pub fn run(args: WalletArgs) -> anyhow::Result<()> {
             &keyfile,
             proof.as_deref(),
         )),
-        Commands::CoinProof { coin, deliver } => tokio_block_on(coin_proof(
-            &keyfile,
-            coin.as_deref(),
-            deliver,
-            courier.as_deref(),
-        )),
+        Commands::CoinProof { coin, deliver } => {
+            tokio_block_on(coin_proof(&keyfile, coin.as_deref(), deliver))
+        }
         Commands::Ratchet => tokio_block_on(ratchet(
             vrpc.as_deref(),
             validator.as_deref(),
             archive.as_deref(),
-            courier.as_deref(),
             explorer.as_deref(),
             &keyfile,
         )),
@@ -344,7 +365,17 @@ async fn init(vrpc: Option<&str>, validator: Option<&str>, keyfile: &Path) -> an
     Ok(())
 }
 
-fn address(keyfile: &Path, new: bool, index: Option<u32>) -> anyhow::Result<()> {
+/// Print a payment request for the receiving address chosen by
+/// `new`/`index`, naming this wallet's courier.
+fn address(
+    keyfile: &Path,
+    new: bool,
+    index: Option<u32>,
+    chain: Chain,
+    courier: Option<String>,
+    amount: Option<u64>,
+    memo: Option<String>,
+) -> anyhow::Result<()> {
     let mut wallet = load_wallet(keyfile)?;
     let address = match (new, index) {
         (true, _) => {
@@ -365,7 +396,13 @@ fn address(keyfile: &Path, new: bool, index: Option<u32>) -> anyhow::Result<()> 
         }
         (false, None) => wallet.address(),
     };
-    println!("{}", hex::encode(address.to_bytes()));
+    let request = PaymentRequest {
+        courier,
+        amount: amount.map(Value),
+        memo,
+        ..PaymentRequest::new(chain, address)
+    };
+    println!("{}", request.encode()?);
     Ok(())
 }
 
@@ -437,18 +474,34 @@ fn mint(keyfile: &Path, amount: u64) -> anyhow::Result<()> {
 /// Send a payment: the outgoing-coin transition alone. The coin code it
 /// prints is the sender's own handle on the coin, for `coin-proof` once the
 /// payment has been finalised and ratcheted on.
-fn send(keyfile: &Path, to: &str, amount: u64) -> anyhow::Result<()> {
-    let recipient = parse_address(to)?;
+fn send(keyfile: &Path, chain: Chain, to: &str, amount: Option<u64>) -> anyhow::Result<()> {
+    let request = PaymentRequest::parse(to, chain)?;
+    let amount = match (amount, request.amount) {
+        (Some(amount), Some(asked)) if amount != asked.0 => {
+            anyhow::bail!("the request asks for {}, not {amount}", asked.0)
+        }
+        (Some(amount), _) => amount,
+        (None, Some(asked)) => asked.0,
+        (None, None) => anyhow::bail!("--amount is required: the request names no amount"),
+    };
     let mut wallet = load_wallet(keyfile)?;
     let coin = wallet
-        .send(recipient, Value(amount))
+        .send(request.address, Value(amount))
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     wallet.stamp_last_transfer(unix_now());
+    wallet.route_last_transfer(request.courier.clone());
     write_keyfile(keyfile, &wallet.to_keyfile())?;
 
     println!("payment sent");
-    println!("  to:        {to}");
+    println!("  to:        {}", hex::encode(request.address.to_bytes()));
     println!("  amount:    {amount}");
+    match &request.courier {
+        Some(courier) => println!("  courier:   {courier} (the ratchet delivers the proof there)"),
+        None => println!("  courier:   none — hand the payee the `coin-proof` yourself"),
+    }
+    if let Some(memo) = &request.memo {
+        println!("  memo:      {memo}");
+    }
     println!("  balance:   {}", wallet.balance().0);
     println!(
         "  nullifier (on next finalise): {}",
@@ -621,17 +674,7 @@ fn glass_publication_pending() -> String {
 /// earlier ratchet also needs the consistency proof from its time to
 /// the current anchor, fetched from the vRPC (archive beyond its retention)
 /// and checked by the wallet before it is carried.
-async fn coin_proof(
-    keyfile: &Path,
-    coin: Option<&str>,
-    deliver: bool,
-    courier: Option<&str>,
-) -> anyhow::Result<()> {
-    let client = if deliver {
-        Some(CourierClient::new(require_courier(courier)?))
-    } else {
-        None
-    };
+async fn coin_proof(keyfile: &Path, coin: Option<&str>, deliver: bool) -> anyhow::Result<()> {
     let mut wallet = load_wallet(keyfile)?;
     let code: CoinCode = match coin {
         Some(coin) => read_handoff(coin)?.parse().context("the coin code")?,
@@ -642,6 +685,17 @@ async fn coin_proof(
             .find(|t| t.direction == Direction::Sent)
             .context("no payment sent yet")?
             .coin_code(),
+    };
+    let client = if deliver {
+        let courier = wallet
+            .history()
+            .iter()
+            .find(|t| t.direction == Direction::Sent && t.coin == code.identifier)
+            .and_then(|t| t.courier.clone())
+            .context("this payment's request named no courier: hand the proof over yourself")?;
+        Some(CourierClient::new(courier))
+    } else {
+        None
     };
     let proof = wallet.coin_proof(&code).map_err(|e| {
         anyhow::anyhow!("{e}: a coin proof needs the payment on the ledger — see `ratchet`")
@@ -1081,7 +1135,6 @@ async fn ratchet(
     vrpc: Option<&str>,
     validator: Option<&str>,
     archive: Option<&str>,
-    courier: Option<&str>,
     explorer: Option<&str>,
     keyfile: &Path,
 ) -> anyhow::Result<()> {
@@ -1127,15 +1180,19 @@ async fn ratchet(
                 wallet.link_publication(&nullifier, &location.txid);
             }
             write_keyfile(keyfile, &wallet.to_keyfile())?;
-            let pending: Vec<_> = wallet.undelivered_payments().cloned().collect();
-            if let Some(courier) = courier.filter(|_| !pending.is_empty()) {
-                let client = CourierClient::new(courier);
+            let pending: Vec<_> = wallet
+                .undelivered_payments()
+                .filter(|t| t.courier.is_some())
+                .cloned()
+                .collect();
+            if !pending.is_empty() {
                 let mut delivered = 0;
                 for transfer in pending {
                     let code = transfer.coin_code();
                     let result = async {
                         let proof = wallet.coin_proof(&code)?;
-                        client.deliver(&proof).await?;
+                        let courier = transfer.courier.as_deref().expect("filtered on a courier");
+                        CourierClient::new(courier).deliver(&proof).await?;
                         Ok::<_, anyhow::Error>(())
                     }
                     .await;
@@ -1183,10 +1240,6 @@ async fn status(publisher: &str) -> anyhow::Result<()> {
     println!("  pending:       {}", status.pending);
     println!("  window blocks: {}", status.window_blocks);
     Ok(())
-}
-
-fn parse_address(s: &str) -> anyhow::Result<Address> {
-    Ok(Address(parse_hash32(s).context("recipient address")?))
 }
 
 fn parse_validator(s: &str) -> anyhow::Result<XOnlyPublicKey> {

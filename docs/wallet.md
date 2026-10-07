@@ -139,6 +139,12 @@ persists only an issued counter (`addresses_issued`) and a seed-plus-counter
 recovery with the same ID accumulator restores every address.
 `AccountState.identity` pins the one identity;
 `Wallet::new_address` issues; `wallet address --new` on the CLI.
+A payee hands out an address inside a [payment request](protocol.md#payment-requests)
+naming its own courier; the payer's sent `Transfer` keeps that courier, and
+`WalletService::exchange` (or the CLI's `ratchet`) delivers the coin proof
+there once the payment is confirmed. The payee pulls its issued addresses'
+mailboxes from its own courier. A payment to a bare address, or a request
+without a courier, is delivered by hand (`coin-proof`).
 
 **The accumulator is a creation lower bound, not a freshness requirement**, so
 `generate` never needs connectivity. `Wallet::generate_at` binds the best root the

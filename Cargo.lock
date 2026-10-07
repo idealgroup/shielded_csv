@@ -603,6 +603,7 @@ dependencies = [
 name = "glass-wallet"
 version = "0.1.0"
 dependencies = [
+ "bech32",
  "bincode",
  "bip39",
  "glass-core",

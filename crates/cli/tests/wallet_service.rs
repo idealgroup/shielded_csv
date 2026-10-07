@@ -18,6 +18,7 @@ use glass_node::da::{NullifierDa, NullifierScanner};
 use glass_node::publications::{PublicationIndex, PublishedBlock};
 use glass_node::publisher::{Publisher, PublisherConfig};
 use glass_node::testing::spawn_router;
+use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{AnchorAdvance, Binding, Error, Event, Handoff, Source};
 use glass_wallet::storage::{MemoryStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
@@ -71,6 +72,7 @@ impl Nodes {
                 spawn_router(glass_node::archive::router(archive.clone(), index.clone())).await,
             ),
             courier: None,
+            chain: Chain::Local,
             validator: Some(vpub),
             window_blocks: B,
             explorer: Some("https://explorer.test/".into()),
@@ -160,10 +162,10 @@ async fn pays_and_receives_through_the_service() {
     );
     let (mut bob, _) = nodes.wallet().await;
     assert_eq!(alice.mint(Value(10)).await.unwrap(), Value(10));
-    let to = bob.new_address().await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, bob.new_address().await.unwrap());
 
     // Send: offline, the coin pending its finalisation.
-    let sent = alice.send(to, Value(3)).await.unwrap();
+    let sent = alice.send(&to, Value(3)).await.unwrap();
     assert_eq!(sent.balance, Value(7));
     assert_eq!(alice.history()[0].status, Status::Pending);
     assert_eq!(alice.history()[0].nullifier, Some(sent.nullifier));
@@ -179,7 +181,7 @@ async fn pays_and_receives_through_the_service() {
     assert_eq!(alice.history()[0].status, Status::Published);
     assert!(alice.ratchet_pending());
     assert!(matches!(
-        alice.send(to, Value(1)).await,
+        alice.send(&to, Value(1)).await,
         Err(Error::Wallet(WalletError::PublicationPending))
     ));
 
@@ -233,7 +235,7 @@ async fn pays_and_receives_through_the_service() {
 
     // A second payment, sent and finalised in one go, ranges over real
     // history; `sync` ratchets on it once it lands.
-    let payment = alice.pay(to, Value(2)).await.unwrap();
+    let payment = alice.pay(&to, Value(2)).await.unwrap();
     assert_eq!(payment.balance, Value(5));
     assert!(payment.checks.unwrap().tiles >= 1);
     nodes.flush_and_scan().await;
@@ -266,12 +268,12 @@ async fn pay_and_prove_runs_the_whole_sender_side() {
     let (mut alice, _) = nodes.lock().await.wallet().await;
     let (mut bob, _) = nodes.lock().await.wallet().await;
     alice.mint(Value(10)).await.unwrap();
-    let to = bob.address();
+    let to = PaymentRequest::new(Chain::Local, bob.address());
 
     // The wait lands the block: the second ask finds the sigil.
     let flush = nodes.clone();
     let paid = alice
-        .pay_and_prove(to, Value(3), 5, || {
+        .pay_and_prove(&to, Value(3), 5, || {
             let nodes = flush.clone();
             async move { nodes.lock().await.flush_and_scan().await }
         })
@@ -288,7 +290,7 @@ async fn pay_and_prove_runs_the_whole_sender_side() {
     // A sigil that never lands within the budget leaves the payment
     // published and pending; the next payment ratchets on it first.
     let err = alice
-        .pay_and_prove(to, Value(2), 2, || async {})
+        .pay_and_prove(&to, Value(2), 2, || async {})
         .await
         .unwrap_err();
     assert!(matches!(err, Error::StillPending(2)));
@@ -296,7 +298,7 @@ async fn pay_and_prove_runs_the_whole_sender_side() {
     assert_eq!(alice.history()[1].status, Status::Published);
     let flush = nodes.clone();
     let paid = alice
-        .pay_and_prove(to, Value(1), 5, || {
+        .pay_and_prove(&to, Value(1), 5, || {
             let nodes = flush.clone();
             async move { nodes.lock().await.flush_and_scan().await }
         })
@@ -336,8 +338,8 @@ async fn sync_confirms_pending_payments_and_emits_events() {
     alice.set_clock(Box::new(|| 42));
 
     alice.mint(Value(10)).await.unwrap();
-    let to = bob.address();
-    let sent = alice.send(to, Value(4)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, bob.address());
+    let sent = alice.send(&to, Value(4)).await.unwrap();
     let record = &alice.history()[0];
     assert_eq!(record.direction, Direction::Sent);
     assert_eq!(record.status, Status::Pending);
@@ -368,7 +370,7 @@ async fn sync_confirms_pending_payments_and_emits_events() {
 
     // The sync hands over the proof, addressed by the record's counterparty.
     let confirmed = &report.confirmed[0];
-    assert_eq!(confirmed.transfer.counterparty, to);
+    assert_eq!(confirmed.transfer.counterparty, to.address);
     let received = bob
         .receive(Handoff::Proof(Box::new(confirmed.proof.clone())))
         .await
@@ -409,8 +411,8 @@ async fn a_failed_submit_leaves_the_finalisation_pending() {
     let nodes = Nodes::start().await;
     let (mut alice, _) = nodes.wallet().await;
     alice.mint(Value(10)).await.unwrap();
-    let to = alice.address();
-    alice.send(to, Value(1)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, alice.address());
+    alice.send(&to, Value(1)).await.unwrap();
     let before = alice.wallet().clone();
 
     // Reopen the same wallet against a publisher that is not there: the
@@ -435,7 +437,7 @@ async fn a_failed_submit_leaves_the_finalisation_pending() {
     assert!(alice.ratchet_pending());
     assert_ne!(alice.wallet(), &before);
     assert!(matches!(
-        alice.send(to, Value(1)).await,
+        alice.send(&to, Value(1)).await,
         Err(Error::Wallet(WalletError::PublicationPending))
     ));
 
@@ -497,8 +499,9 @@ async fn exchange_moves_proofs_through_the_courier() {
     let sink = events.clone();
     alice.subscribe(Box::new(move |e| sink.lock().unwrap().push(e.clone())));
     alice.mint(Value(10)).await.unwrap();
-    let to = bob.new_address().await.unwrap();
-    let payment = alice.pay(to, Value(3)).await.unwrap();
+    let request = bob.new_request(None, None).await.unwrap();
+    let to = request.address;
+    let payment = alice.pay(&request, Value(3)).await.unwrap();
     nodes.flush_and_scan().await;
     alice.sync().await.unwrap();
     let report = alice.exchange().await.unwrap();
@@ -531,7 +534,7 @@ async fn exchange_moves_proofs_through_the_courier() {
 
     // A failure of the wallet's own services, here an unreachable vRPC, fails
     // the exchange rather than deferring the entry.
-    alice.pay(to, Value(2)).await.unwrap();
+    alice.pay(&request, Value(2)).await.unwrap();
     nodes.flush_and_scan().await;
     alice.sync().await.unwrap();
     assert_eq!(alice.exchange().await.unwrap().delivered, vec![1]);
