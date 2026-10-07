@@ -46,7 +46,7 @@ use crate::publisher::{Publisher, PublisherConfig, server::SharedPublisher};
 use crate::vrpc as vrpc_server;
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::ledger::{
-    Archival, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, ValidatorKey, share,
+    Archival, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, SigilStore, ValidatorKey, share,
 };
 use glass_core::vrpc::{FullVrpc, Vrpc, VrpcConfig};
 
@@ -437,9 +437,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         // The archive needs the MMR + all history: the shared ledger is
         // Archival with unbounded retention.
         let ledger: SharedLedger<Archival> = share(match &data_dir {
-            Some(dir) => {
-                Ledger::open(ledger_config, dir.clone()).context("opening shared ledger state")?
-            }
+            Some(dir) => open_ledger(ledger_config, dir.clone())?,
             None => Ledger::new(ledger_config),
         });
         let service = Arc::new(Mutex::new(FullVrpc::with_ledger(
@@ -470,9 +468,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     } else {
         // No archive: the pruned non-inclusion shape carries everything.
         let ledger: SharedLedger<Pruned> = share(match &data_dir {
-            Some(dir) => {
-                Ledger::open(ledger_config, dir.clone()).context("opening shared ledger state")?
-            }
+            Some(dir) => open_ledger(ledger_config, dir.clone())?,
             None => Ledger::new(ledger_config),
         });
         let service = Arc::new(Mutex::new(Vrpc::with_ledger(
@@ -542,6 +538,24 @@ async fn commit_all<D: NullifierDa>(
             o
         }
         Err(e) => die(e),
+    }
+}
+
+/// Exit status (sysexits' `EX_DATAERR`) for a data directory this binary
+/// cannot resume: an older on-disk format, a changed consensus window, a
+/// switch between archival and pruned, or a corrupt file. Every such error
+/// says the remedy is a re-sync into a fresh directory, so a supervisor can
+/// act on this status without parsing the message; the deploy workflow moves
+/// the directory aside and starts over.
+const EXIT_STALE_DATA: i32 = 65;
+
+fn open_ledger<I: SigilStore>(config: LedgerConfig, dir: PathBuf) -> anyhow::Result<Ledger<I>> {
+    match Ledger::open(config, dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            eprintln!("fatal: opening shared ledger state: {e}");
+            std::process::exit(EXIT_STALE_DATA);
+        }
+        opened => opened.context("opening shared ledger state"),
     }
 }
 

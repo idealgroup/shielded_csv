@@ -67,7 +67,9 @@ trees are rebuildable) and so gains `Ledger::prove_nullifier_inclusion`. Asking 
 pruned ledger for an inclusion proof is a compile error, not a runtime `None`.
 The two shapes' on-disk checkpoints are not interchangeable; the sidecar carries
 a format version and `Ledger::open` refuses a directory written by another shape
-or an incompatible version.
+or an incompatible version. `glass node` exits with status 65 when it refuses
+its data directory this way, so a supervisor can tell "re-sync into a fresh
+directory" from other startup failures; the demo deploy does exactly that.
 
 ### System parameters and the two windows
 

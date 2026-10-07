@@ -11,6 +11,9 @@ EnvironmentFile=/etc/glasscoins/node.env
 ExecStart=/usr/local/bin/glass node --config /etc/glasscoins/glass_coins.toml --secret ${GLASS_DA_SECRET}
 Restart=always
 RestartSec=2
+# 65: the data directory cannot be resumed; restarting will not fix it, so
+# stop and leave it to the deploy job, which starts over from fresh data.
+RestartPreventExitStatus=65
 
 [Install]
 WantedBy=multi-user.target
