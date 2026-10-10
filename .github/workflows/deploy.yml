@@ -1,4 +1,9 @@
 # Build the glass binary and roll it out to the demo VPS as a systemd service.
+# If the restarted node does not come up because it exited with status 65
+# (its data directory cannot be resumed, say an older on-disk format), the job
+# moves /var/lib/glasscoins/node to a timestamped backup next to it and starts
+# the node once more from empty. Any other failure fails the job and leaves
+# the data alone.
 #
 # Repository settings it needs: the DEPLOY_SSH_KEY secret (a private key in
 # root's authorized_keys on the host), the GLASS_DA_SECRET secret (the funded
@@ -59,8 +64,25 @@ jobs:
             rm -rf /tmp/glasscoins-node
             systemctl daemon-reload
             systemctl enable --now glasscoins-node
+            healthy() {
+              for _ in $(seq 30); do
+                curl -fs http://127.0.0.1:8090/health && return
+                systemctl is-failed --quiet glasscoins-node && break
+                sleep 1
+              done
+              journalctl -u glasscoins-node -n 20 --no-pager
+              return 1
+            }
             systemctl restart glasscoins-node
-            sleep 3
-            systemctl is-active glasscoins-node
-            curl -fsS http://127.0.0.1:8090/health
+            if ! healthy; then
+              [ "$(systemctl show -p ExecMainStatus --value glasscoins-node)" = 65 ] || exit 1
+              backup=/var/lib/glasscoins/node.bak-$(date -u +%Y%m%dT%H%M%SZ)
+              echo "node cannot resume its data; moving it to $backup and starting fresh"
+              systemctl stop glasscoins-node
+              mv /var/lib/glasscoins/node "$backup"
+              install -d -o glasscoins -g glasscoins /var/lib/glasscoins/node
+              systemctl reset-failed glasscoins-node
+              systemctl start glasscoins-node
+              healthy
+            fi
           '
