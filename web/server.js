@@ -190,6 +190,18 @@ const routes = {
 };
 
 const handler = async (req, res) => {
+  try {
+    await route(req, res);
+  } catch (err) {
+    // A malformed URL is the client's fault; nothing may escape and exit Node.
+    const status = err instanceof URIError || err.code === "ERR_INVALID_URL" ? 400 : 500;
+    if (status === 500) console.error(err);
+    if (!res.headersSent) json(res, status, { error: status === 400 ? "Bad request" : "Internal error" });
+    else res.end();
+  }
+};
+
+async function route(req, res) {
   ensureSession(req, res);
 
   // CORS
@@ -199,13 +211,13 @@ const handler = async (req, res) => {
   if (req.method === "OPTIONS") return res.writeHead(204).end();
 
   // API routes
-  const requestUrl = new URL(req.url, `https://${req.headers.host || "localhost"}`);
+  const requestUrl = new URL(req.url, "http://localhost");
   const routeKey = `${req.method} ${requestUrl.pathname}`;
   if (routes[routeKey]) {
     try {
       await routes[routeKey](req, res);
     } catch (err) {
-      console.error(err);
+      if (!err.status) console.error(err);
       json(res, err.status || 502, { error: err.message });
     }
     return;
@@ -224,10 +236,10 @@ const handler = async (req, res) => {
   }
 
   json(res, 404, { error: "Not found" });
-};
+}
 
 async function handleOnboardingJoin(ws, req, msg) {
-  const roomId = msg.room_id || new URL(req.url, `https://${req.headers.host || "localhost"}`).searchParams.get("room_id");
+  const roomId = msg.room_id || new URL(req.url, "http://localhost").searchParams.get("room_id");
   const room = getValidOnboardingRoom(roomId, msg.secret);
   if (!room) {
     sendWs(ws, { type: "error", error: "Invalid or expired onboarding link" });
@@ -329,7 +341,13 @@ wss.on("connection", (ws, req) => {
 });
 
 server.on("upgrade", (req, socket, head) => {
-  const requestUrl = new URL(req.url, `https://${req.headers.host || "localhost"}`);
+  let requestUrl;
+  try {
+    requestUrl = new URL(req.url, "http://localhost");
+  } catch {
+    socket.destroy();
+    return;
+  }
   if (requestUrl.pathname !== "/api/onboard/ws") {
     socket.destroy();
     return;
