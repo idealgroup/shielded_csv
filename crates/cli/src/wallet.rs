@@ -380,7 +380,6 @@ fn address(
     let address = match (new, index) {
         (true, _) => {
             let address = wallet.new_address();
-            wallet.stamp_last_address(unix_now());
             // The issued counter is what makes this address recoverable from the
             // seed alone, so it has to be persisted before we hand it out.
             write_keyfile(keyfile, &wallet.to_keyfile())?;

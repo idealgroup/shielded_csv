@@ -43,6 +43,8 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::task::Poll;
 
 use js_sys::{Function, Promise, Uint8Array};
 use serde::Serialize;
@@ -55,7 +57,9 @@ use glass_wallet::service::{
     AnchorAdvance, Binding, Checks, Confirmation, Event, Handoff, Proven, Publication, Ratcheted,
 };
 use glass_wallet::storage::{Storage, StorageError};
-use glass_wallet::transport::{BoxFuture, ReqwestTransport};
+use glass_wallet::transport::{
+    BoxFuture, ReqwestTransport, Response, SharedTransport, Transport, TransportError,
+};
 use glass_wallet::{Direction, Network, Status, Transfer, WalletService};
 
 /// The keyfile in the page's `localStorage`, hex under [`KEYFILE_KEY`].
@@ -139,6 +143,52 @@ async fn sleep(ms: u32) {
         }
     });
     let _ = JsFuture::from(promise).await;
+}
+
+/// Deadline for one HTTP request, as on native: the browser's `fetch` has
+/// none, and a courier that never finishes a response would otherwise hold
+/// the caller's wallet queue forever.
+const REQUEST_TIMEOUT_MS: u32 = 30_000;
+
+/// [`ReqwestTransport`] with [`REQUEST_TIMEOUT_MS`] on every request;
+/// dropping the timed-out request aborts its `fetch`.
+struct TimeoutTransport(ReqwestTransport);
+
+impl TimeoutTransport {
+    fn shared() -> SharedTransport {
+        Arc::new(Self(ReqwestTransport::new()))
+    }
+}
+
+async fn within_deadline(
+    mut request: BoxFuture<'_, Result<Response, TransportError>>,
+) -> Result<Response, TransportError> {
+    let mut deadline = Box::pin(sleep(REQUEST_TIMEOUT_MS));
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(result) = request.as_mut().poll(cx) {
+            return Poll::Ready(result);
+        }
+        if deadline.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err("request timed out".into()));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+impl Transport for TimeoutTransport {
+    fn get<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Response, TransportError>> {
+        Box::pin(within_deadline(self.0.get(url)))
+    }
+
+    fn post<'a>(
+        &'a self,
+        url: &'a str,
+        content_type: &'static str,
+        body: Vec<u8>,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        Box::pin(within_deadline(self.0.post(url, content_type, body)))
+    }
 }
 
 /// How `send_and_prove` polls for the sigil's landing: every `POLL_MS`,
@@ -408,7 +458,7 @@ impl GlassWallet {
         console_error_panic_hook::set_once();
         let (service, created) = WalletService::create(
             parse_network(network)?,
-            ReqwestTransport::shared(),
+            TimeoutTransport::shared(),
             Box::new(BrowserStorage),
         )
         .await
@@ -453,7 +503,7 @@ impl GlassWallet {
         console_error_panic_hook::set_once();
         let service = WalletService::open(
             parse_network(network)?,
-            ReqwestTransport::shared(),
+            TimeoutTransport::shared(),
             Box::new(BrowserStorage),
         )
         .await
