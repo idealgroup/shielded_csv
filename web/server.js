@@ -349,6 +349,9 @@ const server = TLS
 const wss = new WebSocketServer({ noServer: true });
 
 wss.on("connection", (ws, req) => {
+  // A malformed frame emits 'error'; unhandled it would exit the process.
+  ws.on("error", () => ws.terminate());
+
   ws.on("message", async (raw) => {
     let msg;
     try {
