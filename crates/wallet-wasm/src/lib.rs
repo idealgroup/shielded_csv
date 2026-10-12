@@ -566,8 +566,9 @@ impl GlassWallet {
 
     /// Call `listener(event)` on every change; `event.type` is one of
     /// `balance_update`, `payment_confirmed` (with `transfer` and `proof`,
-    /// the handoff for `transfer.counterparty`), `coin_received`,
-    /// `anchor_advanced`.
+    /// the handoff for `transfer.counterparty`), `payment_delivered` (with
+    /// `transfer`, once its proof reached the request's courier),
+    /// `coin_received`, `anchor_advanced`.
     pub fn subscribe(&self, listener: Function) {
         self.service.borrow_mut().subscribe(Box::new(move |event| {
             if let Ok(value) = to_js(&EventView::from(event)) {

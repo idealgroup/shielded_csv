@@ -280,12 +280,18 @@ impl PaymentRequest {
     }
 
     /// What a payer types or scans: a request for `chain` — optionally behind
-    /// the `scsv:` link scheme — or a bare 64-hex address, read as a request
-    /// with no courier, amount or memo.
+    /// the `scsv:` link scheme, or `web+scsv:` as browser-registered links
+    /// carry it — or a bare 64-hex address, read as a request with no
+    /// courier, amount or memo.
     pub fn parse(s: &str, chain: Chain) -> Result<Self, RequestError> {
         let s = s.trim();
         let s = match s.split_once(':') {
-            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("scsv") => rest,
+            Some((scheme, rest))
+                if scheme.eq_ignore_ascii_case("scsv")
+                    || scheme.eq_ignore_ascii_case("web+scsv") =>
+            {
+                rest
+            }
             _ => s,
         };
         if let Some(bytes) = hex::decode(s)
@@ -362,6 +368,10 @@ mod tests {
         let s = full().encode().unwrap();
         assert_eq!(
             PaymentRequest::parse(&format!("scsv:{s}"), Chain::Test),
+            Ok(full())
+        );
+        assert_eq!(
+            PaymentRequest::parse(&format!("web+scsv:{s}"), Chain::Test),
             Ok(full())
         );
         assert_eq!(
