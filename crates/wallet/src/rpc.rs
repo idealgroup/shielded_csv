@@ -1,7 +1,7 @@
 //! Shared HTTP client core for the read-only proof RPCs (the vRPC and the
 //! archive).
 //!
-//! Both services expose the same shape — bincode-encoded, self-verifying proof
+//! Both services expose the same shape — bincode-encoded, hash-only proof
 //! responses over `GET`, with `404` meaning "not held" — so their clients
 //! ([`VrpcClient`](crate::vrpc::VrpcClient),
 //! [`ArchiveClient`](crate::archive::ArchiveClient)) are thin wrappers
@@ -12,7 +12,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::transport::{ReqwestTransport, SharedTransport, TransportError};
 use glass_core::claim::sigil::Nullifier;
-use glass_core::ledger::{SignedRoot, StateRoot};
+use glass_core::ledger::StateRoot;
 
 /// Errors talking to a proof RPC (vRPC or archive).
 #[derive(Debug)]
@@ -110,7 +110,7 @@ impl HttpClient {
         Ok(res.body)
     }
 
-    /// `GET path` and decode a required, self-verifying response (one that never
+    /// `GET path` and decode a required response (one that never
     /// answers `404`).
     pub async fn get_one<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
         let bytes = self.get_bytes(path).await?;
@@ -144,12 +144,6 @@ impl HttpClient {
             Err(ClientError::Status(404)) => Ok(None),
             Err(e) => Err(e),
         }
-    }
-
-    /// Fetch the current validator-signed state root (`GET /root`). The caller
-    /// should check [`SignedRoot::verify`] and that the validator is expected.
-    pub async fn root(&self) -> Result<SignedRoot, ClientError> {
-        self.get_one("root").await
     }
 
     /// Where the sigil with `nullifier` sits on the DA layer

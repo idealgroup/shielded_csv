@@ -179,9 +179,9 @@ mod tests {
     fn ledger() -> (FullVrpc, StateRoot, StateRoot) {
         let mut vrpc = crate::testing::test_vrpc();
         vrpc.ingest_block(1, [crate::testing::bundle(&[crate::testing::sigil(5)])]);
-        let first = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let first = vrpc.non_inclusion(Nullifier::RESERVED).root;
         vrpc.ingest_block(2, [crate::testing::bundle(&[crate::testing::sigil(6)])]);
-        let second = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let second = vrpc.non_inclusion(Nullifier::RESERVED).root;
         (vrpc, first, second)
     }
 

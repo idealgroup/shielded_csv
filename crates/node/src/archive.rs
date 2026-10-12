@@ -6,8 +6,7 @@
 //!
 //! Routes:
 //! - `GET /health`          — liveness probe.
-//! - `GET /status`          — tip height and validator key (JSON).
-//! - `GET /root`            — the validator-signed [`SignedRoot`](glass_core::ledger::SignedRoot) (bincode).
+//! - `GET /status`          — tip height (JSON).
 //! - `GET /inclusion/{hex}` — an [`InclusionResponse`](glass_core::vrpc::InclusionResponse)
 //!   for a nullifier given as 64 hex chars (bincode); 404 if never accepted.
 //! - `GET /non-inclusion-range/{hex}/{anchor}` — a range non-inclusion proof
@@ -46,8 +45,6 @@ pub type SharedArchive = Arc<Mutex<Archive>>;
 struct StatusResponse {
     /// Last ingested DA height, or `null` before the first block.
     tip_height: Option<u32>,
-    /// The validator's x-only public key (hex) — clients pin roots to this.
-    validator: String,
 }
 
 /// Build the archive API router over any shared [`ArchiveApi`] provider —
@@ -60,7 +57,6 @@ pub fn router<A: ArchiveApi + Send + 'static>(
     Router::new()
         .route("/health", get(health))
         .route("/status", get(status::<A>))
-        .route("/root", get(root::<A>))
         .route("/inclusion/{nullifier}", get(inclusion::<A>))
         .route(
             "/non-inclusion-range/{nullifier}/{anchor}/{end}",
@@ -99,15 +95,7 @@ async fn status<A: ArchiveApi + Send + 'static>(
     let archive = archive.lock().await;
     Json(StatusResponse {
         tip_height: archive.tip_height(),
-        validator: hex::encode(archive.validator_pubkey().serialize()),
     })
-}
-
-async fn root<A: ArchiveApi + Send + 'static>(
-    State(archive): State<Arc<Mutex<A>>>,
-) -> impl IntoResponse {
-    let signed = archive.lock().await.signed_root();
-    ([OCTET_STREAM], glass_core::wire::encode(&signed))
 }
 
 async fn inclusion<A: ArchiveApi + Send + 'static>(

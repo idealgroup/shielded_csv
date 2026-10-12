@@ -1,5 +1,5 @@
 //! The wallet service end to end over HTTP: two wallets against a publisher,
-//! a vRPC and an archive served on local ports, sharing one in-memory DA.
+//! a vRPC, an archive and a validator served on local ports, sharing one in-memory DA.
 //! The scan loop is driven by hand so the test is deterministic.
 
 use std::sync::Arc;
@@ -9,8 +9,9 @@ use tokio::sync::Mutex;
 
 use glass_core::archive::Archive;
 use glass_core::claim::sigil::PublisherKey;
-use glass_core::ledger::{StateRoot, ValidatorKey};
+use glass_core::ledger::StateRoot;
 use glass_core::resource::value::Value;
+use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{Vrpc, VrpcConfig};
 use glass_node::courier::{CourierLimits, CourierStore};
 use glass_node::da::memory::MemoryDa;
@@ -56,14 +57,11 @@ impl Nodes {
             },
             PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
         )));
-        let vrpc = Arc::new(Mutex::new(Vrpc::new(
-            VrpcConfig {
-                window_blocks: B,
-                retention_blocks: B,
-            },
-            validator.clone(),
-        )));
-        let archive = Arc::new(Mutex::new(Archive::new(B, validator)));
+        let vrpc = Arc::new(Mutex::new(Vrpc::new(VrpcConfig {
+            window_blocks: B,
+            retention_blocks: B,
+        })));
+        let archive = Arc::new(Mutex::new(Archive::new(B)));
         let index = PublicationIndex::default();
         let network = Network {
             publisher: spawn_router(glass_node::publisher::server::router(publisher.clone())).await,
@@ -74,6 +72,15 @@ impl Nodes {
             courier: None,
             chain: Chain::Local,
             validator: Some(vpub),
+            // The validator attests from the archive's ledger: the only key
+            // holder, and the one node with every root.
+            validator_url: Some(
+                spawn_router(glass_node::validator::router(
+                    validator,
+                    glass_node::validator::ValidatorLedger::Archive(archive.clone()),
+                ))
+                .await,
+            ),
             window_blocks: B,
             explorer: Some("https://explorer.test/".into()),
         };
@@ -552,4 +559,99 @@ async fn exchange_moves_proofs_through_the_courier() {
     .unwrap();
     assert!(matches!(offline.exchange().await, Err(Error::Rpc(_))));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Anyone can run a vRPC, so one may serve proofs under a history the
+/// ledger never had. Its proofs verify under its own root, but the pinned
+/// validator has not had that root and does not sign it, so the wallet
+/// relies on nothing it served.
+#[tokio::test]
+async fn a_vrpc_on_a_history_the_validator_never_had_is_refused() {
+    let nodes = Nodes::start().await;
+    let (wallet, _) = nodes.wallet().await;
+
+    let mut stranger = Vrpc::new(VrpcConfig {
+        window_blocks: B,
+        retention_blocks: B,
+    });
+    let mut seed = [0u8; 32];
+    (seed[0], seed[31]) = (7, 1);
+    let sigil = glass_core::resource::id::IDSeed(seed)
+        .genesis_privkey(&[0u8; 32])
+        .sign_account_state(
+            &glass_core::claim::sigil::AccountStateCommitment([7; 32]),
+            StateRoot::genesis().digest(),
+        );
+    let payload = glass_core::claim::sigil::encode_bundle(
+        &PublisherKey::new(SecretKey::from_slice(&[0x33; 32]).unwrap()).sign(vec![sigil]),
+    );
+    assert_eq!(stranger.ingest_block(1, [payload]).accepted, 1);
+    let url = spawn_router(glass_node::vrpc::router(
+        Arc::new(Mutex::new(stranger)),
+        PublicationIndex::default(),
+    ))
+    .await;
+
+    let storage = MemoryStorage::new();
+    storage.save(&wallet.wallet().to_keyfile()).await.unwrap();
+    let mut wallet = WalletService::open(
+        Network {
+            vrpc: Some(url),
+            ..nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(wallet.sync().await, Err(Error::Unattested)));
+    assert_eq!(wallet.wallet().ledger_state(), StateRoot::genesis());
+}
+
+/// The validator may be a block behind the vRPC that serves a publication.
+/// `pay_and_prove` keeps asking through that, as it does while the sigil
+/// has not landed at all.
+#[tokio::test]
+async fn pay_and_prove_waits_for_a_validator_that_is_behind() {
+    let nodes = Arc::new(Mutex::new(Nodes::start().await));
+    let (mut alice, _) = nodes.lock().await.wallet().await;
+    let (bob, _) = nodes.lock().await.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+
+    // The first wait lands the block on the publisher and the vRPC only; the
+    // second brings the archive, which the validator attests from, up to it.
+    let held = Arc::new(Mutex::new(None::<(u32, Vec<Vec<u8>>)>));
+    let (flush, stash) = (nodes.clone(), held.clone());
+    let paid = alice
+        .pay_and_prove(
+            &PaymentRequest::new(Chain::Local, bob.address()),
+            Value(3),
+            5,
+            || {
+                let (nodes, held) = (flush.clone(), stash.clone());
+                async move {
+                    let nodes = nodes.lock().await;
+                    if let Some((height, payloads)) = held.lock().await.take() {
+                        let mut archive = nodes.archive.lock().await;
+                        archive.commit_block(height, [0u8; 32], payloads).unwrap();
+                        return;
+                    }
+                    nodes.publisher.lock().await.flush().await.unwrap();
+                    let block = nodes.da.scanner(nodes.scanned).next_block().await.unwrap();
+                    let payloads = block.payloads;
+                    let mut publisher = nodes.publisher.lock().await;
+                    publisher
+                        .commit_block(block.height, [0u8; 32], payloads.clone())
+                        .unwrap();
+                    let mut vrpc = nodes.vrpc.lock().await;
+                    vrpc.commit_block(block.height, [0u8; 32], payloads.clone())
+                        .unwrap();
+                    *held.lock().await = Some((block.height, payloads));
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(paid.polls, 3);
+    assert_eq!(alice.history()[0].status, Status::Confirmed);
 }

@@ -7,7 +7,7 @@
 //! append-only extension of that account's own prior ledger state. That
 //! check proves the sigil's block the *newest* leaf of the root, so the
 //! anchor is the root the ledger had right after the sigil landed. The
-//! response's own signed root is never read, and no validator signature is
+//! response's own root is never read, and no validator signature is
 //! verified. This module adds the checks neither makes: that
 //! the accepted transition it proves is exactly `sigil` itself — same
 //! commitment, same signature — and not merely another transition sharing its
@@ -99,7 +99,7 @@ mod tests {
 
         // The exclusion evidence covered the genesis block, ordinal 0; the
         // sigil lands at ordinal 1, right after it.
-        let root = publication.signed_root.root;
+        let root = publication.root;
         check_publication(&sigil, 0, &publication, &root, crate::parameters::B);
     }
 
@@ -122,7 +122,7 @@ mod tests {
             .inclusion(recurred.nullifier())
             .expect("sigil was ingested");
 
-        let root = publication.signed_root.root;
+        let root = publication.root;
         check_publication(&sigil, 0, &publication, &root, crate::parameters::B);
     }
 
@@ -138,7 +138,7 @@ mod tests {
 
         // The sigil landed at ordinal 1, but the exclusion evidence already
         // covers ordinal 1 — i.e. up to (or past) the sigil's own publication.
-        let root = publication.signed_root.root;
+        let root = publication.root;
         check_publication(&sigil, 1, &publication, &root, crate::parameters::B);
     }
 

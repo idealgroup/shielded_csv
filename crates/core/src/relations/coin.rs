@@ -113,7 +113,7 @@ mod tests {
         ledger::mmr::MmrConsistencyProof,
         relations::state_transition::{RelationProof, ratchet::RatchetProof},
         resource::{id::Address, value::Value},
-        testing::{bundle, sigil, validator_key},
+        testing::{attested, bundle, sigil, validator_key},
     };
 
     fn coin(i: u8) -> Coin {
@@ -225,44 +225,40 @@ mod tests {
     #[test]
     fn a_consistency_proof_is_served_by_root() {
         let key = validator_key(5);
-        let vpub = key.public();
-        let mut vrpc = crate::vrpc::FullVrpc::new(
-            crate::vrpc::VrpcConfig {
-                window_blocks: 4,
-                retention_blocks: 8,
-            },
-            key,
-        );
+        let mut vrpc = crate::vrpc::FullVrpc::new(crate::vrpc::VrpcConfig {
+            window_blocks: 4,
+            retention_blocks: 8,
+        });
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
         vrpc.ingest_block(2, [bundle(&[sigil(2)])]);
         let at_anchor = vrpc.non_inclusion(Nullifier::RESERVED);
         vrpc.ingest_block(3, [bundle(&[sigil(3)])]);
         let tip = vrpc.non_inclusion(Nullifier::RESERVED);
-        let proof = proof_anchored_at(at_anchor.signed_root.root);
+        let proof = proof_anchored_at(at_anchor.root);
 
         let served = vrpc
-            .root_consistency_between(&proof.account.anchor, &tip.signed_root.root)
+            .root_consistency_between(&proof.account.anchor, &tip.root)
             .expect("the anchor is in this ledger's history");
         assert!(
             proof
                 .account
-                .anchor_is_attested(&vpub, &tip.signed_root, &served.proof)
+                .anchor_is_attested(&attested(&key, tip.root), &served.proof)
         );
 
         // The same root twice is the identity.
         let same = vrpc
-            .root_consistency_between(&tip.signed_root.root, &tip.signed_root.root)
+            .root_consistency_between(&tip.root, &tip.root)
             .expect("a root chains to itself");
         assert_eq!(same.proof, MmrConsistencyProof::identity());
 
         // A root the ledger never had cannot be chained, and the order is
         // fixed.
         assert!(
-            vrpc.root_consistency_between(&StateRoot([0xab; 32]), &tip.signed_root.root)
+            vrpc.root_consistency_between(&StateRoot([0xab; 32]), &tip.root)
                 .is_none()
         );
         assert!(
-            vrpc.root_consistency_between(&tip.signed_root.root, &proof.account.anchor)
+            vrpc.root_consistency_between(&tip.root, &proof.account.anchor)
                 .is_none()
         );
     }
@@ -273,51 +269,39 @@ mod tests {
     #[test]
     fn the_anchor_is_attested_by_a_signed_root_that_contains_it() {
         let key = validator_key(5);
-        let vpub = key.public();
-        let mut vrpc = crate::vrpc::FullVrpc::new(
-            crate::vrpc::VrpcConfig {
-                window_blocks: 4,
-                retention_blocks: 8,
-            },
-            key,
-        );
+        let mut vrpc = crate::vrpc::FullVrpc::new(crate::vrpc::VrpcConfig {
+            window_blocks: 4,
+            retention_blocks: 8,
+        });
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
         let at_anchor = vrpc.non_inclusion(Nullifier::RESERVED);
-        let proof = proof_anchored_at(at_anchor.signed_root.root);
+        let proof = proof_anchored_at(at_anchor.root);
 
-        // The anchor is the signed root itself.
+        // The anchor is the signed root itself; a stranger's signature
+        // attests nothing.
         assert!(proof.account.anchor_is_attested(
-            &vpub,
-            &at_anchor.signed_root,
+            &attested(&key, at_anchor.root),
             &MmrConsistencyProof::identity()
         ));
-        assert!(!proof.account.anchor_is_attested(
-            &validator_key(6).public(),
-            &at_anchor.signed_root,
-            &MmrConsistencyProof::identity()
-        ));
+        assert!(
+            key.sign(at_anchor.root)
+                .attested(&validator_key(6).public())
+                .is_none()
+        );
 
         // The ledger moves on: the tip is signed, and extends the anchor.
         vrpc.ingest_block(2, [bundle(&[sigil(2)])]);
-        let tip = vrpc.non_inclusion(Nullifier::RESERVED).signed_root;
+        let tip = attested(&key, vrpc.non_inclusion(Nullifier::RESERVED).root);
         let consistency = vrpc
-            .root_consistency_between(&at_anchor.signed_root.root, &tip.root)
+            .root_consistency_between(&at_anchor.root, &tip.root())
             .expect("a real gap");
         let identity = MmrConsistencyProof::identity();
-        assert!(
-            proof
-                .account
-                .anchor_is_attested(&vpub, &tip, &consistency.proof)
-        );
-        assert!(!proof.account.anchor_is_attested(&vpub, &tip, &identity));
+        assert!(proof.account.anchor_is_attested(&tip, &consistency.proof));
+        assert!(!proof.account.anchor_is_attested(&tip, &identity));
 
         // An anchor the ledger never had is not extended by any real proof.
         let forged = proof_anchored_at(StateRoot([0xab; 32]));
-        assert!(
-            !forged
-                .account
-                .anchor_is_attested(&vpub, &tip, &consistency.proof)
-        );
+        assert!(!forged.account.anchor_is_attested(&tip, &consistency.proof));
     }
 }
 

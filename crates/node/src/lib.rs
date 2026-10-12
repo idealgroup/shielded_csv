@@ -9,6 +9,7 @@ pub mod da;
 pub mod publications;
 pub mod publisher;
 pub mod rpc;
+pub mod validator;
 pub mod vrpc;
 
 #[cfg(feature = "testing")]

@@ -1,5 +1,6 @@
 //! Courier delivery and pulls driven through the wallet binary.
 
+use glass_node::validator::{self as validator_server, ValidatorLedger};
 use glass_node::vrpc as vrpc_server;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,8 +9,9 @@ use std::sync::Arc;
 use secp256k1::SecretKey;
 
 use glass_core::claim::sigil::PublisherKey;
-use glass_core::ledger::{StateRoot, ValidatorKey};
+use glass_core::ledger::StateRoot;
 use glass_core::resource::value::Value;
+use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{FullVrpc, VrpcConfig};
 use glass_node::courier::{CourierLimits, CourierStore};
 use glass_node::da::memory::MemoryDa;
@@ -18,8 +20,8 @@ use glass_node::publisher::{Publisher, PublisherConfig, server as publisher_serv
 use glass_wallet::{CoinProof, Wallet};
 use tokio::sync::Mutex;
 
-/// A publisher and a vRPC over one in-memory DA, both served on ephemeral
-/// ports. The handles let the test flush and scan between CLI calls.
+/// A publisher, a vRPC and a validator over one in-memory DA, each served on
+/// an ephemeral port. The handles let the test flush and scan between CLI calls.
 struct Nodes {
     da: MemoryDa,
     publisher: Arc<Mutex<Publisher<MemoryDa>>>,
@@ -30,6 +32,7 @@ struct Nodes {
     courier_dir: PathBuf,
     vrpc_url: String,
     validator: String,
+    validator_url: String,
     scanned: u32,
 }
 
@@ -38,13 +41,12 @@ impl Nodes {
         let da = MemoryDa::default();
         let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
         let validator_hex = hex::encode(validator.public().serialize());
-        let vrpc = Arc::new(Mutex::new(FullVrpc::new(
-            VrpcConfig {
-                window_blocks: 8,
-                retention_blocks: 64,
-            },
-            validator,
-        )));
+        let vrpc = Arc::new(Mutex::new(FullVrpc::new(VrpcConfig {
+            window_blocks: 8,
+            retention_blocks: 64,
+        })));
+        let ledger = ValidatorLedger::Full(vrpc.lock().await.ledger().clone());
+        let validator_url = serve(validator_server::router(validator, ledger)).await;
         let publisher = Arc::new(Mutex::new(Publisher::new(
             da.clone(),
             PublisherConfig {
@@ -73,6 +75,7 @@ impl Nodes {
             publisher_url,
             vrpc_url,
             validator: validator_hex,
+            validator_url,
             scanned: 0,
         }
     }
@@ -108,6 +111,8 @@ impl Nodes {
             self.vrpc_url.clone(),
             "--validator".into(),
             self.validator.clone(),
+            "--validator-url".into(),
+            self.validator_url.clone(),
             "--window".into(),
             "8".into(),
         ]

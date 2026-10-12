@@ -12,20 +12,15 @@
 //!
 //! # Trust
 //!
-//! Same model as the vRPC: the archive is untrusted, so responses are
-//! self-verifying — a proof verifies against a validator-signed root
-//! ([`SignedRoot`]), and the client pins the validator's public key. See
-//! [`InclusionResponse::verify`].
+//! Same model as the vRPC: the archive is untrusted and holds no key. A
+//! proof is hash-only under the root it names, and the client has that root
+//! attested by the validator it pins — see [`crate::validator`].
 
 use std::io;
 use std::path::PathBuf;
 
-use secp256k1::XOnlyPublicKey;
-
 use crate::claim::sigil::Nullifier;
-use crate::ledger::{
-    Archival, BlockOutcome, Cursor, Ledger, LedgerConfig, SignedRoot, StateRoot, ValidatorKey,
-};
+use crate::ledger::{Archival, BlockOutcome, Cursor, Ledger, LedgerConfig, StateRoot};
 use crate::vrpc::{InclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse};
 
 /// An archival node: a [`Ledger<Archival>`] run with *unbounded* retention,
@@ -36,17 +31,15 @@ use crate::vrpc::{InclusionResponse, RangeNonInclusionResponse, RootConsistencyR
 /// root-update path once an anchor is older than the vRPC's retention `B'`).
 pub struct Archive {
     ledger: Ledger<Archival>,
-    validator: ValidatorKey,
 }
 
 impl Archive {
     /// An in-memory archive (loses its history on exit). `window_blocks` is
     /// the consensus window `B` — the archive runs the same `B` as every node
     /// (so its SMT root and replay behaviour match), but retains all history.
-    pub fn new(window_blocks: u32, validator: ValidatorKey) -> Self {
+    pub fn new(window_blocks: u32) -> Self {
         Self {
             ledger: Ledger::new(LedgerConfig::unbounded_retention(window_blocks)),
-            validator,
         }
     }
 
@@ -56,19 +49,13 @@ impl Archive {
     /// (cheap historical/range serving; grows with the full nullifier
     /// history) — disable to save disk at the cost of O(window) snapshot
     /// rebuilds on cold queries.
-    pub fn open(
-        window_blocks: u32,
-        validator: ValidatorKey,
-        dir: PathBuf,
-        persist_snapshots: bool,
-    ) -> io::Result<Self> {
+    pub fn open(window_blocks: u32, dir: PathBuf, persist_snapshots: bool) -> io::Result<Self> {
         let config = LedgerConfig {
             persist_snapshots,
             ..LedgerConfig::unbounded_retention(window_blocks)
         };
         Ok(Self {
             ledger: Ledger::open(config, dir)?,
-            validator,
         })
     }
 
@@ -103,17 +90,12 @@ impl Archive {
         self.ledger.last_height()
     }
 
-    /// The validator's public key — the identity clients pin roots against.
-    pub fn validator_pubkey(&self) -> XOnlyPublicKey {
-        self.validator.public()
+    /// The ledger this archive serves from.
+    pub fn ledger(&self) -> &Ledger<Archival> {
+        &self.ledger
     }
 
-    /// The current state root, signed by the validator.
-    pub fn signed_root(&self) -> SignedRoot {
-        self.validator.sign(self.ledger.root())
-    }
-
-    /// A complete, self-verifying *range* non-inclusion response: `nullifier`
+    /// A complete *range* non-inclusion response: `nullifier`
     /// was absent from the consensus window across every nullifier-bearing
     /// block from the account anchor root `anchor` to the tip. Because the
     /// archive retains all history, it tiles a range over *any* gap — the
@@ -140,7 +122,7 @@ impl Archive {
         Some(RangeNonInclusionResponse {
             nullifier,
             range: self.ledger.range_non_inclusion(&nullifier, anchor, end)?,
-            signed_root: self.validator.sign(*end),
+            root: *end,
             tip_height: self.ledger.last_height(),
         })
     }
@@ -160,11 +142,11 @@ impl Archive {
         })
     }
 
-    /// A complete, self-verifying inclusion response for `nullifier` against
+    /// A complete inclusion response for `nullifier` against
     /// the full history, or `None` if it was never accepted.
     pub fn inclusion(&self, nullifier: Nullifier) -> Option<InclusionResponse> {
         let (record, block_proof, block) = self.ledger.prove_nullifier_inclusion(&nullifier)?;
-        let signed_root = self.validator.sign(self.ledger.root_after(block.ordinal)?);
+        let root = self.ledger.root_after(block.ordinal)?;
         Some(InclusionResponse {
             nullifier,
             commitment: record.commitment,
@@ -172,7 +154,7 @@ impl Archive {
             publisher: record.publisher,
             block_proof,
             block,
-            signed_root,
+            root,
             tip_height: self.ledger.last_height(),
         })
     }
@@ -183,7 +165,7 @@ impl Archive {
 /// same MMR the archive would maintain, so a node running both services
 /// answers vRPC *and* archive queries from one shared ledger.
 pub trait ArchiveApi {
-    /// A complete, self-verifying inclusion response for `nullifier` against
+    /// A complete inclusion response for `nullifier` against
     /// the full history, or `None` if it was never accepted.
     fn inclusion(&self, nullifier: Nullifier) -> Option<InclusionResponse>;
 
@@ -212,14 +194,8 @@ pub trait ArchiveApi {
         to: &StateRoot,
     ) -> Option<RootConsistencyResponse>;
 
-    /// The current state root, signed by the validator.
-    fn signed_root(&self) -> SignedRoot;
-
     /// The height of the last ingested DA block, or `None`.
     fn tip_height(&self) -> Option<u32>;
-
-    /// The validator's public key — the identity clients pin roots against.
-    fn validator_pubkey(&self) -> XOnlyPublicKey;
 }
 
 impl ArchiveApi for Archive {
@@ -252,31 +228,18 @@ impl ArchiveApi for Archive {
         Archive::root_consistency_between(self, from, to)
     }
 
-    fn signed_root(&self) -> SignedRoot {
-        Archive::signed_root(self)
-    }
-
     fn tip_height(&self) -> Option<u32> {
         Archive::tip_height(self)
-    }
-
-    fn validator_pubkey(&self) -> XOnlyPublicKey {
-        Archive::validator_pubkey(self)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use secp256k1::SecretKey;
-
     use super::*;
     use crate::testing::{bundle, sigil};
 
     fn archive() -> Archive {
-        Archive::new(
-            4,
-            ValidatorKey::new(SecretKey::from_slice(&[7u8; 32]).unwrap()),
-        )
+        Archive::new(4)
     }
 
     #[test]
@@ -299,9 +262,9 @@ mod tests {
         assert_eq!(replay.accepted, 0, "replay within the window is rejected");
         full.ingest_block(4, [block(1)]);
 
-        // The archive's signed root equals the full node's.
+        // The archive's root equals the full node's.
         assert_eq!(
-            archive.signed_root().root,
+            archive.ledger().root(),
             full.root(),
             "archive history must not diverge on a replay"
         );
@@ -310,34 +273,29 @@ mod tests {
     #[test]
     fn serves_verifiable_inclusion_over_the_full_history() {
         let mut archive = archive();
-        let validator = archive.validator_pubkey();
-
         // Never accepted: no proof.
         assert!(archive.inclusion(sigil(1).nullifier()).is_none());
 
-        // Accepted: the response self-verifies across a wire round-trip.
+        // Accepted: the response verifies across a wire round-trip.
         for i in 1..=10u128 {
             archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
         let response = archive.inclusion(sigil(1).nullifier()).unwrap();
         let wire = InclusionResponse::from_bytes(&response.to_bytes()).unwrap();
-        assert!(wire.verify(&validator, &sigil(1).nullifier()));
+        assert!(wire.verify(&sigil(1).nullifier()));
 
-        // A response is worthless against a different validator key...
-        let other = ValidatorKey::new(SecretKey::from_slice(&[8u8; 32]).unwrap());
-        assert!(!wire.verify(&other.public(), &sigil(1).nullifier()));
-        // ...or as an answer for a nullifier other than the one it proves.
-        assert!(!wire.verify(&validator, &sigil(2).nullifier()));
+        // A response is worthless as an answer for a nullifier other than
+        // the one it proves.
+        assert!(!wire.verify(&sigil(2).nullifier()));
     }
 
     #[test]
     fn inclusion_binds_the_sigil_not_just_the_nullifier() {
         let mut archive = archive();
-        let validator = archive.validator_pubkey();
         archive.ingest_block(1, [bundle(&[sigil(1)])]);
 
         let response = archive.inclusion(sigil(1).nullifier()).unwrap();
-        assert!(response.verify(&validator, &sigil(1).nullifier()));
+        assert!(response.verify(&sigil(1).nullifier()));
         // The response opens the leaf the ledger actually appended.
         assert_eq!(
             response.record().inclusion_leaf(),
@@ -346,18 +304,18 @@ mod tests {
 
         // A server cannot pair the genuine nullifier + Merkle path with a
         // different account-state commitment or signature: the leaf it
-        // recomputes no longer matches the one under the signed root.
+        // recomputes no longer matches the one under the root.
         let mut tampered = response.clone();
         tampered.commitment = sigil(2).msg;
-        assert!(!tampered.verify(&validator, &sigil(1).nullifier()));
+        assert!(!tampered.verify(&sigil(1).nullifier()));
 
         let mut tampered = response.clone();
         tampered.signature = sigil(2).sig;
-        assert!(!tampered.verify(&validator, &sigil(1).nullifier()));
+        assert!(!tampered.verify(&sigil(1).nullifier()));
 
         // The tampering survives a wire round-trip as a *failure*, not as a
         // decode error — the binding is what rejects it, not the codec.
         let wire = InclusionResponse::from_bytes(&tampered.to_bytes()).unwrap();
-        assert!(!wire.verify(&validator, &sigil(1).nullifier()));
+        assert!(!wire.verify(&sigil(1).nullifier()));
     }
 }

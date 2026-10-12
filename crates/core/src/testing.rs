@@ -6,8 +6,9 @@ use secp256k1::SecretKey;
 use crate::account::AccountState;
 use crate::claim::sigil::{AccountStateCommitment, PublisherKey, Sigil, encode_bundle};
 use crate::hash::ZERO_DIGEST;
-use crate::ledger::{StateRoot, ValidatorKey};
+use crate::ledger::StateRoot;
 use crate::resource::id::{ID, IDSeed, PrivateKey, PublicKey};
+use crate::validator::{AttestedRoot, ValidatorKey};
 use crate::vrpc::{FullVrpc, VrpcConfig};
 
 /// A distinct, validly-signed [`Sigil`] for `i`: a deterministic genesis key
@@ -106,20 +107,24 @@ pub fn validator_key(byte: u8) -> ValidatorKey {
     ValidatorKey::new(SecretKey::from_slice(&[byte; 32]).unwrap())
 }
 
-/// A fresh, in-memory [`FullVrpc`] over an empty ledger, signed by a
-/// deterministic validator key — for tests that need a real, self-verifying
-/// [`crate::vrpc::NonInclusionResponse`] / [`crate::vrpc::InclusionResponse`]
+/// `root` as attested by `key` and checked against it — what a client holds
+/// after asking the validator it pins.
+pub fn attested(key: &ValidatorKey, root: StateRoot) -> AttestedRoot {
+    key.sign(root)
+        .attested(&key.public())
+        .expect("the key's own signature")
+}
+
+/// A fresh, in-memory [`FullVrpc`] over an empty ledger — for tests that
+/// need a real [`crate::vrpc::NonInclusionResponse`] / [`crate::vrpc::InclusionResponse`]
 /// rather than a mock. Its root is [`StateRoot::empty`] until a test ingests
 /// blocks into it; archival, so it can serve inclusion (publication) proofs
 /// too, not just the window queries a pruned `Vrpc` would.
 pub fn test_vrpc() -> FullVrpc {
-    FullVrpc::new(
-        VrpcConfig {
-            window_blocks: 8,
-            retention_blocks: 16,
-        },
-        validator_key(0xaa),
-    )
+    FullVrpc::new(VrpcConfig {
+        window_blocks: 8,
+        retention_blocks: 16,
+    })
 }
 
 /// As [`test_vrpc`], but configured with the protocol's real consensus window
@@ -129,13 +134,10 @@ pub fn test_vrpc() -> FullVrpc {
 /// disagrees with the caller's trusted `B` (see
 /// [`crate::relations::exclusion::check_exclusion`]).
 pub fn range_vrpc() -> FullVrpc {
-    FullVrpc::new(
-        VrpcConfig {
-            window_blocks: crate::parameters::B,
-            retention_blocks: crate::parameters::B,
-        },
-        validator_key(0xaa),
-    )
+    FullVrpc::new(VrpcConfig {
+        window_blocks: crate::parameters::B,
+        retention_blocks: crate::parameters::B,
+    })
 }
 
 /// A deterministic [`PublisherKey`] from a single seed byte.

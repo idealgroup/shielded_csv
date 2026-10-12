@@ -27,9 +27,10 @@ inclusion proof *under the anchor the claimed state names*; `check_exclusion`
 verifies tiles under whatever root the prover ended the range at and chains
 that root to the claimed anchor (`ExclusionEvidence`), so the sigil's own
 `anchor` field plays no part; and `check_ledger_state_advance` proves the
-target root an append-only extension of what the account already held. The vRPC response types carry a `verify_against_root` for this — the
-hash-only half of their `verify`. Whether a root was ever signed is the
-wallet's question, settled out of circuit. The genesis leaf gives a new wallet
+target root an append-only extension of what the account already held. The vRPC response types carry a `verify_against_root` for this; their
+`verify` is the same check under the root the response names, and neither
+involves a signature. Whether a root was ever signed is the wallet's
+question, settled out of circuit with the validator (`crates/core/src/validator.rs`). The genesis leaf gives a new wallet
 a root from which it can verify extension. Consistency alone does not establish
 consensus validity; the [validator trust boundary](status.md) still applies.
 

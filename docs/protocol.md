@@ -68,8 +68,8 @@ its MMR opening and index, and the sender's `AccountValidityProof`. The sender's
 **current anchor** supplies the coin's time (`CoinProof::time`);
 `CoinProof::credited` produces the timed received coin. The coin proof carries
 no separate history consistency proof. The receiver checks the
-account's anchor is a root the pinned validator signed, or one its current
-signed root extends (`AccountValidityProof::anchor_is_attested`, a signature
+account's anchor is a root the pinned validator attested, or one such a root
+extends (`AccountValidityProof::anchor_is_attested` over an `AttestedRoot`, a
 check made outside the relations), moves its own ledger state up to that
 root, and then places the coin's time in its own history
 (`Wallet::receive_proof`, the incoming-coin relation's tie, hash-only).

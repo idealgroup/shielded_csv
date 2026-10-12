@@ -6,8 +6,7 @@
 //!
 //! Routes:
 //! - `GET /health`                 — liveness probe.
-//! - `GET /status`                 — window, tip height, validator key (JSON).
-//! - `GET /root`                   — the validator-signed [`SignedRoot`](glass_core::ledger::SignedRoot) (bincode).
+//! - `GET /status`                 — window and tip height (JSON).
 //! - `GET /non-inclusion/{hex}`    — a [`NonInclusionResponse`](glass_core::vrpc::NonInclusionResponse) for a nullifier
 //!   given as 64 hex chars (bincode).
 //! - `GET /non-inclusion-range/{hex}/{anchor}` — a
@@ -51,8 +50,6 @@ struct StatusResponse {
     window_blocks: u32,
     /// Last ingested DA height, or `null` before the first block.
     tip_height: Option<u32>,
-    /// The validator's x-only public key (hex) — clients pin roots to this.
-    validator: String,
 }
 
 /// Build the vRPC API router over a shared [`VrpcService`] of either ledger
@@ -64,7 +61,6 @@ where
     Router::new()
         .route("/health", get(health))
         .route("/status", get(status::<S>))
-        .route("/root", get(root::<S>))
         .route("/non-inclusion/{nullifier}", get(non_inclusion::<S>))
         .route(
             "/non-inclusion-range/{nullifier}/{anchor}/{end}",
@@ -109,16 +105,7 @@ where
     Json(StatusResponse {
         window_blocks: vrpc.window_blocks(),
         tip_height: vrpc.tip_height(),
-        validator: hex::encode(vrpc.validator_pubkey().serialize()),
     })
-}
-
-async fn root<S>(State(vrpc): State<Arc<Mutex<VrpcService<S>>>>) -> impl IntoResponse
-where
-    S: SigilStore + Send + 'static,
-{
-    let signed = vrpc.lock().await.signed_root();
-    ([OCTET_STREAM], glass_core::wire::encode(&signed))
 }
 
 async fn non_inclusion<S>(

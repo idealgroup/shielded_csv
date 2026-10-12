@@ -13,9 +13,6 @@ secret = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
 # so a v4 scanner never sees them and this scanner never sees v4's.
 marker = "5c05"
 
-# Demo validator pubkey; services sign with the matching demo key
-validator = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
-
 [publisher]
 enable = true
 addr = "127.0.0.1:8080"
@@ -35,6 +32,12 @@ data_dir = ".data/vrpc"
 enable = true
 addr = "127.0.0.1:8100"
 data_dir = ".data/archive"
+
+[validator]
+enable = true
+addr = "127.0.0.1:8120"
+# Demo validator pubkey; the service signs with the matching demo key
+pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 
 [courier]
 enable = true

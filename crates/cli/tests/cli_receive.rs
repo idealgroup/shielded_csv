@@ -7,6 +7,7 @@
 //! too, so the handoff is the real one.
 
 use glass_node::publications::{PublicationIndex, PublishedBlock};
+use glass_node::validator::{self as validator_server, ValidatorLedger};
 use glass_node::vrpc as server;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,8 +17,9 @@ use secp256k1::SecretKey;
 
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::claim::sigil::{AccountStateCommitment, Sigil, encode_bundle};
-use glass_core::ledger::{StateRoot, ValidatorKey};
+use glass_core::ledger::StateRoot;
 use glass_core::resource::value::Value;
+use glass_core::validator::{AttestedRoot, ValidatorKey};
 use glass_core::vrpc::{FullVrpc, VrpcConfig};
 use glass_wallet::{CoinCode, Wallet};
 use tokio::sync::Mutex;
@@ -39,24 +41,44 @@ fn bundle(sigils: Vec<Sigil>) -> Vec<u8> {
     encode_bundle(&PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).sign(sigils))
 }
 
-/// A vRPC over an empty ledger, served on an ephemeral port; the handle
-/// keeps ingesting blocks while the server runs.
-async fn spawn_vrpc() -> (Arc<Mutex<FullVrpc>>, PublicationIndex, String, String) {
-    let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
-    let validator_hex = hex::encode(validator.public().serialize());
-    let vrpc = Arc::new(Mutex::new(FullVrpc::new(
-        VrpcConfig {
-            window_blocks: 8,
-            retention_blocks: 64,
-        },
-        validator,
-    )));
+fn validator_key() -> ValidatorKey {
+    ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap())
+}
+
+/// `root` as the validator attests it.
+fn attest(root: StateRoot) -> AttestedRoot {
+    glass_core::testing::attested(&validator_key(), root)
+}
+
+async fn serve(router: axum::Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let index = PublicationIndex::default();
-    let router = server::router(vrpc.clone(), index.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (vrpc, index, format!("http://{addr}"), validator_hex)
+    format!("http://{addr}")
+}
+
+/// A vRPC over an empty ledger and a validator attesting that ledger's
+/// roots, each served on an ephemeral port; the handle keeps ingesting
+/// blocks while the servers run. Returns the vRPC, its index and URL, the
+/// validator's key, and the validator's URL.
+async fn spawn_vrpc() -> (
+    Arc<Mutex<FullVrpc>>,
+    PublicationIndex,
+    String,
+    String,
+    String,
+) {
+    let validator = validator_key();
+    let validator_hex = hex::encode(validator.public().serialize());
+    let vrpc = Arc::new(Mutex::new(FullVrpc::new(VrpcConfig {
+        window_blocks: 8,
+        retention_blocks: 64,
+    })));
+    let index = PublicationIndex::default();
+    let url = serve(server::router(vrpc.clone(), index.clone())).await;
+    let ledger = ValidatorLedger::Full(vrpc.lock().await.ledger().clone());
+    let validator_url = serve(validator_server::router(validator, ledger)).await;
+    (vrpc, index, url, validator_hex, validator_url)
 }
 
 /// A scratch directory for keyfiles; also the working directory the binary
@@ -123,7 +145,7 @@ fn load(path: &Path) -> Wallet {
 /// the coin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
-    let (vrpc, index, url, validator) = spawn_vrpc().await;
+    let (vrpc, index, url, validator, validator_url) = spawn_vrpc().await;
     let dir = scratch("older-coin");
     let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
     let mut rng: rand::rngs::StdRng = rand::make_rng();
@@ -138,12 +160,12 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
         v.ingest_block(1, [bundle(vec![tx1.sigil])]);
         let publication = v.inclusion(tx1.sigil.nullifier()).unwrap();
         let chain = v
-            .root_consistency_between(&alice.ledger_state(), &publication.signed_root.root)
+            .root_consistency_between(&alice.ledger_state(), &publication.root)
             .unwrap();
         alice
-            .ratchet(&publication, &v.validator_pubkey(), &chain.proof)
+            .ratchet(&publication, &attest(publication.root), &chain.proof)
             .unwrap();
-        publication.signed_root.root
+        publication.root
     };
     // Payment 2, confirmed at root 2: Alice's anchor moves past the coin's.
     let (_, tx2) = pay(&mut alice, bob.address(), Value(1));
@@ -163,18 +185,18 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
             .unwrap();
         let publication = v.inclusion(tx2.sigil.nullifier()).unwrap();
         let chain = v
-            .root_consistency_between(&root1, &publication.signed_root.root)
+            .root_consistency_between(&root1, &publication.root)
             .unwrap();
         alice
-            .ratchet(&publication, &v.validator_pubkey(), &chain.proof)
+            .ratchet(&publication, &attest(publication.root), &chain.proof)
             .unwrap();
-        publication.signed_root.root
+        publication.root
     };
     // And the ledger moves past both.
     let root3 = {
         let mut v = vrpc.lock().await;
         v.ingest_block(3, [bundle(vec![filler(3)])]);
-        v.signed_root().root
+        v.ledger().lock().unwrap().root()
     };
     assert!(root1 != root2 && root2 != root3);
     save(&alice_key, &alice);
@@ -208,6 +230,8 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
             &url,
             "--validator",
             &validator,
+            "--validator-url",
+            &validator_url,
             "--explorer",
             "https://explorer.test",
             "receive",
@@ -250,7 +274,16 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
     let (ok, _, err) = glass(
         &dir,
         &bob_key,
-        &["--vrpc", &url, "--validator", &validator, "receive", &proof],
+        &[
+            "--vrpc",
+            &url,
+            "--validator",
+            &validator,
+            "--validator-url",
+            &validator_url,
+            "receive",
+            &proof,
+        ],
     )
     .await;
     assert!(!ok);
@@ -265,7 +298,7 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
 /// on a root it cannot place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
-    let (vrpc, _, url, validator) = spawn_vrpc().await;
+    let (vrpc, _, url, validator, validator_url) = spawn_vrpc().await;
     let dir = scratch("ahead");
     let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
     let mut rng: rand::rngs::StdRng = rand::make_rng();
@@ -278,20 +311,20 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
         v.ingest_block(1, [bundle(vec![tx.sigil])]);
         let publication = v.inclusion(tx.sigil.nullifier()).unwrap();
         let chain = v
-            .root_consistency_between(&alice.ledger_state(), &publication.signed_root.root)
+            .root_consistency_between(&alice.ledger_state(), &publication.root)
             .unwrap();
         alice
-            .ratchet(&publication, &v.validator_pubkey(), &chain.proof)
+            .ratchet(&publication, &attest(publication.root), &chain.proof)
             .unwrap();
     }
     save(&alice_key, &alice);
     // Bob synced against another ledger: his root is real history there,
     // chained from the genesis root like any other, but not this vRPC's.
-    let (elsewhere, _, _, _) = spawn_vrpc().await;
+    let (elsewhere, _, _, _, _) = spawn_vrpc().await;
     {
         let mut e = elsewhere.lock().await;
         e.ingest_block(1, [bundle(vec![filler(7)])]);
-        let root = e.signed_root().root;
+        let root = e.ledger().lock().unwrap().root();
         let chain = e
             .root_consistency_between(&StateRoot::genesis(), &root)
             .unwrap();
@@ -304,7 +337,16 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
     let (ok, _, err) = glass(
         &dir,
         &bob_key,
-        &["--vrpc", &url, "--validator", &validator, "receive", &proof],
+        &[
+            "--vrpc",
+            &url,
+            "--validator",
+            &validator,
+            "--validator-url",
+            &validator_url,
+            "receive",
+            &proof,
+        ],
     )
     .await;
     assert!(!ok);
@@ -322,7 +364,7 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
 /// ask for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bare_coin_code_is_refused() {
-    let (vrpc, _, url, validator) = spawn_vrpc().await;
+    let (vrpc, _, url, validator, validator_url) = spawn_vrpc().await;
     let dir = scratch("bare-code");
     let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
     let mut rng: rand::rngs::StdRng = rand::make_rng();
@@ -334,10 +376,10 @@ async fn a_bare_coin_code_is_refused() {
         v.ingest_block(1, [bundle(vec![tx.sigil])]);
         let publication = v.inclusion(tx.sigil.nullifier()).unwrap();
         let chain = v
-            .root_consistency_between(&alice.ledger_state(), &publication.signed_root.root)
+            .root_consistency_between(&alice.ledger_state(), &publication.root)
             .unwrap();
         alice
-            .ratchet(&publication, &v.validator_pubkey(), &chain.proof)
+            .ratchet(&publication, &attest(publication.root), &chain.proof)
             .unwrap();
     }
     save(&alice_key, &alice);
@@ -347,7 +389,16 @@ async fn a_bare_coin_code_is_refused() {
     let (ok, _, err) = glass(
         &dir,
         &bob_key,
-        &["--vrpc", &url, "--validator", &validator, "receive", &code],
+        &[
+            "--vrpc",
+            &url,
+            "--validator",
+            &validator,
+            "--validator-url",
+            &validator_url,
+            "receive",
+            &code,
+        ],
     )
     .await;
     assert!(!ok);
@@ -360,7 +411,16 @@ async fn a_bare_coin_code_is_refused() {
     let (ok, out, err) = glass(
         &dir,
         &bob_key,
-        &["--vrpc", &url, "--validator", &validator, "receive", &proof],
+        &[
+            "--vrpc",
+            &url,
+            "--validator",
+            &validator,
+            "--validator-url",
+            &validator_url,
+            "receive",
+            &proof,
+        ],
     )
     .await;
     assert!(ok, "{err}");

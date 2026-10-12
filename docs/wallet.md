@@ -5,8 +5,18 @@ See [payment objects](protocol.md) for coin commitments.
 
 ## Client root-update
 
-A client authenticates roots with its pinned validator. To adopt a newer root it
-advances its **ledger state** with an MMR consistency proof that the old root is
+A client fetches proofs from a vRPC, or an archive behind it, neither of which
+it trusts or which signs anything. Each proof names the root it verifies under,
+and the client asks the validator it pins to attest exactly that root
+(`ValidatorClient::attest`, `GET /root/{root}` on `validator_url`). The
+validator signs any root its ledger has had, so it need not be at the tip; one
+it has not had is refused, the wallet relies on nothing from that proof, and
+the operation is retried (`Error::Unattested`; `pay_and_prove` and `exchange`
+retry it themselves). An endpoint that is not a validator, or is one with
+another key, is told apart from one that is behind (`Error::NotAValidator`,
+`Error::WrongValidator`), since no retry fixes those. `Wallet` takes the result as an
+`AttestedRoot` and checks the proof's root equals it. To adopt a newer root the
+client advances its **ledger state** with an MMR consistency proof that the old root is
 a prefix of the new one. Its **account anchor** stays at the last finalisation
 (or the ID's bound root before its first ratchet). Each flow fetches its evidence:
 `finalise` needs a lifetime exclusion range; `ratchet` needs the pending sigil's
@@ -68,7 +78,7 @@ genesis key from the bound root so its own accounts never reuse one.
 until that sigil is ratcheted on, and a retry resends the stored sigil
 (`Wallet::pending_transaction`) rather than signing again. The one way out is
 proving the pending sigil **dead**: a lifetime range for its nullifier from
-the sigil's own anchor to the validator's signed root shows it unpublished
+the sigil's own anchor to a root the validator attests shows it unpublished
 since, and the range's two ends show the anchor at least `A` blocks behind
 the tip, which every block from then on rejects.
 `Wallet::abandon_dead_finalisation` checks both and drops the sigil. At most
@@ -112,7 +122,7 @@ finalisation half.
 MMR root itself (the genesis root when no later root is supplied). The bound
 value has to keep its meaning forever, and that root can: it is append-only, so
 "the bound root is an ancestor of the current one" stays provable by an MMR
-consistency proof against any later signed root (the spec's *Update Global
+consistency proof against any later root (the spec's *Update Global
 Accumulator* check), it is the ledger's own content commitment rather than a
 derived index, and **every node shape signs it** — `Pruned` and `Archival`
 maintain the same history MMR and produce identical `StateRoot`s over the same

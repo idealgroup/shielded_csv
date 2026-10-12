@@ -20,7 +20,7 @@ history_leaf = H(height ‖ smt_root ‖ sigil_root)
 so it transitively commits to every accepted sigil *and* every historical window
 root. Being append-only, any older root is provably an ancestor of a newer one by
 an MMR consistency proof — which is what lets an account advance the accumulator
-it is bound to, and why the whole signed root (not one hand-picked field of it)
+it is bound to, and why the whole state root (not one hand-picked field of it)
 can be the value an ID binds.
 
 Three structures hang off that one root:
@@ -37,7 +37,7 @@ Three structures hang off that one root:
    `window_blocks` (**B**), its post-block root in that block's history leaf.
    Answers "is this unspent right now?" → **uniqueness** within the window.
 3. **History MMR** itself — authenticates both of the above at a specific block
-   **ordinal**, so old proofs check against the current signed root.
+   **ordinal**, so old proofs check against the current root.
 
 An inclusion proof is therefore two levels (`vrpc::InclusionResponse`, the one
 inclusion proof type, which the `Claim` seam also names): a
@@ -179,7 +179,7 @@ anchor root and its own known `B` — the anchor is never read out of the
 response, which is what stops a server shrinking the range (by opening a later
 block, or by stopping short of the tip) to trivialise it. `crates/wallet/src/service.rs`'s
 `finalise` runs it before fresh signing when a vRPC is configured, tiles from the vRPC within B' and the
-archive beyond, and then moves the wallet onto the range's signed root so the
+archive beyond, has the validator attest the root the range ends at, and then moves the wallet onto that root so the
 sigil anchors where its exclusion evidence was checked.
 
 **Still not enforced by the publisher.** Consensus keeps enforcing uniqueness over `B`

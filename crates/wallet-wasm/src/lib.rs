@@ -33,7 +33,8 @@
 //! Calls must not overlap, including other wallet actions: schedule the next
 //! timer tick only after the previous call resolves.
 //!
-//! `network` is `{ publisher, vrpc, archive?, courier?, chain, validator, window_blocks }`,
+//! `network` is
+//! `{ publisher, vrpc, archive?, courier?, chain, validator, validator_url, window_blocks }`,
 //! `chain` one of `"main"`, `"test"`, `"local"`: the network payment requests
 //! are written for (`scsv1…`, `tscsv1…`, `rscsv1…`) and checked against.
 
@@ -212,6 +213,7 @@ struct NetworkConfig {
     courier: Option<String>,
     chain: String,
     validator: Option<String>,
+    validator_url: Option<String>,
     window_blocks: u32,
     /// The DA chain's block explorer, e.g. `https://mutinynet.com`.
     explorer: Option<String>,
@@ -240,6 +242,7 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         courier: config.courier,
         chain,
         validator,
+        validator_url: config.validator_url,
         window_blocks: config.window_blocks,
         explorer: config.explorer,
     })
