@@ -2,6 +2,7 @@
 //! requests through a [`Transport`], which each frontend supplies —
 //! [`ReqwestTransport`] natively and in the browser, or a mock in tests.
 
+use futures_util::StreamExt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -38,17 +39,28 @@ impl Response {
     }
 }
 
-/// HTTP as the wallet uses it: `GET` a URL, `POST` a body to one.
+/// HTTP as the wallet uses it: `GET` a URL, `POST` a body to one. A response
+/// body longer than `max_body` bytes fails the request instead of being
+/// buffered; [`UNBOUNDED`] is for the services the wallet is configured with,
+/// whose proofs grow with the history they cover.
 pub trait Transport: MaybeSendSync {
-    fn get<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Response, TransportError>>;
+    fn get<'a>(
+        &'a self,
+        url: &'a str,
+        max_body: usize,
+    ) -> BoxFuture<'a, Result<Response, TransportError>>;
 
     fn post<'a>(
         &'a self,
         url: &'a str,
         content_type: &'static str,
         body: Vec<u8>,
+        max_body: usize,
     ) -> BoxFuture<'a, Result<Response, TransportError>>;
 }
+
+/// No limit on a response body.
+pub const UNBOUNDED: usize = usize::MAX;
 
 /// A shared transport handle, as the wallet's clients hold it.
 pub type SharedTransport = Arc<dyn Transport>;
@@ -93,17 +105,32 @@ impl ReqwestTransport {
         Arc::new(Self::default())
     }
 
-    async fn complete(builder: reqwest::RequestBuilder) -> Result<Response, TransportError> {
+    async fn complete(
+        builder: reqwest::RequestBuilder,
+        max_body: usize,
+    ) -> Result<Response, TransportError> {
         let res = builder.send().await?;
         let status = res.status().as_u16();
-        let body = res.bytes().await?.to_vec();
+        let mut chunks = std::pin::pin!(res.bytes_stream());
+        let mut body = Vec::new();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk?;
+            if chunk.len() > max_body - body.len() {
+                return Err("response body too large".into());
+            }
+            body.extend_from_slice(&chunk);
+        }
         Ok(Response { status, body })
     }
 }
 
 impl Transport for ReqwestTransport {
-    fn get<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Response, TransportError>> {
-        Box::pin(Self::complete(self.http.get(url)))
+    fn get<'a>(
+        &'a self,
+        url: &'a str,
+        max_body: usize,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        Box::pin(Self::complete(self.http.get(url), max_body))
     }
 
     fn post<'a>(
@@ -111,12 +138,43 @@ impl Transport for ReqwestTransport {
         url: &'a str,
         content_type: &'static str,
         body: Vec<u8>,
+        max_body: usize,
     ) -> BoxFuture<'a, Result<Response, TransportError>> {
         Box::pin(Self::complete(
             self.http
                 .post(url)
                 .header("content-type", content_type)
                 .body(body),
+            max_body,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// Serve one response of `len` body bytes, sent without a length so only
+    /// reading it can find the end.
+    fn serve(len: usize) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n");
+            let _ = stream.write_all(&vec![0; len]);
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn response_body_is_capped() {
+        let transport = ReqwestTransport::new();
+        let ok = transport.get(&serve(70_000), 70_000).await.unwrap();
+        assert_eq!(ok.body.len(), 70_000);
+        let err = transport.get(&serve(70_001), 70_000).await;
+        assert_eq!(err.unwrap_err().to_string(), "response body too large");
     }
 }

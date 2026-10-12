@@ -177,8 +177,12 @@ async fn within_deadline(
 }
 
 impl Transport for TimeoutTransport {
-    fn get<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Response, TransportError>> {
-        Box::pin(within_deadline(self.0.get(url)))
+    fn get<'a>(
+        &'a self,
+        url: &'a str,
+        max_body: usize,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        Box::pin(within_deadline(self.0.get(url, max_body)))
     }
 
     fn post<'a>(
@@ -186,8 +190,14 @@ impl Transport for TimeoutTransport {
         url: &'a str,
         content_type: &'static str,
         body: Vec<u8>,
+        max_body: usize,
     ) -> BoxFuture<'a, Result<Response, TransportError>> {
-        Box::pin(within_deadline(self.0.post(url, content_type, body)))
+        Box::pin(within_deadline(self.0.post(
+            url,
+            content_type,
+            body,
+            max_body,
+        )))
     }
 }
 
