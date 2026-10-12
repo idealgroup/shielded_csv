@@ -89,8 +89,13 @@ impl Nodes {
     }
 
     async fn courier_url(&self) -> (String, Arc<CourierStore>, std::path::PathBuf) {
-        let dir =
-            std::env::temp_dir().join(format!("glass-service-courier-{}", std::process::id()));
+        // One directory per call: tests in this file run in parallel.
+        static COURIERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "glass-service-courier-{}-{}",
+            std::process::id(),
+            COURIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Arc::new(CourierStore::open(dir.clone(), CourierLimits::default()).unwrap());
         let url = spawn_router(glass_node::courier::router(store.clone())).await;
@@ -551,5 +556,42 @@ async fn exchange_moves_proofs_through_the_courier() {
     .await
     .unwrap();
     assert!(matches!(offline.exchange().await, Err(Error::Rpc(_))));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_failing_courier_backs_off_and_does_not_hold_up_other_deliveries() {
+    let mut nodes = Nodes::start().await;
+    let (url, _courier, dir) = nodes.courier_url().await;
+    let (mut alice, _) = nodes.wallet().await;
+    let (bob, _) = nodes.wallet().await;
+    let storage = MemoryStorage::new();
+    storage.save(&bob.wallet().to_keyfile()).await.unwrap();
+    let network = Network {
+        courier: Some(url),
+        ..nodes.network.clone()
+    };
+    let mut bob = WalletService::open(network, ReqwestTransport::shared(), Box::new(storage))
+        .await
+        .unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let request = bob.new_request(None, None).await.unwrap();
+    let mut unreachable = request.clone();
+    unreachable.courier = Some("http://127.0.0.1:1".into());
+    alice.pay(&unreachable, Value(3)).await.unwrap();
+    nodes.flush_and_scan().await;
+    alice.sync().await.unwrap();
+
+    // Failed, retried on the next exchange, then left alone for one.
+    assert_eq!(alice.exchange().await.unwrap().failed, vec![0]);
+    assert_eq!(alice.exchange().await.unwrap().failed, vec![0]);
+    assert!(alice.exchange().await.unwrap().failed.is_empty());
+
+    alice.pay(&request, Value(2)).await.unwrap();
+    nodes.flush_and_scan().await;
+    alice.sync().await.unwrap();
+    let report = alice.exchange().await.unwrap();
+    assert_eq!(report.delivered, vec![1]);
+    assert_eq!(report.failed, vec![0]);
     std::fs::remove_dir_all(dir).unwrap();
 }
