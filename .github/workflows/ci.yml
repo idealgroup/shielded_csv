@@ -26,3 +26,31 @@ jobs:
 
       - name: Test
         run: cargo test --locked
+
+  # The web app ships the browser wallet built from this commit, so a change
+  # that breaks either the wasm build or the bundle fails here, not at deploy.
+  web:
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the browser wallet
+        env:
+          NIX_CONFIG: experimental-features = nix-command flakes
+        run: scripts/build-wasm.sh web/client/pkg
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Bundle the web app
+        working-directory: web
+        run: |
+          npm ci
+          npm run build:client

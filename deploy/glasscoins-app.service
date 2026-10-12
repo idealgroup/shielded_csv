@@ -1,0 +1,16 @@
+[Unit]
+Description=Glass Coins wallet app
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=glasscoins
+Group=glasscoins
+WorkingDirectory=/opt/glasscoins/app
+Environment=PORT=3000
+ExecStart=/usr/bin/node server.js
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

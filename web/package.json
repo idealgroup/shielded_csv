@@ -1,0 +1,17 @@
+{
+  "name": "bitcoin-app",
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build:client": "esbuild client/src/client-wallet.js --bundle --format=esm --platform=browser --target=es2022 --minify --outfile=client/client-wallet.bundle.js",
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "dotenv": "^17.4.2",
+    "ws": "^8.20.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.0",
+    "jsqr": "1.4.0"
+  }
+}

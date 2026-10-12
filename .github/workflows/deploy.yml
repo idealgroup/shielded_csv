@@ -1,4 +1,10 @@
-# Build the glass binary and roll it out to the demo VPS as a systemd service.
+# Build the glass binary and the web app and roll both out to the demo VPS as
+# systemd services behind Caddy, which serves HTTPS on the bare IP with a
+# Let's Encrypt IP-address certificate: the app at the root and the node's
+# services under /publisher, /vrpc and /archive on the same origin. The node
+# goes first, so the browser wallet the app ships, built from the same commit,
+# always meets a node that speaks its format.
+#
 # If the restarted node does not come up because it exited with status 65
 # (its data directory cannot be resumed, say an older on-disk format), the job
 # moves /var/lib/glasscoins/node to a timestamped backup next to it and starts
@@ -9,7 +15,7 @@
 # root's authorized_keys on the host), the GLASS_DA_SECRET secret (the funded
 # Mutinynet key the publisher pays its DA transactions with) and the
 # DEPLOY_HOST / DEPLOY_HOST_KEY variables (the host's address and its
-# ssh-keyscan line).
+# ssh-keyscan line). The runner needs Nix for the wallet's wasm32 C toolchain.
 name: Deploy
 
 on:
@@ -21,14 +27,43 @@ concurrency:
   group: deploy
   cancel-in-progress: false
 
+env:
+  CADDY_VERSION: 2.11.4
+
 jobs:
   deploy:
     runs-on: self-hosted
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p glass-cli
+
+      - name: Build the browser wallet
+        env:
+          NIX_CONFIG: experimental-features = nix-command flakes
+        run: scripts/build-wasm.sh web/client/pkg
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build the web app
+        working-directory: web
+        run: |
+          npm ci
+          npm run build:client
+          npm prune --omit=dev
+          sed -i -e 's#http://127.0.0.1:8080#https://${{ vars.DEPLOY_HOST }}/publisher#' \
+                 -e 's#http://127.0.0.1:8090#https://${{ vars.DEPLOY_HOST }}/vrpc#' \
+                 -e 's#http://127.0.0.1:8100#https://${{ vars.DEPLOY_HOST }}/archive#' client/network.json
+          cat client/network.json
+          tar czf ../app.tar.gz client server.js package.json package-lock.json node_modules
+          sed -i 's#^https://DEPLOY_HOST#https://${{ vars.DEPLOY_HOST }}#' ../deploy/Caddyfile
 
       - name: Set up ssh
         run: |
@@ -51,7 +86,7 @@ jobs:
           scp target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service node.env deploy:/tmp/glasscoins-node/
           rm node.env
 
-      - name: Install and restart the service
+      - name: Install and restart the node
         run: |
           ssh deploy '
             set -e
@@ -86,3 +121,53 @@ jobs:
               healthy
             fi
           '
+
+      - name: Copy app, units and Caddyfile
+        run: scp app.tar.gz deploy/glasscoins-app.service deploy/caddy.service deploy/Caddyfile deploy:/tmp/
+
+      # Caddy is started only once the app has moved off port 80, in the next step.
+      - name: Install Caddy
+        run: |
+          ssh deploy '
+            set -e
+            if ! /usr/local/bin/caddy version 2>/dev/null | grep -q "^v${{ env.CADDY_VERSION }} "; then
+              curl -fsSL "https://github.com/caddyserver/caddy/releases/download/v${{ env.CADDY_VERSION }}/caddy_${{ env.CADDY_VERSION }}_linux_amd64.tar.gz" |
+                tar xz -C /tmp caddy
+              install -m 755 /tmp/caddy /usr/local/bin/caddy
+              rm -f /tmp/caddy
+            fi
+            id caddy >/dev/null 2>&1 || useradd --system --home-dir /var/lib/caddy --create-home --shell /usr/sbin/nologin caddy
+            install -d -m 755 /etc/caddy
+            install -m 644 /tmp/Caddyfile /etc/caddy/Caddyfile
+            install -m 644 /tmp/caddy.service /etc/systemd/system/caddy.service
+            rm -f /tmp/Caddyfile /tmp/caddy.service
+            /usr/local/bin/caddy validate --config /etc/caddy/Caddyfile
+          '
+
+      - name: Install and restart the app
+        run: |
+          ssh deploy '
+            set -e
+            install -d -o glasscoins -g glasscoins /opt/glasscoins/app
+            rm -rf /opt/glasscoins/app/*
+            tar xzf /tmp/app.tar.gz -C /opt/glasscoins/app
+            chown -R glasscoins:glasscoins /opt/glasscoins/app
+            install -m 644 /tmp/glasscoins-app.service /etc/systemd/system/glasscoins-app.service
+            rm -f /tmp/app.tar.gz /tmp/glasscoins-app.service
+            systemctl daemon-reload
+            systemctl enable --now glasscoins-app
+            systemctl restart glasscoins-app
+            systemctl enable --now caddy
+            systemctl reload-or-restart caddy
+            sleep 2
+            systemctl is-active glasscoins-app
+            systemctl is-active caddy
+            curl -fsS -o /dev/null http://127.0.0.1:3000/network.json
+          '
+
+      # The first certificate is issued on demand, so allow the ACME exchange
+      # a minute before the HTTPS checks give up.
+      - name: Check HTTPS
+        run: |
+          curl -fsS --retry 20 --retry-delay 3 --retry-all-errors -o /dev/null https://${{ vars.DEPLOY_HOST }}/network.json
+          curl -fsS https://${{ vars.DEPLOY_HOST }}/vrpc/health

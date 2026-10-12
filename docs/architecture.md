@@ -22,6 +22,10 @@ A Cargo workspace, `crates/*`:
   `WalletService` for the browser; `scripts/build-wasm.sh` builds the
   package the web app loads. Empty on native targets.
 
+Outside the workspace, `web/` is the browser wallet app: static files that
+load that package, and a small Node.js server for the coin mailbox and
+onboarding rendezvous ([its README](../web/README.md)).
+
 The ledger sits in core rather than node because the relation checkers'
 tests need a real ledger to produce proofs against, and a dev-dependency
 cycle would compile core twice with incompatible types.
@@ -36,8 +40,9 @@ flowchart LR
     Node -- bundles --> DA[Memory DA / Bitcoin Taproot annex]
 ```
 
-The browser and iOS applications are consumers of the wallet library; their
-application source is outside this repository. Native builds leave the WASM
+The browser and iOS applications are consumers of the wallet library; the
+browser app lives in `web/`, the iOS application's source is outside this
+repository. Native builds leave the WASM
 binding empty; see [target validation](../CONTRIBUTING.md#browser-target).
 
 ## Services (one binary, `glass node`; `crates/node/src/cli.rs`)
