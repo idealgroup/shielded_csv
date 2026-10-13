@@ -192,7 +192,11 @@ async fn courier_delivery_and_receive_through_the_binary() {
         std::fs::write(path, wallet.to_keyfile()).unwrap();
     }
     let flags = nodes.flags();
-    let to = hex::encode(bob.address().to_bytes());
+    // Bob's request names his courier; Alice delivers there.
+    let (ok, to, err) = glass(&dir, &bob_key, &flags, &["address"]).await;
+    assert!(ok, "{err}");
+    let to = to.trim().to_owned();
+    assert!(to.starts_with("rscsv1"), "{to}");
     let (ok, out, err) = glass(
         &dir,
         &alice_key,
@@ -244,6 +248,33 @@ async fn courier_delivery_and_receive_through_the_binary() {
     .await;
     assert!(ok, "{err}");
     assert!(err.contains("already holds"), "{err}");
+    // A bare address names no courier: the ratchet delivers nothing, and the
+    // proof is the sender's to hand over.
+    let carol_hex = hex::encode(carol.address().to_bytes());
+    let (ok, out, err) = glass(
+        &dir,
+        &alice_key,
+        &flags,
+        &["send", "--to", &carol_hex, "--amount", "1"],
+    )
+    .await;
+    assert!(ok, "{err}");
+    let carol_code = code_from(&out);
+    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["finalise"]).await;
+    assert!(ok, "{err}");
+    nodes.flush_and_scan().await;
+    let (ok, out, err) = glass(&dir, &alice_key, &flags, &["ratchet"]).await;
+    assert!(ok, "{err}");
+    assert!(!out.contains("delivered"), "{out}");
+    let (ok, _, err) = glass(
+        &dir,
+        &alice_key,
+        &flags,
+        &["coin-proof", &carol_code, "--deliver"],
+    )
+    .await;
+    assert!(!ok);
+    assert!(err.contains("named no courier"), "{err}");
     for key in [&bob_key, &carol_key] {
         let (ok, out, err) = glass(&dir, key, &flags, &["receive"]).await;
         assert!(ok, "{err}");

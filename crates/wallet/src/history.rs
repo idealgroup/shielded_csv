@@ -20,8 +20,8 @@ pub enum Direction {
 /// finalises it, and `Confirmed` once the account has ratcheted on that
 /// sigil's publication — the coin is timed and provable from then on.
 /// Only a sent, confirmed payment becomes `Delivered`: its proof was handed
-/// to the courier once, and the courier drops it after its TTL;
-/// `wallet coin-proof --deliver` sends it again.
+/// to the courier its request named, once, and the courier drops it after
+/// its TTL; `wallet coin-proof --deliver` sends it again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     Pending,
@@ -55,6 +55,11 @@ pub struct Transfer {
     /// for a received coin the sender's sigil at the coin proof's anchor,
     /// when that block carries exactly one publication.
     pub txid: Option<String>,
+    /// For a sent payment, the courier its request named: where
+    /// [`WalletService::exchange`](crate::WalletService::exchange) delivers
+    /// the coin proof. `None` for a received coin, or a payment to a bare
+    /// address, whose proof the sender hands over itself.
+    pub courier: Option<String>,
 }
 
 impl Transfer {

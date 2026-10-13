@@ -8,6 +8,12 @@ use glass_core::resource::id::Address;
 use glass_core::wire;
 use serde::Deserialize;
 
+/// Most of a courier's response the wallet reads: twice the largest entry a
+/// courier holds (512 KiB). A payment request names its payee's courier, so
+/// this is a peer the wallet did not choose, and it must not be able to make
+/// the wallet buffer an endless body.
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
 /// A courier's mailboxes, addressed by recipient address digest.
 #[derive(Debug, Clone)]
 pub struct CourierClient {
@@ -90,11 +96,10 @@ impl CourierClient {
             .http
             .transport()
             .post(
-                &self
-                    .http
-                    .url(&format!("courier/{}", hex::encode(proof.coin.recipient.0))),
+                &self.http.url(&hex::encode(proof.coin.recipient.0)),
                 "application/octet-stream",
                 wire::encode(proof),
+                MAX_RESPONSE_BYTES,
             )
             .await?;
         #[derive(Deserialize)]
@@ -115,11 +120,7 @@ impl CourierClient {
         let response = self
             .http
             .transport()
-            .get(
-                &self
-                    .http
-                    .url(&format!("courier/{}", hex::encode(address.0))),
-            )
+            .get(&self.http.url(&hex::encode(address.0)), MAX_RESPONSE_BYTES)
             .await?;
         #[derive(Deserialize)]
         struct WireEntry {
@@ -155,11 +156,12 @@ impl CourierClient {
         let response = self
             .http
             .transport()
-            .get(&self.http.url(&format!(
-                "courier/{}/{}",
-                hex::encode(address.0),
-                hex::encode(id)
-            )))
+            .get(
+                &self
+                    .http
+                    .url(&format!("{}/{}", hex::encode(address.0), hex::encode(id))),
+                MAX_RESPONSE_BYTES,
+            )
             .await?;
         if response.status == 404 {
             return Ok(None);

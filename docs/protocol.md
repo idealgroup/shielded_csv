@@ -148,6 +148,35 @@ only account-transition sigils reach the DA layer.
 Validity is a client-side PCD proof; on the ledger side, validity is just the
 validator's signature over the state root.
 
+## Payment requests
+
+What a payee hands a payer (`glass_wallet::request`), modelled on Taproot
+Assets addresses: a bech32m string whose human-readable part names the
+network — `scsv` (mainnet), `tscsv` (Mutinynet and other test networks),
+`rscsv` (a local, in-memory ledger) — and whose data is a TLV stream, each
+record `type ‖ length ‖ value` with type and length in Lightning's BigSize
+(1 byte below `0xfd`, else a marker and 2, 4 or 8 bytes big-endian):
+
+| Type | Field | Value |
+|---|---|---|
+| 0 | version | `u8`, required, `0` |
+| 2 | address | 32 bytes, required: the payee's diversified address |
+| 3 | courier | UTF-8 `http(s)` URL: where the payer delivers the coin proof |
+| 5 | amount | `u64` big-endian; absent means the payer chooses |
+| 7 | memo | UTF-8 |
+
+Types appear in strictly increasing order, once each; an unknown even type is
+refused and an unknown odd type skipped, so later versions can add optional
+fields. Every request has one encoding — non-minimal BigSize, out-of-order or
+repeated types and trailing bytes are refused — and may run to bech32m's
+1023 characters (no 90-character limit, as in BOLT 11). Links and QR codes
+carry it as `scsv:<request>`, the QR in the uppercase form; the web app's
+copied and shared links use `web+scsv:<request>`, the only form a browser lets
+a site register a handler for, and a payer reads either prefix. A payer refuses a
+request for another network, and also accepts a bare 64-hex address as a
+request with no courier, amount or memo. Without a courier the payer hands
+the coin proof over itself.
+
 ## Hashing
 
 - **Hashing is MORPS Keccak everywhere** — `crates/core/src/hash.rs` (`hash_bytes` /

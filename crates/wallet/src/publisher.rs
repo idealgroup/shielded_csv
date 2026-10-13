@@ -2,7 +2,7 @@
 //! `glass_node::publisher::server`).
 
 use crate::rpc::HttpClient;
-use crate::transport::{SharedTransport, TransportError};
+use crate::transport::{SharedTransport, TransportError, UNBOUNDED};
 use glass_core::transaction::Transaction;
 
 /// A thin HTTP client for a publisher endpoint. Wraps the shared
@@ -102,6 +102,7 @@ impl PublisherClient {
                 &self.http.url("tx"),
                 "application/octet-stream",
                 tx.to_bytes(),
+                UNBOUNDED,
             )
             .await?;
         if res.is_success() {
@@ -116,7 +117,11 @@ impl PublisherClient {
 
     /// Fetch the publisher's current status (`GET /status`).
     pub async fn status(&self) -> Result<PublisherStatus, ClientError> {
-        let res = self.http.transport().get(&self.http.url("status")).await?;
+        let res = self
+            .http
+            .transport()
+            .get(&self.http.url("status"), UNBOUNDED)
+            .await?;
         if !res.is_success() {
             return Err(ClientError::Rejected {
                 status: res.status,

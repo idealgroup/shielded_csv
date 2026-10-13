@@ -19,10 +19,6 @@ const certPath = path.join(process.cwd(), "cert.pem");
 const TLS = fs.existsSync(keyPath) && fs.existsSync(certPath);
 
 const onboardingRooms = new Map();
-// Coin handoffs awaiting pickup, keyed by recipient address: a sender drops
-// the coin code here and the recipient's wallet polls for its addresses.
-const COIN_TTL_MS = 24 * 60 * 60 * 1000;
-const coinMailbox = new Map();
 
 // Simple JSON helpers
 function json(res, status, data) {
@@ -163,41 +159,6 @@ function serveStatic(res, filePath) {
 
 // API routes
 const routes = {
-  "POST /api/coins": async (req, res) => {
-    const { address, coin } = await readBody(req);
-    if (!/^[0-9a-f]{64}$/i.test(String(address || ""))) {
-      return json(res, 400, { error: "Invalid address" });
-    }
-    const handoff = String(coin || "").trim();
-    if (!/^[0-9a-f]{190,}$/i.test(handoff)) {
-      return json(res, 400, { error: "Invalid coin handoff" });
-    }
-    const key = address.toLowerCase();
-    const list = coinMailbox.get(key) || [];
-    list.push({ coin: handoff, at: Date.now() });
-    coinMailbox.set(key, list);
-    json(res, 201, { ok: true });
-  },
-
-  "GET /api/coins": async (req, res) => {
-    const requestUrl = new URL(req.url, "http://localhost");
-    const addresses = (requestUrl.searchParams.get("addresses") || "")
-      .split(",")
-      .map((a) => a.trim().toLowerCase())
-      .filter((a) => /^[0-9a-f]{64}$/.test(a));
-    const cutoff = Date.now() - COIN_TTL_MS;
-    const coins = [];
-    for (const address of addresses) {
-      const list = coinMailbox.get(address);
-      if (!list) continue;
-      for (const entry of list) {
-        if (entry.at >= cutoff) coins.push({ address, coin: entry.coin });
-      }
-      coinMailbox.delete(address);
-    }
-    json(res, 200, { coins });
-  },
-
   "POST /api/onboard/rooms": async (req, res) => {
     const { room, secret } = createOnboardingRoom(req.sessionId);
     json(res, 201, {
@@ -330,8 +291,9 @@ function handleOnboardingRoomMessage(ws, msg) {
 
   if (ws.onboardingRole === "receiver" && msg.type === "receiver_ready") {
     const invoice = String(msg.invoice || "").trim();
-    if (!invoice || invoice.length > 4096 || !/^ln/i.test(invoice)) {
-      sendWs(ws, { type: "error", error: "Invalid receiver invoice" });
+    // A payment request: bech32m under one of the Glass Coins network prefixes.
+    if (invoice.length > 4096 || !/^[rt]?scsv1[02-9ac-hj-np-z]+$/i.test(invoice)) {
+      sendWs(ws, { type: "error", error: "Invalid receiver request" });
       return;
     }
     room.invoice = invoice;
@@ -404,6 +366,8 @@ server.on("upgrade", (req, socket, head) => {
   });
 });
 
-server.listen(PORT, () => {
+// HOST narrows the interface (the demo host binds loopback behind Caddy);
+// unset, the server listens on all of them.
+server.listen(PORT, process.env.HOST, () => {
   console.log(`Listening on ${TLS ? "https" : "http"}://localhost:${PORT}`);
 });
