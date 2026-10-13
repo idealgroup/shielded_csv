@@ -19,18 +19,17 @@ import init, { GlassWallet } from "../pkg/glass_wallet.js";
 import jsQR from "jsqr";
 
 const NETWORK_URL = "/network.json";
-const EXCHANGE_MS = 5000;
+const BACKGROUND_MS = 4000;
 // Failed deliveries in a row before a payment shows it in the history.
 const FAILED_DELIVERY_NOTICE = 3;
-const SYNC_MS = 4000;
 const DEMO_STARTING_BALANCE = 100;
 
 let wallet = null;
 let network = null;
 let ready = null;
 let queue = Promise.resolve();
-let exchangeTimer = null;
-let syncTimer = null;
+let backgroundTimer = null;
+let backgroundRun = 0;
 const eventSubscribers = new Set();
 // Payment id → deliveries to its request's courier that failed in a row.
 const deliveryFailures = new Map();
@@ -121,18 +120,23 @@ function forwardEvent(event) {
 
 function startBackground() {
   stopBackground();
-  syncTimer = setInterval(() => sync().catch(() => {}), SYNC_MS);
-  exchangeTimer = setInterval(() => exchange().catch(() => {}), EXCHANGE_MS);
-  sync().catch(() => {});
-  exchange().catch(() => {});
+  const run = backgroundRun;
+  // One cycle at a time, the next scheduled only once this one has finished:
+  // a slow courier then delays the cycle instead of piling calls up in the
+  // queue ahead of the user's own.
+  const tick = async () => {
+    await sync().catch(() => {});
+    await exchange().catch(() => {});
+    if (run === backgroundRun) backgroundTimer = setTimeout(tick, BACKGROUND_MS);
+  };
+  tick();
   emitWalletEvent({ type: "stream_connected" });
 }
 
 function stopBackground() {
-  if (syncTimer) clearInterval(syncTimer);
-  if (exchangeTimer) clearInterval(exchangeTimer);
-  syncTimer = null;
-  exchangeTimer = null;
+  backgroundRun += 1;
+  if (backgroundTimer) clearTimeout(backgroundTimer);
+  backgroundTimer = null;
 }
 
 // Advance the anchor and confirm pending payments; the wallet emits events

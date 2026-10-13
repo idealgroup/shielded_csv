@@ -23,7 +23,7 @@
 //! Every method returns what happened as a value; the frontends (CLI, web,
 //! iOS) render it. Nothing here prints.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 use secp256k1::XOnlyPublicKey;
@@ -292,7 +292,7 @@ pub struct SyncReport {
 pub struct Exchange {
     /// Payments whose proof the courier now holds.
     pub delivered: Vec<u64>,
-    /// Payments whose delivery failed; retried next exchange.
+    /// Payments whose delivery failed; retried on a later exchange.
     pub failed: Vec<u64>,
     /// Coins credited from the courier.
     pub received: Vec<Transfer>,
@@ -511,7 +511,13 @@ pub struct WalletService {
     clock: Option<Clock>,
     listeners: Vec<Listener>,
     seen: HashSet<Digest>,
+    /// Payment id → failed deliveries in a row, and the exchanges to wait
+    /// before the next attempt.
+    delivery_backoff: HashMap<u64, (u32, u32)>,
 }
+
+/// Most exchanges a failing delivery waits between attempts.
+const MAX_DELIVERY_WAIT: u32 = 64;
 
 impl WalletService {
     /// Create a new wallet in `storage`, which must be empty.
@@ -566,6 +572,7 @@ impl WalletService {
             clock: default_clock(),
             listeners: Vec::new(),
             seen: HashSet::new(),
+            delivery_backoff: HashMap::new(),
         };
         service.persist().await?;
         let created = Created {
@@ -596,6 +603,7 @@ impl WalletService {
             clock: default_clock(),
             listeners: Vec::new(),
             seen: HashSet::new(),
+            delivery_backoff: HashMap::new(),
         })
     }
 
@@ -1072,19 +1080,32 @@ impl WalletService {
 
     /// Deliver every confirmed, undelivered payment's proof to the courier
     /// its request named, then pull the mailboxes of every issued address
-    /// from this wallet's courier and credit what verifies. No address is
+    /// from this wallet's courier and credit what verifies. A request's
+    /// courier is the payee's choice and may never answer, so a delivery that
+    /// fails waits twice as many exchanges before each further attempt (up to
+    /// [`MAX_DELIVERY_WAIT`]) and ends this exchange's deliveries: one
+    /// exchange spends at most one request timeout on failing couriers. The
+    /// wait is not persisted. No address is
     /// dropped by age: a request encodes no expiry, so a payment can be
     /// delivered long after the address was issued. A payment whose request
     /// named no courier is left for its sender to hand over; without a
     /// courier of its own, the wallet pulls nothing.
     pub async fn exchange(&mut self) -> Result<Exchange, Error> {
         let mut exchange = Exchange::default();
-        let pending: Vec<_> = self
+        for (_, wait) in self.delivery_backoff.values_mut() {
+            *wait = wait.saturating_sub(1);
+        }
+        let failures = |backoff: &HashMap<u64, (u32, u32)>, id| backoff.get(&id).map_or(0, |b| b.0);
+        let mut pending: Vec<_> = self
             .wallet
             .undelivered_payments()
             .filter(|t| t.courier.is_some())
+            .filter(|t| self.delivery_backoff.get(&t.id).is_none_or(|b| b.1 == 0))
             .cloned()
             .collect();
+        // Payments that have not failed go first, ahead of the one failure
+        // that ends the round.
+        pending.sort_by_key(|t| failures(&self.delivery_backoff, t.id));
         for transfer in pending {
             let delivery = async {
                 let proof = self.wallet.coin_proof(&transfer.coin_code())?;
@@ -1096,9 +1117,15 @@ impl WalletService {
             }
             .await;
             if delivery.is_err() {
+                let failed = failures(&self.delivery_backoff, transfer.id) + 1;
+                let wait = 1u32
+                    .checked_shl(failed - 1)
+                    .map_or(MAX_DELIVERY_WAIT, |w| w.min(MAX_DELIVERY_WAIT));
+                self.delivery_backoff.insert(transfer.id, (failed, wait));
                 exchange.failed.push(transfer.id);
-                continue;
+                break;
             }
+            self.delivery_backoff.remove(&transfer.id);
             self.wallet.mark_delivered(transfer.id);
             self.persist().await?;
             self.emit(Event::PaymentDelivered(

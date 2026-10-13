@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, de::DeserializeOwned};
 
-use crate::transport::{ReqwestTransport, SharedTransport, TransportError};
+use crate::transport::{ReqwestTransport, SharedTransport, TransportError, UNBOUNDED};
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::StateRoot;
 
@@ -103,7 +103,7 @@ impl HttpClient {
     }
 
     async fn get_bytes(&self, path: &str) -> Result<Vec<u8>, ClientError> {
-        let res = self.transport.get(&self.url(path)).await?;
+        let res = self.transport.get(&self.url(path), UNBOUNDED).await?;
         if !res.is_success() {
             return Err(ClientError::Status(res.status));
         }

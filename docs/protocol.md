@@ -170,7 +170,9 @@ refused and an unknown odd type skipped, so later versions can add optional
 fields. Every request has one encoding — non-minimal BigSize, out-of-order or
 repeated types and trailing bytes are refused — and may run to bech32m's
 1023 characters (no 90-character limit, as in BOLT 11). Links and QR codes
-carry it as `scsv:<request>`, the QR in the uppercase form. A payer refuses a
+carry it as `scsv:<request>`, the QR in the uppercase form; the web app's
+copied and shared links use `web+scsv:<request>`, the only form a browser lets
+a site register a handler for, and a payer reads either prefix. A payer refuses a
 request for another network, and also accepts a bare 64-hex address as a
 request with no courier, amount or memo. Without a courier the payer hands
 the coin proof over itself.

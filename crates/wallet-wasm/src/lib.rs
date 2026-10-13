@@ -178,8 +178,12 @@ async fn within_deadline(
 }
 
 impl Transport for TimeoutTransport {
-    fn get<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Response, TransportError>> {
-        Box::pin(within_deadline(self.0.get(url)))
+    fn get<'a>(
+        &'a self,
+        url: &'a str,
+        max_body: usize,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        Box::pin(within_deadline(self.0.get(url, max_body)))
     }
 
     fn post<'a>(
@@ -187,8 +191,14 @@ impl Transport for TimeoutTransport {
         url: &'a str,
         content_type: &'static str,
         body: Vec<u8>,
+        max_body: usize,
     ) -> BoxFuture<'a, Result<Response, TransportError>> {
-        Box::pin(within_deadline(self.0.post(url, content_type, body)))
+        Box::pin(within_deadline(self.0.post(
+            url,
+            content_type,
+            body,
+            max_body,
+        )))
     }
 }
 
@@ -559,8 +569,9 @@ impl GlassWallet {
 
     /// Call `listener(event)` on every change; `event.type` is one of
     /// `balance_update`, `payment_confirmed` (with `transfer` and `proof`,
-    /// the handoff for `transfer.counterparty`), `coin_received`,
-    /// `anchor_advanced`.
+    /// the handoff for `transfer.counterparty`), `payment_delivered` (with
+    /// `transfer`, once its proof reached the request's courier),
+    /// `coin_received`, `anchor_advanced`.
     pub fn subscribe(&self, listener: Function) {
         self.service.borrow_mut().subscribe(Box::new(move |event| {
             if let Ok(value) = to_js(&EventView::from(event)) {

@@ -582,9 +582,9 @@ function normalizeScannedPayment(value) {
     return { value: '' };
 }
 
-function bitcoinProtocolPayload() {
+function protocolPayload() {
     const params = new URLSearchParams(location.search);
-    const payload = params.get('bitcoin');
+    const payload = params.get('pay');
     if (!payload) return null;
     try {
         return decodeURIComponent(payload);
@@ -593,18 +593,18 @@ function bitcoinProtocolPayload() {
     }
 }
 
-function clearBitcoinProtocolPayload() {
+function clearProtocolPayload() {
     const url = new URL(location.href);
-    if (!url.searchParams.has('bitcoin')) return;
-    url.searchParams.delete('bitcoin');
+    if (!url.searchParams.has('pay')) return;
+    url.searchParams.delete('pay');
     history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
 }
 
-function registerBitcoinProtocolHandler() {
+function registerProtocolHandler() {
     if (!navigator.registerProtocolHandler || location.protocol !== 'https:') return;
     try {
-        const handlerUrl = `${location.origin}${location.pathname}?bitcoin=%s`;
-        navigator.registerProtocolHandler('bitcoin', handlerUrl);
+        const handlerUrl = `${location.origin}${location.pathname}?pay=%s`;
+        navigator.registerProtocolHandler('web+scsv', handlerUrl);
     } catch {}
 }
 
@@ -612,7 +612,7 @@ function openPendingProtocolPayment() {
     if (!pendingProtocolPayment) return;
     const payment = normalizeScannedPayment(pendingProtocolPayment);
     pendingProtocolPayment = null;
-    clearBitcoinProtocolPayload();
+    clearProtocolPayload();
     if (payment.error) {
         openSend();
         $sendStatus1.textContent = uiError(payment.error, 'Could not open payment');
@@ -902,9 +902,9 @@ async function openRequest() {
         const wallet = await getClientWallet();
         const data = await wallet.createLightningInvoice({ amount_sats: 0 });
         currentInvoice = data.encoded_invoice;
-        currentRequestUri = `scsv:${currentInvoice}`;
+        currentRequestUri = `web+scsv:${currentInvoice}`;
         // Uppercase fits QR's denser alphanumeric mode; bech32m reads either case.
-        renderQrWithLogo(currentRequestUri.toUpperCase(), $qrCode, 320);
+        renderQrWithLogo(`scsv:${currentInvoice}`.toUpperCase(), $qrCode, 320);
         $requestStatus.textContent = 'Tap to copy';
         $requestShare.hidden = false;
     } catch(e) { $requestStatus.textContent = uiError(e, 'Could not create invoice'); }
@@ -1072,8 +1072,8 @@ $slideSend.addEventListener('keydown', (event) => {
 });
 
 async function boot() {
-    registerBitcoinProtocolHandler();
-    pendingProtocolPayment = bitcoinProtocolPayload();
+    registerProtocolHandler();
+    pendingProtocolPayment = protocolPayload();
     const onboardInvite = getOnboardInvite();
     if (onboardInvite) {
         startReceiverOnboarding(onboardInvite);
