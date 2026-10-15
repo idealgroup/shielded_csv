@@ -1665,7 +1665,7 @@ mod tests {
 
         // --- relations 0, 4, 5, 3 --------------------------------------
         let absence = received_coin_absence(&[], &incoming.identifier).expect("not yet received");
-        let account = genesis(salt, genesis_state);
+        let account = genesis(salt, genesis_state).unwrap();
         let account = update_incoming_coin_accumulator(
             account,
             received_state,
@@ -1673,9 +1673,11 @@ mod tests {
             address_blind,
             absence,
             genesis_to_root1,
-        );
-        let account = update_outgoing_coin_accumulator(account, sent_state, sent);
-        let account = update_outgoing_coin_accumulator(account, sent_more_state, sent_more);
+        )
+        .unwrap();
+        let account = update_outgoing_coin_accumulator(account, sent_state, sent).unwrap();
+        let account =
+            update_outgoing_coin_accumulator(account, sent_more_state, sent_more).unwrap();
         let account = ratchet(
             account,
             first_ratcheted_state.clone(),
@@ -1688,7 +1690,8 @@ mod tests {
             first_publication,
             first_consistency,
             glass_core::parameters::B,
-        );
+        )
+        .unwrap();
         assert_eq!(account.state, w.state);
 
         // --- relation 2: a ledger-state advance -------------------------
@@ -1699,7 +1702,7 @@ mod tests {
             .expect("a real gap");
         w.try_advance_anchor(root3, &advance.proof).unwrap();
         let advanced_state = w.state.clone();
-        let account = update_ledger_state(account, advanced_state, advance);
+        let account = update_ledger_state(account, advanced_state, advance).unwrap();
         assert_eq!(account.state, w.state);
 
         // --- relations 5 and 3: a second spend, ratcheted ---------------
@@ -1734,7 +1737,8 @@ mod tests {
         )
         .unwrap();
 
-        let account = update_outgoing_coin_accumulator(account, sent_again_state, sent_again);
+        let account =
+            update_outgoing_coin_accumulator(account, sent_again_state, sent_again).unwrap();
         let account = ratchet(
             account,
             w.state.clone(),
@@ -1747,7 +1751,8 @@ mod tests {
             second_publication,
             second_consistency,
             glass_core::parameters::B,
-        );
+        )
+        .unwrap();
 
         assert_eq!(account.state, w.state);
         // 10 received, 4 + 1 + 3 sent.
@@ -1856,7 +1861,8 @@ mod tests {
             publication,
             advance,
             glass_core::parameters::B,
-        );
+        )
+        .unwrap();
         assert_eq!(accepted.state, w.state);
         assert_eq!(w.state.anchor, w.state.ledger_state);
         assert_eq!(w.sent_coins(), &[coin]);

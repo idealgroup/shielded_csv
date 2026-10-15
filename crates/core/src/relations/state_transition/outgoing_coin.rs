@@ -4,6 +4,7 @@
 use crate::{
     account::AccountState,
     claim::coin::{Coin, coin_identifier},
+    relations::{RelationError, ensure},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -36,18 +37,18 @@ pub fn update_outgoing_coin_accumulator(
     state: super::Account,
     claimed: AccountState,
     coin: Coin,
-) -> super::Account {
-    assert!(state.verify(), "account validity proof does not verify");
-    assert!(coin.amount.in_range(), "coin value out of range");
-    assert!(state.state.balance >= coin.amount, "insufficient balance");
+) -> Result<super::Account, RelationError> {
+    ensure(state.verify(), "account validity proof does not verify")?;
+    ensure(coin.amount.in_range(), "coin value out of range")?;
+    ensure(state.state.balance >= coin.amount, "insufficient balance")?;
     // A coin's anchor is set by the ratchet that finalises it, so an outgoing
     // one has none yet. `coin_identifier` does not cover the anchor but the
     // committed list does, so without this a fabricated anchor would ride
     // into `sentCoins` — and into the sigil that publishes this state.
-    assert!(
+    ensure(
         !coin.is_finalised(),
-        "an outgoing coin already carries an anchor"
-    );
+        "an outgoing coin already carries an anchor",
+    )?;
 
     let index = state.state.sent_count();
 
@@ -58,29 +59,28 @@ pub fn update_outgoing_coin_accumulator(
         .expect("insufficient balance");
     // The identifier hashes the account state *after* the debit — the coin is
     // named by the state it leaves behind, not the one it was drawn from.
-    assert_eq!(
-        coin.identifier,
-        coin_identifier(expected.hash(), index, coin.recipient, coin.amount),
-        "coin identifier does not match its derivation"
-    );
+    ensure(
+        coin.identifier == coin_identifier(expected.hash(), index, coin.recipient, coin.amount),
+        "coin identifier does not match its derivation",
+    )?;
     // The leaf joins the sent accumulator through its peaks: the one
     // append this relation makes, and the only way the sent root moves.
     expected.sent = expected.sent.append(&coin.outgoing_leaf());
-    assert_eq!(
-        claimed, expected,
-        "claimed state does not match the outgoing-coin update"
-    );
+    ensure(
+        claimed == expected,
+        "claimed state does not match the outgoing-coin update",
+    )?;
 
     // Appending a coin moves the sent root, the one public input this
     // relation changes.
     let sent_root = claimed.sent_root();
-    super::Account {
+    Ok(super::Account {
         state: claimed,
         proof: state.proof.with_sent_root(
             super::RelationProof::OutgoingCoin(OutgoingCoinProof),
             sent_root,
         ),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -109,7 +109,7 @@ mod tests {
         let mut claimed = state.state.clone();
         let coin = claimed.send(recipient, Value(4)).unwrap();
 
-        let account = update_outgoing_coin_accumulator(state, claimed.clone(), coin);
+        let account = update_outgoing_coin_accumulator(state, claimed.clone(), coin).unwrap();
 
         assert!(account.proof.verify());
         assert_eq!(account.state, claimed);
@@ -140,7 +140,7 @@ mod tests {
         claimed.balance = Value(0);
         claimed.sent = claimed.sent.append(&coin.outgoing_leaf());
 
-        update_outgoing_coin_accumulator(state, claimed, coin);
+        update_outgoing_coin_accumulator(state, claimed, coin).unwrap();
     }
 
     /// `coin_identifier` covers the payee and amount but not the anchor, so
@@ -161,7 +161,7 @@ mod tests {
             ..sent
         };
 
-        update_outgoing_coin_accumulator(state, claimed, coin);
+        update_outgoing_coin_accumulator(state, claimed, coin).unwrap();
     }
 
     #[test]
@@ -182,6 +182,6 @@ mod tests {
         claimed.balance = Value(6);
         claimed.sent = claimed.sent.append(&coin.outgoing_leaf());
 
-        update_outgoing_coin_accumulator(state, claimed, coin);
+        update_outgoing_coin_accumulator(state, claimed, coin).unwrap();
     }
 }

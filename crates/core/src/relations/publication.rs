@@ -25,6 +25,7 @@
 //!
 //! [`super::state_transition::check_advance`]: crate::relations::state_transition
 
+use super::{RelationError, ensure};
 use crate::{claim::sigil::Sigil, ledger::StateRoot, vrpc::InclusionResponse};
 
 /// The number of blocks between the last one the exclusion evidence covered
@@ -53,26 +54,27 @@ pub fn check_publication(
     publication: &InclusionResponse,
     ledger_state: &StateRoot,
     window_blocks: u32,
-) {
-    assert!(
+) -> Result<(), RelationError> {
+    ensure(
         publication.verify_against_root(ledger_state, &sigil.nullifier()),
-        "publication proof does not verify"
-    );
-    assert_eq!(
-        publication.commitment, sigil.msg,
-        "publication proof's commitment is not this sigil's"
-    );
-    assert_eq!(
-        publication.signature, sigil.sig,
-        "publication proof's signature is not this sigil's"
-    );
+        "publication proof does not verify",
+    )?;
+    ensure(
+        publication.commitment == sigil.msg,
+        "publication proof's commitment is not this sigil's",
+    )?;
+    ensure(
+        publication.signature == sigil.sig,
+        "publication proof's signature is not this sigil's",
+    )?;
 
-    let gap = publication_gap(covered_through, publication.block.ordinal)
-        .expect("publication block is not later than the exclusion proof's range");
-    assert!(
-        gap < u64::from(window_blocks),
-        "publication landed more than B blocks after the exclusion proof's range"
-    );
+    let gap = publication_gap(covered_through, publication.block.ordinal).ok_or(
+        RelationError::Violated("publication block is not later than the exclusion proof's range"),
+    )?;
+    if gap >= u64::from(window_blocks) {
+        return Err(RelationError::StaleExclusion);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -100,7 +102,7 @@ mod tests {
         // The exclusion evidence covered the genesis block, ordinal 0; the
         // sigil lands at ordinal 1, right after it.
         let root = publication.root;
-        check_publication(&sigil, 0, &publication, &root, crate::parameters::B);
+        check_publication(&sigil, 0, &publication, &root, crate::parameters::B).unwrap();
     }
 
     #[test]
@@ -123,7 +125,7 @@ mod tests {
             .expect("sigil was ingested");
 
         let root = publication.root;
-        check_publication(&sigil, 0, &publication, &root, crate::parameters::B);
+        check_publication(&sigil, 0, &publication, &root, crate::parameters::B).unwrap();
     }
 
     #[test]
@@ -139,7 +141,7 @@ mod tests {
         // The sigil landed at ordinal 1, but the exclusion evidence already
         // covers ordinal 1 — i.e. up to (or past) the sigil's own publication.
         let root = publication.root;
-        check_publication(&sigil, 1, &publication, &root, crate::parameters::B);
+        check_publication(&sigil, 1, &publication, &root, crate::parameters::B).unwrap();
     }
 
     #[test]

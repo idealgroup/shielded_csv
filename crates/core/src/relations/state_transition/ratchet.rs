@@ -3,7 +3,9 @@
 //! the finalised set.
 
 use crate::{
-    account::AccountState, claim::sigil::Sigil, relations::exclusion::ExclusionEvidence,
+    account::AccountState,
+    claim::sigil::Sigil,
+    relations::{RelationError, ensure, exclusion::ExclusionEvidence},
     vrpc::InclusionResponse,
 };
 
@@ -34,11 +36,11 @@ pub fn ratchet(
     publication: InclusionResponse,
     ledger_consistency: impl Into<crate::ledger::mmr::MmrConsistencyProof>,
     window_blocks: u32,
-) -> super::Account {
-    assert!(
+) -> Result<super::Account, RelationError> {
+    ensure(
         finalised.verify(),
-        "finalised account validity proof does not verify"
-    );
+        "finalised account validity proof does not verify",
+    )?;
 
     let proof = super::check_advance(
         &finalised.state,
@@ -50,11 +52,11 @@ pub fn ratchet(
         &ledger_consistency.into(),
         window_blocks,
         super::RelationProof::Ratchet(RatchetProof),
-    );
-    super::Account {
+    )?;
+    Ok(super::Account {
         state: ratcheted,
         proof,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -181,7 +183,8 @@ mod tests {
             publication,
             consistency,
             crate::parameters::B,
-        );
+        )
+        .unwrap();
 
         assert!(account.proof.verify());
         assert_eq!(account.state.ledger_state, published_at);
@@ -248,7 +251,8 @@ mod tests {
             publication,
             consistency,
             crate::parameters::B,
-        );
+        )
+        .unwrap();
 
         assert_eq!(account.state.anchor, published_at);
         // The proof carries the same anchor: what a coin proof hands a
@@ -276,7 +280,8 @@ mod tests {
             publication,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
             crate::parameters::B,
-        );
+        )
+        .unwrap();
     }
 
     /// Two genesis states of one identity — alike but for their next key, so
@@ -302,7 +307,7 @@ mod tests {
         let (id, first) = crate::testing::genesis_account_at(seed, root);
         let mut twin = first.state.clone();
         twin.nullifier_pubkey = id.ephemeral_privkey(7).derive_pubkey();
-        let twin = super::super::genesis::genesis(seed.salt(), twin);
+        let twin = super::super::genesis::genesis(seed.salt(), twin).unwrap();
         assert_eq!(twin.state.identity, first.state.identity);
         assert_eq!(twin.state.pubkey, first.state.pubkey);
 
@@ -378,7 +383,8 @@ mod tests {
             publication,
             consistency,
             window,
-        );
+        )
+        .unwrap();
     }
 
     /// An account's first publication is an ordinary ratchet, whatever
@@ -426,7 +432,8 @@ mod tests {
             publication,
             ledger_consistency,
             crate::parameters::B,
-        );
+        )
+        .unwrap();
         assert!(account.verify());
         assert_eq!(account.state, claimed);
     }
@@ -473,7 +480,8 @@ mod tests {
             publication,
             ledger_consistency,
             crate::parameters::B,
-        );
+        )
+        .unwrap();
 
         assert!(account.proof.verify());
         assert_eq!(account.state, claimed);
@@ -535,7 +543,8 @@ mod tests {
             publication,
             ledger_consistency,
             crate::parameters::B,
-        );
+        )
+        .unwrap();
     }
 
     #[test]
@@ -579,7 +588,8 @@ mod tests {
             publication,
             ledger_consistency,
             crate::parameters::B,
-        );
+        )
+        .unwrap();
     }
 
     #[test]
@@ -623,6 +633,7 @@ mod tests {
             publication,
             ledger_consistency,
             crate::parameters::B,
-        );
+        )
+        .unwrap();
     }
 }
