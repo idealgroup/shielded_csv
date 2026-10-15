@@ -178,7 +178,7 @@ vector does not fit the intended fixed-size recursive proof interface.
 anchor root and its own known `B` — the anchor is never read out of the
 response, which is what stops a server shrinking the range (by opening a later
 block, or by stopping short of the tip) to trivialise it. `crates/wallet/src/service.rs`'s
-`finalise` runs it before fresh signing when a vRPC is configured, tiles from the vRPC within B' and the
+`publish` runs it before every fresh signing, tiles from the vRPC within B' and the
 archive beyond, has the validator attest the root the range ends at, and then moves the wallet onto that root so the
 sigil anchors where its exclusion evidence was checked.
 

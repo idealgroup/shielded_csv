@@ -1,19 +1,25 @@
 //! [`WalletService`]: a [`Wallet`] plus the network it talks to, driving the
-//! payment flows — create, send, finalise, ratchet, prove a coin, receive —
+//! payment flows — create, create a coin, publish, ratchet, update the
+//! ledger state, prove a coin, receive —
 //! and persisting the wallet through a platform-supplied [`Storage`].
 //!
 //! The flows follow the protocol's transitions one at a time, as the CLI
-//! does: [`WalletService::send`] debits the balance offline;
-//! [`WalletService::finalise`] signs the one sigil over every payment since
-//! the last ratchet and submits it (resending a pending one, re-signing a
-//! dead one); [`WalletService::ratchet`] takes up its publication, after
+//! does: [`WalletService::create_outgoing_coin`] debits the balance offline;
+//! [`WalletService::publish`] proves the next key unspent, signs the one
+//! sigil over every payment since the last ratchet and submits it (resending
+//! a pending one, re-signing a dead one); [`WalletService::ratchet`] takes up
+//! its publication, after
 //! which [`WalletService::coin_proof`] yields the handoff and
 //! [`WalletService::receive`] credits one. [`WalletService::pay`] chains
-//! send and finalise for a one-payment frontend,
+//! create_outgoing_coin and publish for a one-payment frontend,
 //! [`WalletService::pay_and_prove`] goes on to wait for the landing,
 //! ratchet and hand back the coin proof, and [`WalletService::sync`] —
 //! what a frontend runs on a timer — ratchets on whatever landed and
-//! advances the trusted anchor.
+//! updates the ledger state ([`WalletService::update_ledger_state`]).
+//!
+//! Each transition runs the spec relation that checks it, and the wallet
+//! keeps the account validity proof the relation returns; the recursive
+//! proofs themselves are stubs.
 //!
 //! [`WalletService::exchange`] separately delivers each confirmed payment's
 //! proof to the courier its request named and pulls proofs for every issued
@@ -42,14 +48,15 @@ use glass_core::account::BalanceError;
 use glass_core::claim::sigil::Nullifier;
 use glass_core::hash::Digest;
 use glass_core::ledger::{StateRoot, mmr::MmrConsistencyProof};
+use glass_core::relations::exclusion::ExclusionEvidence;
 use glass_core::resource::{id::Address, value::Value};
-use glass_core::vrpc::InclusionResponse;
+use glass_core::vrpc::{InclusionResponse, RangeNonInclusionResponse};
 
 /// The services a wallet talks to. `vrpc`, `validator` and `validator_url`
 /// go together: a proof is fetched from the vRPC, or the archive behind it,
 /// and the root it verifies under is attested at `validator_url` by the
-/// pinned `validator`. Without all three, `finalise` publishes unchecked,
-/// `ratchet` and `sync` refuse, and `receive` and `coin_proof` work only
+/// pinned `validator`. Without all three, `publish`, `ratchet`, `sync` and
+/// `update_ledger_state` refuse, and `receive` and `coin_proof` work only
 /// when no root has to be fetched.
 #[derive(Debug, Clone)]
 pub struct Network {
@@ -120,7 +127,7 @@ pub struct Created {
 
 /// How the trusted ledger state moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AnchorAdvance {
+pub enum LedgerStateAdvance {
     /// The root was already the one held.
     Unchanged,
     /// Moved onto `to`, proven an append-only extension of the held root by
@@ -133,7 +140,7 @@ pub enum AnchorAdvance {
 pub struct Checks {
     /// The wallet moved onto the root the range reaches, so the sigil
     /// anchors where its exclusion evidence was checked.
-    pub anchor: AnchorAdvance,
+    pub ledger_state: LedgerStateAdvance,
     /// The serving node's last ingested height.
     pub tip_height: Option<u32>,
     /// Blocks tiled from the account's anchor to the signed root: the next
@@ -225,6 +232,17 @@ pub struct Confirmation {
     pub proof: CoinProof,
 }
 
+/// What a [`WalletService::ratchet`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RatchetOutcome {
+    /// The sigil landed and the account ratcheted on it.
+    Landed(Ratcheted),
+    /// The sigil is not on the ledger yet. It can still land in this many
+    /// more blocks; at zero its anchor has gone stale and the next
+    /// [`WalletService::publish`] proves it dead and signs again.
+    NotLanded { blocks_until_stale: u64 },
+}
+
 /// The account ratcheted on its last publication.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ratcheted {
@@ -248,7 +266,7 @@ pub struct Received {
     pub amount: Value,
     pub balance: Value,
     /// How this wallet's ledger state moved to attest the sender's anchor.
-    pub anchor: AnchorAdvance,
+    pub ledger_state: LedgerStateAdvance,
 }
 
 /// What changed, for a frontend to react to.
@@ -260,7 +278,7 @@ pub enum Event {
     PaymentConfirmed(Box<Confirmation>),
     CoinReceived(Transfer),
     PaymentDelivered(Transfer),
-    AnchorAdvanced(AnchorAdvance),
+    LedgerStateUpdated(LedgerStateAdvance),
 }
 
 /// A subscriber to [`Event`]s.
@@ -278,7 +296,7 @@ pub type Clock = Box<dyn Fn() -> u64>;
 /// What a `sync` did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncReport {
-    pub anchor: AnchorAdvance,
+    pub ledger_state: LedgerStateAdvance,
     /// The publication ratcheted on, if one had landed.
     pub ratcheted: Option<Ratcheted>,
     /// Payments confirmed by that ratchet, with their proofs.
@@ -625,9 +643,9 @@ impl WalletService {
         }
     }
 
-    fn emit_anchor(&self, anchor: AnchorAdvance) {
-        if let AnchorAdvance::Advanced { .. } = anchor {
-            self.emit(Event::AnchorAdvanced(anchor));
+    fn emit_ledger_state(&self, advance: LedgerStateAdvance) {
+        if let LedgerStateAdvance::Advanced { .. } = advance {
+            self.emit(Event::LedgerStateUpdated(advance));
         }
     }
 
@@ -735,10 +753,14 @@ impl WalletService {
     /// Pay `amount` to the request `to`: the outgoing-coin transition alone,
     /// offline. The payment remembers the request's courier, where
     /// [`Self::exchange`] delivers its proof. The coin is not transferable until the state carrying it is
-    /// finalised ([`Self::finalise`]) and ratcheted on ([`Self::ratchet`]);
+    /// finalised ([`Self::publish`]) and ratcheted on ([`Self::ratchet`]);
     /// any number of payments can be sent first and finalised together.
     /// Refused while a finalisation awaits its ratchet.
-    pub async fn send(&mut self, to: &PaymentRequest, amount: Value) -> Result<Sent, Error> {
+    pub async fn create_outgoing_coin(
+        &mut self,
+        to: &PaymentRequest,
+        amount: Value,
+    ) -> Result<Sent, Error> {
         let coin = self.wallet.send(to.address, amount)?;
         let now = self.now();
         self.wallet.stamp_last_transfer(now);
@@ -752,12 +774,12 @@ impl WalletService {
         })
     }
 
-    /// [`Self::send`] then [`Self::finalise`]: one payment on its own sigil.
+    /// [`Self::create_outgoing_coin`] then [`Self::publish`]: one payment on its own sigil.
     /// If the finalisation fails after the send, the payment stays sent and
-    /// pending — [`Self::finalise`] retries it.
+    /// pending — [`Self::publish`] retries it.
     pub async fn pay(&mut self, to: &PaymentRequest, amount: Value) -> Result<Payment, Error> {
-        let sent = self.send(to, amount).await?;
-        let finalised = self.finalise().await?;
+        let sent = self.create_outgoing_coin(to, amount).await?;
+        let finalised = self.publish().await?;
         Ok(Payment {
             code: sent.code,
             nullifier: finalised.nullifier,
@@ -829,7 +851,10 @@ impl WalletService {
         let mut polls = 0;
         loop {
             polls += 1;
-            match self.ratchet().await {
+            let proofs = self.proofs()?.ok_or(Error::MissingConfig(
+                "vrpc, validator and validator_url are required to ratchet",
+            ))?;
+            match self.ratchet_with(&proofs).await {
                 Ok(ratcheted) => return Ok((ratcheted, polls)),
                 Err(Error::NotOnLedger | Error::Unattested) if polls < attempts => wait().await,
                 Err(Error::NotOnLedger | Error::Unattested) => {
@@ -850,11 +875,12 @@ impl WalletService {
     /// submitted, so whatever the publisher answers a retry resends that
     /// same sigil; any other submit failure leaves it pending.
     ///
-    /// With a vRPC configured, a fresh signing first proves the next
-    /// nullifier unspent over the key's lifetime and moves the wallet onto
-    /// the root that range reaches, so the sigil anchors where its exclusion
-    /// evidence was checked.
-    pub async fn finalise(&mut self) -> Result<Finalised, Error> {
+    /// A fresh signing first proves the next nullifier unspent over the
+    /// key's lifetime and moves the wallet onto the root that range reaches,
+    /// so the sigil anchors where its exclusion evidence was checked; the
+    /// range is kept with the sigil for the ratchet relation. The spec's
+    /// payment-flow steps 2 and 3.
+    pub async fn publish(&mut self) -> Result<Finalised, Error> {
         let publisher =
             PublisherClient::with_transport(&self.network.publisher, self.transport.clone());
         let mut resigned = false;
@@ -869,11 +895,13 @@ impl WalletService {
                     tx
                 }
                 None => {
-                    checks = match self.proofs()? {
-                        Some(proofs) => Some(self.check_lifetime_uniqueness(&proofs).await?),
-                        None => None,
-                    };
-                    let tx = self.wallet.finalise()?;
+                    let proofs = self.proofs()?.ok_or(Error::MissingConfig(
+                        "vrpc, validator and validator_url are required to publish: the next \
+                         nullifier has to be proven unspent before it is signed",
+                    ))?;
+                    let (fresh, range) = self.check_lifetime_uniqueness(&proofs).await?;
+                    checks = Some(fresh);
+                    let tx = self.wallet.finalise(range)?;
                     self.persist().await?;
                     tx
                 }
@@ -903,7 +931,7 @@ impl WalletService {
         self.wallet.mark_published(&nullifier);
         self.persist().await?;
         if let Some(checks) = &checks {
-            self.emit_anchor(checks.anchor);
+            self.emit_ledger_state(checks.ledger_state);
         }
         Ok(Finalised {
             nullifier,
@@ -921,7 +949,10 @@ impl WalletService {
     /// last tile is the current window's own non-inclusion, so this is also
     /// the window check. Tiles come from the vRPC within its retention,
     /// else from the archive.
-    async fn check_lifetime_uniqueness(&mut self, proofs: &Proofs) -> Result<Checks, Error> {
+    async fn check_lifetime_uniqueness(
+        &mut self,
+        proofs: &Proofs,
+    ) -> Result<(Checks, RangeNonInclusionResponse), Error> {
         let nullifier = self.wallet.next_nullifier();
         let anchor = self.wallet.anchor();
         let (range, via) = match proofs.vrpc.range_non_inclusion(&nullifier, &anchor).await? {
@@ -944,13 +975,14 @@ impl WalletService {
         self.wallet
             .verify_lifetime_uniqueness(&range, &attested, self.network.window_blocks)?;
         // The range ends at the root the validator attested; the sigil anchors there.
-        let advance = self.advance_anchor(proofs, attested.root()).await?;
-        Ok(Checks {
-            anchor: advance,
+        let advance = self.advance_ledger_state(proofs, attested.root()).await?;
+        let checks = Checks {
+            ledger_state: advance,
             tip_height: range.tip_height,
             tiles: range.range.tiles.len(),
             via,
-        })
+        };
+        Ok((checks, range))
     }
 
     /// Prove the pending sigil can never land and drop it
@@ -992,11 +1024,58 @@ impl WalletService {
     /// ledger state to the publication root. The account anchors there and
     /// the coins it sent take that root as their time, so the wallet is
     /// persisted; the payments are confirmed.
-    pub async fn ratchet(&mut self) -> Result<Ratcheted, Error> {
+    ///
+    /// A sigil not on the ledger yet is no error: the result says how many
+    /// more blocks it can still land in before its anchor falls out of the
+    /// ledger's last `A` roots and [`Self::publish`] has to prove it dead and
+    /// sign again.
+    pub async fn ratchet(&mut self) -> Result<RatchetOutcome, Error> {
         let proofs = self.proofs()?.ok_or(Error::MissingConfig(
             "vrpc, validator and validator_url are required to ratchet",
         ))?;
-        self.ratchet_with(&proofs).await
+        match self.ratchet_with(&proofs).await {
+            Ok(ratcheted) => Ok(RatchetOutcome::Landed(ratcheted)),
+            Err(Error::NotOnLedger) => {
+                let anchor_block = self
+                    .wallet
+                    .pending_exclusion()
+                    .and_then(|range| range.range.tip_ordinal())
+                    .expect("a pending sigil keeps a verified range");
+                let tip = proofs.vrpc.non_inclusion(&Nullifier::RESERVED).await?;
+                let since_anchor = tip.proof.block.ordinal.saturating_sub(anchor_block);
+                Ok(RatchetOutcome::NotLanded {
+                    blocks_until_stale: u64::from(glass_core::parameters::A)
+                        .saturating_sub(since_anchor),
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Bring the trusted ledger state up to the vRPC's current root, attested
+    /// by the validator: the spec's *Update ledger state*. Refused while a
+    /// finalisation awaits its ratchet, which moves the ledger state itself.
+    pub async fn update_ledger_state(&mut self) -> Result<LedgerStateAdvance, Error> {
+        let proofs = self.proofs()?.ok_or(Error::MissingConfig(
+            "vrpc, validator and validator_url are required to update the ledger state",
+        ))?;
+        if self.wallet.ratchet_pending() {
+            return Err(WalletError::PublicationPending.into());
+        }
+        let advance = self.update_ledger_state_with(&proofs).await?;
+        self.emit_ledger_state(advance);
+        Ok(advance)
+    }
+
+    async fn update_ledger_state_with(
+        &mut self,
+        proofs: &Proofs,
+    ) -> Result<LedgerStateAdvance, Error> {
+        let probe = proofs.vrpc.non_inclusion(&Nullifier::RESERVED).await?;
+        let tip = proofs.validator.attest(&probe.root).await?;
+        let advance = self.advance_ledger_state(proofs, tip.root()).await?;
+        self.persist().await?;
+        Ok(advance)
     }
 
     async fn ratchet_with(&mut self, proofs: &Proofs) -> Result<Ratcheted, Error> {
@@ -1011,7 +1090,23 @@ impl WalletService {
         let attested = proofs.validator.attest(&publication.root).await?;
         let published_at = attested.root();
         let consistency = self.consistency_to(proofs, published_at).await?;
-        self.wallet.ratchet(&publication, &attested, &consistency)?;
+        // The pending range ends at the ledger state held, so the proof that
+        // advances it onto the publication root also chains the range there.
+        let exclusion = ExclusionEvidence {
+            range: self
+                .wallet
+                .pending_exclusion()
+                .expect("a pending sigil keeps its range")
+                .clone(),
+            chain: consistency.clone(),
+        };
+        self.wallet.ratchet(
+            &publication,
+            &attested,
+            &consistency,
+            exclusion,
+            self.network.window_blocks,
+        )?;
         if let Some(txid) = Self::locate_publication(proofs, &nullifier).await {
             self.wallet.link_publication(&nullifier, &txid);
         }
@@ -1040,7 +1135,7 @@ impl WalletService {
     /// Ratchet on the pending finalisation if it has landed, then advance
     /// the trusted ledger state to the vRPC's current root. What a frontend
     /// runs on a timer. A finalisation the publisher never took is not
-    /// resent here — that is [`Self::finalise`].
+    /// resent here — that is [`Self::publish`].
     pub async fn sync(&mut self) -> Result<SyncReport, Error> {
         let proofs = self.proofs()?.ok_or(Error::MissingConfig(
             "vrpc, validator and validator_url are required to sync",
@@ -1060,18 +1155,14 @@ impl WalletService {
             .unwrap_or_default();
         // Probed after the ratchet: a root served before it could precede the
         // publication's, and the advance only goes forward.
-        let anchor = if self.wallet.ratchet_pending() {
-            AnchorAdvance::Unchanged
+        let ledger_state = if self.wallet.ratchet_pending() {
+            LedgerStateAdvance::Unchanged
         } else {
-            let probe = proofs.vrpc.non_inclusion(&Nullifier::RESERVED).await?;
-            let tip = proofs.validator.attest(&probe.root).await?;
-            let anchor = self.advance_anchor(&proofs, tip.root()).await?;
-            self.persist().await?;
-            anchor
+            self.update_ledger_state_with(&proofs).await?
         };
-        self.emit_anchor(anchor);
+        self.emit_ledger_state(ledger_state);
         Ok(SyncReport {
-            anchor,
+            ledger_state,
             ratcheted,
             confirmed,
             unconfirmed: self.wallet.unconfirmed_payments().cloned().collect(),
@@ -1194,18 +1285,18 @@ impl WalletService {
     /// no proof; otherwise a root-consistency proof is fetched — from the
     /// vRPC within its retention, else from the archive. Persistence is the
     /// caller's.
-    async fn advance_anchor(
+    async fn advance_ledger_state(
         &mut self,
         proofs: &Proofs,
         new_root: StateRoot,
-    ) -> Result<AnchorAdvance, Error> {
+    ) -> Result<LedgerStateAdvance, Error> {
         if self.wallet.ledger_state() == new_root {
-            return Ok(AnchorAdvance::Unchanged);
+            return Ok(LedgerStateAdvance::Unchanged);
         }
         let (consistency, via) =
             Self::fetch_consistency(proofs, &self.wallet.ledger_state(), &new_root).await?;
-        self.wallet.try_advance_anchor(new_root, &consistency)?;
-        Ok(AnchorAdvance::Advanced { to: new_root, via })
+        self.wallet.update_ledger_state(new_root, &consistency)?;
+        Ok(LedgerStateAdvance::Advanced { to: new_root, via })
     }
 
     /// The consistency proof from the wallet's ledger state to `root`: the
@@ -1374,7 +1465,7 @@ impl WalletService {
                 "the sender's coin proof failed verification — not crediting",
             ));
         }
-        let anchor = self.attest_anchor(&proof).await?;
+        let ledger_state = self.attest_anchor(&proof).await?;
         let tie = self.place_coin_time(&proof).await?;
         let amount = proof.coin.amount;
         self.wallet.receive_proof(&proof, &tie)?;
@@ -1384,7 +1475,7 @@ impl WalletService {
             self.wallet.link_last_transfer(txid);
         }
         self.persist().await?;
-        self.emit_anchor(anchor);
+        self.emit_ledger_state(ledger_state);
         if let Some(transfer) = self.wallet.last_transfer() {
             self.emit(Event::CoinReceived(transfer.clone()));
         }
@@ -1392,7 +1483,7 @@ impl WalletService {
         Ok(Received {
             amount,
             balance: self.wallet.balance(),
-            anchor,
+            ledger_state,
         })
     }
 
@@ -1402,10 +1493,10 @@ impl WalletService {
     /// trusts; otherwise the vRPC's current root, attested by the validator,
     /// must be the anchor or provably extend it, and the wallet advances
     /// onto that same root.
-    async fn attest_anchor(&mut self, proof: &CoinProof) -> Result<AnchorAdvance, Error> {
+    async fn attest_anchor(&mut self, proof: &CoinProof) -> Result<LedgerStateAdvance, Error> {
         let anchor = proof.account.anchor;
         if self.wallet.ledger_state() == anchor {
-            return Ok(AnchorAdvance::Unchanged);
+            return Ok(LedgerStateAdvance::Unchanged);
         }
         let proofs = self.proofs()?.ok_or(Error::MissingConfig(
             "vrpc and validator_url are required: the coin's anchor is not the root this wallet \
@@ -1427,7 +1518,7 @@ impl WalletService {
                  extends — not crediting",
             ));
         }
-        self.advance_anchor(&proofs, tip_root).await
+        self.advance_ledger_state(&proofs, tip_root).await
     }
 
     /// The consistency proof [`Wallet::receive_proof`] needs to place the

@@ -58,9 +58,10 @@ use secp256k1::XOnlyPublicKey;
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::{StateRoot, mmr::MmrConsistencyProof};
 use glass_core::parameters::B;
+use glass_core::relations::exclusion::ExclusionEvidence;
 use glass_core::resource::value::Value;
 use glass_core::transaction::Transaction;
-use glass_core::vrpc::{InclusionResponse, RootConsistencyResponse};
+use glass_core::vrpc::{InclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse};
 use glass_node::config::Config;
 use glass_wallet::archive::ArchiveClient;
 use glass_wallet::courier::CourierClient;
@@ -305,6 +306,7 @@ pub fn run(args: WalletArgs) -> anyhow::Result<()> {
             validator.as_ref(),
             archive.as_deref(),
             explorer.as_deref(),
+            window,
             &keyfile,
         )),
         Commands::History => history(&keyfile, explorer.as_deref()),
@@ -628,10 +630,10 @@ async fn finalise(
     Ok(())
 }
 
-/// Sign the state as it stands. With a vRPC configured, first prove the next
-/// nullifier unspent over the key's lifetime and move onto the root that
-/// range reaches, so the sigil anchors where its exclusion evidence was
-/// checked. The range's last tile is the current window's own non-inclusion,
+/// Sign the state as it stands, after proving the next nullifier unspent
+/// over the key's lifetime and moving onto the root that range reaches, so
+/// the sigil anchors where its exclusion evidence was checked; the range is
+/// kept with the sigil for the ratchet relation. The range's last tile is the current window's own non-inclusion,
 /// so it is the one uniqueness check made; the proof is NOT attached to the
 /// transaction — in the real protocol its uniqueness is folded into the
 /// client PCD, and the publisher enforces uniqueness from its own consensus
@@ -643,17 +645,12 @@ async fn sign_fresh(
     archive: Option<&str>,
     window: u32,
 ) -> anyhow::Result<Transaction> {
-    match (vrpc, validator) {
-        (Some(vrpc), Some(validator)) => {
-            let validator = validator.client()?;
-            check_lifetime_uniqueness(wallet, vrpc, archive, &validator, window).await?;
-        }
-        (Some(_), None) | (None, Some(_)) => {
-            anyhow::bail!("--vrpc and --validator must be set together");
-        }
-        (None, None) => {}
-    }
-    wallet.finalise().map_err(|e| anyhow::anyhow!("{e}"))
+    let (Some(vrpc), Some(validator)) = (vrpc, validator) else {
+        anyhow::bail!("--vrpc, --validator and --validator-url are required to finalise");
+    };
+    let validator = validator.client()?;
+    let range = check_lifetime_uniqueness(wallet, vrpc, archive, &validator, window).await?;
+    wallet.finalise(range).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// Prove the pending sigil can never land and drop it
@@ -1064,7 +1061,7 @@ async fn advance_anchor(
             .proof
     };
     wallet
-        .try_advance_anchor(new_root, &consistency)
+        .update_ledger_state(new_root, &consistency)
         .map_err(|e| {
             anyhow::anyhow!(
                 "{e} — the server's root does not provably extend this wallet's last-trusted root; \
@@ -1091,7 +1088,7 @@ async fn check_lifetime_uniqueness(
     archive: Option<&str>,
     validator: &ValidatorClient,
     window_blocks: u32,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<RangeNonInclusionResponse> {
     let nullifier = wallet.next_nullifier();
     let anchor = wallet.anchor();
     let client = VrpcClient::new(vrpc);
@@ -1121,7 +1118,7 @@ async fn check_lifetime_uniqueness(
         hex::encode(range.root.digest()),
         range.range.tiles.len(),
     );
-    Ok(())
+    Ok(range)
 }
 
 /// Look up an inclusion proof for `nullifier`: the vRPC's window first,
@@ -1166,6 +1163,7 @@ async fn ratchet(
     validator: Option<&Pinned>,
     archive: Option<&str>,
     explorer: Option<&str>,
+    window: u32,
     keyfile: &Path,
 ) -> anyhow::Result<()> {
     let mut wallet = load_wallet(keyfile)?;
@@ -1192,7 +1190,17 @@ async fn ratchet(
             // root this proof is verified against, and its sent coins take that
             // root as their time. Persist it, or the next transition would be
             // built on a state no relation accepts.
-            wallet.ratchet(&publication, &attested, &consistency)?;
+            // The pending range ends at the ledger state held, so the same
+            // proof chains it onto the publication root. With nothing
+            // pending, the publication found is of a key already rotated out.
+            let Some(range) = wallet.pending_exclusion().cloned() else {
+                anyhow::bail!("{}", glass_wallet::WalletError::AlreadyRatcheted);
+            };
+            let exclusion = ExclusionEvidence {
+                range,
+                chain: consistency.clone(),
+            };
+            wallet.ratchet(&publication, &attested, &consistency, exclusion, window)?;
             // The transaction that carried the sigil, for the payments it
             // finalised. A link only, so a node that cannot answer leaves
             // it out.

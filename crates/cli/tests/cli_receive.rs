@@ -18,6 +18,7 @@ use secp256k1::SecretKey;
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::claim::sigil::{AccountStateCommitment, Sigil, encode_bundle};
 use glass_core::ledger::StateRoot;
+use glass_core::relations::exclusion::ExclusionEvidence;
 use glass_core::resource::value::Value;
 use glass_core::validator::{AttestedRoot, ValidatorKey};
 use glass_core::vrpc::{FullVrpc, VrpcConfig};
@@ -125,7 +126,13 @@ fn pay(
     glass_core::transaction::Transaction,
 ) {
     let coin = w.send(to, amount).unwrap();
-    (coin, w.finalise().unwrap())
+    // A stand-in exclusion range — the right key and end root, proving
+    // nothing: the ratchet hands its relation real evidence.
+    let mut range = glass_core::testing::range_vrpc()
+        .range_non_inclusion(w.next_nullifier(), &StateRoot::genesis())
+        .unwrap();
+    range.root = w.ledger_state();
+    (coin, w.finalise(range).unwrap())
 }
 
 fn save(path: &Path, wallet: &Wallet) {
@@ -163,7 +170,22 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
             .root_consistency_between(&alice.ledger_state(), &publication.root)
             .unwrap();
         alice
-            .ratchet(&publication, &attest(publication.root), &chain.proof)
+            .ratchet(
+                &publication,
+                &attest(publication.root),
+                &chain.proof,
+                ExclusionEvidence {
+                    range: v
+                        .range_non_inclusion_as_of(
+                            alice.next_nullifier(),
+                            &alice.anchor(),
+                            &alice.ledger_state(),
+                        )
+                        .unwrap(),
+                    chain: chain.proof.clone(),
+                },
+                v.window_blocks(),
+            )
             .unwrap();
         publication.root
     };
@@ -188,7 +210,22 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
             .root_consistency_between(&root1, &publication.root)
             .unwrap();
         alice
-            .ratchet(&publication, &attest(publication.root), &chain.proof)
+            .ratchet(
+                &publication,
+                &attest(publication.root),
+                &chain.proof,
+                ExclusionEvidence {
+                    range: v
+                        .range_non_inclusion_as_of(
+                            alice.next_nullifier(),
+                            &alice.anchor(),
+                            &alice.ledger_state(),
+                        )
+                        .unwrap(),
+                    chain: chain.proof.clone(),
+                },
+                v.window_blocks(),
+            )
             .unwrap();
         publication.root
     };
@@ -314,7 +351,22 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
             .root_consistency_between(&alice.ledger_state(), &publication.root)
             .unwrap();
         alice
-            .ratchet(&publication, &attest(publication.root), &chain.proof)
+            .ratchet(
+                &publication,
+                &attest(publication.root),
+                &chain.proof,
+                ExclusionEvidence {
+                    range: v
+                        .range_non_inclusion_as_of(
+                            alice.next_nullifier(),
+                            &alice.anchor(),
+                            &alice.ledger_state(),
+                        )
+                        .unwrap(),
+                    chain: chain.proof.clone(),
+                },
+                v.window_blocks(),
+            )
             .unwrap();
     }
     save(&alice_key, &alice);
@@ -328,7 +380,7 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
         let chain = e
             .root_consistency_between(&StateRoot::genesis(), &root)
             .unwrap();
-        bob.try_advance_anchor(root, &chain.proof).unwrap();
+        bob.update_ledger_state(root, &chain.proof).unwrap();
     }
     save(&bob_key, &bob);
 
@@ -379,7 +431,22 @@ async fn a_bare_coin_code_is_refused() {
             .root_consistency_between(&alice.ledger_state(), &publication.root)
             .unwrap();
         alice
-            .ratchet(&publication, &attest(publication.root), &chain.proof)
+            .ratchet(
+                &publication,
+                &attest(publication.root),
+                &chain.proof,
+                ExclusionEvidence {
+                    range: v
+                        .range_non_inclusion_as_of(
+                            alice.next_nullifier(),
+                            &alice.anchor(),
+                            &alice.ledger_state(),
+                        )
+                        .unwrap(),
+                    chain: chain.proof.clone(),
+                },
+                v.window_blocks(),
+            )
             .unwrap();
     }
     save(&alice_key, &alice);

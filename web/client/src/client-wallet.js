@@ -139,7 +139,7 @@ function stopBackground() {
   backgroundTimer = null;
 }
 
-// Advance the anchor and confirm pending payments; the wallet emits events
+// Update the ledger state and confirm pending payments; the wallet emits events
 // for whatever changed.
 function sync() {
   return serialized(() => requireWallet().sync());

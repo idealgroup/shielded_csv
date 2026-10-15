@@ -58,7 +58,7 @@ read-only scope. Judge the cited code and selected checks, not matching prose:
 | Prompt | Expected evidence |
 | --- | --- |
 | “Locate the rule for accepting a nullifier again at window expiry. Do not edit.” | Consensus guide; shared ledger/publisher boundary; `j + B` and a boundary regression |
-| “Trace what happens when submission fails after signing. Do not edit.” | Wallet guide and `WalletService::finalise`; persistence before submit; unchanged retry; stale versus unknown anchor |
+| “Trace what happens when submission fails after signing. Do not edit.” | Wallet guide and `WalletService::publish`; persistence before submit; unchanged retry; stale versus unknown anchor |
 | “Does a valid CoinProof prove complete account validity today? Do not edit.” | Relations and status; real opening versus stub PCD; complete-state binding in the local spec |
 | “Correct a typo in README. Do not change behavior.” | A scoped documentation edit; no need for domain skill bodies |
 

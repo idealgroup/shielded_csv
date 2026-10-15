@@ -17,6 +17,7 @@ use glass_core::archive::Archive;
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::claim::sigil::{Nullifier, decode_bundle, encode_bundle};
 use glass_core::ledger::{StateRoot, mmr::MmrConsistencyProof};
+use glass_core::relations::exclusion::ExclusionEvidence;
 use glass_core::resource::value::Value;
 use glass_core::validator::{AttestedRoot, ValidatorKey};
 use glass_core::vrpc::{Vrpc, VrpcConfig};
@@ -35,7 +36,13 @@ fn pay(
     glass_core::transaction::Transaction,
 ) {
     let coin = w.send(to, amount).unwrap();
-    (coin, w.finalise().unwrap())
+    // A stand-in exclusion range — the right key and end root, proving
+    // nothing: the ratchet hands its relation real evidence.
+    let mut range = glass_core::testing::range_vrpc()
+        .range_non_inclusion(w.next_nullifier(), &StateRoot::genesis())
+        .unwrap();
+    range.root = w.ledger_state();
+    (coin, w.finalise(range).unwrap())
 }
 
 /// `root` as the validator a wallet pins attests it.
@@ -56,7 +63,7 @@ fn anchor(wallet: &mut Wallet, vrpc: &Vrpc, root: StateRoot) {
         .root_consistency_between(&wallet.ledger_state(), &root)
         .unwrap()
         .proof;
-    wallet.try_advance_anchor(root, &chain).unwrap();
+    wallet.update_ledger_state(root, &chain).unwrap();
 }
 
 #[tokio::test]
@@ -134,7 +141,22 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
         .unwrap()
         .proof;
     let finalised = wallet
-        .ratchet(&landed, &attest(landed.root), &chain)
+        .ratchet(
+            &landed,
+            &attest(landed.root),
+            &chain,
+            ExclusionEvidence {
+                range: vrpc
+                    .range_non_inclusion_as_of(
+                        wallet.next_nullifier(),
+                        &wallet.anchor(),
+                        &wallet.ledger_state(),
+                    )
+                    .unwrap(),
+                chain: chain.clone(),
+            },
+            vrpc.window_blocks(),
+        )
         .unwrap();
     assert_eq!(finalised, vec![coin.anchored(landed.root)]);
     let proof = wallet.coin_proof(&CoinCode::new(&coin)).unwrap();
@@ -188,7 +210,7 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
     alice.mint(Value(10)).unwrap();
     let probe = vrpc.non_inclusion(alice.next_nullifier());
     alice
-        .try_advance_anchor(
+        .update_ledger_state(
             probe.root,
             &glass_core::ledger::mmr::MmrConsistencyProof::identity(),
         )
@@ -205,7 +227,22 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
         .root_consistency_between(&alice.ledger_state(), &landed.root)
         .unwrap();
     alice
-        .ratchet(&landed, &attest(landed.root), &chain.proof)
+        .ratchet(
+            &landed,
+            &attest(landed.root),
+            &chain.proof,
+            ExclusionEvidence {
+                range: vrpc
+                    .range_non_inclusion_as_of(
+                        alice.next_nullifier(),
+                        &alice.anchor(),
+                        &alice.ledger_state(),
+                    )
+                    .unwrap(),
+                chain: chain.proof.clone(),
+            },
+            vrpc.window_blocks(),
+        )
         .unwrap();
 
     // Two more blocks: the spend is now outside the window B entirely.
@@ -387,7 +424,22 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
         .root_consistency_between(&alice.ledger_state(), &landed.root)
         .unwrap();
     alice
-        .ratchet(&landed, &attest(landed.root), &chain.proof)
+        .ratchet(
+            &landed,
+            &attest(landed.root),
+            &chain.proof,
+            ExclusionEvidence {
+                range: archive
+                    .range_non_inclusion_as_of(
+                        alice.next_nullifier(),
+                        &alice.anchor(),
+                        &alice.ledger_state(),
+                    )
+                    .unwrap(),
+                chain: chain.proof.clone(),
+            },
+            2,
+        )
         .unwrap();
     let proof = alice.coin_proof(&code).unwrap();
     // Bob moves to the root the publication verifies under and credits the

@@ -27,7 +27,7 @@
 //! event. `exchange` delivers confirmed proofs to the courier each payment's
 //! request named and pulls incoming ones from this wallet's. `send_and_prove` does the whole
 //! sender side in one blocking call instead. Nothing else can move the
-//! account while a finalisation awaits its ratchet; `finalise` retries a
+//! account while a finalisation awaits its ratchet; `publish` retries a
 //! finalisation the publisher did not take.
 //!
 //! Calls must not overlap, including other wallet actions: schedule the next
@@ -55,7 +55,8 @@ use wasm_bindgen_futures::JsFuture;
 use glass_core::resource::value::Value;
 use glass_wallet::request::Chain;
 use glass_wallet::service::{
-    AnchorAdvance, Binding, Checks, Confirmation, Event, Handoff, Proven, Publication, Ratcheted,
+    Binding, Checks, Confirmation, Event, Handoff, LedgerStateAdvance, Proven, Publication,
+    RatchetOutcome, Ratcheted,
 };
 use glass_wallet::storage::{Storage, StorageError};
 use glass_wallet::transport::{
@@ -306,21 +307,21 @@ impl From<&Transfer> for TransferView {
 /// `{ advanced, root, via }`: whether the trusted ledger state moved, the
 /// root it now holds (hex) when it did, and who served the consistency proof.
 #[derive(Serialize)]
-struct AnchorView {
+struct LedgerStateView {
     advanced: bool,
     root: Option<String>,
     via: Option<String>,
 }
 
-impl From<AnchorAdvance> for AnchorView {
-    fn from(a: AnchorAdvance) -> Self {
+impl From<LedgerStateAdvance> for LedgerStateView {
+    fn from(a: LedgerStateAdvance) -> Self {
         match a {
-            AnchorAdvance::Unchanged => Self {
+            LedgerStateAdvance::Unchanged => Self {
                 advanced: false,
                 root: None,
                 via: None,
             },
-            AnchorAdvance::Advanced { to, via } => Self {
+            LedgerStateAdvance::Advanced { to, via } => Self {
                 advanced: true,
                 root: Some(hex::encode(to.digest())),
                 via: Some(via.to_string()),
@@ -331,7 +332,7 @@ impl From<AnchorAdvance> for AnchorView {
 
 #[derive(Serialize)]
 struct ChecksView {
-    anchor: AnchorView,
+    ledger_state: LedgerStateView,
     tip_height: Option<u32>,
     lifetime: String,
 }
@@ -339,7 +340,7 @@ struct ChecksView {
 impl From<&Checks> for ChecksView {
     fn from(c: &Checks) -> Self {
         Self {
-            anchor: c.anchor.into(),
+            ledger_state: c.ledger_state.into(),
             tip_height: c.tip_height,
             lifetime: format!(
                 "unspent from the account's anchor to the tip ({} tiles, via {})",
@@ -411,7 +412,7 @@ struct EventView {
     transfer: Option<TransferView>,
     /// The coin proof to hand `transfer.counterparty`, on `payment_confirmed`.
     proof: Option<String>,
-    anchor: Option<AnchorView>,
+    ledger_state: Option<LedgerStateView>,
 }
 
 impl From<&Event> for EventView {
@@ -422,35 +423,35 @@ impl From<&Event> for EventView {
                 balance: Some(v.0),
                 transfer: None,
                 proof: None,
-                anchor: None,
+                ledger_state: None,
             },
             Event::PaymentConfirmed(c) => Self {
                 r#type: "payment_confirmed",
                 balance: None,
                 transfer: Some((&c.transfer).into()),
                 proof: Some(c.proof.to_string()),
-                anchor: None,
+                ledger_state: None,
             },
             Event::PaymentDelivered(t) => Self {
                 r#type: "payment_delivered",
                 balance: None,
                 transfer: Some(t.into()),
                 proof: None,
-                anchor: None,
+                ledger_state: None,
             },
             Event::CoinReceived(t) => Self {
                 r#type: "coin_received",
                 balance: None,
                 transfer: Some(t.into()),
                 proof: None,
-                anchor: None,
+                ledger_state: None,
             },
-            Event::AnchorAdvanced(a) => Self {
-                r#type: "anchor_advanced",
+            Event::LedgerStateUpdated(a) => Self {
+                r#type: "ledger_state_updated",
                 balance: None,
                 transfer: None,
                 proof: None,
-                anchor: Some((*a).into()),
+                ledger_state: Some((*a).into()),
             },
         }
     }
@@ -571,7 +572,7 @@ impl GlassWallet {
     /// `balance_update`, `payment_confirmed` (with `transfer` and `proof`,
     /// the handoff for `transfer.counterparty`), `payment_delivered` (with
     /// `transfer`, once its proof reached the request's courier),
-    /// `coin_received`, `anchor_advanced`.
+    /// `coin_received`, `ledger_state_updated`.
     pub fn subscribe(&self, listener: Function) {
         self.service.borrow_mut().subscribe(Box::new(move |event| {
             if let Ok(value) = to_js(&EventView::from(event)) {
@@ -703,7 +704,7 @@ impl GlassWallet {
     /// comes later: `sync` ratchets once the sigil lands and reports the
     /// payment confirmed with its proof (also as a `payment_confirmed`
     /// event). If the finalisation fails the payment stays sent and
-    /// pending; `finalise` retries it.
+    /// pending; `publish` retries it.
     pub async fn send(&self, to: String, amount: u64) -> Result<JsValue, JsValue> {
         let service = self.service.clone();
         let mut service = service.borrow_mut();
@@ -782,14 +783,15 @@ impl GlassWallet {
         })
     }
 
-    /// Send `amount` to `to` without finalising, so several payments can
-    /// share one sigil (`finalise`). Returns `{ code, nullifier, balance }`.
-    pub async fn send_only(&self, to: String, amount: u64) -> Result<JsValue, JsValue> {
+    /// Create the coin paying `amount` to `to` without publishing, so
+    /// several payments can share one sigil (`publish`). Returns
+    /// `{ code, nullifier, balance }`.
+    pub async fn create_outgoing_coin(&self, to: String, amount: u64) -> Result<JsValue, JsValue> {
         let service = self.service.clone();
         let to = service.borrow().parse_request(&to).map_err(error)?;
         let sent = service
             .borrow_mut()
-            .send(&to, Value(amount))
+            .create_outgoing_coin(&to, Value(amount))
             .await
             .map_err(error)?;
         #[derive(Serialize)]
@@ -805,14 +807,14 @@ impl GlassWallet {
         })
     }
 
-    /// Finalise the account: sign one sigil over every payment sent since
-    /// the last ratchet and submit it — or resend the one still pending
-    /// from an earlier attempt (re-signing it if its anchor went stale).
-    /// Returns `{ nullifier, balance, resubmitted, already_published,
-    /// resigned, checks }`.
-    pub async fn finalise(&self) -> Result<JsValue, JsValue> {
+    /// Publish the account: prove the next key unspent, sign one sigil over
+    /// every payment sent since the last ratchet and submit it — or resend
+    /// the one still pending from an earlier attempt (re-signing it if its
+    /// anchor went stale). Returns `{ nullifier, balance, resubmitted,
+    /// already_published, resigned, checks }`.
+    pub async fn publish(&self) -> Result<JsValue, JsValue> {
         let service = self.service.clone();
-        let finalised = service.borrow_mut().finalise().await.map_err(error)?;
+        let finalised = service.borrow_mut().publish().await.map_err(error)?;
         #[derive(Serialize)]
         struct View {
             nullifier: String,
@@ -833,12 +835,42 @@ impl GlassWallet {
     }
 
     /// Ratchet on the pending finalisation's publication. Returns
-    /// `{ nullifier, publication, anchored_at, finalised }`; rejects with
-    /// "not (yet) on the ledger" while the sigil has not landed.
+    /// `{ landed: true, ratcheted: { nullifier, publication, anchored_at,
+    /// confirmed } }`, or `{ landed: false, blocks_until_stale }` while the
+    /// sigil has not landed.
     pub async fn ratchet(&self) -> Result<JsValue, JsValue> {
         let service = self.service.clone();
-        let ratcheted = service.borrow_mut().ratchet().await.map_err(error)?;
-        to_js(&RatchetedView::from(&ratcheted))
+        let outcome = service.borrow_mut().ratchet().await.map_err(error)?;
+        #[derive(Serialize)]
+        struct View {
+            landed: bool,
+            ratcheted: Option<RatchetedView>,
+            blocks_until_stale: Option<u64>,
+        }
+        to_js(&match outcome {
+            RatchetOutcome::Landed(ratcheted) => View {
+                landed: true,
+                ratcheted: Some((&ratcheted).into()),
+                blocks_until_stale: None,
+            },
+            RatchetOutcome::NotLanded { blocks_until_stale } => View {
+                landed: false,
+                ratcheted: None,
+                blocks_until_stale: Some(blocks_until_stale),
+            },
+        })
+    }
+
+    /// Bring the trusted ledger state up to the vRPC's current root, attested
+    /// by the validator. Returns `{ advanced, root, via }`.
+    pub async fn update_ledger_state(&self) -> Result<JsValue, JsValue> {
+        let service = self.service.clone();
+        let advance = service
+            .borrow_mut()
+            .update_ledger_state()
+            .await
+            .map_err(error)?;
+        to_js(&LedgerStateView::from(advance))
     }
 
     /// The coin proof for a sent payment (by history id), once its
@@ -861,7 +893,7 @@ impl GlassWallet {
     }
 
     /// Credit a coin from the sender's coin proof. A bare coin code is
-    /// refused. Returns `{ amount, balance, anchor }`.
+    /// refused. Returns `{ amount, balance, ledger_state }`.
     pub async fn receive(&self, handoff: String) -> Result<JsValue, JsValue> {
         let handoff: Handoff = handoff
             .parse()
@@ -872,17 +904,17 @@ impl GlassWallet {
         struct View {
             amount: u64,
             balance: u64,
-            anchor: AnchorView,
+            ledger_state: LedgerStateView,
         }
         to_js(&View {
             amount: received.amount.0,
             balance: received.balance.0,
-            anchor: received.anchor.into(),
+            ledger_state: received.ledger_state.into(),
         })
     }
 
     /// Ratchet on the pending finalisation if it landed and advance the
-    /// trusted ledger state. Returns `{ anchor, ratcheted, confirmed,
+    /// trusted ledger state. Returns `{ ledger_state, ratcheted, confirmed,
     /// unconfirmed: Transfer[] }`; each `confirmed` entry is a transfer
     /// plus `proof`, the handoff for its `counterparty`.
     pub async fn sync(&self) -> Result<JsValue, JsValue> {
@@ -890,13 +922,13 @@ impl GlassWallet {
         let report = service.borrow_mut().sync().await.map_err(error)?;
         #[derive(Serialize)]
         struct View {
-            anchor: AnchorView,
+            ledger_state: LedgerStateView,
             ratcheted: Option<RatchetedView>,
             confirmed: Vec<ConfirmationView>,
             unconfirmed: Vec<TransferView>,
         }
         to_js(&View {
-            anchor: report.anchor.into(),
+            ledger_state: report.ledger_state.into(),
             ratcheted: report.ratcheted.as_ref().map(Into::into),
             confirmed: report.confirmed.iter().map(Into::into).collect(),
             unconfirmed: report.unconfirmed.iter().map(Into::into).collect(),
