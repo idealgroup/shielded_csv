@@ -102,6 +102,39 @@ need no relation to each other for provability. There is no rangeless case:
 an account bound to the genesis root ranges from the genesis leaf, like any
 other account from its anchor's newest leaf.
 
+### DA reorganisations: the ledger never rolls back
+
+The ledger is the validator's: a block, once ingested, is never removed, even
+if the DA block it was scanned from is later orphaned. Every root the
+validator has attested therefore stays a prefix of every later root, and
+nothing a wallet holds is invalidated by a reorganisation. The DA chain is
+where the ledger's bundles are made available; the leaf's height is the height
+of the DA block the node scanned them from, which need not increase along the
+ledger after a reorganisation.
+
+The scan loop (`crates/node/src/cli.rs`, `scan`) asks the DA backend for every
+block, including blocks without publications, and keeps the last
+`SCAN_TRAIL_LEN` (25) scanned blocks' heights and hashes as the **scan trail**
+in the ledger checkpoint (`Ledger::trail`). A block whose parent hash is not
+the last scanned block's — or, while waiting for a block, a last scanned block
+no longer on the best chain, which catches a shorter replacing chain — is a
+reorganisation. The scanner takes the newest trail entry still on the chain as
+the fork point, rewinds the trail to it (`Ledger::rewind_trail`), and rescans
+from there. A reorganisation deeper than the trail stops the node with an
+operator error.
+
+Rescanning is safe because a bundle scanned a second time changes nothing.
+Every sigil in it was accepted the first time, at ledger block `n` with anchor
+height `a`, `1 ≤ n − a ≤ A`. At a later block `m`, either `m − n < B` and the
+sigil is still in the window, or `m − n ≥ B ≥ A` and its anchor is too old —
+which is why nodes refuse `B < A`.
+
+A fresh node records the DA tip as its scan start before any service answers
+(`Ledger::start_trail`), and every start resumes after the newest trail entry,
+never at the current tip, so a block mined while the node was down is still
+scanned. Making orphaned bundles available on the new chain is the publisher's
+job.
+
 ## Lifetime uniqueness (range non-inclusion)
 
 The publisher enforces uniqueness only within the **window B**. Full **lifetime**

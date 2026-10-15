@@ -6,40 +6,119 @@
 //! new ones as they arrive. It lets the wallet → publisher → scan → validator
 //! loop run entirely in-process, with no Bitcoin backend or funded wallet —
 //! the default for the `node` binary and for tests.
+//!
+//! Blocks carry synthetic hashes chained to their parent, and tests can
+//! [`reorg`](MemoryDa::reorg) the chain and [`mine`](MemoryDa::mine) any
+//! blocks onto it, so reorganisation handling runs without Bitcoin too.
 
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::{NullifierDa, NullifierScanner};
+use super::{NullifierDa, NullifierScanner, ScannedBlock};
 
 /// Interval the scanner waits before re-checking for a newly published block.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// A cloneable handle to a shared in-memory publication log.
+/// A cloneable handle to a shared in-memory chain.
 #[derive(Debug, Clone, Default)]
 pub struct MemoryDa {
-    /// One entry per publication, in order; the index doubles as the height.
-    blocks: Arc<Mutex<Vec<Vec<u8>>>>,
+    chain: Arc<Mutex<Chain>>,
+}
+
+#[derive(Debug, Default)]
+struct Chain {
+    /// The best chain, oldest first; the index doubles as the height.
+    blocks: Vec<MemoryBlock>,
+    /// Blocks ever mined, so a block mined again after a reorg gets a new
+    /// hash even with the same payloads.
+    mined: u64,
+}
+
+impl Chain {
+    fn mine(&mut self, payloads: Vec<Vec<u8>>) -> u32 {
+        let height = self.blocks.len() as u32;
+        let prev_hash = self.blocks.last().map_or([0u8; 32], |block| block.hash);
+        self.mined += 1;
+        let mut preimage = prev_hash.to_vec();
+        preimage.extend_from_slice(&self.mined.to_le_bytes());
+        let hash = glass_core::hash::hash_bytes(&preimage);
+        self.blocks.push(MemoryBlock {
+            height,
+            hash,
+            prev_hash,
+            payloads,
+        });
+        height
+    }
 }
 
 /// Handle to an in-memory publication: its block index.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryHandle(pub usize);
 
-/// A scanned in-memory block: one publication's payload at its height.
+/// A scanned in-memory block.
 #[derive(Debug, Clone)]
 pub struct MemoryBlock {
-    /// The block height (publication index).
+    /// The block height (index in the chain).
     pub height: u32,
+    /// The block's synthetic hash.
+    pub hash: [u8; 32],
+    /// Its parent's hash; all zero for the first block.
+    pub prev_hash: [u8; 32],
     /// The publication payloads carried by this block.
     pub payloads: Vec<Vec<u8>>,
 }
 
-/// Pull-based scanner over a [`MemoryDa`]'s publication log.
+impl ScannedBlock for MemoryBlock {
+    fn height(&self) -> u32 {
+        self.height
+    }
+
+    fn hash(&self) -> [u8; 32] {
+        self.hash
+    }
+
+    fn prev_hash(&self) -> [u8; 32] {
+        self.prev_hash
+    }
+
+    fn publications(&self) -> Vec<(String, Vec<u8>)> {
+        self.payloads
+            .iter()
+            .map(|payload| (self.height.to_string(), payload.clone()))
+            .collect()
+    }
+}
+
+impl MemoryDa {
+    /// Mine a block carrying `payloads` (possibly none) onto the best chain,
+    /// returning its height.
+    pub fn mine(&self, payloads: Vec<Vec<u8>>) -> u32 {
+        self.chain.lock().unwrap().mine(payloads)
+    }
+
+    /// Disconnect every block above `fork`: the chain continues from there
+    /// with whatever is mined or published next.
+    pub fn reorg(&self, fork: u32) {
+        self.chain
+            .lock()
+            .unwrap()
+            .blocks
+            .truncate(fork as usize + 1);
+    }
+
+    /// The payloads of the block at `height` on the best chain.
+    pub fn payloads(&self, height: u32) -> Option<Vec<Vec<u8>>> {
+        let chain = self.chain.lock().unwrap();
+        Some(chain.blocks.get(height as usize)?.payloads.clone())
+    }
+}
+
+/// Pull-based scanner over a [`MemoryDa`]'s chain.
 #[derive(Debug)]
 pub struct MemoryScanner {
-    blocks: Arc<Mutex<Vec<Vec<u8>>>>,
+    chain: Arc<Mutex<Chain>>,
     next: u32,
 }
 
@@ -50,14 +129,10 @@ impl NullifierScanner for MemoryScanner {
     async fn next_block(&mut self) -> Result<MemoryBlock, Infallible> {
         loop {
             {
-                let blocks = self.blocks.lock().unwrap();
-                if let Some(payload) = blocks.get(self.next as usize) {
-                    let block = MemoryBlock {
-                        height: self.next,
-                        payloads: vec![payload.clone()],
-                    };
+                let chain = self.chain.lock().unwrap();
+                if let Some(block) = chain.blocks.get(self.next as usize) {
                     self.next += 1;
-                    return Ok(block);
+                    return Ok(block.clone());
                 }
             }
             // Guard dropped above so publishers can append while we wait.
@@ -72,14 +147,23 @@ impl NullifierDa for MemoryDa {
     type Scanner = MemoryScanner;
 
     async fn publish(&self, data: &[u8]) -> Result<MemoryHandle, Infallible> {
-        let mut blocks = self.blocks.lock().unwrap();
-        blocks.push(data.to_vec());
-        Ok(MemoryHandle(blocks.len() - 1))
+        let height = self.chain.lock().unwrap().mine(vec![data.to_vec()]);
+        Ok(MemoryHandle(height as usize))
+    }
+
+    async fn tip_height(&self) -> Result<Option<u32>, Infallible> {
+        let chain = self.chain.lock().unwrap();
+        Ok(chain.blocks.len().checked_sub(1).map(|tip| tip as u32))
+    }
+
+    async fn block_hash(&self, height: u32) -> Result<Option<[u8; 32]>, Infallible> {
+        let chain = self.chain.lock().unwrap();
+        Ok(chain.blocks.get(height as usize).map(|block| block.hash))
     }
 
     fn scanner(&self, from_height: u32) -> MemoryScanner {
         MemoryScanner {
-            blocks: self.blocks.clone(),
+            chain: self.chain.clone(),
             next: from_height,
         }
     }

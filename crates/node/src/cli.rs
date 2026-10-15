@@ -42,7 +42,7 @@ use glass_core::archive::Archive;
 use crate::config::Config;
 use crate::courier::{self, CourierLimits, CourierStore};
 use crate::da::memory::MemoryDa;
-use crate::da::{NullifierDa, NullifierScanner};
+use crate::da::{NullifierDa, NullifierScanner, ScannedBlock};
 use crate::publications::{PublicationIndex, PublishedBlock};
 use crate::publisher::MAX_BUNDLE_SIGILS;
 use crate::publisher::server as publisher_server;
@@ -51,7 +51,7 @@ use crate::validator::{self as validator_server, ValidatorLedger};
 use crate::vrpc as vrpc_server;
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::ledger::{
-    Archival, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, SigilStore, share,
+    Archival, Cursor, Ledger, LedgerConfig, Pruned, SCAN_TRAIL_LEN, SharedLedger, SigilStore, share,
 };
 use glass_core::resource::id::PublicKey;
 use glass_core::validator::ValidatorKey;
@@ -348,6 +348,27 @@ impl<D: NullifierDa> Clone for Committer<D> {
     }
 }
 
+/// The scan trail of a ledger of either shape.
+trait ScanTrail {
+    fn trail(&self) -> Vec<Cursor>;
+    fn rewind_trail(&mut self, height: u32) -> std::io::Result<()>;
+    fn start_trail(&mut self, start: Cursor) -> std::io::Result<()>;
+}
+
+impl<I: SigilStore> ScanTrail for Ledger<I> {
+    fn trail(&self) -> Vec<Cursor> {
+        Ledger::trail(self).iter().copied().collect()
+    }
+
+    fn rewind_trail(&mut self, height: u32) -> std::io::Result<()> {
+        Ledger::rewind_trail(self, height)
+    }
+
+    fn start_trail(&mut self, start: Cursor) -> std::io::Result<()> {
+        Ledger::start_trail(self, start)
+    }
+}
+
 impl<D: NullifierDa> Committer<D> {
     async fn cursor(&self) -> Option<Cursor> {
         match self {
@@ -356,6 +377,17 @@ impl<D: NullifierDa> Committer<D> {
             Self::VrpcPruned(v) => v.lock().await.cursor(),
             Self::VrpcFull(v) => v.lock().await.cursor(),
             Self::Archive(a) => a.lock().await.cursor(),
+        }
+    }
+
+    /// Run `f` on the shared ledger's scan trail.
+    async fn with_trail<R>(&self, f: impl FnOnce(&mut dyn ScanTrail) -> R) -> R {
+        match self {
+            Self::PublisherPruned(p) => f(&mut *p.lock().await.validator().lock().unwrap()),
+            Self::PublisherFull(p) => f(&mut *p.lock().await.validator().lock().unwrap()),
+            Self::VrpcPruned(v) => f(&mut *v.lock().await.ledger().lock().unwrap()),
+            Self::VrpcFull(v) => f(&mut *v.lock().await.ledger().lock().unwrap()),
+            Self::Archive(a) => f(a.lock().await.ledger_mut()),
         }
     }
 
@@ -585,14 +617,146 @@ fn open_index(dir: Option<&std::path::Path>) -> anyhow::Result<PublicationIndex>
     })
 }
 
-/// The DA height to resume scanning from: one past the committer's cursor
-/// (all services share its ledger), or `default_resume`.
-async fn resume_height<D: NullifierDa>(services: &Services<D>, default_resume: u32) -> u32 {
+/// How long the scan loop waits for a new block before re-checking that the
+/// block it scanned last is still on the best chain — which notices a
+/// reorganisation onto a chain no longer than the old one.
+const REORG_CHECK_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(10)
+};
+
+/// On a ledger that has scanned nothing yet, record the DA tip as where
+/// scanning starts, before any service answers: a restart then resumes after
+/// it, never at whatever the tip is by then, so a bundle that landed in
+/// between is still scanned.
+async fn start_scan<D: NullifierDa>(services: &Services<D>, da: &D) -> anyhow::Result<()> {
+    if services.committer.cursor().await.is_some() {
+        return Ok(());
+    }
+    let tip = da
+        .tip_height()
+        .await
+        .map_err(|e| anyhow::anyhow!("reading the DA tip: {e:?}"))?;
+    let Some(height) = tip else {
+        return Ok(());
+    };
+    let hash = da
+        .block_hash(height)
+        .await
+        .map_err(|e| anyhow::anyhow!("reading the DA tip's hash: {e:?}"))?
+        .context("the DA tip vanished while starting")?;
     services
         .committer
-        .cursor()
+        .with_trail(|trail| {
+            trail.start_trail(Cursor {
+                height,
+                block_hash: hash,
+            })
+        })
         .await
-        .map_or(default_resume, |c| c.height + 1)
+        .context("recording where scanning starts")
+}
+
+/// Scan the DA chain into the node's ledger, block by block, from after the
+/// last block scanned. A block whose parent is not the block scanned before
+/// it — or, while waiting, a last-scanned block no longer on the best chain —
+/// is a reorganisation: the scanner finds the newest trail entry still on the
+/// chain and rescans from there. The ledger itself is never rolled back;
+/// blocks scanned again only re-present bundles it already holds.
+async fn scan<D: NullifierDa>(services: Services<D>, da: D) {
+    let mut scanner = da.scanner(
+        services
+            .committer
+            .cursor()
+            .await
+            .map_or(0, |last| last.height + 1),
+    );
+    loop {
+        let last = services.committer.cursor().await;
+        let block = match tokio::time::timeout(REORG_CHECK_INTERVAL, scanner.next_block()).await {
+            Ok(Ok(block)) => Some(block),
+            Ok(Err(e)) => {
+                eprintln!("scan error (retrying): {e:?}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            Err(_) => None,
+        };
+        let on_chain = match (&block, last) {
+            (_, None) => true,
+            (Some(block), Some(last)) => block.prev_hash() == last.block_hash,
+            (None, Some(last)) => match da.block_hash(last.height).await {
+                Ok(hash) => hash == Some(last.block_hash),
+                Err(e) => {
+                    eprintln!("scan error (retrying): {e:?}");
+                    continue;
+                }
+            },
+        };
+        if !on_chain {
+            let fork = match fork_point(&services, &da).await {
+                Ok(Some(fork)) => fork,
+                Ok(None) => {
+                    eprintln!(
+                        "fatal: none of the last {SCAN_TRAIL_LEN} scanned blocks is on the DA \
+                         chain any more — a reorganisation deeper than the scan trail, or a \
+                         different chain (e.g. a restarted in-memory DA behind a persisted data \
+                         directory)"
+                    );
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("scan error (retrying): {e:?}");
+                    continue;
+                }
+            };
+            if let Err(e) = services
+                .committer
+                .with_trail(|trail| trail.rewind_trail(fork))
+                .await
+            {
+                die(e);
+            }
+            println!("DA reorganisation: rescanning from height {}", fork + 1);
+            scanner = da.scanner(fork + 1);
+            continue;
+        }
+        let Some(block) = block else {
+            continue;
+        };
+        let publications = block.publications();
+        let payloads: Vec<Vec<u8>> = publications.iter().map(|(_, data)| data.clone()).collect();
+        let outcome = commit_all(&services, block.height(), block.hash(), &payloads).await;
+        if outcome.accepted > 0 {
+            let indexed = PublishedBlock::new(
+                block.height(),
+                block.hash(),
+                outcome.root,
+                publications
+                    .iter()
+                    .map(|(handle, data)| (handle.clone(), data.as_slice())),
+            );
+            if let Err(e) = services.index.record(indexed) {
+                die(e);
+            }
+        }
+    }
+}
+
+/// The newest block of the scan trail still on the DA chain; `None` if none
+/// is.
+async fn fork_point<D: NullifierDa>(
+    services: &Services<D>,
+    da: &D,
+) -> Result<Option<u32>, D::Error> {
+    let trail = services.committer.with_trail(|trail| trail.trail()).await;
+    for scanned in trail.iter().rev() {
+        if da.block_hash(scanned.height).await? == Some(scanned.block_hash) {
+            return Ok(Some(scanned.height));
+        }
+    }
+    Ok(None)
 }
 
 /// Commit a scanned block ONCE into the shared ledger (via the committer —
@@ -777,7 +941,7 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
     // vRPC/archive scan — the full verified loop works offline in-process.
     let da = MemoryDa::default();
     let services = build_services(&settings, da.clone())?;
-    let resume = resume_height(&services, 0).await;
+    start_scan(&services, &da).await?;
 
     if let (Some(handle), Some(cfg)) = (&services.publisher, &settings.publisher) {
         match handle {
@@ -785,26 +949,7 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
             PubHandle::Full(p) => spawn_flush_loop(p.clone(), da.clone(), cfg.interval),
         }
     }
-
-    {
-        let scan_da = da.clone();
-        let services = services.clone();
-        tokio::spawn(async move {
-            let mut scanner = scan_da.scanner(resume);
-            loop {
-                let block = match scanner.next_block().await {
-                    Ok(block) => block,
-                    Err(e) => {
-                        eprintln!("scan error (retrying): {e:?}");
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        continue;
-                    }
-                };
-                // The in-memory DA has no real block hash.
-                commit_all(&services, block.height, [0u8; 32], &block.payloads).await;
-            }
-        });
-    }
+    tokio::spawn(scan(services.clone(), da));
 
     let mut set = JoinSet::new();
     spawn_servers(&mut set, &services, &settings)?;
@@ -814,7 +959,6 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
 async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
     use crate::da::annex::AnnexDa;
     use crate::da::network::BitcoinNetwork;
-    use bitcoin::hashes::Hash;
 
     let secret = settings
         .secret
@@ -828,9 +972,8 @@ async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
         &settings.marker,
     )?));
 
-    let start_tip = da.backend().tip_height().await?;
     let services = build_services(&settings, da)?;
-    let resume = resume_height(&services, start_tip + 1).await;
+    start_scan(&services, &da).await?;
 
     if services.publisher.is_some() {
         println!("publisher address: {}", da.address());
@@ -841,43 +984,149 @@ async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
             PubHandle::Full(p) => spawn_flush_loop(p.clone(), da, cfg.interval),
         }
     }
-
-    {
-        let services = services.clone();
-        tokio::spawn(async move {
-            let mut scanner = da.scanner(resume);
-            loop {
-                let block = match scanner.next_block().await {
-                    Ok(block) => block,
-                    Err(e) => {
-                        eprintln!("scan error (retrying): {e:?}");
-                        tokio::time::sleep(Duration::from_secs(5)).await;
-                        continue;
-                    }
-                };
-                let payloads: Vec<Vec<u8>> =
-                    block.publications.iter().map(|p| p.data.clone()).collect();
-                let block_hash = block.hash.to_byte_array();
-                let outcome = commit_all(&services, block.height, block_hash, &payloads).await;
-                if outcome.accepted > 0 {
-                    let indexed = PublishedBlock::new(
-                        block.height,
-                        block_hash,
-                        outcome.root,
-                        block
-                            .publications
-                            .iter()
-                            .map(|p| (p.handle.0.to_string(), p.data.as_slice())),
-                    );
-                    if let Err(e) = services.index.record(indexed) {
-                        die(e);
-                    }
-                }
-            }
-        });
-    }
+    tokio::spawn(scan(services.clone(), da));
 
     let mut set = JoinSet::new();
     spawn_servers(&mut set, &services, &settings)?;
     join_servers(set).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glass_core::ledger::StateRoot;
+    use glass_core::testing::{bundle, sigil, sigil_anchored, test_publisher};
+
+    /// A vRPC-only node over an in-memory DA, scanning in the background.
+    async fn scanning_node(da: &MemoryDa) -> Services<MemoryDa> {
+        let settings = Settings {
+            da: "memory".into(),
+            window: 200,
+            publisher_key: test_publisher().public(),
+            secret: None,
+            marker: String::new(),
+            publisher: None,
+            vrpc: Some(VrpcSettings {
+                addr: String::new(),
+                retention: 400,
+                data_dir: None,
+            }),
+            archive: None,
+            courier: None,
+            validator: None,
+        };
+        let services = build_services(&settings, da.clone()).unwrap();
+        start_scan(&services, da).await.unwrap();
+        tokio::spawn(scan(services.clone(), da.clone()));
+        services
+    }
+
+    fn root(services: &Services<MemoryDa>) -> StateRoot {
+        let Some(WindowHandle::Pruned(vrpc)) = &services.vrpc else {
+            unreachable!("a pruned vRPC")
+        };
+        vrpc.try_lock().unwrap().ledger().lock().unwrap().root()
+    }
+
+    /// Wait until the node has scanned up to `height` on the current chain.
+    async fn scanned(services: &Services<MemoryDa>, da: &MemoryDa, height: u32) {
+        for _ in 0..200 {
+            if let Some(last) = services.committer.cursor().await
+                && last.height == height
+                && da.block_hash(height).await.unwrap() == Some(last.block_hash)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the node did not scan height {height}");
+    }
+
+    /// A reorganisation that orphans an ingested block leaves the ledger as it
+    /// is: the node rescans from the fork point, the bundle re-landed on the
+    /// new chain appends nothing, and a new bundle lands normally on top.
+    #[tokio::test]
+    async fn a_reorg_rescans_from_the_fork_and_keeps_the_ledger() {
+        let da = MemoryDa::default();
+        let services = scanning_node(&da).await;
+        da.mine(vec![]);
+        let landed = bundle(&[sigil(1)]);
+        da.mine(vec![landed.clone()]);
+        da.mine(vec![]);
+        scanned(&services, &da, 2).await;
+        let after = root(&services);
+        assert_ne!(after, StateRoot::genesis());
+
+        da.reorg(0);
+        da.mine(vec![]);
+        da.mine(vec![landed]);
+        da.mine(vec![]);
+        scanned(&services, &da, 3).await;
+        assert_eq!(
+            root(&services),
+            after,
+            "the re-landed bundle appends nothing"
+        );
+
+        let next = bundle(&[sigil_anchored(2, after)]);
+        da.mine(vec![next]);
+        scanned(&services, &da, 4).await;
+        assert_ne!(root(&services), after);
+    }
+
+    /// A shorter chain replacing the scanned one is noticed while waiting
+    /// for the next block, and scanning resumes after the fork point.
+    #[tokio::test]
+    async fn a_shorter_chain_is_noticed_while_waiting() {
+        let da = MemoryDa::default();
+        let services = scanning_node(&da).await;
+        for _ in 0..4 {
+            da.mine(vec![]);
+        }
+        scanned(&services, &da, 3).await;
+
+        da.reorg(1);
+        for _ in 0..200 {
+            if services.committer.cursor().await.map(|last| last.height) == Some(1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        da.mine(vec![]);
+        scanned(&services, &da, 2).await;
+    }
+
+    /// The trail keeps the last `SCAN_TRAIL_LEN` blocks; a reorganisation
+    /// below all of them has no fork point the node can repair from.
+    #[tokio::test]
+    async fn a_reorg_deeper_than_the_trail_has_no_fork_point() {
+        let da = MemoryDa::default();
+        let services = scanning_node(&da).await;
+        for _ in 0..SCAN_TRAIL_LEN + 5 {
+            da.mine(vec![]);
+        }
+        scanned(&services, &da, SCAN_TRAIL_LEN as u32 + 4).await;
+        assert_eq!(
+            fork_point(&services, &da).await.unwrap(),
+            Some(SCAN_TRAIL_LEN as u32 + 4)
+        );
+
+        da.reorg(2);
+        da.mine(vec![]);
+        assert_eq!(fork_point(&services, &da).await.unwrap(), None);
+    }
+
+    /// A fresh node records the DA tip as where scanning starts, before it
+    /// serves anything, so blocks mined meanwhile are scanned from there.
+    #[tokio::test]
+    async fn a_fresh_node_starts_at_the_tip() {
+        let da = MemoryDa::default();
+        da.mine(vec![]);
+        da.mine(vec![]);
+        let services = scanning_node(&da).await;
+        let start = services.committer.cursor().await.unwrap();
+        assert_eq!(start.height, 1);
+        da.mine(vec![]);
+        scanned(&services, &da, 2).await;
+    }
 }

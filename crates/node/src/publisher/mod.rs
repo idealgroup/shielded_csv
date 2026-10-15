@@ -330,9 +330,9 @@ mod tests {
 
     impl NullifierScanner for MockScanner {
         type Error = Infallible;
-        type Block = ();
+        type Block = crate::da::memory::MemoryBlock;
 
-        async fn next_block(&mut self) -> Result<(), Infallible> {
+        async fn next_block(&mut self) -> Result<Self::Block, Infallible> {
             std::future::pending().await
         }
     }
@@ -346,6 +346,14 @@ mod tests {
             let mut published = self.published.lock().unwrap();
             published.push(data.to_vec());
             Ok(MockHandle(published.len() - 1))
+        }
+
+        async fn tip_height(&self) -> Result<Option<u32>, Infallible> {
+            Ok(None)
+        }
+
+        async fn block_hash(&self, _height: u32) -> Result<Option<[u8; 32]>, Infallible> {
+            Ok(None)
         }
 
         fn scanner(&self, _from_height: u32) -> MockScanner {

@@ -43,9 +43,13 @@ below is an implementation guide, not an exhaustive conformance or security audi
 - **No bridge or fees.** `mint` creates demo value without a deposit. Publishers
   have no accounts or fee-coin completion flow. Publisher attribution is present,
   but payment to that publisher is not implemented.
-- **No fork recovery.** Ingest requires a recent root from the local ledger's
-  history. Reorganisation handling, account rollback/migration, and recovery of
-  received credits across forks remain future work.
+- **DA reorganisations do not roll the ledger back.** The node detects a
+  reorganisation from its scan trail and rescans from the fork point; ledger
+  blocks from orphaned DA blocks stay, and rescanned bundles change nothing.
+  The ledger is therefore the validator's scan history, not a function of the
+  best chain: a separately scanning node can diverge after a reorganisation,
+  and rebuilding the ledger from the DA chain alone is not supported. Account
+  rollback/migration across ledger forks remains future work.
 - **Validator trust remains.** Wallets pin the validator key and authenticate
   roots outside the relations. Only the validator role holds that key: vRPCs
   and archives are keyless and anyone can run one, but every root a wallet

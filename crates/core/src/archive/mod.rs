@@ -97,6 +97,11 @@ impl Archive {
         &self.ledger
     }
 
+    /// The underlying ledger, mutably — for the scan loop's trail.
+    pub fn ledger_mut(&mut self) -> &mut Ledger<Archival> {
+        &mut self.ledger
+    }
+
     /// A complete *range* non-inclusion response: `nullifier`
     /// was absent from the consensus window across every nullifier-bearing
     /// block from the account anchor root `anchor` to the tip. Because the

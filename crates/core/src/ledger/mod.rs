@@ -287,13 +287,19 @@ fn parse_bundle(data: &[u8], publisher: Option<&PublicKey>) -> Option<Bundle> {
     (bundle.verify() && publisher.is_none_or(|key| *key == bundle.publisher)).then_some(bundle)
 }
 
-/// The scan cursor: the last DA block a node ingested, for resume and reorg
-/// detection on restart.
+/// A scanned DA block: its height and hash. The newest is the scan cursor;
+/// the last [`SCAN_TRAIL_LEN`] form the scan trail a reorganisation is
+/// detected and located against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
     pub height: u32,
     pub block_hash: [u8; 32],
 }
+
+/// How many scanned DA blocks the scan trail keeps: the deepest DA
+/// reorganisation a node repairs on its own. The ledger never rolls back, so
+/// a repair only rescans from the fork point.
+pub const SCAN_TRAIL_LEN: usize = 25;
 
 /// Basename of the bincode sidecar holding a node's window + cursor. The MMR
 /// lives in its own files (see [`MmrAccumulator::open`]).
@@ -302,7 +308,7 @@ const SIDECAR_FILE: &str = "state.bin";
 /// The sidecar's on-disk format version. [`Sidecar::load`] refuses any other
 /// value, so a data directory written by an incompatible version fails with a
 /// clear error instead of a decode artifact.
-const SIDECAR_FORMAT: u32 = 6;
+const SIDECAR_FORMAT: u32 = 7;
 
 /// One retained nullifier-bearing block.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -334,7 +340,7 @@ struct Sidecar {
     format: u32,
     window: VecDeque<BlockEntry>,
     last_height: Option<u32>,
-    last_block_hash: Option<[u8; 32]>,
+    trail: VecDeque<Cursor>,
     /// The sigil store's crash-consistency checkpoint (see
     /// [`SigilCheckpoint`]). Living in the sidecar keeps it atomic with the
     /// cursor: a crash between an append and a checkpoint reopens at the old
@@ -357,7 +363,7 @@ impl Default for Sidecar {
             format: SIDECAR_FORMAT,
             window: VecDeque::new(),
             last_height: None,
-            last_block_hash: None,
+            trail: VecDeque::new(),
             sigils: None,
             history_counts: None,
             window_blocks: None,
@@ -436,7 +442,7 @@ pub struct Ledger<I: SigilStore> {
 
     last_height: Option<u32>,
     /// Hash of the block at `last_height`, for reorg detection on resume.
-    last_block_hash: Option<[u8; 32]>,
+    trail: VecDeque<Cursor>,
     /// Data directory for persistence; `None` for an in-memory node.
     dir: Option<PathBuf>,
     /// Materialized historical window SMTs for historical/range proofs (see
@@ -462,7 +468,7 @@ impl<I: SigilStore> Ledger<I> {
             blocks: VecDeque::new(),
             expired_prefix: 0,
             last_height: None,
-            last_block_hash: None,
+            trail: VecDeque::new(),
             dir: None,
             snapshots: std::sync::Mutex::default(),
             snapshot_store: None,
@@ -550,7 +556,7 @@ impl<I: SigilStore> Ledger<I> {
             blocks: sidecar.window,
             expired_prefix,
             last_height: sidecar.last_height,
-            last_block_hash: sidecar.last_block_hash,
+            trail: sidecar.trail,
             snapshot_store: config
                 .persist_snapshots
                 .then(|| SnapshotStore::open(&dir))
@@ -563,16 +569,39 @@ impl<I: SigilStore> Ledger<I> {
         Ok(ledger)
     }
 
-    /// The last ingested block as a resume cursor (height + block hash), or
-    /// `None` if no block has been committed with its hash yet. Only
-    /// [`Ledger::commit_block`] records the hash; a bare [`Ledger::ingest_block`]
+    /// The last scanned block as a resume cursor (height + block hash), or
+    /// `None` if none has been recorded. Only [`Ledger::commit_block`] and
+    /// [`Ledger::start_trail`] record one; a bare [`Ledger::ingest_block`]
     /// (the in-memory test path) leaves no cursor rather than fabricating a
     /// zero hash that reorg detection would take for a real one.
     pub fn cursor(&self) -> Option<Cursor> {
-        Some(Cursor {
-            height: self.last_height?,
-            block_hash: self.last_block_hash?,
-        })
+        self.trail.back().copied()
+    }
+
+    /// The scan trail: the last [`SCAN_TRAIL_LEN`] scanned blocks, oldest
+    /// first.
+    pub fn trail(&self) -> &VecDeque<Cursor> {
+        &self.trail
+    }
+
+    /// Record where scanning starts on a ledger that has scanned nothing yet,
+    /// and checkpoint it, so a restart resumes after `start` rather than at
+    /// whatever the DA tip is by then. A no-op once the trail has an entry.
+    pub fn start_trail(&mut self, start: Cursor) -> io::Result<()> {
+        if !self.trail.is_empty() {
+            return Ok(());
+        }
+        self.trail.push_back(start);
+        self.checkpoint()
+    }
+
+    /// Forget the scanned blocks above `height`, the fork point of a DA
+    /// reorganisation, and checkpoint. Only the trail moves: the ledger keeps
+    /// every block it ingested, and rescanning from `height + 1` re-presents
+    /// bundles it already holds, which changes nothing.
+    pub fn rewind_trail(&mut self, height: u32) -> io::Result<()> {
+        self.trail.retain(|scanned| scanned.height <= height);
+        self.checkpoint()
     }
 
     /// Ingest a block and, for a disk-backed node, record its hash and
@@ -586,7 +615,10 @@ impl<I: SigilStore> Ledger<I> {
     ) -> io::Result<BlockOutcome> {
         let outcome = self.ingest_block(height, payloads);
         self.persist_grid_snapshot()?;
-        self.last_block_hash = Some(block_hash);
+        self.trail.push_back(Cursor { height, block_hash });
+        if self.trail.len() > SCAN_TRAIL_LEN {
+            self.trail.pop_front();
+        }
         self.checkpoint()?;
         Ok(outcome)
     }
@@ -629,7 +661,7 @@ impl<I: SigilStore> Ledger<I> {
             format: SIDECAR_FORMAT,
             window: self.blocks.clone(),
             last_height: self.last_height,
-            last_block_hash: self.last_block_hash,
+            trail: self.trail.clone(),
             sigils: Some(self.sigils.checkpoint()),
             history_counts: Some(self.window.history_counts()),
             window_blocks: Some(self.config.window_blocks),
@@ -1952,6 +1984,54 @@ mod tests {
         let fresh = fresh_sigil(1_001, roots[1]);
         let outcome = node.ingest_block(A + 1, [bundle(&[stale, fresh])]);
         assert_eq!((outcome.accepted, outcome.rejected), (1, 1));
+    }
+
+    /// The scan trail keeps the last `SCAN_TRAIL_LEN` scanned blocks, starts
+    /// only on an empty ledger, survives a reopen, and rewinds to a fork
+    /// point without touching the ledger.
+    #[test]
+    fn the_scan_trail_persists_and_rewinds() {
+        let dir = std::env::temp_dir().join("scsv_scan_trail_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = LedgerConfig::new(4);
+        let start = Cursor {
+            height: 9,
+            block_hash: [9u8; 32],
+        };
+        let root = {
+            let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+            node.start_trail(start).unwrap();
+            node.start_trail(Cursor {
+                height: 50,
+                block_hash: [50u8; 32],
+            })
+            .unwrap();
+            assert_eq!(node.cursor(), Some(start), "starts only once");
+            for height in 10..40u32 {
+                let payloads = if height == 12 {
+                    vec![block(&[1])]
+                } else {
+                    vec![]
+                };
+                node.commit_block(height, [height as u8; 32], payloads)
+                    .unwrap();
+            }
+            assert_eq!(node.trail().len(), SCAN_TRAIL_LEN);
+            assert_eq!(
+                node.trail().front().unwrap().height,
+                40 - SCAN_TRAIL_LEN as u32
+            );
+            node.root()
+        };
+
+        let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        assert_eq!(node.cursor().unwrap().height, 39);
+        node.rewind_trail(30).unwrap();
+        assert_eq!(node.cursor().unwrap().height, 30);
+        assert_eq!(node.root(), root);
+        let reopened = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        assert_eq!(reopened.cursor().unwrap().height, 30);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
