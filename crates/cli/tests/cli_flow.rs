@@ -258,11 +258,11 @@ async fn a_payment_goes_end_to_end_through_the_binary() {
     .await;
     assert!(!ok);
     assert!(err.contains("run `ratchet` first"), "{err}");
-    // Publishing again resends the same sigil, which the publisher already
-    // holds.
+    // Publishing again resends the same sigil, which the publisher accepts
+    // again, unchanged.
     let (ok, out, err) = glass(&dir, &alice_key, &flags, &["publish"]).await;
     assert!(ok, "{err}");
-    assert!(out.contains("publisher already holds"), "{out}");
+    assert!(out.contains("resubmitted the pending sigil"), "{out}");
     assert_eq!(load(&alice_key).pending_sigil().copied(), Some(signed));
     // Not on the ledger yet either: the ratchet says how long it can still
     // land.

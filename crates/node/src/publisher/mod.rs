@@ -1,38 +1,48 @@
 //! The publisher node: accepts sigils from clients, bundles them, and
 //! writes the bundles to the DA layer.
 //!
-//! In the first (permissioned) iteration of the protocol the publisher and
-//! validator are the same party, so the publisher owns a pruned
-//! [`Ledger<Pruned>`] view of the ledger (no sigil records — the consensus
-//! window is all its checks need): submissions are pre-checked against the
-//! current uniqueness window and the operator drives a single DA scan loop
-//! for both roles via [`Publisher::ingest_block`].
+//! In the permissioned iteration there is exactly one publisher, and it is
+//! also the validator: it owns a view of the ledger (shared with co-located
+//! services), pre-checks submissions against it, and drives the node's single
+//! DA scan loop via [`Publisher::commit_block`].
 //!
-//! The flow is queue → bundle → publish:
+//! Every sigil it accepts is certain to be ingested, because it controls every
+//! condition ingest applies:
 //!
-//! - [`Publisher::submit`] verifies the sigil signature, rejects
-//!   nullifiers already spent within the window or already queued, and
-//!   enqueues the rest.
-//! - [`Publisher::flush`] serialises the queue into bundles of at most
-//!   [`PublisherConfig::max_bundle_size`] wire-encoded sigils — the
-//!   format [`Ledger`] ingestion parses — and publishes each bundle via
-//!   the [`NullifierDa`] backend. Published sigils are drained from the
-//!   queue per bundle, so a mid-flush error keeps the unpublished remainder
-//!   queued.
-//! - [`Publisher::ingest_block`] feeds a scanned DA block to the internal
-//!   validator and prunes queued sigils whose nullifier has meanwhile
-//!   been spent on-chain (e.g. by our own previous flush landing).
+//! - **Only its bundles count** (the ledger pins its key), so no one else can
+//!   spend an accepted sigil's nullifier first or advance the ledger.
+//! - **It accepts one sigil per key** while that sigil is queued or in flight.
+//! - **It controls the ledger clock.** One bundle is in flight at a time, and
+//!   each adds at most one ledger block, so [`Publisher::submit`] can tell how
+//!   many blocks will land before a sigil's own and refuses one whose anchor
+//!   would no longer be admissible by then ([`SubmitError::Backlogged`]).
+//! - **It never forgets an accepted sigil.** The queue and a log of every
+//!   bundle it published are written to its data directory before it answers
+//!   or broadcasts ([`Publisher::persist`]).
+//! - **It republishes what the DA layer lost.** A bundle in flight, or after a
+//!   DA reorganisation one that had landed above the fork point, whose
+//!   transactions the DA backend no longer knows is published again, byte for
+//!   byte. The ledger never rolls back, and a bundle ingested a second time
+//!   changes nothing.
 //!
-//! Preconfirmations and fee-proof aggregation are future work.
+//! The flow is queue → bundle → publish: [`Publisher::submit`] queues;
+//! [`Publisher::next_bundle`] signs the next bundle once the previous one has
+//! been ingested; [`Publisher::flush`] (or the node's flush loop) republishes
+//! whatever is missing and publishes the next bundle; ingesting a block that
+//! carries the bundle in flight releases the next one.
 
-use std::io;
-use std::path::PathBuf;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 use crate::da::NullifierDa;
-use glass_core::claim::sigil::{Bundle, PublisherKey, Sigil, encode_bundle};
+use glass_core::claim::sigil::{PublisherKey, Sigil, decode_bundle, encode_bundle};
+use glass_core::hash::{Digest, hash_bytes};
 use glass_core::ledger::{
     BlockOutcome, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, SigilStore, share,
 };
+use glass_core::parameters::A;
 use glass_core::resource::id::PublicKey;
 
 pub mod server;
@@ -43,9 +53,16 @@ pub mod server;
 /// 161 bytes each.
 pub const MAX_BUNDLE_SIGILS: usize = 2000;
 
+/// Basename of the queue file in the publisher's data directory.
+const QUEUE_FILE: &str = "queue.bin";
+
+/// Basename of the publication log in the publisher's data directory.
+const LOG_FILE: &str = "bundles.jsonl";
+
 #[derive(Debug, Clone, Copy)]
 pub struct PublisherConfig {
-    /// Maximum number of sigils per DA publication.
+    /// Sigils per bundle: every bundle takes exactly
+    /// `min(queue length, max_bundle_size)` from the front of the queue.
     pub max_bundle_size: usize,
     /// Uniqueness window `B` of the internal validator view.
     pub window_blocks: u32,
@@ -63,10 +80,40 @@ pub enum SubmitError {
     /// The sigil's anchor is an older root than the last `A` of this
     /// publisher's ledger, so no block will accept it.
     StaleAnchor,
-    /// The nullifier was already spent within the uniqueness window.
+    /// The nullifier is already spent for the next block.
     Spent,
-    /// The nullifier is already waiting in the queue.
-    AlreadyQueued,
+    /// A different sigil under the same nullifier is queued or in flight.
+    Conflict,
+    /// So many bundles are ahead of this sigil's that its anchor would no
+    /// longer be admissible when its bundle is ingested. Resend later.
+    Backlogged,
+}
+
+/// A bundle this publisher published, as its log records it.
+struct Published<H> {
+    bid: Digest,
+    bytes: Vec<u8>,
+    /// Every transaction that carried it.
+    handles: Vec<H>,
+    /// The DA heights the validator scanned a copy of it at.
+    landed: Vec<u32>,
+    /// Whether a block carrying it has been ingested; only the newest bundle
+    /// can still be waiting.
+    ingested: bool,
+}
+
+/// One line of the publication log, the only durable record of bundles.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum Event<H> {
+    /// A bundle was signed: the bundle in flight until `Ingested`.
+    Published { bytes: String },
+    /// A transaction carrying it was sent.
+    Broadcast { bid: String, handle: H },
+    /// The validator scanned a copy of it at this DA height.
+    Landed { bid: String, height: u32 },
+    /// A block carrying it was ingested.
+    Ingested { bid: String },
 }
 
 /// A publisher backed by the DA layer `D`, over any ledger shape (its
@@ -79,8 +126,15 @@ pub struct Publisher<D: NullifierDa, S: SigilStore = Pruned> {
     da: D,
     /// The identity this publisher signs its bundles with.
     key: PublisherKey,
-    /// Sigils accepted but not yet published, in submission order.
+    /// Sigils accepted but not yet in a bundle, in acceptance order.
     queue: Vec<Sigil>,
+    /// Every bundle published, oldest first.
+    published: Vec<Published<D::Handle>>,
+    /// Where the queue and the log are kept; `None` keeps them in memory.
+    dir: Option<PathBuf>,
+    /// The fork point of a DA reorganisation not yet checked for missing
+    /// bundles.
+    reorg: Option<u32>,
     /// The publisher's view of the ledger (publisher = validator in the
     /// permissioned iteration) — possibly shared with co-located services.
     validator: SharedLedger<S>,
@@ -96,20 +150,23 @@ impl<D: NullifierDa> Publisher<D, Pruned> {
         )
     }
 
-    /// A publisher whose validator persists to (and reloads from) `dir`, so it
-    /// resumes with its accumulators, window, and scan cursor after a restart.
+    /// A publisher whose validator, queue and publication log persist to (and
+    /// reload from) `dir`, so it resumes with its accumulators, window, scan
+    /// cursor, accepted sigils and bundles after a restart.
     pub fn open(
         da: D,
         config: PublisherConfig,
         key: PublisherKey,
         dir: PathBuf,
     ) -> io::Result<Self> {
-        Ok(Self::with_ledger(
+        let mut publisher = Self::with_ledger(
             da,
             config,
             key,
-            share(Ledger::open(Self::validator_config(config), dir)?),
-        ))
+            share(Ledger::open(Self::validator_config(config), dir.clone())?),
+        );
+        publisher.persist(&dir)?;
+        Ok(publisher)
     }
 
     fn validator_config(config: PublisherConfig) -> LedgerConfig {
@@ -136,8 +193,114 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             da,
             key,
             queue: Vec::new(),
+            published: Vec::new(),
+            dir: None,
+            reorg: None,
             validator,
         }
+    }
+
+    /// Keep the queue and the publication log in `dir` from now on, first
+    /// loading what an earlier run left there.
+    pub fn persist(&mut self, dir: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        match std::fs::read(dir.join(QUEUE_FILE)) {
+            Ok(bytes) => {
+                self.queue = glass_core::wire::decode_exact(&bytes).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "undecodable publisher queue")
+                })?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        match std::fs::File::open(dir.join(LOG_FILE)) {
+            Ok(file) => {
+                for line in io::BufReader::new(file).lines() {
+                    let event = serde_json::from_str(&line?)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    self.apply(event);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        // A crash between logging a bundle and rewriting the queue leaves its
+        // sigils in both.
+        if let Some(in_flight) = self.in_flight_sigils() {
+            self.queue.retain(|sigil| !in_flight.contains(sigil));
+        }
+        self.dir = Some(dir.to_path_buf());
+        Ok(())
+    }
+
+    /// Apply a log event to the in-memory record.
+    fn apply(&mut self, event: Event<D::Handle>) {
+        fn find<'a, H>(
+            published: &'a mut [Published<H>],
+            bid: &str,
+        ) -> Option<&'a mut Published<H>> {
+            let bid = hex::decode(bid).ok()?;
+            published.iter_mut().rev().find(|p| p.bid[..] == bid[..])
+        }
+        match event {
+            Event::Published { bytes } => {
+                let bytes = hex::decode(bytes).expect("the log holds hex bundles");
+                self.published.push(Published {
+                    bid: hash_bytes(&bytes),
+                    bytes,
+                    handles: Vec::new(),
+                    landed: Vec::new(),
+                    ingested: false,
+                });
+            }
+            Event::Broadcast { bid, handle } => {
+                if let Some(p) = find(&mut self.published, &bid) {
+                    p.handles.push(handle);
+                }
+            }
+            Event::Landed { bid, height } => {
+                if let Some(p) = find(&mut self.published, &bid) {
+                    p.landed.push(height);
+                }
+            }
+            Event::Ingested { bid } => {
+                if let Some(p) = find(&mut self.published, &bid) {
+                    p.ingested = true;
+                }
+            }
+        }
+    }
+
+    /// Record `event`: append it to the log and sync, then apply it. A
+    /// publisher that cannot record what it publishes cannot keep its
+    /// promises, so a write failure is fatal.
+    fn record(&mut self, event: Event<D::Handle>) {
+        if let Some(dir) = &self.dir {
+            let mut line = serde_json::to_string(&event).expect("log events serialise");
+            line.push('\n');
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(LOG_FILE))
+                .expect("opening the publication log");
+            file.write_all(line.as_bytes())
+                .and_then(|()| file.sync_all())
+                .expect("writing the publication log");
+        }
+        self.apply(event);
+    }
+
+    /// Replace the queue file (write, sync, rename).
+    fn save_queue(&self) {
+        let Some(dir) = &self.dir else {
+            return;
+        };
+        let tmp = dir.join(format!("{QUEUE_FILE}.tmp"));
+        let mut file = std::fs::File::create(&tmp).expect("creating the queue file");
+        file.write_all(&glass_core::wire::encode(&self.queue))
+            .and_then(|()| file.sync_all())
+            .and_then(|()| std::fs::rename(&tmp, dir.join(QUEUE_FILE)))
+            .expect("writing the queue file");
     }
 
     /// This publisher's identity — what its bundles are signed by and what
@@ -161,29 +324,57 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         &self.validator
     }
 
-    /// Number of sigils waiting to be published.
+    /// Number of sigils waiting for a bundle.
     pub fn pending(&self) -> usize {
         self.queue.len()
     }
 
-    /// Accept a client's sigil into the publication queue.
+    /// The bundle published and not yet ingested, if any.
+    fn in_flight(&self) -> Option<&Published<D::Handle>> {
+        self.published.last().filter(|p| !p.ingested)
+    }
+
+    fn in_flight_sigils(&self) -> Option<Vec<Sigil>> {
+        let in_flight = self.in_flight()?;
+        Some(
+            decode_bundle(&in_flight.bytes)
+                .expect("the log holds this publisher's bundles")
+                .sigils,
+        )
+    }
+
+    /// Accept a client's sigil into the publication queue, durably, so that
+    /// it is certain to be ingested; see the module documentation for why.
     ///
-    /// Uniqueness is enforced from the publisher's own consensus view (the
-    /// [`nullifier_is_spent`](glass_core::ledger::Ledger::nullifier_is_spent) check below, the rule the next block applies), not
+    /// Uniqueness is enforced from the publisher's own consensus view, not
     /// from a client-supplied proof: in the real protocol the nullifier's
     /// uniqueness is proven inside the client PCD, so nothing about it is
-    /// transported alongside the sigil.
+    /// transported alongside the sigil. The same sigil submitted again is
+    /// accepted again, unchanged.
     pub fn submit(&mut self, sigil: Sigil) -> Result<(), SubmitError> {
         if !sigil.verify(&sigil.sig) {
             return Err(SubmitError::InvalidSignature);
         }
         let nullifier = sigil.nullifier();
+        let in_flight = self.in_flight_sigils().unwrap_or_default();
+        if let Some(held) = self
+            .queue
+            .iter()
+            .chain(&in_flight)
+            .find(|held| held.nullifier() == nullifier)
+        {
+            return if *held == sigil {
+                Ok(())
+            } else {
+                Err(SubmitError::Conflict)
+            };
+        }
         let validator = self.validator.lock().unwrap();
         // A root this ledger has never had cannot be judged: the block that
         // produced it may simply not have been scanned here yet.
-        if validator.history_leaf_count_of(&sigil.anchor).is_none() {
+        let Some(anchor) = validator.history_leaf_count_of(&sigil.anchor) else {
             return Err(SubmitError::UnknownAnchor);
-        }
+        };
         // Refused up front rather than at ingest: a stale-anchored sigil
         // would occupy a DA slot only to be dropped by every node, and its
         // wallet would wait on a publication that never comes.
@@ -193,74 +384,99 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         if validator.nullifier_is_spent(&nullifier) {
             return Err(SubmitError::Spent);
         }
-        drop(validator);
-        if self.queue.iter().any(|t| t.nullifier() == nullifier) {
-            return Err(SubmitError::AlreadyQueued);
+        // The bundles ingested before this sigil's: the one in flight, then
+        // one per full `max_bundle_size` of the queue ahead of it. Each adds
+        // at most one ledger block, and nothing else adds any, so the anchor
+        // must stay among the last `A` roots that many blocks on.
+        let ahead = u64::from(self.in_flight().is_some())
+            + (self.queue.len() / self.config.max_bundle_size) as u64;
+        let age = validator.history_leaf_count() - anchor;
+        if ahead + age > u64::from(A) - 1 {
+            return Err(SubmitError::Backlogged);
         }
+        drop(validator);
         self.queue.push(sigil);
+        self.save_queue();
         Ok(())
     }
 
-    /// Publish the queued sigils as bundles, returning one DA handle per
-    /// bundle.
+    /// Republish whatever the DA layer lost, then publish the next bundle if
+    /// none is in flight, returning one DA handle per transaction sent.
     ///
-    /// Bundles are drained from the queue as they are published, so on error
-    /// the queue still holds exactly the unpublished sigils.
+    /// Holds `&mut self` across the DA calls; the node's flush loop drives
+    /// [`Self::watched`], [`known`], [`Self::broadcast`] and
+    /// [`Self::next_bundle`] itself, releasing the publisher between them.
     pub async fn flush(&mut self) -> Result<Vec<D::Handle>, D::Error> {
-        let mut handles = Vec::new();
-        while let Some(bundle) = self.next_bundle() {
-            let payload = encode_bundle(&bundle);
-            match self.da.publish(&payload).await {
-                Ok(handle) => handles.push(handle),
-                Err(e) => {
-                    // The bundle was drained but never published; put it back
-                    // so the queue still holds exactly the unpublished sigils.
-                    self.requeue(bundle.sigils);
-                    return Err(e);
-                }
+        let mut sent = Vec::new();
+        for (bid, bytes, handles) in self.watched() {
+            if !known(&self.da, &handles).await? {
+                let handle = self.da.publish(&bytes).await?;
+                self.broadcast(bid, handle.clone());
+                sent.push(handle);
             }
         }
-        Ok(handles)
+        self.checked();
+        if let Some((bid, bytes)) = self.next_bundle() {
+            let handle = self.da.publish(&bytes).await?;
+            self.broadcast(bid, handle.clone());
+            sent.push(handle);
+        }
+        Ok(sent)
     }
 
-    /// Drain the next bundle (up to `max_bundle_size` sigils) for publication.
-    /// Returns `None` when the queue is empty.
-    ///
-    /// This lets a caller publish to the (slow, awaiting) DA layer *without*
-    /// holding a lock on the whole publisher: drain a bundle under the lock,
-    /// release it, publish, and on failure return the bundle via
-    /// [`Publisher::requeue`].
-    pub fn next_bundle(&mut self) -> Option<Bundle> {
-        // A sigil whose anchor went stale while it waited would be dropped
-        // by every node at ingest; publishing it would only spend a DA slot.
-        let ledger = self.validator.lock().unwrap();
-        self.queue
-            .retain(|sigil| ledger.anchor_is_fresh(&sigil.anchor));
-        drop(ledger);
-        if self.queue.is_empty() {
+    /// The bundles to look for on the DA layer, oldest first, as (bid,
+    /// bytes, handles): the bundle in flight, and after a DA reorganisation
+    /// every bundle that had landed above its fork point. Any of them the
+    /// backend no longer knows is published again.
+    pub fn watched(&self) -> Vec<(Digest, Vec<u8>, Vec<D::Handle>)> {
+        self.published
+            .iter()
+            .filter(|p| {
+                !p.ingested
+                    || self
+                        .reorg
+                        .is_some_and(|fork| p.landed.iter().any(|height| *height > fork))
+            })
+            .map(|p| (p.bid, p.bytes.clone(), p.handles.clone()))
+            .collect()
+    }
+
+    /// The bundles a reorganisation put at risk have been checked.
+    pub fn checked(&mut self) {
+        self.reorg = None;
+    }
+
+    /// A DA reorganisation forked the chain at `fork`: check the bundles
+    /// that had landed above it on the next flush.
+    pub fn reorganised(&mut self, fork: u32) {
+        self.reorg = Some(self.reorg.map_or(fork, |earlier| earlier.min(fork)));
+    }
+
+    /// Record that a transaction carrying bundle `bid` was sent.
+    pub fn broadcast(&mut self, bid: Digest, handle: D::Handle) {
+        self.record(Event::Broadcast {
+            bid: hex::encode(bid),
+            handle,
+        });
+    }
+
+    /// Sign the next bundle — exactly `min(queue length, max_bundle_size)`
+    /// sigils from the front of the queue — and log it before it is
+    /// published, returning its bid and bytes. `None` while the previous
+    /// bundle is not yet ingested, or when the queue is empty.
+    pub fn next_bundle(&mut self) -> Option<(Digest, Vec<u8>)> {
+        if self.in_flight().is_some() || self.queue.is_empty() {
             return None;
         }
         let take = self.queue.len().min(self.config.max_bundle_size);
-        Some(self.key.sign(self.queue.drain(..take).collect()))
-    }
-
-    /// Return a drained-but-unpublished bundle to the front of the queue. The
-    /// queue holds one sigil per nullifier ([`Self::submit`] refuses a
-    /// second), so a sigil whose nullifier was submitted again while the
-    /// bundle was out is not returned.
-    pub fn requeue(&mut self, sigils: Vec<Sigil>) {
-        let sigils: Vec<Sigil> = sigils
-            .into_iter()
-            .filter(|sigil| {
-                !self
-                    .queue
-                    .iter()
-                    .any(|t| t.nullifier() == sigil.nullifier())
-            })
-            .collect();
-        for (index, sigil) in sigils.into_iter().enumerate() {
-            self.queue.insert(index, sigil);
-        }
+        let bundle = self.key.sign(self.queue[..take].to_vec());
+        let bytes = encode_bundle(&bundle);
+        self.record(Event::Published {
+            bytes: hex::encode(&bytes),
+        });
+        self.queue.drain(..take);
+        self.save_queue();
+        Some((hash_bytes(&bytes), bytes))
     }
 
     /// Feed a scanned DA block to the internal validator and prune queued
@@ -271,6 +487,8 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         height: u32,
         payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> BlockOutcome {
+        let payloads: Vec<_> = payloads.into_iter().collect();
+        self.note_landings(height, &payloads);
         let outcome = self
             .validator
             .lock()
@@ -282,13 +500,17 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
 
     /// Like [`Publisher::ingest_block`], but records the block hash and
     /// checkpoints the validator to disk (a no-op for an in-memory validator).
-    /// Services driving a scan loop should use this.
+    /// Services driving a scan loop should use this. The publication log
+    /// notes the block's copies of this publisher's bundles first: a crash
+    /// before the checkpoint re-ingests the block, which changes nothing.
     pub fn commit_block(
         &mut self,
         height: u32,
         block_hash: [u8; 32],
         payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> io::Result<BlockOutcome> {
+        let payloads: Vec<_> = payloads.into_iter().collect();
+        self.note_landings(height, &payloads);
         let outcome = self
             .validator
             .lock()
@@ -298,78 +520,102 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         Ok(outcome)
     }
 
+    /// Log every payload that is a copy of one of this publisher's bundles
+    /// as landed at `height`, and the bundle in flight as ingested once a
+    /// copy of it is scanned — matched by its bytes, since a republished
+    /// copy travels in another transaction and a re-landed one is accepted
+    /// with nothing new.
+    fn note_landings(&mut self, height: u32, payloads: &[impl AsRef<[u8]>]) {
+        for payload in payloads {
+            let bid = hash_bytes(payload.as_ref());
+            let Some(position) = self.published.iter().rposition(|p| p.bid == bid) else {
+                continue;
+            };
+            self.record(Event::Landed {
+                bid: hex::encode(bid),
+                height,
+            });
+            if !self.published[position].ingested {
+                self.record(Event::Ingested {
+                    bid: hex::encode(bid),
+                });
+            }
+        }
+    }
+
     /// Drop queued sigils whose nullifier the next block would refuse as
-    /// spent (e.g. landed on-chain by our own flush or another publisher).
+    /// spent.
     fn prune_queue(&mut self) {
         let validator = self.validator.lock().unwrap();
+        let before = self.queue.len();
         self.queue
             .retain(|sigil| !validator.nullifier_is_spent(&sigil.nullifier()));
+        drop(validator);
+        if self.queue.len() != before {
+            self.save_queue();
+        }
     }
+}
+
+/// Whether the DA backend still knows any of `handles`.
+pub async fn known<D: NullifierDa>(da: &D, handles: &[D::Handle]) -> Result<bool, D::Error> {
+    for handle in handles {
+        if da.known(handle).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
-    use std::sync::{Arc, Mutex};
-
     use super::*;
-    use crate::da::NullifierScanner;
-    use glass_core::claim::sigil::decode_bundle;
+    use crate::da::memory::MemoryDa;
+    use glass_core::claim::sigil::AccountStateCommitment;
+    use glass_core::ledger::StateRoot;
+    use glass_core::resource::id::IDSeed;
     use glass_core::testing::{bundle, sigil};
 
-    /// In-memory DA backend recording published payloads.
-    #[derive(Clone, Default)]
-    struct MockDa {
-        published: Arc<Mutex<Vec<Vec<u8>>>>,
-    }
-
-    #[derive(Clone, Debug)]
-    struct MockHandle(usize);
-
-    struct MockScanner;
-
-    impl NullifierScanner for MockScanner {
-        type Error = Infallible;
-        type Block = crate::da::memory::MemoryBlock;
-
-        async fn next_block(&mut self) -> Result<Self::Block, Infallible> {
-            std::future::pending().await
+    fn config(max_bundle_size: usize) -> PublisherConfig {
+        PublisherConfig {
+            max_bundle_size,
+            window_blocks: 200,
         }
     }
 
-    impl NullifierDa for MockDa {
-        type Handle = MockHandle;
-        type Error = Infallible;
-        type Scanner = MockScanner;
-
-        async fn publish(&self, data: &[u8]) -> Result<MockHandle, Infallible> {
-            let mut published = self.published.lock().unwrap();
-            published.push(data.to_vec());
-            Ok(MockHandle(published.len() - 1))
-        }
-
-        async fn tip_height(&self) -> Result<Option<u32>, Infallible> {
-            Ok(None)
-        }
-
-        async fn block_hash(&self, _height: u32) -> Result<Option<[u8; 32]>, Infallible> {
-            Ok(None)
-        }
-
-        fn scanner(&self, _from_height: u32) -> MockScanner {
-            MockScanner
-        }
-    }
-
-    fn publisher(max_bundle_size: usize) -> Publisher<MockDa> {
+    fn publisher(max_bundle_size: usize) -> Publisher<MemoryDa> {
         Publisher::new(
-            MockDa::default(),
-            PublisherConfig {
-                max_bundle_size,
-                window_blocks: 2,
-            },
+            MemoryDa::default(),
+            config(max_bundle_size),
             glass_core::testing::test_publisher(),
         )
+    }
+
+    /// The sigil [`sigil`] would make for `i`, but over another commitment:
+    /// a different sigil under the same nullifier.
+    fn other_sigil(i: u128) -> Sigil {
+        let mut bytes = [0u8; 32];
+        bytes[..16].copy_from_slice(&i.to_le_bytes());
+        IDSeed(bytes)
+            .genesis_privkey(&glass_core::hash::ZERO_DIGEST)
+            .sign_account_state(
+                &AccountStateCommitment::dummy(i + 1_000_000),
+                StateRoot::genesis().digest(),
+            )
+    }
+
+    /// Scan the block at `height` back into the publisher, as the node's
+    /// scan loop would.
+    fn scan(publisher: &mut Publisher<MemoryDa>, height: u32) -> BlockOutcome {
+        let payloads = publisher
+            .da
+            .payloads(height)
+            .expect("a block at that height");
+        publisher.ingest_block(height, payloads)
+    }
+
+    fn root(publisher: &Publisher<MemoryDa>) -> StateRoot {
+        publisher.validator().lock().unwrap().root()
     }
 
     /// A root the publisher's ledger has never had is neither fresh nor
@@ -378,8 +624,7 @@ mod tests {
     #[test]
     fn submit_defers_an_anchor_it_has_not_seen() {
         let mut publisher = publisher(8);
-        let unseen =
-            glass_core::testing::sigil_anchored(9, glass_core::ledger::StateRoot([7u8; 32]));
+        let unseen = glass_core::testing::sigil_anchored(9, StateRoot([7u8; 32]));
         assert_eq!(publisher.submit(unseen), Err(SubmitError::UnknownAnchor));
         // A root the ledger has had is judged on freshness instead: the
         // genesis root is fresh on a new ledger.
@@ -387,134 +632,157 @@ mod tests {
     }
 
     /// A sigil whose anchor has aged past `A` roots is refused at submit,
-    /// the same rule ingest would apply to it; one that aged while queued
-    /// is dropped rather than published.
+    /// the same rule ingest would apply to it.
     #[test]
     fn submit_rejects_a_stale_anchor() {
-        use glass_core::parameters::A;
         let mut publisher = publisher(8);
-        // Queued while fresh, at the genesis root.
-        assert_eq!(publisher.submit(sigil(8)), Ok(()));
-        let mut anchor = glass_core::ledger::StateRoot::genesis().digest();
+        let mut anchor = StateRoot::genesis();
         for i in 1..=u128::from(A) {
-            let mut bytes = [0u8; 32];
-            bytes[..16].copy_from_slice(&i.to_le_bytes());
-            let filler = glass_core::resource::id::IDSeed(bytes)
-                .genesis_privkey(&glass_core::hash::ZERO_DIGEST)
-                .sign_account_state(
-                    &glass_core::claim::sigil::AccountStateCommitment::dummy(i),
-                    anchor,
-                );
-            publisher
-                .commit_block(
-                    i as u32,
-                    [i as u8; 32],
-                    [glass_core::testing::bundle(&[filler])],
-                )
-                .unwrap();
-            anchor = publisher.validator().lock().unwrap().root().digest();
+            let filler = glass_core::testing::sigil_anchored(1_000 + i, anchor);
+            publisher.ingest_block(i as u32, [bundle(&[filler])]);
+            anchor = root(&publisher);
         }
-        // Anchored at the genesis root, now `A` roots back.
         assert_eq!(publisher.submit(sigil(7)), Err(SubmitError::StaleAnchor));
-        // The one queued earlier aged the same way, and is not bundled.
-        assert!(publisher.next_bundle().is_none());
-        // Anchored at the tip, accepted.
-        let mut bytes = [0u8; 32];
-        bytes[..16].copy_from_slice(&7u128.to_le_bytes());
-        let fresh = glass_core::resource::id::IDSeed(bytes)
-            .genesis_privkey(&glass_core::hash::ZERO_DIGEST)
-            .sign_account_state(
-                &glass_core::claim::sigil::AccountStateCommitment::dummy(7),
-                anchor,
-            );
+        let fresh = glass_core::testing::sigil_anchored(7, anchor);
         assert_eq!(publisher.submit(fresh), Ok(()));
     }
 
-    #[test]
-    fn submit_rejects_queue_duplicates() {
-        let mut publisher = publisher(8);
-        assert_eq!(publisher.submit(sigil(1)), Ok(()));
-        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::AlreadyQueued));
-        assert_eq!(publisher.pending(), 1);
-    }
-
-    /// A wallet resending its sigil while the bundle carrying it is out to
-    /// the DA layer queues it again; a failed publish must not return a
-    /// second copy.
-    #[test]
-    fn requeue_skips_nullifiers_queued_meanwhile() {
-        let mut publisher = publisher(8);
-        publisher.submit(sigil(1)).unwrap();
-        publisher.submit(sigil(2)).unwrap();
-        let bundle = publisher.next_bundle().unwrap();
-        assert_eq!(publisher.submit(sigil(1)), Ok(()));
-        publisher.requeue(bundle.sigils);
-        assert_eq!(publisher.pending(), 2);
-        let bundle = publisher.next_bundle().unwrap();
-        assert!(decode_bundle(&encode_bundle(&bundle)).is_some());
-    }
-
-    #[test]
-    fn submit_rejects_nullifiers_spent_in_window() {
-        let mut publisher = publisher(8);
-        publisher.ingest_block(1, [bundle(&[sigil(1)])]);
-        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Spent));
-
-        // Empty blocks do not advance the window (it counts
-        // nullifier-bearing blocks): still spent.
-        publisher.ingest_block(2, Vec::<Vec<u8>>::new());
-        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Spent));
-
-        // After two nullifier-bearing blocks (B = 2) it is submittable again.
-        publisher.ingest_block(3, [bundle(&[sigil(2)])]);
-        publisher.ingest_block(4, [bundle(&[sigil(3)])]);
-        assert_eq!(publisher.submit(sigil(1)), Ok(()));
-    }
-
+    /// One sigil per key: the same sigil again is accepted again, unchanged;
+    /// a different sigil under its nullifier is refused while it is queued
+    /// and while it is in flight.
     #[tokio::test]
-    async fn flush_chunks_bundles_and_drains_queue() {
+    async fn submit_holds_one_sigil_per_key() {
+        let mut publisher = publisher(8);
+        assert_eq!(publisher.submit(sigil(1)), Ok(()));
+        assert_eq!(publisher.submit(sigil(1)), Ok(()));
+        assert_eq!(publisher.pending(), 1);
+        assert_eq!(publisher.submit(other_sigil(1)), Err(SubmitError::Conflict));
+
+        publisher.flush().await.unwrap();
+        assert_eq!(publisher.pending(), 0);
+        assert_eq!(publisher.submit(sigil(1)), Ok(()));
+        assert_eq!(publisher.pending(), 0, "already in flight");
+        assert_eq!(publisher.submit(other_sigil(1)), Err(SubmitError::Conflict));
+
+        scan(&mut publisher, 0);
+        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Spent));
+    }
+
+    /// A sigil is refused before it is accepted when so many bundles would
+    /// land ahead of its own that its anchor would no longer be admissible.
+    #[tokio::test]
+    async fn submit_refuses_what_could_not_land_in_time() {
+        let mut publisher = publisher(1);
+        // The anchor is the genesis root, age 0: at most `A − 1` bundles may
+        // land before this sigil's own, so with one sigil per bundle the
+        // queue holds `A` of them.
+        for i in 0..u128::from(A) {
+            assert_eq!(publisher.submit(sigil(i)), Ok(()));
+        }
+        assert_eq!(publisher.submit(sigil(500)), Err(SubmitError::Backlogged));
+
+        // One bundle out of the queue and in flight still counts as ahead.
+        publisher.flush().await.unwrap();
+        assert_eq!(publisher.submit(sigil(500)), Err(SubmitError::Backlogged));
+        // Once it lands the ledger is one block on and the anchor one older:
+        // the bound is the same.
+        scan(&mut publisher, 0);
+        assert_eq!(publisher.submit(sigil(500)), Err(SubmitError::Backlogged));
+    }
+
+    /// One bundle is in flight at a time, of exactly `min(queue,
+    /// max_bundle_size)` sigils, and the next follows once a block carrying
+    /// it has been ingested.
+    #[tokio::test]
+    async fn one_bundle_is_in_flight_at_a_time() {
         let mut publisher = publisher(2);
         for i in 1..=5 {
             publisher.submit(sigil(i)).unwrap();
         }
-        let handles = publisher.flush().await.unwrap();
-        // 2 + 2 + 1 bundles, in publication order.
-        assert_eq!(
-            handles.iter().map(|h| h.0).collect::<Vec<_>>(),
-            vec![0, 1, 2]
-        );
+        assert_eq!(publisher.flush().await.unwrap().len(), 1);
+        assert_eq!(publisher.pending(), 3);
+        assert!(publisher.flush().await.unwrap().is_empty());
+
+        let outcome = scan(&mut publisher, 0);
+        assert_eq!((outcome.accepted, outcome.rejected), (2, 0));
+        publisher.flush().await.unwrap();
+        scan(&mut publisher, 1);
+        publisher.flush().await.unwrap();
+        let outcome = scan(&mut publisher, 2);
+        assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
         assert_eq!(publisher.pending(), 0);
-
-        let published = publisher.da.published.lock().unwrap().clone();
-        assert_eq!(
-            published
-                .iter()
-                .map(|payload| decode_bundle(payload).unwrap().sigils.len())
-                .collect::<Vec<_>>(),
-            vec![2, 2, 1]
-        );
-
-        // Flushing an empty queue publishes nothing.
         assert!(publisher.flush().await.unwrap().is_empty());
     }
 
+    /// A bundle in flight that the DA layer loses is published again, byte
+    /// for byte.
     #[tokio::test]
-    async fn published_bundles_round_trip_through_the_validator() {
-        let mut publisher = publisher(2);
-        for i in 1..=5 {
-            publisher.submit(sigil(i)).unwrap();
+    async fn a_lost_bundle_in_flight_is_published_again() {
+        let mut publisher = publisher(8);
+        publisher.da.mine(vec![]);
+        publisher.submit(sigil(1)).unwrap();
+        let sent = publisher.flush().await.unwrap();
+        let bytes = publisher.da.payloads(sent[0].height).unwrap();
+
+        publisher.da.reorg(0);
+        let again = publisher.flush().await.unwrap();
+        assert_eq!(again.len(), 1);
+        assert_eq!(publisher.da.payloads(again[0].height).unwrap(), bytes);
+        let outcome = scan(&mut publisher, again[0].height);
+        assert_eq!(outcome.accepted, 1);
+    }
+
+    /// After a reorganisation, a bundle that had landed above the fork point
+    /// and is gone from the chain is published again; ingesting it a second
+    /// time changes nothing.
+    #[tokio::test]
+    async fn a_reorg_republishes_what_it_disconnected() {
+        let mut publisher = publisher(8);
+        publisher.da.mine(vec![]);
+        publisher.submit(sigil(1)).unwrap();
+        let sent = publisher.flush().await.unwrap();
+        let bytes = publisher.da.payloads(sent[0].height).unwrap();
+        scan(&mut publisher, sent[0].height);
+        let after = root(&publisher);
+        assert!(publisher.flush().await.unwrap().is_empty());
+
+        publisher.da.reorg(0);
+        publisher.da.mine(vec![]);
+        publisher.reorganised(0);
+        let again = publisher.flush().await.unwrap();
+        assert_eq!(again.len(), 1);
+        assert_eq!(publisher.da.payloads(again[0].height).unwrap(), bytes);
+        let outcome = scan(&mut publisher, again[0].height);
+        assert_eq!(outcome.accepted, 0);
+        assert_eq!(root(&publisher), after);
+        assert!(publisher.flush().await.unwrap().is_empty());
+    }
+
+    /// The queue and the publication log outlive the process: a reopened
+    /// publisher still holds its queued sigils and knows its bundle in flight.
+    #[tokio::test]
+    async fn the_queue_and_log_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!("glass-publisher-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let da = MemoryDa::default();
+        let key = glass_core::testing::test_publisher;
+        {
+            let mut publisher = Publisher::open(da.clone(), config(2), key(), dir.clone()).unwrap();
+            for i in 1..=3 {
+                publisher.submit(sigil(i)).unwrap();
+            }
+            publisher.flush().await.unwrap();
         }
-        publisher.flush().await.unwrap();
-
-        // Feed our own publications back, as the DA scanner would.
-        let payloads = publisher.da.published.lock().unwrap().clone();
-        let outcome = publisher.ingest_block(1, payloads);
-        assert_eq!((outcome.accepted, outcome.rejected), (5, 0));
-        // The pruned shape maintains the full accumulator state.
-        assert_ne!(outcome.root.digest(), glass_core::hash::ZERO_DIGEST);
-
-        // All five are now spent in the window.
-        assert_eq!(publisher.submit(sigil(3)), Err(SubmitError::Spent));
+        let mut publisher = Publisher::open(da.clone(), config(2), key(), dir.clone()).unwrap();
+        assert_eq!(publisher.pending(), 1);
+        assert_eq!(publisher.submit(other_sigil(1)), Err(SubmitError::Conflict));
+        assert!(
+            publisher.flush().await.unwrap().is_empty(),
+            "still in flight"
+        );
+        scan(&mut publisher, 0);
+        assert_eq!(publisher.flush().await.unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -522,17 +790,11 @@ mod tests {
         let mut publisher = publisher(8);
         publisher.submit(sigil(1)).unwrap();
         publisher.submit(sigil(2)).unwrap();
-
-        // Another publisher lands sigil 1 on the DA layer first.
         publisher.ingest_block(1, [bundle(&[sigil(1)])]);
-
         assert_eq!(publisher.pending(), 1);
-        assert_eq!(
-            publisher.queue[0].nullifier(),
-            sigil(2).nullifier(),
-            "only the unpublished sigil remains queued"
-        );
+        assert_eq!(publisher.queue[0].nullifier(), sigil(2).nullifier());
     }
+
     /// Ignored network tests against Mutinynet. They share the DA-layer test
     /// wallet (see [`crate::da::annex::test_support`]); fund the address
     /// printed by `print_publisher_address` via
@@ -558,8 +820,7 @@ mod tests {
         }
 
         /// Full publisher round-trip against Mutinynet: submit three
-        /// sigils, flush them as annex bundles (2 + 1 across two
-        /// transactions), then scan the chain and feed our own publications
+        /// sigils, flush them as one annex bundle, then scan the chain and feed our own publications
         /// back through the internal validator until both bundles confirm.
         ///
         /// `#[ignore]` — needs network access and a funded wallet. If it
@@ -595,7 +856,7 @@ mod tests {
                 let mut publisher = Publisher::new(
                     da,
                     PublisherConfig {
-                        max_bundle_size: 2,
+                        max_bundle_size: 3,
                         window_blocks: 8,
                     },
                     glass_core::testing::test_publisher(),
@@ -611,8 +872,8 @@ mod tests {
                     .expect("flush (fund the address above if this is InsufficientFunds)");
                 assert_eq!(
                     handles.len(),
-                    2,
-                    "3 sigils at bundle size 2 → 2 publications"
+                    1,
+                    "3 sigils at bundle size 3 → one publication"
                 );
                 assert_eq!(publisher.pending(), 0);
                 for handle in &handles {

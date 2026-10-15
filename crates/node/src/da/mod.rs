@@ -10,11 +10,14 @@ pub mod network;
 use std::fmt::Debug;
 use std::future::Future;
 
+use serde::{Serialize, de::DeserializeOwned};
+
 /// Publish nullifier data on a backend and read it back.
 pub trait NullifierDa {
     /// A handle to a publication on the underlying backend, used to locate the
     /// data again.
-    type Handle: Clone + Debug;
+    /// Serialisable, so a publisher can keep it across restarts.
+    type Handle: Clone + Debug + Serialize + DeserializeOwned;
     type Error: Debug;
     /// Pull-based block scanner this backend produces; see [`scanner`].
     ///
@@ -26,6 +29,14 @@ pub trait NullifierDa {
         &self,
         data: &[u8],
     ) -> impl Future<Output = Result<Self::Handle, Self::Error>> + Send;
+
+    /// Whether the backend still has the publication behind `handle`:
+    /// confirmed on the best chain or pending. `false` once a reorganisation
+    /// disconnected it and it did not return, or if it was never relayed.
+    fn known(
+        &self,
+        handle: &Self::Handle,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
 
     /// Height of the best chain's tip; `None` while the chain has no block.
     fn tip_height(&self) -> impl Future<Output = Result<Option<u32>, Self::Error>> + Send;
@@ -57,6 +68,13 @@ impl<D: NullifierDa + Sync> NullifierDa for &D {
         data: &[u8],
     ) -> impl Future<Output = Result<Self::Handle, Self::Error>> + Send {
         (**self).publish(data)
+    }
+
+    fn known(
+        &self,
+        handle: &Self::Handle,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        (**self).known(handle)
     }
 
     fn tip_height(&self) -> impl Future<Output = Result<Option<u32>, Self::Error>> + Send {

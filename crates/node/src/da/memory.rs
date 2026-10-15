@@ -53,9 +53,12 @@ impl Chain {
     }
 }
 
-/// Handle to an in-memory publication: its block index.
+/// Handle to an in-memory publication: the block it was mined in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct MemoryHandle(pub usize);
+pub struct MemoryHandle {
+    pub height: u32,
+    pub hash: [u8; 32],
+}
 
 /// A scanned in-memory block.
 #[derive(Debug, Clone)]
@@ -147,8 +150,20 @@ impl NullifierDa for MemoryDa {
     type Scanner = MemoryScanner;
 
     async fn publish(&self, data: &[u8]) -> Result<MemoryHandle, Infallible> {
-        let height = self.chain.lock().unwrap().mine(vec![data.to_vec()]);
-        Ok(MemoryHandle(height as usize))
+        let mut chain = self.chain.lock().unwrap();
+        let height = chain.mine(vec![data.to_vec()]);
+        let hash = chain.blocks[height as usize].hash;
+        Ok(MemoryHandle { height, hash })
+    }
+
+    /// Every publication is mined at once, so it is known exactly while its
+    /// block is on the best chain.
+    async fn known(&self, handle: &MemoryHandle) -> Result<bool, Infallible> {
+        let chain = self.chain.lock().unwrap();
+        Ok(chain
+            .blocks
+            .get(handle.height as usize)
+            .is_some_and(|block| block.hash == handle.hash))
     }
 
     async fn tip_height(&self) -> Result<Option<u32>, Infallible> {
@@ -176,8 +191,8 @@ mod tests {
     #[tokio::test]
     async fn publish_then_scan_in_order() {
         let da = MemoryDa::default();
-        assert_eq!(da.publish(b"a").await.unwrap(), MemoryHandle(0));
-        assert_eq!(da.publish(b"b").await.unwrap(), MemoryHandle(1));
+        assert_eq!(da.publish(b"a").await.unwrap().height, 0);
+        assert_eq!(da.publish(b"b").await.unwrap().height, 1);
 
         let mut scanner = da.scanner(0);
         let first = scanner.next_block().await.unwrap();

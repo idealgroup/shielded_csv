@@ -62,7 +62,7 @@ const _: () = assert!(96 + 161 * crate::publisher::MAX_BUNDLE_SIGILS <= MAX_DATA
 const KEY_SPEND_WITNESS_WEIGHT: Weight = Weight::from_wu(66);
 
 /// Identifies an annex publication by the transaction that carries it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AnnexId(pub Txid);
 
 impl core::fmt::Display for AnnexId {
@@ -428,6 +428,12 @@ impl NullifierDa for AnnexDa {
         let id = self.broadcast(&tx).await?;
         self.wait_until_ingested(id.0).await?;
         Ok(id)
+    }
+
+    async fn known(&self, handle: &AnnexId) -> Result<bool, DaError> {
+        self.backend
+            .is_ingested(handle.0, &self.address(), &self.descriptor)
+            .await
     }
 
     async fn tip_height(&self) -> Result<Option<u32>, DaError> {

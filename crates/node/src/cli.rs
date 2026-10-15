@@ -547,14 +547,9 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             vrpc_config,
             ledger.clone(),
         )));
-        let publisher = p_cfg.map(|p| {
-            Arc::new(Mutex::new(Publisher::with_ledger(
-                da,
-                publisher_config(p),
-                p.key.clone(),
-                ledger.clone(),
-            )))
-        });
+        let publisher = p_cfg
+            .map(|p| open_publisher(da, publisher_config(p), p, ledger.clone(), &data_dir))
+            .transpose()?;
         let committer = match &publisher {
             Some(p) => Committer::PublisherFull(p.clone()),
             None => Committer::VrpcFull(service.clone()),
@@ -575,14 +570,9 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             None => Ledger::new(ledger_config),
         });
         let service = Arc::new(Mutex::new(Vrpc::with_ledger(vrpc_config, ledger.clone())));
-        let publisher = p_cfg.map(|p| {
-            Arc::new(Mutex::new(Publisher::with_ledger(
-                da,
-                publisher_config(p),
-                p.key.clone(),
-                ledger.clone(),
-            )))
-        });
+        let publisher = p_cfg
+            .map(|p| open_publisher(da, publisher_config(p), p, ledger.clone(), &data_dir))
+            .transpose()?;
         let committer = match &publisher {
             Some(p) => Committer::PublisherPruned(p.clone()),
             None => Committer::VrpcPruned(service.clone()),
@@ -597,6 +587,24 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             label,
         })
     }
+}
+
+/// The publisher over the node's shared ledger, keeping its queue and
+/// publication log in the node's data directory when there is one.
+fn open_publisher<D: NullifierDa, S: SigilStore>(
+    da: D,
+    config: PublisherConfig,
+    settings: &PublisherSettings,
+    ledger: SharedLedger<S>,
+    data_dir: &Option<PathBuf>,
+) -> anyhow::Result<SharedPublisher<D, S>> {
+    let mut publisher = Publisher::with_ledger(da, config, settings.key.clone(), ledger);
+    if let Some(dir) = data_dir {
+        publisher
+            .persist(dir)
+            .context("opening the publisher's queue and publication log")?;
+    }
+    Ok(Arc::new(Mutex::new(publisher)))
 }
 
 /// The ledger an archive runs: all history retained, the node's publisher
@@ -717,6 +725,11 @@ async fn scan<D: NullifierDa>(services: Services<D>, da: D) {
                 .await
             {
                 die(e);
+            }
+            match &services.publisher {
+                Some(PubHandle::Pruned(p)) => p.lock().await.reorganised(fork),
+                Some(PubHandle::Full(p)) => p.lock().await.reorganised(fork),
+                None => {}
             }
             println!("DA reorganisation: rescanning from height {}", fork + 1);
             scanner = da.scanner(fork + 1);
@@ -900,12 +913,11 @@ async fn join_servers(mut set: JoinSet<std::io::Result<()>>) -> anyhow::Result<(
     }
 }
 
-/// Spawn the publisher's periodic flush loop (publishing happens outside the
-/// publisher lock; see the publisher module docs).
+/// Spawn the publisher's periodic flush loop.
 fn spawn_flush_loop<D, S>(publisher: SharedPublisher<D, S>, da: D, interval: u64)
 where
-    D: NullifierDa + Clone + Send + 'static,
-    D::Handle: Send,
+    D: NullifierDa + Clone + Send + Sync + 'static,
+    D::Handle: Send + Sync,
     D::Error: Send,
     D::Scanner: Send,
     S: glass_core::ledger::SigilStore + Send + 'static,
@@ -913,27 +925,37 @@ where
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(interval)).await;
-            loop {
-                let next = {
-                    let mut publisher = publisher.lock().await;
-                    publisher.next_bundle()
-                };
-                let Some(bundle) = next else { break };
-                let payload = glass_core::claim::sigil::encode_bundle(&bundle);
-                match da.publish(&payload).await {
-                    Ok(_) => println!(
-                        "flushed 1 bundle ({} sigils) to the DA layer",
-                        bundle.sigils.len()
-                    ),
-                    Err(e) => {
-                        publisher.lock().await.requeue(bundle.sigils);
-                        eprintln!("flush error: {e:?}");
-                        break;
-                    }
-                }
+            if let Err(e) = flush_round(&publisher, &da).await {
+                eprintln!("flush error: {e:?}");
             }
         }
     });
+}
+
+/// One round of [`Publisher::flush`](crate::publisher::Publisher::flush),
+/// releasing the publisher around the (slow) DA calls so submissions are not
+/// held up behind them.
+async fn flush_round<D, S>(publisher: &SharedPublisher<D, S>, da: &D) -> Result<(), D::Error>
+where
+    D: NullifierDa,
+    S: glass_core::ledger::SigilStore,
+{
+    let watched = publisher.lock().await.watched();
+    for (bid, bytes, handles) in watched {
+        if !crate::publisher::known(da, &handles).await? {
+            let handle = da.publish(&bytes).await?;
+            println!("republished a bundle the DA layer lost: {handle:?}");
+            publisher.lock().await.broadcast(bid, handle);
+        }
+    }
+    publisher.lock().await.checked();
+    let next = publisher.lock().await.next_bundle();
+    if let Some((bid, bytes)) = next {
+        let handle = da.publish(&bytes).await?;
+        println!("published a bundle to the DA layer: {handle:?}");
+        publisher.lock().await.broadcast(bid, handle);
+    }
+    Ok(())
 }
 
 async fn run_memory(settings: Settings) -> anyhow::Result<()> {

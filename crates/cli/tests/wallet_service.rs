@@ -570,13 +570,13 @@ async fn a_failed_submit_leaves_the_finalisation_pending() {
     assert_eq!(finalised.nullifier, before.next_nullifier());
     assert_eq!(alice.history()[0].status, Status::Published);
 
-    // Submitting it once more is answered as already held.
+    // Submitting it once more is accepted again, unchanged.
     let again = reopen(nodes.network.clone(), pending.to_keyfile())
         .await
         .publish()
         .await
         .unwrap();
-    assert!(again.resubmitted && again.already_published);
+    assert!(again.resubmitted && !again.already_published);
 }
 
 /// A sigil that never reached the publisher goes stale once its anchor
