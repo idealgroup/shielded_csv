@@ -34,8 +34,8 @@ Rust changes. For documentation-only changes, review the edited text and links.
 | Consensus / persistence | `cargo test --locked -p glass-core ledger::` | Window expiry, empty blocks, identical node roots, malformed proofs, reopen/crash cases |
 | Relation / witness | `cargo test --locked -p glass-core relations::` | Valid chain and a rejected violating witness |
 | Account state / keys | `cargo test --locked -p glass-wallet` | Frozen pending state, keyfile reconstruction, replay and recipient checks |
-| Shared payment flow | `cargo test --locked -p glass-cli --test wallet_service` | Persistence before submit, retry, service events |
-| CLI handoff | `cargo test --locked -p glass-cli --test cli_flow --test cli_receive` | Full payment and bare-code rejection through the binary |
+| Shared payment flow | `cargo test --locked -p glass-cli --test wallet_service` | Persistence before submit, retry and stale re-sign, `pay`'s up-front checks, delivery failure, service events |
+| CLI handoff | `cargo test --locked -p glass-cli --test cli_flow --test cli_receive` | Full payment, `pay`'s `--to` groups, and bare-code rejection through the binary |
 | Publisher / HTTP / DA | `cargo test --locked -p glass-node` | Submit error classes, publisher identity, scanning and config |
 
 Reuse [core fixtures](crates/core/src/testing.rs) and

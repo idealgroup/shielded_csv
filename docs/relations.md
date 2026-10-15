@@ -53,9 +53,11 @@ a number.
 forward unchanged, so every later state is bound by that one check. An
 account's first publication is an ordinary `ratchet`.
 
-`wallet::tests::a_wallet_satisfies_the_whole_relation_chain` drives one real
-wallet through all five in order, each relation's output feeding the next, and
-ends by asserting the chain's account equals the wallet's own state.
+The wallet runs these checkers on its own transitions (`Wallet::advance` in
+`crates/wallet/src/wallet.rs`) and persists the `Account.proof` each returns;
+`wallet::tests::a_wallet_satisfies_the_whole_relation_chain` also drives one
+real wallet through all five in order, each relation's output feeding the
+next, and ends by asserting the chain's account equals the wallet's own state.
 
 ## Proof boundary
 
