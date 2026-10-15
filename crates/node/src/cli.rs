@@ -44,6 +44,7 @@ use crate::courier::{self, CourierLimits, CourierStore};
 use crate::da::memory::MemoryDa;
 use crate::da::{NullifierDa, NullifierScanner};
 use crate::publications::{PublicationIndex, PublishedBlock};
+use crate::publisher::MAX_BUNDLE_SIGILS;
 use crate::publisher::server as publisher_server;
 use crate::publisher::{Publisher, PublisherConfig, server::SharedPublisher};
 use crate::validator::{self as validator_server, ValidatorLedger};
@@ -52,6 +53,7 @@ use glass_core::claim::sigil::PublisherKey;
 use glass_core::ledger::{
     Archival, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, SigilStore, share,
 };
+use glass_core::resource::id::PublicKey;
 use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{FullVrpc, Vrpc, VrpcConfig};
 
@@ -86,6 +88,8 @@ struct Settings {
     da: String,
     /// Consensus window `B`, shared by every service.
     window: u32,
+    /// The one publisher whose bundles the ledger accepts.
+    publisher_key: PublicKey,
     secret: Option<String>,
     marker: String,
     publisher: Option<PublisherSettings>,
@@ -156,6 +160,21 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         }
         None => SecretKey::from_slice(&[0x22; 32]).expect("fixed demo key is valid"),
     };
+    // Every node role pins the publisher: a node that does not publish names
+    // it by `[publisher] pubkey`; one that does derives it from its secret.
+    let publisher_key = PublisherKey::new(publisher_secret).public();
+    let publisher_key = match file.publisher.pubkey.as_deref() {
+        Some(hex) => {
+            let pinned = secp256k1::XOnlyPublicKey::from_str(hex)
+                .map(PublicKey)
+                .context("parsing [publisher] pubkey as an x-only key")?;
+            if file.publisher.enable.unwrap_or(false) && pinned != publisher_key {
+                anyhow::bail!("[publisher] pubkey does not match [publisher] secret");
+            }
+            pinned
+        }
+        None => publisher_key,
+    };
 
     let courier = if file.courier.enable.unwrap_or(false) {
         let Some(data_dir) = file.courier.data_dir else {
@@ -183,12 +202,26 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         None
     };
 
+    let window = opts
+        .window
+        .or(file.window)
+        .unwrap_or(glass_core::parameters::B);
+    // A bundle scanned again after a DA reorganisation must change nothing:
+    // its sigils are either still in the window or anchored too far back,
+    // which holds only while the window is at least the anchor window.
+    if window < glass_core::parameters::A {
+        anyhow::bail!(
+            "window {window} is below the anchor window A = {}; a re-landed bundle could be \
+             accepted twice — set `window` to at least {}",
+            glass_core::parameters::A,
+            glass_core::parameters::A,
+        );
+    }
+
     let settings = Settings {
         da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
-        window: opts
-            .window
-            .or(file.window)
-            .unwrap_or(glass_core::parameters::B),
+        window,
+        publisher_key,
         secret: opts.secret.or(file.secret),
         marker: opts.marker.or(file.marker).unwrap_or_default(),
         publisher: file
@@ -200,7 +233,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                     .publisher
                     .addr
                     .unwrap_or_else(|| "127.0.0.1:8080".into()),
-                bundle: file.publisher.bundle.unwrap_or(4),
+                bundle: file.publisher.bundle.unwrap_or(MAX_BUNDLE_SIGILS),
                 interval: file.publisher.interval.unwrap_or(2),
                 data_dir: file.publisher.data_dir,
                 key: PublisherKey::new(publisher_secret),
@@ -419,9 +452,9 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     if p_cfg.is_none() && v_cfg.is_none() {
         let a = a_cfg.expect("at least one service is enabled");
         let archive = match &a.data_dir {
-            Some(dir) => Archive::open(settings.window, dir.clone(), a.persist_snapshots)
+            Some(dir) => Archive::open(archive_config(settings, a), dir.clone())
                 .context("opening archive state")?,
-            None => Archive::new(settings.window),
+            None => Archive::with_config(archive_config(settings, a)),
         };
         let archive = Arc::new(Mutex::new(archive));
         println!("services [{label}] use one standalone archive ledger");
@@ -445,11 +478,11 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         retention_blocks: v_cfg.map_or(settings.window, |v| v.retention),
     };
     let ledger_config = match a_cfg {
-        Some(a) => LedgerConfig {
-            persist_snapshots: a.persist_snapshots,
-            ..LedgerConfig::unbounded_retention(settings.window)
+        Some(a) => archive_config(settings, a),
+        None => LedgerConfig {
+            publisher: Some(settings.publisher_key),
+            ..Vrpc::ledger_config(vrpc_config)
         },
-        None => Vrpc::ledger_config(vrpc_config),
     };
     let data_dir = a_cfg
         .and_then(|a| a.data_dir.clone())
@@ -531,6 +564,16 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             index,
             label,
         })
+    }
+}
+
+/// The ledger an archive runs: all history retained, the node's publisher
+/// pinned.
+fn archive_config(settings: &Settings, archive: &ArchiveSettings) -> LedgerConfig {
+    LedgerConfig {
+        persist_snapshots: archive.persist_snapshots,
+        publisher: Some(settings.publisher_key),
+        ..LedgerConfig::unbounded_retention(settings.window)
     }
 }
 

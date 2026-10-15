@@ -22,7 +22,8 @@ below is an implementation guide, not an exhaustive conformance or security audi
   time. The receiver verifies the opening, recipient, absence, and history tie.
   `CoinCode` alone cannot credit a receiver. The wallet records ratcheted keys
   and refuses a keyfile whose rotation index differs from that count.
-- Publisher bundles authenticate attribution without an allowlist. The annex
+- Publisher bundles authenticate attribution, and ingest accepts only the
+  configured publisher's bundles. The annex
   DA implementation can publish to Mutinynet. A local test pass does not prove
   a live-chain publication.
 

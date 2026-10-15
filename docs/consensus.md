@@ -74,7 +74,10 @@ directory" from other startup failures; the demo deploy does exactly that.
 ### System parameters and the two windows
 
 `A` and `B` are protocol constants in `crates/core/src/parameters.rs`, identical for every
-service and every wallet.
+service and every wallet. A node refuses to start with a configured `B` below `A`:
+a bundle scanned a second time after a DA reorganisation must change nothing, and
+that holds only while `A ≤ B` (its sigils are then either still in the window or
+anchored too far back). Shipped networks run `window = 200`.
 
 - **A** — anchor freshness. `Ledger::ingest_block` rejects a sigil whose
   `anchor` is not one of the last A roots of its own history.
@@ -85,7 +88,7 @@ service and every wallet.
   that would leave the window with it (`Ledger::nullifier_is_spent`, which
   the publisher applies ahead of time), and expires that block before
   applying the new one. A config `window` overrides `B` only to stand up a
-  separate network (tests, devnets).
+  separate network (tests, devnets), and never below `A`.
 - **B' = `retention_blocks` ≥ B** — how far back a server will *serve* historical
   proofs. Retention does **not** change the root; it only bounds reach.
 

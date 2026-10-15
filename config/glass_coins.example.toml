@@ -5,8 +5,10 @@
 da = "memory"
 
 # Consensus uniqueness window B, in nullifier-bearing blocks (a protocol
-# parameter — identical on every node and every wallet; default 8)
-window = 8
+# parameter — identical on every node and every wallet). Nodes refuse a
+# window below the anchor window A = 100: a bundle re-landed after a DA
+# reorganisation must change nothing.
+window = 200
 
 # txid marker prefix (hex); empty disables marker mining. This is the protocol
 # version marker: a breaking DA-format change picks a new prefix, so old and new
@@ -26,10 +28,14 @@ enable = true
 # signed with, which is what accepted sigils are attributed to. Distinct from
 # the DA funding `secret` and from `[validator] secret`; unset uses the demo key.
 #secret = "3333333333333333333333333333333333333333333333333333333333333333"
+# The publisher's public key (hex, x-only): the one publisher whose bundles the
+# ledger accepts. Required on a node that does not publish; derived from
+# `secret` on one that does.
+#pubkey = "..."
 # REST API bind address
 addr = "127.0.0.1:8080"
-# Max sigils per published bundle
-bundle = 4
+# Max sigils per published bundle (default 2000, the most that always fit)
+#bundle = 2000
 # Seconds between publish attempts
 interval = 2
 # State directory; comment out to run in memory
@@ -41,8 +47,8 @@ enable = true
 # REST API bind address
 addr = "127.0.0.1:8090"
 # Retention B': how many nullifier-bearing blocks back historical
-# non-inclusion proofs are served; typically 2 * B
-retention = 16
+# non-inclusion proofs are served; at least B, typically 2 * B
+retention = 400
 # State directory; comment out to run in memory
 data_dir = ".data/vrpc"
 

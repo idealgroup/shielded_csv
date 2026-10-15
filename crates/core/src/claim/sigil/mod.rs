@@ -203,12 +203,11 @@ pub fn inclusion_leaf(
 ///
 /// [`Self::verify`] checks `sig` under the **embedded** `publisher` key; ingest
 /// rejects a bundle wholesale if it fails, exactly like an undecodable payload.
-/// There is deliberately **no allowlist**: the DA layer is open, so consensus
-/// cannot stop foreign publications. What the signature buys is that every
-/// accepted sigil has a *cryptographically attributable* submitter — the
-/// `(sigil, publisher)` leaf, fee attribution, and future preconf
-/// accountability all need that and nothing more. A pinned-publisher
-/// (permissioned) mode is a config option someone can add later.
+/// The signature makes every accepted sigil *cryptographically attributable* —
+/// the `(sigil, publisher)` leaf and fee attribution need that. Which keys
+/// count is the ledger's choice
+/// ([`LedgerConfig::publisher`](crate::ledger::LedgerConfig::publisher)): a
+/// node pins the one permissioned publisher.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bundle {
     /// The publishing identity: a BIP340 x-only key, distinct from both the DA

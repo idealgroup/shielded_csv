@@ -93,6 +93,10 @@ pub struct LedgerConfig {
     /// default) keeps a vRPC's serving reach bounded by `retention_blocks`
     /// and its disk footprint bounded by the window sidecar.
     pub persist_snapshots: bool,
+    /// The one publisher whose bundles count, in the permissioned iteration;
+    /// a bundle signed by any other key is rejected whole. `None` accepts
+    /// every validly signed bundle, which only tests rely on.
+    pub publisher: Option<PublicKey>,
 }
 
 impl LedgerConfig {
@@ -107,6 +111,7 @@ impl LedgerConfig {
             window_blocks,
             retention_blocks: window_blocks,
             persist_snapshots: false,
+            publisher: None,
         }
     }
 
@@ -121,6 +126,7 @@ impl LedgerConfig {
             window_blocks,
             retention_blocks: retention_blocks.max(window_blocks),
             persist_snapshots: false,
+            publisher: None,
         }
     }
 
@@ -269,16 +275,16 @@ impl BlockCommitment {
 
 /// Parse a DA payload as a publisher-signed [`Bundle`]. A payload is rejected
 /// **whole** — as one unit, exactly like an undecodable one — if it is
-/// malformed (bad encoding, trailing bytes), carries no sigils, or its
-/// signature does not verify under the publisher key it names.
+/// malformed (bad encoding, trailing bytes), carries no sigils, its
+/// signature does not verify under the publisher key it names, or that key is
+/// not the pinned `publisher` (when one is pinned).
 ///
-/// Note the signature is checked against the *embedded* key, with no allowlist:
-/// the DA layer is open, so consensus cannot stop foreign publications. What
-/// this buys is that every accepted sigil has a cryptographically attributable
-/// submitter — see [`Bundle`].
-fn parse_bundle(data: &[u8]) -> Option<Bundle> {
+/// The DA layer is open, so anyone can write a bundle to it; pinning the
+/// permissioned publisher is what keeps everyone else's bundles from landing
+/// sigils or advancing the ledger.
+fn parse_bundle(data: &[u8], publisher: Option<&PublicKey>) -> Option<Bundle> {
     let bundle = decode_bundle(data)?;
-    bundle.verify().then_some(bundle)
+    (bundle.verify() && publisher.is_none_or(|key| *key == bundle.publisher)).then_some(bundle)
 }
 
 /// The scan cursor: the last DA block a node ingested, for resume and reorg
@@ -728,19 +734,14 @@ impl<I: SigilStore> Ledger<I> {
     /// nullifier occupy a slot in the uniqueness window; see
     /// [`LedgerConfig::window_blocks`].
     ///
-    /// # Panics
-    ///
-    /// Panics if `height` does not increase monotonically.
+    /// `height` normally increases, but after a DA reorganisation the scanner
+    /// rescans from the fork point: the ledger is never rolled back, and a
+    /// block it scans again only re-presents bundles it already holds.
     pub fn ingest_block(
         &mut self,
         height: u32,
         payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> BlockOutcome {
-        assert!(
-            self.last_height.is_none_or(|last| height > last),
-            "DA blocks must be ingested in increasing height order"
-        );
-
         let mut accepted: Vec<SigilRecord> = Vec::new();
         let mut nullifiers: Vec<Nullifier> = Vec::new();
         let mut publishers: Vec<PublicKey> = Vec::new();
@@ -752,7 +753,8 @@ impl<I: SigilStore> Ledger<I> {
         for payload in payloads {
             // An unsigned, mis-signed, or malformed bundle is rejected whole —
             // its sigils are never attributable, so none of them are accepted.
-            let Some(bundle) = parse_bundle(payload.as_ref()) else {
+            let Some(bundle) = parse_bundle(payload.as_ref(), self.config.publisher.as_ref())
+            else {
                 rejected += 1;
                 continue;
             };
@@ -1322,13 +1324,33 @@ mod tests {
         assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
         assert!(outcome.publishers.is_empty());
 
-        // A bundle from an unknown publisher is accepted — there is no
-        // allowlist; what matters is that the signature verifies under the key
-        // it names, so the sigils are attributable.
+        // With no publisher pinned, a bundle from any key is accepted as long
+        // as its signature verifies under the key it names.
         let foreign = publisher_key(0x42);
         let outcome = node.ingest_block(2, [encode_bundle(&foreign.sign(vec![sigil(1)]))]);
         assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
         assert_eq!(outcome.publishers, vec![foreign.public()]);
+    }
+
+    /// With a publisher pinned, a correctly signed bundle under any other key
+    /// is rejected whole and leaves the ledger untouched; the pinned
+    /// publisher's bundles land as before.
+    #[test]
+    fn only_the_pinned_publisher_lands_bundles() {
+        use crate::claim::sigil::encode_bundle;
+        use crate::testing::{publisher_key, test_publisher};
+
+        let mut node = Ledger::<Archival>::new(LedgerConfig {
+            publisher: Some(test_publisher().public()),
+            ..LedgerConfig::new(4)
+        });
+        let foreign = publisher_key(0x42).sign(vec![sigil(1)]);
+        let outcome = node.ingest_block(1, [encode_bundle(&foreign)]);
+        assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
+        assert_eq!(node.root(), StateRoot::genesis());
+
+        let outcome = node.ingest_block(2, [block(&[1])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
     }
 
     #[test]

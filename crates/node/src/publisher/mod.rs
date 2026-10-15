@@ -37,6 +37,12 @@ use glass_core::resource::id::PublicKey;
 
 pub mod server;
 
+/// The most sigils a bundle holds by default: as many as always fit one DA
+/// payload. A sigil costs 128 bytes in its bundle plus a 33-byte anchor group
+/// header when its anchor differs from its neighbour's, so the worst case is
+/// 161 bytes each.
+pub const MAX_BUNDLE_SIGILS: usize = 2000;
+
 #[derive(Debug, Clone, Copy)]
 pub struct PublisherConfig {
     /// Maximum number of sigils per DA publication.

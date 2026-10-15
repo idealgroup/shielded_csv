@@ -65,9 +65,14 @@ pub struct PublisherSection {
     /// to. Distinct from the DA funding `secret` and from `[validator] secret`;
     /// unset uses the fixed demo key.
     pub secret: Option<String>,
+    /// The publisher's x-only *public* key (hex) — the one publisher whose
+    /// bundles the ledger accepts. A node that does not publish must name it;
+    /// one that does derives it from `secret`, and refuses a mismatch.
+    pub pubkey: Option<String>,
     /// Address the publisher binds its REST API on.
     pub addr: Option<String>,
-    /// Maximum sigils per published bundle.
+    /// Maximum sigils per published bundle; defaults to the most that always
+    /// fit one DA payload.
     pub bundle: Option<usize>,
     /// Seconds between publish (flush) attempts.
     pub interval: Option<u64>,
@@ -267,8 +272,8 @@ mod tests {
             Some("http://127.0.0.1:8120")
         );
         // Consensus + services.
-        assert_eq!(config.window, Some(8));
-        assert_eq!(config.vrpc.retention, Some(16));
+        assert_eq!(config.window, Some(200));
+        assert_eq!(config.vrpc.retention, Some(400));
         assert!(config.archive.data_dir.is_some());
         assert_eq!(config.courier.enable, Some(true));
         assert_eq!(config.courier.addr.as_deref(), Some("127.0.0.1:8110"));
@@ -336,12 +341,12 @@ mod tests {
         assert_eq!(shipped.validator.enable, Some(true));
         assert_eq!(shipped.validator.addr.as_deref(), Some("127.0.0.1:8120"));
         assert_eq!(shipped.publisher.addr.as_deref(), Some("127.0.0.1:8080"));
-        assert_eq!(shipped.window, Some(8));
-        assert_eq!(shipped.publisher.bundle, Some(4));
+        assert_eq!(shipped.window, Some(200));
+        assert_eq!(shipped.publisher.bundle, None);
         assert_eq!(shipped.publisher.interval, Some(2));
         assert!(shipped.publisher.data_dir.is_some());
         assert_eq!(shipped.vrpc.addr.as_deref(), Some("127.0.0.1:8090"));
-        assert_eq!(shipped.vrpc.retention, Some(16));
+        assert_eq!(shipped.vrpc.retention, Some(400));
         assert!(shipped.vrpc.data_dir.is_some());
         assert_eq!(shipped.archive.addr.as_deref(), Some("127.0.0.1:8100"));
         assert!(shipped.archive.data_dir.is_some());

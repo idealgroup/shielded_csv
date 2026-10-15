@@ -21,11 +21,14 @@ identity and BIP340-signed over a fixed canonical preimage
 (`bundle_signing_message`, protocol format: `publisher ‖ count_le ‖ sigil…`, each
 sigil in its 160-byte `canonical_bytes` form, including the anchor). Ingest verifies
 the signature under the key the bundle *names* and rejects the whole payload if it
-fails, exactly like an undecodable one. There is deliberately **no allowlist** —
-the DA layer is open, so consensus cannot stop foreign publications; what the
-signature buys is that every accepted sigil has a cryptographically attributable
-submitter, which is what the `(sigil, publisher)` leaf, fee attribution, and future
-preconfirmation accountability need. `BlockOutcome::publishers` reports the
+fails, exactly like an undecodable one. In the permissioned iteration ingest also
+**pins the publisher**: every node is configured with the one publisher key whose
+bundles count (`LedgerConfig::publisher`, `[publisher] pubkey`), and a validly
+signed bundle under any other key is rejected whole. The DA layer is open, so
+anyone can write a bundle; pinning keeps everyone else's bundles from landing
+sigils or advancing the ledger, which the publisher relies on to promise
+inclusion. The signature also makes every accepted sigil attributable, which the
+`(sigil, publisher)` leaf and fee attribution need. `BlockOutcome::publishers` reports the
 attribution per block; the sigil log records it per sigil. On the wire
 (`encode_bundle`, protocol format, hand-rolled rather than bincode since every
 node must agree on it byte for byte) each anchor is written once per group of

@@ -54,6 +54,10 @@ const MAX_MINING_ATTEMPTS: u32 = 1_000_000;
 /// Maximum payload size; keeps the tx well under the block weight limit.
 const MAX_DATA_LEN: usize = 360_000;
 
+// A full bundle fits even when every sigil opens its own anchor group: a
+// 96-byte header, then 161 bytes per sigil (`encode_bundle`).
+const _: () = assert!(96 + 161 * crate::publisher::MAX_BUNDLE_SIGILS <= MAX_DATA_LEN);
+
 /// Witness weight of a plain Taproot key-path spend input (stack count + sig).
 const KEY_SPEND_WITNESS_WEIGHT: Weight = Weight::from_wu(66);
 

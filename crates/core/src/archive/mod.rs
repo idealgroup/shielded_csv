@@ -38,22 +38,24 @@ impl Archive {
     /// the consensus window `B` — the archive runs the same `B` as every node
     /// (so its SMT root and replay behaviour match), but retains all history.
     pub fn new(window_blocks: u32) -> Self {
+        Self::with_config(LedgerConfig::unbounded_retention(window_blocks))
+    }
+
+    /// An in-memory archive over `config`, which should retain all history
+    /// ([`LedgerConfig::unbounded_retention`]).
+    pub fn with_config(config: LedgerConfig) -> Self {
         Self {
-            ledger: Ledger::new(LedgerConfig::unbounded_retention(window_blocks)),
+            ledger: Ledger::new(config),
         }
     }
 
     /// An archive whose state persists to (and reloads from) `dir`, keeping
-    /// the full history on disk rather than in RAM. `persist_snapshots`
-    /// additionally stores materialized grid window snapshots under `dir`
-    /// (cheap historical/range serving; grows with the full nullifier
-    /// history) — disable to save disk at the cost of O(window) snapshot
-    /// rebuilds on cold queries.
-    pub fn open(window_blocks: u32, dir: PathBuf, persist_snapshots: bool) -> io::Result<Self> {
-        let config = LedgerConfig {
-            persist_snapshots,
-            ..LedgerConfig::unbounded_retention(window_blocks)
-        };
+    /// the full history on disk rather than in RAM. `config` should retain
+    /// all history; its `persist_snapshots` additionally stores materialized
+    /// grid window snapshots under `dir` (cheap historical/range serving;
+    /// grows with the full nullifier history) — disable to save disk at the
+    /// cost of O(window) snapshot rebuilds on cold queries.
+    pub fn open(config: LedgerConfig, dir: PathBuf) -> io::Result<Self> {
         Ok(Self {
             ledger: Ledger::open(config, dir)?,
         })
