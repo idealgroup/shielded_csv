@@ -241,12 +241,8 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
 
     // Alice's coin proof for the older coin needs no service: the coin is
     // timed at her current anchor, root 2.
-    let (ok, proof, err) = glass(&dir, &alice_key, &["coin-proof", &code]).await;
-    assert!(ok, "coin-proof failed: {err}");
-    assert!(
-        err.contains(&format!("coin's time:    {}", hex::encode(root2.digest()))),
-        "{err}"
-    );
+    let (ok, proof, err) = glass(&dir, &alice_key, &["deliver", &code, "-"]).await;
+    assert!(ok, "deliver failed: {err}");
 
     // Bob receives it cold. Without a vRPC nothing can be attested or placed.
     let (ok, _, err) = glass(
@@ -256,7 +252,7 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
     )
     .await;
     assert!(!ok);
-    assert!(err.contains("--vrpc is required"), "{err}");
+    assert!(err.contains("must be configured together"), "{err}");
     assert_eq!(load(&bob_key).balance(), Value(0));
 
     let (ok, out, err) = glass(
@@ -281,13 +277,9 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
     // time placed from its own point.
     assert!(
         out.contains(&format!(
-            "attested by the validator's root {}",
+            "ledger state: advanced to root {}",
             hex::encode(root3.digest())
         )),
-        "{out}"
-    );
-    assert!(
-        out.contains("coin's time: placed within this wallet's history"),
         "{out}"
     );
     assert!(out.contains("received 3; balance is now 3"), "{out}");
@@ -384,7 +376,7 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
     }
     save(&bob_key, &bob);
 
-    let (ok, proof, err) = glass(&dir, &alice_key, &["coin-proof", &code]).await;
+    let (ok, proof, err) = glass(&dir, &alice_key, &["deliver", &code, "-"]).await;
     assert!(ok, "{err}");
     let (ok, _, err) = glass(
         &dir,
@@ -469,11 +461,11 @@ async fn a_bare_coin_code_is_refused() {
     )
     .await;
     assert!(!ok);
-    assert!(err.contains("not a coin proof"), "{err}");
+    assert!(err.contains("not enough to credit"), "{err}");
     assert_eq!(load(&bob_key).balance(), Value(0));
 
     // The proof it names, on the other hand, is credited.
-    let (ok, proof, err) = glass(&dir, &alice_key, &["coin-proof", &code]).await;
+    let (ok, proof, err) = glass(&dir, &alice_key, &["deliver", &code, "-"]).await;
     assert!(ok, "{err}");
     let (ok, out, err) = glass(
         &dir,

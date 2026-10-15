@@ -713,7 +713,7 @@ async fn deliver_and_receive_move_proofs_through_the_courier() {
         alice
             .deliver(paid.ids[0], Destination::Courier(courier_url))
             .await,
-        Ok(Delivered::Courier)
+        Ok(Delivered::Courier { .. })
     ));
     assert_eq!(alice.history()[0].status, Status::Delivered);
     assert!(
@@ -755,7 +755,10 @@ async fn deliver_and_receive_move_proofs_through_the_courier() {
         )
         .await
         .unwrap();
-    assert!(matches!(paid.deliveries[..], [(1, Ok(Delivered::Courier))]));
+    assert!(matches!(
+        paid.deliveries[..],
+        [(1, Ok(Delivered::Courier { .. }))]
+    ));
     let storage = MemoryStorage::new();
     storage.save(&bob.wallet().to_keyfile()).await.unwrap();
     let mut offline = WalletService::open(
@@ -917,7 +920,10 @@ async fn a_failed_delivery_is_marked_and_left_to_the_user() {
         .unwrap();
     assert!(matches!(
         paid.deliveries[..],
-        [(0, Err(Error::Courier(_))), (1, Ok(Delivered::Courier))]
+        [
+            (0, Err(Error::Courier(_))),
+            (1, Ok(Delivered::Courier { .. }))
+        ]
     ));
     assert_eq!(alice.history()[0].status, Status::DeliveryFailed);
     assert_eq!(alice.history()[1].status, Status::Delivered);

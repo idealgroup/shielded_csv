@@ -96,9 +96,9 @@ pass_turn() { echo "$1" > "$TURN"; }
 # --- the panes ---------------------------------------------------------------
 #
 # Steps alternate: 1 Alice creates an account, 2 Bob does, 3 Alice mints,
-# 4 Bob issues an address, 5 Alice pays, waits for the block, and assembles the
-# coin proof, 6 Bob verifies that proof and credits the coin, 7 and 8 both read
-# their balance.
+# 4 Bob issues an address, 5 Alice pays — one `pay` makes the coin, publishes,
+# waits for the block, ratchets, and writes the coin proof for Bob — 6 Bob
+# verifies that proof and credits the coin, 7 and 8 both read their balance.
 
 sender_pane() {
   local dir=$1
@@ -119,24 +119,13 @@ sender_pane() {
   pass_turn 4
 
   await_turn 5
-  local addr out code i
+  local addr
   addr=$(cat bob.addr)
-  type_cmd "$w send --to $addr --amount 3"
-  out=$($w send --to "$addr" --amount 3)
-  echo "$out"
-  echo
-  pause "$READ_OUTPUT"
-  code=$(echo "$out" | tail -n1 | tr -d ' ')
-  # A coin proof can only be assembled once the sigil is in a block, so wait
-  # for the one the node pane is about to report rather than guessing at the
-  # publish interval.
-  for i in $(seq 1 60); do $w confirm >/dev/null 2>&1 && break; sleep 0.5; done
-  pause "$READ_OUTPUT"
-  # The sender does the proving: the coin plus the exclusion and publication
-  # proofs. Only the proof itself goes to stdout, so redirecting it leaves a
-  # file that is exactly the handoff, while what it proves still prints.
-  type_cmd "$w coin-proof ${code:0:12}… > coin.proof"
-  $w coin-proof "$code" > coin.proof
+  # The sender does the proving: once the sigil is in the block the node pane
+  # is about to report, `pay` ratchets on it and writes the coin proof — the
+  # coin plus the exclusion and publication proofs — to the file Bob reads.
+  type_cmd "$w pay --to ${addr:0:16}… 3 coin.proof"
+  $w pay --to "$addr" 3 coin.proof
   echo
   pause "$READ_OUTPUT"
   pass_turn 6
@@ -197,10 +186,9 @@ warm_ledger() {
   $wallet mint --amount 100 >/dev/null 2>&1
   addr=$($wallet address --new)
   for i in $(seq 1 "$blocks"); do
-    $wallet send --to "$addr" --amount 1 >/dev/null 2>&1
     # One sigil per bundle, so each payment becomes its own block once the
-    # publisher flushes and the node scans it back in.
-    until $wallet confirm >/dev/null 2>&1; do sleep 0.2; done
+    # publisher flushes and the node scans it back in; `pay` waits for it.
+    $wallet pay --to "$addr" 1 "$dir/warmup.proof" >/dev/null 2>&1
   done
 }
 

@@ -193,8 +193,8 @@ pub enum Destination {
 /// A coin proof handed over.
 #[derive(Debug, Clone)]
 pub enum Delivered {
-    /// The courier holds it.
-    Courier,
+    /// The courier holds it; `new` is false when it already did.
+    Courier { new: bool },
     /// Written to this file.
     #[cfg(not(target_arch = "wasm32"))]
     File(std::path::PathBuf),
@@ -470,7 +470,7 @@ impl std::fmt::Display for Error {
             Error::NeedsProof => write!(
                 f,
                 "a coin code is not enough to credit a coin — ask the sender for their coin \
-                 proof (`coin-proof`, once their payment is ratcheted on)"
+                 proof (`deliver`, once their payment is ratcheted on)"
             ),
             Error::NoDestination => write!(
                 f,
@@ -1215,12 +1215,14 @@ impl WalletService {
                 let posted = CourierClient::with_transport(&url, self.transport.clone())
                     .deliver(&proof)
                     .await;
-                if let Err(e) = posted {
-                    self.wallet.mark_delivery_failed(payment);
-                    self.persist().await?;
-                    return Err(e.into());
+                match posted {
+                    Ok(posted) => Delivered::Courier { new: posted.new },
+                    Err(e) => {
+                        self.wallet.mark_delivery_failed(payment);
+                        self.persist().await?;
+                        return Err(e.into());
+                    }
                 }
-                Delivered::Courier
             }
             #[cfg(not(target_arch = "wasm32"))]
             Destination::File(path) => {

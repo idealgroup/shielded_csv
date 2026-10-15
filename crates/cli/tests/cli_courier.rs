@@ -167,7 +167,7 @@ fn load(path: &Path) -> Wallet {
     Wallet::from_keyfile(&std::fs::read(path).unwrap()).unwrap()
 }
 
-/// The coin code a `send` printed: the one all-hex line of its output.
+/// The coin code a `create-coin` printed: the one all-hex line of its output.
 fn code_from(send_output: &str) -> String {
     send_output
         .lines()
@@ -206,22 +206,24 @@ async fn courier_delivery_and_receive_through_the_binary() {
         &dir,
         &alice_key,
         &flags,
-        &["send", "--to", &to, "--amount", "3"],
+        &["create-coin", "--to", &to, "--amount", "3"],
     )
     .await;
     assert!(ok, "{err}");
     let code = code_from(&out);
-    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["finalise"]).await;
+    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["publish"]).await;
     assert!(ok, "{err}");
     nodes.flush_and_scan().await;
-    let (ok, out, err) = glass(&dir, &alice_key, &flags, &["ratchet"]).await;
+    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["ratchet"]).await;
     assert!(ok, "{err}");
-    assert!(out.contains("delivered 1 coin proof"), "{out}");
+    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["deliver", &code]).await;
+    assert!(ok, "{err}");
+    assert!(err.contains("proof delivered to the courier"), "{err}");
     assert_eq!(
         load(&alice_key).history()[0].status,
         glass_wallet::Status::Delivered
     );
-    let (ok, proof, err) = glass(&dir, &alice_key, &flags, &["coin-proof", &code]).await;
+    let (ok, proof, err) = glass(&dir, &alice_key, &flags, &["deliver", &code, "-"]).await;
     assert!(ok, "{err}");
     let mut forged: CoinProof = proof.parse().unwrap();
     forged.account.anchor = StateRoot([0xab; 32]);
@@ -236,50 +238,35 @@ async fn courier_delivery_and_receive_through_the_binary() {
         .unwrap();
     let (ok, out, err) = glass(&dir, &bob_key, &flags, &["receive"]).await;
     assert!(ok, "{err}");
-    assert!(err.contains("skipped"), "{err}");
-    assert!(
-        out.contains("received 3 from the courier; balance is now 3"),
-        "{out}"
-    );
+    assert!(err.contains("deferred 1"), "{err}");
+    assert!(out.contains("received 3; balance is now 3"), "{out}");
     let (ok, out, err) = glass(&dir, &bob_key, &flags, &["receive"]).await;
     assert!(ok, "{err}");
     assert!(out.contains("nothing new at the courier"), "{out}");
-    let (ok, _, err) = glass(
-        &dir,
-        &alice_key,
-        &flags,
-        &["coin-proof", &code, "--deliver"],
-    )
-    .await;
+    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["deliver", &code]).await;
     assert!(ok, "{err}");
     assert!(err.contains("already holds"), "{err}");
-    // A bare address names no courier: the ratchet delivers nothing, and the
-    // proof is the sender's to hand over.
+    // A bare address names no courier: the proof is the sender's to hand
+    // over.
     let carol_hex = hex::encode(carol.address().to_bytes());
     let (ok, out, err) = glass(
         &dir,
         &alice_key,
         &flags,
-        &["send", "--to", &carol_hex, "--amount", "1"],
+        &["create-coin", "--to", &carol_hex, "--amount", "1"],
     )
     .await;
     assert!(ok, "{err}");
     let carol_code = code_from(&out);
-    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["finalise"]).await;
+    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["publish"]).await;
     assert!(ok, "{err}");
     nodes.flush_and_scan().await;
     let (ok, out, err) = glass(&dir, &alice_key, &flags, &["ratchet"]).await;
     assert!(ok, "{err}");
-    assert!(!out.contains("delivered"), "{out}");
-    let (ok, _, err) = glass(
-        &dir,
-        &alice_key,
-        &flags,
-        &["coin-proof", &carol_code, "--deliver"],
-    )
-    .await;
+    assert!(out.contains("for a manual handoff"), "{out}");
+    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["deliver", &carol_code]).await;
     assert!(!ok);
-    assert!(err.contains("named no courier"), "{err}");
+    assert!(err.contains("names no courier"), "{err}");
     for key in [&bob_key, &carol_key] {
         let (ok, out, err) = glass(&dir, key, &flags, &["receive"]).await;
         assert!(ok, "{err}");
@@ -287,7 +274,7 @@ async fn courier_delivery_and_receive_through_the_binary() {
     }
     let (ok, _, err) = glass(&dir, &bob_key, &[], &["receive"]).await;
     assert!(!ok);
-    assert!(err.contains("no courier configured"), "{err}");
+    assert!(err.contains("courier is required"), "{err}");
     assert_eq!(load(&bob_key).balance(), Value(3));
     std::fs::remove_dir_all(dir).unwrap();
     std::fs::remove_dir_all(nodes.courier_dir).unwrap();
