@@ -9,8 +9,9 @@ The spec calls non-inclusion proofs **exclusion proofs**, inclusion proofs
 **publication proofs**, and the old Finalise relation **Ratchet**. Ledger and
 HTTP APIs retain `non_inclusion` / `inclusion`; relation and coin-proof types use
 the spec's vocabulary. Keep these names at their existing boundaries until an
-API change warrants a coordinated migration. Wallet `finalise` signs/submits;
-wallet `ratchet` applies the published transition and rotates keys.
+API change warrants a coordinated migration. The wallet SDK's `publish` signs
+and submits the sigil; its `ratchet` applies the published transition and
+rotates keys.
 
 ## What a client posts
 
@@ -55,12 +56,12 @@ ingest for **freshness** — it must name one of the last `A` roots of this
 ledger's own history. Fork recovery and account rollback are not implemented.
 
 **Coins are not posted to DA.** A coin is the value object that moves between
-accounts: `send` emits one (the spec's outgoing-coin transition, signing
-nothing — any number accumulate on the current state until `finalise` signs
-the one sigil that publishes them together; while a publication awaits
-`ratchet`, every transition on the account — `send`, `finalise`, `receive`,
-advancing the ledger state — is refused, since the sigil commits to the state
-as it stands). `send` returns a
+accounts: `create_outgoing_coin` emits one (the spec's outgoing-coin
+transition, signing nothing — any number accumulate on the current state
+until `publish` signs the one sigil that publishes them together; while a
+publication awaits `ratchet`, every transition on the account — a new coin,
+`publish`, `receive`, updating the ledger state — is refused, since the sigil
+commits to the state as it stands). It returns a
 `CoinCode { identifier, recipient, amount, nullifier }` for the sender to use
 after publication and ratcheting. The recipient handoff is the **coin proof**
 (`CoinProof`, `crates/core/src/relations/coin.rs`): the untimed outgoing coin,
@@ -74,7 +75,7 @@ check made outside the relations), moves its own ledger state up to that
 root, and then places the coin's time in its own history
 (`Wallet::receive_proof`, the incoming-coin relation's tie, hash-only).
 Nothing less than the sender's proof credits a coin: the bare `CoinCode` a
-`send` prints is the sender's own handle for `coin-proof`, carrying no time
+`create-coin` prints is the sender's own handle for `deliver`, carrying no time
 and no proof, and a receiver refuses it. A coin's validity/uniqueness lives in
 the account's client-side PCD (stubbed here), not in a DA publication.
 

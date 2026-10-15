@@ -3,6 +3,17 @@
 Read for account keys, signing retries, recovery, or wallet service changes.
 See [payment objects](protocol.md) for coin commitments.
 
+`WalletService` (`crates/wallet/src/service.rs`) is the wallet SDK the CLI and
+the browser wallet both run on. Its functions follow the spec's payment flow:
+`create_outgoing_coin` (Send), `publish` (exclusion proof, then sign and
+submit the sigil), `ratchet` (Ratchet), `deliver` (the coin proof to a courier,
+a file or the platform's download), `receive` (Receive, from a handoff or this
+wallet's courier) and `update_ledger_state` (Update ledger state); `pay` runs
+the sender side for many recipients on one sigil, waiting up to a
+caller-given timeout with a caller-supplied `sleep`. Service endpoints are
+deployment configuration: each frontend builds the `Network` from its own
+flags or config, and the keyfile never stores them.
+
 ## Client root-update
 
 A client fetches proofs from a vRPC, or an archive behind it, neither of which

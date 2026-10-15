@@ -1,6 +1,6 @@
 ---
 name: glass-wallet
-description: Change or debug Glass Coins send, finalise, ratchet, receive, keyfile recovery, or shared CLI/WASM payment flows. Use for wallet state and payment orchestration work.
+description: Change or debug Glass Coins create-coin, publish, ratchet, deliver, receive, pay, keyfile recovery, or shared CLI/WASM payment flows. Use for wallet state and payment orchestration work.
 ---
 
 # Wallet flow changes
@@ -10,8 +10,9 @@ Read [wallet lifecycle](../../../docs/wallet.md) and the relevant part of
 
 1. Trace the caller through `WalletService` in `crates/wallet/src/service.rs`,
    `Wallet` in `wallet.rs`, and the account transition in core. CLI and WASM
-   delegate to the same service; place shared behavior there.
-2. Trace persistence around every external call. `finalise` stores the signed
+   delegate to the same service; place shared behavior there. Each `Wallet`
+   transition runs its spec relation and stores the returned account proof.
+2. Trace persistence around every external call. `publish` stores the signed
    pending sigil before submission. A retry sends identical bytes; account
    mutation while pending is refused. `UnknownAnchor` keeps it pending;
    `StaleAnchor` requires authenticated death evidence before replacement.
@@ -19,10 +20,12 @@ Read [wallet lifecycle](../../../docs/wallet.md) and the relevant part of
 3. Trace receipt through `CoinProof`, the pinned validator and history proof,
    recipient opening, and identifier-based replay check. A `CoinCode` is only
    the sender's handle. A coin's time comes from the proof's account anchor.
-4. For recovery changes, preserve the persisted pending sigil, coin witnesses,
-   and counters. The seed does not restore the full wallet.
-   `Wallet::build` reconstructs keys and validates coin roots and pending fields;
-   a keyfile schema change needs an explicit version/compatibility decision.
+4. For recovery changes, preserve the persisted pending sigil and its
+   exclusion range, the account proof, coin witnesses, and counters. The seed
+   does not restore the full wallet. `Wallet::build` reconstructs keys and
+   validates coin roots, the account proof and pending fields; a keyfile
+   schema change bumps `KEYFILE_FORMAT` (no migration while the protocol has
+   no users).
 5. Reproduce the affected flow with in-memory DA and local storage. Run
    `cargo test --locked -p glass-wallet` and
    `cargo test --locked -p glass-cli --test wallet_service`.

@@ -11,7 +11,9 @@ below is an implementation guide, not an exhaustive conformance or security audi
   commitments, BIP340 verification, and Merkle/MMR openings are executable.
   All ledger shapes maintain the same root. Persistence has checkpoint/reopen
   and crash-recovery tests. See [consensus](consensus.md).
-- The account relations check concrete witnesses and output states in Rust.
+- The account relations check concrete witnesses and output states in Rust,
+  and the wallet runs them on its own transitions and keeps the account proof
+  they return.
   Amount checks use `MAX_MONEY` and checked arithmetic. Received coins occupy
   an SMT keyed by identifier; sent coins occupy an append-only MMR with a
   `finalised_index`. See [relations](relations.md) and [coin formats](protocol.md).
