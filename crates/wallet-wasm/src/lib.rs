@@ -403,7 +403,7 @@ struct DeliveredView {
 impl DeliveredView {
     fn new(id: u64, delivered: Result<Delivered, glass_wallet::service::Error>) -> Self {
         let (delivered, proof, error) = match delivered {
-            Ok(Delivered::Courier) => (Some("courier"), None, None),
+            Ok(Delivered::Courier { .. }) => (Some("courier"), None, None),
             Ok(Delivered::Download(proof)) => (Some("download"), Some(proof.to_string()), None),
             Err(e) => (None, None, Some(e.to_string())),
         };

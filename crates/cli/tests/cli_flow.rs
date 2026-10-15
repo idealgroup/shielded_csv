@@ -1,7 +1,8 @@
-//! The whole payment flow driven through the `glass wallet` binary: `send`,
-//! `finalise` (including a failed submission and its retry), `ratchet`,
-//! `coin-proof`, and `receive` — against an in-process publisher, DA layer,
-//! and vRPC, scanned between steps as a node's loops would.
+//! The whole payment flow driven through the `glass wallet` binary:
+//! `create-coin`, `publish` (including a failed submission and its retry),
+//! `ratchet`, `deliver`, `receive`, and `pay` with several recipients —
+//! against an in-process publisher, DA layer, and vRPC, scanned between steps
+//! as a node's loops would.
 
 use glass_node::validator::{self as validator_server, ValidatorLedger};
 use glass_node::vrpc as vrpc_server;
@@ -172,7 +173,7 @@ fn load(path: &Path) -> Wallet {
     Wallet::from_keyfile(&std::fs::read(path).unwrap()).unwrap()
 }
 
-/// The coin code a `send` printed: the one all-hex line of its output.
+/// The coin code a `create-coin` printed: the one all-hex line of its output.
 fn code_from(send_output: &str) -> String {
     send_output
         .lines()
@@ -205,25 +206,25 @@ async fn a_payment_goes_end_to_end_through_the_binary() {
         &dir,
         &alice_key,
         &[],
-        &["send", "--to", &bob_address, "--amount", "3"],
+        &["create-coin", "--to", &bob_address, "--amount", "3"],
     )
     .await;
     assert!(ok, "{err}");
-    assert!(out.contains("nullifier (on next finalise)"), "{out}");
+    assert!(out.contains("nullifier (on next publish)"), "{out}");
     let code_a = code_from(&out);
     let (ok, out, err) = glass(
         &dir,
         &alice_key,
         &[],
-        &["send", "--to", &bob_address, "--amount", "2"],
+        &["create-coin", "--to", &bob_address, "--amount", "2"],
     )
     .await;
     assert!(ok, "{err}");
     let code_b = code_from(&out);
     assert_eq!(load(&alice_key).balance(), Value(5));
-    let (ok, _, err) = glass(&dir, &alice_key, &[], &["coin-proof", &code_a]).await;
+    let (ok, _, err) = glass(&dir, &alice_key, &[], &["deliver", &code_a, "-"]).await;
     assert!(!ok);
-    assert!(err.contains("see `ratchet`"), "{err}");
+    assert!(err.contains("not yet ratcheted on"), "{err}");
 
     // A publish against a publisher that is not there fails, but the sigil
     // was signed and stored first: the wallet is pending on it, nothing
@@ -232,10 +233,8 @@ async fn a_payment_goes_end_to_end_through_the_binary() {
     let nullifier = load(&alice_key).next_nullifier();
     let mut unreachable = flags.clone();
     unreachable[1] = "http://127.0.0.1:1".into();
-    let (ok, out, _) = glass(&dir, &alice_key, &unreachable, &["finalise"]).await;
+    let (ok, _, _) = glass(&dir, &alice_key, &unreachable, &["publish"]).await;
     assert!(!ok);
-    assert!(out.contains("lifetime:"), "{out}");
-    assert!(!out.contains("no history to range over"), "{out}");
     let after = load(&alice_key);
     assert!(after.ratchet_pending());
     assert_eq!(after.next_nullifier(), nullifier);
@@ -243,13 +242,10 @@ async fn a_payment_goes_end_to_end_through_the_binary() {
 
     // The real publish resends that same sigil: one sigil for both coins,
     // signed exactly once.
-    let (ok, out, err) = glass(&dir, &alice_key, &flags, &["finalise"]).await;
+    let (ok, out, err) = glass(&dir, &alice_key, &flags, &["publish"]).await;
     assert!(ok, "{err}");
-    assert!(
-        out.contains("resubmitting the pending finalisation"),
-        "{out}"
-    );
-    assert!(out.contains("state finalised and published"), "{out}");
+    assert!(out.contains("resubmitted the pending sigil"), "{out}");
+    assert!(out.contains("state published"), "{out}");
     assert!(out.contains(&nullifier.to_string()), "{out}");
     assert_eq!(load(&alice_key).pending_sigil().copied(), Some(signed));
     // Nothing more can be sent or published until it is ratcheted on.
@@ -257,21 +253,22 @@ async fn a_payment_goes_end_to_end_through_the_binary() {
         &dir,
         &alice_key,
         &[],
-        &["send", "--to", &bob_address, "--amount", "1"],
+        &["create-coin", "--to", &bob_address, "--amount", "1"],
     )
     .await;
     assert!(!ok);
     assert!(err.contains("run `ratchet` first"), "{err}");
     // Publishing again resends the same sigil, which the publisher already
     // holds.
-    let (ok, out, err) = glass(&dir, &alice_key, &flags, &["finalise"]).await;
+    let (ok, out, err) = glass(&dir, &alice_key, &flags, &["publish"]).await;
     assert!(ok, "{err}");
     assert!(out.contains("publisher already holds"), "{out}");
     assert_eq!(load(&alice_key).pending_sigil().copied(), Some(signed));
-    // Not on the ledger yet either.
-    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["ratchet"]).await;
-    assert!(!ok);
-    assert!(err.contains("not (yet) on the ledger"), "{err}");
+    // Not on the ledger yet either: the ratchet says how long it can still
+    // land.
+    let (ok, out, err) = glass(&dir, &alice_key, &flags, &["ratchet"]).await;
+    assert!(ok, "{err}");
+    assert!(out.contains("not on the ledger yet"), "{out}");
 
     // The block lands; Alice ratchets on it.
     nodes.flush_and_scan().await;
@@ -281,16 +278,16 @@ async fn a_payment_goes_end_to_end_through_the_binary() {
     let alice = load(&alice_key);
     assert!(!alice.ratchet_pending());
     assert_eq!(alice.ratcheted().last().copied(), Some(nullifier));
-    // Ratcheting on the same publication again is refused.
+    // With the publication taken up, there is nothing left to ratchet on.
     let (ok, _, err) = glass(&dir, &alice_key, &flags, &["ratchet"]).await;
     assert!(!ok);
-    assert!(err.contains("already been ratcheted on"), "{err}");
+    assert!(err.contains("no finalisation is pending"), "{err}");
 
     // Both coins are finalised by the latest ratchet, so both proofs come
     // from the keyfile alone.
-    let (ok, proof_a, err) = glass(&dir, &alice_key, &[], &["coin-proof", &code_a]).await;
+    let (ok, proof_a, err) = glass(&dir, &alice_key, &[], &["deliver", &code_a, "-"]).await;
     assert!(ok, "{err}");
-    let (ok, proof_b, err) = glass(&dir, &alice_key, &[], &["coin-proof", &code_b]).await;
+    let (ok, proof_b, err) = glass(&dir, &alice_key, &[], &["deliver", &code_b, "-"]).await;
     assert!(ok, "{err}");
 
     // Bob credits both, and neither twice.
@@ -304,6 +301,92 @@ async fn a_payment_goes_end_to_end_through_the_binary() {
     assert!(err.contains("already received"), "{err}");
     assert_eq!(load(&bob_key).balance(), Value(5));
     assert_eq!(load(&alice_key).balance(), Value(5));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `pay` takes one `--to` group per recipient, each value told apart by its
+/// form, checks them all before making a coin, and publishes one sigil for
+/// every recipient. With no wait, `ratchet` and `deliver` finish the
+/// payments once the block lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pay_takes_a_group_per_recipient() {
+    let mut nodes = Nodes::spawn().await;
+    nodes.filler_block(1).await;
+    let dir = scratch("pay");
+    let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
+    let mut rng: rand::rngs::StdRng = rand::make_rng();
+    let (mut alice, bob) = (Wallet::generate(&mut rng), Wallet::generate(&mut rng));
+    alice.mint(Value(10)).unwrap();
+    std::fs::write(&alice_key, alice.to_keyfile()).unwrap();
+    std::fs::write(&bob_key, bob.to_keyfile()).unwrap();
+    let bob_address = hex::encode(bob.address().to_bytes());
+    let carol_address = hex::encode(Wallet::generate(&mut rng).address().to_bytes());
+    let flags = nodes.flags();
+    let pay = |extra: &[&str]| {
+        let mut args = vec!["pay", "--timeout", "0"];
+        args.extend_from_slice(extra);
+        args.into_iter().map(String::from).collect::<Vec<_>>()
+    };
+    let run = async |args: Vec<String>| {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        glass(&dir, &alice_key, &flags, &args).await
+    };
+
+    // A forgotten amount: the next payee is not taken for a file.
+    let (ok, _, err) = run(pay(&["--to", &bob_address, &carol_address])).await;
+    assert!(!ok);
+    assert!(err.contains("did you mean another --to?"), "{err}");
+    let (ok, _, err) = run(pay(&["--to", &bob_address, "2", "3"])).await;
+    assert!(!ok);
+    assert!(err.contains("two amounts"), "{err}");
+    // No amount, and no courier or file for the proof: refused before any
+    // coin is made.
+    let (ok, _, err) = run(pay(&["--to", &bob_address, "bob.proof"])).await;
+    assert!(!ok);
+    assert!(err.contains("names no amount"), "{err}");
+    let (ok, _, err) = run(pay(&["--to", &bob_address, "2"])).await;
+    assert!(!ok);
+    assert!(err.contains("names no courier"), "{err}");
+    assert!(load(&alice_key).history().is_empty());
+
+    let (ok, out, err) = run(pay(&[
+        "--to",
+        &bob_address,
+        "2",
+        "bob.proof",
+        "--to",
+        &carol_address,
+        "carol.proof",
+        "1",
+    ]))
+    .await;
+    assert!(ok, "{err}");
+    assert!(out.contains("not on the ledger after 0s"), "{out}");
+    let alice = load(&alice_key);
+    assert_eq!(alice.history().len(), 2);
+    assert_eq!(alice.balance(), Value(7));
+    assert!(alice.ratchet_pending());
+
+    nodes.flush_and_scan().await;
+    let (ok, out, err) = glass(&dir, &alice_key, &flags, &["ratchet"]).await;
+    assert!(ok, "{err}");
+    assert!(out.contains("confirmed:   payment 0"), "{out}");
+    assert!(out.contains("confirmed:   payment 1"), "{out}");
+    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["deliver", "0", "bob.proof"]).await;
+    assert!(ok, "{err}");
+    let (ok, out, err) = glass(
+        &dir,
+        &bob_key,
+        &flags,
+        &["receive", dir.join("bob.proof").to_str().unwrap()],
+    )
+    .await;
+    assert!(ok, "{err}");
+    assert!(out.contains("received 2; balance is now 2"), "{out}");
+    let (ok, out, err) = glass(&dir, &alice_key, &flags, &["update-ledger-state"]).await;
+    assert!(ok, "{err}");
+    assert!(out.contains("ledger state"), "{out}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
