@@ -395,6 +395,31 @@ impl PrivateKey {
     }
 }
 
+/// The BIP340 message a publisher's receipt is over:
+///
+/// ```text
+/// H(0x07 ‖ publisher ‖ nullifier ‖ cm(σ) ‖ anchor ‖ sig)   // 1 + 32 + 160 bytes
+/// ```
+///
+/// the publisher's key and the sigil whole, in its
+/// [`canonical_bytes`](Sigil::canonical_bytes) form. A receipt promises the
+/// sigil will be ingested; the key inside the preimage keeps it from being
+/// lifted onto another publisher. **Protocol format.**
+pub fn receipt_message(publisher: &PublicKey, sigil: &Sigil) -> Message {
+    let mut preimage = [0u8; 1 + 32 + SIGIL_BYTES];
+    preimage[0] = tag::RECEIPT_MESSAGE;
+    preimage[1..33].copy_from_slice(&publisher.to_bytes());
+    preimage[33..].copy_from_slice(&sigil.canonical_bytes());
+    Message::from_digest(hash_bytes(&preimage))
+}
+
+/// Whether `receipt` is `publisher`'s receipt for `sigil`.
+pub fn verify_receipt(publisher: &PublicKey, sigil: &Sigil, receipt: &Signature) -> bool {
+    SECP256K1
+        .verify_schnorr(&receipt.0, &receipt_message(publisher, sigil), &publisher.0)
+        .is_ok()
+}
+
 /// A publisher's **protocol identity**: the BIP340 key it signs published
 /// bundles with (see [`Bundle`]).
 ///
@@ -414,6 +439,13 @@ impl PublisherKey {
     /// what ingest attributes accepted sigils to.
     pub fn public(&self) -> PublicKey {
         PublicKey(XOnlyPublicKey::from_keypair(&self.0).0)
+    }
+
+    /// Sign the receipt for `sigil`: the promise that it will be ingested.
+    pub fn receipt(&self, sigil: &Sigil) -> Signature {
+        Signature(
+            SECP256K1.sign_schnorr_no_aux_rand(&receipt_message(&self.public(), sigil), &self.0),
+        )
     }
 
     /// Sign `sigils` into a publishable [`Bundle`].
@@ -473,6 +505,25 @@ mod tests {
         let mut msg = a.msg;
         msg.0[0] ^= 1;
         assert_ne!(inclusion_leaf(&a.nullifier(), &msg, &a.sig, &p), leaf);
+    }
+
+    /// The receipt message is protocol format, so it is pinned; a receipt
+    /// verifies only for its own sigil under its own publisher.
+    #[test]
+    fn receipts_are_pinned_and_bind_sigil_and_publisher() {
+        let key = test_publisher();
+        assert_eq!(
+            hex::encode(receipt_message(&key.public(), &sigil(1)).as_ref()),
+            "01eacef0da8b2741adf02737ea5354257c95067189769dafbf0505a1bca0be4b"
+        );
+        let receipt = key.receipt(&sigil(1));
+        assert!(verify_receipt(&key.public(), &sigil(1), &receipt));
+        assert!(!verify_receipt(&key.public(), &sigil(2), &receipt));
+        assert!(!verify_receipt(
+            &publisher_key(9).public(),
+            &sigil(1),
+            &receipt
+        ));
     }
 
     #[test]

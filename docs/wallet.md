@@ -112,8 +112,18 @@ cannot arise from the wallet's own retries.
 `WalletService::publish` persists the signed sigil *before* submitting it
 (`crates/wallet/src/service.rs`). A failed submit leaves the account pending on that
 sigil, and the next `publish` resends it unchanged; the publisher accepts the
-same sigil again. The service treats a `409` as a completed submission (for
-`in-ledger` it is); the subsequent `ratchet` must still match the accepted
+same sigil again. Accepting answers with a **receipt**: the publisher's
+signature over the sigil (`receipt_message`), promising it will be ingested.
+`publish` requires the pinned publisher key (`Network::publisher_key`,
+`[publisher] pubkey`, `--publisher-key`), verifies the receipt against it and
+the pending sigil, and keeps it with the pending sigil (`Pending::receipt`,
+keyfile format 8). The payment is then **preconfirmed**: certain to land, not
+yet in the ledger, and the account makes no other transition until it lands
+and is ratcheted on. A `409 in-ledger` means the sigil already landed after an
+attempt whose answer was lost, and `publish` proceeds without a receipt; a
+`409 conflict` (a different sigil under the key, e.g. from an old keyfile) is
+an error. `429 backlogged` leaves the sigil pending, and `pay` resends it
+until its timeout. The subsequent `ratchet` must still match the accepted
 publication to the exact pending sigil.
 The publisher refuses a stale-anchored sigil at `submit`
 (`SubmitError::StaleAnchor`, the same rule ingest applies, via

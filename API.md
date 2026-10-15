@@ -17,7 +17,7 @@ root the service looks up in its own history.
 |---|---|
 | `GET /health` | `OK` |
 | `GET /status` | `{ pending, window_blocks }` |
-| `POST /tx` | Submit a wire-encoded `Transaction`; `200` once the sigil is durably accepted, which makes it certain to be ingested — the same sigil again is accepted again. Refusals start with a code word: `400` malformed/bad proof or signature; `409 in-ledger` nullifier spent for the next block; `409 conflict` a different sigil under the nullifier is queued or in flight; `422 stale` anchor older than the ledger's last `A` roots, so no block would accept it; `429 backlogged` too many bundles ahead for the anchor to stay admissible — resend later; `503 behind` anchor is a root this publisher has not seen yet (it may be behind the vRPC that signed it) — resend later. |
+| `POST /tx` | Submit a wire-encoded `Transaction`; `200` once the sigil is durably accepted, which makes it certain to be ingested, with the 64-byte BIP340 receipt promising so (octet-stream; `receipt_message` in `claim::sigil`) — the same sigil again is accepted again, with the same receipt. Refusals start with a code word: `400` malformed/bad proof or signature; `409 in-ledger` nullifier spent for the next block; `409 conflict` a different sigil under the nullifier is queued or in flight; `422 stale` anchor older than the ledger's last `A` roots, so no block would accept it; `429 backlogged` too many bundles ahead for the anchor to stay admissible — resend later; `503 behind` anchor is a root this publisher has not seen yet (it may be behind the vRPC that signed it) — resend later. |
 
 ## vRPC
 

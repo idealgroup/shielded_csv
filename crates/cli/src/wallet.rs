@@ -51,7 +51,7 @@ use glass_wallet::service::{
 };
 use glass_wallet::storage::FileStorage;
 use glass_wallet::transport::ReqwestTransport;
-use glass_wallet::{CoinCode, Direction, Network, Transfer, WalletService};
+use glass_wallet::{CoinCode, Direction, Network, Status, Transfer, WalletService};
 
 #[derive(Args, Debug)]
 pub struct WalletArgs {
@@ -76,6 +76,10 @@ pub struct WalletArgs {
     /// attested.
     #[arg(long)]
     validator_url: Option<String>,
+    /// The publisher's x-only pubkey (hex, 32 bytes): `publish` checks the
+    /// publisher's receipt against it. Defaults to `[publisher] pubkey`.
+    #[arg(long)]
+    publisher_key: Option<String>,
     /// The uniqueness window `B`, overriding `window` in the config file. Only
     /// set this to talk to a network running a different `B`.
     #[arg(long)]
@@ -226,6 +230,7 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
         vrpc,
         validator,
         validator_url,
+        publisher_key,
         window,
         archive,
         courier,
@@ -250,6 +255,10 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
         validator: validator
             .or(file.validator.pubkey.clone())
             .map(|key| parse_validator(&key))
+            .transpose()?,
+        publisher_key: publisher_key
+            .or(file.publisher.pubkey.clone())
+            .map(|key| parse_key("--publisher-key", &key))
             .transpose()?,
         validator_url: validator_url.or(file.wallet_validator()),
         window_blocks: window.or(file.window).unwrap_or(B),
@@ -402,7 +411,11 @@ fn history(wallet: &WalletService) {
             "{:>3}  {when:>10}  {dir:<8} {sign}{:<8} {:<9} {}",
             t.id,
             t.amount.0,
-            format!("{:?}", t.status).to_lowercase(),
+            match t.status {
+                // Accepted by the publisher, whose receipt promises it lands.
+                Status::Published => "preconfirmed".to_string(),
+                status => format!("{status:?}").to_lowercase(),
+            },
             hex::encode(t.counterparty.to_bytes()),
         );
         if let Some(link) = wallet.explorer_url(t).or_else(|| t.txid.clone()) {
@@ -530,9 +543,9 @@ fn print_published(published: &glass_wallet::service::Finalised) {
         println!("resubmitted the pending sigil");
     }
     if published.already_published {
-        println!("note: the publisher already holds this sigil");
+        println!("note: this sigil is already in the ledger");
     }
-    println!("state published");
+    println!("state published (preconfirmed: the publisher's receipt promises it lands)");
     println!("  nullifier: {}", published.nullifier);
 }
 
@@ -669,9 +682,14 @@ async fn receive(wallet: &mut WalletService, proof: Option<&str>) -> anyhow::Res
 }
 
 fn parse_validator(s: &str) -> anyhow::Result<XOnlyPublicKey> {
+    parse_key("--validator", s)
+}
+
+fn parse_key(flag: &str, s: &str) -> anyhow::Result<XOnlyPublicKey> {
     let bytes: [u8; 32] = hex::decode(s.trim())
-        .context("--validator must be hex")?
+        .with_context(|| format!("{flag} must be hex"))?
         .try_into()
-        .map_err(|_| anyhow::anyhow!("--validator must be 32 bytes (64 hex chars)"))?;
-    XOnlyPublicKey::from_slice(&bytes).context("--validator is not a valid x-only public key")
+        .map_err(|_| anyhow::anyhow!("{flag} must be 32 bytes (64 hex chars)"))?;
+    XOnlyPublicKey::from_slice(&bytes)
+        .with_context(|| format!("{flag} is not a valid x-only public key"))
 }

@@ -43,11 +43,14 @@ use crate::validator::{AttestError, ValidatorClient};
 use crate::vrpc::VrpcClient;
 use crate::{CoinCode, CoinProof, Direction, Transfer, Wallet, WalletError};
 use glass_core::account::BalanceError;
-use glass_core::claim::sigil::Nullifier;
+use glass_core::claim::sigil::{Nullifier, verify_receipt};
 use glass_core::hash::Digest;
 use glass_core::ledger::{StateRoot, mmr::MmrConsistencyProof};
 use glass_core::relations::exclusion::ExclusionEvidence;
-use glass_core::resource::{id::Address, value::Value};
+use glass_core::resource::{
+    id::{Address, PublicKey},
+    value::Value,
+};
 use glass_core::vrpc::{InclusionResponse, RangeNonInclusionResponse};
 
 /// The services a wallet talks to. `vrpc`, `validator` and `validator_url`
@@ -73,6 +76,9 @@ pub struct Network {
     pub chain: Chain,
     /// The validator whose signed roots proofs are pinned to.
     pub validator: Option<XOnlyPublicKey>,
+    /// The permissioned publisher, whose receipts `publish` verifies; required
+    /// to publish.
+    pub publisher_key: Option<XOnlyPublicKey>,
     /// Validator REST endpoint: the only service that has to hold that
     /// validator's key.
     pub validator_url: Option<String>,
@@ -405,6 +411,9 @@ pub enum Error {
     /// The publisher has not yet scanned the block the sigil's anchor
     /// names; the finalisation stays pending and is resent later.
     PublisherBehind,
+    /// The publisher has too many bundles queued for the sigil's anchor to
+    /// stay admissible; the finalisation stays pending and is resent later.
+    PublisherBacklogged,
     /// The finalisation's sigil is not on the ledger (yet).
     NotOnLedger,
     /// No finalisation awaits its ratchet.
@@ -456,6 +465,10 @@ impl std::fmt::Display for Error {
                 f,
                 "the publisher has not yet scanned the block the sigil's anchor names; the \
                  finalisation stays pending — finalise again once it has caught up"
+            ),
+            Error::PublisherBacklogged => write!(
+                f,
+                "the publisher is backlogged; the finalisation stays pending — publish again later"
             ),
             Error::NotOnLedger => write!(
                 f,
@@ -886,7 +899,16 @@ impl WalletService {
         }
         self.persist().await?;
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
-        let published = self.publish().await?;
+        let published = loop {
+            match self.publish().await {
+                Err(Error::PublisherBacklogged) if waited < timeout => {
+                    let step = POLL.min(timeout - waited);
+                    sleep(step).await;
+                    waited += step;
+                }
+                result => break result?,
+            }
+        };
 
         let ratcheted = if timeout.is_zero() {
             None
@@ -953,6 +975,9 @@ impl WalletService {
     pub async fn publish(&mut self) -> Result<Finalised, Error> {
         let publisher =
             PublisherClient::with_transport(&self.network.publisher, self.transport.clone());
+        let publisher_key = self.network.publisher_key.ok_or(Error::MissingConfig(
+            "publisher_key is required to publish: the publisher's receipt is checked against it",
+        ))?;
         let mut resigned = false;
         let mut resubmitted = false;
         let mut checks = None;
@@ -977,12 +1002,23 @@ impl WalletService {
                 }
             };
             match publisher.submit(&tx).await {
-                Ok(()) => break (tx, false),
-                // The publisher already holds a sigil under this nullifier —
-                // the wallet's is the only one it ever signed, so that is
-                // this sigil, taken on an earlier attempt whose answer was
-                // lost.
-                Err(e) if e.is_already_submitted() => break (tx, true),
+                // The receipt: the publisher's promise that this sigil will
+                // be ingested.
+                Ok(receipt) => {
+                    if !verify_receipt(&PublicKey(publisher_key), &tx.sigil, &receipt) {
+                        return Err(Error::InvalidProof(
+                            "the publisher's receipt does not verify for this sigil under the \
+                             pinned publisher key",
+                        ));
+                    }
+                    self.wallet.set_receipt(receipt);
+                    break (tx, false);
+                }
+                // The nullifier is already spent — the wallet's is the only
+                // sigil it ever signed under it, so this one landed after an
+                // earlier attempt whose answer was lost.
+                Err(e) if e.is_in_ledger() => break (tx, true),
+                Err(e) if e.is_backlogged() => return Err(Error::PublisherBacklogged),
                 // The publisher is behind the vRPC that signed the anchor.
                 // Nothing is wrong with the sigil; it stays pending.
                 Err(e) if e.is_unknown_anchor() => return Err(Error::PublisherBehind),

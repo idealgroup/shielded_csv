@@ -3,6 +3,7 @@
 
 use crate::rpc::HttpClient;
 use crate::transport::{SharedTransport, TransportError, UNBOUNDED};
+use glass_core::claim::sigil::Signature;
 use glass_core::transaction::Transaction;
 
 /// A thin HTTP client for a publisher endpoint. Wraps the shared
@@ -34,12 +35,17 @@ pub enum ClientError {
 }
 
 impl ClientError {
-    /// Whether the publisher rejected the transaction with `409 Conflict` — the
-    /// nullifier is already spent in the window or already queued, i.e. this
-    /// exact sigil was already accepted (e.g. by a prior attempt whose response
-    /// was lost). Idempotent callers can treat this as success.
-    pub fn is_already_submitted(&self) -> bool {
-        matches!(self, ClientError::Rejected { status: 409, .. })
+    /// Whether the publisher answered `409 in-ledger`: the nullifier is
+    /// already spent for the next block. The wallet signs one sigil per key,
+    /// so that is this sigil, landed after an attempt whose answer was lost.
+    pub fn is_in_ledger(&self) -> bool {
+        matches!(self, ClientError::Rejected { status: 409, message } if message.starts_with("in-ledger"))
+    }
+
+    /// Whether the publisher answered `429 backlogged`: too many bundles are
+    /// ahead for the sigil's anchor to stay admissible. Resend it later.
+    pub fn is_backlogged(&self) -> bool {
+        matches!(self, ClientError::Rejected { status: 429, .. })
     }
 
     /// Whether the publisher rejected the transaction with
@@ -93,8 +99,10 @@ impl PublisherClient {
         }
     }
 
-    /// Submit a transaction to the publisher's `POST /tx` endpoint.
-    pub async fn submit(&self, tx: &Transaction) -> Result<(), ClientError> {
+    /// Submit a transaction to the publisher's `POST /tx` endpoint, returning
+    /// its receipt: the publisher's signature promising the sigil will be
+    /// ingested. The caller verifies it against the pinned publisher key.
+    pub async fn submit(&self, tx: &Transaction) -> Result<Signature, ClientError> {
         let res = self
             .http
             .transport()
@@ -106,7 +114,9 @@ impl PublisherClient {
             )
             .await?;
         if res.is_success() {
-            Ok(())
+            secp256k1::schnorr::Signature::from_slice(&res.body)
+                .map(Signature)
+                .map_err(|_| ClientError::Malformed)
         } else {
             Err(ClientError::Rejected {
                 status: res.status,

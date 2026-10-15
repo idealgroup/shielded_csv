@@ -226,6 +226,8 @@ struct NetworkConfig {
     chain: String,
     validator: Option<String>,
     validator_url: Option<String>,
+    /// The publisher's x-only key, whose receipts `publish` checks.
+    publisher_key: Option<String>,
     window_blocks: u32,
     /// The DA chain's block explorer, e.g. `https://mutinynet.com`.
     explorer: Option<String>,
@@ -241,6 +243,14 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
                 .map_err(|_| error("validator is not a valid x-only public key"))
         })
         .transpose()?;
+    let publisher_key = config
+        .publisher_key
+        .as_deref()
+        .map(|hex| {
+            secp256k1::XOnlyPublicKey::from_slice(&parse_hash32(hex)?)
+                .map_err(|_| error("publisher_key is not a valid x-only public key"))
+        })
+        .transpose()?;
     let chain = match config.chain.as_str() {
         "main" => Chain::Main,
         "test" => Chain::Test,
@@ -254,6 +264,7 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         courier: config.courier,
         chain,
         validator,
+        publisher_key,
         validator_url: config.validator_url,
         window_blocks: config.window_blocks,
         explorer: config.explorer,

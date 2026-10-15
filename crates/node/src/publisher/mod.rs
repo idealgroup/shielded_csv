@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::da::NullifierDa;
-use glass_core::claim::sigil::{PublisherKey, Sigil, decode_bundle, encode_bundle};
+use glass_core::claim::sigil::{PublisherKey, Sigil, Signature, decode_bundle, encode_bundle};
 use glass_core::hash::{Digest, hash_bytes};
 use glass_core::ledger::{
     BlockOutcome, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, SigilStore, share,
@@ -344,14 +344,16 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     }
 
     /// Accept a client's sigil into the publication queue, durably, so that
-    /// it is certain to be ingested; see the module documentation for why.
+    /// it is certain to be ingested — see the module documentation for why —
+    /// and return the receipt promising so
+    /// ([`receipt_message`](glass_core::claim::sigil::receipt_message)).
     ///
     /// Uniqueness is enforced from the publisher's own consensus view, not
     /// from a client-supplied proof: in the real protocol the nullifier's
     /// uniqueness is proven inside the client PCD, so nothing about it is
     /// transported alongside the sigil. The same sigil submitted again is
     /// accepted again, unchanged.
-    pub fn submit(&mut self, sigil: Sigil) -> Result<(), SubmitError> {
+    pub fn submit(&mut self, sigil: Sigil) -> Result<Signature, SubmitError> {
         if !sigil.verify(&sigil.sig) {
             return Err(SubmitError::InvalidSignature);
         }
@@ -364,7 +366,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             .find(|held| held.nullifier() == nullifier)
         {
             return if *held == sigil {
-                Ok(())
+                Ok(self.key.receipt(&sigil))
             } else {
                 Err(SubmitError::Conflict)
             };
@@ -397,7 +399,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         drop(validator);
         self.queue.push(sigil);
         self.save_queue();
-        Ok(())
+        Ok(self.key.receipt(&sigil))
     }
 
     /// Republish whatever the DA layer lost, then publish the next bundle if
@@ -628,7 +630,7 @@ mod tests {
         assert_eq!(publisher.submit(unseen), Err(SubmitError::UnknownAnchor));
         // A root the ledger has had is judged on freshness instead: the
         // genesis root is fresh on a new ledger.
-        assert_eq!(publisher.submit(sigil(9)), Ok(()));
+        assert!(publisher.submit(sigil(9)).is_ok());
     }
 
     /// A sigil whose anchor has aged past `A` roots is refused at submit,
@@ -644,7 +646,7 @@ mod tests {
         }
         assert_eq!(publisher.submit(sigil(7)), Err(SubmitError::StaleAnchor));
         let fresh = glass_core::testing::sigil_anchored(7, anchor);
-        assert_eq!(publisher.submit(fresh), Ok(()));
+        assert!(publisher.submit(fresh).is_ok());
     }
 
     /// One sigil per key: the same sigil again is accepted again, unchanged;
@@ -653,14 +655,19 @@ mod tests {
     #[tokio::test]
     async fn submit_holds_one_sigil_per_key() {
         let mut publisher = publisher(8);
-        assert_eq!(publisher.submit(sigil(1)), Ok(()));
-        assert_eq!(publisher.submit(sigil(1)), Ok(()));
+        let receipt = publisher.submit(sigil(1)).unwrap();
+        assert!(glass_core::claim::sigil::verify_receipt(
+            &publisher.publisher_pubkey(),
+            &sigil(1),
+            &receipt
+        ));
+        assert_eq!(publisher.submit(sigil(1)), Ok(receipt));
         assert_eq!(publisher.pending(), 1);
         assert_eq!(publisher.submit(other_sigil(1)), Err(SubmitError::Conflict));
 
         publisher.flush().await.unwrap();
         assert_eq!(publisher.pending(), 0);
-        assert_eq!(publisher.submit(sigil(1)), Ok(()));
+        assert!(publisher.submit(sigil(1)).is_ok());
         assert_eq!(publisher.pending(), 0, "already in flight");
         assert_eq!(publisher.submit(other_sigil(1)), Err(SubmitError::Conflict));
 
@@ -677,7 +684,7 @@ mod tests {
         // land before this sigil's own, so with one sigil per bundle the
         // queue holds `A` of them.
         for i in 0..u128::from(A) {
-            assert_eq!(publisher.submit(sigil(i)), Ok(()));
+            assert!(publisher.submit(sigil(i)).is_ok());
         }
         assert_eq!(publisher.submit(sigil(500)), Err(SubmitError::Backlogged));
 

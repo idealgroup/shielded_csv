@@ -237,7 +237,11 @@ async function getHistory(limit = 20) {
       status: ["confirmed", "delivered", "delivery_failed"].includes(t.status) ? "COMPLETED" : "PENDING",
       type: "TRANSFER",
       created: t.timestamp ? new Date(Number(t.timestamp) * 1000).toISOString() : null,
-      memo: t.status === "delivery_failed" ? "Couldn't reach the recipient's courier" : null,
+      memo: t.status === "delivery_failed"
+        ? "Couldn't reach the recipient's courier"
+        : t.status === "published"
+          ? "Preconfirmed: the publisher will include it"
+          : null,
       recipient: null,
     };
   });

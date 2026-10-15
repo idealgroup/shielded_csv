@@ -101,7 +101,7 @@ use serde::{Deserialize, Serialize};
 
 use glass_core::account::{AccountState, BalanceError};
 use glass_core::claim::coin::{Coin, CoinId};
-use glass_core::claim::sigil::{AccountStateCommitment, Nullifier, Sigil};
+use glass_core::claim::sigil::{AccountStateCommitment, Nullifier, Sigil, Signature};
 use glass_core::hash::Digest;
 use glass_core::ledger::StateRoot;
 use glass_core::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
@@ -174,7 +174,7 @@ pub struct Wallet {
 
 /// The keyfile format [`Persisted`] is written in. [`Wallet::from_keyfile`]
 /// refuses any other.
-const KEYFILE_FORMAT: u32 = 7;
+const KEYFILE_FORMAT: u32 = 8;
 
 /// A finalisation awaiting its ratchet: the sigil [`Wallet::finalise`]
 /// signed, and the exclusion range it was signed on — the next nullifier
@@ -184,6 +184,9 @@ const KEYFILE_FORMAT: u32 = 7;
 pub struct Pending {
     pub sigil: Sigil,
     pub exclusion: RangeNonInclusionResponse,
+    /// The publisher's receipt for the sigil, once it accepted it: its
+    /// promise that the sigil will be ingested.
+    pub receipt: Option<Signature>,
 }
 
 /// The persisted form of a wallet: the committed [`AccountState`] plus the
@@ -374,7 +377,9 @@ impl Wallet {
         // the state's own.
         // Its exclusion range is for the key it exposes and ends at the root
         // it anchors at.
-        if let Some(Pending { sigil, exclusion }) = &wallet.pending
+        if let Some(Pending {
+            sigil, exclusion, ..
+        }) = &wallet.pending
             && (sigil.pubkey != wallet.state.pubkey
                 || sigil.msg != wallet.commitment()
                 || sigil.anchor != wallet.state.ledger_state.digest()
@@ -811,6 +816,19 @@ impl Wallet {
         self.pending.as_ref().map(|pending| &pending.sigil)
     }
 
+    /// The publisher's receipt for the pending sigil, if it accepted it.
+    pub fn pending_receipt(&self) -> Option<&Signature> {
+        self.pending.as_ref()?.receipt.as_ref()
+    }
+
+    /// Keep the publisher's receipt for the pending sigil; the caller has
+    /// verified it.
+    pub fn set_receipt(&mut self, receipt: Signature) {
+        if let Some(pending) = &mut self.pending {
+            pending.receipt = Some(receipt);
+        }
+    }
+
     /// The exclusion range the pending sigil was signed on.
     pub fn pending_exclusion(&self) -> Option<&RangeNonInclusionResponse> {
         self.pending.as_ref().map(|pending| &pending.exclusion)
@@ -939,7 +957,11 @@ impl Wallet {
         let sigil = self
             .ephemeral_privkey()
             .sign_account_state(&self.commitment(), self.state.ledger_state.digest());
-        self.pending = Some(Pending { sigil, exclusion });
+        self.pending = Some(Pending {
+            sigil,
+            exclusion,
+            receipt: None,
+        });
         Ok(Transaction::new(sigil, TxProof))
     }
 
@@ -1344,7 +1366,8 @@ impl std::fmt::Display for WalletError {
             }
             WalletError::PublicationPending => write!(
                 f,
-                "a published transition is awaiting its ratchet — run `ratchet` first"
+                "the previous payment is not in the ledger yet (preconfirmed once the publisher \
+                 has accepted it); you can spend again once it lands — run `ratchet` first"
             ),
             WalletError::Unfinalised => write!(f, "coin has not been finalised by its sender"),
             WalletError::Balance(e) => write!(f, "{e}"),

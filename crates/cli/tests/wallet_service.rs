@@ -76,6 +76,11 @@ impl Nodes {
             courier: None,
             chain: Chain::Local,
             validator: Some(vpub),
+            publisher_key: Some(
+                PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap())
+                    .public()
+                    .0,
+            ),
             // The validator attests from the archive's ledger: the only key
             // holder, and the one node with every root.
             validator_url: Some(
@@ -566,9 +571,25 @@ async fn a_failed_submit_leaves_the_finalisation_pending() {
     let finalised = alice.publish().await.unwrap();
     assert!(finalised.resubmitted);
     assert!(!finalised.already_published);
+    // The publisher's receipt was checked against its pinned key and kept.
+    assert!(alice.wallet().pending_receipt().is_some());
     assert_eq!(finalised.checks, None);
     assert_eq!(finalised.nullifier, before.next_nullifier());
     assert_eq!(alice.history()[0].status, Status::Published);
+
+    // A receipt that does not verify under the pinned key is refused.
+    let wrong = Network {
+        publisher_key: Some(
+            PublisherKey::new(SecretKey::from_slice(&[8u8; 32]).unwrap())
+                .public()
+                .0,
+        ),
+        ..nodes.network.clone()
+    };
+    assert!(matches!(
+        reopen(wrong, pending.to_keyfile()).await.publish().await,
+        Err(Error::InvalidProof(_))
+    ));
 
     // Submitting it once more is accepted again, unchanged.
     let again = reopen(nodes.network.clone(), pending.to_keyfile())

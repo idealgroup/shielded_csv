@@ -119,6 +119,12 @@ impl Nodes {
             self.validator.clone(),
             "--validator-url".into(),
             self.validator_url.clone(),
+            "--publisher-key".into(),
+            hex::encode(
+                PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap())
+                    .public()
+                    .to_bytes(),
+            ),
             "--window".into(),
             "8".into(),
         ]

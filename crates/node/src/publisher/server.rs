@@ -9,7 +9,8 @@
 //! Routes:
 //! - `GET  /health` — liveness probe.
 //! - `GET  /status` — pending count and the uniqueness window.
-//! - `POST /tx`     — submit a bincode-encoded [`Transaction`].
+//! - `POST /tx`     — submit a bincode-encoded [`Transaction`]; answers its
+//!   64-byte receipt.
 
 use std::sync::Arc;
 
@@ -17,7 +18,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::State,
-    http::StatusCode,
+    http::{StatusCode, header},
     response::IntoResponse,
     routing::{get, post},
 };
@@ -114,7 +115,12 @@ where
 
     let mut publisher = state.publisher.lock().await;
     match publisher.submit(tx.sigil) {
-        Ok(()) => (StatusCode::OK, "accepted").into_response(),
+        Ok(receipt) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            receipt.0.serialize().to_vec(),
+        )
+            .into_response(),
         Err(e) => (submit_error_status(e), submit_error_message(e)).into_response(),
     }
 }

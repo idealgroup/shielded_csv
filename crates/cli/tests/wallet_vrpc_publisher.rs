@@ -108,7 +108,7 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
     assert_eq!(tx.sigil.nullifier(), nullifier);
 
     // The publisher accepts the bare sigil on its own consensus view.
-    assert_eq!(publisher.submit(tx.sigil), Ok(()));
+    assert!(publisher.submit(tx.sigil).is_ok());
 
     // Publish and scan the block back into both nodes, as the operators' scan
     // loops would.
@@ -219,7 +219,7 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
     // A copy that keeps pointing at the genesis key after it is spent.
     let stale = alice.clone();
     let (_coin, tx) = pay(&mut alice, Wallet::generate(&mut rng).address(), Value(3));
-    assert_eq!(publisher.submit(tx.sigil), Ok(()));
+    assert!(publisher.submit(tx.sigil).is_ok());
     publish_pending(&mut publisher, &mut vrpc, &mut scanner).await;
     // The publication landed: Alice ratchets on it, which rotates her key.
     let landed = vrpc.inclusion(tx.sigil.nullifier()).unwrap();
@@ -288,7 +288,7 @@ async fn filler_block(
     w.mint(Value(2)).unwrap();
     anchor(&mut w, vrpc, tip(vrpc));
     let (_coin, tx) = pay(&mut w, Wallet::generate(rng).address(), Value(1));
-    assert_eq!(publisher.submit(tx.sigil), Ok(()));
+    assert!(publisher.submit(tx.sigil).is_ok());
     publish_pending(publisher, vrpc, scanner).await;
 }
 
@@ -349,7 +349,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     anchor(&mut alice, &vrpc, proof.root);
     let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
     assert_eq!(alice.last_nullifier(), Some(nullifier));
-    assert_eq!(publisher.submit(tx.sigil), Ok(()));
+    assert!(publisher.submit(tx.sigil).is_ok());
     // The handoff string is what actually travels from Alice to Bob.
     let code: CoinCode = CoinCode::new(&coin).to_string().parse().unwrap();
     assert_eq!(code.recipient, bob.address().to_bytes());
@@ -377,7 +377,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
         let mut w = Wallet::generate(&mut rng);
         w.mint(Value(2)).unwrap();
         let (_c, t) = pay(&mut w, Wallet::generate(&mut rng).address(), Value(1));
-        assert_eq!(publisher.submit(t.sigil), Ok(()));
+        assert!(publisher.submit(t.sigil).is_ok());
         publisher.flush().await.unwrap();
         let block = scanner.next_block().await.unwrap();
         publisher
@@ -402,7 +402,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
         let mut w = Wallet::generate(&mut rng);
         w.mint(Value(2)).unwrap();
         let (_c, t) = pay(&mut w, Wallet::generate(&mut rng).address(), Value(1));
-        assert_eq!(publisher.submit(t.sigil), Ok(()));
+        assert!(publisher.submit(t.sigil).is_ok());
         publisher.flush().await.unwrap();
         let block = scanner.next_block().await.unwrap();
         publisher
@@ -478,7 +478,7 @@ async fn publish_scan_ingest_attributes_the_configured_publisher() {
     assert_eq!(alice.ledger_state(), archive.ledger().root());
     let nullifier = alice.next_nullifier();
     let (_coin, tx) = pay(&mut alice, Wallet::generate(&mut rng).address(), Value(3));
-    assert_eq!(publisher.submit(tx.sigil), Ok(()));
+    assert!(publisher.submit(tx.sigil).is_ok());
 
     // Flush to DA and scan the block back, as an operator's loop would.
     publisher.flush().await.unwrap();

@@ -152,6 +152,23 @@ only account-transition sigils reach the DA layer.
 Validity is a client-side PCD proof; on the ledger side, validity is just the
 validator's signature over the state root.
 
+## Publisher receipts
+
+When the permissioned publisher accepts a sigil, it answers with a receipt: a
+BIP340 signature by the publisher key over
+
+```
+H(0x07 ‖ publisher ‖ nullifier ‖ cm(σ) ‖ anchor ‖ sig)   // 1 + 32 + 160 bytes
+```
+
+the publisher's x-only key and the sigil in its `canonical_bytes` form
+(`receipt_message`, `verify_receipt` in `claim::sigil`; **protocol format**,
+pinned in its tests). `0x07` sits next to the `0x01`–`0x06` preimage tags. The
+receipt promises the sigil will be ingested, which the publisher can keep
+because it controls every condition ingest applies (see the publisher in
+[architecture](architecture.md)); the key inside the preimage keeps a receipt
+from being lifted onto another publisher.
+
 ## Payment requests
 
 What a payee hands a payer (`glass_wallet::request`), modelled on Taproot

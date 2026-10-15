@@ -30,8 +30,9 @@ enable = true
 #secret = "3333333333333333333333333333333333333333333333333333333333333333"
 # The publisher's public key (hex, x-only): the one publisher whose bundles the
 # ledger accepts. Required on a node that does not publish; derived from
-# `secret` on one that does.
-#pubkey = "..."
+# `secret` on one that does, which refuses a mismatch. Wallets check the
+# publisher's receipts against it. This is the demo key's.
+pubkey = "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27"
 # REST API bind address
 addr = "127.0.0.1:8080"
 # Max sigils per published bundle (default 2000, the most that always fit)

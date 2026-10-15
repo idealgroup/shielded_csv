@@ -203,6 +203,7 @@ marker = "5c05"
 [publisher]
 enable = true
 addr = "127.0.0.1:8080"
+pubkey = "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27"
 bundle = 1
 interval = 1
 
