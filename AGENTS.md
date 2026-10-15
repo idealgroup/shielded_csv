@@ -11,6 +11,8 @@ needs. Edit this file directly; `CLAUDE.md` and `GEMINI.md` are symlinks to it.
 - Preserve protocol commitments and verification boundaries. Changes to hash
   preimages, wire/persistence formats, consensus, or signing need explicit
   compatibility reasoning and regression evidence. Use the existing primitives.
+  The protocol has no users yet, so the wallet keyfile format may change
+  freely: bump `KEYFILE_FORMAT`; old keyfiles need no migration.
 - Protect wallet secrets and pending signed state. Never log seeds, keys, nonces,
   or keyfile contents. Live publication and deployment need task authorization.
 - Keep `glass-core` synchronous and network-free; keep core and wallet usable on

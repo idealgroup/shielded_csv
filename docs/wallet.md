@@ -108,7 +108,10 @@ state blind, ID accumulator, issued-address counter, the pending sigil, the
 transfer history, and the plaintext received and sent coins behind the
 state's accumulator roots). Keys, salt and address blinds re-derive from the
 seed, bound accumulator, and counters; pending state and coin witnesses do
-not, and must be preserved. A mnemonic
+not, and must be preserved. On disk, `FileStorage` writes a temporary file,
+syncs it, and renames it over the keyfile, so a crash cannot leave a truncated
+keyfile without its pending sigil; it holds an exclusive lock on
+`<keyfile>.lock` while open, so two processes cannot save over each other. A mnemonic
 alone is not full wallet recovery. `Wallet::build` reconstructs identity and
 keys, checks coin roots and the finalised watermark, and refuses a pending sigil
 whose pubkey, commitment, or anchor differs from the stored state. This field

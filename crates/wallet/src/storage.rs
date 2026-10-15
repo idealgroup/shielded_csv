@@ -49,16 +49,49 @@ impl Storage for MemoryStorage {
 
 /// A keyfile on disk, written with owner-only permissions (0600) in a 0700
 /// parent directory: the seed is sensitive.
+///
+/// A save writes a temporary file beside the keyfile, syncs it, and renames
+/// it over the keyfile, so a crash leaves either the old keyfile or the new
+/// one whole — never a truncated one that has lost the pending sigil. Opening
+/// takes an exclusive lock on `<keyfile>.lock`, held until the storage is
+/// dropped, so two processes cannot load, mutate and save the same keyfile
+/// over each other.
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct FileStorage {
     path: std::path::PathBuf,
+    _lock: std::fs::File,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl FileStorage {
-    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
-        Self { path: path.into() }
+    /// Lock the keyfile at `path` for this process, creating its parent
+    /// directory. Fails if another process holds the lock.
+    pub fn open(path: impl Into<std::path::PathBuf>) -> std::io::Result<Self> {
+        let path = path.into();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let lock = owner_only()
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(sibling(&path, "lock"))?;
+        lock.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!("another process is using the keyfile {}", path.display()),
+            ),
+            std::fs::TryLockError::Error(e) => e,
+        })?;
+        Ok(Self { path, _lock: lock })
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -66,34 +99,45 @@ impl FileStorage {
     }
 
     fn write(&self, contents: &[u8]) -> std::io::Result<()> {
-        use std::fs;
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-            }
-        }
+        use std::io::Write;
+        let tmp = sibling(&self.path, "tmp");
+        let mut file = owner_only().write(true).truncate(true).open(&tmp)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &self.path)?;
+        // The rename is durable only once the directory entry is.
         #[cfg(unix)]
         {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&self.path)?;
-            file.write_all(contents)
+            let parent = match self.path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => std::path::Path::new("."),
+            };
+            std::fs::File::open(parent)?.sync_all()?;
         }
-        #[cfg(not(unix))]
-        {
-            fs::write(&self.path, contents)
-        }
+        Ok(())
     }
+}
+
+/// `path` with `.<suffix>` appended to its file name.
+#[cfg(not(target_arch = "wasm32"))]
+fn sibling(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".");
+    name.push(suffix);
+    name.into()
+}
+
+/// Options that create a file readable by its owner only.
+#[cfg(not(target_arch = "wasm32"))]
+fn owner_only() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -114,5 +158,53 @@ impl Storage for FileStorage {
 
     fn describe(&self) -> String {
         self.path.display().to_string()
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    fn keyfile(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("glass-storage-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("wallet").join("keyfile")
+    }
+
+    #[tokio::test]
+    async fn a_save_replaces_the_keyfile_whole() {
+        let path = keyfile("replace");
+        let storage = FileStorage::open(&path).unwrap();
+        assert_eq!(storage.load().await.unwrap(), None);
+        storage.save(b"first, the longer one").await.unwrap();
+        storage.save(b"second").await.unwrap();
+        assert_eq!(
+            storage.load().await.unwrap().as_deref(),
+            Some(&b"second"[..])
+        );
+        assert!(
+            !sibling(&path, "tmp").exists(),
+            "the temporary file is renamed away"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn a_keyfile_is_locked_while_open() {
+        let path = keyfile("lock");
+        let storage = FileStorage::open(&path).unwrap();
+        let err = FileStorage::open(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(
+            err.to_string()
+                .contains("another process is using the keyfile")
+        );
+        drop(storage);
+        FileStorage::open(&path).unwrap();
     }
 }
