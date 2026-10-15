@@ -3,34 +3,32 @@
 //! ledger state, prove a coin, receive —
 //! and persisting the wallet through a platform-supplied [`Storage`].
 //!
-//! The flows follow the protocol's transitions one at a time, as the CLI
-//! does: [`WalletService::create_outgoing_coin`] debits the balance offline;
+//! The functions follow the spec's payment flow, one relation each:
+//! [`WalletService::create_outgoing_coin`] debits the balance offline (Send);
 //! [`WalletService::publish`] proves the next key unspent, signs the one
 //! sigil over every payment since the last ratchet and submits it (resending
 //! a pending one, re-signing a dead one); [`WalletService::ratchet`] takes up
-//! its publication, after
-//! which [`WalletService::coin_proof`] yields the handoff and
-//! [`WalletService::receive`] credits one. [`WalletService::pay`] chains
-//! create_outgoing_coin and publish for a one-payment frontend,
-//! [`WalletService::pay_and_prove`] goes on to wait for the landing,
-//! ratchet and hand back the coin proof, and [`WalletService::sync`] —
-//! what a frontend runs on a timer — ratchets on whatever landed and
-//! updates the ledger state ([`WalletService::update_ledger_state`]).
+//! its publication (Ratchet); [`WalletService::deliver`] hands a payment's
+//! coin proof to a courier, a file or the platform's download; and
+//! [`WalletService::receive`] credits proofs pulled from this wallet's
+//! courier or handed over by hand (Receive).
+//! [`WalletService::update_ledger_state`] moves the trusted ledger state up
+//! to the attested tip (Update ledger state). [`WalletService::pay`] runs the
+//! whole sender side for any number of recipients on one sigil.
 //!
 //! Each transition runs the spec relation that checks it, and the wallet
 //! keeps the account validity proof the relation returns; the recursive
-//! proofs themselves are stubs.
-//!
-//! [`WalletService::exchange`] separately delivers each confirmed payment's
-//! proof to the courier its request named and pulls proofs for every issued
-//! address from this wallet's own courier through verified receive.
-//! Frontends call it on their own timer, serialised with their other wallet calls.
+//! proofs themselves are stubs. A frontend polling on a timer calls
+//! `ratchet` while a finalisation is pending, then `update_ledger_state`,
+//! `deliver` for confirmed payments, and `receive` from its courier,
+//! serialised with its other wallet calls.
 //!
 //! Every method returns what happened as a value; the frontends (CLI, web,
 //! iOS) render it. Nothing here prints.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
+use std::time::Duration;
 
 use secp256k1::XOnlyPublicKey;
 
@@ -55,7 +53,7 @@ use glass_core::vrpc::{InclusionResponse, RangeNonInclusionResponse};
 /// The services a wallet talks to. `vrpc`, `validator` and `validator_url`
 /// go together: a proof is fetched from the vRPC, or the archive behind it,
 /// and the root it verifies under is attested at `validator_url` by the
-/// pinned `validator`. Without all three, `publish`, `ratchet`, `sync` and
+/// pinned `validator`. Without all three, `publish`, `ratchet`, `pay` and
 /// `update_ledger_state` refuse, and `receive` and `coin_proof` work only
 /// when no root has to be fetched.
 #[derive(Debug, Clone)]
@@ -68,7 +66,7 @@ pub struct Network {
     /// pruned what a proof needs.
     pub archive: Option<String>,
     /// This wallet's courier: what its payment requests name and where
-    /// [`WalletService::exchange`] pulls from. Payments are delivered to the
+    /// [`WalletService::receive`] pulls from. Payments are delivered to the
     /// courier of the request they paid, not this one.
     pub courier: Option<String>,
     /// The network payment requests are written for and checked against.
@@ -179,28 +177,82 @@ pub struct Finalised {
     pub resigned: bool,
 }
 
-/// A payment sent and finalised in one go ([`WalletService::pay`]).
-#[derive(Debug, Clone)]
-pub struct Payment {
-    pub code: CoinCode,
-    pub nullifier: Nullifier,
-    pub balance: Value,
-    pub checks: Option<Checks>,
-    pub already_published: bool,
+/// Where [`WalletService::deliver`] hands a payment's coin proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Destination {
+    /// Post it to this courier: the mailbox the payee pulls from.
+    Courier(String),
+    /// Write it to this file, for a manual handoff.
+    #[cfg(not(target_arch = "wasm32"))]
+    File(std::path::PathBuf),
+    /// Hand it back for the platform to download or share — a browser or
+    /// phone app with no file of its own to write.
+    FileDownload,
 }
 
-/// A payment sent, finalised, ratcheted on and proven in one go
-/// ([`WalletService::pay_and_prove`]): the whole sender side of a payment.
+/// A coin proof handed over.
 #[derive(Debug, Clone)]
+pub enum Delivered {
+    /// The courier holds it.
+    Courier,
+    /// Written to this file.
+    #[cfg(not(target_arch = "wasm32"))]
+    File(std::path::PathBuf),
+    /// The proof, for the platform to download or share.
+    Download(Box<CoinProof>),
+}
+
+/// Where [`WalletService::receive`] takes coin proofs from.
+#[derive(Debug, Clone)]
+pub enum Origin {
+    /// Every issued address's mailbox on this wallet's own courier.
+    Courier,
+    /// A handoff the sender gave by hand.
+    Handoff(Handoff),
+    /// A file holding the handoff.
+    #[cfg(not(target_arch = "wasm32"))]
+    File(std::path::PathBuf),
+}
+
+/// What a [`WalletService::receive`] credited.
+#[derive(Debug, Default, Clone)]
+pub struct Receipts {
+    pub received: Vec<Received>,
+    /// Courier entries that can never be credited; not fetched again this
+    /// session.
+    pub rejected: usize,
+    /// Courier entries whose anchor or coin time no configured proof service
+    /// can chain yet; tried again on the next pull.
+    pub deferred: usize,
+}
+
+/// One payee of [`WalletService::pay`].
+#[derive(Debug, Clone)]
+pub struct Recipient {
+    /// The payment request, or a bare address as
+    /// [`PaymentRequest::new`].
+    pub to: PaymentRequest,
+    /// Required when `to` names no amount; must equal it when it does
+    /// ([`PaymentRequest::amount_to_pay`]).
+    pub amount: Option<Value>,
+    /// Where the proof goes. `None` is the courier `to` names; a different
+    /// courier is refused, since the payee pulls only from its own.
+    pub destination: Option<Destination>,
+}
+
+/// What a [`WalletService::pay`] did.
+#[derive(Debug)]
 pub struct Paid {
-    pub payment: Payment,
-    /// The payment's position in the history.
-    pub id: u64,
-    pub ratcheted: Ratcheted,
-    /// The handoff for the recipient.
-    pub proof: CoinProof,
-    /// How many times the ledger was asked before the sigil showed up.
-    pub polls: u32,
+    /// The new payments' history ids, in recipient order.
+    pub ids: Vec<u64>,
+    pub published: Finalised,
+    /// `None` when the sigil had not landed by the timeout (always, for a
+    /// zero timeout): the payments are published and saved, and
+    /// [`WalletService::ratchet`] and [`WalletService::deliver`] finish them.
+    pub ratcheted: Option<Ratcheted>,
+    /// Every delivery tried, by payment id: the new payments', and those of
+    /// an earlier finalisation this call ratcheted on first.
+    pub deliveries: Vec<(u64, Result<Delivered, Error>)>,
 }
 
 /// Where a publication proof came from.
@@ -223,15 +275,6 @@ impl std::fmt::Display for Publication {
     }
 }
 
-/// A payment confirmed: its finalisation is ratcheted on, and here is the
-/// coin proof to hand its payee — built at the ratchet, when the coin's
-/// time is the account's anchor and no chaining is needed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Confirmation {
-    pub transfer: Transfer,
-    pub proof: CoinProof,
-}
-
 /// What a [`WalletService::ratchet`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RatchetOutcome {
@@ -250,8 +293,9 @@ pub struct Ratcheted {
     pub publication: Publication,
     /// The root the account is now anchored at: the coins' time.
     pub anchored_at: StateRoot,
-    /// The payments the publication finalised, each with its proof.
-    pub confirmed: Vec<Confirmation>,
+    /// The payments the publication finalised: their proofs are ready for
+    /// [`WalletService::deliver`].
+    pub confirmed: Vec<Transfer>,
 }
 
 /// A coin proof assembled.
@@ -267,15 +311,16 @@ pub struct Received {
     pub balance: Value,
     /// How this wallet's ledger state moved to attest the sender's anchor.
     pub ledger_state: LedgerStateAdvance,
+    pub transfer: Transfer,
 }
 
 /// What changed, for a frontend to react to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     BalanceUpdate(Value),
-    /// A payment's finalisation is ratcheted on: the proof is ready to
-    /// hand over. Boxed: a proof carries whole Merkle paths.
-    PaymentConfirmed(Box<Confirmation>),
+    /// A payment's finalisation is ratcheted on: its proof is ready for
+    /// [`WalletService::deliver`].
+    PaymentConfirmed(Transfer),
     CoinReceived(Transfer),
     PaymentDelivered(Transfer),
     LedgerStateUpdated(LedgerStateAdvance),
@@ -292,34 +337,6 @@ pub type Listener = Box<dyn Fn(&Event)>;
 pub type Clock = Box<dyn Fn() -> u64 + Send + Sync>;
 #[cfg(target_arch = "wasm32")]
 pub type Clock = Box<dyn Fn() -> u64>;
-
-/// What a `sync` did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SyncReport {
-    pub ledger_state: LedgerStateAdvance,
-    /// The publication ratcheted on, if one had landed.
-    pub ratcheted: Option<Ratcheted>,
-    /// Payments confirmed by that ratchet, with their proofs.
-    pub confirmed: Vec<Confirmation>,
-    /// Payments still awaiting their finalisation's publication or ratchet.
-    pub unconfirmed: Vec<Transfer>,
-}
-
-/// What an [`WalletService::exchange`] did.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Exchange {
-    /// Payments whose proof the courier now holds.
-    pub delivered: Vec<u64>,
-    /// Payments whose delivery failed; retried on a later exchange.
-    pub failed: Vec<u64>,
-    /// Coins credited from the courier.
-    pub received: Vec<Transfer>,
-    /// Entries that can never be credited; not fetched again this session.
-    pub rejected: usize,
-    /// Entries whose anchor or coin time no configured proof service can
-    /// chain yet; retried next exchange.
-    pub deferred: usize,
-}
 
 /// What a sender handed a recipient.
 #[derive(Debug, Clone)]
@@ -390,9 +407,6 @@ pub enum Error {
     PublisherBehind,
     /// The finalisation's sigil is not on the ledger (yet).
     NotOnLedger,
-    /// The finalisation was published but had not landed after this many
-    /// checks; it stays pending and `sync` ratchets on it once it does.
-    StillPending(u32),
     /// No finalisation awaits its ratchet.
     NothingPending,
     /// No sent payment with this id.
@@ -401,6 +415,15 @@ pub enum Error {
     NeedsProof,
     /// The handoff is neither a coin code nor a coin proof.
     BadHandoff,
+    /// A payee has no courier and no destination was given for its proof.
+    NoDestination,
+    /// A courier other than the one the payee's request names.
+    CourierMismatch {
+        requested: String,
+        given: String,
+    },
+    /// A handoff file could not be read or written.
+    Io(std::io::Error),
 }
 
 impl std::fmt::Display for Error {
@@ -440,11 +463,6 @@ impl std::fmt::Display for Error {
                  not be scanned yet, or the nullifier expired from the vRPC window (configure an \
                  archive)"
             ),
-            Error::StillPending(polls) => write!(
-                f,
-                "the payment is published but not on the ledger after {polls} checks; it stays \
-                 pending and is confirmed by a later sync"
-            ),
             Error::NothingPending => {
                 write!(f, "nothing to ratchet on: no finalisation is pending")
             }
@@ -454,6 +472,16 @@ impl std::fmt::Display for Error {
                 "a coin code is not enough to credit a coin — ask the sender for their coin \
                  proof (`coin-proof`, once their payment is ratcheted on)"
             ),
+            Error::NoDestination => write!(
+                f,
+                "the payee names no courier: give a courier or a file for its proof"
+            ),
+            Error::CourierMismatch { requested, given } => write!(
+                f,
+                "the payee pulls from {requested}, not {given}; a proof posted there never \
+                 reaches it"
+            ),
+            Error::Io(e) => write!(f, "handoff file: {e}"),
             Error::BadHandoff => write!(
                 f,
                 "the handoff is neither a coin code (from the sender's `send`) nor a coin proof \
@@ -529,13 +557,10 @@ pub struct WalletService {
     clock: Option<Clock>,
     listeners: Vec<Listener>,
     seen: HashSet<Digest>,
-    /// Payment id → failed deliveries in a row, and the exchanges to wait
-    /// before the next attempt.
-    delivery_backoff: HashMap<u64, (u32, u32)>,
 }
 
-/// Most exchanges a failing delivery waits between attempts.
-const MAX_DELIVERY_WAIT: u32 = 64;
+/// How long [`WalletService::pay`] waits between asks for its sigil.
+const POLL: Duration = Duration::from_secs(5);
 
 impl WalletService {
     /// Create a new wallet in `storage`, which must be empty.
@@ -590,7 +615,6 @@ impl WalletService {
             clock: default_clock(),
             listeners: Vec::new(),
             seen: HashSet::new(),
-            delivery_backoff: HashMap::new(),
         };
         service.persist().await?;
         let created = Created {
@@ -621,7 +645,6 @@ impl WalletService {
             clock: default_clock(),
             listeners: Vec::new(),
             seen: HashSet::new(),
-            delivery_backoff: HashMap::new(),
         })
     }
 
@@ -761,107 +784,154 @@ impl WalletService {
         to: &PaymentRequest,
         amount: Value,
     ) -> Result<Sent, Error> {
-        let coin = self.wallet.send(to.address, amount)?;
-        let now = self.now();
-        self.wallet.stamp_last_transfer(now);
-        self.wallet.route_last_transfer(to.courier.clone());
+        let code = self.create_coin(to.address, amount, to.courier.clone())?;
         self.persist().await?;
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
         Ok(Sent {
-            code: CoinCode::new(&coin),
+            code,
             nullifier: self.wallet.next_nullifier(),
             balance: self.wallet.balance(),
         })
     }
 
-    /// [`Self::create_outgoing_coin`] then [`Self::publish`]: one payment on its own sigil.
-    /// If the finalisation fails after the send, the payment stays sent and
-    /// pending — [`Self::publish`] retries it.
-    pub async fn pay(&mut self, to: &PaymentRequest, amount: Value) -> Result<Payment, Error> {
-        let sent = self.create_outgoing_coin(to, amount).await?;
-        let finalised = self.publish().await?;
-        Ok(Payment {
-            code: sent.code,
-            nullifier: finalised.nullifier,
-            balance: finalised.balance,
-            checks: finalised.checks,
-            already_published: finalised.already_published,
-        })
+    /// The coin, in memory only, its proof routed to `courier`.
+    fn create_coin(
+        &mut self,
+        to: Address,
+        amount: Value,
+        courier: Option<String>,
+    ) -> Result<CoinCode, Error> {
+        let coin = self.wallet.send(to, amount)?;
+        let now = self.now();
+        self.wallet.stamp_last_transfer(now);
+        self.wallet.route_last_transfer(courier);
+        Ok(CoinCode::new(&coin))
     }
 
-    /// The whole sender side of one payment: [`Self::pay`], then
-    /// [`Self::ratchet`] once the sigil lands — asking the ledger up to
-    /// `attempts` times, `wait`ing between asks — then the coin proof to
-    /// hand over. A finalisation still pending from an earlier call is
-    /// ratcheted on first, the same way, so the payment can be sent at
-    /// all. The sigil not landing in time is [`Error::StillPending`]: the
-    /// payment is sent and published, and [`Self::sync`] confirms it later
-    /// ([`Self::coin_proof_for`] then yields the proof).
-    pub async fn pay_and_prove<W, F>(
+    /// Pay every recipient on one sigil: the spec's payment flow end to end.
+    /// An earlier finalisation still pending is ratcheted on first, and its
+    /// payments delivered to their couriers. Every recipient's amount and
+    /// destination, and the total against the balance, are checked before
+    /// any coin is made. Then one coin per recipient
+    /// ([`Self::create_outgoing_coin`]), one [`Self::publish`], and — once the
+    /// sigil lands — one [`Self::ratchet`] and a [`Self::deliver`] per
+    /// recipient.
+    ///
+    /// The ledger is asked at most until `timeout`, `sleep`ing between asks;
+    /// the caller supplies `sleep`, since the SDK has no timer of its own on
+    /// every platform. A ratchet already under way finishes even past the
+    /// timeout. A zero timeout publishes and returns.
+    pub async fn pay<S, F>(
         &mut self,
-        to: &PaymentRequest,
-        amount: Value,
-        attempts: u32,
-        mut wait: W,
+        recipients: Vec<Recipient>,
+        timeout: Duration,
+        mut sleep: S,
     ) -> Result<Paid, Error>
     where
-        W: FnMut() -> F,
+        S: FnMut(Duration) -> F,
         F: Future<Output = ()>,
     {
+        let mut waited = Duration::ZERO;
+        let mut deliveries = Vec::new();
         if self.wallet.ratchet_pending() {
-            self.ratchet_when_landed(attempts, &mut wait).await?;
+            let Some(earlier) = self.ratchet_until(timeout, &mut waited, &mut sleep).await? else {
+                return Err(WalletError::PublicationPending.into());
+            };
+            for transfer in &earlier.confirmed {
+                if let Some(courier) = transfer.courier.clone() {
+                    let delivered = self
+                        .deliver(transfer.id, Destination::Courier(courier))
+                        .await;
+                    deliveries.push((transfer.id, delivered));
+                }
+            }
         }
-        let payment = self.pay(to, amount).await?;
-        let id = self
-            .wallet
-            .history()
-            .iter()
-            .rev()
-            .find(|t| t.direction == Direction::Sent && t.coin == payment.code.identifier)
-            .map(|t| t.id)
-            .expect("the payment was just recorded");
-        let (ratcheted, polls) = self.ratchet_when_landed(attempts, &mut wait).await?;
-        let proof = ratcheted
-            .confirmed
-            .iter()
-            .find(|c| c.transfer.id == id)
-            .map(|c| c.proof.clone())
-            .expect("the ratchet confirmed the payment just finalised");
+
+        let mut planned = Vec::with_capacity(recipients.len());
+        let mut total = Value::default();
+        for recipient in &recipients {
+            let amount = recipient.to.amount_to_pay(recipient.amount)?;
+            let destination = match (&recipient.destination, &recipient.to.courier) {
+                (Some(Destination::Courier(given)), Some(requested)) if given != requested => {
+                    return Err(Error::CourierMismatch {
+                        requested: requested.clone(),
+                        given: given.clone(),
+                    });
+                }
+                (Some(destination), _) => destination.clone(),
+                (None, Some(courier)) => Destination::Courier(courier.clone()),
+                (None, None) => return Err(Error::NoDestination),
+            };
+            total = total
+                .checked_add(amount)
+                .ok_or(Error::Balance(BalanceError::Overflow))?;
+            planned.push((amount, destination));
+        }
+        if total > self.wallet.balance() {
+            return Err(Error::Balance(BalanceError::InsufficientBalance));
+        }
+
+        let snapshot = self.wallet.clone();
+        let mut ids = Vec::with_capacity(planned.len());
+        for (recipient, (amount, destination)) in recipients.iter().zip(&planned) {
+            let courier = match destination {
+                Destination::Courier(url) => Some(url.clone()),
+                _ => None,
+            };
+            if let Err(e) = self.create_coin(recipient.to.address, *amount, courier) {
+                self.wallet = snapshot;
+                return Err(e);
+            }
+            ids.push(self.wallet.last_transfer().expect("just recorded").id);
+        }
+        self.persist().await?;
+        self.emit(Event::BalanceUpdate(self.wallet.balance()));
+        let published = self.publish().await?;
+
+        let ratcheted = if timeout.is_zero() {
+            None
+        } else {
+            self.ratchet_until(timeout, &mut waited, &mut sleep).await?
+        };
+        if ratcheted.is_some() {
+            for (id, (_, destination)) in ids.iter().zip(planned) {
+                let delivered = self.deliver(*id, destination).await;
+                deliveries.push((*id, delivered));
+            }
+        }
         Ok(Paid {
-            payment,
-            id,
+            ids,
+            published,
             ratcheted,
-            proof,
-            polls,
+            deliveries,
         })
     }
 
-    /// [`Self::ratchet`], asked up to `attempts` times with `wait` between
-    /// asks while the sigil is not on the ledger, or is on the proof
-    /// service's but not yet on the validator's; with the count of asks.
-    async fn ratchet_when_landed<W, F>(
+    /// [`Self::ratchet`] until the sigil lands or `timeout` has been waited,
+    /// counting into `waited`; `None` if it had not landed by then. A
+    /// validator still behind the proof service counts as not landed yet.
+    async fn ratchet_until<S, F>(
         &mut self,
-        attempts: u32,
-        wait: &mut W,
-    ) -> Result<(Ratcheted, u32), Error>
+        timeout: Duration,
+        waited: &mut Duration,
+        sleep: &mut S,
+    ) -> Result<Option<Ratcheted>, Error>
     where
-        W: FnMut() -> F,
+        S: FnMut(Duration) -> F,
         F: Future<Output = ()>,
     {
-        let mut polls = 0;
         loop {
-            polls += 1;
-            let proofs = self.proofs()?.ok_or(Error::MissingConfig(
-                "vrpc, validator and validator_url are required to ratchet",
-            ))?;
-            match self.ratchet_with(&proofs).await {
-                Ok(ratcheted) => return Ok((ratcheted, polls)),
-                Err(Error::NotOnLedger | Error::Unattested) if polls < attempts => wait().await,
-                Err(Error::NotOnLedger | Error::Unattested) => {
-                    return Err(Error::StillPending(polls));
-                }
+            match self.ratchet().await {
+                Ok(RatchetOutcome::Landed(ratcheted)) => return Ok(Some(ratcheted)),
+                Ok(RatchetOutcome::NotLanded { .. }) | Err(Error::Unattested) => {}
                 Err(e) => return Err(e),
             }
+            if *waited >= timeout {
+                return Ok(None);
+            }
+            let step = POLL.min(timeout - *waited);
+            sleep(step).await;
+            *waited += step;
         }
     }
 
@@ -1113,16 +1183,9 @@ impl WalletService {
         self.persist().await?;
         // Every coin the sigil finalised is timed at the root the account
         // now anchors at.
-        let confirmed: Vec<Confirmation> = self
-            .payments_under(nullifier)
-            .into_iter()
-            .map(|transfer| {
-                let proof = self.wallet.coin_proof(&transfer.coin_code())?;
-                Ok(Confirmation { transfer, proof })
-            })
-            .collect::<Result<_, WalletError>>()?;
-        for confirmation in &confirmed {
-            self.emit(Event::PaymentConfirmed(Box::new(confirmation.clone())));
+        let confirmed = self.payments_under(nullifier);
+        for transfer in &confirmed {
+            self.emit(Event::PaymentConfirmed(transfer.clone()));
         }
         Ok(Ratcheted {
             nullifier,
@@ -1132,105 +1195,62 @@ impl WalletService {
         })
     }
 
-    /// Ratchet on the pending finalisation if it has landed, then advance
-    /// the trusted ledger state to the vRPC's current root. What a frontend
-    /// runs on a timer. A finalisation the publisher never took is not
-    /// resent here — that is [`Self::publish`].
-    pub async fn sync(&mut self) -> Result<SyncReport, Error> {
-        let proofs = self.proofs()?.ok_or(Error::MissingConfig(
-            "vrpc, validator and validator_url are required to sync",
-        ))?;
-        let ratcheted = if self.wallet.ratchet_pending() {
-            match self.ratchet_with(&proofs).await {
-                Ok(ratcheted) => Some(ratcheted),
-                Err(Error::NotOnLedger) => None,
-                Err(e) => return Err(e),
+    /// Hand sent payment `payment`'s coin proof over: the spec's payment-flow
+    /// steps 5 and 6. The proof is built from the keyfile once the payment is
+    /// ratcheted on, and the payment is marked delivered — or, when a courier
+    /// does not take it, `DeliveryFailed`, which nothing retries on its own.
+    /// A delivered payment can be delivered again.
+    pub async fn deliver(
+        &mut self,
+        payment: u64,
+        destination: Destination,
+    ) -> Result<Delivered, Error> {
+        let transfer = self
+            .transfer(payment)
+            .filter(|t| t.direction == Direction::Sent)
+            .ok_or(Error::NoSuchPayment(payment))?;
+        let proof = self.wallet.coin_proof(&transfer.coin_code())?;
+        let delivered = match destination {
+            Destination::Courier(url) => {
+                let posted = CourierClient::with_transport(&url, self.transport.clone())
+                    .deliver(&proof)
+                    .await;
+                if let Err(e) = posted {
+                    self.wallet.mark_delivery_failed(payment);
+                    self.persist().await?;
+                    return Err(e.into());
+                }
+                Delivered::Courier
             }
-        } else {
-            None
+            #[cfg(not(target_arch = "wasm32"))]
+            Destination::File(path) => {
+                std::fs::write(&path, proof.to_string()).map_err(Error::Io)?;
+                Delivered::File(path)
+            }
+            Destination::FileDownload => Delivered::Download(Box::new(proof)),
         };
-        let confirmed = ratcheted
-            .as_ref()
-            .map(|r| r.confirmed.clone())
-            .unwrap_or_default();
-        // Probed after the ratchet: a root served before it could precede the
-        // publication's, and the advance only goes forward.
-        let ledger_state = if self.wallet.ratchet_pending() {
-            LedgerStateAdvance::Unchanged
-        } else {
-            self.update_ledger_state_with(&proofs).await?
-        };
-        self.emit_ledger_state(ledger_state);
-        Ok(SyncReport {
-            ledger_state,
-            ratcheted,
-            confirmed,
-            unconfirmed: self.wallet.unconfirmed_payments().cloned().collect(),
-        })
+        self.wallet.mark_delivered(payment);
+        self.persist().await?;
+        self.emit(Event::PaymentDelivered(
+            self.transfer(payment).expect("existing payment"),
+        ));
+        Ok(delivered)
     }
 
-    /// Deliver every confirmed, undelivered payment's proof to the courier
-    /// its request named, then pull the mailboxes of every issued address
-    /// from this wallet's courier and credit what verifies. A request's
-    /// courier is the payee's choice and may never answer, so a delivery that
-    /// fails waits twice as many exchanges before each further attempt (up to
-    /// [`MAX_DELIVERY_WAIT`]) and ends this exchange's deliveries: one
-    /// exchange spends at most one request timeout on failing couriers. The
-    /// wait is not persisted. No address is
-    /// dropped by age: a request encodes no expiry, so a payment can be
-    /// delivered long after the address was issued. A payment whose request
-    /// named no courier is left for its sender to hand over; without a
-    /// courier of its own, the wallet pulls nothing.
-    pub async fn exchange(&mut self) -> Result<Exchange, Error> {
-        let mut exchange = Exchange::default();
-        for (_, wait) in self.delivery_backoff.values_mut() {
-            *wait = wait.saturating_sub(1);
+    /// Pull every issued address's mailbox from this wallet's courier and
+    /// credit what verifies. An entry that can never be credited is counted
+    /// rejected and not fetched again this session; one whose anchor or time
+    /// no proof service can chain yet is counted deferred. A courier that
+    /// cannot list a mailbox ends the pull.
+    async fn pull(&mut self) -> Result<Receipts, Error> {
+        let url = self.network.courier.clone().ok_or(Error::MissingConfig(
+            "courier is required to pull coin proofs",
+        ))?;
+        if self.wallet.ratchet_pending() {
+            return Err(WalletError::PublicationPending.into());
         }
-        let failures = |backoff: &HashMap<u64, (u32, u32)>, id| backoff.get(&id).map_or(0, |b| b.0);
-        let mut pending: Vec<_> = self
-            .wallet
-            .undelivered_payments()
-            .filter(|t| t.courier.is_some())
-            .filter(|t| self.delivery_backoff.get(&t.id).is_none_or(|b| b.1 == 0))
-            .cloned()
-            .collect();
-        // Payments that have not failed go first, ahead of the one failure
-        // that ends the round.
-        pending.sort_by_key(|t| failures(&self.delivery_backoff, t.id));
-        for transfer in pending {
-            let delivery = async {
-                let proof = self.wallet.coin_proof(&transfer.coin_code())?;
-                let courier = transfer.courier.as_deref().expect("filtered on a courier");
-                CourierClient::with_transport(courier, self.transport.clone())
-                    .deliver(&proof)
-                    .await?;
-                Ok::<_, Error>(())
-            }
-            .await;
-            if delivery.is_err() {
-                let failed = failures(&self.delivery_backoff, transfer.id) + 1;
-                let wait = 1u32
-                    .checked_shl(failed - 1)
-                    .map_or(MAX_DELIVERY_WAIT, |w| w.min(MAX_DELIVERY_WAIT));
-                self.delivery_backoff.insert(transfer.id, (failed, wait));
-                exchange.failed.push(transfer.id);
-                break;
-            }
-            self.delivery_backoff.remove(&transfer.id);
-            self.wallet.mark_delivered(transfer.id);
-            self.persist().await?;
-            self.emit(Event::PaymentDelivered(
-                self.transfer(transfer.id).expect("existing payment"),
-            ));
-            exchange.delivered.push(transfer.id);
-        }
-        let Some(url) = &self.network.courier else {
-            return Ok(exchange);
-        };
-        if self.ratchet_pending() {
-            return Ok(exchange);
-        }
-        let client = CourierClient::with_transport(url, self.transport.clone());
+        let mut receipts = Receipts::default();
+        let client = CourierClient::with_transport(&url, self.transport.clone());
         for index in 0..self.wallet.addresses_issued() {
             let address = self.wallet.address_at(index);
             for entry in client.list(&address).await? {
@@ -1243,20 +1263,12 @@ impl WalletService {
                         self.seen.insert(entry.id);
                         continue;
                     }
-                    Ok(Some(proof)) => self
-                        .receive(Handoff::Proof(Box::new(proof)))
-                        .await
-                        .map(|_| ()),
+                    Ok(Some(proof)) => self.receive_handoff(Handoff::Proof(Box::new(proof))).await,
                     Err(e) => Err(Error::Courier(e)),
                 };
                 match outcome {
-                    Ok(()) => {
-                        exchange.received.push(
-                            self.wallet
-                                .last_transfer()
-                                .expect("received transfer")
-                                .clone(),
-                        );
+                    Ok(received) => {
+                        receipts.received.push(received);
                         self.seen.insert(entry.id);
                     }
                     Err(
@@ -1270,14 +1282,14 @@ impl WalletService {
                         | Error::Balance(BalanceError::WrongRecipient),
                     ) => {
                         self.seen.insert(entry.id);
-                        exchange.rejected += 1;
+                        receipts.rejected += 1;
                     }
-                    Err(Error::Pruned(_) | Error::Unattested) => exchange.deferred += 1,
+                    Err(Error::Pruned(_) | Error::Unattested) => receipts.deferred += 1,
                     Err(e) => return Err(e),
                 }
             }
         }
-        Ok(exchange)
+        Ok(receipts)
     }
 
     /// Advance the wallet's trusted ledger state to `new_root`, verifying it
@@ -1437,8 +1449,29 @@ impl WalletService {
     /// this wallet's history, and the coin is credited. The coin's payee is
     /// the sender's statement, checked against this wallet's addresses; one
     /// addressed elsewhere is refused. A bare code is refused: only the
-    /// sender's account can prove its coin.
-    pub async fn receive(&mut self, handoff: Handoff) -> Result<Received, Error> {
+    /// sender's account can prove its coin. The spec's payment-flow step 7.
+    ///
+    /// From [`Origin::Courier`] every new proof in this wallet's mailboxes is
+    /// pulled and credited ([`Receipts`] counts the rest); a handoff given by
+    /// hand, or a file holding one, is credited or refused as one.
+    pub async fn receive(&mut self, origin: Origin) -> Result<Receipts, Error> {
+        let handoff = match origin {
+            Origin::Courier => return self.pull().await,
+            Origin::Handoff(handoff) => handoff,
+            #[cfg(not(target_arch = "wasm32"))]
+            Origin::File(path) => std::fs::read_to_string(&path)
+                .map_err(Error::Io)?
+                .parse()
+                .map_err(|_| Error::BadHandoff)?,
+        };
+        let received = self.receive_handoff(handoff).await?;
+        Ok(Receipts {
+            received: vec![received],
+            ..Receipts::default()
+        })
+    }
+
+    async fn receive_handoff(&mut self, handoff: Handoff) -> Result<Received, Error> {
         let proof = match handoff {
             Handoff::Proof(proof) => *proof,
             Handoff::Code(_) => return Err(Error::NeedsProof),
@@ -1484,6 +1517,7 @@ impl WalletService {
             amount,
             balance: self.wallet.balance(),
             ledger_state,
+            transfer: self.wallet.last_transfer().expect("just received").clone(),
         })
     }
 

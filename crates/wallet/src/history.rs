@@ -19,15 +19,17 @@ pub enum Direction {
 /// publisher), becomes `Published` once the publisher holds the sigil that
 /// finalises it, and `Confirmed` once the account has ratcheted on that
 /// sigil's publication — the coin is timed and provable from then on.
-/// Only a sent, confirmed payment becomes `Delivered`: its proof was handed
-/// to the courier its request named, once, and the courier drops it after
-/// its TTL; `wallet coin-proof --deliver` sends it again.
+/// A sent, confirmed payment becomes `Delivered` once its proof is handed
+/// over — to a courier, a file or the platform's download — or
+/// `DeliveryFailed` when a courier delivery failed. Nothing retries a failed
+/// one on its own: the user delivers it again or hands the proof over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     Pending,
     Published,
     Confirmed,
     Delivered,
+    DeliveryFailed,
 }
 
 /// One transfer. A sent record carries everything `coin-proof` needs, so
@@ -44,7 +46,7 @@ pub struct Transfer {
     pub coin: [u8; 32],
     /// For a sent payment, the key the finalising sigil exposes — fixed
     /// from the moment the coin is sent, since the key only rotates at the
-    /// ratchet — so a `sync` can look the publication up. Payments sent
+    /// ratchet — so a ratchet can look the publication up. Payments sent
     /// between two ratchets share one. `None` for a received coin.
     pub nullifier: Option<Nullifier>,
     pub status: Status,
@@ -55,10 +57,9 @@ pub struct Transfer {
     /// for a received coin the sender's sigil at the coin proof's anchor,
     /// when that block carries exactly one publication.
     pub txid: Option<String>,
-    /// For a sent payment, the courier its request named: where
-    /// [`WalletService::exchange`](crate::WalletService::exchange) delivers
-    /// the coin proof. `None` for a received coin, or a payment to a bare
-    /// address, whose proof the sender hands over itself.
+    /// For a sent payment, the courier its proof goes to — the one its
+    /// request named, or the payer's choice for a bare address. `None` for a
+    /// received coin, or a payment whose proof the sender hands over itself.
     pub courier: Option<String>,
 }
 

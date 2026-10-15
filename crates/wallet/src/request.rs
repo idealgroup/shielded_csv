@@ -85,6 +85,10 @@ pub enum RequestError {
     Malformed(&'static str),
     /// Too long for bech32m.
     TooLong,
+    /// The request names no amount and the payer gave none.
+    NoAmount,
+    /// The payer's amount is not the one the request names.
+    AmountMismatch { asked: Value, given: Value },
 }
 
 impl fmt::Display for RequestError {
@@ -107,6 +111,10 @@ impl fmt::Display for RequestError {
             }
             Self::Malformed(why) => write!(f, "malformed payment request: {why}"),
             Self::TooLong => write!(f, "the payment request is too long"),
+            Self::NoAmount => write!(f, "the request names no amount: give one"),
+            Self::AmountMismatch { asked, given } => {
+                write!(f, "the request asks for {}, not {}", asked.0, given.0)
+            }
         }
     }
 }
@@ -183,6 +191,19 @@ fn is_http_url(url: &str) -> bool {
 }
 
 impl PaymentRequest {
+    /// What to pay this request, given the payer's own `amount` if any:
+    /// the request's amount, which a given one must equal, or the given one
+    /// when the request names none.
+    pub fn amount_to_pay(&self, amount: Option<Value>) -> Result<Value, RequestError> {
+        match (amount, self.amount) {
+            (Some(given), Some(asked)) if given != asked => {
+                Err(RequestError::AmountMismatch { asked, given })
+            }
+            (Some(amount), _) | (None, Some(amount)) => Ok(amount),
+            (None, None) => Err(RequestError::NoAmount),
+        }
+    }
+
     /// A request for `address` alone.
     pub fn new(chain: Chain, address: Address) -> Self {
         Self {

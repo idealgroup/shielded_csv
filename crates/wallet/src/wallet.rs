@@ -630,22 +630,36 @@ impl Wallet {
         })
     }
 
-    /// Sent payments ratcheted on whose proof has not been handed to a courier.
+    /// Sent payments ratcheted on whose proof has not been handed over, nor
+    /// failed to be.
     pub fn undelivered_payments(&self) -> impl Iterator<Item = &Transfer> {
         self.history
             .iter()
             .filter(|t| t.direction == Direction::Sent && t.status == Status::Confirmed)
     }
 
-    /// Mark sent payment `id` delivered, its proof handed to the courier
-    /// once; false unless it is confirmed.
+    /// Mark sent payment `id` delivered, its proof handed over; false unless
+    /// it is ratcheted on.
     pub fn mark_delivered(&mut self, id: u64) -> bool {
-        if let Some(t) = self
-            .history
-            .iter_mut()
-            .find(|t| t.id == id && t.direction == Direction::Sent && t.status == Status::Confirmed)
-        {
-            t.status = Status::Delivered;
+        self.set_delivery(id, Status::Delivered)
+    }
+
+    /// Mark sent payment `id`'s delivery failed; false unless it is
+    /// ratcheted on.
+    pub fn mark_delivery_failed(&mut self, id: u64) -> bool {
+        self.set_delivery(id, Status::DeliveryFailed)
+    }
+
+    fn set_delivery(&mut self, id: u64, status: Status) -> bool {
+        if let Some(t) = self.history.iter_mut().find(|t| {
+            t.id == id
+                && t.direction == Direction::Sent
+                && matches!(
+                    t.status,
+                    Status::Confirmed | Status::Delivered | Status::DeliveryFailed
+                )
+        }) {
+            t.status = status;
             true
         } else {
             false

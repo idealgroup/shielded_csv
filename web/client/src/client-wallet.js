@@ -5,10 +5,11 @@
 //
 // - an "invoice" is a payment request (`tscsv1…`, see docs/protocol.md) on a
 //   fresh address, naming this wallet's courier from network.json;
-// - paying it sends a coin to that address; once the wallet's sync sees the
-//   payment on the ledger, `exchange` delivers the coin proof to the courier
-//   the request named, and the recipient's `exchange` pulls its addresses'
-//   mailboxes from its courier and credits what verifies;
+// - paying it publishes a coin to that address; once the background cycle
+//   sees the payment on the ledger and ratchets on it, `deliver` hands the
+//   coin proof to the courier the request named (or downloads it), and the
+//   recipient's cycle pulls its addresses' mailboxes from its courier and
+//   credits what verifies;
 // - the keyfile (the whole wallet, mnemonic included) is kept by the wasm
 //   wallet itself, in localStorage.
 //
@@ -20,8 +21,6 @@ import jsQR from "jsqr";
 
 const NETWORK_URL = "/network.json";
 const BACKGROUND_MS = 4000;
-// Failed deliveries in a row before a payment shows it in the history.
-const FAILED_DELIVERY_NOTICE = 3;
 const DEMO_STARTING_BALANCE = 100;
 
 let wallet = null;
@@ -31,8 +30,6 @@ let queue = Promise.resolve();
 let backgroundTimer = null;
 let backgroundRun = 0;
 const eventSubscribers = new Set();
-// Payment id → deliveries to its request's courier that failed in a row.
-const deliveryFailures = new Map();
 
 function isLocalDebugOrigin() {
   const host = globalThis.location?.hostname || "";
@@ -111,8 +108,6 @@ function forwardEvent(event) {
     });
   } else if (event.type === "payment_confirmed") {
     emitWalletEvent({ type: "payment_confirmed", transfer_id: String(event.transfer?.id ?? "") });
-    // No courier to deliver to: hand the proof to the user as a file.
-    if (!event.transfer?.courier && event.proof) downloadProof(event.transfer.id, event.proof);
   } else if (event.type === "payment_delivered") {
     emitWalletEvent({ type: "payment_delivered", transfer_id: String(event.transfer?.id ?? "") });
   }
@@ -125,8 +120,7 @@ function startBackground() {
   // a slow courier then delays the cycle instead of piling calls up in the
   // queue ahead of the user's own.
   const tick = async () => {
-    await sync().catch(() => {});
-    await exchange().catch(() => {});
+    await cycle().catch(() => {});
     if (run === backgroundRun) backgroundTimer = setTimeout(tick, BACKGROUND_MS);
   };
   tick();
@@ -139,23 +133,27 @@ function stopBackground() {
   backgroundTimer = null;
 }
 
-// Update the ledger state and confirm pending payments; the wallet emits events
-// for whatever changed.
-function sync() {
-  return serialized(() => requireWallet().sync());
-}
-
-// Deliver confirmed payments' proofs to their requests' couriers and credit
-// what this wallet's courier holds for its addresses.
-async function exchange() {
-  const report = await serialized(() => requireWallet().exchange());
-  for (const id of report.delivered) deliveryFailures.delete(String(id));
-  for (const id of report.failed) {
-    const failures = (deliveryFailures.get(String(id)) || 0) + 1;
-    deliveryFailures.set(String(id), failures);
-    if (failures === FAILED_DELIVERY_NOTICE) emitWalletEvent({ type: "delivery_failed", transfer_id: String(id) });
+// One background cycle, in the spec's payment-flow order: ratchet on a
+// publication that landed, move the ledger state up, hand confirmed payments'
+// proofs over — to their courier, else as a download — and credit what this
+// wallet's courier holds. Nothing moves while a publication awaits its
+// ratchet. A failed delivery is not retried; the history shows it.
+async function cycle() {
+  const w = requireWallet();
+  if (await serialized(() => w.ratchet_pending())) await serialized(() => w.ratchet());
+  if (await serialized(() => w.ratchet_pending())) return;
+  await serialized(() => w.update_ledger_state());
+  const history = await serialized(() => w.history());
+  for (const t of history.filter((t) => t.direction === "sent" && t.status === "confirmed")) {
+    const destination = t.courier ? { courier: t.courier } : "download";
+    try {
+      const delivered = await serialized(() => w.deliver(BigInt(t.id), destination));
+      if (delivered.proof) downloadProof(t.id, delivered.proof);
+    } catch {
+      emitWalletEvent({ type: "delivery_failed", transfer_id: String(t.id) });
+    }
   }
-  return report;
+  if (network.courier) await serialized(() => w.receive());
 }
 
 // Save a coin proof as a file the payer hands the payee, who receives it.
@@ -236,13 +234,10 @@ async function getHistory(limit = 20) {
       id: String(t.id),
       direction: incoming ? "INCOMING" : "OUTGOING",
       amount: Number(t.amount),
-      status: t.status === "confirmed" || t.status === "delivered" ? "COMPLETED" : "PENDING",
+      status: ["confirmed", "delivered", "delivery_failed"].includes(t.status) ? "COMPLETED" : "PENDING",
       type: "TRANSFER",
       created: t.timestamp ? new Date(Number(t.timestamp) * 1000).toISOString() : null,
-      memo:
-        (deliveryFailures.get(String(t.id)) || 0) >= FAILED_DELIVERY_NOTICE
-          ? "Couldn't reach the recipient's courier; retrying"
-          : null,
+      memo: t.status === "delivery_failed" ? "Couldn't reach the recipient's courier" : null,
       recipient: null,
     };
   });
@@ -273,13 +268,15 @@ async function payLightningInvoice({ invoice, amount_sats } = {}) {
   if (!Number.isSafeInteger(amount) || amount <= 0) {
     throw new Error("amount_sats is required");
   }
-  // Sent and published; the sync delivers the proof once it is on the ledger.
-  const payment = await serialized(() => requireWallet().send(String(invoice).trim(), BigInt(amount)));
-  return {
-    id: String(payment.id),
-    transfer_id: String(payment.id),
-    status: "PENDING",
-  };
+  // Published at once; the background cycle ratchets and delivers the proof
+  // — to the request's courier, else as a download — once it is on the ledger.
+  const to = String(invoice).trim();
+  const request = await parseRequest(to);
+  const payment = await serialized(() =>
+    requireWallet().pay([{ to, amount, download: !request.courier }], 0),
+  );
+  const id = String(payment.ids[0]);
+  return { id, transfer_id: id, status: "PENDING" };
 }
 
 async function getSparkAddress() {
@@ -302,8 +299,9 @@ function exportKeyfile() {
   return serialized(() => requireWallet().export_keyfile());
 }
 
+// A confirmed payment's coin proof, handed back for the user to pass on.
 function coinProof(paymentId) {
-  return serialized(() => requireWallet().coin_proof(BigInt(paymentId)));
+  return serialized(() => requireWallet().deliver(BigInt(paymentId), "download"));
 }
 
 function receive(handoff) {
@@ -333,6 +331,5 @@ globalThis.clientWallet = {
   setTransferMeta,
   storedMnemonic,
   subscribeEvents,
-  sync,
   unlockStored,
 };
