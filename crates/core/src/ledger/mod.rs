@@ -413,8 +413,20 @@ impl Sidecar {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
-        std::fs::rename(&tmp, dir.join(SIDECAR_FILE))
+        std::fs::rename(&tmp, dir.join(SIDECAR_FILE))?;
+        sync_dir(dir)
     }
+}
+
+/// Sync a directory, so a file renamed into it survives a crash: syncing the
+/// file alone persists its contents, not the directory entry pointing at it.
+/// Unix only; elsewhere a directory cannot be opened as a file.
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 /// A ledger shared between co-located services (e.g. the node's publisher,
