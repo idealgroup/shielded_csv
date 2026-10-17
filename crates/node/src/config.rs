@@ -344,12 +344,13 @@ mod tests {
         assert_eq!(shipped.window, Some(200));
         assert_eq!(shipped.publisher.bundle, None);
         assert_eq!(shipped.publisher.interval, Some(2));
-        assert!(shipped.publisher.data_dir.is_some());
+        // A memory-DA ledger is not persisted: its chain is gone on restart.
+        assert!(shipped.publisher.data_dir.is_none());
         assert_eq!(shipped.vrpc.addr.as_deref(), Some("127.0.0.1:8090"));
         assert_eq!(shipped.vrpc.retention, Some(400));
-        assert!(shipped.vrpc.data_dir.is_some());
+        assert!(shipped.vrpc.data_dir.is_none());
         assert_eq!(shipped.archive.addr.as_deref(), Some("127.0.0.1:8100"));
-        assert!(shipped.archive.data_dir.is_some());
+        assert!(shipped.archive.data_dir.is_none());
         assert!(shipped.wallet.keyfile.is_some());
         assert!(shipped.secret.is_none());
         // The publisher identity defaults to the built-in demo key.

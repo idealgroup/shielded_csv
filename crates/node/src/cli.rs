@@ -173,8 +173,19 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             }
             pinned
         }
-        None => publisher_key,
+        None if file.publisher.enable.unwrap_or(false) => publisher_key,
+        None => anyhow::bail!(
+            "[publisher] pubkey is required on a node that does not publish: it names the one \
+             publisher whose bundles the ledger accepts"
+        ),
     };
+    let bundle = file.publisher.bundle.unwrap_or(MAX_BUNDLE_SIGILS);
+    if bundle == 0 || bundle > MAX_BUNDLE_SIGILS {
+        anyhow::bail!(
+            "[publisher] bundle must be between 1 and {MAX_BUNDLE_SIGILS}: a larger bundle may \
+             not fit one DA payload"
+        );
+    }
 
     let courier = if file.courier.enable.unwrap_or(false) {
         let Some(data_dir) = file.courier.data_dir else {
@@ -233,7 +244,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                     .publisher
                     .addr
                     .unwrap_or_else(|| "127.0.0.1:8080".into()),
-                bundle: file.publisher.bundle.unwrap_or(MAX_BUNDLE_SIGILS),
+                bundle,
                 interval: file.publisher.interval.unwrap_or(2),
                 data_dir: file.publisher.data_dir,
                 key: PublisherKey::new(publisher_secret),
@@ -625,13 +636,14 @@ fn open_index(dir: Option<&std::path::Path>) -> anyhow::Result<PublicationIndex>
     })
 }
 
-/// How long the scan loop waits for a new block before re-checking that the
-/// block it scanned last is still on the best chain — which notices a
-/// reorganisation onto a chain no longer than the old one.
-const REORG_CHECK_INTERVAL: Duration = if cfg!(test) {
-    Duration::from_millis(100)
+/// How long the scan loop waits, when no new block is mined, before looking
+/// again — after checking that the block it scanned last is still on the best
+/// chain, which notices a reorganisation onto a chain no longer than the old
+/// one.
+const SCAN_POLL: Duration = if cfg!(test) {
+    Duration::from_millis(50)
 } else {
-    Duration::from_secs(10)
+    Duration::from_secs(5)
 };
 
 /// On a ledger that has scanned nothing yet, record the DA tip as where
@@ -672,7 +684,10 @@ async fn start_scan<D: NullifierDa>(services: &Services<D>, da: &D) -> anyhow::R
 /// is a reorganisation: the scanner finds the newest trail entry still on the
 /// chain and rescans from there. The ledger itself is never rolled back;
 /// blocks scanned again only re-present bundles it already holds.
-async fn scan<D: NullifierDa>(services: Services<D>, da: D) {
+///
+/// Returns only when no block of the trail is on the chain any more: a
+/// reorganisation deeper than the trail, which needs the operator.
+async fn scan<D: NullifierDa>(services: Services<D>, da: D) -> anyhow::Error {
     let mut scanner = da.scanner(
         services
             .committer
@@ -682,14 +697,13 @@ async fn scan<D: NullifierDa>(services: Services<D>, da: D) {
     );
     loop {
         let last = services.committer.cursor().await;
-        let block = match tokio::time::timeout(REORG_CHECK_INTERVAL, scanner.next_block()).await {
-            Ok(Ok(block)) => Some(block),
-            Ok(Err(e)) => {
+        let block = match scanner.try_next_block().await {
+            Ok(block) => block,
+            Err(e) => {
                 eprintln!("scan error (retrying): {e:?}");
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(SCAN_POLL).await;
                 continue;
             }
-            Err(_) => None,
         };
         let on_chain = match (&block, last) {
             (_, None) => true,
@@ -698,6 +712,7 @@ async fn scan<D: NullifierDa>(services: Services<D>, da: D) {
                 Ok(hash) => hash == Some(last.block_hash),
                 Err(e) => {
                     eprintln!("scan error (retrying): {e:?}");
+                    tokio::time::sleep(SCAN_POLL).await;
                     continue;
                 }
             },
@@ -706,16 +721,15 @@ async fn scan<D: NullifierDa>(services: Services<D>, da: D) {
             let fork = match fork_point(&services, &da).await {
                 Ok(Some(fork)) => fork,
                 Ok(None) => {
-                    eprintln!(
-                        "fatal: none of the last {SCAN_TRAIL_LEN} scanned blocks is on the DA \
-                         chain any more — a reorganisation deeper than the scan trail, or a \
-                         different chain (e.g. a restarted in-memory DA behind a persisted data \
-                         directory)"
+                    return anyhow::anyhow!(
+                        "none of the last {SCAN_TRAIL_LEN} scanned blocks is on the DA chain any \
+                         more — a reorganisation deeper than the scan trail, or a different chain \
+                         (e.g. a restarted in-memory DA behind a persisted data directory)"
                     );
-                    std::process::exit(1);
                 }
                 Err(e) => {
                     eprintln!("scan error (retrying): {e:?}");
+                    tokio::time::sleep(SCAN_POLL).await;
                     continue;
                 }
             };
@@ -736,6 +750,7 @@ async fn scan<D: NullifierDa>(services: Services<D>, da: D) {
             continue;
         }
         let Some(block) = block else {
+            tokio::time::sleep(SCAN_POLL).await;
             continue;
         };
         let publications = block.publications();
@@ -755,6 +770,22 @@ async fn scan<D: NullifierDa>(services: Services<D>, da: D) {
             }
         }
     }
+}
+
+/// Run [`scan`] in the background; the node stops if it gives up.
+fn spawn_scan<D>(services: Services<D>, da: D)
+where
+    D: NullifierDa + Send + Sync + 'static,
+    D::Handle: Send + Sync,
+    D::Error: Send,
+    D::Scanner: Send,
+    <D::Scanner as NullifierScanner>::Block: Send,
+{
+    tokio::spawn(async move {
+        let e = scan(services, da).await;
+        eprintln!("fatal: {e}");
+        std::process::exit(1);
+    });
 }
 
 /// The newest block of the scan trail still on the DA chain; `None` if none
@@ -971,7 +1002,7 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
             PubHandle::Full(p) => spawn_flush_loop(p.clone(), da.clone(), cfg.interval),
         }
     }
-    tokio::spawn(scan(services.clone(), da));
+    spawn_scan(services.clone(), da);
 
     let mut set = JoinSet::new();
     spawn_servers(&mut set, &services, &settings)?;
@@ -1006,7 +1037,7 @@ async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
             PubHandle::Full(p) => spawn_flush_loop(p.clone(), da, cfg.interval),
         }
     }
-    tokio::spawn(scan(services.clone(), da));
+    spawn_scan(services.clone(), da);
 
     let mut set = JoinSet::new();
     spawn_servers(&mut set, &services, &settings)?;
