@@ -607,8 +607,13 @@ fn fatal(what: &str, e: io::Error) -> ! {
 }
 
 /// Sync a directory, so a file created or renamed in it survives a crash.
+/// Unix only; elsewhere a directory cannot be opened as a file.
 fn sync_dir(dir: &Path) -> io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 /// Whether the DA backend still knows any of `handles`.
