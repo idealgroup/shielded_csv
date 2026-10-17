@@ -308,7 +308,7 @@ const SIDECAR_FILE: &str = "state.bin";
 /// The sidecar's on-disk format version. [`Sidecar::load`] refuses any other
 /// value, so a data directory written by an incompatible version fails with a
 /// clear error instead of a decode artifact.
-const SIDECAR_FORMAT: u32 = 7;
+const SIDECAR_FORMAT: u32 = 8;
 
 /// One retained nullifier-bearing block.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -355,6 +355,12 @@ struct Sidecar {
     /// diverges from consensus, so [`Ledger::open`] rejects a mismatch.
     /// `None` only in a freshly defaulted (never saved) sidecar.
     window_blocks: Option<u32>,
+    /// The pinned publisher this checkpoint was written under
+    /// ([`LedgerConfig::publisher`]). It decides which bundles count, so a
+    /// history built under one publisher reopened under another would keep
+    /// blocks the configured one would never accept; [`Ledger::open`] rejects
+    /// a mismatch. Meaningful only once `window_blocks` is set.
+    publisher: Option<PublicKey>,
 }
 
 impl Default for Sidecar {
@@ -367,6 +373,7 @@ impl Default for Sidecar {
             sigils: None,
             history_counts: None,
             window_blocks: None,
+            publisher: None,
         }
     }
 }
@@ -524,6 +531,17 @@ impl<I: SigilStore> Ledger<I> {
                 ),
             ));
         }
+        if sidecar.window_blocks.is_some() && sidecar.publisher != config.publisher {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "ledger at {} was checkpointed under another pinned publisher than the one \
+                     configured; the history would keep bundles the configured publisher never \
+                     signed — re-sync into a fresh directory",
+                    dir.display(),
+                ),
+            ));
+        }
         let mut window = WindowState::open(&dir)?;
         let mut sigils = I::open(&dir)?;
         // Crash-consistency: roll the accumulators back to the last checkpoint
@@ -665,6 +683,7 @@ impl<I: SigilStore> Ledger<I> {
             sigils: Some(self.sigils.checkpoint()),
             history_counts: Some(self.window.history_counts()),
             window_blocks: Some(self.config.window_blocks),
+            publisher: self.config.publisher,
         }
         .save(dir)
     }
@@ -2031,6 +2050,37 @@ mod tests {
         assert_eq!(node.root(), root);
         let reopened = Ledger::<Archival>::open(config, dir.clone()).unwrap();
         assert_eq!(reopened.cursor().unwrap().height, 30);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The pinned publisher is part of the checkpoint: reopening a directory
+    /// under another one (or none) is refused.
+    #[test]
+    fn reopening_under_another_publisher_is_refused() {
+        use crate::testing::{publisher_key, test_publisher};
+        let dir = std::env::temp_dir().join("scsv_publisher_pin_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let pinned = LedgerConfig {
+            publisher: Some(test_publisher().public()),
+            ..LedgerConfig::new(4)
+        };
+        Ledger::<Archival>::open(pinned, dir.clone())
+            .unwrap()
+            .commit_block(1, [1u8; 32], [block(&[1])])
+            .unwrap();
+        for other in [
+            LedgerConfig {
+                publisher: Some(publisher_key(9).public()),
+                ..pinned
+            },
+            LedgerConfig::new(4),
+        ] {
+            let Err(err) = Ledger::<Archival>::open(other, dir.clone()) else {
+                panic!("reopening under another publisher must fail");
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+        assert!(Ledger::<Archival>::open(pinned, dir.clone()).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
