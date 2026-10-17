@@ -173,8 +173,19 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             }
             pinned
         }
-        None => publisher_key,
+        None if file.publisher.enable.unwrap_or(false) => publisher_key,
+        None => anyhow::bail!(
+            "[publisher] pubkey is required on a node that does not publish: it names the one \
+             publisher whose bundles the ledger accepts"
+        ),
     };
+    let bundle = file.publisher.bundle.unwrap_or(MAX_BUNDLE_SIGILS);
+    if bundle == 0 || bundle > MAX_BUNDLE_SIGILS {
+        anyhow::bail!(
+            "[publisher] bundle must be between 1 and {MAX_BUNDLE_SIGILS}: a larger bundle may \
+             not fit one DA payload"
+        );
+    }
 
     let courier = if file.courier.enable.unwrap_or(false) {
         let Some(data_dir) = file.courier.data_dir else {
@@ -233,7 +244,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                     .publisher
                     .addr
                     .unwrap_or_else(|| "127.0.0.1:8080".into()),
-                bundle: file.publisher.bundle.unwrap_or(MAX_BUNDLE_SIGILS),
+                bundle,
                 interval: file.publisher.interval.unwrap_or(2),
                 data_dir: file.publisher.data_dir,
                 key: PublisherKey::new(publisher_secret),
