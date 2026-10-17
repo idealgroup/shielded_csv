@@ -978,11 +978,10 @@ impl WalletService {
             };
             match publisher.submit(&tx).await {
                 Ok(()) => break (tx, false),
-                // The publisher already holds a sigil under this nullifier —
-                // the wallet's is the only one it ever signed, so that is
-                // this sigil, taken on an earlier attempt whose answer was
-                // lost.
-                Err(e) if e.is_already_submitted() => break (tx, true),
+                // The nullifier is already spent — the wallet's is the only
+                // sigil it ever signed under it, so this one landed after an
+                // earlier attempt whose answer was lost.
+                Err(e) if e.is_in_ledger() => break (tx, true),
                 // The publisher is behind the vRPC that signed the anchor.
                 // Nothing is wrong with the sigil; it stays pending.
                 Err(e) if e.is_unknown_anchor() => return Err(Error::PublisherBehind),

@@ -57,9 +57,12 @@ style. The ledger takes the most capable shape any enabled role needs:
   it accepts is certain to be ingested: one sigil per key, one bundle in flight
   at a time, a submission refused when too many bundles are ahead for its
   anchor to stay admissible, and the queue and a log of published bundles
-  (`queue.bin`, `bundles.jsonl` in the data directory) written before it
-  answers or broadcasts. A bundle the DA layer loses — in flight, or landed
-  above a reorganisation's fork point — is published again, byte for byte. Rejects a
+  written before it answers or broadcasts (`queue.bin`, `bundles.jsonl`, next
+  to the shared ledger's checkpoint: the first `data_dir` of `[archive]`,
+  `[vrpc]`, `[publisher]`; back it up). After a restart the ledger, not the
+  log, decides whether the newest bundle was ingested. A bundle the DA layer
+  loses — in flight, or disconnected by a reorganisation until a copy lands
+  again — is published again, byte for byte. Rejects a
   uniqueness proof whose SMT root isn't among the last B. It holds a `PublisherKey`
   — its **protocol identity**, which signs the bundles it publishes — but **no
   root-signing key**: the `ValidatorKey` that attests roots for clients lives on the

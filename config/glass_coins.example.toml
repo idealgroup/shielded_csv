@@ -34,7 +34,9 @@ enable = true
 #pubkey = "..."
 # REST API bind address
 addr = "127.0.0.1:8080"
-# Max sigils per published bundle (default 2000, the most that always fit)
+# Sigils per published bundle (default and maximum 2000, the most that always
+# fit one DA payload). Do not lower it while the publisher has a queue: the
+# sigils already accepted were admitted counting the old value.
 #bundle = 2000
 # Seconds between publish attempts
 interval = 2

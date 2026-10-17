@@ -34,12 +34,12 @@ pub enum ClientError {
 }
 
 impl ClientError {
-    /// Whether the publisher rejected the transaction with `409 Conflict` — the
-    /// nullifier is already spent in the window or already queued, i.e. this
-    /// exact sigil was already accepted (e.g. by a prior attempt whose response
-    /// was lost). Idempotent callers can treat this as success.
-    pub fn is_already_submitted(&self) -> bool {
-        matches!(self, ClientError::Rejected { status: 409, .. })
+    /// Whether the publisher answered `409 in-ledger`: the nullifier is
+    /// already spent for the next block. The wallet signs one sigil per key,
+    /// so that is this sigil, landed after an attempt whose answer was lost.
+    /// A `409 conflict` is not this: another sigil under the key is pending.
+    pub fn is_in_ledger(&self) -> bool {
+        matches!(self, ClientError::Rejected { status: 409, message } if message.starts_with("in-ledger"))
     }
 
     /// Whether the publisher rejected the transaction with

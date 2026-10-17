@@ -733,17 +733,19 @@ async fn scan<D: NullifierDa>(services: Services<D>, da: D) -> anyhow::Error {
                     continue;
                 }
             };
+            // The publisher logs the fork before the trail forgets it, so a
+            // restart in between still knows which bundles to watch.
+            match &services.publisher {
+                Some(PubHandle::Pruned(p)) => p.lock().await.reorganised(fork),
+                Some(PubHandle::Full(p)) => p.lock().await.reorganised(fork),
+                None => {}
+            }
             if let Err(e) = services
                 .committer
                 .with_trail(|trail| trail.rewind_trail(fork))
                 .await
             {
                 die(e);
-            }
-            match &services.publisher {
-                Some(PubHandle::Pruned(p)) => p.lock().await.reorganised(fork),
-                Some(PubHandle::Full(p)) => p.lock().await.reorganised(fork),
-                None => {}
             }
             println!("DA reorganisation: rescanning from height {}", fork + 1);
             scanner = da.scanner(fork + 1);
@@ -979,7 +981,6 @@ where
             publisher.lock().await.broadcast(bid, handle);
         }
     }
-    publisher.lock().await.checked();
     let next = publisher.lock().await.next_bundle();
     if let Some((bid, bytes)) = next {
         let handle = da.publish(&bytes).await?;

@@ -112,8 +112,10 @@ cannot arise from the wallet's own retries.
 `WalletService::publish` persists the signed sigil *before* submitting it
 (`crates/wallet/src/service.rs`). A failed submit leaves the account pending on that
 sigil, and the next `publish` resends it unchanged; the publisher accepts the
-same sigil again. The service treats a `409` as a completed submission (for
-`in-ledger` it is); the subsequent `ratchet` must still match the accepted
+same sigil again. A `409 in-ledger` means the sigil already landed after an
+attempt whose answer was lost, and is treated as a completed submission; a
+`409 conflict` (a different sigil under the key is pending, e.g. from an old
+keyfile) is an error. The subsequent `ratchet` must still match the accepted
 publication to the exact pending sigil.
 The publisher refuses a stale-anchored sigil at `submit`
 (`SubmitError::StaleAnchor`, the same rule ingest applies, via
