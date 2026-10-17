@@ -128,16 +128,20 @@ impl NullifierScanner for MemoryScanner {
 
     async fn next_block(&mut self) -> Result<MemoryBlock, Infallible> {
         loop {
-            {
-                let chain = self.chain.lock().unwrap();
-                if let Some(block) = chain.blocks.get(self.next as usize) {
-                    self.next += 1;
-                    return Ok(block.clone());
-                }
+            if let Some(block) = self.try_next_block().await? {
+                return Ok(block);
             }
-            // Guard dropped above so publishers can append while we wait.
             tokio::time::sleep(POLL_INTERVAL).await;
         }
+    }
+
+    async fn try_next_block(&mut self) -> Result<Option<MemoryBlock>, Infallible> {
+        let chain = self.chain.lock().unwrap();
+        let block = chain.blocks.get(self.next as usize).cloned();
+        if block.is_some() {
+            self.next += 1;
+        }
+        Ok(block)
     }
 }
 

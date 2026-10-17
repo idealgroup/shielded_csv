@@ -335,6 +335,10 @@ mod tests {
         async fn next_block(&mut self) -> Result<Self::Block, Infallible> {
             std::future::pending().await
         }
+
+        async fn try_next_block(&mut self) -> Result<Option<Self::Block>, Infallible> {
+            Ok(None)
+        }
     }
 
     impl NullifierDa for MockDa {

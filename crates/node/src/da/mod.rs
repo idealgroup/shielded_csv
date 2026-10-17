@@ -87,6 +87,13 @@ pub trait NullifierScanner {
     /// Return the block at the next height, waiting until it is available.
     /// The cursor advances only past successfully scanned blocks.
     fn next_block(&mut self) -> impl Future<Output = Result<Self::Block, Self::Error>> + Send;
+
+    /// Return the block at the next height if it has been mined, `None`
+    /// otherwise — without waiting, so a caller can check the chain between
+    /// attempts without ever abandoning a block half-scanned.
+    fn try_next_block(
+        &mut self,
+    ) -> impl Future<Output = Result<Option<Self::Block>, Self::Error>> + Send;
 }
 
 /// What a scan loop needs from a scanned block: where it sits, what it

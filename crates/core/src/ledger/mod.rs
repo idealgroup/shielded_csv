@@ -780,8 +780,8 @@ impl<I: SigilStore> Ledger<I> {
     /// `Publication::data` from the Mutinynet scanner), each a bundle of
     /// wire-encoded sigils.
     ///
-    /// Heights may arrive with gaps (the scanner skips blocks carrying no
-    /// publications). Only blocks that contribute at least one accepted
+    /// The scan loop presents every DA block, with or without publications,
+    /// and heights may skip in direct callers. Only blocks that contribute at least one accepted
     /// nullifier occupy a slot in the uniqueness window; see
     /// [`LedgerConfig::window_blocks`].
     ///
