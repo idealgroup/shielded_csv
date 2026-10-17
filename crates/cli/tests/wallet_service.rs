@@ -958,3 +958,99 @@ async fn a_failed_delivery_is_marked_and_left_to_the_user() {
     assert_eq!(alice.history()[0].status, Status::Delivered);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A publisher that answers every `POST /tx` with `status` and `body`,
+/// counting the submissions.
+async fn stub_publisher(
+    status: axum::http::StatusCode,
+    body: &'static str,
+) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = hits.clone();
+    let router = axum::Router::new().route(
+        "/tx",
+        axum::routing::post(move || {
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (status, body)
+            }
+        }),
+    );
+    (spawn_router(router).await, hits)
+}
+
+/// A `409 conflict` — the publisher holds another sigil under the key — is
+/// an error, not a completed submission; the sigil stays pending.
+#[tokio::test]
+async fn a_conflicting_sigil_at_the_publisher_is_an_error() {
+    let nodes = Nodes::start().await;
+    let (alice, _) = nodes.wallet().await;
+    let (url, _) = stub_publisher(
+        axum::http::StatusCode::CONFLICT,
+        "conflict: a different sigil under this nullifier is queued or in flight",
+    )
+    .await;
+    let storage = MemoryStorage::new();
+    storage.save(&alice.wallet().to_keyfile()).await.unwrap();
+    let mut alice = WalletService::open(
+        Network {
+            publisher: url,
+            ..nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, alice.address());
+    alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
+    assert!(matches!(
+        alice.publish().await,
+        Err(Error::PublisherConflict)
+    ));
+    assert!(alice.ratchet_pending());
+    assert!(alice.wallet().pending_receipt().is_none());
+}
+
+/// `pay` resends a sigil the publisher answers `429 backlogged` until its
+/// timeout, then reports the backlog with the sigil still pending.
+#[tokio::test]
+async fn pay_resends_a_backlogged_sigil_until_its_timeout() {
+    let nodes = Nodes::start().await;
+    let (alice, _) = nodes.wallet().await;
+    let (url, hits) = stub_publisher(
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        "backlogged: the queue is too long for this anchor to stay admissible; resend later",
+    )
+    .await;
+    let storage = MemoryStorage::new();
+    storage.save(&alice.wallet().to_keyfile()).await.unwrap();
+    let mut alice = WalletService::open(
+        Network {
+            publisher: url,
+            ..nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, alice.address());
+    let paid = alice
+        .pay(
+            vec![recipient(
+                &to,
+                Some(1),
+                Some(Destination::File(std::env::temp_dir().join("unused.proof"))),
+            )],
+            Duration::from_secs(20),
+            |_| async {},
+        )
+        .await;
+    assert!(matches!(paid, Err(Error::PublisherBacklogged)));
+    assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > 1, "resent");
+    assert!(alice.ratchet_pending());
+}

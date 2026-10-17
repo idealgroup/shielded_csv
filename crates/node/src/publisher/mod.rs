@@ -31,7 +31,7 @@
 //! whatever is missing and publishes the next bundle; ingesting a block that
 //! carries the bundle in flight releases the next one.
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -100,6 +100,9 @@ struct Published<H> {
     /// Whether a block carrying it has been ingested; only the newest bundle
     /// can still be waiting.
     ingested: bool,
+    /// Whether its last landing is still on the best chain: cleared by a
+    /// reorganisation forking below it, set again when a copy lands.
+    on_chain: bool,
 }
 
 /// One line of the publication log, the only durable record of bundles.
@@ -114,6 +117,9 @@ enum Event<H> {
     Landed { bid: String, height: u32 },
     /// A block carrying it was ingested.
     Ingested { bid: String },
+    /// A DA reorganisation forked the chain at this height, disconnecting
+    /// every bundle that had landed above it until a copy lands again.
+    Reorg { fork: u32 },
 }
 
 /// A publisher backed by the DA layer `D`, over any ledger shape (its
@@ -132,9 +138,6 @@ pub struct Publisher<D: NullifierDa, S: SigilStore = Pruned> {
     published: Vec<Published<D::Handle>>,
     /// Where the queue and the log are kept; `None` keeps them in memory.
     dir: Option<PathBuf>,
-    /// The fork point of a DA reorganisation not yet checked for missing
-    /// bundles.
-    reorg: Option<u32>,
     /// The publisher's view of the ledger (publisher = validator in the
     /// permissioned iteration) — possibly shared with co-located services.
     validator: SharedLedger<S>,
@@ -195,7 +198,6 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             queue: Vec::new(),
             published: Vec::new(),
             dir: None,
-            reorg: None,
             validator,
         }
     }
@@ -213,23 +215,68 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        match std::fs::File::open(dir.join(LOG_FILE)) {
-            Ok(file) => {
-                for line in io::BufReader::new(file).lines() {
-                    let event = serde_json::from_str(&line?)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let log = dir.join(LOG_FILE);
+        match std::fs::read(&log) {
+            Ok(bytes) => {
+                let mut complete = 0;
+                for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+                    let event = match serde_json::from_slice(line) {
+                        Ok(event) if line.ends_with(b"\n") => event,
+                        // A crash mid-append leaves a partial last line;
+                        // every event before it was synced, and the action it
+                        // records never happened. Drop it.
+                        _ if complete + line.len() == bytes.len() => break,
+                        Ok(_) => unreachable!("only the last line lacks a newline"),
+                        Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+                    };
                     self.apply(event);
+                    complete += line.len();
+                }
+                if complete < bytes.len() {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&log)?
+                        .set_len(complete as u64)?;
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        self.dir = Some(dir.to_path_buf());
+        // The log notes a bundle ingested just before the ledger checkpoints
+        // the block, so after a crash in between it is ahead of the ledger;
+        // and a crash after the checkpoint but before the note leaves it
+        // behind. The ledger decides: the newest bundle is ingested iff all
+        // its nullifiers are in the window.
+        if let Some(newest) = self.published.last() {
+            let sigils = decode_bundle(&newest.bytes)
+                .expect("the log holds this publisher's bundles")
+                .sigils;
+            let ledger = self.validator.lock().unwrap();
+            let ingested = sigils
+                .iter()
+                .all(|sigil| ledger.window().is_spent(&sigil.nullifier()));
+            drop(ledger);
+            self.published.last_mut().expect("checked above").ingested = ingested;
+        }
         // A crash between logging a bundle and rewriting the queue leaves its
         // sigils in both.
-        if let Some(in_flight) = self.in_flight_sigils() {
-            self.queue.retain(|sigil| !in_flight.contains(sigil));
+        let published: Vec<Sigil> = self
+            .published
+            .iter()
+            .rev()
+            .take(1)
+            .flat_map(|p| {
+                decode_bundle(&p.bytes)
+                    .expect("this publisher's bundle")
+                    .sigils
+            })
+            .collect();
+        let before = self.queue.len();
+        self.queue.retain(|sigil| !published.contains(sigil));
+        if self.queue.len() != before {
+            self.save_queue();
         }
-        self.dir = Some(dir.to_path_buf());
         Ok(())
     }
 
@@ -251,6 +298,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                     handles: Vec::new(),
                     landed: Vec::new(),
                     ingested: false,
+                    on_chain: true,
                 });
             }
             Event::Broadcast { bid, handle } => {
@@ -261,6 +309,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             Event::Landed { bid, height } => {
                 if let Some(p) = find(&mut self.published, &bid) {
                     p.landed.push(height);
+                    p.on_chain = true;
                 }
             }
             Event::Ingested { bid } => {
@@ -268,39 +317,57 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                     p.ingested = true;
                 }
             }
+            Event::Reorg { fork } => {
+                for p in &mut self.published {
+                    if p.landed.iter().any(|height| *height > fork) {
+                        p.on_chain = false;
+                    }
+                }
+            }
         }
     }
 
-    /// Record `event`: append it to the log and sync, then apply it. A
-    /// publisher that cannot record what it publishes cannot keep its
-    /// promises, so a write failure is fatal.
+    /// Record `event`: append it to the log and sync, then apply it.
     fn record(&mut self, event: Event<D::Handle>) {
         if let Some(dir) = &self.dir {
             let mut line = serde_json::to_string(&event).expect("log events serialise");
             line.push('\n');
-            let mut file = std::fs::OpenOptions::new()
+            let path = dir.join(LOG_FILE);
+            let created = !path.exists();
+            let written = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(dir.join(LOG_FILE))
-                .expect("opening the publication log");
-            file.write_all(line.as_bytes())
-                .and_then(|()| file.sync_all())
-                .expect("writing the publication log");
+                .open(&path)
+                .and_then(|mut file| {
+                    file.write_all(line.as_bytes())?;
+                    file.sync_all()
+                })
+                .and_then(|()| if created { sync_dir(dir) } else { Ok(()) });
+            if let Err(e) = written {
+                fatal("writing the publication log", e);
+            }
         }
         self.apply(event);
     }
 
-    /// Replace the queue file (write, sync, rename).
+    /// Replace the queue file: write a temporary file, sync it, rename it
+    /// over the old one, and sync the directory so the rename survives a
+    /// crash.
     fn save_queue(&self) {
         let Some(dir) = &self.dir else {
             return;
         };
         let tmp = dir.join(format!("{QUEUE_FILE}.tmp"));
-        let mut file = std::fs::File::create(&tmp).expect("creating the queue file");
-        file.write_all(&glass_core::wire::encode(&self.queue))
-            .and_then(|()| file.sync_all())
+        let written = std::fs::File::create(&tmp)
+            .and_then(|mut file| {
+                file.write_all(&glass_core::wire::encode(&self.queue))?;
+                file.sync_all()
+            })
             .and_then(|()| std::fs::rename(&tmp, dir.join(QUEUE_FILE)))
-            .expect("writing the queue file");
+            .and_then(|()| sync_dir(dir));
+        if let Err(e) = written {
+            fatal("writing the publisher queue", e);
+        }
     }
 
     /// This publisher's identity — what its bundles are signed by and what
@@ -417,7 +484,6 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                 sent.push(handle);
             }
         }
-        self.checked();
         if let Some((bid, bytes)) = self.next_bundle() {
             let handle = self.da.publish(&bytes).await?;
             self.broadcast(bid, handle.clone());
@@ -427,31 +493,23 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     }
 
     /// The bundles to look for on the DA layer, oldest first, as (bid,
-    /// bytes, handles): the bundle in flight, and after a DA reorganisation
-    /// every bundle that had landed above its fork point. Any of them the
-    /// backend no longer knows is published again.
+    /// bytes, handles): the bundle in flight, and every bundle a DA
+    /// reorganisation disconnected until a copy of it lands again. Any of them
+    /// the backend no longer knows is published again.
     pub fn watched(&self) -> Vec<(Digest, Vec<u8>, Vec<D::Handle>)> {
         self.published
             .iter()
-            .filter(|p| {
-                !p.ingested
-                    || self
-                        .reorg
-                        .is_some_and(|fork| p.landed.iter().any(|height| *height > fork))
-            })
+            .filter(|p| !p.ingested || !p.on_chain)
             .map(|p| (p.bid, p.bytes.clone(), p.handles.clone()))
             .collect()
     }
 
-    /// The bundles a reorganisation put at risk have been checked.
-    pub fn checked(&mut self) {
-        self.reorg = None;
-    }
-
-    /// A DA reorganisation forked the chain at `fork`: check the bundles
-    /// that had landed above it on the next flush.
+    /// A DA reorganisation forked the chain at `fork`: every bundle that had
+    /// landed above it is watched until a copy lands again. Logged, so a
+    /// restart does not forget it; the scan loop calls this before it rewinds
+    /// its own checkpoint.
     pub fn reorganised(&mut self, fork: u32) {
-        self.reorg = Some(self.reorg.map_or(fork, |earlier| earlier.min(fork)));
+        self.record(Event::Reorg { fork });
     }
 
     /// Record that a transaction carrying bundle `bid` was sent.
@@ -491,13 +549,10 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     ) -> BlockOutcome {
         let payloads: Vec<_> = payloads.into_iter().collect();
         self.note_landings(height, &payloads);
-        let outcome = self
-            .validator
+        self.validator
             .lock()
             .unwrap()
-            .ingest_block(height, payloads);
-        self.prune_queue();
-        outcome
+            .ingest_block(height, payloads)
     }
 
     /// Like [`Publisher::ingest_block`], but records the block hash and
@@ -513,13 +568,10 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     ) -> io::Result<BlockOutcome> {
         let payloads: Vec<_> = payloads.into_iter().collect();
         self.note_landings(height, &payloads);
-        let outcome = self
-            .validator
+        self.validator
             .lock()
             .unwrap()
-            .commit_block(height, block_hash, payloads)?;
-        self.prune_queue();
-        Ok(outcome)
+            .commit_block(height, block_hash, payloads)
     }
 
     /// Log every payload that is a copy of one of this publisher's bundles
@@ -544,19 +596,19 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             }
         }
     }
+}
 
-    /// Drop queued sigils whose nullifier the next block would refuse as
-    /// spent.
-    fn prune_queue(&mut self) {
-        let validator = self.validator.lock().unwrap();
-        let before = self.queue.len();
-        self.queue
-            .retain(|sigil| !validator.nullifier_is_spent(&sigil.nullifier()));
-        drop(validator);
-        if self.queue.len() != before {
-            self.save_queue();
-        }
-    }
+/// Stop the node: a publisher that cannot record what it accepted or
+/// published cannot keep its promises, and answering on would hand out
+/// promises that are not on disk.
+fn fatal(what: &str, e: io::Error) -> ! {
+    eprintln!("fatal: {what}: {e}");
+    std::process::exit(1)
+}
+
+/// Sync a directory, so a file created or renamed in it survives a crash.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
 }
 
 /// Whether the DA backend still knows any of `handles`.
@@ -792,14 +844,118 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn ingest_prunes_queued_sigils_published_elsewhere() {
+    /// The bound refuses exactly what could not land in time: every one of
+    /// the `A` sigils it accepts behind a full queue is ingested.
+    #[tokio::test]
+    async fn every_sigil_the_bound_accepts_lands() {
+        let mut publisher = publisher(1);
+        for i in 0..u128::from(A) {
+            publisher.submit(sigil(i)).unwrap();
+        }
+        for height in 0..A {
+            assert_eq!(publisher.flush().await.unwrap().len(), 1);
+            let outcome = scan(&mut publisher, height);
+            assert_eq!(
+                (outcome.accepted, outcome.rejected),
+                (1, 0),
+                "block {height}"
+            );
+        }
+        assert_eq!(publisher.pending(), 0);
+    }
+
+    /// A bundle a reorganisation disconnected stays watched until a copy
+    /// lands again: a copy pending in the mempool is left alone, and if that
+    /// copy is dropped later the bundle is still published again.
+    #[tokio::test]
+    async fn a_disconnected_bundle_is_watched_until_it_lands_again() {
         let mut publisher = publisher(8);
+        publisher.da.mine(vec![]);
         publisher.submit(sigil(1)).unwrap();
-        publisher.submit(sigil(2)).unwrap();
-        publisher.ingest_block(1, [bundle(&[sigil(1)])]);
-        assert_eq!(publisher.pending(), 1);
-        assert_eq!(publisher.queue[0].nullifier(), sigil(2).nullifier());
+        let sent = publisher.flush().await.unwrap();
+        scan(&mut publisher, sent[0].height);
+
+        publisher.da.reorg(0);
+        publisher.reorganised(0);
+        let again = publisher.flush().await.unwrap();
+        assert_eq!(again.len(), 1);
+        // That copy is disconnected too before anyone scans it.
+        publisher.da.reorg(0);
+        let third = publisher.flush().await.unwrap();
+        assert_eq!(third.len(), 1, "still watched");
+        scan(&mut publisher, third[0].height);
+        assert!(publisher.flush().await.unwrap().is_empty());
+    }
+
+    /// The log and the ledger checkpoint are written one after the other; a
+    /// restart between them follows the ledger. A bundle the log calls
+    /// ingested but the ledger lacks is still in flight, and a bundle's
+    /// sigils left in the queue file by a crash before it was rewritten are
+    /// dropped.
+    #[tokio::test]
+    async fn a_restart_follows_the_ledger_and_trims_the_queue() {
+        let dir =
+            std::env::temp_dir().join(format!("glass-publisher-crash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let da = MemoryDa::default();
+        let key = glass_core::testing::test_publisher;
+        {
+            let mut publisher = Publisher::open(da.clone(), config(2), key(), dir.clone()).unwrap();
+            for i in 1..=3 {
+                publisher.submit(sigil(i)).unwrap();
+            }
+            let queue = std::fs::read(dir.join(QUEUE_FILE)).unwrap();
+            publisher.flush().await.unwrap();
+            // The bundle is noted as landed and ingested, but the ledger
+            // never checkpoints it; and the queue file is the one from before
+            // the bundle was taken out of it.
+            publisher.note_landings(0, &da.payloads(0).unwrap());
+            std::fs::write(dir.join(QUEUE_FILE), queue).unwrap();
+        }
+        let mut publisher = Publisher::open(da.clone(), config(2), key(), dir.clone()).unwrap();
+        assert_eq!(
+            publisher.pending(),
+            1,
+            "the bundle's sigils are not queued again"
+        );
+        assert!(
+            publisher.flush().await.unwrap().is_empty(),
+            "still in flight"
+        );
+        let outcome = publisher
+            .commit_block(0, [1u8; 32], da.payloads(0).unwrap())
+            .unwrap();
+        assert_eq!(outcome.accepted, 2);
+        assert_eq!(publisher.flush().await.unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A crash mid-append leaves a partial last line in the log; the
+    /// publisher drops it and opens.
+    #[tokio::test]
+    async fn a_torn_last_log_line_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("glass-publisher-torn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let da = MemoryDa::default();
+        let key = glass_core::testing::test_publisher;
+        {
+            let mut publisher = Publisher::open(da.clone(), config(2), key(), dir.clone()).unwrap();
+            publisher.submit(sigil(1)).unwrap();
+            publisher.flush().await.unwrap();
+        }
+        let log = dir.join(LOG_FILE);
+        let mut bytes = std::fs::read(&log).unwrap();
+        let intact = bytes.len();
+        bytes.extend_from_slice(br#"{"event":"landed","bid":"ab"#);
+        std::fs::write(&log, bytes).unwrap();
+
+        let mut publisher = Publisher::open(da.clone(), config(2), key(), dir.clone()).unwrap();
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), intact as u64);
+        assert!(
+            publisher.flush().await.unwrap().is_empty(),
+            "the bundle is still in flight"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Ignored network tests against Mutinynet. They share the DA-layer test

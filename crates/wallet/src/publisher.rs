@@ -30,7 +30,8 @@ pub enum ClientError {
     Http(TransportError),
     /// The publisher rejected the transaction (with its status and message).
     Rejected { status: u16, message: String },
-    /// The response body was not the expected JSON.
+    /// The response body was not what the endpoint returns: the status JSON,
+    /// or a 64-byte receipt.
     Malformed,
 }
 
@@ -38,8 +39,16 @@ impl ClientError {
     /// Whether the publisher answered `409 in-ledger`: the nullifier is
     /// already spent for the next block. The wallet signs one sigil per key,
     /// so that is this sigil, landed after an attempt whose answer was lost.
+    /// A `409 conflict` is not this: see [`Self::is_conflict`].
     pub fn is_in_ledger(&self) -> bool {
         matches!(self, ClientError::Rejected { status: 409, message } if message.starts_with("in-ledger"))
+    }
+
+    /// Whether the publisher answered `409 conflict`: it holds a different
+    /// sigil under this nullifier, queued or in flight — e.g. one signed by an
+    /// older copy of the keyfile.
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, ClientError::Rejected { status: 409, message } if message.starts_with("conflict"))
     }
 
     /// Whether the publisher answered `429 backlogged`: too many bundles are

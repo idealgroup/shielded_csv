@@ -414,6 +414,8 @@ pub enum Error {
     /// The publisher has too many bundles queued for the sigil's anchor to
     /// stay admissible; the finalisation stays pending and is resent later.
     PublisherBacklogged,
+    /// The publisher holds a different sigil under this account's key.
+    PublisherConflict,
     /// The finalisation's sigil is not on the ledger (yet).
     NotOnLedger,
     /// No finalisation awaits its ratchet.
@@ -465,6 +467,12 @@ impl std::fmt::Display for Error {
                 f,
                 "the publisher has not yet scanned the block the sigil's anchor names; the \
                  finalisation stays pending — finalise again once it has caught up"
+            ),
+            Error::PublisherConflict => write!(
+                f,
+                "the publisher holds a different sigil under this account's key — probably \
+                 signed by an older copy of this wallet; the account is stuck until the \
+                 publisher's operator intervenes"
             ),
             Error::PublisherBacklogged => write!(
                 f,
@@ -1019,6 +1027,7 @@ impl WalletService {
                 // earlier attempt whose answer was lost.
                 Err(e) if e.is_in_ledger() => break (tx, true),
                 Err(e) if e.is_backlogged() => return Err(Error::PublisherBacklogged),
+                Err(e) if e.is_conflict() => return Err(Error::PublisherConflict),
                 // The publisher is behind the vRPC that signed the anchor.
                 // Nothing is wrong with the sigil; it stays pending.
                 Err(e) if e.is_unknown_anchor() => return Err(Error::PublisherBehind),

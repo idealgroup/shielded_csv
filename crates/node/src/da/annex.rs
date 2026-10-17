@@ -366,16 +366,20 @@ impl NullifierScanner for AnnexScanner {
     /// successfully scanned blocks, so a transient error leaves it in place.
     async fn next_block(&mut self) -> Result<BlockPublications, DaError> {
         loop {
-            let tip = self.backend.tip_height().await?;
-            if self.next_height > tip {
-                tokio::time::sleep(self.poll_interval).await;
-                continue;
+            if let Some(block) = self.try_next_block().await? {
+                return Ok(block);
             }
-
-            let block = scan_block(&self.backend, self.next_height, &self.marker_prefix).await?;
-            self.next_height += 1;
-            return Ok(block);
+            tokio::time::sleep(self.poll_interval).await;
         }
+    }
+
+    async fn try_next_block(&mut self) -> Result<Option<BlockPublications>, DaError> {
+        if self.next_height > self.backend.tip_height().await? {
+            return Ok(None);
+        }
+        let block = scan_block(&self.backend, self.next_height, &self.marker_prefix).await?;
+        self.next_height += 1;
+        Ok(Some(block))
     }
 }
 

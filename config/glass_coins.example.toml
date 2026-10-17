@@ -35,12 +35,15 @@ enable = true
 pubkey = "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27"
 # REST API bind address
 addr = "127.0.0.1:8080"
-# Max sigils per published bundle (default 2000, the most that always fit)
+# Sigils per published bundle (default and maximum 2000, the most that always
+# fit one DA payload). Do not lower it while the publisher has a queue: the
+# sigils already accepted were admitted counting the old value.
 #bundle = 2000
 # Seconds between publish attempts
 interval = 2
-# State directory; comment out to run in memory
-data_dir = ".data/publisher"
+# State directory. Leave unset with da = "memory": the in-memory chain is gone
+# on restart, so a persisted ledger would no longer match it.
+#data_dir = ".data/publisher"
 
 [vrpc]
 # Run this service: true | false
@@ -50,16 +53,16 @@ addr = "127.0.0.1:8090"
 # Retention B': how many nullifier-bearing blocks back historical
 # non-inclusion proofs are served; at least B, typically 2 * B
 retention = 400
-# State directory; comment out to run in memory
-data_dir = ".data/vrpc"
+# State directory; leave unset with da = "memory" (see [publisher])
+#data_dir = ".data/vrpc"
 
 [archive]
 # Run this service: true | false
 enable = true
 # REST API bind address
 addr = "127.0.0.1:8100"
-# Full-history directory; comment out to run in memory
-data_dir = ".data/archive"
+# Full-history directory; leave unset with da = "memory" (see [publisher])
+#data_dir = ".data/archive"
 # Persist materialized grid window snapshots under data_dir (default true).
 # They make historical/range proofs cheap to serve but grow with the full
 # nullifier history; set false to save disk (cold queries then rebuild).

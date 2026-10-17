@@ -544,8 +544,10 @@ fn print_published(published: &glass_wallet::service::Finalised) {
     }
     if published.already_published {
         println!("note: this sigil is already in the ledger");
+        println!("state published");
+    } else {
+        println!("state published (preconfirmed: the publisher's receipt promises it lands)");
     }
-    println!("state published (preconfirmed: the publisher's receipt promises it lands)");
     println!("  nullifier: {}", published.nullifier);
 }
 
