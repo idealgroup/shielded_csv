@@ -32,7 +32,7 @@ pub enum Status {
     DeliveryFailed,
 }
 
-/// One transfer. A sent record carries everything `coin-proof` needs, so
+/// One transfer. A sent record carries everything `deliver` needs, so
 /// the payment can be proven later without the user re-supplying the code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transfer {

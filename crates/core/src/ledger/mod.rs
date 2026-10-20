@@ -615,13 +615,15 @@ impl<I: SigilStore> Ledger<I> {
     }
 
     /// Record where scanning starts on a ledger that has scanned nothing yet,
-    /// and checkpoint it, so a restart resumes after `start` rather than at
-    /// whatever the DA tip is by then. A no-op once the trail has an entry.
-    pub fn start_trail(&mut self, start: Cursor) -> io::Result<()> {
+    /// and checkpoint it, so a restart resumes after the newest of `start`
+    /// (oldest first) rather than at whatever the DA tip is by then. `start`
+    /// is the DA's own last blocks, so a reorganisation of the first blocks
+    /// scanned still finds a fork point. A no-op once the trail has an entry.
+    pub fn start_trail(&mut self, start: &[Cursor]) -> io::Result<()> {
         if !self.trail.is_empty() {
             return Ok(());
         }
-        self.trail.push_back(start);
+        self.trail.extend(start);
         self.checkpoint()
     }
 
@@ -637,6 +639,12 @@ impl<I: SigilStore> Ledger<I> {
     /// Ingest a block and, for a disk-backed node, record its hash and
     /// checkpoint to disk. This is the persistence-aware entry point services
     /// should drive; [`Ledger::ingest_block`] is the pure in-memory core.
+    ///
+    /// A block that accepted nothing changes only the scan trail, so it is
+    /// checkpointed once per [`SCAN_TRAIL_LEN`] heights rather than every
+    /// time: the checkpoint rewrites every retained block, and a crash only
+    /// costs a restart rescanning the blocks since, which re-present nothing
+    /// the unchanged ledger has not already refused.
     pub fn commit_block(
         &mut self,
         height: u32,
@@ -649,7 +657,9 @@ impl<I: SigilStore> Ledger<I> {
         if self.trail.len() > SCAN_TRAIL_LEN {
             self.trail.pop_front();
         }
-        self.checkpoint()?;
+        if outcome.accepted > 0 || height.is_multiple_of(SCAN_TRAIL_LEN as u32) {
+            self.checkpoint()?;
+        }
         Ok(outcome)
     }
 
@@ -780,6 +790,19 @@ impl<I: SigilStore> Ledger<I> {
             .history()
             .root_at_leaf_count(ordinal + 1)
             .map(StateRoot)
+    }
+
+    /// The root this ledger had right after the retained block that accepted
+    /// exactly `record`, or `None` if no retained block did. A rescanned
+    /// bundle is the ledger's own only if its sigils pass this: a different
+    /// sigil under an accepted nullifier is not.
+    pub fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot> {
+        let deque_start = self.history_leaf_count() - self.blocks.len() as u64;
+        let idx = self
+            .blocks
+            .iter()
+            .position(|entry| entry.records.contains(record))?;
+        self.root_after(deque_start + idx as u64)
     }
 
     pub fn last_height(&self) -> Option<u32> {
@@ -2025,19 +2048,19 @@ mod tests {
         let dir = std::env::temp_dir().join("scsv_scan_trail_test");
         let _ = std::fs::remove_dir_all(&dir);
         let config = LedgerConfig::new(4);
-        let start = Cursor {
-            height: 9,
-            block_hash: [9u8; 32],
-        };
+        let start = [8u32, 9].map(|height| Cursor {
+            height,
+            block_hash: [height as u8; 32],
+        });
         let root = {
             let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
-            node.start_trail(start).unwrap();
-            node.start_trail(Cursor {
+            node.start_trail(&start).unwrap();
+            node.start_trail(&[Cursor {
                 height: 50,
                 block_hash: [50u8; 32],
-            })
+            }])
             .unwrap();
-            assert_eq!(node.cursor(), Some(start), "starts only once");
+            assert_eq!(node.trail(), &start, "starts only once");
             for height in 10..40u32 {
                 let payloads = if height == 12 {
                     vec![block(&[1])]
@@ -2055,14 +2078,33 @@ mod tests {
             node.root()
         };
 
+        // Blocks that accepted nothing checkpoint the trail only every
+        // `SCAN_TRAIL_LEN` heights: the reopened trail ends at height 25.
         let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
-        assert_eq!(node.cursor().unwrap().height, 39);
-        node.rewind_trail(30).unwrap();
-        assert_eq!(node.cursor().unwrap().height, 30);
+        assert_eq!(node.cursor().unwrap().height, 25);
+        node.rewind_trail(20).unwrap();
+        assert_eq!(node.cursor().unwrap().height, 20);
         assert_eq!(node.root(), root);
         let reopened = Ledger::<Archival>::open(config, dir.clone()).unwrap();
-        assert_eq!(reopened.cursor().unwrap().height, 30);
+        assert_eq!(reopened.cursor().unwrap().height, 20);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `accepted_root` finds the root after the block that accepted exactly
+    /// this record, and nothing for the same nullifier under another sigil.
+    #[test]
+    fn accepted_root_matches_only_the_accepted_record() {
+        use crate::testing::{sigil_anchored, test_publisher};
+        let mut node = archival_test_node(4);
+        node.ingest_block(1, [block(&[1])]);
+        let after = node.root();
+        node.ingest_block(2, [block(&[2])]);
+
+        let record = SigilRecord::of(&sigil(1), test_publisher().public());
+        assert_eq!(node.accepted_root(&record), Some(after));
+        let other = SigilRecord::of(&sigil_anchored(1, after), test_publisher().public());
+        assert_eq!(other.nullifier, record.nullifier);
+        assert_eq!(node.accepted_root(&other), None);
     }
 
     /// The pinned publisher is part of the checkpoint: reopening a directory

@@ -109,6 +109,17 @@ consensus could not stop if they arrived more than `B` blocks apart, and
 which would leave the account unable to prove exclusion at its next spend —
 cannot arise from the wallet's own retries.
 
+The ratchet relation refuses a publication more than `B − 1` blocks after the
+end of the stored exclusion range, which is the sigil's anchor, while consensus
+admits a sigil up to `A − 1` blocks after its anchor. Recovery therefore
+depends on **`B > A`**: with a smaller window a late-landing sigil would be
+accepted but could never be ratcheted, `abandon_dead_finalisation` would refuse
+it (`ExclusionRejected`), and send, mint and receive would stay blocked on
+`PublicationPending`. `WalletService::create` and `open` and the CLI refuse a
+window not above `A`; `B ≥ A` would suffice, and the extra block is margin.
+Wallet construction from a keyfile also refuses a pending sigil whose
+exclusion range has no tiles, since the ratchet reads the range's last tile.
+
 `WalletService::publish` persists the signed sigil *before* submitting it
 (`crates/wallet/src/service.rs`). A failed submit leaves the account pending on that
 sigil, and the next `publish` resends it unchanged; the publisher accepts the
@@ -155,9 +166,9 @@ value has to keep its meaning forever, and that root can: it is append-only, so
 "the bound root is an ancestor of the current one" stays provable by an MMR
 consistency proof against any later root (the spec's *Update Global
 Accumulator* check), it is the ledger's own content commitment rather than a
-derived index, and **every node shape signs it** — `Pruned` and `Archival`
+derived index, and **every node shape serves it** — `Pruned` and `Archival`
 maintain the same history MMR and produce identical `StateRoot`s over the same
-history. The bound root is also the account's anchor until its first ratchet:
+history, which the validator attests. The bound root is also the account's anchor until its first ratchet:
 `genesis` checks the identity binds the anchor, only a ratchet moves the
 anchor, and `Wallet::build` refuses a keyfile where an unratcheted account's
 anchor and ID accumulator disagree — so one identity cannot stand up two
