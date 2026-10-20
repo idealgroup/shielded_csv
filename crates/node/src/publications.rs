@@ -2,16 +2,18 @@
 //! carried each sigil, and the block each ledger root came out of. Wallets
 //! link their transfers to a block explorer through it.
 //!
-//! The scan loop records one [`PublishedBlock`] per nullifier-bearing block
-//! it commits; the index is persisted as JSON lines under the node's data
-//! dir and reloaded on start. The memory DA has no transactions, so a node
-//! running on it leaves the index empty and every lookup answers `404`.
+//! The scan loop records one [`PublishedBlock`] per ledger root a scanned
+//! block carries accepted sigils of; the index is persisted as JSON lines
+//! under the node's data dir and reloaded on start. The memory DA has no
+//! transactions, so a node running on it leaves the index empty and every
+//! lookup answers `404`.
 //!
 //! Routes (merged into the vRPC and archive routers, JSON):
 //! - `GET /publication/{nullifier}` — `{ txid, height, block_hash }` of the
 //!   transaction carrying the sigil with that nullifier.
 //! - `GET /publications/{root}` — `{ height, block_hash, txids }` of the
-//!   block whose commit produced the ledger root `root`.
+//!   block whose commit produced the ledger root `root`: one transaction per
+//!   bundle accepted there.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -56,53 +58,19 @@ pub struct PublishedTx {
 }
 
 impl PublishedBlock {
-    /// Index a scanned block from its publications' payloads: each is a
-    /// bundle whose sigils' nullifiers the transaction is recorded under.
-    /// Undecodable payloads are skipped, as ingest rejects them.
-    pub fn new<'a>(
-        height: u32,
-        block_hash: [u8; 32],
-        root: StateRoot,
-        publications: impl IntoIterator<Item = (String, &'a [u8])>,
-    ) -> Self {
-        let txs = publications
-            .into_iter()
-            .filter_map(|(txid, payload)| {
-                let bundle = decode_bundle(payload)?;
-                Some(PublishedTx {
-                    txid,
-                    nullifiers: bundle
-                        .sigils
-                        .iter()
-                        .map(|s| hex::encode(s.nullifier().0))
-                        .collect(),
-                })
-            })
-            .collect();
-        Self {
-            height,
-            block_hash: hex::encode(block_hash),
-            root: hex::encode(root.digest()),
-            txs,
-        }
-    }
-}
-
-impl PublishedBlock {
-    /// Index a block that accepted nothing but carries bundles the ledger
-    /// already holds, re-landed by a DA reorganisation: one entry per ledger
-    /// root the bundles' sigils were accepted under (`accepted_root`), so the
-    /// lookups answer with the block that carries them now. Only sigils the
-    /// ledger accepted are listed; a bundle that merely reuses a nullifier
-    /// changes nothing. An entry lists just the transactions re-landed in
-    /// this block; the index merges it into what the root already lists.
+    /// Index a scanned block: one entry per ledger root its bundles' sigils
+    /// were accepted under (`accepted_root`) — this block's own root for
+    /// sigils it accepted now, an older root for bundles a DA reorganisation
+    /// re-landed here — so the lookups answer with the block that carries
+    /// them now. Only sigils the ledger accepted are listed; a bundle that
+    /// merely reuses a nullifier, or that the ledger rejected, is not.
     ///
     /// Only the pinned publisher's records match (`accepted_root`), but
     /// anyone can post a byte-identical copy of its bundle: a third party's
-    /// replay moves the per-nullifier receipt to the replayer's transaction.
-    /// That is accepted, since the bundle and its sigils are the ledger's own
-    /// either way.
-    pub fn relanded<'a>(
+    /// replay moves the receipts to the replayer's transaction. That is
+    /// accepted, since the bundle and its sigils are the ledger's own either
+    /// way.
+    pub fn scanned<'a>(
         height: u32,
         block_hash: [u8; 32],
         publications: impl IntoIterator<Item = (String, &'a [u8])>,
@@ -157,8 +125,10 @@ pub struct PublicationLocation {
 }
 
 /// `GET /publications/{root}`: the publications of the block a root came
-/// out of. When a reorganisation re-lands the block's bundles in several
-/// blocks, the transactions of all of them, at the latest block.
+/// out of, one transaction per bundle whose sigils it accepted: the latest
+/// scanned transaction carrying that bundle — after a reorganisation the one
+/// that re-landed or republished it, or a byte-identical copy posted later —
+/// at the latest block one of them was scanned in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockPublications {
     pub height: u32,
@@ -169,8 +139,9 @@ pub struct BlockPublications {
 #[derive(Default)]
 struct Inner {
     blocks: Vec<PublishedBlock>,
-    /// Root hex → its publications, merged over every block recorded under it.
-    by_root: HashMap<String, BlockPublications>,
+    /// Root hex → (block, tx) indices, one per bundle accepted under the
+    /// root; the latest transaction carrying the bundle wins.
+    by_root: HashMap<String, Vec<(usize, usize)>>,
     /// Nullifier hex → (block, tx) indices; the latest publication wins.
     by_nullifier: HashMap<String, (usize, usize)>,
     file: Option<File>,
@@ -232,7 +203,16 @@ impl PublicationIndex {
     /// The publications of the block whose commit produced `root`.
     pub fn publications_at(&self, root: &StateRoot) -> Option<BlockPublications> {
         let inner = self.0.lock().unwrap();
-        inner.by_root.get(&hex::encode(root.digest())).cloned()
+        let at_root = inner.by_root.get(&hex::encode(root.digest()))?;
+        let latest = &inner.blocks[at_root.iter().map(|&(b, _)| b).max()?];
+        Some(BlockPublications {
+            height: latest.height,
+            block_hash: latest.block_hash.clone(),
+            txids: at_root
+                .iter()
+                .map(|&(b, t)| inner.blocks[b].txs[t].txid.clone())
+                .collect(),
+        })
     }
 
     /// The JSON routes over this index, to merge into a service's router.
@@ -247,30 +227,27 @@ impl PublicationIndex {
 impl Inner {
     fn insert(&mut self, block: PublishedBlock) {
         let b = self.blocks.len();
-        // A reorganisation can re-land a root's bundles in separate blocks;
-        // a wallet matching the root's single transaction must never see
-        // fewer than the block carried.
-        let at_root = self
-            .by_root
-            .entry(block.root.clone())
-            .or_insert_with(|| BlockPublications {
-                height: block.height,
-                block_hash: block.block_hash.clone(),
-                txids: Vec::new(),
-            });
-        at_root.height = block.height;
-        at_root.block_hash = block.block_hash.clone();
-        for tx in &block.txs {
-            if !at_root.txids.contains(&tx.txid) {
-                at_root.txids.push(tx.txid.clone());
-            }
-        }
+        self.blocks.push(block);
+        let block = &self.blocks[b];
+        let at_root = self.by_root.entry(block.root.clone()).or_default();
         for (t, tx) in block.txs.iter().enumerate() {
+            // A bundle is identified by the nullifiers accepted from it under
+            // this root: each is accepted once, and every copy of the bundle
+            // lists the same ones. A re-land, a republish or a copy replaces
+            // the bundle's transaction, while a different bundle is listed
+            // beside it — so a wallet linking a root's single transaction
+            // never gets one that lacks its sigil.
+            let bundle = at_root
+                .iter()
+                .position(|&(b, t)| self.blocks[b].txs[t].nullifiers == tx.nullifiers);
+            match bundle {
+                Some(at) => at_root[at] = (b, t),
+                None => at_root.push((b, t)),
+            }
             for nullifier in &tx.nullifiers {
                 self.by_nullifier.insert(nullifier.clone(), (b, t));
             }
         }
-        self.blocks.push(block);
     }
 }
 
@@ -311,14 +288,17 @@ mod tests {
     use super::*;
     use glass_core::testing::{bundle, sigil};
 
+    /// A block whose one transaction carries a bundle of `sigil(height)`,
+    /// accepted under `root`.
     fn block(height: u32, root: u8) -> PublishedBlock {
         let payload = bundle(&[sigil(height as u128)]);
-        PublishedBlock::new(
+        let mut indexed = PublishedBlock::scanned(
             height,
             [height as u8; 32],
-            StateRoot([root; 32]),
             [(format!("{height:064x}"), payload.as_slice())],
-        )
+            |_| Some(StateRoot([root; 32])),
+        );
+        indexed.pop().unwrap()
     }
 
     #[test]
@@ -350,8 +330,8 @@ mod tests {
         assert_eq!(index.publications_at(&StateRoot([0; 32])), None);
     }
 
-    /// A root's block, re-landed transaction by transaction after a
-    /// reorganisation, keeps listing every transaction it carried.
+    /// A root's bundles, re-landed one by one after a reorganisation, stay
+    /// listed one transaction each.
     #[test]
     fn publications_at_a_root_merge_over_blocks() {
         let index = PublicationIndex::default();
@@ -368,6 +348,37 @@ mod tests {
                 block_hash: hex::encode([2u8; 32]),
                 txids: [1, 2, 3].map(|tx| format!("{tx:064x}")).to_vec(),
             })
+        );
+    }
+
+    /// A bundle republished in a new transaction, or copied, replaces its
+    /// transaction under the root instead of being listed beside it.
+    #[test]
+    fn a_republished_bundle_replaces_its_transaction() {
+        let index = PublicationIndex::default();
+        index.record(block(1, 0xa1)).unwrap();
+        let payload = bundle(&[sigil(1)]);
+        let copies = PublishedBlock::scanned(
+            5,
+            [5u8; 32],
+            [5, 6].map(|tx| (format!("{tx:064x}"), payload.as_slice())),
+            |_| Some(StateRoot([0xa1; 32])),
+        );
+        for copy in copies {
+            index.record(copy).unwrap();
+        }
+
+        assert_eq!(
+            index.publications_at(&StateRoot([0xa1; 32])),
+            Some(BlockPublications {
+                height: 5,
+                block_hash: hex::encode([5u8; 32]),
+                txids: vec![format!("{:064x}", 6)],
+            })
+        );
+        assert_eq!(
+            index.publication(&sigil(1).nullifier().0).unwrap().txid,
+            format!("{:064x}", 6)
         );
     }
 

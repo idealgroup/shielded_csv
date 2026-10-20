@@ -494,10 +494,10 @@ fn recipients(wallet: &WalletService, groups: Vec<Vec<String>>) -> anyhow::Resul
 async fn pay(wallet: &mut WalletService, to: Vec<Vec<String>>, timeout: u64) -> anyhow::Result<()> {
     let recipients = recipients(wallet, to)?;
     // A proof on stdout stays alone there, as with `deliver <id> -`.
-    let mut out: Box<dyn Write> = if recipients
+    let to_stdout = recipients
         .iter()
-        .any(|r| matches!(r.destination, Some(Destination::FileDownload)))
-    {
+        .any(|r| matches!(r.destination, Some(Destination::FileDownload)));
+    let mut out: Box<dyn Write> = if to_stdout {
         Box::new(std::io::stderr())
     } else {
         Box::new(std::io::stdout())
@@ -527,6 +527,16 @@ async fn pay(wallet: &mut WalletService, to: Vec<Vec<String>>, timeout: u64) -> 
         )?,
     }
     writeln!(out, "  balance:   {}", wallet.balance().0)?;
+    // A script reading the proof from stdout must not take an empty one
+    // for success.
+    anyhow::ensure!(
+        !to_stdout
+            || paid
+                .deliveries
+                .iter()
+                .any(|(_, d)| matches!(d, Ok(Delivered::Download(_)))),
+        "no proof was written to stdout: `deliver <id> -` once the payment is ratcheted"
+    );
     Ok(())
 }
 
