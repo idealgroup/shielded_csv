@@ -1,7 +1,7 @@
 # Implementation status and spec differences
 
 This is an experimental demo: unaudited, incomplete, and unsuitable for real
-money. Compare implementation behavior with the [local protocol snapshot](spec/glass-coins.md).
+money. Compare implementation behavior with the [local protocol snapshot](spec/spec.md).
 Its [provenance](spec/README.md) records the source and retrieval date. The list
 below is an implementation guide, not an exhaustive conformance or security audit.
 
@@ -72,7 +72,6 @@ below is an implementation guide, not an exhaustive conformance or security audi
 The snapshot already specifies the received SMT, immutable sent accumulator with
 a finalised watermark, proof-supplied coin time, the hash-bound genesis key,
 history MMR genesis leaf, and archive publication serving. These are not open divergences.
-Use [historical design notes](spec/design-notes.md) only for design history.
 
 Archive storage still involves a deliberate tradeoff: it keeps 160-byte sigil
 records (nullifier, commitment, signature, publisher) plus block
