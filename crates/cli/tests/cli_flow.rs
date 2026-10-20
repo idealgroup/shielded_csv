@@ -372,6 +372,19 @@ async fn pay_takes_a_group_per_recipient() {
     .await;
     assert!(!ok);
     assert!(err.contains("write their proof to x.proof"), "{err}");
+    let (ok, _, err) = run(pay(&[
+        "--to",
+        &bob_address,
+        "2",
+        "-",
+        "--to",
+        &carol_address,
+        "1",
+        "-",
+    ]))
+    .await;
+    assert!(!ok);
+    assert!(err.contains("write their proof to stdout"), "{err}");
     assert!(load(&alice_key).history().is_empty());
 
     let (ok, out, err) = run(pay(&[

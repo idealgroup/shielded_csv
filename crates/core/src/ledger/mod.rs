@@ -795,8 +795,17 @@ impl<I: SigilStore> Ledger<I> {
     /// The root this ledger had right after the retained block that accepted
     /// exactly `record`, or `None` if no retained block did. A rescanned
     /// bundle is the ledger's own only if its sigils pass this: a different
-    /// sigil under an accepted nullifier is not.
+    /// sigil under an accepted nullifier is not. A record of a publisher other
+    /// than the pinned one was never accepted, and is refused without
+    /// scanning the retained blocks.
     pub fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot> {
+        if self
+            .config
+            .publisher
+            .is_some_and(|key| key != record.publisher)
+        {
+            return None;
+        }
         let deque_start = self.history_leaf_count() - self.blocks.len() as u64;
         let idx = self
             .blocks
