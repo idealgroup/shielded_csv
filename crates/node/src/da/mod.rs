@@ -24,6 +24,12 @@ pub trait NullifierDa {
     /// [`scanner`]: NullifierDa::scanner
     type Scanner: NullifierScanner<Error = Self::Error>;
 
+    /// Whether the best chain this backend reports can fall behind blocks it
+    /// reported before and catch up again: a networked backend failing over to
+    /// a lagging replica, or reindexing. On a backend that cannot, a chain
+    /// ending below the blocks a node scanned is a different chain.
+    const MAY_LAG: bool;
+
     /// Publish `data` and return a handle locating it.
     fn publish(
         &self,
@@ -62,6 +68,8 @@ impl<D: NullifierDa + Sync> NullifierDa for &D {
     type Handle = D::Handle;
     type Error = D::Error;
     type Scanner = D::Scanner;
+
+    const MAY_LAG: bool = D::MAY_LAG;
 
     fn publish(
         &self,

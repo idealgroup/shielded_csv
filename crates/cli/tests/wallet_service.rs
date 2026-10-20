@@ -139,21 +139,19 @@ impl Nodes {
                 .await
                 .commit_block(block.height, [0u8; 32], payloads.clone())
                 .unwrap();
-            let outcome = self
-                .archive
-                .lock()
-                .await
+            let mut archive = self.archive.lock().await;
+            archive
                 .commit_block(block.height, [0u8; 32], payloads.clone())
                 .unwrap();
-            if outcome.accepted > 0 {
-                let indexed = PublishedBlock::new(
-                    block.height,
-                    [0u8; 32],
-                    outcome.root,
-                    payloads
-                        .iter()
-                        .map(|p| (fake_txid(block.height), p.as_slice())),
-                );
+            let indexed = PublishedBlock::scanned(
+                block.height,
+                [0u8; 32],
+                payloads
+                    .iter()
+                    .map(|p| (fake_txid(block.height), p.as_slice())),
+                |record| archive.ledger().accepted_root(record),
+            );
+            for indexed in indexed {
                 self.index.record(indexed).unwrap();
             }
             self.scanned = block.height + 1;

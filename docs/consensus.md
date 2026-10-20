@@ -147,10 +147,14 @@ reorganisation. The scanner takes the newest trail entry still on the chain as
 the fork point, rewinds the trail to it (`Ledger::rewind_trail`), and rescans
 from there. A reorganisation deeper than the trail cannot be resumed: the node
 exits with status 65, like a data directory it refuses, and a supervisor
-re-syncs into a fresh one. A backend whose tip is below the whole trail is not
-that, just behind the node (a fail-over replica, a reindex): the node waits and
-retries until the backend catches up, and exits only when the backend reaches
-the trail and still matches none of it.
+re-syncs into a fresh one. On a networked backend (`NullifierDa::MAY_LAG`), a
+tip below the whole trail is not that, just a backend behind the node (a
+fail-over replica, a reindex): the node waits and retries until the backend
+catches up, and exits only when the backend reaches the trail and still matches
+none of it. The in-process memory DA cannot lag, so there a chain ending below
+the trail is a different chain — a restarted DA behind a persisted data
+directory, which grows only when the node's own publisher publishes — and the
+node exits 65 at once.
 
 A checkpoint is a synced file replace, so a block that accepted nothing
 checkpoints the trail only every `SCAN_TRAIL_LEN` heights. Such a block changes
@@ -171,13 +175,24 @@ block mined while the node was down is still scanned. Making orphaned bundles
 available on the new chain is the publisher's job.
 
 A bundle that re-lands is not ingested again, but the publication index
-(`/publication`, `/publications`) follows it to its new block, for sigils the
-ledger itself accepted only, whether or not the block also accepts something
-new: a bundle that merely reuses a nullifier does not move the receipt. Only
-the pinned publisher's records can match, but a byte-identical replay of its
-bundle by a third party moves the receipt to the replayer's transaction. A
-root's transactions merge across the blocks its bundles re-land in, so
-`/publications/{root}` never lists fewer than the original block carried.
+(`/publication`, `/publications`) follows it to its new block. The index lists,
+for every scanned block, the sigils the ledger itself accepted
+(`Ledger::accepted_root`) under the root they were accepted at: the block's own
+root for what it accepted, an older root for what a reorganisation re-landed
+there. A bundle the ledger rejected, including one that merely reuses an
+accepted nullifier, is not listed and does not move the receipt. Only the
+pinned publisher's records can match, but a byte-identical replay of its bundle
+by a third party moves the receipt to the replayer's transaction.
+
+Under a root, the index keeps one transaction per bundle, identified by the
+nullifiers accepted from it there: each nullifier is accepted once, and every
+copy of a bundle lists the same ones. The latest scanned transaction carrying
+the bundle wins, so a re-land, a republish in a new transaction (once the DA
+no longer knows the old one), or a third party's copy replaces the bundle's
+transaction, while the root's other bundles stay listed beside it. A wallet
+links the sender's transaction only when a root lists exactly one: the root's
+block then accepted sigils from one bundle, and the listed transaction carries
+a copy of it — possibly a third party's, never one without the sender's sigil.
 
 ## Lifetime uniqueness (range non-inclusion)
 
