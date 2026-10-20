@@ -187,6 +187,9 @@ async function openStored() {
 async function createFresh() {
   await ensureReady();
   return serialized(async () => {
+    // Cleared inside the queue: an old wallet's step still in flight cannot
+    // save its keyfile back after the clear.
+    GlassWallet.clear_keyfile();
     const created = await GlassWallet.create(network);
     attach(created.wallet);
     // Demo bootstrap: there is no bridge yet, so a new wallet starts funded.
@@ -213,7 +216,6 @@ async function initialize(mnemonic) {
 
 async function createWallet() {
   await ensureReady();
-  GlassWallet.clear_keyfile();
   const created = await createFresh();
   return { mnemonic: created.mnemonic };
 }

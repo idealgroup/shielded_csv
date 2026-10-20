@@ -26,6 +26,9 @@ use glass_node::da::{NullifierDa, NullifierScanner};
 use glass_node::publisher::{Publisher, PublisherConfig, SubmitError};
 use glass_wallet::{CoinCode, Wallet, WalletError};
 
+/// A configured consensus window must exceed the anchor window `A`.
+const WINDOW: u32 = glass_core::parameters::A + 1;
+
 /// One payment on its own sigil: `send` then `finalise`.
 fn pay(
     w: &mut Wallet,
@@ -70,17 +73,17 @@ fn anchor(wallet: &mut Wallet, vrpc: &Vrpc, root: StateRoot) {
 async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
     let da = MemoryDa::default();
 
-    // The vRPC and the publisher run the SAME consensus window B=8 (as every
-    // node must); the vRPC additionally retains B'=16 blocks of history.
+    // The vRPC and the publisher run the SAME consensus window B=A+1 (as every
+    // node must); the vRPC additionally retains B'=2B blocks of history.
     let mut vrpc = Vrpc::new(VrpcConfig {
-        window_blocks: 8,
-        retention_blocks: 16,
+        window_blocks: WINDOW,
+        retention_blocks: 2 * WINDOW,
     });
     let mut publisher = Publisher::new(
         da.clone(),
         PublisherConfig {
             max_bundle_size: 4,
-            window_blocks: 8,
+            window_blocks: WINDOW,
         },
         PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
     );
@@ -460,12 +463,12 @@ async fn publish_scan_ingest_attributes_the_configured_publisher() {
     let publisher_key = PublisherKey::new(SecretKey::from_slice(&[0x33; 32]).unwrap());
     let identity = publisher_key.public();
 
-    let mut archive = Archive::new(8);
+    let mut archive = Archive::new(WINDOW);
     let mut publisher = Publisher::new(
         da.clone(),
         PublisherConfig {
             max_bundle_size: 4,
-            window_blocks: 8,
+            window_blocks: WINDOW,
         },
         publisher_key,
     );

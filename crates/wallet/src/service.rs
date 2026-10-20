@@ -46,6 +46,7 @@ use glass_core::account::BalanceError;
 use glass_core::claim::sigil::{Nullifier, verify_receipt};
 use glass_core::hash::Digest;
 use glass_core::ledger::{StateRoot, mmr::MmrConsistencyProof};
+use glass_core::parameters::{WindowTooSmall, check_window};
 use glass_core::relations::exclusion::ExclusionEvidence;
 use glass_core::resource::{
     id::{Address, PublicKey},
@@ -380,6 +381,8 @@ pub enum Error {
     Request(RequestError),
     Wallet(WalletError),
     Balance(BalanceError),
+    /// The network's consensus window is not above `A`.
+    Window(WindowTooSmall),
     /// No keyfile in storage.
     NoWallet(String),
     /// A keyfile is already in storage.
@@ -447,6 +450,7 @@ impl std::fmt::Display for Error {
             Error::Request(e) => e.fmt(f),
             Error::Wallet(e) => e.fmt(f),
             Error::Balance(e) => e.fmt(f),
+            Error::Window(e) => e.fmt(f),
             Error::NoWallet(at) => write!(f, "no wallet at {at} (run `init` first)"),
             Error::WalletExists(at) => write!(f, "a wallet already exists at {at}"),
             Error::AddressNotIssued { index, issued } => write!(
@@ -466,7 +470,7 @@ impl std::fmt::Display for Error {
             Error::PublisherBehind => write!(
                 f,
                 "the publisher has not yet scanned the block the sigil's anchor names; the \
-                 finalisation stays pending — finalise again once it has caught up"
+                 finalisation stays pending — `publish` again once it has caught up"
             ),
             Error::PublisherConflict => write!(
                 f,
@@ -505,8 +509,8 @@ impl std::fmt::Display for Error {
             Error::Io(e) => write!(f, "handoff file: {e}"),
             Error::BadHandoff => write!(
                 f,
-                "the handoff is neither a coin code (from the sender's `send`) nor a coin proof \
-                 (from their `coin-proof`)"
+                "the handoff is neither a coin code (from the sender's `create-coin`) nor a coin \
+                 proof (from their `deliver`)"
             ),
         }
     }
@@ -560,6 +564,11 @@ impl From<BalanceError> for Error {
         Error::Balance(e)
     }
 }
+impl From<WindowTooSmall> for Error {
+    fn from(e: WindowTooSmall) -> Self {
+        Error::Window(e)
+    }
+}
 
 /// The proof services, and the validator that attests the roots their
 /// proofs verify under.
@@ -597,11 +606,12 @@ impl WalletService {
         transport: SharedTransport,
         storage: Box<dyn Storage>,
     ) -> Result<(Self, Created), Error> {
+        check_window(network.window_blocks)?;
         if storage.load().await?.is_some() {
             return Err(Error::WalletExists(storage.describe()));
         }
-        let bound = match Self::proofs_for(&network, &transport) {
-            Ok(Some(proofs)) => {
+        let bound = match Self::proofs_for(&network, &transport)? {
+            Some(proofs) => {
                 // The probe's attested root becomes the account's bound
                 // accumulator and genesis anchor, where every later lifetime
                 // range starts.
@@ -621,7 +631,7 @@ impl WalletService {
                     ))),
                 }
             }
-            _ => Err(None),
+            None => Err(None),
         };
         let mut rng: rand::rngs::StdRng = rand::make_rng();
         let (wallet, binding) = match bound {
@@ -653,6 +663,7 @@ impl WalletService {
         transport: SharedTransport,
         storage: Box<dyn Storage>,
     ) -> Result<Self, Error> {
+        check_window(network.window_blocks)?;
         let bytes = storage
             .load()
             .await?

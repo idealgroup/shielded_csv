@@ -74,10 +74,13 @@ directory" from other startup failures; the demo deploy does exactly that.
 ### System parameters and the two windows
 
 `A` and `B` are protocol constants in `crates/core/src/parameters.rs`, identical for every
-service and every wallet. A node refuses to start with a configured `B` below `A`:
+service and every wallet. A node refuses to start with a configured `B` not above `A`:
 a bundle scanned a second time after a DA reorganisation must change nothing, and
 that holds only while `A ≤ B` (its sigils are then either still in the window or
-anchored too far back). Shipped networks run `window = 200`.
+anchored too far back). A wallet also cannot ratchet a sigil that lands `B` or more
+blocks after its anchor, while consensus admits one up to `A − 1` blocks after it;
+`B ≥ A` is sufficient and the strict `B > A` leaves a block of margin. Shipped
+networks run `window = 200`.
 
 - **A** — anchor freshness. `Ledger::ingest_block` rejects a sigil whose
   `anchor` is not one of the last A roots of its own history.
@@ -88,17 +91,23 @@ anchored too far back). Shipped networks run `window = 200`.
   that would leave the window with it (`Ledger::nullifier_is_spent`, which
   the publisher applies ahead of time), and expires that block before
   applying the new one. A config `window` overrides `B` only to stand up a
-  separate network (tests, devnets), and never below `A`.
+  separate network (tests, devnets), and never at or below `A`: nodes and
+  wallets refuse one at startup.
 - **B' = `retention_blocks` ≥ B** — how far back a server will *serve* historical
   proofs. Retention does **not** change the root; it only bounds reach.
 
 The relations bound the gap between an exclusion range's end and the block a
 sigil lands in by `B`: within `B` blocks the window still covers the gap, so
 consensus itself rules out a publication there. A sigil that lands later than
-that is not stuck — its prover fetches a range reaching further, ending at
-any root within `B` of the landing block and chained to the anchor the claim
-names (`/non-inclusion-range/{nullifier}/{anchor}/{end}`) — so `A` and `B`
-need no relation to each other for provability. There is no rangeless case:
+that is not stuck in the relation — a prover can fetch a range reaching further,
+ending at any root within `B` of the landing block and chained to the anchor the
+claim names (`/non-inclusion-range/{nullifier}/{anchor}/{end}`). The wallet,
+though, ratchets with the range it stored when it signed, which ends at the
+sigil's anchor, and consensus admits a landing up to `A − 1` blocks after that
+anchor. So a configured `B` must exceed `A` (`parameters::check_window`, applied
+to node and wallet config): with a smaller `B`, a late-landing sigil would be
+on the ledger yet could never be ratcheted. `B ≥ A` would suffice; the extra
+block is margin. There is no rangeless case:
 an account bound to the genesis root ranges from the genesis leaf, like any
 other account from its anchor's newest leaf.
 
@@ -120,8 +129,14 @@ the last scanned block's — or, while waiting for a block, a last scanned block
 no longer on the best chain, which catches a shorter replacing chain — is a
 reorganisation. The scanner takes the newest trail entry still on the chain as
 the fork point, rewinds the trail to it (`Ledger::rewind_trail`), and rescans
-from there. A reorganisation deeper than the trail stops the node with an
-operator error.
+from there. A reorganisation deeper than the trail cannot be resumed: the node
+exits with status 65, like a data directory it refuses, and a supervisor
+re-syncs into a fresh one.
+
+The checkpoint rewrites every retained block, so a block that accepted nothing
+checkpoints the trail only every `SCAN_TRAIL_LEN` heights. Such a block changes
+nothing else, so after a crash the node rescans the blocks since the last
+checkpoint, and they re-present nothing the ledger has not already refused.
 
 Rescanning is safe because a bundle scanned a second time changes nothing.
 Every sigil in it was accepted the first time, at ledger block `n` with anchor
@@ -130,10 +145,16 @@ sigil is still in the window, or `m − n ≥ B ≥ A` and its anchor is too old
 which is why nodes refuse `B < A`.
 
 A fresh node records the DA tip as its scan start before any service answers
-(`Ledger::start_trail`), and every start resumes after the newest trail entry,
-never at the current tip, so a block mined while the node was down is still
-scanned. Making orphaned bundles available on the new chain is the publisher's
-job.
+(`Ledger::start_trail`), seeding the trail with the DA's last `SCAN_TRAIL_LEN`
+block hashes so even the first blocks scanned have a fork point, and every
+start resumes after the newest trail entry, never at the current tip, so a
+block mined while the node was down is still scanned. Making orphaned bundles
+available on the new chain is the publisher's job.
+
+A bundle that re-lands is not ingested again, but the publication index
+(`/publication`, `/publications`) follows it to its new block, for sigils the
+ledger itself accepted only: a bundle that merely reuses a nullifier does not
+move the receipt.
 
 ## Lifetime uniqueness (range non-inclusion)
 

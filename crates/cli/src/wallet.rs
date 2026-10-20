@@ -426,8 +426,9 @@ fn history(wallet: &WalletService) {
 
 /// Parse each `--to` group into a [`Recipient`]: the request, then an amount
 /// (digits) and a destination (a courier URL, else a file), each at most once.
+/// A file may be named by one group only: a second proof would overwrite it.
 fn recipients(wallet: &WalletService, groups: Vec<Vec<String>>) -> anyhow::Result<Vec<Recipient>> {
-    groups
+    let recipients = groups
         .into_iter()
         .map(|group| {
             let mut values = group.into_iter();
@@ -461,7 +462,19 @@ fn recipients(wallet: &WalletService, groups: Vec<Vec<String>>) -> anyhow::Resul
                 destination,
             })
         })
-        .collect()
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut files = Vec::new();
+    for recipient in &recipients {
+        if let Some(Destination::File(path)) = &recipient.destination {
+            anyhow::ensure!(
+                !files.contains(&path),
+                "two --to groups write their proof to {}",
+                path.display()
+            );
+            files.push(path);
+        }
+    }
+    Ok(recipients)
 }
 
 async fn pay(wallet: &mut WalletService, to: Vec<Vec<String>>, timeout: u64) -> anyhow::Result<()> {

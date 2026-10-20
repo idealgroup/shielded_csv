@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::rpc::parse_nullifier;
 use glass_core::claim::sigil::decode_bundle;
 use glass_core::ledger::StateRoot;
+use glass_core::ledger::sigil_log::SigilRecord;
 
 /// Basename of the JSON-lines file the index persists to.
 pub const INDEX_FILE: &str = "publications.jsonl";
@@ -84,6 +85,60 @@ impl PublishedBlock {
             root: hex::encode(root.digest()),
             txs,
         }
+    }
+}
+
+impl PublishedBlock {
+    /// Index a block that accepted nothing but carries bundles the ledger
+    /// already holds, re-landed by a DA reorganisation: one entry per ledger
+    /// root the bundles' sigils were accepted under (`accepted_root`), so the
+    /// lookups answer with the block that carries them now. Only sigils the
+    /// ledger accepted are listed; a bundle that merely reuses a nullifier
+    /// changes nothing. A root's entry lists just the transactions re-landed
+    /// in this block.
+    pub fn relanded<'a>(
+        height: u32,
+        block_hash: [u8; 32],
+        publications: impl IntoIterator<Item = (String, &'a [u8])>,
+        accepted_root: impl Fn(&SigilRecord) -> Option<StateRoot>,
+    ) -> Vec<Self> {
+        let mut blocks: Vec<Self> = Vec::new();
+        for (txid, payload) in publications {
+            let Some(bundle) = decode_bundle(payload).filter(|bundle| bundle.verify()) else {
+                continue;
+            };
+            for sigil in &bundle.sigils {
+                let Some(root) = accepted_root(&SigilRecord::of(sigil, bundle.publisher)) else {
+                    continue;
+                };
+                let root = hex::encode(root.digest());
+                let at = match blocks.iter().position(|block| block.root == root) {
+                    Some(at) => at,
+                    None => {
+                        blocks.push(Self {
+                            height,
+                            block_hash: hex::encode(block_hash),
+                            root,
+                            txs: Vec::new(),
+                        });
+                        blocks.len() - 1
+                    }
+                };
+                let txs = &mut blocks[at].txs;
+                let tx = match txs.iter().position(|tx| tx.txid == txid) {
+                    Some(tx) => tx,
+                    None => {
+                        txs.push(PublishedTx {
+                            txid: txid.clone(),
+                            nullifiers: Vec::new(),
+                        });
+                        txs.len() - 1
+                    }
+                };
+                txs[tx].nullifiers.push(hex::encode(sigil.nullifier().0));
+            }
+        }
+        blocks
     }
 }
 
