@@ -346,6 +346,8 @@ mod tests {
         type Error = Infallible;
         type Scanner = MockScanner;
 
+        const MAY_LAG: bool = false;
+
         async fn publish(&self, data: &[u8]) -> Result<MockHandle, Infallible> {
             let mut published = self.published.lock().unwrap();
             published.push(data.to_vec());

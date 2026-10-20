@@ -150,6 +150,11 @@ impl NullifierDa for MemoryDa {
     type Error = Infallible;
     type Scanner = MemoryScanner;
 
+    /// The chain lives in this process: one shorter than a node scanned is a
+    /// different chain, such as a restarted DA behind a persisted data
+    /// directory, which grows only when the node itself publishes.
+    const MAY_LAG: bool = false;
+
     async fn publish(&self, data: &[u8]) -> Result<MemoryHandle, Infallible> {
         let height = self.chain.lock().unwrap().mine(vec![data.to_vec()]);
         Ok(MemoryHandle(height as usize))

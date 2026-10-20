@@ -728,19 +728,24 @@ async fn scan<D: NullifierDa>(services: Services<D>, da: D) -> anyhow::Error {
             let fork = match fork_point(&services, &da).await {
                 Ok(Some(fork)) => fork,
                 Ok(None) => {
-                    match behind_trail(&services, &da).await {
-                        Ok(true) => {
-                            eprintln!(
-                                "scan error (retrying): the DA backend is behind the scan trail"
-                            );
-                            tokio::time::sleep(SCAN_POLL).await;
-                            continue;
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            eprintln!("scan error (retrying): {e:?}");
-                            tokio::time::sleep(SCAN_POLL).await;
-                            continue;
+                    // Only a backend that can lag is behind the trail and
+                    // catching up; any other is on a different chain.
+                    if D::MAY_LAG {
+                        match behind_trail(&services, &da).await {
+                            Ok(true) => {
+                                eprintln!(
+                                    "scan error (retrying): the DA backend is behind the scan \
+                                     trail"
+                                );
+                                tokio::time::sleep(SCAN_POLL).await;
+                                continue;
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                eprintln!("scan error (retrying): {e:?}");
+                                tokio::time::sleep(SCAN_POLL).await;
+                                continue;
+                            }
                         }
                     }
                     return anyhow::anyhow!(
@@ -773,14 +778,15 @@ async fn scan<D: NullifierDa>(services: Services<D>, da: D) -> anyhow::Error {
         let (height, block_hash) = (block.height(), block.hash());
         let publications = block.publications();
         let payloads: Vec<Vec<u8>> = publications.iter().map(|(_, data)| data.clone()).collect();
-        let outcome = commit_all(&services, height, block_hash, &payloads).await;
-        // Bundles of the ledger's own that a reorganisation re-landed here,
-        // whether or not the block also accepts something new: the index
-        // follows them to this block.
-        let mut indexed = services
+        commit_all(&services, height, block_hash, &payloads).await;
+        // The bundles of the ledger's own in this block, under the root their
+        // sigils were accepted at: this block's for what it accepted, an older
+        // one for what a reorganisation re-landed here, which the index
+        // follows to this block.
+        let indexed = services
             .committer
             .with_trail(|ledger| {
-                PublishedBlock::relanded(
+                PublishedBlock::scanned(
                     height,
                     block_hash,
                     publications
@@ -790,19 +796,6 @@ async fn scan<D: NullifierDa>(services: Services<D>, da: D) -> anyhow::Error {
                 )
             })
             .await;
-        if outcome.accepted > 0 {
-            let block = PublishedBlock::new(
-                height,
-                block_hash,
-                outcome.root,
-                publications
-                    .iter()
-                    .map(|(handle, data)| (handle.clone(), data.as_slice())),
-            );
-            // The block's own entry already lists every bundle under its root.
-            indexed.retain(|relanded| relanded.root != block.root);
-            indexed.push(block);
-        }
         for indexed in indexed {
             if let Err(e) = services.index.record(indexed) {
                 die(e);
@@ -843,9 +836,10 @@ async fn fork_point<D: NullifierDa>(
     Ok(None)
 }
 
-/// Whether the DA chain ends below the oldest block of the scan trail: a
-/// backend behind the node's cursor (a fail-over replica, a reindex) that will
-/// catch up, not a reorganisation deeper than the trail.
+/// Whether the DA chain ends below the oldest block of the scan trail: on a
+/// backend that can lag ([`NullifierDa::MAY_LAG`]), one behind the node's
+/// cursor (a fail-over replica, a reindex) that will catch up, not a
+/// reorganisation deeper than the trail.
 async fn behind_trail<D: NullifierDa>(services: &Services<D>, da: &D) -> Result<bool, D::Error> {
     let trail = services.committer.with_trail(|trail| trail.trail()).await;
     let tip = da.tip_height().await?;
@@ -1211,9 +1205,9 @@ mod tests {
         assert_eq!(fork_point(&services, &da).await.unwrap(), None);
     }
 
-    /// A backend whose tip is below the whole trail has not caught up yet;
-    /// one that reaches the trail and still matches nothing is a different
-    /// chain.
+    /// A backend whose tip is below the whole trail has not caught up yet,
+    /// if it can lag; one that reaches the trail and still matches nothing
+    /// is a different chain.
     #[tokio::test]
     async fn a_backend_behind_the_trail_is_not_a_stale_one() {
         let da = MemoryDa::default();
@@ -1235,6 +1229,25 @@ mod tests {
         }
         assert_eq!(fork_point(&services, &da).await.unwrap(), None);
         assert!(!behind_trail(&services, &da).await.unwrap());
+    }
+
+    /// A memory DA cannot lag, so one restarted behind a node's scanned
+    /// blocks is a different chain: the scan gives up instead of waiting for
+    /// blocks only the node's own publisher would mine.
+    #[tokio::test]
+    async fn a_restarted_memory_da_is_stale_data() {
+        let da = MemoryDa::default();
+        let services = scanning_node(&da).await;
+        for _ in 0..3 {
+            da.mine(vec![]);
+        }
+        scanned(&services, &da, 2).await;
+
+        let restarted = MemoryDa::default();
+        let e = tokio::time::timeout(Duration::from_secs(5), scan(services, restarted))
+            .await
+            .expect("the scan gives up");
+        assert!(e.to_string().contains("different chain"), "{e}");
     }
 
     /// A fresh node records the DA tip as where scanning starts, before it
@@ -1300,9 +1313,12 @@ mod tests {
             now.block_hash,
             hex::encode(da.block_hash(2).await.unwrap().unwrap())
         );
+        let at_root = services.index.publications_at(&after).unwrap();
+        assert_eq!(at_root.block_hash, now.block_hash);
         assert_eq!(
-            services.index.publications_at(&after).unwrap().block_hash,
-            now.block_hash
+            at_root.txids,
+            vec![now.txid.clone()],
+            "replaced, not appended"
         );
 
         // The same nullifier under a different sigil is rejected, and not
@@ -1343,5 +1359,31 @@ mod tests {
             services.index.publications_at(&after).unwrap().block_hash,
             hash
         );
+    }
+
+    /// A block that accepts a new bundle lists only that bundle under its
+    /// root: one reusing an accepted nullifier is rejected and leaves the
+    /// receipt where it was.
+    #[tokio::test]
+    async fn an_accepting_block_indexes_only_what_the_ledger_accepted() {
+        let da = MemoryDa::default();
+        let services = scanning_node(&da).await;
+        da.mine(vec![]);
+        da.mine(vec![bundle(&[sigil(1)])]);
+        scanned(&services, &da, 1).await;
+        let after = root(&services);
+        let nullifier = sigil(1).nullifier().0;
+        let first = services.index.publication(&nullifier).unwrap();
+
+        da.mine(vec![]);
+        da.mine(vec![
+            bundle(&[sigil_anchored(2, after)]),
+            bundle(&[sigil_anchored(1, after)]),
+        ]);
+        scanned(&services, &da, 3).await;
+        assert_eq!(services.index.publication(&nullifier), Some(first));
+        let at_root = services.index.publications_at(&root(&services)).unwrap();
+        assert_eq!(at_root.height, 3);
+        assert_eq!(at_root.txids.len(), 1);
     }
 }

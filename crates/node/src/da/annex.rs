@@ -422,6 +422,10 @@ impl NullifierDa for AnnexDa {
     type Error = DaError;
     type Scanner = AnnexScanner;
 
+    /// A networked esplora or bitcoind can fail over to a replica that is
+    /// behind, or reindex.
+    const MAY_LAG: bool = true;
+
     async fn publish(&self, data: &[u8]) -> Result<AnnexId, DaError> {
         // Serialize publishing: hold the lock across the whole publish so two
         // concurrent calls can't select the same UTXO and double-spend it. Keep
