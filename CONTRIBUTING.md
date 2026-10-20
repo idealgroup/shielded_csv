@@ -27,6 +27,13 @@ restriction and the failing command rather than claiming a pass.
 
 Run the smallest relevant test while iterating, then the Rust checks above for
 Rust changes. For documentation-only changes, review the edited text and links.
+`docs/` is an mdBook whose chapters are listed in [docs/SUMMARY.md](docs/SUMMARY.md).
+It currently contains only the protocol specification and its sources page; the
+implementation guides stay as Markdown in the repository. Run `mdbook build docs`
+(output in `target/book`) to check rendering. Math needs the preprocessor:
+`cargo install mdbook-katex`. Pushes to `main` that touch `docs/` publish the
+book to a public GitHub Pages site ([workflow](.github/workflows/book.yml)).
+Anything added to `SUMMARY.md` or linked from a page in it becomes public.
 
 | Change | Focused starting command | What to inspect |
 | --- | --- | --- |
