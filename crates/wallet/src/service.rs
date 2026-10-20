@@ -702,6 +702,13 @@ impl WalletService {
         self.wallet.history()
     }
 
+    /// Whether the publisher's receipt for the pending sigil is held: every
+    /// `Published` transfer belongs to that sigil, so they are preconfirmed
+    /// exactly when it is. A sigil found already in the ledger has none.
+    pub fn holds_receipt(&self) -> bool {
+        self.wallet.pending_receipt().is_some()
+    }
+
     /// The block-explorer page of the DA transaction carrying a transfer's
     /// sigil: `None` until a node has located it
     /// ([`Transfer::txid`]) or without a configured explorer.

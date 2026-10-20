@@ -633,6 +633,12 @@ impl GlassWallet {
         to_js(&views)
     }
 
+    /// Whether the publisher's receipt for the pending sigil is held, which
+    /// makes a `published` transfer preconfirmed.
+    pub fn holds_receipt(&self) -> bool {
+        self.service.borrow().holds_receipt()
+    }
+
     /// The block-explorer page of the DA transaction carrying transfer
     /// `id`'s sigil, or `undefined` until a node has located it or without
     /// an `explorer` in the network config.

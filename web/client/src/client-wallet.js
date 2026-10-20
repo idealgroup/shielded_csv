@@ -238,7 +238,10 @@ async function getBalance() {
 }
 
 async function getHistory(limit = 20) {
-  const history = await serialized(() => requireWallet().history());
+  const { history, receipt } = await serialized(() => {
+    const w = requireWallet();
+    return { history: w.history(), receipt: w.holds_receipt() };
+  });
   const transfers = history.map((t) => {
     const incoming = t.direction === "received";
     return {
@@ -250,7 +253,7 @@ async function getHistory(limit = 20) {
       created: t.timestamp ? new Date(Number(t.timestamp) * 1000).toISOString() : null,
       memo: t.status === "delivery_failed"
         ? "Couldn't reach the recipient's courier"
-        : t.status === "published"
+        : t.status === "published" && receipt
           ? "Preconfirmed: the publisher will include it"
           : null,
       recipient: null,

@@ -413,7 +413,7 @@ fn history(wallet: &WalletService) {
             t.amount.0,
             match t.status {
                 // Accepted by the publisher, whose receipt promises it lands.
-                Status::Published => "preconfirmed".to_string(),
+                Status::Published if wallet.holds_receipt() => "preconfirmed".to_string(),
                 status => format!("{status:?}").to_lowercase(),
             },
             hex::encode(t.counterparty.to_bytes()),

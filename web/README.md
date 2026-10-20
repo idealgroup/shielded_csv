@@ -29,3 +29,5 @@ Open http://localhost:3000. `client/network.json` points the wallet at that node
 ## Deploy
 
 [The deploy workflow](../.github/workflows/deploy.yml) builds the app with the node and rolls both out to the demo host; units and Caddyfile are in [`deploy/`](../deploy).
+
+Upgrade the publisher before the wallets. A publisher without receipts answers `200 accepted`, which a receipt-aware wallet rejects as malformed after the publisher has queued the sigil; the next `publish` recovers (the sigil is accepted again or reported `409 in-ledger`), but a publisher already running the new code avoids the confusing failure.

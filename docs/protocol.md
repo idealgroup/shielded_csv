@@ -169,6 +169,17 @@ because it controls every condition ingest applies (see the publisher in
 [architecture](architecture.md)); the key inside the preimage keeps a receipt
 from being lifted onto another publisher.
 
+The preimage binds no network. The protocol has no per-network identifier that
+both publisher and wallet hold: the genesis root is a constant shared by every
+ledger, the wallet's `Chain` is a coarse payment-request prefix the publisher
+does not know (Mutinynet and any other test network are both `tscsv`), and the
+validator key belongs to another role. Publisher keys therefore have to be
+per-network, and where two deployments share one (the default demo key, which the example
+config, `scripts/demo.sh` and the deployed demo node all use), a receipt for a sigil anchored at a root both
+ledgers share, the genesis root at the least, verifies on both. Pin a distinct
+publisher key per network; adding a network identifier to the preimage would
+need a new protocol concept.
+
 ## Payment requests
 
 What a payee hands a payer (`glass_wallet::request`), modelled on Taproot

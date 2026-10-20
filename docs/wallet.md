@@ -119,7 +119,8 @@ signature over the sigil (`receipt_message`), promising it will be ingested.
 the pending sigil, and keeps it with the pending sigil (`Pending::receipt`,
 keyfile format 8). The payment is then **preconfirmed**: certain to land, not
 yet in the ledger, and the account makes no other transition until it lands
-and is ratcheted on. A `409 in-ledger` means the sigil already landed after an
+and is ratcheted on. Frontends label a published payment preconfirmed only while
+`WalletService::holds_receipt` is true. A `409 in-ledger` means the sigil already landed after an
 attempt whose answer was lost, and `publish` proceeds without a receipt; a
 `409 conflict` (a different sigil under the key, e.g. from an old keyfile) is
 an error. `429 backlogged` leaves the sigil pending, and `pay` resends it
