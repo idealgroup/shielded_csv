@@ -455,7 +455,7 @@ impl std::fmt::Display for Error {
             Error::PublisherBehind => write!(
                 f,
                 "the publisher has not yet scanned the block the sigil's anchor names; the \
-                 finalisation stays pending — finalise again once it has caught up"
+                 finalisation stays pending — `publish` again once it has caught up"
             ),
             Error::NotOnLedger => write!(
                 f,
@@ -484,8 +484,8 @@ impl std::fmt::Display for Error {
             Error::Io(e) => write!(f, "handoff file: {e}"),
             Error::BadHandoff => write!(
                 f,
-                "the handoff is neither a coin code (from the sender's `send`) nor a coin proof \
-                 (from their `coin-proof`)"
+                "the handoff is neither a coin code (from the sender's `create-coin`) nor a coin \
+                 proof (from their `deliver`)"
             ),
         }
     }

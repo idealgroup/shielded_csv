@@ -74,7 +74,7 @@ check made outside the relations), moves its own ledger state up to that
 root, and then places the coin's time in its own history
 (`Wallet::receive_proof`, the incoming-coin relation's tie, hash-only).
 Nothing less than the sender's proof credits a coin: the bare `CoinCode` a
-`send` prints is the sender's own handle for `coin-proof`, carrying no time
+`create-coin` prints is the sender's own handle for `deliver`, carrying no time
 and no proof, and a receiver refuses it. A coin's validity/uniqueness lives in
 the account's client-side PCD (stubbed here), not in a DA publication.
 

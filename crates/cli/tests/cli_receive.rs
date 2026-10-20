@@ -3,7 +3,7 @@
 //! the witnesses the CLI has to fetch for them.
 //!
 //! The sender side is driven through the library, since what is under test
-//! is the receiver's command line; its `coin-proof` runs through the binary
+//! is the receiver's command line; its `deliver` runs through the binary
 //! too, so the handoff is the real one.
 
 use glass_node::publications::{PublicationIndex, PublishedBlock};

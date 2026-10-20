@@ -41,11 +41,10 @@ BOB="./target/release/glass wallet --keyfile .data/bob.bin"
 $ALICE init && $BOB init          # accounts are created offline
 $ALICE mint --amount 10           # bootstrap a balance
 $BOB address --new                # a payment request on a fresh, unlinkable address
-$ALICE send --to <request> --amount 3   # offline; repeat for more payments
-$ALICE finalise                         # one sigil for everything sent
-$ALICE ratchet                          # once the sigil lands; delivers to Bob's courier
+$ALICE pay --to <request> 3             # coin, sigil, ratchet, then the proof to Bob's courier
 $BOB receive                            # pull proofs from the courier
-# Manual handoff: $ALICE coin-proof <code> > coin.proof; $BOB receive coin.proof
+# Manual handoff: $ALICE pay --to <request> 3 coin.proof; $BOB receive coin.proof
+# Step by step: create-coin (repeat), publish, ratchet, deliver <id>
 $ALICE balance && $BOB balance
 ```
 

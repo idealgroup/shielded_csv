@@ -348,6 +348,20 @@ async fn pay_takes_a_group_per_recipient() {
     let (ok, _, err) = run(pay(&["--to", &bob_address, "2"])).await;
     assert!(!ok);
     assert!(err.contains("names no courier"), "{err}");
+    // One file for two proofs would keep only the last.
+    let (ok, _, err) = run(pay(&[
+        "--to",
+        &bob_address,
+        "2",
+        "x.proof",
+        "--to",
+        &carol_address,
+        "1",
+        "x.proof",
+    ]))
+    .await;
+    assert!(!ok);
+    assert!(err.contains("write their proof to x.proof"), "{err}");
     assert!(load(&alice_key).history().is_empty());
 
     let (ok, out, err) = run(pay(&[
