@@ -1,7 +1,7 @@
 # Consensus and proof services
 
 Read for ledger, accumulator, retention, persistence, or proof-serving changes.
-See [HTTP routes](../API.md) and the [protocol snapshot](spec/glass-coins.md).
+See [HTTP routes](../API.md) and the [protocol snapshot](spec/spec.md).
 The history accumulator also has a [design paper](history-accumulator.pdf)
 and its [LaTeX source](history-accumulator.tex).
 

@@ -2,16 +2,10 @@
   "retrieved": "2026-10-01",
   "files": [
     {
-      "path": "glass-coins.md",
+      "path": "spec.md",
       "source": "https://hackmd.io/H7BO61ART0CazAh752K2eQ/download",
       "source_sha256": "3d2e0aa7faf4d7ab59536cf4075f16d6510e0997388ca706375bd68c443aa45c",
       "sha256": "fe98cc0c92fc82e77916dbf04b0d7754321a60c067e9483999e4568beb170f8f"
-    },
-    {
-      "path": "design-notes.md",
-      "source": "https://hackmd.io/0m_lNUfnTju2dciJCg9ZUA/download",
-      "source_sha256": "4aff9df1e138b0b5cffd9f77f6d9b5270506c856ecb8eb737f60054d1e238b5b",
-      "sha256": "4aff9df1e138b0b5cffd9f77f6d9b5270506c856ecb8eb737f60054d1e238b5b"
     },
     {
       "path": "sigils.png",
