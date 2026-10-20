@@ -589,8 +589,8 @@ impl WalletService {
         if storage.load().await?.is_some() {
             return Err(Error::WalletExists(storage.describe()));
         }
-        let bound = match Self::proofs_for(&network, &transport) {
-            Ok(Some(proofs)) => {
+        let bound = match Self::proofs_for(&network, &transport)? {
+            Some(proofs) => {
                 // The probe's attested root becomes the account's bound
                 // accumulator and genesis anchor, where every later lifetime
                 // range starts.
@@ -610,7 +610,7 @@ impl WalletService {
                     ))),
                 }
             }
-            _ => Err(None),
+            None => Err(None),
         };
         let mut rng: rand::rngs::StdRng = rand::make_rng();
         let (wallet, binding) = match bound {
