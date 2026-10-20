@@ -1048,7 +1048,7 @@ impl WalletService {
         let ratcheted = if self.wallet.ratchet_pending() {
             match self.ratchet_with(&proofs).await {
                 Ok(ratcheted) => Some(ratcheted),
-                Err(Error::NotOnLedger) => None,
+                Err(Error::NotOnLedger | Error::Unattested) => None,
                 Err(e) => return Err(e),
             }
         } else {
