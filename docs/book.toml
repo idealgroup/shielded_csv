@@ -1,0 +1,17 @@
+# Build with `mdbook build docs` (or `mdbook serve docs`) from the repository
+# root. Math needs the mdbook-katex preprocessor: `cargo install mdbook-katex`.
+# .github/workflows/book.yml publishes the book to GitHub Pages.
+[book]
+title = "Shielded CSV"
+src = "."
+
+[build]
+build-dir = "../target/book"
+create-missing = false
+
+[preprocessor.katex]
+after = ["links"]
+
+[output.html]
+site-url = "/shielded_csv/"
+additional-js = ["page-fixes.js"]

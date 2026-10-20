@@ -1,3 +1,2 @@
 # Preserve imported Markdown bytes, including upstream whitespace.
-docs/spec/glass-coins.md -text -whitespace
-docs/spec/design-notes.md -text -whitespace
+docs/spec/spec.md -text -whitespace
