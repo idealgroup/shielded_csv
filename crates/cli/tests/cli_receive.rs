@@ -25,6 +25,10 @@ use glass_core::vrpc::{FullVrpc, VrpcConfig};
 use glass_wallet::{CoinCode, Wallet};
 use tokio::sync::Mutex;
 
+/// The consensus window the nodes run: a configured window must exceed the
+/// anchor window `A`.
+const WINDOW: u32 = glass_core::parameters::A + 1;
+
 /// A filler sigil distinct per `i`, from a throwaway key.
 fn filler(i: u8) -> Sigil {
     let mut bytes = [0u8; 32];
@@ -72,8 +76,8 @@ async fn spawn_vrpc() -> (
     let validator = validator_key();
     let validator_hex = hex::encode(validator.public().serialize());
     let vrpc = Arc::new(Mutex::new(FullVrpc::new(VrpcConfig {
-        window_blocks: 8,
-        retention_blocks: 64,
+        window_blocks: WINDOW,
+        retention_blocks: 2 * WINDOW,
     })));
     let index = PublicationIndex::default();
     let url = serve(server::router(vrpc.clone(), index.clone())).await;

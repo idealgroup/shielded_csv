@@ -57,7 +57,7 @@ use secp256k1::XOnlyPublicKey;
 
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::{StateRoot, mmr::MmrConsistencyProof};
-use glass_core::parameters::B;
+use glass_core::parameters::{B, check_window};
 use glass_core::relations::exclusion::ExclusionEvidence;
 use glass_core::resource::value::Value;
 use glass_core::transaction::Transaction;
@@ -262,6 +262,7 @@ pub fn run(args: WalletArgs) -> anyhow::Result<()> {
         None => None,
     };
     let window = window.or(file.window).unwrap_or(B);
+    check_window(window)?;
     let keyfile = keyfile
         .or(file.wallet.keyfile)
         .unwrap_or_else(|| PathBuf::from(".data/wallet.bin"));

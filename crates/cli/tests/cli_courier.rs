@@ -20,6 +20,10 @@ use glass_node::publisher::{Publisher, PublisherConfig, server as publisher_serv
 use glass_wallet::{CoinProof, Wallet};
 use tokio::sync::Mutex;
 
+/// The consensus window the nodes run: a configured window must exceed the
+/// anchor window `A`.
+const WINDOW: u32 = glass_core::parameters::A + 1;
+
 /// A publisher, a vRPC and a validator over one in-memory DA, each served on
 /// an ephemeral port. The handles let the test flush and scan between CLI calls.
 struct Nodes {
@@ -42,8 +46,8 @@ impl Nodes {
         let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
         let validator_hex = hex::encode(validator.public().serialize());
         let vrpc = Arc::new(Mutex::new(FullVrpc::new(VrpcConfig {
-            window_blocks: 8,
-            retention_blocks: 64,
+            window_blocks: WINDOW,
+            retention_blocks: 2 * WINDOW,
         })));
         let ledger = ValidatorLedger::Full(vrpc.lock().await.ledger().clone());
         let validator_url = serve(validator_server::router(validator, ledger)).await;
@@ -51,7 +55,7 @@ impl Nodes {
             da.clone(),
             PublisherConfig {
                 max_bundle_size: 4,
-                window_blocks: 8,
+                window_blocks: WINDOW,
             },
             PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
         )));
@@ -100,7 +104,7 @@ impl Nodes {
     }
 
     /// The service flags every online command takes. The nodes run a
-    /// window of 8, not the protocol default, so the wallet is told.
+    /// window of A + 1, not the protocol default, so the wallet is told.
     fn flags(&self) -> Vec<String> {
         vec![
             "--courier".into(),
@@ -114,7 +118,7 @@ impl Nodes {
             "--validator-url".into(),
             self.validator_url.clone(),
             "--window".into(),
-            "8".into(),
+            WINDOW.to_string(),
         ]
     }
 }

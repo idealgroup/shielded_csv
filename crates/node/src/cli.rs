@@ -183,12 +183,15 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         None
     };
 
+    let window = opts
+        .window
+        .or(file.window)
+        .unwrap_or(glass_core::parameters::B);
+    glass_core::parameters::check_window(window)?;
+
     let settings = Settings {
         da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
-        window: opts
-            .window
-            .or(file.window)
-            .unwrap_or(glass_core::parameters::B),
+        window,
         secret: opts.secret.or(file.secret),
         marker: opts.marker.or(file.marker).unwrap_or_default(),
         publisher: file

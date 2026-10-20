@@ -48,6 +48,7 @@ use glass_core::account::BalanceError;
 use glass_core::claim::sigil::Nullifier;
 use glass_core::hash::Digest;
 use glass_core::ledger::{StateRoot, mmr::MmrConsistencyProof};
+use glass_core::parameters::{WindowTooSmall, check_window};
 use glass_core::relations::exclusion::ExclusionEvidence;
 use glass_core::resource::{id::Address, value::Value};
 use glass_core::vrpc::{InclusionResponse, RangeNonInclusionResponse};
@@ -357,6 +358,8 @@ pub enum Error {
     Request(RequestError),
     Wallet(WalletError),
     Balance(BalanceError),
+    /// The network's consensus window is not above `A`.
+    Window(WindowTooSmall),
     /// No keyfile in storage.
     NoWallet(String),
     /// A keyfile is already in storage.
@@ -413,6 +416,7 @@ impl std::fmt::Display for Error {
             Error::Request(e) => e.fmt(f),
             Error::Wallet(e) => e.fmt(f),
             Error::Balance(e) => e.fmt(f),
+            Error::Window(e) => e.fmt(f),
             Error::NoWallet(at) => write!(f, "no wallet at {at} (run `init` first)"),
             Error::WalletExists(at) => write!(f, "a wallet already exists at {at}"),
             Error::AddressNotIssued { index, issued } => write!(
@@ -511,6 +515,11 @@ impl From<BalanceError> for Error {
         Error::Balance(e)
     }
 }
+impl From<WindowTooSmall> for Error {
+    fn from(e: WindowTooSmall) -> Self {
+        Error::Window(e)
+    }
+}
 
 /// The proof services, and the validator that attests the roots their
 /// proofs verify under.
@@ -551,6 +560,7 @@ impl WalletService {
         transport: SharedTransport,
         storage: Box<dyn Storage>,
     ) -> Result<(Self, Created), Error> {
+        check_window(network.window_blocks)?;
         if storage.load().await?.is_some() {
             return Err(Error::WalletExists(storage.describe()));
         }
@@ -608,6 +618,7 @@ impl WalletService {
         transport: SharedTransport,
         storage: Box<dyn Storage>,
     ) -> Result<Self, Error> {
+        check_window(network.window_blocks)?;
         let bytes = storage
             .load()
             .await?

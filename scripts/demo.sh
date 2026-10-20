@@ -209,7 +209,7 @@ warm_ledger() {
 write_config() {
   cat > "$1/glass_coins.toml" <<EOF
 da = "memory"
-window = 8
+window = 101
 marker = "5c05"
 
 [publisher]
@@ -221,7 +221,7 @@ interval = 1
 [vrpc]
 enable = true
 addr = "127.0.0.1:8090"
-retention = 16
+retention = 202
 
 [archive]
 enable = true
