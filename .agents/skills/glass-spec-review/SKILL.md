@@ -6,7 +6,7 @@ description: Compare Glass Coins relations, proof statements, or protocol format
 # Review a protocol constraint
 
 Read [relations](../../../docs/relations.md), [current gaps](../../../docs/status.md),
-and the relevant section of the [local spec](../../../docs/spec/glass-coins.md).
+and the relevant section of the [local spec](../../../docs/spec/spec.md).
 Check [snapshot provenance](../../../docs/spec/README.md) before calling it current
 upstream guidance. Commands run from the repo root.
 
@@ -22,8 +22,7 @@ upstream guidance. Commands run from the repo root.
    complete account state required by the spec. Do not claim otherwise.
 4. For each claimed mismatch, give the local spec heading, source symbol, impact,
    and a small violating witness or existing regression. Label unresolved design
-   choices and missing proof-system work separately. Historical design notes do
-   not override the protocol snapshot.
+   choices and missing proof-system work separately.
 5. For an implementation change, test a valid transition and a violating witness
    whose rejection demonstrates the constraint. Run
    `cargo test --locked -p glass-core relations::` and
