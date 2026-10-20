@@ -27,7 +27,12 @@ bundles count (`LedgerConfig::publisher`, `[publisher] pubkey`), and a validly
 signed bundle under any other key is rejected whole. The DA layer is open, so
 anyone can write a bundle; pinning keeps everyone else's bundles from landing
 sigils or advancing the ledger, which the publisher relies on to promise
-inclusion. The signature also makes every accepted sigil attributable, which the
+inclusion. That protection holds only while the pinned key is private. A publishing
+node whose `[publisher] secret` is unset signs with a fixed demo key that anyone with
+the repository has; it warns at startup, but it pins that key, so such a node is **not
+actually permissioned** — anyone can sign a bundle it accepts. The shipped
+`deploy/glass_coins.toml` sets no secret and has this property until one is provisioned.
+The signature also makes every accepted sigil attributable, which the
 `(sigil, publisher)` leaf and fee attribution need. `BlockOutcome::publishers` reports the
 attribution per block; the sigil log records it per sigil. On the wire
 (`encode_bundle`, protocol format, hand-rolled rather than bincode since every

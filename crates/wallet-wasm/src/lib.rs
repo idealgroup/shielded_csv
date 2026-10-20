@@ -12,7 +12,7 @@
 //!     if (wallet.ratchet_pending()) await wallet.ratchet();
 //!     if (!wallet.ratchet_pending()) {
 //!       await wallet.update_ledger_state();
-//!       for (const t of wallet.history().filter((t) => t.status === "confirmed")) {
+//!       for (const t of wallet.history().filter((t) => t.direction === "sent" && t.status === "confirmed")) {
 //!         const r = await wallet.deliver(BigInt(t.id), t.courier ? { courier: t.courier } : "download");
 //!         if (r.proof) download(r.proof);
 //!       }

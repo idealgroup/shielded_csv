@@ -372,12 +372,13 @@ impl Wallet {
         // by its key, over its commitment, at its ledger state. The ratchet
         // matches the publication against the sigil, so the sigil has to be
         // the state's own.
-        // Its exclusion range is for the key it exposes and ends at the root
-        // it anchors at.
+        // Its exclusion range is for the key it exposes, ends at the root
+        // it anchors at, and has a tile to end on.
         if let Some(Pending { sigil, exclusion }) = &wallet.pending
             && (sigil.pubkey != wallet.state.pubkey
                 || sigil.msg != wallet.commitment()
                 || sigil.anchor != wallet.state.ledger_state.digest()
+                || exclusion.range.tiles.is_empty()
                 || exclusion.nullifier != sigil.nullifier()
                 || exclusion.root != wallet.state.ledger_state)
         {
@@ -3076,6 +3077,19 @@ mod tests {
             glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
         assert_eq!(tampered(&persisted), None);
         persisted.state.balance = Value(8);
+        assert_eq!(tampered(&persisted), Some(WalletError::BadKeyfile));
+
+        // A pending exclusion range with no tile to end on.
+        let mut persisted: Persisted =
+            glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+        persisted
+            .pending
+            .as_mut()
+            .unwrap()
+            .exclusion
+            .range
+            .tiles
+            .clear();
         assert_eq!(tampered(&persisted), Some(WalletError::BadKeyfile));
     }
 
