@@ -22,6 +22,10 @@ below is an implementation guide, not an exhaustive conformance or security audi
   time. The receiver verifies the opening, recipient, absence, and history tie.
   `CoinCode` alone cannot credit a receiver. The wallet records ratcheted keys
   and refuses a keyfile whose rotation index differs from that count.
+- Nodes, `WalletService` and the CLI refuse a consensus window `B` not above the
+  anchor window `A`: a sigil may land up to `A − 1` blocks after its anchor, and
+  the wallet cannot ratchet one landing `B` or more blocks after its stored
+  range. See [wallet lifecycle](wallet.md).
 - Publisher bundles authenticate attribution without an allowlist. The annex
   DA implementation can publish to Mutinynet. A local test pass does not prove
   a live-chain publication.
