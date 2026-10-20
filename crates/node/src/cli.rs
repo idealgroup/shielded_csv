@@ -68,7 +68,8 @@ pub struct NodeArgs {
     #[arg(long)]
     da: Option<String>,
     /// Consensus uniqueness window `B`, in nullifier-bearing blocks
-    /// [default: 8]. A protocol parameter — identical on every node.
+    /// [default: `B` = 10000]; must be above the anchor window `A` = 100. A
+    /// protocol parameter — identical on every node.
     #[arg(long)]
     window: Option<u32>,
     /// Funded secret key (hex) — required for `--da mutinynet`.
@@ -256,7 +257,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             }),
         vrpc: file.vrpc.enable.unwrap_or(false).then(|| VrpcSettings {
             addr: file.vrpc.addr.unwrap_or_else(|| "127.0.0.1:8090".into()),
-            retention: file.vrpc.retention.unwrap_or(16),
+            retention: file.vrpc.retention.unwrap_or(window.saturating_mul(2)),
             data_dir: file.vrpc.data_dir,
         }),
         archive: file
