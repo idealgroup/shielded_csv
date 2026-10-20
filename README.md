@@ -78,9 +78,10 @@ balance out of thin air) and no fee handling.
 
 ## Links
 
-- [Glass Coins protocol specification](docs/spec/glass-coins.md) — local snapshot with [provenance](docs/spec/README.md)
+- [Glass Coins protocol specification](docs/spec/spec.md) — local snapshot with [provenance](docs/spec/README.md)
 - [API.md](API.md) — the services' HTTP endpoints
 - [Architecture](docs/architecture.md) and [implementation status](docs/status.md)
+- The protocol specification reads as a book: `mdbook serve docs` (see [Contributing](CONTRIBUTING.md))
 - [Contributing](CONTRIBUTING.md) — build, test, and review guidance
 - [Agent workflow](docs/agent-workflow.md) — shared context and domain skills for coding agents
 - [Mutinynet](https://mutinynet.com/) — the signet the publishing path is tested on
