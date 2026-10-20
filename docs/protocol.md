@@ -181,9 +181,11 @@ does not know (Mutinynet and any other test network are both `tscsv`), and the
 validator key belongs to another role. Publisher keys therefore have to be
 per-network, and where two deployments share one (the default demo key, which the example
 config, `scripts/demo.sh` and the deployed demo node all use), a receipt for a sigil anchored at a root both
-ledgers share, the genesis root at the least, verifies on both. Pin a distinct
-publisher key per network; adding a network identifier to the preimage would
-need a new protocol concept.
+ledgers share, the genesis root at the least, verifies on both. A later anchor
+names one ledger's history, since history leaves commit to its SMT and sigil
+roots, and a genesis-anchored sigil is itself valid on both networks, so the
+receipt adds no reach the sigil lacks. Pin a distinct publisher key per network;
+adding a network identifier to the preimage would need a new protocol concept.
 
 ## Payment requests
 
