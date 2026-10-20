@@ -158,7 +158,17 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         Some(hex) => {
             SecretKey::from_str(&hex).context("parsing [publisher] secret as a hex key")?
         }
-        None => SecretKey::from_slice(&[0x22; 32]).expect("fixed demo key is valid"),
+        None => {
+            if file.publisher.enable.unwrap_or(false) {
+                eprintln!(
+                    "warning: [publisher] secret is not set, so the publisher signs with the \
+                     public demo key; anyone with the repository can sign bundles this node \
+                     accepts, so the pinned publisher is not permissioned. Set [publisher] \
+                     secret to a private key."
+                );
+            }
+            SecretKey::from_slice(&[0x22; 32]).expect("fixed demo key is valid")
+        }
     };
     // Every node role pins the publisher: a node that does not publish names
     // it by `[publisher] pubkey`; one that does derives it from its secret.
@@ -219,13 +229,16 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         .unwrap_or(glass_core::parameters::B);
     // A bundle scanned again after a DA reorganisation must change nothing:
     // its sigils are either still in the window or anchored too far back,
-    // which holds only while the window is at least the anchor window.
-    if window < glass_core::parameters::A {
+    // which holds only while the window is at least the anchor window. A
+    // wallet also cannot ratchet a sigil that lands `B` or more blocks after
+    // its anchor, so the window has to leave a block of margin: above A.
+    if window <= glass_core::parameters::A {
         anyhow::bail!(
-            "window {window} is below the anchor window A = {}; a re-landed bundle could be \
-             accepted twice — set `window` to at least {}",
+            "window {window} is not above the anchor window A = {}; a re-landed bundle could be \
+             accepted twice and a late sigil could never be ratcheted — set `window` to at \
+             least {}",
             glass_core::parameters::A,
-            glass_core::parameters::A,
+            glass_core::parameters::A + 1,
         );
     }
 
