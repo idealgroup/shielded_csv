@@ -71,6 +71,22 @@ or an incompatible version. `glass node` exits with status 65 when it refuses
 its data directory this way, so a supervisor can tell "re-sync into a fresh
 directory" from other startup failures; the demo deploy does exactly that.
 
+A disk-backed ledger keeps the history MMR (`history/`), the archival sigil
+log (`sigils`, `sigil_blocks`), and the retained blocks (`blocks.<n>.log`,
+`ledger/block_log.rs`) in append-only files, and the small sidecar
+(`state.bin`) checkpoints how far to keep each, with the scan trail. Every
+append is synced before the sidecar that covers it is atomically replaced,
+and `Ledger::open` truncates each file back to its checkpoint, so a crash
+reopens at the last checkpoint and the scan re-ingests what was cut. A
+checkpoint therefore writes the trail and counts, not the retained history.
+Blocks that leave retention stay in the block log as a counted prefix until
+they outweigh the retained blocks; then the retained blocks are written to
+the next `blocks.<n+1>.log`, synced, the sidecar switched to it, and only
+then the old file removed. Open removes whichever of the two a crash left
+behind. An unbounded-retention archive never drops a block, so it never
+rewrites the log. This layout is sidecar format 9; a directory written in an
+earlier format is refused like any other and re-synced, not migrated.
+
 ### System parameters and the two windows
 
 `A` and `B` are protocol constants in `crates/core/src/parameters.rs`, identical for every
@@ -136,7 +152,7 @@ that, just behind the node (a fail-over replica, a reindex): the node waits and
 retries until the backend catches up, and exits only when the backend reaches
 the trail and still matches none of it.
 
-The checkpoint rewrites every retained block, so a block that accepted nothing
+A checkpoint is a synced file replace, so a block that accepted nothing
 checkpoints the trail only every `SCAN_TRAIL_LEN` heights. Such a block changes
 nothing else, so after a crash the node rescans the blocks since the last
 checkpoint, and they re-present nothing the ledger has not already refused.
