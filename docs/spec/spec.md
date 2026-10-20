@@ -1,11 +1,11 @@
-# Glass Coins protocol specification
+# Shielded CSV protocol specification
 
 *Authored by: https://ideal.group/*
-*Last revised: 1 Oct 2026*
+*Last revised: 12 Oct 2026*
 
-Glass Coins (formerly known as Shielded CSV) is a private payments protocol designed for maximum throughput and minimal latency. It moves state-transition proofs and their validation to the client, resulting in lightweight consensus. Double-spending is prevented through publication of a **sigil**: an object that nullifies the previous committed account state and commits to a new account state on-chain.
+Shielded CSV is a private payments protocol designed for maximum throughput and minimal latency. It moves state-transition proofs and their validation to the client, resulting in lightweight consensus. Double-spending is prevented through publication of a **sigil**: an object that nullifies the previous committed account state and commits to a new account state on-chain.
 
-This document outlines the key concepts, data structures, relations, and architecture of a minimum viable version of Glass Coins, instantiated as a metaprotocol on Bitcoin. It treats cryptographic primitives, including zk-SNARKs, as black boxes.
+This document outlines the key concepts, data structures, relations, and architecture of a minimum viable version of Shielded CSV, instantiated as a metaprotocol on Bitcoin. It treats cryptographic primitives, including zk-SNARKs, as black boxes.
 
 **Table of contents**
 
@@ -45,7 +45,7 @@ Borrowing from the [Tachyon](https://tachyon.z.cash/) design, consensus prunes h
 ### Payment flow
 
 1. The sender constructs outgoing coins using $\mathsf{Send}$.
-2. The sender obtains an exclusion proof for its publication key through Glass Coins height $t$, covering the interval from its account anchor through $t$, inclusive.
+2. The sender obtains an exclusion proof for its publication key through Shielded CSV height $t$, covering the interval from its account anchor through $t$, inclusive.
 3. The sender publishes its sigil within $B$ blocks of the exclusion proof end range, i.e. at height $n$, where $1\le n-t\le B,$ and obtains a publication proof.
 4. The sender executes $\mathsf{Ratchet}$, verifying publication and exclusion proofs.
 5. The sender constructs a coin proof establishing that the outgoing coin belongs to the finalised account.
@@ -58,7 +58,7 @@ Borrowing from the [Tachyon](https://tachyon.z.cash/) design, consensus prunes h
 
 | Component             | Responsibility                                                                             |
 | --------------------- | ------------------------------------------------------------------------------------------ |
-| Glass Coins consensus | Validate sigils, enforce the recent uniqueness window, and maintain the ledger accumulator |
+| Shielded CSV consensus | Validate sigils, enforce the recent uniqueness window, and maintain the ledger accumulator |
 | Multisig bridge       | Handle BTC deposits and withdrawals       |
 | L1 Bitcoin            | Hold the native BTC backing asset                                                          |
 | DA layer              | Carry published sigil bundles; the initial demo uses Mutinynet                             |
@@ -70,7 +70,7 @@ The light client maintains the user’s plaintext account state, proofs, and loc
 It obtains publication and exclusion proofs from vRPC or archival services, verifies them, and authenticates the ledger roots it receives.
 
 #### Full node
-A full node reads the DA layer and independently enforces the Glass Coins consensus rules, including:
+A full node reads the DA layer and independently enforces the Shielded CSV consensus rules, including:
 
 * signature verification;
 * sigil anchor admissibility;
@@ -102,13 +102,13 @@ The publisher collects sigils into bundles, signs the bundles, and submits them 
 In the initial iteration, the publisher and validator are the same party. Publisher signatures may provide preconfirmations, but do not replace the publication and exclusion evidence required by the account relations.
 
 ## System parameters
-A Glass Coins block corresponds to a DA block containing at least one sigil accepted under the Glass Coins consensus rules. DA blocks containing no accepted sigils do not advance Glass Coins height.
+A Shielded CSV block corresponds to a DA block containing at least one sigil accepted under the Shielded CSV consensus rules. DA blocks containing no accepted sigils do not advance Shielded CSV height.
 
-* **$A\ge1$**: The sigil-anchor window, in Glass Coins blocks. A sigil published in block $n$, with anchor at height $a$, is admissible only if its anchor is a ledger prefix and:
+* **$A\ge1$**: The sigil-anchor window, in Shielded CSV blocks. A sigil published in block $n$, with anchor at height $a$, is admissible only if its anchor is a ledger prefix and:
   $$
   1\le n-a\le A.
   $$
-* **$B\ge1$**: The nullifier uniqueness window, in Glass Coins blocks.
+* **$B\ge1$**: The nullifier uniqueness window, in Shielded CSV blocks.
 * $\mathsf{MAX\_MONEY}$: The maximum amount in satoshis that an account's balance can contain.
 * **Amounts**: Unsigned 64-bit integers, additionally constrained to $[0,\mathsf{MAX\_MONEY}]$.
 * **Accumulator lengths and indices**: Unsigned 64-bit integers. Appends must not overflow the length.
@@ -168,7 +168,7 @@ The coin proof supplies the sender account’s anchor. This may be later than th
 The receiver records the supplied anchor, but replay protection uses only $\mathsf{coinID}$: that is, a later proof of the same coin ID under a different anchor does not make it receivable again.
 
 #### Ledger
-The ledger is an append-only sequence of Glass Coins blocks. Each block contains valid sigils and enforces nullifier uniqueness over the window defined below.
+The ledger is an append-only sequence of Shielded CSV blocks. Each block contains valid sigils and enforces nullifier uniqueness over the window defined below.
 
 #### Sigil bundle
 A sigil bundle contains sigils annotated with the address of the publisher that submitted them to the DA layer.
@@ -202,7 +202,7 @@ Consensus verifies the BIP340 signature. The publication proof binds the account
 
 #### Ledger accumulator
 
-Consensus maintains an MMR with one leaf per Glass Coins block.
+Consensus maintains an MMR with one leaf per Shielded CSV block.
 
 ![Ledger accumulator](ledger.png)
 
@@ -219,10 +219,10 @@ $$
 $$
 
 * $\mathsf{daBlockHeight}$ is the height of the DA block carrying the accepted sigils.
-* $\mathsf{smtRoot}$ commits to the set of nullifiers in the most recent $B$ Glass Coins blocks.
+* $\mathsf{smtRoot}$ commits to the set of nullifiers in the most recent $B$ Shielded CSV blocks.
 * $\mathsf{sigilRoot}$ commits to the ordered list of accepted sigils in the current block.
 
-The Glass Coins height is the leaf’s zero-based MMR index.
+The Shielded CSV height is the leaf’s zero-based MMR index.
 
 The MMR starts with a genesis leaf at height $0,$ containing no sigils:
 
@@ -237,6 +237,34 @@ $$
 $$
 
 Accumulator encodings must bind their structure, lengths, and indices. Empty leaves, occupied leaves, and internal nodes must have unambiguous encodings.
+
+#### Invoice format/Payment requests
+
+Invoices are modeled after [Taproot Asset addresses](https://github.com/bitcoin/bips/pull/1489) as a [bech32m](https://github.com/bitcoin/bips/blob/master/bip-0350.mediawiki) string whose human-readable part names the network:
+- `scsv` (mainnet)
+- `tscsv` (test networks)
+- `rscsv` (a local, in-memory ledger)
+
+The data part is a [TLV](https://github.com/lightning/bolts/blob/master/01-messaging.md#type-length-value-format) stream, where each record is `type ‖ length ‖ value` with type and length in Lightning's [BigSize](https://github.com/lightning/bolts/blob/master/01-messaging.md#fundamental-types).
+
+| Type | Field | Value |
+|---|---|---|
+| 0 | version | `u8`, required, `0` |
+| 2 | address | 32 bytes, required: the payee's diversified address |
+| 3 | courier | optional UTF-8 `http(s)` URL: where the payer delivers the coin proof |
+| 5 | amount | optional `u64` big-endian; absent means the payer chooses |
+| 7 | memo | optional UTF-8 |
+
+Types appear in strictly increasing order, once each.
+
+An unknown even type is refused and an unknown odd type skipped, so later versions can add optional fields.
+
+Every request may run to bech32m's 1023 characters, however note that this reduces the checksum guarantees slightly (compared to staying below the 90 character limit).
+
+A payer refuses a request for another network and also accepts a bare 64-hex address as a request with no courier, amount or memo.
+
+Without a courier the payer hands the coin proof over itself.
+
 
 ## Relations
 #### Ledger notation and consensus rules

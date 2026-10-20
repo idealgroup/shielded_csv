@@ -29,7 +29,7 @@ needs. Edit this file directly; `CLAUDE.md` and `GEMINI.md` are symlinks to it.
 | Change consensus, history, proof serving | [Consensus](docs/consensus.md) | `crates/core/src/{ledger,vrpc,archive}` |
 | Change payments, retries, keys, recovery | [Wallet lifecycle](docs/wallet.md) | `crates/wallet/src/{wallet,service,storage}.rs` |
 | Change the browser wallet app or its deploy | [Web app](web/README.md) | `web/`, `deploy/`, `.github/workflows/deploy.yml` |
-| Change relations / check spec conformance | [Relations](docs/relations.md), [local spec](docs/spec/glass-coins.md), [status and gaps](docs/status.md) | `crates/core/src/relations` |
+| Change relations / check spec conformance | [Relations](docs/relations.md), [local spec](docs/spec/spec.md), [status and gaps](docs/status.md) | `crates/core/src/relations` |
 | Build, test, or contribute | [Contributing](CONTRIBUTING.md) | `.github/workflows/ci.yml`, `crates/cli/tests` |
 | Configure a harness / maintain skills | [Agent workflow](docs/agent-workflow.md) | `.agents/skills` |
 
