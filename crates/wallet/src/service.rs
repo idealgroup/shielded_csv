@@ -170,8 +170,8 @@ pub struct Finalised {
     pub checks: Option<Checks>,
     /// A sigil signed by an earlier attempt was resent unchanged.
     pub resubmitted: bool,
-    /// The publisher had already accepted this exact sigil (a prior attempt
-    /// whose response was lost).
+    /// The publisher answered `409 in-ledger`: this sigil's nullifier is
+    /// already spent, so a prior attempt whose response was lost has landed.
     pub already_published: bool,
     /// An earlier sigil had gone stale and was proven dead and replaced.
     pub resigned: bool,

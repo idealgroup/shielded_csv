@@ -530,7 +530,9 @@ fn print_published(published: &glass_wallet::service::Finalised) {
         println!("resubmitted the pending sigil");
     }
     if published.already_published {
-        println!("note: the publisher already holds this sigil");
+        println!(
+            "note: the publisher reports the nullifier already spent: an earlier attempt landed"
+        );
     }
     println!("state published");
     println!("  nullifier: {}", published.nullifier);
