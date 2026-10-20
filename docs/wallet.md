@@ -124,9 +124,9 @@ value has to keep its meaning forever, and that root can: it is append-only, so
 "the bound root is an ancestor of the current one" stays provable by an MMR
 consistency proof against any later root (the spec's *Update Global
 Accumulator* check), it is the ledger's own content commitment rather than a
-derived index, and **every node shape signs it** — `Pruned` and `Archival`
+derived index, and **every node shape serves it** — `Pruned` and `Archival`
 maintain the same history MMR and produce identical `StateRoot`s over the same
-history. The bound root is also the account's anchor until its first ratchet:
+history, which the validator attests. The bound root is also the account's anchor until its first ratchet:
 `genesis` checks the identity binds the anchor, only a ratchet moves the
 anchor, and `Wallet::build` refuses a keyfile where an unratcheted account's
 anchor and ID accumulator disagree — so one identity cannot stand up two

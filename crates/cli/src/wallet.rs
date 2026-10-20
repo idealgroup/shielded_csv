@@ -349,8 +349,9 @@ async fn init(
     let mut rng: rand::rngs::StdRng = rand::make_rng();
     // Best root the device can get, degrading quietly: a vRPC root the
     // validator attests, else the genesis root. Never fatal — see the `Init` doc comment.
-    let bound = match (vrpc, validator.and_then(|v| v.client().ok())) {
+    let bound = match (vrpc, validator) {
         (Some(vrpc), Some(validator)) => {
+            let validator = validator.client()?;
             // The probe's attested root becomes the account's bound
             // accumulator and genesis anchor, where every later lifetime
             // range starts.
