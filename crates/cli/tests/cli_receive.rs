@@ -198,17 +198,18 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
     let root2 = {
         let mut v = vrpc.lock().await;
         let payload = bundle(vec![tx2.sigil]);
-        let outcome = v.ingest_block(2, [payload.clone()]);
+        v.ingest_block(2, [payload.clone()]);
         // What the node's scan loop would record for the block: its one
         // publication under a made-up txid.
-        index
-            .record(PublishedBlock::new(
-                2,
-                [2u8; 32],
-                outcome.root,
-                [("ab".repeat(32), payload.as_slice())],
-            ))
-            .unwrap();
+        let indexed = PublishedBlock::scanned(
+            2,
+            [2u8; 32],
+            [("ab".repeat(32), payload.as_slice())],
+            |record| v.ledger().lock().unwrap().accepted_root(record),
+        );
+        for indexed in indexed {
+            index.record(indexed).unwrap();
+        }
         let publication = v.inclusion(tx2.sigil.nullifier()).unwrap();
         let chain = v
             .root_consistency_between(&root1, &publication.root)

@@ -388,12 +388,16 @@ async fn pay_takes_a_group_per_recipient() {
         "bob.proof",
         "--to",
         &carol_address,
-        "carol.proof",
+        "-",
         "1",
     ]))
     .await;
-    assert!(ok, "{err}");
-    assert!(out.contains("not on the ledger after 0s"), "{out}");
+    // Carol's proof was to go to stdout, which stays empty while the sigil
+    // is not on the ledger: a failure, with the report on stderr.
+    assert!(!ok);
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("not on the ledger after 0s"), "{err}");
+    assert!(err.contains("no proof was written to stdout"), "{err}");
     let alice = load(&alice_key);
     assert_eq!(alice.history().len(), 2);
     assert_eq!(alice.balance(), Value(7));
