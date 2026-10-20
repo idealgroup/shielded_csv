@@ -120,8 +120,14 @@ the last scanned block's — or, while waiting for a block, a last scanned block
 no longer on the best chain, which catches a shorter replacing chain — is a
 reorganisation. The scanner takes the newest trail entry still on the chain as
 the fork point, rewinds the trail to it (`Ledger::rewind_trail`), and rescans
-from there. A reorganisation deeper than the trail stops the node with an
-operator error.
+from there. A reorganisation deeper than the trail cannot be resumed: the node
+exits with status 65, like a data directory it refuses, and a supervisor
+re-syncs into a fresh one.
+
+The checkpoint rewrites every retained block, so a block that accepted nothing
+checkpoints the trail only every `SCAN_TRAIL_LEN` heights. Such a block changes
+nothing else, so after a crash the node rescans the blocks since the last
+checkpoint, and they re-present nothing the ledger has not already refused.
 
 Rescanning is safe because a bundle scanned a second time changes nothing.
 Every sigil in it was accepted the first time, at ledger block `n` with anchor
@@ -130,10 +136,16 @@ sigil is still in the window, or `m − n ≥ B ≥ A` and its anchor is too old
 which is why nodes refuse `B < A`.
 
 A fresh node records the DA tip as its scan start before any service answers
-(`Ledger::start_trail`), and every start resumes after the newest trail entry,
-never at the current tip, so a block mined while the node was down is still
-scanned. Making orphaned bundles available on the new chain is the publisher's
-job.
+(`Ledger::start_trail`), seeding the trail with the DA's last `SCAN_TRAIL_LEN`
+block hashes so even the first blocks scanned have a fork point, and every
+start resumes after the newest trail entry, never at the current tip, so a
+block mined while the node was down is still scanned. Making orphaned bundles
+available on the new chain is the publisher's job.
+
+A bundle that re-lands is not ingested again, but the publication index
+(`/publication`, `/publications`) follows it to its new block, for sigils the
+ledger itself accepted only: a bundle that merely reuses a nullifier does not
+move the receipt.
 
 ## Lifetime uniqueness (range non-inclusion)
 

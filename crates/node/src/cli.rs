@@ -50,8 +50,10 @@ use crate::publisher::{Publisher, PublisherConfig, server::SharedPublisher};
 use crate::validator::{self as validator_server, ValidatorLedger};
 use crate::vrpc as vrpc_server;
 use glass_core::claim::sigil::PublisherKey;
+use glass_core::ledger::sigil_log::SigilRecord;
 use glass_core::ledger::{
-    Archival, Cursor, Ledger, LedgerConfig, Pruned, SCAN_TRAIL_LEN, SharedLedger, SigilStore, share,
+    Archival, Cursor, Ledger, LedgerConfig, Pruned, SCAN_TRAIL_LEN, SharedLedger, SigilStore,
+    StateRoot, share,
 };
 use glass_core::resource::id::PublicKey;
 use glass_core::validator::ValidatorKey;
@@ -359,11 +361,13 @@ impl<D: NullifierDa> Clone for Committer<D> {
     }
 }
 
-/// The scan trail of a ledger of either shape.
+/// What the scan loop reads and moves on a ledger of either shape: its scan
+/// trail, and where it accepted a sigil.
 trait ScanTrail {
     fn trail(&self) -> Vec<Cursor>;
     fn rewind_trail(&mut self, height: u32) -> std::io::Result<()>;
-    fn start_trail(&mut self, start: Cursor) -> std::io::Result<()>;
+    fn start_trail(&mut self, start: &[Cursor]) -> std::io::Result<()>;
+    fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot>;
 }
 
 impl<I: SigilStore> ScanTrail for Ledger<I> {
@@ -375,8 +379,12 @@ impl<I: SigilStore> ScanTrail for Ledger<I> {
         Ledger::rewind_trail(self, height)
     }
 
-    fn start_trail(&mut self, start: Cursor) -> std::io::Result<()> {
+    fn start_trail(&mut self, start: &[Cursor]) -> std::io::Result<()> {
         Ledger::start_trail(self, start)
+    }
+
+    fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot> {
+        Ledger::accepted_root(self, record)
     }
 }
 
@@ -641,7 +649,9 @@ const SCAN_POLL: Duration = if cfg!(test) {
 /// On a ledger that has scanned nothing yet, record the DA tip as where
 /// scanning starts, before any service answers: a restart then resumes after
 /// it, never at whatever the tip is by then, so a bundle that landed in
-/// between is still scanned.
+/// between is still scanned. The trail starts with the tip's last
+/// `SCAN_TRAIL_LEN` blocks, not the tip alone, so a reorganisation of the
+/// first blocks scanned still has a fork point.
 async fn start_scan<D: NullifierDa>(services: &Services<D>, da: &D) -> anyhow::Result<()> {
     if services.committer.cursor().await.is_some() {
         return Ok(());
@@ -653,19 +663,18 @@ async fn start_scan<D: NullifierDa>(services: &Services<D>, da: &D) -> anyhow::R
     let Some(height) = tip else {
         return Ok(());
     };
-    let hash = da
-        .block_hash(height)
-        .await
-        .map_err(|e| anyhow::anyhow!("reading the DA tip's hash: {e:?}"))?
-        .context("the DA tip vanished while starting")?;
+    let mut start = Vec::new();
+    for height in height.saturating_sub(SCAN_TRAIL_LEN as u32 - 1)..=height {
+        let block_hash = da
+            .block_hash(height)
+            .await
+            .map_err(|e| anyhow::anyhow!("reading the hash of DA block {height}: {e:?}"))?
+            .with_context(|| format!("DA block {height} vanished while starting"))?;
+        start.push(Cursor { height, block_hash });
+    }
     services
         .committer
-        .with_trail(|trail| {
-            trail.start_trail(Cursor {
-                height,
-                block_hash: hash,
-            })
-        })
+        .with_trail(|trail| trail.start_trail(&start))
         .await
         .context("recording where scanning starts")
 }
@@ -678,7 +687,7 @@ async fn start_scan<D: NullifierDa>(services: &Services<D>, da: &D) -> anyhow::R
 /// blocks scanned again only re-present bundles it already holds.
 ///
 /// Returns only when no block of the trail is on the chain any more: a
-/// reorganisation deeper than the trail, which needs the operator.
+/// reorganisation deeper than the trail, which cannot be resumed.
 async fn scan<D: NullifierDa>(services: Services<D>, da: D) -> anyhow::Error {
     let mut scanner = da.scanner(
         services
@@ -740,18 +749,37 @@ async fn scan<D: NullifierDa>(services: Services<D>, da: D) -> anyhow::Error {
             tokio::time::sleep(SCAN_POLL).await;
             continue;
         };
+        let (height, block_hash) = (block.height(), block.hash());
         let publications = block.publications();
         let payloads: Vec<Vec<u8>> = publications.iter().map(|(_, data)| data.clone()).collect();
-        let outcome = commit_all(&services, block.height(), block.hash(), &payloads).await;
-        if outcome.accepted > 0 {
-            let indexed = PublishedBlock::new(
-                block.height(),
-                block.hash(),
+        let outcome = commit_all(&services, height, block_hash, &payloads).await;
+        let indexed = if outcome.accepted > 0 {
+            vec![PublishedBlock::new(
+                height,
+                block_hash,
                 outcome.root,
                 publications
                     .iter()
                     .map(|(handle, data)| (handle.clone(), data.as_slice())),
-            );
+            )]
+        } else {
+            // Bundles of the ledger's own that a reorganisation re-landed
+            // here: the index follows them to this block.
+            services
+                .committer
+                .with_trail(|ledger| {
+                    PublishedBlock::relanded(
+                        height,
+                        block_hash,
+                        publications
+                            .iter()
+                            .map(|(handle, data)| (handle.clone(), data.as_slice())),
+                        |record| ledger.accepted_root(record),
+                    )
+                })
+                .await
+        };
+        for indexed in indexed {
             if let Err(e) = services.index.record(indexed) {
                 die(e);
             }
@@ -759,7 +787,8 @@ async fn scan<D: NullifierDa>(services: Services<D>, da: D) -> anyhow::Error {
     }
 }
 
-/// Run [`scan`] in the background; the node stops if it gives up.
+/// Run [`scan`] in the background; the node stops if it gives up, with the
+/// status of a data directory that cannot be resumed ([`EXIT_STALE_DATA`]).
 fn spawn_scan<D>(services: Services<D>, da: D)
 where
     D: NullifierDa + Send + Sync + 'static,
@@ -771,7 +800,7 @@ where
     tokio::spawn(async move {
         let e = scan(services, da).await;
         eprintln!("fatal: {e}");
-        std::process::exit(1);
+        std::process::exit(EXIT_STALE_DATA);
     });
 }
 
@@ -816,10 +845,11 @@ async fn commit_all<D: NullifierDa>(
 
 /// Exit status (sysexits' `EX_DATAERR`) for a data directory this binary
 /// cannot resume: an older on-disk format, a changed consensus window, a
-/// switch between archival and pruned, or a corrupt file. Every such error
-/// says the remedy is a re-sync into a fresh directory, so a supervisor can
-/// act on this status without parsing the message; the deploy workflow moves
-/// the directory aside and starts over.
+/// switch between archival and pruned, a corrupt file, or a DA reorganisation
+/// deeper than the scan trail. Every such error says the remedy is a re-sync
+/// into a fresh directory, so a supervisor can act on this status without
+/// parsing the message; the deploy workflow moves the directory aside and
+/// starts over.
 const EXIT_STALE_DATA: i32 = 65;
 
 fn open_ledger<I: SigilStore>(config: LedgerConfig, dir: PathBuf) -> anyhow::Result<Ledger<I>> {
@@ -1025,7 +1055,6 @@ async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glass_core::ledger::StateRoot;
     use glass_core::testing::{bundle, sigil, sigil_anchored, test_publisher};
 
     /// A vRPC-only node over an in-memory DA, scanning in the background.
@@ -1159,5 +1188,67 @@ mod tests {
         assert_eq!(start.height, 1);
         da.mine(vec![]);
         scanned(&services, &da, 2).await;
+    }
+
+    /// The trail of a fresh node is the DA's last blocks, not the tip alone,
+    /// so orphaning the tip it started at is repaired like any other reorg.
+    #[tokio::test]
+    async fn a_reorg_of_the_start_tip_has_a_fork_point() {
+        let da = MemoryDa::default();
+        da.mine(vec![]);
+        da.mine(vec![]);
+        let services = scanning_node(&da).await;
+        let trail = services.committer.with_trail(|trail| trail.trail()).await;
+        assert_eq!(
+            trail
+                .iter()
+                .map(|scanned| scanned.height)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+
+        da.reorg(0);
+        da.mine(vec![]);
+        assert_eq!(fork_point(&services, &da).await.unwrap(), Some(0));
+        scanned(&services, &da, 1).await;
+    }
+
+    /// A bundle re-landed by a reorganisation moves its publication receipt to
+    /// the block carrying it now, but a bundle that only reuses its nullifier
+    /// does not.
+    #[tokio::test]
+    async fn a_relanded_bundle_moves_its_publication_receipt() {
+        let da = MemoryDa::default();
+        let services = scanning_node(&da).await;
+        da.mine(vec![]);
+        let landed = bundle(&[sigil(1)]);
+        da.mine(vec![landed.clone()]);
+        scanned(&services, &da, 1).await;
+        let after = root(&services);
+        let nullifier = sigil(1).nullifier().0;
+        let first = services.index.publication(&nullifier).unwrap();
+        assert_eq!(first.height, 1);
+
+        da.reorg(0);
+        da.mine(vec![]);
+        da.mine(vec![landed]);
+        scanned(&services, &da, 2).await;
+        let now = services.index.publication(&nullifier).unwrap();
+        assert_eq!(now.height, 2);
+        assert_eq!(
+            now.block_hash,
+            hex::encode(da.block_hash(2).await.unwrap().unwrap())
+        );
+        assert_eq!(
+            services.index.publications_at(&after).unwrap().block_hash,
+            now.block_hash
+        );
+
+        // The same nullifier under a different sigil is rejected, and not
+        // the ledger's: the receipt stays.
+        da.mine(vec![bundle(&[sigil_anchored(1, after)])]);
+        scanned(&services, &da, 3).await;
+        assert_eq!(root(&services), after);
+        assert_eq!(services.index.publication(&nullifier), Some(now));
     }
 }
