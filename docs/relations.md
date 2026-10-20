@@ -1,7 +1,7 @@
 # Account relations
 
 Read for relation or witness changes alongside the corresponding section of the
-[protocol specification](spec/spec.md) and [implementation status](status.md).
+[protocol specification](spec.md) and [implementation status](status.md).
 
 ## Relations (`crates/core/src/relations`)
 
@@ -58,7 +58,7 @@ ends by asserting the chain's account equals the wallet's own state.
 `TxProof` and the relation proof markers have stub verification. Hash derivations,
 Merkle/MMR openings, and output-state assertions execute; recursive
 proof soundness is not implemented. Validator signatures are checked by callers
-outside the relations. The [spec's complete-state binding](spec/spec.md)
+outside the relations. The [spec's complete-state binding](spec.md)
 is a stronger requirement than the three exposed fields in the current stub.
 
 When adding a constraint, keep a valid transition and a rejected violating

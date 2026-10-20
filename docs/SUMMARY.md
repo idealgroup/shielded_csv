@@ -1,6 +1,6 @@
 # Summary
 
-[Protocol specification](spec/spec.md)
+[Protocol specification](spec.md)
 
 # Reference
 

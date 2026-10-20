@@ -1,7 +1,7 @@
 # Protocol formats and payment objects
 
 Read for bundle, sigil, coin, or hashing changes. See the local
-[protocol specification](spec/spec.md) and [implementation status](status.md).
+[protocol specification](spec.md) and [implementation status](status.md).
 
 ## Vocabulary
 
