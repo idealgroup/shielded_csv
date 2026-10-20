@@ -6,7 +6,7 @@
 # paths the app's network.json names.
 
 da = "mutinynet"
-window = 8
+window = 101
 marker = "5c05"
 
 [publisher]
@@ -19,7 +19,7 @@ data_dir = "/var/lib/glasscoins/node/publisher"
 [vrpc]
 enable = true
 addr = "127.0.0.1:8090"
-retention = 16
+retention = 202
 data_dir = "/var/lib/glasscoins/node/vrpc"
 
 [archive]

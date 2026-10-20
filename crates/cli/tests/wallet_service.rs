@@ -11,6 +11,7 @@ use tokio::sync::Mutex;
 use glass_core::archive::Archive;
 use glass_core::claim::sigil::{Nullifier, PublisherKey};
 use glass_core::ledger::StateRoot;
+use glass_core::parameters::WindowTooSmall;
 use glass_core::resource::value::Value;
 use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{Vrpc, VrpcConfig};
@@ -29,7 +30,9 @@ use glass_wallet::storage::{MemoryStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{Direction, Network, Status, WalletError, WalletService};
 
-const B: u32 = 8;
+/// The consensus window every node runs: a configured window must exceed the
+/// anchor window `A`.
+const B: u32 = glass_core::parameters::A + 1;
 
 struct Nodes {
     da: MemoryDa,
@@ -773,6 +776,35 @@ async fn deliver_and_receive_move_proofs_through_the_courier() {
         Err(Error::Rpc(_))
     ));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A sigil may land up to `A - 1` blocks after its anchor, and the ratchet
+/// refuses a gap of `B` or more, so a window not above `A` would leave a
+/// late-landing sigil on the ledger that its wallet can never ratchet.
+#[tokio::test]
+async fn a_network_window_not_above_the_anchor_window_is_refused() {
+    let nodes = Nodes::start().await;
+    let window_blocks = glass_core::parameters::A;
+    let network = Network {
+        window_blocks,
+        ..nodes.network.clone()
+    };
+    assert!(matches!(
+        WalletService::create(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new())
+        )
+        .await,
+        Err(Error::Window(WindowTooSmall(w))) if w == window_blocks
+    ));
+    let (wallet, _) = nodes.wallet().await;
+    let storage = MemoryStorage::new();
+    storage.save(&wallet.wallet().to_keyfile()).await.unwrap();
+    assert!(matches!(
+        WalletService::open(network, ReqwestTransport::shared(), Box::new(storage)).await,
+        Err(Error::Window(_))
+    ));
 }
 
 /// Anyone can run a vRPC, so one may serve proofs under a history the

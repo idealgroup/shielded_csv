@@ -3,7 +3,7 @@
 # wallet using the same config.
 
 da = "mutinynet"
-window = 8
+window = 101
 
 # Shared TEST-ONLY key (public in this repo); fund via https://faucet.mutinynet.com/
 secret = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
@@ -25,7 +25,7 @@ data_dir = ".data/publisher"
 [vrpc]
 enable = true
 addr = "127.0.0.1:8090"
-retention = 16
+retention = 202
 data_dir = ".data/vrpc"
 
 [archive]

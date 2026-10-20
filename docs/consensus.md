@@ -85,17 +85,23 @@ service and every wallet.
   that would leave the window with it (`Ledger::nullifier_is_spent`, which
   the publisher applies ahead of time), and expires that block before
   applying the new one. A config `window` overrides `B` only to stand up a
-  separate network (tests, devnets).
+  separate network (tests, devnets), and must exceed A: nodes and wallets
+  refuse a smaller one at startup.
 - **B' = `retention_blocks` ≥ B** — how far back a server will *serve* historical
   proofs. Retention does **not** change the root; it only bounds reach.
 
 The relations bound the gap between an exclusion range's end and the block a
 sigil lands in by `B`: within `B` blocks the window still covers the gap, so
 consensus itself rules out a publication there. A sigil that lands later than
-that is not stuck — its prover fetches a range reaching further, ending at
-any root within `B` of the landing block and chained to the anchor the claim
-names (`/non-inclusion-range/{nullifier}/{anchor}/{end}`) — so `A` and `B`
-need no relation to each other for provability. There is no rangeless case:
+that is not stuck in the relation — a prover can fetch a range reaching further,
+ending at any root within `B` of the landing block and chained to the anchor the
+claim names (`/non-inclusion-range/{nullifier}/{anchor}/{end}`). The wallet,
+though, ratchets with the range it stored when it signed, which ends at the
+sigil's anchor, and consensus admits a landing up to `A − 1` blocks after that
+anchor. So a configured `B` must exceed `A` (`parameters::check_window`, applied
+to node and wallet config): with a smaller `B`, a late-landing sigil would be
+on the ledger yet could never be ratcheted. `B ≥ A` would suffice; the extra
+block is margin. There is no rangeless case:
 an account bound to the genesis root ranges from the genesis leaf, like any
 other account from its anchor's newest leaf.
 

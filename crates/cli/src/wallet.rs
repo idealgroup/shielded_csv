@@ -57,7 +57,7 @@ use secp256k1::XOnlyPublicKey;
 
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::{StateRoot, mmr::MmrConsistencyProof};
-use glass_core::parameters::B;
+use glass_core::parameters::{B, check_window};
 use glass_core::relations::exclusion::ExclusionEvidence;
 use glass_core::resource::value::Value;
 use glass_core::transaction::Transaction;
@@ -262,6 +262,7 @@ pub fn run(args: WalletArgs) -> anyhow::Result<()> {
         None => None,
     };
     let window = window.or(file.window).unwrap_or(B);
+    check_window(window)?;
     let keyfile = keyfile
         .or(file.wallet.keyfile)
         .unwrap_or_else(|| PathBuf::from(".data/wallet.bin"));
@@ -351,8 +352,9 @@ async fn init(
     let mut rng: rand::rngs::StdRng = rand::make_rng();
     // Best root the device can get, degrading quietly: a vRPC root the
     // validator attests, else the genesis root. Never fatal — see the `Init` doc comment.
-    let bound = match (vrpc, validator.and_then(|v| v.client().ok())) {
+    let bound = match (vrpc, validator) {
         (Some(vrpc), Some(validator)) => {
+            let validator = validator.client()?;
             // The probe's attested root becomes the account's bound
             // accumulator and genesis anchor, where every later lifetime
             // range starts.
