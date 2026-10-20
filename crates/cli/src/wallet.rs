@@ -149,7 +149,8 @@ enum Commands {
     /// (`-`, for one `--to` at most; the rest of the output then goes to
     /// stderr). Everything is checked before any coin is made. A sigil not on
     /// the ledger by `--timeout` stays published: `ratchet` then `deliver`
-    /// finish it, or the next `pay` does.
+    /// finish it. The next `pay` ratchets it too, but redelivers only proofs
+    /// bound for a courier; a file or stdout needs `deliver <id> <file|->`.
     Pay {
         /// `<request|address> [amount] [courier|file|-]`, repeatable.
         #[arg(long = "to", num_args = 1..=3, action = ArgAction::Append, required = true)]
@@ -508,7 +509,7 @@ async fn pay(wallet: &mut WalletService, to: Vec<Vec<String>>, timeout: u64) -> 
         None => writeln!(
             out,
             "published, not on the ledger after {timeout}s: run `ratchet`, then `deliver` for \
-             payments {:?} — or `pay` again, which finishes them first",
+             payments {:?} (a later `pay` ratchets first, but delivers only to couriers)",
             paid.ids
         )?,
     }
