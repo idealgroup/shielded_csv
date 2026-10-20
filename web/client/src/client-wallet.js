@@ -140,20 +140,31 @@ function stopBackground() {
 // ratchet. A failed delivery is not retried; the history shows it.
 async function cycle() {
   const w = requireWallet();
-  if (await serialized(() => w.ratchet_pending())) await serialized(() => w.ratchet());
-  if (await serialized(() => w.ratchet_pending())) return;
-  await serialized(() => w.update_ledger_state());
-  const history = await serialized(() => w.history());
+  // A wallet installed between steps saves to the same storage: each step
+  // checks `w` is still the wallet, so an old cycle stops instead of saving
+  // over it.
+  const step = (fn) =>
+    serialized(() => {
+      if (wallet !== w) throw new Error("Wallet was replaced");
+      return fn();
+    });
+  if (await step(() => w.ratchet_pending())) await step(() => w.ratchet());
+  if (await step(() => w.ratchet_pending())) return;
+  // Confirmed payments' proofs come from the saved wallet alone, so they are
+  // delivered even when the ledger state cannot move up.
+  await step(() => w.update_ledger_state()).catch(() => {});
+  const history = await step(() => w.history());
   for (const t of history.filter((t) => t.direction === "sent" && t.status === "confirmed")) {
     const destination = t.courier ? { courier: t.courier } : "download";
     try {
-      const delivered = await serialized(() => w.deliver(BigInt(t.id), destination));
+      const delivered = await step(() => w.deliver(BigInt(t.id), destination));
       if (delivered.proof) downloadProof(t.id, delivered.proof);
     } catch {
+      if (wallet !== w) return;
       emitWalletEvent({ type: "delivery_failed", transfer_id: String(t.id) });
     }
   }
-  if (network.courier) await serialized(() => w.receive());
+  if (network.courier) await step(() => w.receive());
 }
 
 // Save a coin proof as a file the payer hands the payee, who receives it.
