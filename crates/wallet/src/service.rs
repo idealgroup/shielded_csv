@@ -579,7 +579,8 @@ impl WalletService {
     /// unreachable or whose root the pinned validator does not attest is
     /// not an error — binding a later
     /// root only shortens the lifetime-uniqueness range a first spend has
-    /// to prove.
+    /// to prove. A vRPC, validator and validator URL configured only in part
+    /// is an error.
     pub async fn create(
         network: Network,
         transport: SharedTransport,
