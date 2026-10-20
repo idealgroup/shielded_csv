@@ -1,7 +1,7 @@
 # Implementation status and spec differences
 
 This is an experimental demo: unaudited, incomplete, and unsuitable for real
-money. Compare implementation behavior with the [local protocol snapshot](spec/spec.md).
+money. Compare implementation behavior with the [local protocol snapshot](spec.md).
 Its [provenance](spec/README.md) records the source and retrieval date. The list
 below is an implementation guide, not an exhaustive conformance or security audit.
 
