@@ -100,8 +100,8 @@ struct Published<H> {
     /// Whether a block carrying it has been ingested; only the newest bundle
     /// can still be waiting.
     ingested: bool,
-    /// Whether its last landing is still on the best chain: cleared by a
-    /// reorganisation forking below it, set again when a copy lands.
+    /// Whether a landing is still on the best chain: cleared by a
+    /// reorganisation forking below all of them, set again when a copy lands.
     on_chain: bool,
 }
 
@@ -117,8 +117,9 @@ enum Event<H> {
     Landed { bid: String, height: u32 },
     /// A block carrying it was ingested.
     Ingested { bid: String },
-    /// A DA reorganisation forked the chain at this height, disconnecting
-    /// every bundle that had landed above it until a copy lands again.
+    /// A DA reorganisation forked the chain at this height, dropping every
+    /// landing above it: a bundle with none left is disconnected until a copy
+    /// lands again.
     Reorg { fork: u32 },
 }
 
@@ -220,15 +221,16 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             Ok(bytes) => {
                 let mut complete = 0;
                 for line in bytes.split_inclusive(|byte| *byte == b'\n') {
-                    let event = match serde_json::from_slice(line) {
-                        Ok(event) if line.ends_with(b"\n") => event,
-                        // A crash mid-append leaves a partial last line;
-                        // every event before it was synced, and the action it
-                        // records never happened. Drop it.
-                        _ if complete + line.len() == bytes.len() => break,
-                        Ok(_) => unreachable!("only the last line lacks a newline"),
-                        Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
-                    };
+                    // A crash mid-append leaves an unterminated last line;
+                    // every event before it was synced, and the action it
+                    // records never happened. Drop it. A line that ends in a
+                    // newline was written whole, so one that does not parse
+                    // is corruption.
+                    if !line.ends_with(b"\n") {
+                        break;
+                    }
+                    let event = serde_json::from_slice(line)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                     self.apply(event);
                     complete += line.len();
                 }
@@ -320,7 +322,8 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             Event::Reorg { fork } => {
                 for p in &mut self.published {
                     if p.landed.iter().any(|height| *height > fork) {
-                        p.on_chain = false;
+                        p.landed.retain(|height| *height <= fork);
+                        p.on_chain = !p.landed.is_empty();
                     }
                 }
             }
@@ -504,8 +507,8 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             .collect()
     }
 
-    /// A DA reorganisation forked the chain at `fork`: every bundle that had
-    /// landed above it is watched until a copy lands again. Logged, so a
+    /// A DA reorganisation forked the chain at `fork`: every bundle with no
+    /// landing left at or below it is watched until a copy lands again. Logged, so a
     /// restart does not forget it; the scan loop calls this before it rewinds
     /// its own checkpoint.
     pub fn reorganised(&mut self, fork: u32) {
@@ -892,6 +895,50 @@ mod tests {
         assert!(publisher.flush().await.unwrap().is_empty());
     }
 
+    /// A reorganisation drops only the landings above its fork: a bundle that
+    /// landed above it, was disconnected, and landed again below a later fork
+    /// is on the chain, and a restart replaying the log agrees.
+    #[tokio::test]
+    async fn a_landing_below_a_later_fork_keeps_the_bundle_on_chain() {
+        let dir =
+            std::env::temp_dir().join(format!("glass-publisher-forks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let da = MemoryDa::default();
+        let key = glass_core::testing::test_publisher;
+        {
+            let mut publisher = Publisher::open(da.clone(), config(8), key(), dir.clone()).unwrap();
+            for _ in 0..6 {
+                publisher.da.mine(vec![]);
+            }
+            publisher.submit(sigil(1)).unwrap();
+            let sent = publisher.flush().await.unwrap();
+            assert_eq!(sent[0].height, 6);
+            let payloads = publisher.da.payloads(6).unwrap();
+            publisher.commit_block(6, [6; 32], payloads).unwrap();
+
+            // Landed at 6, disconnected, landed again at 2.
+            publisher.da.reorg(1);
+            publisher.reorganised(1);
+            let again = publisher.flush().await.unwrap();
+            assert_eq!(again[0].height, 2);
+            let payloads = publisher.da.payloads(2).unwrap();
+            publisher.commit_block(2, [2; 32], payloads).unwrap();
+            assert!(publisher.watched().is_empty());
+
+            // A fork above the surviving landing leaves the bundle alone.
+            for _ in 0..4 {
+                publisher.da.mine(vec![]);
+            }
+            publisher.da.reorg(3);
+            publisher.reorganised(3);
+            assert!(publisher.watched().is_empty());
+            assert!(publisher.flush().await.unwrap().is_empty());
+        }
+        let publisher = Publisher::open(da, config(8), key(), dir.clone()).unwrap();
+        assert!(publisher.watched().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The log and the ledger checkpoint are written one after the other; a
     /// restart between them follows the ledger. A bundle the log calls
     /// ingested but the ledger lacks is still in flight, and a bundle's
@@ -960,6 +1007,33 @@ mod tests {
             publisher.flush().await.unwrap().is_empty(),
             "the bundle is still in flight"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A complete last line that does not parse is corruption, not a torn
+    /// write, and is reported rather than truncated.
+    #[tokio::test]
+    async fn a_corrupt_terminated_last_log_line_is_an_error() {
+        let dir =
+            std::env::temp_dir().join(format!("glass-publisher-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let da = MemoryDa::default();
+        let key = glass_core::testing::test_publisher;
+        {
+            let mut publisher = Publisher::open(da.clone(), config(2), key(), dir.clone()).unwrap();
+            publisher.submit(sigil(1)).unwrap();
+            publisher.flush().await.unwrap();
+        }
+        let log = dir.join(LOG_FILE);
+        let mut bytes = std::fs::read(&log).unwrap();
+        bytes.extend_from_slice(b"{\"event\":\"landed\",\"bid\":\"ab\n");
+        std::fs::write(&log, &bytes).unwrap();
+
+        let Err(e) = Publisher::open(da, config(2), key(), dir.clone()) else {
+            panic!("a corrupt log opened");
+        };
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&log).unwrap(), bytes, "left as found");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
