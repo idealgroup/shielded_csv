@@ -727,6 +727,21 @@ async fn scan<D: NullifierDa>(services: Services<D>, da: D) -> anyhow::Error {
             let fork = match fork_point(&services, &da).await {
                 Ok(Some(fork)) => fork,
                 Ok(None) => {
+                    match behind_trail(&services, &da).await {
+                        Ok(true) => {
+                            eprintln!(
+                                "scan error (retrying): the DA backend is behind the scan trail"
+                            );
+                            tokio::time::sleep(SCAN_POLL).await;
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            eprintln!("scan error (retrying): {e:?}");
+                            tokio::time::sleep(SCAN_POLL).await;
+                            continue;
+                        }
+                    }
                     return anyhow::anyhow!(
                         "none of the last {SCAN_TRAIL_LEN} scanned blocks is on the DA chain any \
                          more — a reorganisation deeper than the scan trail, or a different chain \
@@ -758,32 +773,35 @@ async fn scan<D: NullifierDa>(services: Services<D>, da: D) -> anyhow::Error {
         let publications = block.publications();
         let payloads: Vec<Vec<u8>> = publications.iter().map(|(_, data)| data.clone()).collect();
         let outcome = commit_all(&services, height, block_hash, &payloads).await;
-        let indexed = if outcome.accepted > 0 {
-            vec![PublishedBlock::new(
+        // Bundles of the ledger's own that a reorganisation re-landed here,
+        // whether or not the block also accepts something new: the index
+        // follows them to this block.
+        let mut indexed = services
+            .committer
+            .with_trail(|ledger| {
+                PublishedBlock::relanded(
+                    height,
+                    block_hash,
+                    publications
+                        .iter()
+                        .map(|(handle, data)| (handle.clone(), data.as_slice())),
+                    |record| ledger.accepted_root(record),
+                )
+            })
+            .await;
+        if outcome.accepted > 0 {
+            let block = PublishedBlock::new(
                 height,
                 block_hash,
                 outcome.root,
                 publications
                     .iter()
                     .map(|(handle, data)| (handle.clone(), data.as_slice())),
-            )]
-        } else {
-            // Bundles of the ledger's own that a reorganisation re-landed
-            // here: the index follows them to this block.
-            services
-                .committer
-                .with_trail(|ledger| {
-                    PublishedBlock::relanded(
-                        height,
-                        block_hash,
-                        publications
-                            .iter()
-                            .map(|(handle, data)| (handle.clone(), data.as_slice())),
-                        |record| ledger.accepted_root(record),
-                    )
-                })
-                .await
-        };
+            );
+            // The block's own entry already lists every bundle under its root.
+            indexed.retain(|relanded| relanded.root != block.root);
+            indexed.push(block);
+        }
         for indexed in indexed {
             if let Err(e) = services.index.record(indexed) {
                 die(e);
@@ -822,6 +840,17 @@ async fn fork_point<D: NullifierDa>(
         }
     }
     Ok(None)
+}
+
+/// Whether the DA chain ends below the oldest block of the scan trail: a
+/// backend behind the node's cursor (a fail-over replica, a reindex) that will
+/// catch up, not a reorganisation deeper than the trail.
+async fn behind_trail<D: NullifierDa>(services: &Services<D>, da: &D) -> Result<bool, D::Error> {
+    let trail = services.committer.with_trail(|trail| trail.trail()).await;
+    let tip = da.tip_height().await?;
+    Ok(trail
+        .first()
+        .is_some_and(|oldest| tip.is_none_or(|tip| tip < oldest.height)))
 }
 
 /// Commit a scanned block ONCE into the shared ledger (via the committer —
@@ -1181,6 +1210,32 @@ mod tests {
         assert_eq!(fork_point(&services, &da).await.unwrap(), None);
     }
 
+    /// A backend whose tip is below the whole trail has not caught up yet;
+    /// one that reaches the trail and still matches nothing is a different
+    /// chain.
+    #[tokio::test]
+    async fn a_backend_behind_the_trail_is_not_a_stale_one() {
+        let da = MemoryDa::default();
+        let services = scanning_node(&da).await;
+        for _ in 0..SCAN_TRAIL_LEN + 5 {
+            da.mine(vec![]);
+        }
+        scanned(&services, &da, SCAN_TRAIL_LEN as u32 + 4).await;
+        assert!(!behind_trail(&services, &da).await.unwrap());
+
+        // The trail spans heights 5..=29.
+        da.reorg(2);
+        da.mine(vec![]);
+        assert_eq!(fork_point(&services, &da).await.unwrap(), None);
+        assert!(behind_trail(&services, &da).await.unwrap());
+
+        for _ in 0..2 {
+            da.mine(vec![]);
+        }
+        assert_eq!(fork_point(&services, &da).await.unwrap(), None);
+        assert!(!behind_trail(&services, &da).await.unwrap());
+    }
+
     /// A fresh node records the DA tip as where scanning starts, before it
     /// serves anything, so blocks mined meanwhile are scanned from there.
     #[tokio::test]
@@ -1255,5 +1310,37 @@ mod tests {
         scanned(&services, &da, 3).await;
         assert_eq!(root(&services), after);
         assert_eq!(services.index.publication(&nullifier), Some(now));
+    }
+
+    /// A re-landed bundle moves the root's publications even when its block
+    /// also accepts a new bundle.
+    #[tokio::test]
+    async fn a_relanded_bundle_in_an_accepting_block_moves_its_receipt() {
+        let da = MemoryDa::default();
+        let services = scanning_node(&da).await;
+        da.mine(vec![]);
+        let landed = bundle(&[sigil(1)]);
+        da.mine(vec![landed.clone()]);
+        scanned(&services, &da, 1).await;
+        let after = root(&services);
+
+        da.reorg(0);
+        da.mine(vec![]);
+        da.mine(vec![landed, bundle(&[sigil(2)])]);
+        scanned(&services, &da, 2).await;
+        assert_ne!(root(&services), after);
+        let hash = hex::encode(da.block_hash(2).await.unwrap().unwrap());
+        assert_eq!(
+            services
+                .index
+                .publication(&sigil(1).nullifier().0)
+                .unwrap()
+                .block_hash,
+            hash
+        );
+        assert_eq!(
+            services.index.publications_at(&after).unwrap().block_hash,
+            hash
+        );
     }
 }

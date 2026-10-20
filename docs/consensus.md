@@ -131,7 +131,10 @@ reorganisation. The scanner takes the newest trail entry still on the chain as
 the fork point, rewinds the trail to it (`Ledger::rewind_trail`), and rescans
 from there. A reorganisation deeper than the trail cannot be resumed: the node
 exits with status 65, like a data directory it refuses, and a supervisor
-re-syncs into a fresh one.
+re-syncs into a fresh one. A backend whose tip is below the whole trail is not
+that, just behind the node (a fail-over replica, a reindex): the node waits and
+retries until the backend catches up, and exits only when the backend reaches
+the trail and still matches none of it.
 
 The checkpoint rewrites every retained block, so a block that accepted nothing
 checkpoints the trail only every `SCAN_TRAIL_LEN` heights. Such a block changes
@@ -142,7 +145,7 @@ Rescanning is safe because a bundle scanned a second time changes nothing.
 Every sigil in it was accepted the first time, at ledger block `n` with anchor
 height `a`, `1 ≤ n − a ≤ A`. At a later block `m`, either `m − n < B` and the
 sigil is still in the window, or `m − n ≥ B ≥ A` and its anchor is too old —
-which is why nodes refuse `B < A`.
+which is why nodes refuse `B ≤ A`.
 
 A fresh node records the DA tip as its scan start before any service answers
 (`Ledger::start_trail`), seeding the trail with the DA's last `SCAN_TRAIL_LEN`
@@ -153,8 +156,12 @@ available on the new chain is the publisher's job.
 
 A bundle that re-lands is not ingested again, but the publication index
 (`/publication`, `/publications`) follows it to its new block, for sigils the
-ledger itself accepted only: a bundle that merely reuses a nullifier does not
-move the receipt.
+ledger itself accepted only, whether or not the block also accepts something
+new: a bundle that merely reuses a nullifier does not move the receipt. Only
+the pinned publisher's records can match, but a byte-identical replay of its
+bundle by a third party moves the receipt to the replayer's transaction. A
+root's transactions merge across the blocks its bundles re-land in, so
+`/publications/{root}` never lists fewer than the original block carried.
 
 ## Lifetime uniqueness (range non-inclusion)
 
