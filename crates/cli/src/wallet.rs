@@ -348,7 +348,9 @@ async fn init(
     }
     let mut rng: rand::rngs::StdRng = rand::make_rng();
     // Best root the device can get, degrading quietly: a vRPC root the
-    // validator attests, else the genesis root. Never fatal — see the `Init` doc comment.
+    // validator attests, else the genesis root. An unreachable or unattested
+    // vRPC is not fatal (see the `Init` doc comment); a validator pinned
+    // without a URL is a configuration error.
     let bound = match (vrpc, validator) {
         (Some(vrpc), Some(validator)) => {
             let validator = validator.client()?;
