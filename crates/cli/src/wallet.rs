@@ -32,6 +32,7 @@
 //! The account state (seed, balance, coins, the pending sigil) is persisted
 //! to `--keyfile`, which a command holds locked while it runs.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -144,12 +145,14 @@ enum Commands {
     /// followed by up to two values, told apart by their form: an amount
     /// (digits; required when the request names none, and equal to it when
     /// it does), and where the proof goes — a courier (`http(s)://…`; the
-    /// request's own by default) or a file to hand over yourself. Everything
-    /// is checked before any coin is made. A sigil not on the ledger by
-    /// `--timeout` stays published: `ratchet` then `deliver` finish it, or
-    /// the next `pay` does.
+    /// request's own by default), a file to hand over yourself, or stdout
+    /// (`-`, for one `--to` at most; the rest of the output then goes to
+    /// stderr). Everything is checked before any coin is made. A sigil not on
+    /// the ledger by `--timeout` stays published: `ratchet` then `deliver`
+    /// finish it. The next `pay` ratchets it too, but redelivers only proofs
+    /// bound for a courier; a file or stdout needs `deliver <id> <file|->`.
     Pay {
-        /// `<request|address> [amount] [courier|file]`, repeatable.
+        /// `<request|address> [amount] [courier|file|-]`, repeatable.
         #[arg(long = "to", num_args = 1..=3, action = ArgAction::Append, required = true)]
         to: Vec<String>,
         /// Seconds to wait for the sigil's block.
@@ -412,8 +415,9 @@ fn history(wallet: &WalletService) {
 }
 
 /// Parse each `--to` group into a [`Recipient`]: the request, then an amount
-/// (digits) and a destination (a courier URL, else a file), each at most once.
-/// A file may be named by one group only: a second proof would overwrite it.
+/// (digits) and a destination (a courier URL, `-` for stdout, else a file),
+/// each at most once. A file, or stdout, may be named by one group only: a
+/// second proof would overwrite it or run into it.
 fn recipients(wallet: &WalletService, groups: Vec<Vec<String>>) -> anyhow::Result<Vec<Recipient>> {
     let recipients = groups
         .into_iter()
@@ -434,6 +438,8 @@ fn recipients(wallet: &WalletService, groups: Vec<Vec<String>>) -> anyhow::Resul
                 destination = Some(if value.starts_with("http://") || value.starts_with("https://")
                 {
                     Destination::Courier(value)
+                } else if value == "-" {
+                    Destination::FileDownload
                 } else if wallet.parse_request(&value).is_ok() {
                     anyhow::bail!(
                         "{value} is a payee, not an amount, a courier URL or a file: did you mean \
@@ -451,14 +457,22 @@ fn recipients(wallet: &WalletService, groups: Vec<Vec<String>>) -> anyhow::Resul
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     let mut files = Vec::new();
+    let mut stdout = false;
     for recipient in &recipients {
-        if let Some(Destination::File(path)) = &recipient.destination {
-            anyhow::ensure!(
-                !files.contains(&path),
-                "two --to groups write their proof to {}",
-                path.display()
-            );
-            files.push(path);
+        match &recipient.destination {
+            Some(Destination::File(path)) => {
+                anyhow::ensure!(
+                    !files.contains(&path),
+                    "two --to groups write their proof to {}",
+                    path.display()
+                );
+                files.push(path);
+            }
+            Some(Destination::FileDownload) => {
+                anyhow::ensure!(!stdout, "two --to groups write their proof to stdout");
+                stdout = true;
+            }
+            _ => {}
         }
     }
     Ok(recipients)
@@ -466,10 +480,19 @@ fn recipients(wallet: &WalletService, groups: Vec<Vec<String>>) -> anyhow::Resul
 
 async fn pay(wallet: &mut WalletService, to: Vec<Vec<String>>, timeout: u64) -> anyhow::Result<()> {
     let recipients = recipients(wallet, to)?;
+    // A proof on stdout stays alone there, as with `deliver <id> -`.
+    let mut out: Box<dyn Write> = if recipients
+        .iter()
+        .any(|r| matches!(r.destination, Some(Destination::FileDownload)))
+    {
+        Box::new(std::io::stderr())
+    } else {
+        Box::new(std::io::stdout())
+    };
     let paid = wallet
         .pay(recipients, Duration::from_secs(timeout), tokio::time::sleep)
         .await?;
-    print_published(&paid.published);
+    print_published(&mut out, &paid.published)?;
     for (id, delivered) in &paid.deliveries {
         match delivered {
             Ok(delivered) => print_delivered(*id, delivered),
@@ -477,18 +500,20 @@ async fn pay(wallet: &mut WalletService, to: Vec<Vec<String>>, timeout: u64) -> 
         }
     }
     match &paid.ratcheted {
-        Some(ratcheted) => println!(
+        Some(ratcheted) => writeln!(
+            out,
             "paid: ratcheted on {} at root {}",
             ratcheted.nullifier,
             hex::encode(ratcheted.anchored_at.digest())
-        ),
-        None => println!(
+        )?,
+        None => writeln!(
+            out,
             "published, not on the ledger after {timeout}s: run `ratchet`, then `deliver` for \
-             payments {:?} — or `pay` again, which finishes them first",
+             payments {:?} (a later `pay` ratchets first, but delivers only to couriers)",
             paid.ids
-        ),
+        )?,
     }
-    println!("  balance:   {}", wallet.balance().0);
+    writeln!(out, "  balance:   {}", wallet.balance().0)?;
     Ok(())
 }
 
@@ -523,32 +548,40 @@ async fn create_coin(
 
 async fn publish(wallet: &mut WalletService) -> anyhow::Result<()> {
     let published = wallet.publish().await?;
-    print_published(&published);
+    print_published(&mut std::io::stdout(), &published)?;
     println!("run `ratchet` once it lands; the coins it carries are transferable after that");
     Ok(())
 }
 
-fn print_published(published: &glass_wallet::service::Finalised) {
+fn print_published(
+    out: &mut dyn Write,
+    published: &glass_wallet::service::Finalised,
+) -> std::io::Result<()> {
     if let Some(checks) = &published.checks {
-        println!(
+        writeln!(
+            out,
             "  lifetime:  nullifier unspent from the account's anchor to the tip ({} tiles, via \
              {})",
             checks.tiles, checks.via
-        );
+        )?;
     }
     if published.resigned {
-        println!("the pending sigil's anchor had gone stale: proven dead and signed again");
+        writeln!(
+            out,
+            "the pending sigil's anchor had gone stale: proven dead and signed again"
+        )?;
     }
     if published.resubmitted {
-        println!("resubmitted the pending sigil");
+        writeln!(out, "resubmitted the pending sigil")?;
     }
     if published.already_published {
-        println!(
+        writeln!(
+            out,
             "note: the publisher reports the nullifier already spent: an earlier attempt landed"
-        );
+        )?;
     }
-    println!("state published");
-    println!("  nullifier: {}", published.nullifier);
+    writeln!(out, "state published")?;
+    writeln!(out, "  nullifier: {}", published.nullifier)
 }
 
 async fn ratchet(wallet: &mut WalletService) -> anyhow::Result<()> {
