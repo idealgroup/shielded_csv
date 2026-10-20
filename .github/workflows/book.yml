@@ -1,0 +1,55 @@
+# Build the docs/ mdBook and publish it to GitHub Pages. The repository is
+# private but the Pages site is public, so everything copied into the build
+# output is world-readable; the prune step removes source files that are not
+# meant for the site.
+#
+# Repository setting it needs: Settings → Pages → Source "GitHub Actions".
+name: Book
+
+on:
+  push:
+    branches: [main]
+    paths: [docs/**, .github/workflows/book.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: mdbook@0.5.3,mdbook-katex@0.10.0
+
+      - name: Build
+        run: mdbook build docs
+
+      # mdBook copies every non-Markdown file under docs/. The published book
+      # is only the spec, so drop the assets that belong to the guides.
+      - name: Prune files not meant for the site
+        working-directory: target/book
+        run: rm -f book.toml demo.gif demo.tape history-accumulator.pdf history-accumulator.tex
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: target/book
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
