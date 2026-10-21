@@ -49,9 +49,7 @@ use crate::publisher::{Publisher, PublisherConfig, server::SharedPublisher};
 use crate::validator::{self as validator_server, ValidatorLedger};
 use crate::vrpc as vrpc_server;
 use glass_core::claim::sigil::PublisherKey;
-use glass_core::ledger::{
-    Archival, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, SigilStore, share,
-};
+use glass_core::ledger::{Archival, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, share};
 use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{FullVrpc, Vrpc, VrpcConfig};
 
@@ -419,8 +417,10 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     if p_cfg.is_none() && v_cfg.is_none() {
         let a = a_cfg.expect("at least one service is enabled");
         let archive = match &a.data_dir {
-            Some(dir) => Archive::open(settings.window, dir.clone(), a.persist_snapshots)
-                .context("opening archive state")?,
+            Some(dir) => resume(
+                Archive::open(settings.window, dir.clone(), a.persist_snapshots),
+                "opening archive state",
+            )?,
             None => Archive::new(settings.window),
         };
         let archive = Arc::new(Mutex::new(archive));
@@ -475,7 +475,10 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         // The archive needs the MMR + all history: the shared ledger is
         // Archival with unbounded retention.
         let ledger: SharedLedger<Archival> = share(match &data_dir {
-            Some(dir) => open_ledger(ledger_config, dir.clone())?,
+            Some(dir) => resume(
+                Ledger::open(ledger_config, dir.clone()),
+                "opening shared ledger state",
+            )?,
             None => Ledger::new(ledger_config),
         });
         let service = Arc::new(Mutex::new(FullVrpc::with_ledger(
@@ -506,7 +509,10 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     } else {
         // No archive: the pruned non-inclusion shape carries everything.
         let ledger: SharedLedger<Pruned> = share(match &data_dir {
-            Some(dir) => open_ledger(ledger_config, dir.clone())?,
+            Some(dir) => resume(
+                Ledger::open(ledger_config, dir.clone()),
+                "opening shared ledger state",
+            )?,
             None => Ledger::new(ledger_config),
         });
         let service = Arc::new(Mutex::new(Vrpc::with_ledger(vrpc_config, ledger.clone())));
@@ -584,13 +590,13 @@ async fn commit_all<D: NullifierDa>(
 /// the directory aside and starts over.
 const EXIT_STALE_DATA: i32 = 65;
 
-fn open_ledger<I: SigilStore>(config: LedgerConfig, dir: PathBuf) -> anyhow::Result<Ledger<I>> {
-    match Ledger::open(config, dir) {
+fn resume<T>(opened: std::io::Result<T>, what: &'static str) -> anyhow::Result<T> {
+    match opened {
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-            eprintln!("fatal: opening shared ledger state: {e}");
+            eprintln!("fatal: {what}: {e}");
             std::process::exit(EXIT_STALE_DATA);
         }
-        opened => opened.context("opening shared ledger state"),
+        opened => opened.context(what),
     }
 }
 
