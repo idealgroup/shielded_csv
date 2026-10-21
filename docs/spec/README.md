@@ -12,7 +12,7 @@ so checkout line-ending conversion does not invalidate the checksums.
 
 | File | Source | Local changes |
 | --- | --- | --- |
-| [spec.md](../spec.md) | [Protocol Markdown](https://hackmd.io/H7BO61ART0CazAh752K2eQ/download) | Two image URLs replaced with local paths |
+| [spec.md](../spec.md) | [Protocol Markdown](https://hackmd.io/H7BO61ART0CazAh752K2eQ/download) | Two image URLs replaced with local paths; the bare `align` block wrapped in `$$` as `align*` so KaTeX renders it unnumbered, as HackMD shows it |
 | [sigils.png](sigils.png) | [Sigils illustration](https://hackmd.io/_uploads/SkUWaADdGg.png) | None |
 | [ledger.png](ledger.png) | [Ledger illustration](https://hackmd.io/_uploads/B1l1QaSvGe.png) | None |
 

@@ -3,6 +3,8 @@
 # output is world-readable; the prune step removes source files that are not
 # meant for the site.
 #
+# Pull requests that touch docs/ build and check the book without deploying.
+#
 # Repository setting it needs: Settings → Pages → Source "GitHub Actions".
 name: Book
 
@@ -10,14 +12,12 @@ on:
   push:
     branches: [main]
     paths: [docs/**, .github/workflows/book.yml]
+  pull_request:
+    paths: [docs/**, .github/workflows/book.yml]
   workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: pages
-  cancel-in-progress: false
 
 jobs:
   build:
@@ -29,7 +29,24 @@ jobs:
           tool: mdbook@0.5.3,mdbook-katex@0.10.0
 
       - name: Build
-        run: mdbook build docs
+        shell: bash
+        run: mdbook build docs 2>&1 | tee build.log
+
+      # mdbook-katex only warns when KaTeX rejects a formula and publishes its
+      # LaTeX source instead, and a LaTeX environment outside $...$ or $$...$$
+      # is never rendered. Fail on either rather than publish raw LaTeX. Code
+      # spans and blocks may quote LaTeX, so they are left out of the search.
+      - name: Check that all math rendered
+        run: |
+          if grep 'Rendering failed' build.log; then exit 1; fi
+          unrendered=$(find target/book -name '*.html' -exec perl -0777 -ne '
+            s#<pre\b.*?</pre>##gs; s#<code\b.*?</code>##gs;
+            print "$ARGV\n" if /\\begin\{|\$\$/' {} +)
+          if [ -n "$unrendered" ]; then
+            echo "Unrendered LaTeX in:"; echo "$unrendered"
+            echo 'Wrap LaTeX environments in $$ ... $$.'
+            exit 1
+          fi
 
       # mdBook copies every non-Markdown file under docs/. The published book
       # is only the spec, so drop the assets that belong to the guides.
@@ -38,12 +55,17 @@ jobs:
         run: rm -f book.toml demo.gif demo.tape history-accumulator.pdf history-accumulator.tex
 
       - uses: actions/upload-pages-artifact@v3
+        if: github.event_name != 'pull_request'
         with:
           path: target/book
 
   deploy:
     needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     permissions:
       pages: write
       id-token: write
