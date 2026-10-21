@@ -20,6 +20,11 @@ pub fn parse_nullifier(s: &str) -> Result<[u8; 32], Response> {
 }
 
 #[allow(clippy::result_large_err)]
+pub fn parse_root(s: &str) -> Result<[u8; 32], Response> {
+    parse_hex32(s, "root")
+}
+
+#[allow(clippy::result_large_err)]
 pub fn parse_address(s: &str) -> Result<[u8; 32], Response> {
     parse_hex32(s, "address")
 }

@@ -1,9 +1,9 @@
 //! One config file for both binaries, `bitcoin.conf`-style.
 //!
 //! The `node` and `wallet` binaries read the *same* `glass_coins.toml`:
-//! shared settings (the DA backend, the consensus window, the funded key, the
-//! validator identity) live at the top level, per-role settings in
-//! `[publisher]` / `[vrpc]` / `[archive]` / `[wallet]` sections. The node
+//! shared settings (the DA backend, the consensus window, the funded key)
+//! live at the top level, per-role settings in
+//! `[publisher]` / `[vrpc]` / `[archive]` / `[validator]` / `[wallet]` sections. The node
 //! reads the top level plus whichever service sections it runs; the wallet
 //! reads the top level plus `[wallet]` — so one file describes a whole
 //! deployment.
@@ -41,19 +41,14 @@ pub struct Config {
     pub secret: Option<String>,
     /// txid marker prefix (hex); empty disables it.
     pub marker: Option<String>,
-    /// The validator's x-only *public* key (hex) — what the wallet pins served
-    /// proofs to (the publisher enforces uniqueness from its own view, not a
-    /// pinned proof).
-    pub validator: Option<String>,
-    /// The validator's *signing* key (hex) — what root-signing services
-    /// (vRPC, archive) attest with. Unset means the fixed demo key.
-    pub validator_secret: Option<String>,
     #[serde(default)]
     pub publisher: PublisherSection,
     #[serde(default)]
     pub vrpc: VrpcSection,
     #[serde(default)]
     pub archive: ArchiveSection,
+    #[serde(default)]
+    pub validator: ValidatorSection,
     #[serde(default)]
     pub wallet: WalletSection,
     #[serde(default)]
@@ -67,7 +62,7 @@ pub struct PublisherSection {
     pub enable: Option<bool>,
     /// The publisher's *protocol identity* signing key (hex, 32 bytes) — what
     /// its DA bundles are signed with, and what accepted sigils are attributed
-    /// to. Distinct from the DA funding `secret` and from `validator_secret`;
+    /// to. Distinct from the DA funding `secret` and from `[validator] secret`;
     /// unset uses the fixed demo key.
     pub secret: Option<String>,
     /// Address the publisher binds its REST API on.
@@ -110,6 +105,23 @@ pub struct ArchiveSection {
     pub persist_snapshots: Option<bool>,
 }
 
+/// Everything root signing needs, on either side: the service that signs
+/// and the key a wallet pins.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidatorSection {
+    /// Whether the node runs this service.
+    pub enable: Option<bool>,
+    /// Address the validator binds its REST API on.
+    pub addr: Option<String>,
+    /// The validator's x-only *public* key (hex) — what the wallet pins
+    /// signed roots to.
+    pub pubkey: Option<String>,
+    /// The validator's *signing* key (hex) — what the service attests roots
+    /// with. Unset means the fixed demo key.
+    pub secret: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CourierSection {
@@ -138,6 +150,8 @@ pub struct WalletSection {
     pub archive: Option<String>,
     /// Courier endpoint override; defaults to `[courier] addr`.
     pub courier: Option<String>,
+    /// Validator endpoint override; defaults to `[validator] addr`.
+    pub validator: Option<String>,
     /// Path to the wallet keyfile.
     pub keyfile: Option<PathBuf>,
     /// The DA chain's block explorer (e.g. `https://mutinynet.com`), for
@@ -198,6 +212,17 @@ impl Config {
         )
     }
 
+    /// The wallet's validator endpoint: `[wallet] validator`, else derived
+    /// from `[validator] addr` / the enabled default.
+    pub fn wallet_validator(&self) -> Option<String> {
+        endpoint(
+            &self.wallet.validator,
+            &self.validator.addr,
+            self.validator.enable.unwrap_or(false),
+            "127.0.0.1:8120",
+        )
+    }
+
     pub fn wallet_courier(&self) -> Option<String> {
         endpoint(
             &self.wallet.courier,
@@ -236,7 +261,11 @@ mod tests {
         // Shared.
         assert_eq!(config.da.as_deref(), Some("mutinynet"));
         assert!(config.secret.is_some());
-        assert!(config.validator.is_some());
+        assert!(config.validator.pubkey.is_some());
+        assert_eq!(
+            config.wallet_validator().as_deref(),
+            Some("http://127.0.0.1:8120")
+        );
         // Consensus + services.
         assert_eq!(config.window, Some(8));
         assert_eq!(config.vrpc.retention, Some(16));
@@ -284,7 +313,7 @@ mod tests {
         let shipped: Config = toml::from_str(&text).expect("shipped example parses");
         assert_eq!(shipped.da.as_deref(), Some("memory"));
         assert_eq!(shipped.marker.as_deref(), Some("5c05"));
-        // The default node runs all four services, verified (the pinned
+        // The default node runs all five services, verified (the pinned
         // demo validator is active — one in-process node can serve its own
         // proofs).
         assert_eq!(shipped.publisher.enable, Some(true));
@@ -303,7 +332,9 @@ mod tests {
             shipped.wallet_courier().as_deref(),
             Some("http://127.0.0.1:8110")
         );
-        assert!(shipped.validator.is_some());
+        assert!(shipped.validator.pubkey.is_some());
+        assert_eq!(shipped.validator.enable, Some(true));
+        assert_eq!(shipped.validator.addr.as_deref(), Some("127.0.0.1:8120"));
         assert_eq!(shipped.publisher.addr.as_deref(), Some("127.0.0.1:8080"));
         assert_eq!(shipped.window, Some(8));
         assert_eq!(shipped.publisher.bundle, Some(4));
@@ -337,8 +368,8 @@ mod tests {
         assert!(full.window.is_some());
         assert!(full.secret.is_some());
         assert!(full.marker.is_some());
-        assert!(full.validator.is_some());
-        assert!(full.validator_secret.is_some());
+        assert!(full.validator.pubkey.is_some());
+        assert!(full.validator.secret.is_some());
         assert!(full.publisher.enable.is_some());
         assert!(full.vrpc.enable.is_some());
         assert!(full.archive.enable.is_some());

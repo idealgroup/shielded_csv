@@ -1,11 +1,12 @@
-//! The Glass Coins node: one process running any combination of the four
+//! The Glass Coins node: one process running any combination of the five
 //! service roles, selected in the config (`enable = true` per section) —
 //! bitcoind-style.
 //!
 //! ```text
 //!                    ┌── publisher API  ([publisher] addr)
 //! DA --scan--> ONE --┼── vRPC API       ([vrpc] addr)
-//!            ledger  └── archive API    ([archive] addr)
+//!            ledger  ├── archive API    ([archive] addr)
+//!                    └── validator API  ([validator] addr)
 //! courier mailbox ───── courier API    ([courier] addr)
 //! ```
 //!
@@ -15,10 +16,12 @@
 //! a full ledger with unbounded retention (the archive needs the history MMR
 //! and every SMT checkpoint). Exactly one committer (the publisher when
 //! enabled, else the vRPC, else the archive) ingests each scanned block, so
-//! there is a single cursor and no cross-service divergence.
+//! there is a single cursor and no cross-service divergence. The validator
+//! is the only role holding the root-signing key: it reads that same ledger
+//! and signs the roots it has had.
 //!
 //! Compared to one process per role this shares the DA scanner (one esplora
-//! poll instead of three), the validator identity, the ledger state, and —
+//! poll instead of three), the ledger state, and —
 //! with `da = "memory"` — the in-process DA log itself, so the whole verified
 //! payment loop works offline in a single process.
 
@@ -43,11 +46,13 @@ use crate::da::{NullifierDa, NullifierScanner};
 use crate::publications::{PublicationIndex, PublishedBlock};
 use crate::publisher::server as publisher_server;
 use crate::publisher::{Publisher, PublisherConfig, server::SharedPublisher};
+use crate::validator::{self as validator_server, ValidatorLedger};
 use crate::vrpc as vrpc_server;
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::ledger::{
-    Archival, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, SigilStore, ValidatorKey, share,
+    Archival, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, SigilStore, share,
 };
+use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{FullVrpc, Vrpc, VrpcConfig};
 
 #[derive(Args, Debug)]
@@ -70,12 +75,8 @@ pub struct NodeArgs {
     /// txid marker prefix (hex); empty disables it.
     #[arg(long)]
     marker: Option<String>,
-    /// Validator x-only pubkey (hex) the publisher pins uniqueness proofs
-    /// to; unset disables proof enforcement.
-    #[arg(long)]
-    validator: Option<String>,
-    /// The validator's root-signing key (hex) for the vRPC/archive services;
-    /// unset uses the fixed demo key.
+    /// The root-signing key (hex) of the validator service; unset uses the
+    /// fixed demo key.
     #[arg(long)]
     validator_secret: Option<String>,
 }
@@ -91,7 +92,7 @@ struct Settings {
     vrpc: Option<VrpcSettings>,
     archive: Option<ArchiveSettings>,
     courier: Option<CourierSettings>,
-    validator_key: ValidatorKey,
+    validator: Option<ValidatorSettings>,
 }
 
 struct PublisherSettings {
@@ -116,6 +117,12 @@ struct ArchiveSettings {
     persist_snapshots: bool,
 }
 
+struct ValidatorSettings {
+    addr: String,
+    /// The key this validator signs roots with.
+    key: ValidatorKey,
+}
+
 struct CourierSettings {
     addr: String,
     data_dir: PathBuf,
@@ -126,15 +133,23 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     // Precedence: CLI flag > config file > built-in default.
     let file = Config::load(opts.config.as_deref())?;
 
-    let validator_secret = match opts.validator_secret.or(file.validator_secret) {
-        Some(hex) => SecretKey::from_str(&hex).context("parsing validator_secret as a hex key")?,
+    let validator_secret = opts.validator_secret.or(file.validator.secret);
+    if validator_secret.is_some() && !file.validator.enable.unwrap_or(false) {
+        anyhow::bail!(
+            "a validator secret is set but the validator is not enabled — set `enable = true` \
+             in the [validator] section, or remove the secret"
+        );
+    }
+    let validator_secret = match validator_secret {
+        Some(hex) => {
+            SecretKey::from_str(&hex).context("parsing [validator] secret as a hex key")?
+        }
         None => SecretKey::from_slice(&[0x11; 32]).expect("fixed demo key is valid"),
     };
-    let validator_key = ValidatorKey::new(validator_secret);
 
     // The publisher's protocol identity: what it signs bundles with, and what
     // ingest attributes accepted sigils to. Separate from both the DA funding
-    // key (`secret`) and the root-signing `validator_secret`.
+    // key (`secret`) and the root-signing `[validator] secret`.
     let publisher_secret = match file.publisher.secret.clone() {
         Some(hex) => {
             SecretKey::from_str(&hex).context("parsing [publisher] secret as a hex key")?
@@ -204,11 +219,27 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                 data_dir: file.archive.data_dir,
                 persist_snapshots: file.archive.persist_snapshots.unwrap_or(true),
             }),
-        validator_key,
+        validator: file
+            .validator
+            .enable
+            .unwrap_or(false)
+            .then(|| ValidatorSettings {
+                addr: file
+                    .validator
+                    .addr
+                    .unwrap_or_else(|| "127.0.0.1:8120".into()),
+                key: ValidatorKey::new(validator_secret),
+            }),
         courier,
     };
 
     if settings.publisher.is_none() && settings.vrpc.is_none() && settings.archive.is_none() {
+        if settings.validator.is_some() {
+            anyhow::bail!(
+                "[validator] signs only roots a ledger in this node has had — enable [publisher], \
+                 [vrpc], or [archive] with it"
+            );
+        }
         if settings.courier.is_some() {
             return run_courier_only(settings).await;
         }
@@ -217,10 +248,12 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
              [archive] section of the config"
         );
     }
-    println!(
-        "node validator pubkey: {} (clients pin roots to this)",
-        hex::encode(settings.validator_key.public().serialize())
-    );
+    if let Some(validator) = &settings.validator {
+        println!(
+            "node validator pubkey: {} (clients pin roots to this)",
+            hex::encode(validator.key.public().serialize())
+        );
+    }
 
     match settings.da.clone().as_str() {
         "memory" => run_memory(settings).await,
@@ -332,6 +365,8 @@ struct Services<D: NullifierDa> {
     publisher: Option<PubHandle<D>>,
     vrpc: Option<WindowHandle>,
     archive: Option<HistoryHandle>,
+    /// The ledger the validator attests from, when that role is enabled.
+    validator: Option<ValidatorLedger>,
     committer: Committer<D>,
     /// Where each committed block's publications sit on the DA layer.
     index: PublicationIndex,
@@ -345,6 +380,7 @@ impl<D: NullifierDa> Clone for Services<D> {
             publisher: self.publisher.clone(),
             vrpc: self.vrpc.clone(),
             archive: self.archive.clone(),
+            validator: self.validator.clone(),
             committer: self.committer.clone(),
             index: self.index.clone(),
             label: self.label.clone(),
@@ -361,7 +397,7 @@ impl<D: NullifierDa> Clone for Services<D> {
 // Later (maintainer): one node-level shared data dir for all services, so an
 // enabled-later role can reuse existing state and resync only what it lacks.
 fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<Services<D>> {
-    let key = settings.validator_key.clone();
+    let attests = settings.validator.is_some();
     let (p_cfg, v_cfg, a_cfg) = (
         settings.publisher.as_ref(),
         settings.vrpc.as_ref(),
@@ -371,6 +407,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         p_cfg.map(|_| "publisher"),
         v_cfg.map(|_| "vrpc"),
         a_cfg.map(|_| "archive"),
+        attests.then_some("validator"),
     ]
     .into_iter()
     .flatten()
@@ -382,9 +419,9 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     if p_cfg.is_none() && v_cfg.is_none() {
         let a = a_cfg.expect("at least one service is enabled");
         let archive = match &a.data_dir {
-            Some(dir) => Archive::open(settings.window, key, dir.clone(), a.persist_snapshots)
+            Some(dir) => Archive::open(settings.window, dir.clone(), a.persist_snapshots)
                 .context("opening archive state")?,
-            None => Archive::new(settings.window, key),
+            None => Archive::new(settings.window),
         };
         let archive = Arc::new(Mutex::new(archive));
         println!("services [{label}] use one standalone archive ledger");
@@ -392,6 +429,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             publisher: None,
             vrpc: None,
             archive: Some(HistoryHandle::Own(archive.clone())),
+            validator: attests.then(|| ValidatorLedger::Archive(archive.clone())),
             committer: Committer::Archive(archive),
             index: open_index(a.data_dir.as_deref())?,
             label,
@@ -442,7 +480,6 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         });
         let service = Arc::new(Mutex::new(FullVrpc::with_ledger(
             vrpc_config,
-            key,
             ledger.clone(),
         )));
         let publisher = p_cfg.map(|p| {
@@ -461,6 +498,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             publisher: publisher.map(PubHandle::Full),
             vrpc: v_cfg.map(|_| WindowHandle::Full(service.clone())),
             archive: Some(HistoryHandle::Shared(service)),
+            validator: attests.then(|| ValidatorLedger::Full(ledger)),
             committer,
             index,
             label,
@@ -471,11 +509,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             Some(dir) => open_ledger(ledger_config, dir.clone())?,
             None => Ledger::new(ledger_config),
         });
-        let service = Arc::new(Mutex::new(Vrpc::with_ledger(
-            vrpc_config,
-            key,
-            ledger.clone(),
-        )));
+        let service = Arc::new(Mutex::new(Vrpc::with_ledger(vrpc_config, ledger.clone())));
         let publisher = p_cfg.map(|p| {
             Arc::new(Mutex::new(Publisher::with_ledger(
                 da,
@@ -492,6 +526,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             publisher: publisher.map(PubHandle::Pruned),
             vrpc: v_cfg.map(|_| WindowHandle::Pruned(service)),
             archive: None,
+            validator: attests.then(|| ValidatorLedger::Pruned(ledger)),
             committer,
             index,
             label,
@@ -614,6 +649,11 @@ where
                 set.spawn(async move { archive_server::serve(v, index, &addr).await });
             }
         }
+    }
+    if let (Some(ledger), Some(cfg)) = (&services.validator, &s.validator) {
+        let (key, ledger, addr) = (cfg.key.clone(), ledger.clone(), cfg.addr.clone());
+        println!("validator listening on http://{addr}");
+        set.spawn(async move { validator_server::serve(key, ledger, &addr).await });
     }
     if let Some(cfg) = &s.courier {
         spawn_courier(set, cfg)?;

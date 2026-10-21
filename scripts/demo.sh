@@ -13,7 +13,7 @@
 # rather than a scripted delay. They also take strict turns, one step at a
 # time, so exactly one pane is ever working. Everything is local: no Bitcoin
 # backend, no funded key. The scratch directory is removed on exit; ports 8080,
-# 8090 and 8100 have to be free.
+# 8090, 8100 and 8120 have to be free.
 #
 # This is the script recorded in docs/demo.gif (see docs/demo.tape).
 set -euo pipefail
@@ -211,7 +211,6 @@ write_config() {
 da = "memory"
 window = 8
 marker = "5c05"
-validator = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 
 [publisher]
 enable = true
@@ -227,6 +226,11 @@ retention = 16
 [archive]
 enable = true
 addr = "127.0.0.1:8100"
+
+[validator]
+enable = true
+addr = "127.0.0.1:8120"
+pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 EOF
 }
 

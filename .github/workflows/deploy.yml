@@ -1,7 +1,8 @@
 # Build the glass binary and the web app and roll both out to the demo VPS as
 # systemd services behind Caddy, which serves HTTPS on the bare IP with a
 # Let's Encrypt IP-address certificate: the app at the root and the node's
-# services under /publisher, /vrpc, /archive and /courier on the same origin.
+# services under /publisher, /vrpc, /archive, /validator and /courier on the
+# same origin.
 # The node goes first, so the browser wallet the app ships, built from the
 # same commit, always meets a node that speaks its format.
 #
@@ -62,6 +63,7 @@ jobs:
                  -e 's#http://127.0.0.1:8090#https://${{ vars.DEPLOY_HOST }}/vrpc#' \
                  -e 's#http://127.0.0.1:8100#https://${{ vars.DEPLOY_HOST }}/archive#' \
                  -e 's#http://127.0.0.1:8110#https://${{ vars.DEPLOY_HOST }}/courier#' \
+                 -e 's#http://127.0.0.1:8120#https://${{ vars.DEPLOY_HOST }}/validator#' \
                  -e 's#"chain": "local"#"chain": "test"#' client/network.json
           cat client/network.json
           tar czf ../app.tar.gz client server.js package.json package-lock.json node_modules
@@ -103,7 +105,7 @@ jobs:
             systemctl enable --now glasscoins-node
             healthy() {
               for _ in $(seq 30); do
-                curl -fs http://127.0.0.1:8090/health && return
+                curl -fs http://127.0.0.1:8090/health && curl -fs http://127.0.0.1:8120/health && return
                 systemctl is-failed --quiet glasscoins-node && break
                 sleep 1
               done
@@ -173,4 +175,5 @@ jobs:
         run: |
           curl -fsS --retry 20 --retry-delay 3 --retry-all-errors -o /dev/null https://${{ vars.DEPLOY_HOST }}/network.json
           curl -fsS https://${{ vars.DEPLOY_HOST }}/vrpc/health
+          curl -fsS https://${{ vars.DEPLOY_HOST }}/validator/health
           curl -fsS https://${{ vars.DEPLOY_HOST }}/courier/health

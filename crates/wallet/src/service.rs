@@ -35,6 +35,7 @@ use crate::request::{Chain, PaymentRequest, RequestError};
 use crate::rpc;
 use crate::storage::{Storage, StorageError};
 use crate::transport::SharedTransport;
+use crate::validator::{AttestError, ValidatorClient};
 use crate::vrpc::VrpcClient;
 use crate::{CoinCode, CoinProof, Direction, Transfer, Wallet, WalletError};
 use glass_core::account::BalanceError;
@@ -44,10 +45,12 @@ use glass_core::ledger::{StateRoot, mmr::MmrConsistencyProof};
 use glass_core::resource::{id::Address, value::Value};
 use glass_core::vrpc::InclusionResponse;
 
-/// The services a wallet talks to. `vrpc` and `validator` go together:
-/// proofs are pinned to the validator, and without both, `finalise`
-/// publishes unchecked, `ratchet` and `sync` refuse, and `receive` and
-/// `coin_proof` work only when no root has to be fetched.
+/// The services a wallet talks to. `vrpc`, `validator` and `validator_url`
+/// go together: a proof is fetched from the vRPC, or the archive behind it,
+/// and the root it verifies under is attested at `validator_url` by the
+/// pinned `validator`. Without all three, `finalise` publishes unchecked,
+/// `ratchet` and `sync` refuse, and `receive` and `coin_proof` work only
+/// when no root has to be fetched.
 #[derive(Debug, Clone)]
 pub struct Network {
     /// Publisher REST endpoint.
@@ -65,6 +68,9 @@ pub struct Network {
     pub chain: Chain,
     /// The validator whose signed roots proofs are pinned to.
     pub validator: Option<XOnlyPublicKey>,
+    /// Validator REST endpoint: the only service that has to hold that
+    /// validator's key.
+    pub validator_url: Option<String>,
     /// The consensus uniqueness window `B`.
     pub window_blocks: u32,
     /// The block explorer of the DA chain, e.g. [`MUTINYNET_EXPLORER`], for
@@ -343,9 +349,20 @@ pub enum Error {
     },
     /// The operation needs services the [`Network`] does not configure.
     MissingConfig(&'static str),
-    /// The vRPC's root is not signed by the pinned validator.
+    /// The validator's answer is not the pinned key's signature over the
+    /// root asked about.
     UntrustedRoot,
-    /// A proof failed verification against the pinned validator.
+    /// `validator_url` does not serve the validator API.
+    NotAValidator,
+    /// `validator_url` is a validator, but not the pinned one.
+    WrongValidator {
+        served: String,
+    },
+    /// The validator has not had the root a proof verifies under: it is
+    /// behind the node that served the proof, or that node's root is not
+    /// the ledger's. Nothing was relied on; the operation can be retried.
+    Unattested,
+    /// A proof failed verification.
     InvalidProof(&'static str),
     /// The vRPC has pruned what the operation needs and no archive is
     /// configured, or the archive could not serve it either.
@@ -385,9 +402,13 @@ impl std::fmt::Display for Error {
                 "index {index} has not been issued (issued: 0..{issued}); use `address --new`"
             ),
             Error::MissingConfig(what) => write!(f, "{what}"),
-            Error::UntrustedRoot => {
-                write!(f, "vRPC returned a root not signed by the pinned validator")
+            Error::UntrustedRoot => AttestError::Untrusted.fmt(f),
+            Error::Unattested => AttestError::Unknown.fmt(f),
+            Error::NotAValidator => AttestError::NotAValidator.fmt(f),
+            Error::WrongValidator { served } => AttestError::WrongValidator {
+                served: served.clone(),
             }
+            .fmt(f),
             Error::InvalidProof(what) => f.write_str(what),
             Error::Pruned(what) => f.write_str(what),
             Error::PublisherBehind => write!(
@@ -436,6 +457,17 @@ impl From<rpc::ClientError> for Error {
         Error::Rpc(e)
     }
 }
+impl From<AttestError> for Error {
+    fn from(e: AttestError) -> Self {
+        match e {
+            AttestError::Client(e) => Error::Rpc(e),
+            AttestError::Unknown => Error::Unattested,
+            AttestError::Untrusted => Error::UntrustedRoot,
+            AttestError::NotAValidator => Error::NotAValidator,
+            AttestError::WrongValidator { served } => Error::WrongValidator { served },
+        }
+    }
+}
 impl From<publisher::ClientError> for Error {
     fn from(e: publisher::ClientError) -> Self {
         Error::Publisher(e)
@@ -462,11 +494,12 @@ impl From<BalanceError> for Error {
     }
 }
 
-/// The proof services, pinned to a validator.
+/// The proof services, and the validator that attests the roots their
+/// proofs verify under.
 struct Proofs {
     vrpc: VrpcClient,
     archive: Option<ArchiveClient>,
-    validator: XOnlyPublicKey,
+    validator: ValidatorClient,
 }
 
 /// A wallet and the network it operates on.
@@ -489,9 +522,10 @@ const MAX_DELIVERY_WAIT: u32 = 64;
 impl WalletService {
     /// Create a new wallet in `storage`, which must be empty.
     ///
-    /// The ID binds the best root the device can get: a verified vRPC root,
-    /// else the ledger's genesis root. A vRPC that is unreachable or not
-    /// signed by the pinned validator is not an error — binding a later
+    /// The ID binds the best root the device can get: a vRPC root the
+    /// validator attests, else the ledger's genesis root. A vRPC that is
+    /// unreachable or whose root the pinned validator does not attest is
+    /// not an error — binding a later
     /// root only shortens the lifetime-uniqueness range a first spend has
     /// to prove.
     pub async fn create(
@@ -502,20 +536,22 @@ impl WalletService {
         if storage.load().await?.is_some() {
             return Err(Error::WalletExists(storage.describe()));
         }
-        let bound = match (&network.vrpc, &network.validator) {
-            (Some(vrpc), Some(validator)) => {
-                let client = VrpcClient::with_transport(vrpc, transport.clone());
-                // The probe's signed root becomes the account's bound
+        let bound = match Self::proofs_for(&network, &transport) {
+            Ok(Some(proofs)) => {
+                // The probe's attested root becomes the account's bound
                 // accumulator and genesis anchor, where every later lifetime
                 // range starts.
-                match client.non_inclusion(&Nullifier::RESERVED).await {
-                    Ok(probe) if probe.verify(validator, &Nullifier::RESERVED) => {
-                        Ok(probe.signed_root.root)
-                    }
-                    Ok(_) => Err(Some(
-                        "vRPC root did not verify against the pinned validator; ignoring it"
-                            .to_string(),
-                    )),
+                match proofs.vrpc.non_inclusion(&Nullifier::RESERVED).await {
+                    Ok(probe) => match proofs.validator.attest(&probe.root).await {
+                        Ok(attested) => Ok(attested.root()),
+                        Err(AttestError::Client(e)) => Err(Some(format!(
+                            "could not reach the validator ({e}); creating the account offline"
+                        ))),
+                        Err(_) => Err(Some(
+                            "the pinned validator did not attest the vRPC's root; ignoring it"
+                                .to_string(),
+                        )),
+                    },
                     Err(e) => Err(Some(format!(
                         "could not reach the vRPC ({e}); creating the account offline"
                     ))),
@@ -779,7 +815,8 @@ impl WalletService {
     }
 
     /// [`Self::ratchet`], asked up to `attempts` times with `wait` between
-    /// asks while the sigil is not on the ledger; with the count of asks.
+    /// asks while the sigil is not on the ledger, or is on the proof
+    /// service's but not yet on the validator's; with the count of asks.
     async fn ratchet_when_landed<W, F>(
         &mut self,
         attempts: u32,
@@ -794,8 +831,10 @@ impl WalletService {
             polls += 1;
             match self.ratchet().await {
                 Ok(ratcheted) => return Ok((ratcheted, polls)),
-                Err(Error::NotOnLedger) if polls < attempts => wait().await,
-                Err(Error::NotOnLedger) => return Err(Error::StillPending(polls)),
+                Err(Error::NotOnLedger | Error::Unattested) if polls < attempts => wait().await,
+                Err(Error::NotOnLedger | Error::Unattested) => {
+                    return Err(Error::StillPending(polls));
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -878,7 +917,7 @@ impl WalletService {
 
     /// Prove the next nullifier unspent over the whole lifetime of the
     /// wallet's current key — from the account's anchor to the tip — and
-    /// move the wallet onto the signed root the range reaches. The range's
+    /// move the wallet onto the attested root the range reaches. The range's
     /// last tile is the current window's own non-inclusion, so this is also
     /// the window check. Tiles come from the vRPC within its retention,
     /// else from the archive.
@@ -901,13 +940,11 @@ impl WalletService {
                 (range, Source::Archive)
             }
         };
-        self.wallet.verify_lifetime_uniqueness(
-            &range,
-            &proofs.validator,
-            self.network.window_blocks,
-        )?;
-        // The range ends at the root the server signed; the sigil anchors there.
-        let advance = self.advance_anchor(proofs, range.signed_root.root).await?;
+        let attested = proofs.validator.attest(&range.root).await?;
+        self.wallet
+            .verify_lifetime_uniqueness(&range, &attested, self.network.window_blocks)?;
+        // The range ends at the root the validator attested; the sigil anchors there.
+        let advance = self.advance_anchor(proofs, attested.root()).await?;
         Ok(Checks {
             anchor: advance,
             tip_height: range.tip_height,
@@ -918,13 +955,13 @@ impl WalletService {
 
     /// Prove the pending sigil can never land and drop it
     /// ([`Wallet::abandon_dead_finalisation`]): a lifetime range for its
-    /// nullifier from the sigil's own anchor to the validator's current root
+    /// nullifier from the sigil's own anchor to a root the validator attests
     /// shows both that it has not landed and how far the anchor has fallen
     /// behind.
     async fn abandon_dead_finalisation(&mut self) -> Result<(), Error> {
         let proofs = self.proofs()?.ok_or(Error::MissingConfig(
-            "the pending finalisation's anchor has gone stale; vrpc and validator are required \
-             to prove it can no longer land before re-signing",
+            "the pending finalisation's anchor has gone stale; vrpc, validator and \
+             validator_url are required to prove it can no longer land before re-signing",
         ))?;
         let sigil = *self.wallet.pending_sigil().ok_or(Error::NothingPending)?;
         let (nullifier, anchor) = (sigil.nullifier(), StateRoot(sigil.anchor));
@@ -942,23 +979,22 @@ impl WalletService {
                     ))?
             }
         };
-        self.wallet.abandon_dead_finalisation(
-            &proofs.validator,
-            &range,
-            self.network.window_blocks,
-        )?;
+        let attested = proofs.validator.attest(&range.root).await?;
+        self.wallet
+            .abandon_dead_finalisation(&attested, &range, self.network.window_blocks)?;
         Ok(())
     }
 
     /// Ratchet on the pending finalisation's publication: a verified
     /// inclusion proof for its nullifier, from the vRPC's window or the
-    /// archive's full history, and a consistency proof from the wallet's
+    /// archive's full history, the validator's attestation of the root it
+    /// verifies under, and a consistency proof from the wallet's
     /// ledger state to the publication root. The account anchors there and
     /// the coins it sent take that root as their time, so the wallet is
     /// persisted; the payments are confirmed.
     pub async fn ratchet(&mut self) -> Result<Ratcheted, Error> {
         let proofs = self.proofs()?.ok_or(Error::MissingConfig(
-            "vrpc and validator are required to ratchet",
+            "vrpc, validator and validator_url are required to ratchet",
         ))?;
         self.ratchet_with(&proofs).await
     }
@@ -972,10 +1008,10 @@ impl WalletService {
         // The wallet holds the root its sigil was signed against, which is
         // before the sigil's block, so the advance onto the block's root is a
         // real gap and its consistency proof is fetched.
-        let published_at = publication.signed_root.root;
+        let attested = proofs.validator.attest(&publication.root).await?;
+        let published_at = attested.root();
         let consistency = self.consistency_to(proofs, published_at).await?;
-        self.wallet
-            .ratchet(&publication, &proofs.validator, &consistency)?;
+        self.wallet.ratchet(&publication, &attested, &consistency)?;
         if let Some(txid) = Self::locate_publication(proofs, &nullifier).await {
             self.wallet.link_publication(&nullifier, &txid);
         }
@@ -1007,12 +1043,12 @@ impl WalletService {
     /// resent here — that is [`Self::finalise`].
     pub async fn sync(&mut self) -> Result<SyncReport, Error> {
         let proofs = self.proofs()?.ok_or(Error::MissingConfig(
-            "vrpc and validator are required to sync",
+            "vrpc, validator and validator_url are required to sync",
         ))?;
         let ratcheted = if self.wallet.ratchet_pending() {
             match self.ratchet_with(&proofs).await {
                 Ok(ratcheted) => Some(ratcheted),
-                Err(Error::NotOnLedger) => None,
+                Err(Error::NotOnLedger | Error::Unattested) => None,
                 Err(e) => return Err(e),
             }
         } else {
@@ -1028,10 +1064,8 @@ impl WalletService {
             AnchorAdvance::Unchanged
         } else {
             let probe = proofs.vrpc.non_inclusion(&Nullifier::RESERVED).await?;
-            if !probe.verify(&proofs.validator, &Nullifier::RESERVED) {
-                return Err(Error::UntrustedRoot);
-            }
-            let anchor = self.advance_anchor(&proofs, probe.signed_root.root).await?;
+            let tip = proofs.validator.attest(&probe.root).await?;
+            let anchor = self.advance_anchor(&proofs, tip.root()).await?;
             self.persist().await?;
             anchor
         };
@@ -1147,7 +1181,7 @@ impl WalletService {
                         self.seen.insert(entry.id);
                         exchange.rejected += 1;
                     }
-                    Err(Error::Pruned(_)) => exchange.deferred += 1,
+                    Err(Error::Pruned(_) | Error::Unattested) => exchange.deferred += 1,
                     Err(e) => return Err(e),
                 }
             }
@@ -1220,7 +1254,7 @@ impl WalletService {
         nullifier: &Nullifier,
     ) -> Result<Option<(InclusionResponse, Publication)>, Error> {
         if let Some(proof) = proofs.vrpc.inclusion(nullifier).await? {
-            if !proof.verify(&proofs.validator, nullifier) {
+            if !proof.verify(nullifier) {
                 return Err(Error::InvalidProof(
                     "vRPC returned an invalid inclusion proof",
                 ));
@@ -1238,7 +1272,7 @@ impl WalletService {
         let Some(proof) = archive.inclusion(nullifier).await? else {
             return Ok(None);
         };
-        if !proof.verify(&proofs.validator, nullifier) {
+        if !proof.verify(nullifier) {
             return Err(Error::InvalidProof(
                 "archive returned an invalid inclusion proof",
             ));
@@ -1307,7 +1341,7 @@ impl WalletService {
 
     /// Credit a coin someone sent to this account. Only a coin proof
     /// credits: it verifies offline, its anchor — the sender's — is checked
-    /// to be a root the validator signed or one its current root extends
+    /// to be a root the validator attested or one such a root extends
     /// (this wallet moving up to that root), the coin's time is placed in
     /// this wallet's history, and the coin is credited. The coin's payee is
     /// the sender's statement, checked against this wallet's addresses; one
@@ -1327,9 +1361,11 @@ impl WalletService {
     }
 
     async fn receive_proof(&mut self, proof: CoinProof) -> Result<Received, Error> {
-        let validator = self.network.validator.ok_or(Error::MissingConfig(
-            "validator is required: a coin is credited only against a proof",
-        ))?;
+        if self.network.validator.is_none() {
+            return Err(Error::MissingConfig(
+                "validator is required: a coin is credited only against a proof",
+            ));
+        }
         if self.wallet.ratchet_pending() {
             return Err(WalletError::PublicationPending.into());
         }
@@ -1338,7 +1374,7 @@ impl WalletService {
                 "the sender's coin proof failed verification — not crediting",
             ));
         }
-        let anchor = self.attest_anchor(&validator, &proof).await?;
+        let anchor = self.attest_anchor(&proof).await?;
         let tie = self.place_coin_time(&proof).await?;
         let amount = proof.coin.amount;
         self.wallet.receive_proof(&proof, &tie)?;
@@ -1363,26 +1399,21 @@ impl WalletService {
     /// Check the coin's anchor is a root the validator stands behind, and
     /// bring the wallet's ledger state up to a root that contains it.
     /// Nothing to do when the anchor is the very root this wallet already
-    /// trusts; otherwise the vRPC's current signed root must be the anchor
-    /// or provably extend it, and the wallet advances onto that same root.
-    async fn attest_anchor(
-        &mut self,
-        validator: &XOnlyPublicKey,
-        proof: &CoinProof,
-    ) -> Result<AnchorAdvance, Error> {
+    /// trusts; otherwise the vRPC's current root, attested by the validator,
+    /// must be the anchor or provably extend it, and the wallet advances
+    /// onto that same root.
+    async fn attest_anchor(&mut self, proof: &CoinProof) -> Result<AnchorAdvance, Error> {
         let anchor = proof.account.anchor;
         if self.wallet.ledger_state() == anchor {
             return Ok(AnchorAdvance::Unchanged);
         }
         let proofs = self.proofs()?.ok_or(Error::MissingConfig(
-            "vrpc is required: the coin's anchor is not the root this wallet trusts, so it has \
-             to be checked against a validator-signed root that extends it",
+            "vrpc and validator_url are required: the coin's anchor is not the root this wallet \
+             trusts, so it has to be checked against a validator-signed root that extends it",
         ))?;
         let probe = proofs.vrpc.non_inclusion(&Nullifier::RESERVED).await?;
-        if !probe.verify(validator, &Nullifier::RESERVED) {
-            return Err(Error::UntrustedRoot);
-        }
-        let tip_root = probe.signed_root.root;
+        let tip = proofs.validator.attest(&probe.root).await?;
+        let tip_root = tip.root();
         let consistency = if tip_root == anchor {
             MmrConsistencyProof::identity()
         } else {
@@ -1390,13 +1421,10 @@ impl WalletService {
                 .await?
                 .0
         };
-        if !proof
-            .account
-            .anchor_is_attested(validator, &probe.signed_root, &consistency)
-        {
+        if !proof.account.anchor_is_attested(&tip, &consistency) {
             return Err(Error::InvalidProof(
-                "the sender's anchor is neither the validator's current root nor one it extends \
-                 — not crediting",
+                "the sender's anchor is neither a root the validator attested nor one it \
+                 extends — not crediting",
             ));
         }
         self.advance_anchor(&proofs, tip_root).await
@@ -1415,8 +1443,9 @@ impl WalletService {
             return Ok(MmrConsistencyProof::identity());
         }
         let proofs = self.proofs()?.ok_or(Error::MissingConfig(
-            "vrpc is required: the coin's time is not the root this wallet trusts, so it has to \
-             be placed in this wallet's history by a consistency proof",
+            "vrpc, validator and validator_url are required: the coin's time is not the root \
+             this wallet trusts, so it has to be placed in this wallet's history by a \
+             consistency proof",
         ))?;
         Ok(Self::fetch_consistency(&proofs, &proof.time(), &held)
             .await?
@@ -1440,22 +1469,30 @@ impl WalletService {
         )
     }
 
-    /// The proof services, if a vRPC and validator are both configured.
-    /// Only one of the two is a configuration error.
+    /// The proof services, if a vRPC and a validator (its key and its
+    /// endpoint) are all configured. Only some of the three is a
+    /// configuration error.
     fn proofs(&self) -> Result<Option<Proofs>, Error> {
-        match (&self.network.vrpc, self.network.validator) {
-            (Some(vrpc), Some(validator)) => Ok(Some(Proofs {
-                vrpc: VrpcClient::with_transport(vrpc, self.transport.clone()),
-                archive: self
-                    .network
+        Self::proofs_for(&self.network, &self.transport)
+    }
+
+    fn proofs_for(network: &Network, transport: &SharedTransport) -> Result<Option<Proofs>, Error> {
+        match (&network.vrpc, network.validator, &network.validator_url) {
+            (Some(vrpc), Some(validator), Some(validator_url)) => Ok(Some(Proofs {
+                vrpc: VrpcClient::with_transport(vrpc, transport.clone()),
+                archive: network
                     .archive
                     .as_ref()
-                    .map(|url| ArchiveClient::with_transport(url, self.transport.clone())),
-                validator,
+                    .map(|url| ArchiveClient::with_transport(url, transport.clone())),
+                validator: ValidatorClient::with_transport(
+                    validator_url,
+                    validator,
+                    transport.clone(),
+                ),
             })),
-            (None, None) => Ok(None),
+            (None, None, None) => Ok(None),
             _ => Err(Error::MissingConfig(
-                "vrpc and validator must be configured together",
+                "vrpc, validator and validator_url must be configured together",
             )),
         }
     }

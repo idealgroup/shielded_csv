@@ -1,10 +1,10 @@
-//! The vRPC (verifiable RPC): a read-only service that serves clients real,
-//! self-verifying non-inclusion proofs, plus a validator-signed
-//! [`StateRoot`] they can trust out-of-band.
+//! The vRPC (verifiable RPC): a read-only service that serves clients real
+//! non-inclusion and inclusion proofs, each naming the [`StateRoot`] it
+//! verifies under.
 //!
 //! A wallet building a transaction must show its nullifier has not already
 //! been spent — a non-inclusion proof against the ledger's sliding SMT
-//! window, anchored at the tip leaf of the signed history MMR. The vRPC runs
+//! window, anchored at the tip leaf of the history MMR. The vRPC runs
 //! a pruned [`Ledger<Pruned>`]: it scans the DA layer (like the publisher)
 //! but keeps no sigil records, so it is cheap to run and can be replicated.
 //!
@@ -22,16 +22,15 @@
 //!
 //! # Trust
 //!
-//! Proofs and roots come from an *untrusted* RPC, so both are self-verifying:
-//! the [`SignedRoot`] carries the validator's Schnorr signature, and the
-//! non-inclusion proof verifies against that root. A client
-//! (`glass_wallet::vrpc::VrpcClient`) checks the signature against the validator's
-//! *known* public key — see [`NonInclusionResponse::verify`].
+//! A vRPC is *untrusted* and holds no key, so anyone can run one. A response
+//! is hash-only: it proves its statement under the root it names and says
+//! nothing about whether that root is the ledger's. A client
+//! (`glass_wallet::vrpc::VrpcClient`) has that exact root attested
+//! separately, by the validator it pins — see [`crate::validator`].
 
 use std::io;
 use std::path::PathBuf;
 
-use secp256k1::XOnlyPublicKey;
 use serde::{Deserialize, Serialize};
 
 use crate::archive::ArchiveApi;
@@ -42,8 +41,7 @@ use crate::ledger::mmr::MmrConsistencyProof;
 use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::{
     Archival, BlockCommitment, BlockOutcome, Cursor, HistoricalNonInclusion, Ledger, LedgerConfig,
-    Pruned, RangeNonInclusion, SharedLedger, SigilStore, SignedRoot, StateRoot, ValidatorKey,
-    share,
+    Pruned, RangeNonInclusion, SharedLedger, SigilStore, StateRoot, share,
 };
 use crate::resource::id::PublicKey;
 
@@ -64,7 +62,6 @@ pub struct VrpcConfig {
 pub struct VrpcService<S: SigilStore> {
     config: VrpcConfig,
     ledger: SharedLedger<S>,
-    validator: ValidatorKey,
 }
 
 /// The pruned vRPC: window/historical/range queries only (cheap to run,
@@ -78,21 +75,16 @@ pub type FullVrpc = VrpcService<Archival>;
 
 impl<S: SigilStore> VrpcService<S> {
     /// An in-memory vRPC (loses its window on exit).
-    pub fn new(config: VrpcConfig, validator: ValidatorKey) -> Self {
-        Self::with_ledger(
-            config,
-            validator,
-            share(Ledger::new(Self::ledger_config(config))),
-        )
+    pub fn new(config: VrpcConfig) -> Self {
+        Self::with_ledger(config, share(Ledger::new(Self::ledger_config(config))))
     }
 
     /// A vRPC whose window + scan cursor persist to (and reload from) `dir`, so
     /// it resumes after a restart. The SMT itself is rebuilt from the retained
-    /// window on open (a pruned node keeps no MMR).
-    pub fn open(config: VrpcConfig, validator: ValidatorKey, dir: PathBuf) -> io::Result<Self> {
+    /// window on open.
+    pub fn open(config: VrpcConfig, dir: PathBuf) -> io::Result<Self> {
         Ok(Self::with_ledger(
             config,
-            validator,
             share(Ledger::open(Self::ledger_config(config), dir)?),
         ))
     }
@@ -100,16 +92,13 @@ impl<S: SigilStore> VrpcService<S> {
     /// A vRPC serving from an externally owned (shared) ledger — how the node
     /// runs one ledger under several services. The caller is responsible for
     /// having configured the ledger's window/retention consistently.
-    pub fn with_ledger(
-        config: VrpcConfig,
-        validator: ValidatorKey,
-        ledger: SharedLedger<S>,
-    ) -> Self {
-        Self {
-            config,
-            ledger,
-            validator,
-        }
+    pub fn with_ledger(config: VrpcConfig, ledger: SharedLedger<S>) -> Self {
+        Self { config, ledger }
+    }
+
+    /// The ledger this vRPC serves from.
+    pub fn ledger(&self) -> &SharedLedger<S> {
+        &self.ledger
     }
 
     /// The ledger config a standalone vRPC runs.
@@ -161,23 +150,14 @@ impl<S: SigilStore> VrpcService<S> {
         self.ledger.lock().unwrap().last_height()
     }
 
-    /// The validator's public key — the identity clients pin roots against.
-    pub fn validator_pubkey(&self) -> XOnlyPublicKey {
-        self.validator.public()
-    }
-
-    /// The current state root, signed by the validator.
-    pub fn signed_root(&self) -> SignedRoot {
-        self.validator.sign(self.ledger.lock().unwrap().root())
-    }
-
-    /// A complete, self-verifying non-inclusion response for `nullifier`.
+    /// A complete non-inclusion response for `nullifier`, under the current
+    /// root.
     pub fn non_inclusion(&self, nullifier: Nullifier) -> NonInclusionResponse {
         let ledger = self.ledger.lock().unwrap();
         NonInclusionResponse {
             nullifier,
             proof: ledger.tip_non_inclusion(&nullifier),
-            signed_root: self.validator.sign(ledger.root()),
+            root: ledger.root(),
             tip_height: ledger.last_height(),
         }
     }
@@ -198,7 +178,7 @@ impl<S: SigilStore> VrpcService<S> {
         })
     }
 
-    /// A complete, self-verifying *range* non-inclusion response: `nullifier`
+    /// A complete *range* non-inclusion response: `nullifier`
     /// was absent from the consensus window across every nullifier-bearing
     /// block from the account anchor root `anchor` to the tip — the
     /// lifetime-uniqueness proof, tiled from window snapshots. `None` if
@@ -218,7 +198,7 @@ impl<S: SigilStore> VrpcService<S> {
     /// root this ledger has had, under which every tile verifies and whose
     /// newest leaf the range reaches — what a prover fetches after its sigil
     /// landed, to range up to a root within `B` of the landing block. The
-    /// signed root is `end`.
+    /// response's root is `end`.
     pub fn range_non_inclusion_as_of(
         &self,
         nullifier: Nullifier,
@@ -229,19 +209,19 @@ impl<S: SigilStore> VrpcService<S> {
         Some(RangeNonInclusionResponse {
             nullifier,
             range: ledger.range_non_inclusion(&nullifier, anchor, end)?,
-            signed_root: self.validator.sign(*end),
+            root: *end,
             tip_height: ledger.last_height(),
         })
     }
 
-    /// A complete, self-verifying *inclusion* response for `nullifier`, or
+    /// A complete *inclusion* response for `nullifier`, or
     /// `None` if no retained block accepted it (never spent, or beyond `B'` —
     /// the caller falls back to an archive). What a payment recipient checks
     /// (the sender's transition landed), and what an account finalises with.
     pub fn inclusion(&self, nullifier: Nullifier) -> Option<InclusionResponse> {
         let ledger = self.ledger.lock().unwrap();
         let (record, block_proof, block) = ledger.recent_nullifier_inclusion(&nullifier)?;
-        let signed_root = self.validator.sign(ledger.root_after(block.ordinal)?);
+        let root = ledger.root_after(block.ordinal)?;
         Some(InclusionResponse {
             nullifier,
             commitment: record.commitment,
@@ -249,7 +229,7 @@ impl<S: SigilStore> VrpcService<S> {
             publisher: record.publisher,
             block_proof,
             block,
-            signed_root,
+            root,
             tip_height: ledger.last_height(),
         })
     }
@@ -259,7 +239,7 @@ impl ArchiveApi for FullVrpc {
     fn inclusion(&self, nullifier: Nullifier) -> Option<InclusionResponse> {
         let ledger = self.ledger.lock().unwrap();
         let (record, block_proof, block) = ledger.prove_nullifier_inclusion(&nullifier)?;
-        let signed_root = self.validator.sign(ledger.root_after(block.ordinal)?);
+        let root = ledger.root_after(block.ordinal)?;
         Some(InclusionResponse {
             nullifier,
             commitment: record.commitment,
@@ -267,7 +247,7 @@ impl ArchiveApi for FullVrpc {
             publisher: record.publisher,
             block_proof,
             block,
-            signed_root,
+            root,
             tip_height: ledger.last_height(),
         })
     }
@@ -297,21 +277,13 @@ impl ArchiveApi for FullVrpc {
         FullVrpc::root_consistency_between(self, from, to)
     }
 
-    fn signed_root(&self) -> SignedRoot {
-        FullVrpc::signed_root(self)
-    }
-
     fn tip_height(&self) -> Option<u32> {
         FullVrpc::tip_height(self)
     }
-
-    fn validator_pubkey(&self) -> XOnlyPublicKey {
-        FullVrpc::validator_pubkey(self)
-    }
 }
 
-/// A non-inclusion proof for a nullifier, bundled with the signed root it
-/// verifies against and the window it covers. Serialised with bincode over the
+/// A non-inclusion proof for a nullifier, bundled with the root it verifies
+/// against and the window it covers. Serialised with bincode over the
 /// wire (see [`Self::to_bytes`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NonInclusionResponse {
@@ -319,8 +291,9 @@ pub struct NonInclusionResponse {
     pub nullifier: Nullifier,
     /// The tip-anchored window tile.
     pub proof: HistoricalNonInclusion,
-    /// The validator-signed root the proof verifies against.
-    pub signed_root: SignedRoot,
+    /// The root the proof verifies against: the vRPC's tip when it was
+    /// served.
+    pub root: StateRoot,
     /// The vRPC's last ingested DA height (freshness), or `None`.
     pub tip_height: Option<u32>,
 }
@@ -369,47 +342,36 @@ impl NonInclusionResponse {
         crate::wire::decode_exact(bytes)
     }
 
-    /// Verify this response proves `expected_nullifier` is absent from the
-    /// current window, against a root signed by `expected_validator`. In
-    /// order:
+    /// Verify this response proves `expected_nullifier` absent from the
+    /// window as of [`Self::root`]. Hash-only: that the root is one the
+    /// ledger had is the caller's to establish. In order:
     ///
     /// 1. the response answers the nullifier the caller asked about (an
     ///    untrusted server must not be able to substitute a proof for a
     ///    *different* nullifier that happens to be absent),
-    /// 2. the root is signed by *exactly* `expected_validator` (a valid
-    ///    signature by any other key proves nothing),
-    /// 3. the tile is anchored at the signed root's **tip** leaf (a stale
-    ///    snapshot from before a recent spend must not pass as current) and
-    ///    shows the nullifier absent from its window.
-    pub fn verify(
-        &self,
-        expected_validator: &XOnlyPublicKey,
-        expected_nullifier: &Nullifier,
-    ) -> bool {
-        if &self.nullifier != expected_nullifier {
-            return false;
-        }
-        let Some(state_root) = self.signed_root.checked_root(expected_validator) else {
-            return false;
-        };
-        self.proof.verify_tip(&state_root.digest(), &self.nullifier)
+    /// 2. the tile is anchored at the root's **newest** leaf (a snapshot
+    ///    from before a spend must not pass under a root after it) and shows
+    ///    the nullifier absent from its window.
+    pub fn verify(&self, expected_nullifier: &Nullifier) -> bool {
+        &self.nullifier == expected_nullifier
+            && self.proof.verify_tip(&self.root.digest(), &self.nullifier)
     }
 }
 
-/// A [`RangeNonInclusion`] bundled with the signed current root it verifies
-/// against: `nullifier` was absent from the consensus window across every
-/// nullifier-bearing block from the account's anchor to the tip — provable
+/// A [`RangeNonInclusion`] bundled with the root it verifies against:
+/// `nullifier` was absent from the consensus window across every
+/// nullifier-bearing block from the account's anchor to that root — provable
 /// however long ago the anchor was, because each tile's historical SMT root is
-/// committed in the signed root's history MMR.
+/// committed in the root's history MMR.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RangeNonInclusionResponse {
     /// The nullifier this proves was absent across the range.
     pub nullifier: Nullifier,
     /// The tiled range non-inclusion proof.
     pub range: RangeNonInclusion,
-    /// The validator-signed root the proof verifies against: the tip when
-    /// the range was served, or the `end` root a caller asked for.
-    pub signed_root: SignedRoot,
+    /// The root the proof verifies against: the tip when the range was
+    /// served, or the `end` root a caller asked for.
+    pub root: StateRoot,
     /// The vRPC's last ingested DA height (freshness), or `None`.
     pub tip_height: Option<u32>,
 }
@@ -426,29 +388,24 @@ impl RangeNonInclusionResponse {
     }
 
     /// Verify the range proves `expected_nullifier` absent from the caller's
-    /// own anchor root `anchor` up to a root signed by *exactly*
-    /// `expected_validator`, for the caller's own consensus window
-    /// `window_blocks` (see the soundness precondition on
-    /// [`RangeNonInclusion::verify`]). In order: the response answers the
-    /// nullifier asked about; the root is signed; and the tiles cover the
-    /// range from the anchor's newest leaf to that root's — so a server can
-    /// shrink the range at neither end.
+    /// own anchor root `anchor` up to [`Self::root`], for the caller's own
+    /// consensus window `window_blocks` (see the soundness precondition on
+    /// [`RangeNonInclusion::verify`]). Hash-only: that the root is one the
+    /// ledger had is the caller's to establish. The response must answer the
+    /// nullifier asked about, and the tiles must cover the range from the
+    /// anchor's newest leaf to that root's — so a server can shrink the
+    /// range at neither end.
     pub fn verify(
         &self,
-        expected_validator: &XOnlyPublicKey,
         expected_nullifier: &Nullifier,
         anchor: &StateRoot,
         window_blocks: u32,
     ) -> bool {
-        let Some(state_root) = self.signed_root.checked_root(expected_validator) else {
-            return false;
-        };
-        self.verify_against_root(&state_root, expected_nullifier, anchor, window_blocks)
+        self.verify_against_root(&self.root, expected_nullifier, anchor, window_blocks)
     }
 
-    /// The hash-only half of [`Self::verify`]: the same request bindings and
-    /// tile coverage, against a `root` the caller has pinned by other means
-    /// instead of one this response's own signature attests.
+    /// [`Self::verify`] against a `root` the caller holds rather than the
+    /// one this response names.
     pub fn verify_against_root(
         &self,
         root: &StateRoot,
@@ -483,11 +440,11 @@ pub struct InclusionResponse {
     pub block_proof: BlockTreeProof,
     /// The accepting block, authenticated at its history ordinal.
     pub block: BlockCommitment,
-    /// The validator-signed root the proof verifies against: the root the
-    /// ledger had right after `block`, of which the block is the newest
-    /// leaf ([`Self::verify_against_root`] checks exactly that). An account
+    /// The root the proof verifies against: the root the ledger had right
+    /// after `block`, of which the block is the newest leaf
+    /// ([`Self::verify_against_root`] checks exactly that). An account
     /// anchoring at this root is anchored at the block its sigil landed in.
-    pub signed_root: SignedRoot,
+    pub root: StateRoot,
     /// The server's last ingested DA height (freshness), or `None`.
     pub tip_height: Option<u32>,
 }
@@ -503,9 +460,9 @@ impl InclusionResponse {
         crate::wire::decode_exact(bytes)
     }
 
-    /// Verify this response proves `expected_nullifier` was accepted, against
-    /// a root signed by *exactly* `expected_validator` (same pinning rules as
-    /// [`NonInclusionResponse::verify`], including the request binding).
+    /// Verify this response proves `expected_nullifier` was accepted, under
+    /// [`Self::root`] (hash-only, with the request binding of
+    /// [`NonInclusionResponse::verify`]).
     ///
     /// The block-tree path is checked against the leaf recomputed from all
     /// three components, so a server cannot pair a genuine path with a
@@ -513,21 +470,12 @@ impl InclusionResponse {
     /// leaf is checked as the newest leaf at its claimed ordinal, so it
     /// cannot relocate the block in history or serve the proof under a
     /// later root either.
-    pub fn verify(
-        &self,
-        expected_validator: &XOnlyPublicKey,
-        expected_nullifier: &Nullifier,
-    ) -> bool {
-        let Some(state_root) = self.signed_root.checked_root(expected_validator) else {
-            return false;
-        };
-        self.verify_against_root(&state_root, expected_nullifier)
+    pub fn verify(&self, expected_nullifier: &Nullifier) -> bool {
+        self.verify_against_root(&self.root, expected_nullifier)
     }
 
-    /// The hash-only half of [`Self::verify`]: the same request binding,
-    /// block-tree path and history-leaf check, against a `root` the caller has
-    /// pinned by other means instead of one this response's own signature
-    /// attests.
+    /// [`Self::verify`] against a `root` the caller holds rather than the
+    /// one this response names.
     pub fn verify_against_root(&self, root: &StateRoot, expected_nullifier: &Nullifier) -> bool {
         if &self.nullifier != expected_nullifier {
             return false;
@@ -558,52 +506,42 @@ impl InclusionResponse {
 mod tests {
     use super::*;
     use crate::testing::{bundle, sigil};
-    use secp256k1::SecretKey;
-
-    fn validator_key() -> ValidatorKey {
-        crate::testing::validator_key(7)
-    }
 
     fn vrpc(window_blocks: u32, retention_blocks: u32) -> Vrpc {
-        Vrpc::new(
-            VrpcConfig {
-                window_blocks,
-                retention_blocks,
-            },
-            validator_key(),
-        )
+        Vrpc::new(VrpcConfig {
+            window_blocks,
+            retention_blocks,
+        })
     }
 
     #[test]
     fn serves_verifiable_non_inclusion_over_the_configured_window() {
         let mut vrpc = vrpc(4, 8);
-        let validator = vrpc.validator_pubkey();
-
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
 
         // An unseen nullifier proves non-inclusion, and the response
-        // self-verifies against the validator's key across a wire round-trip.
+        // verifies under its root across a wire round-trip.
         let response = vrpc.non_inclusion(sigil(2).nullifier());
         let wire = NonInclusionResponse::from_bytes(&response.to_bytes()).unwrap();
-        assert!(wire.verify(&validator, &sigil(2).nullifier()));
+        assert!(wire.verify(&sigil(2).nullifier()));
 
         // A nullifier in the window must NOT prove non-inclusion.
         let spent = vrpc.non_inclusion(sigil(1).nullifier());
-        assert!(!spent.verify(&validator, &sigil(1).nullifier()));
+        assert!(!spent.verify(&sigil(1).nullifier()));
 
-        // A response is worthless against a different validator key...
-        let other = ValidatorKey::new(SecretKey::from_slice(&[8u8; 32]).unwrap());
-        assert!(!response.verify(&other.public(), &sigil(2).nullifier()));
-        // ...or when re-purposed as an answer for a different nullifier (an
-        // untrusted server must not substitute a proof for another nullifier).
-        assert!(!response.verify(&validator, &sigil(3).nullifier()));
+        // A response is worthless re-purposed as an answer for a different
+        // nullifier (an untrusted server must not substitute a proof for
+        // another nullifier), or under any other root.
+        assert!(!response.verify(&sigil(3).nullifier()));
+        let mut moved = response.clone();
+        moved.root = StateRoot::genesis();
+        assert!(!moved.verify(&sigil(2).nullifier()));
     }
 
     #[test]
     fn serves_range_non_inclusion_and_binds_its_terms() {
         // B = 2, generous retention. Six nullifier-bearing blocks.
         let mut vrpc = vrpc(2, 100);
-        let validator = vrpc.validator_pubkey();
         for i in 1..=6u128 {
             vrpc.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
@@ -611,47 +549,40 @@ mod tests {
         let empty = StateRoot::genesis();
 
         // A fresh nullifier's range from the start of history to the tip
-        // self-verifies across a wire round-trip, for the caller's own known
+        // verifies across a wire round-trip, for the caller's own known
         // window B = 2.
         let response = vrpc.range_non_inclusion(fresh, &empty).unwrap();
         let wire = RangeNonInclusionResponse::from_bytes(&response.to_bytes()).unwrap();
-        assert!(wire.verify(&validator, &fresh, &empty, 2));
+        assert!(wire.verify(&fresh, &empty, 2));
 
         // It is bound to every term the caller holds: the nullifier, the
         // anchor root (a range served for another anchor fails under this
-        // one), and the validator; the window B is the caller's own, never
-        // read off the wire. The tip is the signed root's own newest leaf,
-        // so a range stopping short fails too.
-        assert!(!wire.verify(&validator, &sigil(98).nullifier(), &empty, 2));
-        assert!(!wire.verify(&validator, &fresh, &StateRoot([5u8; 32]), 2));
-        let other = ValidatorKey::new(SecretKey::from_slice(&[8u8; 32]).unwrap()).public();
-        assert!(!wire.verify(&other, &fresh, &empty, 2));
+        // one), and the root; the window B is the caller's own, never
+        // read off the wire. The tip is the root's own newest leaf, so a
+        // range stopping short fails too.
+        assert!(!wire.verify(&sigil(98).nullifier(), &empty, 2));
+        assert!(!wire.verify(&fresh, &StateRoot([5u8; 32]), 2));
+        let mut moved = wire.clone();
+        moved.root = empty;
+        assert!(!moved.verify(&fresh, &empty, 2));
         let mut short = wire.clone();
         short.range.tiles.pop();
-        assert!(!short.verify(&validator, &fresh, &empty, 2));
+        assert!(!short.verify(&fresh, &empty, 2));
 
         // A nullifier spent within the range does not get a valid range proof.
         let spent = sigil(3).nullifier();
         let spent_range = vrpc.range_non_inclusion(spent, &empty).unwrap();
-        assert!(!spent_range.verify(&validator, &spent, &empty, 2));
+        assert!(!spent_range.verify(&spent, &empty, 2));
     }
 
     #[test]
     fn range_non_inclusion_falls_back_to_the_archive_beyond_retention() {
         use crate::archive::Archive;
 
-        // A vRPC (B = 2, retention B' = 4) and an archive share the validator
-        // and the same blocks, so a client can use either.
-        let validator = validator_key();
-        let vpub = validator.public();
-        let mut vrpc = Vrpc::new(
-            VrpcConfig {
-                window_blocks: 2,
-                retention_blocks: 4,
-            },
-            validator.clone(),
-        );
-        let mut archive = Archive::new(2, validator);
+        // A vRPC (B = 2, retention B' = 4) and an archive ingest the same
+        // blocks, so a client can use either.
+        let mut vrpc = vrpc(2, 4);
+        let mut archive = Archive::new(2);
         for i in 1..=10u128 {
             vrpc.ingest_block(i as u32, [bundle(&[sigil(i)])]);
             archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
@@ -661,43 +592,38 @@ mod tests {
 
         // The anchor is older than the vRPC retains, so the vRPC cannot tile it…
         assert!(vrpc.range_non_inclusion(fresh, &empty).is_none());
-        // …but the archive tiles the whole gap, and it self-verifies.
+        // …but the archive tiles the whole gap, under the same root.
         let response = archive.range_non_inclusion(fresh, &empty).unwrap();
-        assert!(response.verify(&vpub, &fresh, &empty, 2));
+        assert!(response.verify(&fresh, &empty, 2));
+        assert_eq!(response.root, vrpc.non_inclusion(fresh).root);
     }
 
     #[test]
     fn serves_verifiable_inclusion_for_spent_nullifiers() {
         let mut vrpc = vrpc(2, 4);
-        let validator = vrpc.validator_pubkey();
-
         // Unspent: nothing to prove.
         assert!(vrpc.inclusion(sigil(1).nullifier()).is_none());
 
-        // Spent: the response self-verifies across a wire round-trip...
+        // Spent: the response verifies across a wire round-trip.
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
         let response = vrpc.inclusion(sigil(1).nullifier()).unwrap();
         let wire = InclusionResponse::from_bytes(&response.to_bytes()).unwrap();
-        assert!(wire.verify(&validator, &sigil(1).nullifier()));
-
-        // ...but is worthless against a different validator key.
-        let other = ValidatorKey::new(SecretKey::from_slice(&[8u8; 32]).unwrap());
-        assert!(!wire.verify(&other.public(), &sigil(1).nullifier()));
+        assert!(wire.verify(&sigil(1).nullifier()));
 
         // Expiring out of the B=2 window changes nothing: the retained
         // blocks still hold the record, so inclusion serves through B'.
         vrpc.ingest_block(2, [bundle(&[sigil(2)])]);
         vrpc.ingest_block(3, [bundle(&[sigil(3)])]);
         let later = vrpc.inclusion(sigil(1).nullifier()).unwrap();
-        assert!(later.verify(&validator, &sigil(1).nullifier()));
+        assert!(later.verify(&sigil(1).nullifier()));
         // However far the tip has moved, the proof is served under the root
         // the ledger had right after the sigil's block — the block is that
-        // root's newest leaf — and the same proof re-signed at the tip fails.
-        assert_eq!(later.signed_root.root, wire.signed_root.root);
+        // root's newest leaf — and the same proof under the tip root fails.
+        assert_eq!(later.root, wire.root);
         let mut at_tip = later.clone();
-        at_tip.signed_root = vrpc.non_inclusion(Nullifier::RESERVED).signed_root;
-        assert_ne!(at_tip.signed_root.root, wire.signed_root.root);
-        assert!(!at_tip.verify(&validator, &sigil(1).nullifier()));
+        at_tip.root = vrpc.non_inclusion(Nullifier::RESERVED).root;
+        assert_ne!(at_tip.root, wire.root);
+        assert!(!at_tip.verify(&sigil(1).nullifier()));
 
         // Past retention B' = 4 the record is gone: the caller falls back
         // to an archive.
@@ -710,30 +636,22 @@ mod tests {
     fn full_vrpc_serves_window_and_history_from_one_ledger() {
         use crate::archive::ArchiveApi;
 
-        let mut vrpc: FullVrpc = FullVrpc::new(
-            VrpcConfig {
-                window_blocks: 2,
-                retention_blocks: 4,
-            },
-            validator_key(),
-        );
-        let validator = vrpc.validator_pubkey();
+        let mut vrpc: FullVrpc = FullVrpc::new(VrpcConfig {
+            window_blocks: 2,
+            retention_blocks: 4,
+        });
         let nullifier = sigil(1).nullifier();
 
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
 
         // Window side: spent, so no non-inclusion, and inclusion serves.
-        assert!(!vrpc.non_inclusion(nullifier).verify(&validator, &nullifier));
-        assert!(
-            vrpc.inclusion(nullifier)
-                .unwrap()
-                .verify(&validator, &nullifier)
-        );
+        assert!(!vrpc.non_inclusion(nullifier).verify(&nullifier));
+        assert!(vrpc.inclusion(nullifier).unwrap().verify(&nullifier));
         // History side (MMR, via the archive API) — same ledger, same ingest.
         assert!(
             ArchiveApi::inclusion(&vrpc, nullifier)
                 .unwrap()
-                .verify(&validator, &nullifier)
+                .verify(&nullifier)
         );
 
         // Two more blocks expire the spend from the B=2 window: the window
@@ -741,12 +659,8 @@ mod tests {
         // blocks keep serving its inclusion.
         vrpc.ingest_block(2, [bundle(&[sigil(2)])]);
         vrpc.ingest_block(3, [bundle(&[sigil(3)])]);
-        assert!(vrpc.non_inclusion(nullifier).verify(&validator, &nullifier));
-        assert!(
-            vrpc.inclusion(nullifier)
-                .unwrap()
-                .verify(&validator, &nullifier)
-        );
+        assert!(vrpc.non_inclusion(nullifier).verify(&nullifier));
+        assert!(vrpc.inclusion(nullifier).unwrap().verify(&nullifier));
 
         // Past retention B' = 4 the vRPC's reach ends; the SAME service
         // still proves the full history through its sigil log.
@@ -756,7 +670,7 @@ mod tests {
         assert!(
             ArchiveApi::inclusion(&vrpc, nullifier)
                 .unwrap()
-                .verify(&validator, &nullifier)
+                .verify(&nullifier)
         );
     }
 }

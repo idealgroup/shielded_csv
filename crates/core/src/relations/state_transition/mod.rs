@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     account::AccountState,
     claim::{coin::CoinAccumulatorRoot, sigil::Sigil},
-    ledger::{SignedRoot, StateRoot, mmr::MmrAccumulator, mmr::MmrConsistencyProof},
+    ledger::{StateRoot, mmr::MmrAccumulator, mmr::MmrConsistencyProof},
     relations::exclusion::ExclusionEvidence,
+    validator::AttestedRoot,
     vrpc::InclusionResponse,
 };
 
@@ -98,24 +99,19 @@ impl AccountValidityProof {
     }
 
     /// Whether `anchor` is a root the ledger's validator stands behind:
-    /// `tip` must be signed by `validator`, and `consistency` must prove it
-    /// an append-only extension of `anchor` — the identity proof when the
-    /// two are the same root.
+    /// `consistency` must prove the attested `tip` an append-only extension
+    /// of `anchor` — the identity proof when the two are the same root.
     ///
     /// This is a receiver's own check on an account validity proof, made
-    /// outside the relations: it verifies a BIP340 signature, which none of
-    /// them do. The relations tie the anchor to the receiving account's own
-    /// ledger state instead ([`incoming_coin`]).
+    /// outside the relations: it rests on a validator's attestation, which
+    /// none of them do. The relations tie the anchor to the receiving
+    /// account's own ledger state instead ([`incoming_coin`]).
     pub fn anchor_is_attested(
         &self,
-        validator: &secp256k1::XOnlyPublicKey,
-        tip: &SignedRoot,
+        tip: &AttestedRoot,
         consistency: &MmrConsistencyProof,
     ) -> bool {
-        let Some(tip) = tip.checked_root(validator) else {
-            return false;
-        };
-        MmrAccumulator::verify_consistency(&tip.digest(), &self.anchor.digest(), consistency)
+        MmrAccumulator::verify_consistency(&tip.root().digest(), &self.anchor.digest(), consistency)
     }
 }
 

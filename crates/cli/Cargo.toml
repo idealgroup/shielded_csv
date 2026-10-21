@@ -21,6 +21,7 @@ clap.workspace = true
 anyhow.workspace = true
 
 [dev-dependencies]
+glass-core = { workspace = true, features = ["testing"] }
 glass-node = { workspace = true, features = ["testing"] }
 axum.workspace = true
 serde.workspace = true

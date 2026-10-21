@@ -97,7 +97,6 @@
 
 use bip39::Mnemonic;
 use rand::{RngExt, rngs::StdRng};
-use secp256k1::XOnlyPublicKey;
 use serde::{Deserialize, Serialize};
 
 use glass_core::account::{AccountState, BalanceError};
@@ -112,6 +111,7 @@ use glass_core::state::account::account_state::{
     received_coin_absence, received_coins_smt, sent_coin_opening, sent_coins_mmr,
 };
 use glass_core::transaction::{Transaction, TxProof};
+use glass_core::validator::AttestedRoot;
 use glass_core::vrpc::{InclusionResponse, RangeNonInclusionResponse};
 
 pub use crate::history::{Direction, Status, Transfer};
@@ -715,14 +715,14 @@ impl Wallet {
     }
 
     /// Drop a pending sigil that can never land, so the state can be signed
-    /// afresh. `exclusion` must prove, against `validator`'s signed root,
-    /// that the sigil's nullifier has not been published since the sigil's
-    /// own anchor — the sigil did not land — and that at least the
+    /// afresh. `exclusion` must prove, under the root `attested`, that the
+    /// sigil's nullifier has not been published since the sigil's own
+    /// anchor — the sigil did not land — and that at least the
     /// protocol's `A` blocks have since, so no block will ever accept it:
     /// the same rule ingest applies, read off the range's two ends.
     pub fn abandon_dead_finalisation(
         &mut self,
-        validator: &XOnlyPublicKey,
+        attested: &AttestedRoot,
         exclusion: &RangeNonInclusionResponse,
         window_blocks: u32,
     ) -> Result<(), WalletError> {
@@ -730,7 +730,9 @@ impl Wallet {
             return Err(WalletError::NothingToRatchet);
         };
         let anchor = StateRoot(sigil.anchor);
-        if !exclusion.verify(validator, &sigil.nullifier(), &anchor, window_blocks) {
+        if exclusion.root != attested.root()
+            || !exclusion.verify(&sigil.nullifier(), &anchor, window_blocks)
+        {
             return Err(WalletError::ExclusionRejected);
         }
         // Leaves appended since the sigil's anchor: the tip's ordinal past
@@ -824,10 +826,10 @@ impl Wallet {
     /// key schedule shifts down one slot — the key the sigil exposed is
     /// spent, and the one it committed as upcoming becomes the account's.
     ///
-    /// `publication` is verified here against `validator`
-    /// ([`InclusionResponse::verify`]): the signature over its root, and the
-    /// sigil's block as that root's newest leaf; and that it is the pending
-    /// sigil — its nullifier and its commitment — is checked too.
+    /// `publication` is verified here ([`InclusionResponse::verify`]): its
+    /// root must be the one `attested`, and the sigil's block that root's
+    /// newest leaf; and that it is the pending sigil — its nullifier and its
+    /// commitment — is checked too.
     /// `consistency` must prove the publication's root an append-only
     /// extension of the ledger state this wallet holds.
     ///
@@ -839,7 +841,7 @@ impl Wallet {
     pub fn ratchet(
         &mut self,
         publication: &InclusionResponse,
-        validator: &XOnlyPublicKey,
+        attested: &AttestedRoot,
         consistency: &MmrConsistencyProof,
     ) -> Result<Vec<Coin>, WalletError> {
         // A sigil ratchets the account exactly once. Ratcheting again on the
@@ -857,13 +859,13 @@ impl Wallet {
         // the same key, which a node could serve once the nullifier has aged
         // out of the window.
         let nullifier = self.next_nullifier();
-        if !publication.verify(validator, &nullifier) {
+        if publication.root != attested.root() || !publication.verify(&nullifier) {
             return Err(WalletError::PublicationRejected);
         }
         if publication.commitment != pending.msg || publication.signature != pending.sig {
             return Err(WalletError::NotOurPublication);
         }
-        let published_at = publication.signed_root.root;
+        let published_at = publication.root;
         // The ratchet relation moves `ledgerState` onto the publication root
         // by an append-only advance from what the account held; so does the
         // wallet.
@@ -975,7 +977,8 @@ impl Wallet {
 
     /// Check a [`RangeNonInclusionResponse`] proves the wallet's *next*
     /// nullifier unspent from the account's own anchor
-    /// ([`AccountState::anchor`]) up to the response's signed root.
+    /// ([`AccountState::anchor`]) up to the response's root, which must be
+    /// the one `attested`.
     ///
     /// The anchor is the wallet's own, located by the proof's opening of its
     /// newest block, so a response covering a shorter range than the key's
@@ -983,18 +986,13 @@ impl Wallet {
     pub fn verify_lifetime_uniqueness(
         &self,
         response: &RangeNonInclusionResponse,
-        validator: &XOnlyPublicKey,
+        attested: &AttestedRoot,
         window_blocks: u32,
     ) -> Result<(), WalletError> {
-        response
-            .verify(
-                validator,
-                &self.next_nullifier(),
-                &self.state.anchor,
-                window_blocks,
-            )
-            .then_some(())
-            .ok_or(WalletError::NotLifetimeUnique)
+        (response.root == attested.root()
+            && response.verify(&self.next_nullifier(), &self.state.anchor, window_blocks))
+        .then_some(())
+        .ok_or(WalletError::NotLifetimeUnique)
     }
 
     /// The nullifier of the last published sigil, if any — what a `ratchet`
@@ -1168,7 +1166,7 @@ impl std::fmt::Display for WalletError {
             WalletError::PublicationRejected => {
                 write!(
                     f,
-                    "publication proof does not verify under the pinned validator"
+                    "publication proof does not verify under the attested root"
                 )
             }
             WalletError::ExclusionRejected => write!(
@@ -1230,6 +1228,11 @@ mod tests {
         build_at([secret; 32], secret as u128, StateRoot::genesis().digest())
     }
 
+    /// `root` as the pinned validator attested it.
+    fn attest(root: StateRoot) -> AttestedRoot {
+        glass_core::testing::attested(&glass_core::testing::validator_key(5), root)
+    }
+
     /// `coin` as its sender would hand it over once finalised: timed at some
     /// root. Tests of the receiving checks other than the ledger tie need only
     /// *a* time, since `receive` does not place it.
@@ -1255,7 +1258,7 @@ mod tests {
         let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
         w.ratchet(
             &publication,
-            &archive.validator_pubkey(),
+            &attest(publication.root),
             &chain(archive, w, &publication),
         )
         .unwrap();
@@ -1271,13 +1274,13 @@ mod tests {
         publication: &InclusionResponse,
     ) -> MmrConsistencyProof {
         archive
-            .root_consistency_between(&w.ledger_state(), &publication.signed_root.root)
+            .root_consistency_between(&w.ledger_state(), &publication.root)
             .unwrap()
             .proof
     }
 
     fn test_archive() -> glass_core::archive::Archive {
-        glass_core::archive::Archive::new(8, glass_core::testing::validator_key(5))
+        glass_core::archive::Archive::new(8)
     }
 
     /// A genesis wallet on `seed`, bound to `accumulator`. `build` re-derives
@@ -1449,10 +1452,9 @@ mod tests {
         use glass_core::testing::{bundle, sigil};
 
         let mut vrpc = glass_core::testing::range_vrpc();
-        let vpub = vrpc.validator_pubkey();
         let window = glass_core::parameters::B;
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
-        let root1 = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let root1 = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let mut rng: StdRng = rand::make_rng();
         let mut w = Wallet::generate_at(&mut rng, root1);
         w.mint(Value(5)).unwrap();
@@ -1461,7 +1463,7 @@ mod tests {
         assert_eq!(tx.sigil.anchor, root1.digest());
 
         // One block on: unpublished, but still fresh — live.
-        let mut anchor = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let mut anchor = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let filler = |i: u128, anchor: StateRoot| {
             let mut bytes = [0u8; 32];
             bytes[..16].copy_from_slice(&(1_000_000 + i).to_le_bytes());
@@ -1472,14 +1474,14 @@ mod tests {
         vrpc.ingest_block(2, [bundle(&[filler(2, anchor)])]);
         let range = vrpc.range_non_inclusion(nullifier, &root1).unwrap();
         assert_eq!(
-            w.abandon_dead_finalisation(&vpub, &range, window),
+            w.abandon_dead_finalisation(&attest(range.root), &range, window),
             Err(WalletError::FinalisationLive)
         );
         assert!(w.ratchet_pending());
 
         // `A` blocks past the anchor: dead.
         for i in 3..=u128::from(A) + 1 {
-            anchor = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+            anchor = vrpc.non_inclusion(Nullifier::RESERVED).root;
             vrpc.ingest_block(i as u32, [bundle(&[filler(i, anchor)])]);
         }
         let range = vrpc.range_non_inclusion(nullifier, &root1).unwrap();
@@ -1489,15 +1491,21 @@ mod tests {
             .range_non_inclusion(sigil(9).nullifier(), &root1)
             .unwrap();
         assert_eq!(
-            w.abandon_dead_finalisation(&vpub, &other, window),
+            w.abandon_dead_finalisation(&attest(other.root), &other, window),
             Err(WalletError::ExclusionRejected)
         );
-        w.abandon_dead_finalisation(&vpub, &range, window).unwrap();
+        // Nor does the right range when the validator attested another root.
+        assert_eq!(
+            w.abandon_dead_finalisation(&attest(root1), &range, window),
+            Err(WalletError::ExclusionRejected)
+        );
+        w.abandon_dead_finalisation(&attest(range.root), &range, window)
+            .unwrap();
         assert!(!w.ratchet_pending());
         // The coins are still pending, and the fresh sigil, anchored at the
         // new tip, commits a different message.
         assert_eq!(w.sent_coins().len(), 1);
-        let tip = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let tip = vrpc.non_inclusion(Nullifier::RESERVED).root;
         w.try_advance_anchor(
             tip,
             &vrpc.root_consistency_between(&root1, &tip).unwrap().proof,
@@ -1512,12 +1520,12 @@ mod tests {
         // range, so the exclusion does not verify.
         vrpc.ingest_block(A + 2, [bundle(&[fresh.sigil])]);
         for i in u128::from(A) + 3..=2 * u128::from(A) + 2 {
-            anchor = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+            anchor = vrpc.non_inclusion(Nullifier::RESERVED).root;
             vrpc.ingest_block(i as u32, [bundle(&[filler(i, anchor)])]);
         }
         let landed = vrpc.range_non_inclusion(nullifier, &tip).unwrap();
         assert_eq!(
-            w.abandon_dead_finalisation(&vpub, &landed, window),
+            w.abandon_dead_finalisation(&attest(landed.root), &landed, window),
             Err(WalletError::ExclusionRejected)
         );
     }
@@ -1551,8 +1559,7 @@ mod tests {
 
         let mut vrpc = glass_core::testing::range_vrpc();
         let filler = |n: u128| glass_core::testing::bundle(&[glass_core::testing::sigil(n)]);
-        let root_now =
-            |v: &glass_core::vrpc::FullVrpc| v.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let root_now = |v: &glass_core::vrpc::FullVrpc| v.non_inclusion(Nullifier::RESERVED).root;
 
         vrpc.ingest_block(1, [filler(9_000_001)]);
         let root1 = root_now(&vrpc);
@@ -1634,16 +1641,16 @@ mod tests {
             .inclusion(first_sigil.nullifier())
             .expect("the wallet's sigil was ingested");
         let first_consistency = vrpc
-            .root_consistency_between(&root1, &first_publication.signed_root.root)
+            .root_consistency_between(&root1, &first_publication.root)
             .expect("a real gap");
-        let first_publication_root = first_publication.signed_root.root;
+        let first_publication_root = first_publication.root;
         // `finalise` hands back the coins with their times set — what a payee
         // is given. The relation is finalising them, so it takes them as they
         // still sit in `sentCoins`, unanchored.
         let handed_over = w
             .ratchet(
                 &first_publication,
-                &vrpc.validator_pubkey(),
+                &attest(first_publication.root),
                 &first_consistency.proof,
             )
             .unwrap();
@@ -1718,11 +1725,11 @@ mod tests {
             .inclusion(second_sigil.nullifier())
             .expect("the wallet's second sigil was ingested");
         let second_consistency = vrpc
-            .root_consistency_between(&root3, &second_publication.signed_root.root)
+            .root_consistency_between(&root3, &second_publication.root)
             .expect("a real gap");
         w.ratchet(
             &second_publication,
-            &vrpc.validator_pubkey(),
+            &attest(second_publication.root),
             &second_consistency.proof,
         )
         .unwrap();
@@ -1776,7 +1783,7 @@ mod tests {
             )])],
         );
         // The wallet signs against the root it holds, so anchor it there.
-        let held = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let held = vrpc.non_inclusion(Nullifier::RESERVED).root;
         w.anchor_ledger_state(held);
         let before = w.state.clone();
         let exclusion = vrpc
@@ -1796,7 +1803,7 @@ mod tests {
         // range ends on.
         let sigil = tx.sigil;
         assert_eq!(sigil.msg, with_coin.commit(w.state_blind));
-        assert_eq!(sigil.anchor, exclusion.signed_root.root.digest());
+        assert_eq!(sigil.anchor, exclusion.root.digest());
         vrpc.ingest_block(2, [glass_core::testing::bundle(&[sigil])]);
         let publication = vrpc
             .inclusion(sigil.nullifier())
@@ -1805,19 +1812,16 @@ mod tests {
         let handed_over = w
             .ratchet(
                 &publication,
-                &vrpc.validator_pubkey(),
+                &attest(publication.root),
                 &vrpc
-                    .root_consistency_between(&held, &publication.signed_root.root)
+                    .root_consistency_between(&held, &publication.root)
                     .unwrap()
                     .proof,
             )
             .unwrap();
         // What `finalise` hands back is the coin as it now sits in
         // `finalisedOutgoingCoins` — the transferable form, time set.
-        assert_eq!(
-            handed_over,
-            vec![coin.anchored(publication.signed_root.root)]
-        );
+        assert_eq!(handed_over, vec![coin.anchored(publication.root)]);
         assert_eq!(w.state.finalised_index, 1);
         assert_eq!(
             w.finalised_coins().collect::<Vec<_>>(),
@@ -1838,7 +1842,7 @@ mod tests {
         // The prior held root 1; the publication root is a real advance from
         // it, so the relation takes the same consistency proof the wallet did.
         let advance = vrpc
-            .root_consistency_between(&held, &publication.signed_root.root)
+            .root_consistency_between(&held, &publication.root)
             .unwrap();
         let accepted = ratchet(
             prior,
@@ -2083,16 +2087,14 @@ mod tests {
     #[test]
     fn cold_and_warm_generate_both_yield_a_sound_range_anchor() {
         use glass_core::archive::Archive;
-        use glass_core::testing::{bundle, sigil, validator_key};
+        use glass_core::testing::{bundle, sigil};
 
         const B: u32 = 2;
-        let key = validator_key(5);
-        let vpub = key.public();
-        let mut archive = Archive::new(B, key);
+        let mut archive = Archive::new(B);
         let mut roots = Vec::new();
         for i in 1..=4u128 {
             archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
-            roots.push(archive.signed_root().root);
+            roots.push(archive.ledger().root());
         }
         let mut rng: StdRng = rand::make_rng();
 
@@ -2105,19 +2107,22 @@ mod tests {
         let range = archive
             .range_non_inclusion(cold.next_nullifier(), &StateRoot::genesis())
             .unwrap();
-        assert_eq!(cold.verify_lifetime_uniqueness(&range, &vpub, B), Ok(()));
+        assert_eq!(
+            cold.verify_lifetime_uniqueness(&range, &attest(range.root), B),
+            Ok(())
+        );
         // A range skipping the early history the cold anchor demands is refused.
         let short = archive
             .range_non_inclusion(cold.next_nullifier(), &roots[1])
             .unwrap();
         assert_eq!(
-            cold.verify_lifetime_uniqueness(&short, &vpub, B),
+            cold.verify_lifetime_uniqueness(&short, &attest(short.root), B),
             Err(WalletError::NotLifetimeUnique)
         );
 
         // Warm: generated against the tip, whose root digest the ID
         // binds, so the range is short.
-        let tip_root = archive.signed_root().root;
+        let tip_root = archive.ledger().root();
         let warm = Wallet::generate_at(&mut rng, tip_root);
         assert_eq!(warm.id_accumulator(), tip_root.digest());
         assert_eq!(warm.anchor(), tip_root);
@@ -2125,7 +2130,10 @@ mod tests {
             .range_non_inclusion(warm.next_nullifier(), &tip_root)
             .unwrap();
         assert_eq!(range.range.tiles.len(), 1);
-        assert_eq!(warm.verify_lifetime_uniqueness(&range, &vpub, B), Ok(()));
+        assert_eq!(
+            warm.verify_lifetime_uniqueness(&range, &attest(range.root), B),
+            Ok(())
+        );
 
         // Different accumulators mean different accounts.
         assert_ne!(cold.identity(), warm.identity());
@@ -2211,20 +2219,18 @@ mod tests {
     #[test]
     fn lifetime_range_is_anchored_at_the_key_and_cannot_be_trivialised() {
         use glass_core::archive::Archive;
-        use glass_core::testing::{bundle, sigil, validator_key};
+        use glass_core::testing::{bundle, sigil};
 
         // A tiny window, so the range has to cover uniqueness beyond it.
         const B: u32 = 2;
-        let key = validator_key(5);
-        let vpub = key.public();
-        let mut archive = Archive::new(B, key);
+        let mut archive = Archive::new(B);
         for i in 1..=3u128 {
             archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
 
         // Generated warm against the archive's current root: the identity binds
         // that root, the account's anchor, where the range starts.
-        let anchor = archive.signed_root().root;
+        let anchor = archive.ledger().root();
         let mut rng: StdRng = rand::make_rng();
         let mut w = Wallet::generate_at(&mut rng, anchor);
         w.mint(Value(10)).unwrap();
@@ -2234,32 +2240,35 @@ mod tests {
         for i in 4..=8u128 {
             archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
-        let tip = archive.signed_root().root;
+        let tip = archive.ledger().root();
         let nullifier = w.next_nullifier();
 
         // Unspent since the key existed: the range from the anchor's block
         // (ordinal 2) to the tip (ordinal 7) verifies.
         let range = archive.range_non_inclusion(nullifier, &anchor).unwrap();
-        assert_eq!(w.verify_lifetime_uniqueness(&range, &vpub, B), Ok(()));
+        assert_eq!(
+            w.verify_lifetime_uniqueness(&range, &attest(range.root), B),
+            Ok(())
+        );
 
         // A server shrinking the range to nothing is rejected: the wallet checks
         // against its own anchor, whose block the response no longer opens.
         let trivial = archive.range_non_inclusion(nullifier, &tip).unwrap();
         assert_eq!(
-            w.verify_lifetime_uniqueness(&trivial, &vpub, B),
+            w.verify_lifetime_uniqueness(&trivial, &attest(trivial.root), B),
             Err(WalletError::NotLifetimeUnique)
         );
         // Likewise a genuine range that stops short of the tip.
         let mut short = range.clone();
         short.range.tiles.pop();
         assert_eq!(
-            w.verify_lifetime_uniqueness(&short, &vpub, B),
+            w.verify_lifetime_uniqueness(&short, &attest(short.root), B),
             Err(WalletError::NotLifetimeUnique)
         );
-        // ...and a range for the right span pinned to a different validator.
-        let other = validator_key(6).public();
+        // ...and a range for the right span when the validator attested
+        // some other root.
         assert_eq!(
-            w.verify_lifetime_uniqueness(&range, &other, B),
+            w.verify_lifetime_uniqueness(&range, &attest(anchor), B),
             Err(WalletError::NotLifetimeUnique)
         );
     }
@@ -2273,7 +2282,7 @@ mod tests {
 
         // Generated warm: the genesis key's origin is the root the ID bound,
         // fixed at generate and unmoved by a later ledger-state advance.
-        let root1 = archive.signed_root().root;
+        let root1 = archive.ledger().root();
         let mut rng: StdRng = rand::make_rng();
         let mut w = Wallet::generate_at(&mut rng, root1);
         w.mint(Value(10)).unwrap();
@@ -2291,15 +2300,15 @@ mod tests {
         let (_, tx) = pay(&mut w, wallet(2).address(), Value(1));
         assert_eq!(w.anchor(), root1);
         let landed = land(&mut w, &mut archive, 2, &tx);
-        assert_eq!(w.anchor(), landed.signed_root.root);
-        assert_eq!(w.ledger_state(), landed.signed_root.root);
+        assert_eq!(w.anchor(), landed.root);
+        assert_eq!(w.ledger_state(), landed.root);
 
         // Advance the ledger state over two more blocks, then publish again:
         // the key that publication rotates in only becomes spendable from
         // the block it lands in.
         archive.ingest_block(3, [bundle(&[sigil(3)])]);
         archive.ingest_block(4, [bundle(&[sigil(4)])]);
-        let root4 = archive.signed_root().root;
+        let root4 = archive.ledger().root();
         let advance = archive
             .root_consistency_between(&w.ledger_state(), &root4)
             .unwrap();
@@ -2308,17 +2317,17 @@ mod tests {
         // exists, and neither does finalising: the key the sigil commits to
         // becomes the account's at the ratchet, anchored at the block the
         // sigil landed in.
-        assert_eq!(w.anchor(), landed.signed_root.root);
+        assert_eq!(w.anchor(), landed.root);
         let (_, tx) = pay(&mut w, wallet(2).address(), Value(1));
-        assert_eq!(w.anchor(), landed.signed_root.root);
+        assert_eq!(w.anchor(), landed.root);
         let landed_again = land(&mut w, &mut archive, 5, &tx);
-        assert_eq!(w.anchor(), landed_again.signed_root.root);
-        assert_ne!(landed_again.signed_root.root, root4);
+        assert_eq!(w.anchor(), landed_again.root);
+        assert_ne!(landed_again.root, root4);
 
         // The anchor is committed state, so it persists.
         assert_eq!(
             Wallet::from_keyfile(&w.to_keyfile()).unwrap().anchor(),
-            landed_again.signed_root.root
+            landed_again.root
         );
     }
 
@@ -2327,15 +2336,13 @@ mod tests {
     #[test]
     fn lifetime_range_rejects_a_key_already_spent_outside_the_window() {
         use glass_core::archive::Archive;
-        use glass_core::testing::{bundle, sigil, validator_key};
+        use glass_core::testing::{bundle, sigil};
 
         const B: u32 = 2;
-        let key = validator_key(5);
-        let vpub = key.public();
-        let mut archive = Archive::new(B, key);
+        let mut archive = Archive::new(B);
         archive.ingest_block(1, [bundle(&[sigil(1)])]);
 
-        let anchor = archive.signed_root().root;
+        let anchor = archive.ledger().root();
         let mut rng: StdRng = rand::make_rng();
         let mut w = Wallet::generate_at(&mut rng, anchor);
         w.mint(Value(10)).unwrap();
@@ -2356,13 +2363,13 @@ mod tests {
         for i in 3..=6u128 {
             archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
-        let tip = archive.signed_root().root;
+        let tip = archive.ledger().root();
         let nullifier = stale.next_nullifier();
         assert!(
             archive
                 .range_non_inclusion(nullifier, &tip)
                 .unwrap()
-                .verify(&vpub, &nullifier, &tip, B),
+                .verify(&nullifier, &tip, B),
             "the window has forgotten the spend — this is the gap the range closes"
         );
 
@@ -2372,7 +2379,7 @@ mod tests {
             .range_non_inclusion(nullifier, &stale.anchor())
             .unwrap();
         assert_eq!(
-            stale.verify_lifetime_uniqueness(&range, &vpub, B),
+            stale.verify_lifetime_uniqueness(&range, &attest(range.root), B),
             Err(WalletError::NotLifetimeUnique)
         );
     }
@@ -2454,12 +2461,10 @@ mod tests {
     fn a_coin_proof_carries_the_senders_anchor_and_round_trips() {
         use glass_core::archive::Archive;
         use glass_core::relations::state_transition::{RelationProof, ratchet::RatchetProof};
-        use glass_core::testing::{bundle, sigil, validator_key};
+        use glass_core::testing::{bundle, sigil};
 
         const B: u32 = 2;
-        let key = validator_key(5);
-        let vpub = key.public();
-        let mut archive = Archive::new(B, key);
+        let mut archive = Archive::new(B);
 
         // Two filler blocks, then the spend lands in block 3 (ordinal 2).
         archive.ingest_block(1, [bundle(&[sigil(1)])]);
@@ -2475,11 +2480,11 @@ mod tests {
         assert_eq!(alice.coin_proof(&code), Err(WalletError::NotFinalised));
 
         let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
-        assert!(publication.verify(&vpub, &tx.sigil.nullifier()));
+        assert!(publication.verify(&tx.sigil.nullifier()));
         let finalised = alice
             .ratchet(
                 &publication,
-                &archive.validator_pubkey(),
+                &attest(publication.root),
                 &chain(&archive, &alice, &publication),
             )
             .unwrap();
@@ -2490,10 +2495,10 @@ mod tests {
         assert_eq!(proof.time(), alice.state.anchor);
         assert!(!proof.coin.is_finalised());
         assert_eq!(proof.account.anchor, alice.state.anchor);
-        assert_eq!(proof.account.anchor, publication.signed_root.root);
+        assert_eq!(proof.account.anchor, publication.root);
         assert_eq!(proof.account.relation, RelationProof::Ratchet(RatchetProof));
         assert_eq!(proof.credited(), finalised[0]);
-        assert_eq!(proof.ledger_state(), publication.signed_root.root);
+        assert_eq!(proof.ledger_state(), publication.root);
 
         // The receiver verifies the handoff string, checks the anchor against
         // the validator's signed root, then credits the coin.
@@ -2501,13 +2506,11 @@ mod tests {
         assert_eq!(wire, proof);
         assert!(wire.verify());
         assert!(wire.account.anchor_is_attested(
-            &vpub,
-            &publication.signed_root,
+            &attest(publication.root),
             &glass_core::ledger::mmr::MmrConsistencyProof::identity()
         ));
         assert!(!wire.account.anchor_is_attested(
-            &validator_key(6).public(),
-            &publication.signed_root,
+            &attest(StateRoot::genesis()),
             &glass_core::ledger::mmr::MmrConsistencyProof::identity()
         ));
         bob.receive(&wire.credited()).unwrap();
@@ -2543,10 +2546,9 @@ mod tests {
     #[test]
     fn ratcheting_late_anchors_at_the_landing_blocks_own_point() {
         use glass_core::archive::Archive;
-        use glass_core::testing::{bundle, sigil, validator_key};
+        use glass_core::testing::{bundle, sigil};
 
-        let key = validator_key(5);
-        let mut archive = Archive::new(2, key);
+        let mut archive = Archive::new(2);
         let (mut alice, bob) = (wallet(1), wallet(2));
         alice.mint(Value(10)).unwrap();
         let (_coin, tx) = pay(&mut alice, bob.address(), Value(3));
@@ -2560,16 +2562,16 @@ mod tests {
         alice
             .ratchet(
                 &publication,
-                &archive.validator_pubkey(),
+                &attest(publication.root),
                 &chain(&archive, &alice, &publication),
             )
             .unwrap();
-        assert_eq!(alice.ledger_state(), publication.signed_root.root);
-        assert_eq!(alice.state.anchor, publication.signed_root.root);
+        assert_eq!(alice.ledger_state(), publication.root);
+        assert_eq!(alice.state.anchor, publication.root);
 
         // The next advance chains from that root.
         archive.ingest_block(4, [bundle(&[sigil(4)])]);
-        let tip = archive.signed_root().root;
+        let tip = archive.ledger().root();
         let consistency = archive
             .root_consistency_between(&alice.ledger_state(), &tip)
             .unwrap();
@@ -2585,9 +2587,9 @@ mod tests {
     #[test]
     fn an_older_coin_is_proven_from_a_later_anchor_by_consistency() {
         use glass_core::archive::Archive;
-        use glass_core::testing::{bundle, validator_key};
+        use glass_core::testing::bundle;
 
-        let mut archive = Archive::new(2, validator_key(5));
+        let mut archive = Archive::new(2);
         let (mut alice, mut bob) = (wallet(1), wallet(2));
         alice.mint(Value(10)).unwrap();
 
@@ -2598,12 +2600,12 @@ mod tests {
         alice
             .ratchet(
                 &publication1,
-                &archive.validator_pubkey(),
+                &attest(publication1.root),
                 &chain(&archive, &alice, &publication1),
             )
             .unwrap();
         let old_code = CoinCode::new(&old_coin);
-        let root1 = publication1.signed_root.root;
+        let root1 = publication1.root;
 
         // Second payment, confirmed at root 2: the account's anchor moves on.
         let (_new_coin, tx2) = pay(&mut alice, bob.address(), Value(2));
@@ -2612,11 +2614,11 @@ mod tests {
         alice
             .ratchet(
                 &publication2,
-                &archive.validator_pubkey(),
+                &attest(publication2.root),
                 &chain(&archive, &alice, &publication2),
             )
             .unwrap();
-        let root2 = publication2.signed_root.root;
+        let root2 = publication2.root;
         assert_ne!(root1, root2);
         assert_eq!(alice.state.anchor, root2);
 
@@ -2664,7 +2666,7 @@ mod tests {
         assert_eq!(
             w.ratchet(
                 &publication,
-                &archive.validator_pubkey(),
+                &attest(publication.root),
                 &MmrConsistencyProof::identity()
             ),
             Err(WalletError::NotOurPublication)
@@ -2676,8 +2678,8 @@ mod tests {
     /// given: a proof signed by a stranger, or one for another nullifier, is
     /// refused before anything is read off it.
     #[test]
-    fn a_publication_is_verified_under_the_pinned_validator() {
-        use glass_core::testing::{bundle, sigil, validator_key};
+    fn a_publication_is_verified_under_the_attested_root() {
+        use glass_core::testing::{bundle, sigil};
 
         let mut w = wallet(1);
         w.mint(Value(10)).unwrap();
@@ -2689,7 +2691,7 @@ mod tests {
         assert_eq!(
             w.ratchet(
                 &publication,
-                &validator_key(6).public(),
+                &attest(StateRoot::genesis()),
                 &MmrConsistencyProof::identity()
             ),
             Err(WalletError::PublicationRejected)
@@ -2698,7 +2700,7 @@ mod tests {
         assert_eq!(
             w.ratchet(
                 &someone_elses,
-                &archive.validator_pubkey(),
+                &attest(someone_elses.root),
                 &MmrConsistencyProof::identity()
             ),
             Err(WalletError::PublicationRejected)
@@ -2706,7 +2708,7 @@ mod tests {
         assert!(w.ratchet_pending());
         w.ratchet(
             &publication,
-            &archive.validator_pubkey(),
+            &attest(publication.root),
             &chain(&archive, &w, &publication),
         )
         .unwrap();
@@ -2719,9 +2721,9 @@ mod tests {
     fn a_sigil_cannot_finalise_the_account_twice() {
         use glass_core::archive::Archive;
         use glass_core::relations::state_transition::{RelationProof, ratchet::RatchetProof};
-        use glass_core::testing::{bundle, sigil, validator_key};
+        use glass_core::testing::{bundle, sigil};
 
-        let mut archive = Archive::new(2, validator_key(5));
+        let mut archive = Archive::new(2);
         let (mut alice, bob) = (wallet(1), wallet(2));
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
@@ -2730,7 +2732,7 @@ mod tests {
         alice
             .ratchet(
                 &publication,
-                &archive.validator_pubkey(),
+                &attest(publication.root),
                 &chain(&archive, &alice, &publication),
             )
             .unwrap();
@@ -2741,18 +2743,18 @@ mod tests {
         // proof under the same root — and is refused.
         archive.ingest_block(2, [bundle(&[sigil(2)])]);
         let again = archive.inclusion(tx.sigil.nullifier()).unwrap();
-        assert_eq!(again.signed_root.root, publication.signed_root.root);
+        assert_eq!(again.root, publication.root);
         // Refused before any consistency proof is read.
         assert_eq!(
             alice.ratchet(
                 &again,
-                &archive.validator_pubkey(),
+                &attest(again.root),
                 &MmrConsistencyProof::identity()
             ),
             Err(WalletError::AlreadyRatcheted)
         );
         assert_eq!(alice.ratcheted().len(), 1);
-        assert_eq!(alice.state.anchor, publication.signed_root.root);
+        assert_eq!(alice.state.anchor, publication.root);
         let code = CoinCode::new(&coin);
         assert_eq!(
             alice.coin_proof(&code).unwrap().account.relation,
@@ -2828,7 +2830,7 @@ mod tests {
         let mut archive = test_archive();
         let publication = land(&mut w, &mut archive, 1, &tx);
         assert!(!w.ratchet_pending());
-        assert_eq!(w.state.anchor, publication.signed_root.root);
+        assert_eq!(w.state.anchor, publication.root);
         assert!(w.sent_coins().is_empty());
         assert_eq!(w.state.finalised_index, 0);
         assert_eq!(w.ratcheted().len(), 1);
@@ -2853,18 +2855,18 @@ mod tests {
             .inclusion(glass_core::testing::sigil(1).nullifier())
             .unwrap();
         let mut rng: StdRng = rand::make_rng();
-        let mut w = Wallet::generate_at(&mut rng, at_one.signed_root.root);
+        let mut w = Wallet::generate_at(&mut rng, at_one.root);
         w.mint(Value(10)).unwrap();
         let (_, tx) = pay(&mut w, wallet(2).address(), Value(3));
         archive.ingest_block(2, [glass_core::testing::bundle(&[tx.sigil])]);
         let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
 
-        let root1 = at_one.signed_root.root;
+        let root1 = at_one.root;
         // Without the chain from 1 to 2, or with an unrelated one, refused.
         assert_eq!(
             w.ratchet(
                 &publication,
-                &archive.validator_pubkey(),
+                &attest(publication.root),
                 &MmrConsistencyProof::identity()
             ),
             Err(WalletError::UnchainableRoot)
@@ -2873,17 +2875,17 @@ mod tests {
             .root_consistency_between(&StateRoot::genesis(), &root1)
             .unwrap();
         assert_eq!(
-            w.ratchet(&publication, &archive.validator_pubkey(), &unrelated.proof),
+            w.ratchet(&publication, &attest(publication.root), &unrelated.proof),
             Err(WalletError::UnchainableRoot)
         );
         assert!(w.ratchet_pending());
         // With it, finalised.
         let chain = archive
-            .root_consistency_between(&root1, &publication.signed_root.root)
+            .root_consistency_between(&root1, &publication.root)
             .unwrap();
-        w.ratchet(&publication, &archive.validator_pubkey(), &chain.proof)
+        w.ratchet(&publication, &attest(publication.root), &chain.proof)
             .unwrap();
-        assert_eq!(w.state.anchor, publication.signed_root.root);
+        assert_eq!(w.state.anchor, publication.root);
     }
 
     /// Between `finalise` and the ratchet the account is frozen: the sigil
@@ -2893,11 +2895,11 @@ mod tests {
     #[test]
     fn every_transition_is_refused_while_a_publication_is_pending() {
         use glass_core::archive::Archive;
-        use glass_core::testing::{bundle, sigil, validator_key};
+        use glass_core::testing::{bundle, sigil};
 
-        let mut archive = Archive::new(2, validator_key(5));
+        let mut archive = Archive::new(2);
         archive.ingest_block(1, [bundle(&[sigil(1)])]);
-        let root1 = archive.signed_root().root;
+        let root1 = archive.ledger().root();
         let (mut alice, mut bob) = (wallet(1), wallet(2));
         alice.mint(Value(10)).unwrap();
         alice.anchor_ledger_state(root1);
@@ -2917,13 +2919,13 @@ mod tests {
         alice
             .ratchet(
                 &publication_a,
-                &archive.validator_pubkey(),
+                &attest(publication_a.root),
                 &chain(&archive, &alice, &publication_a),
             )
             .unwrap();
         let proof = alice.coin_proof(&CoinCode::new(&coin)).unwrap();
         let advance = archive
-            .root_consistency_between(&root1, &archive.signed_root().root)
+            .root_consistency_between(&root1, &archive.ledger().root())
             .unwrap();
 
         assert_eq!(
@@ -2935,7 +2937,7 @@ mod tests {
             Err(WalletError::PublicationPending)
         );
         assert_eq!(
-            bob.try_advance_anchor(archive.signed_root().root, &advance.proof),
+            bob.try_advance_anchor(archive.ledger().root(), &advance.proof),
             Err(WalletError::PublicationPending)
         );
         assert_eq!(bob.mint(Value(1)), Err(WalletError::PublicationPending));
@@ -2950,9 +2952,9 @@ mod tests {
         // Ratcheted on, the account moves again: it is anchored at its own
         // block, which is the coin's time, so the coin needs no chain.
         let publication_b = archive.inclusion(tx_b.sigil.nullifier()).unwrap();
-        bob.ratchet(&publication_b, &archive.validator_pubkey(), &advance.proof)
+        bob.ratchet(&publication_b, &attest(publication_b.root), &advance.proof)
             .unwrap();
-        assert_eq!(bob.state.anchor, publication_b.signed_root.root);
+        assert_eq!(bob.state.anchor, publication_b.root);
         assert_eq!(bob.state.anchor, proof.time());
         bob.receive_proof(&proof, &MmrConsistencyProof::identity())
             .unwrap();
@@ -2965,11 +2967,11 @@ mod tests {
     #[test]
     fn a_receiver_behind_the_coins_time_moves_onto_it() {
         use glass_core::archive::Archive;
-        use glass_core::testing::{bundle, sigil, validator_key};
+        use glass_core::testing::{bundle, sigil};
 
-        let mut archive = Archive::new(2, validator_key(5));
+        let mut archive = Archive::new(2);
         archive.ingest_block(1, [bundle(&[sigil(1)])]);
-        let root1 = archive.signed_root().root;
+        let root1 = archive.ledger().root();
         let (mut alice, mut bob, mut carol) = (wallet(1), wallet(2), wallet(3));
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
@@ -2978,11 +2980,11 @@ mod tests {
         alice
             .ratchet(
                 &publication,
-                &archive.validator_pubkey(),
+                &attest(publication.root),
                 &chain(&archive, &alice, &publication),
             )
             .unwrap();
-        let root2 = publication.signed_root.root;
+        let root2 = publication.root;
         let proof = alice.coin_proof(&CoinCode::new(&coin)).unwrap();
 
         // Bob holds root 1, before the coin's time: the identity chains
@@ -3007,18 +3009,18 @@ mod tests {
         alice
             .ratchet(
                 &publication_c,
-                &archive.validator_pubkey(),
+                &attest(publication_c.root),
                 &chain(&archive, &alice, &publication_c),
             )
             .unwrap();
         let proof_c = alice.coin_proof(&CoinCode::new(&coin_c)).unwrap();
         assert_eq!(carol.ledger_state(), StateRoot::genesis());
         let from_genesis = archive
-            .root_consistency_between(&StateRoot::genesis(), &publication_c.signed_root.root)
+            .root_consistency_between(&StateRoot::genesis(), &publication_c.root)
             .unwrap();
         carol.receive_proof(&proof_c, &from_genesis.proof).unwrap();
         assert_eq!(carol.balance(), Value(2));
-        assert_eq!(carol.state.ledger_state, publication_c.signed_root.root);
+        assert_eq!(carol.state.ledger_state, publication_c.root);
     }
 
     /// Receiving by proof mirrors the incoming-coin relation's ledger tie: a
@@ -3028,9 +3030,9 @@ mod tests {
     #[test]
     fn receiving_by_proof_places_the_coins_time_in_the_wallets_history() {
         use glass_core::archive::Archive;
-        use glass_core::testing::{bundle, sigil, validator_key};
+        use glass_core::testing::{bundle, sigil};
 
-        let mut archive = Archive::new(2, validator_key(5));
+        let mut archive = Archive::new(2);
         let (mut alice, mut bob) = (wallet(1), wallet(2));
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
@@ -3039,16 +3041,16 @@ mod tests {
         alice
             .ratchet(
                 &publication,
-                &archive.validator_pubkey(),
+                &attest(publication.root),
                 &chain(&archive, &alice, &publication),
             )
             .unwrap();
-        let root1 = publication.signed_root.root;
+        let root1 = publication.root;
         let proof = alice.coin_proof(&CoinCode::new(&coin)).unwrap();
 
         // Bob is ahead of the coin's time.
         archive.ingest_block(2, [bundle(&[sigil(2)])]);
-        let root2 = archive.signed_root().root;
+        let root2 = archive.ledger().root();
         bob.anchor_ledger_state(root2);
         assert_eq!(
             bob.receive_proof(
@@ -3092,12 +3094,12 @@ mod tests {
         alice
             .ratchet(
                 &publication_c,
-                &archive.validator_pubkey(),
+                &attest(publication_c.root),
                 &chain(&archive, &alice, &publication_c),
             )
             .unwrap();
         let proof_c = alice.coin_proof(&CoinCode::new(&coin_c)).unwrap();
-        carol.anchor_ledger_state(publication_c.signed_root.root);
+        carol.anchor_ledger_state(publication_c.root);
         carol
             .receive_proof(
                 &proof_c,

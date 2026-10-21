@@ -12,6 +12,7 @@ pub mod rpc;
 pub mod service;
 pub mod storage;
 pub mod transport;
+pub mod validator;
 pub mod vrpc;
 mod wallet;
 

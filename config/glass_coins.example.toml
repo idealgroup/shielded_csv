@@ -1,4 +1,4 @@
-# glass_coins.toml — read by publisher, vrpc, archive, and wallet.
+# glass_coins.toml — read by publisher, vrpc, archive, validator, and wallet.
 # CLI flags override these settings.
 
 # DA backend: memory | mutinynet
@@ -19,18 +19,12 @@ marker = "5c05"
 # Funded secret key (hex, 32 bytes); required for da = "mutinynet". Testnet keys only!
 #secret = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
 
-# Validator pubkey (x-only, hex) that proofs are pinned to; unset disables proof enforcement
-validator = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
-
-# Validator root-signing key (hex, 32 bytes); unset uses the demo key (pubkey above)
-#validator_secret = "1111111111111111111111111111111111111111111111111111111111111111"
-
 [publisher]
 # Run this service: true | false
 enable = true
 # The publisher's protocol identity (hex, 32 bytes): the key its DA bundles are
 # signed with, which is what accepted sigils are attributed to. Distinct from
-# the DA funding `secret` and from `validator_secret`; unset uses the demo key.
+# the DA funding `secret` and from `[validator] secret`; unset uses the demo key.
 #secret = "3333333333333333333333333333333333333333333333333333333333333333"
 # REST API bind address
 addr = "127.0.0.1:8080"
@@ -64,6 +58,21 @@ data_dir = ".data/archive"
 # nullifier history; set false to save disk (cold queries then rebuild).
 persist_snapshots = true
 
+# Root signing: the one permissioned service. The vRPC and archive hold no
+# key, so anyone can run them; a wallet has the root a proof verifies under
+# signed here.
+[validator]
+# Run this service: true | false. Needs a publisher, vrpc, or archive enabled
+# in the same node: it signs only roots that ledger has had.
+enable = true
+# REST API bind address
+addr = "127.0.0.1:8120"
+# Validator pubkey (x-only, hex) the wallet pins signed roots to; unset
+# leaves the wallet unverified
+pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
+# Root-signing key (hex, 32 bytes); unset uses the demo key (pubkey above)
+#secret = "1111111111111111111111111111111111111111111111111111111111111111"
+
 [courier]
 # Run this service: true | false
 enable = true
@@ -86,6 +95,7 @@ keyfile = ".data/wallet.bin"
 #vrpc = "http://127.0.0.1:8090"
 #archive = "http://127.0.0.1:8100"
 #courier = "http://127.0.0.1:8110"
+#validator = "http://127.0.0.1:8120"
 # Block explorer of the DA chain, for links to the transactions carrying
 # the wallet's sigils (`history`, `ratchet`, `receive`)
 #explorer = "https://mutinynet.com"

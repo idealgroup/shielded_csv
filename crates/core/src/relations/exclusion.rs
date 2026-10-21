@@ -61,7 +61,7 @@ pub fn check_exclusion(
     window_blocks: u32,
 ) -> u64 {
     let ExclusionEvidence { range, chain } = exclusion;
-    let end = range.signed_root.root;
+    let end = range.root;
     assert!(
         range.verify_against_root(
             &end,
@@ -93,7 +93,7 @@ mod tests {
         claimed_anchor: &StateRoot,
     ) -> ExclusionEvidence {
         let chain = vrpc
-            .root_consistency_between(&range.signed_root.root, claimed_anchor)
+            .root_consistency_between(&range.root, claimed_anchor)
             .expect("the range's root precedes the claimed anchor")
             .proof;
         ExclusionEvidence { range, chain }
@@ -103,7 +103,7 @@ mod tests {
     fn accepts_a_range_since_the_accounts_own_anchor() {
         let mut vrpc = crate::testing::range_vrpc();
         vrpc.ingest_block(1, [crate::testing::bundle(&[crate::testing::sigil(1)])]);
-        let finalised_anchor = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let finalised_anchor = vrpc.non_inclusion(Nullifier::RESERVED).root;
 
         let account = crate::testing::genesis_account_state();
         vrpc.ingest_block(2, [crate::testing::bundle(&[crate::testing::sigil(2)])]);
@@ -113,7 +113,7 @@ mod tests {
         // The claim anchors two blocks on.
         vrpc.ingest_block(3, [crate::testing::bundle(&[crate::testing::sigil(3)])]);
         vrpc.ingest_block(4, [crate::testing::bundle(&[crate::testing::sigil(4)])]);
-        let claimed_anchor = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let claimed_anchor = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let exclusion = evidence(&vrpc, range, &claimed_anchor);
 
         let covered_through = check_exclusion(
@@ -133,7 +133,7 @@ mod tests {
     fn accepts_a_range_ending_at_the_claimed_anchor_itself() {
         let mut vrpc = crate::testing::range_vrpc();
         vrpc.ingest_block(1, [crate::testing::bundle(&[crate::testing::sigil(1)])]);
-        let finalised_anchor = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let finalised_anchor = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let account = crate::testing::genesis_account_state();
         for i in 2..=5u128 {
             vrpc.ingest_block(
@@ -141,7 +141,7 @@ mod tests {
                 [crate::testing::bundle(&[crate::testing::sigil(i)])],
             );
         }
-        let claimed_anchor = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let claimed_anchor = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let range = vrpc
             .range_non_inclusion_as_of(
                 Nullifier::from(account.pubkey),
@@ -172,7 +172,7 @@ mod tests {
         let account = crate::testing::genesis_account_state();
         assert_eq!(account.anchor, StateRoot::genesis());
         vrpc.ingest_block(1, [crate::testing::bundle(&[crate::testing::sigil(1)])]);
-        let claimed_anchor = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let claimed_anchor = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let range = vrpc
             .range_non_inclusion(Nullifier::from(account.pubkey), &StateRoot::genesis())
             .expect("a range from birth");
@@ -199,7 +199,7 @@ mod tests {
     fn rejects_a_range_from_a_foreign_ledger() {
         let mut vrpc = crate::testing::range_vrpc();
         vrpc.ingest_block(1, [crate::testing::bundle(&[crate::testing::sigil(1)])]);
-        let claimed_anchor = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let claimed_anchor = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let account = crate::testing::genesis_account_state();
 
         let mut elsewhere = crate::testing::range_vrpc();
@@ -226,9 +226,9 @@ mod tests {
     fn rejects_a_range_that_skips_the_accounts_own_anchor() {
         let mut vrpc = crate::testing::range_vrpc();
         vrpc.ingest_block(1, [crate::testing::bundle(&[crate::testing::sigil(1)])]);
-        let anchor = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let anchor = vrpc.non_inclusion(Nullifier::RESERVED).root;
         vrpc.ingest_block(2, [crate::testing::bundle(&[crate::testing::sigil(2)])]);
-        let later = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let later = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let account = crate::testing::genesis_account_state();
         // The account's own anchor is the root after block 1, but the served
         // range starts at the root after block 2 — skipping the block right
@@ -261,7 +261,7 @@ mod tests {
         let mut range = vrpc
             .range_non_inclusion(Nullifier::from(account.pubkey), &StateRoot::genesis())
             .expect("a real range within retention");
-        range.signed_root.root = StateRoot([9u8; 32]);
+        range.root = StateRoot([9u8; 32]);
         let exclusion = ExclusionEvidence {
             range,
             chain: MmrConsistencyProof::identity(),

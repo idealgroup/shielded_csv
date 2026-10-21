@@ -2,13 +2,12 @@
 # The DA layer is Mutinynet; the funded key is not in this file but passed as
 # `--secret` from /etc/glasscoins/node.env (the GLASS_DA_SECRET repository
 # secret). The services bind on loopback only: Caddy serves them over HTTPS
-# under /publisher, /vrpc, /archive and /courier (deploy/Caddyfile), the
+# under /publisher, /vrpc, /archive, /validator and /courier (deploy/Caddyfile), the
 # paths the app's network.json names.
 
 da = "mutinynet"
 window = 8
 marker = "5c05"
-validator = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 
 [publisher]
 enable = true
@@ -28,6 +27,11 @@ enable = true
 addr = "127.0.0.1:8100"
 data_dir = "/var/lib/glasscoins/node/archive"
 persist_snapshots = true
+
+[validator]
+enable = true
+addr = "127.0.0.1:8120"
+pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 
 [courier]
 enable = true

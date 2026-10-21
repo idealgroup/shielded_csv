@@ -87,7 +87,7 @@ mod tests {
         claimed_anchor: &StateRoot,
     ) -> ExclusionEvidence {
         let chain = vrpc
-            .root_consistency_between(&range.signed_root.root, claimed_anchor)
+            .root_consistency_between(&range.root, claimed_anchor)
             .expect("the range's root precedes the claimed anchor")
             .proof;
         ExclusionEvidence { range, chain }
@@ -128,7 +128,7 @@ mod tests {
             1,
             [crate::testing::bundle(&[crate::testing::sigil(1_000_001)])],
         );
-        let held = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let held = vrpc.non_inclusion(Nullifier::RESERVED).root;
 
         // The account is anchored at, and knows, the root after block 1.
         let (id, finalised) = crate::testing::genesis_account_at(IDSeed([8u8; 32]), held);
@@ -139,7 +139,7 @@ mod tests {
             2,
             [crate::testing::bundle(&[crate::testing::sigil(1_000_002)])],
         );
-        let signed_against = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let signed_against = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let exclusion = vrpc
             .range_non_inclusion(Nullifier::from(finalised.state.pubkey), &held)
             .expect("a real range within retention");
@@ -153,11 +153,11 @@ mod tests {
         // The ledger state ends at the root of the sigil's block, so the
         // advance from the root it held is what the consistency proof covers.
         let consistency = vrpc
-            .root_consistency_between(&held, &publication.signed_root.root)
+            .root_consistency_between(&held, &publication.root)
             .expect("a real gap to prove consistency over");
         // The range was fetched at the root the sigil signed against, so it
         // chains from there to the publication root.
-        let exclusion = evidence(&vrpc, exclusion, &publication.signed_root.root);
+        let exclusion = evidence(&vrpc, exclusion, &publication.root);
         (id, finalised, sigil, publication, exclusion, consistency)
     }
 
@@ -165,7 +165,7 @@ mod tests {
     fn ratchets_across_a_ledger_state_advance_with_a_consistency_proof() {
         let (id, finalised, sigil, publication, exclusion, consistency) =
             warm_ratchet_moving_the_ledger_state();
-        let published_at = publication.signed_root.root;
+        let published_at = publication.root;
         let claimed = crate::testing::advanced_account_state(
             &finalised.state,
             id.ephemeral_privkey(2).derive_pubkey(),
@@ -199,7 +199,7 @@ mod tests {
             1,
             [crate::testing::bundle(&[crate::testing::sigil(2_000_001)])],
         );
-        let held = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let held = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let (id, finalised) = crate::testing::genesis_account_at(IDSeed([3u8; 32]), held);
         let exclusion = vrpc
             .range_non_inclusion(Nullifier::from(finalised.state.pubkey), &held)
@@ -210,7 +210,7 @@ mod tests {
             .genesis_privkey()
             .sign_account_state(&finalised.state.commit(7), held.digest());
         vrpc.ingest_block(2, [crate::testing::bundle(&[sigil])]);
-        let after_landing = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let after_landing = vrpc.non_inclusion(Nullifier::RESERVED).root;
         // Two more blocks pass before the proof is asked for.
         vrpc.ingest_block(
             3,
@@ -224,7 +224,7 @@ mod tests {
             .inclusion(sigil.nullifier())
             .expect("sigil was ingested");
         assert_eq!(publication.block.ordinal, 2);
-        let published_at = publication.signed_root.root;
+        let published_at = publication.root;
         assert_eq!(published_at, after_landing);
         let consistency = vrpc
             .root_consistency_between(&held, &after_landing)
@@ -264,7 +264,7 @@ mod tests {
         let claimed = crate::testing::advanced_account_state(
             &finalised.state,
             id.ephemeral_privkey(2).derive_pubkey(),
-            publication.signed_root.root,
+            publication.root,
         );
 
         ratchet(
@@ -290,16 +290,12 @@ mod tests {
     #[should_panic(expected = "exclusion proof does not verify under its own root")]
     fn a_second_genesis_state_of_one_identity_cannot_finalise() {
         let window = 2;
-        let mut vrpc = crate::vrpc::FullVrpc::new(
-            crate::vrpc::VrpcConfig {
-                window_blocks: window,
-                retention_blocks: 3,
-            },
-            crate::testing::validator_key(0xaa),
-        );
-        let mut archive = crate::archive::Archive::new(window, crate::testing::validator_key(0xaa));
-        let root_now =
-            |v: &crate::vrpc::FullVrpc| v.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let mut vrpc = crate::vrpc::FullVrpc::new(crate::vrpc::VrpcConfig {
+            window_blocks: window,
+            retention_blocks: 3,
+        });
+        let mut archive = crate::archive::Archive::new(window);
+        let root_now = |v: &crate::vrpc::FullVrpc| v.non_inclusion(Nullifier::RESERVED).root;
 
         let seed = IDSeed([5u8; 32]);
         let root = StateRoot::genesis();
@@ -338,7 +334,7 @@ mod tests {
             .inclusion(twin_sigil.nullifier())
             .expect("the twin's sigil is the retained publication");
         assert_eq!(publication.commitment, twin_sigil.msg);
-        let published_at = publication.signed_root.root;
+        let published_at = publication.root;
 
         // A range from the anchor the identity binds catches the first
         // publication; the only one that verifies starts after it.
@@ -402,7 +398,7 @@ mod tests {
         let (mut vrpc, exclusion) =
             exclusion_over_one_filler_block(Nullifier::from(finalised.state.pubkey));
         let blind = 7u128;
-        let anchor = exclusion.signed_root.root.digest();
+        let anchor = exclusion.root.digest();
         let sigil = id
             .genesis_privkey()
             .sign_account_state(&finalised.state.commit(blind), anchor);
@@ -410,7 +406,7 @@ mod tests {
         let publication = vrpc
             .inclusion(sigil.nullifier())
             .expect("sigil was ingested");
-        let publication_root = publication.signed_root.root;
+        let publication_root = publication.root;
 
         let claimed = crate::testing::advanced_account_state(
             &finalised.state,
@@ -419,7 +415,7 @@ mod tests {
         );
 
         let ledger_consistency = vrpc
-            .root_consistency_between(&StateRoot::genesis(), &publication.signed_root.root)
+            .root_consistency_between(&StateRoot::genesis(), &publication.root)
             .expect("a proof from the genesis root");
         let account = ratchet(
             finalised,
@@ -448,7 +444,7 @@ mod tests {
             exclusion_over_one_filler_block(Nullifier::from(finalised.state.pubkey));
 
         let blind = 7u128;
-        let anchor = exclusion.signed_root.root.digest();
+        let anchor = exclusion.root.digest();
         let sigil = id
             .genesis_privkey()
             .sign_account_state(&finalised.state.commit(blind), anchor);
@@ -456,7 +452,7 @@ mod tests {
         let publication = vrpc
             .inclusion(sigil.nullifier())
             .expect("sigil was ingested");
-        let publication_root = publication.signed_root.root;
+        let publication_root = publication.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
         let claimed = crate::testing::advanced_account_state(
@@ -466,7 +462,7 @@ mod tests {
         );
 
         let ledger_consistency = vrpc
-            .root_consistency_between(&StateRoot::genesis(), &publication.signed_root.root)
+            .root_consistency_between(&StateRoot::genesis(), &publication.root)
             .expect("a proof from the genesis root");
         let account = ratchet(
             finalised.clone(),
@@ -509,7 +505,7 @@ mod tests {
             exclusion_over_one_filler_block(Nullifier::from(finalised.state.pubkey));
 
         let blind = 7u128;
-        let anchor = exclusion.signed_root.root.digest();
+        let anchor = exclusion.root.digest();
         let sigil = id
             .genesis_privkey()
             .sign_account_state(&finalised.state.commit(blind), anchor);
@@ -517,7 +513,7 @@ mod tests {
         let publication = vrpc
             .inclusion(sigil.nullifier())
             .expect("sigil was ingested");
-        let publication_root = publication.signed_root.root;
+        let publication_root = publication.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
         let mut claimed = crate::testing::advanced_account_state(
@@ -528,7 +524,7 @@ mod tests {
         claimed.finalised_index = 0;
 
         let ledger_consistency = vrpc
-            .root_consistency_between(&StateRoot::genesis(), &publication.signed_root.root)
+            .root_consistency_between(&StateRoot::genesis(), &publication.root)
             .expect("a proof from the genesis root");
         ratchet(
             finalised,
@@ -553,7 +549,7 @@ mod tests {
             exclusion_over_one_filler_block(Nullifier::from(finalised.state.pubkey));
 
         let blind = 7u128;
-        let anchor = exclusion.signed_root.root.digest();
+        let anchor = exclusion.root.digest();
         // Signed by an unrelated key, not `finalised.state.pubkey`.
         let other =
             crate::resource::id::PrivateKey(secp256k1::SecretKey::from_slice(&[2u8; 32]).unwrap());
@@ -562,7 +558,7 @@ mod tests {
         let publication = vrpc
             .inclusion(sigil.nullifier())
             .expect("sigil was ingested");
-        let publication_root = publication.signed_root.root;
+        let publication_root = publication.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
         let claimed = crate::testing::advanced_account_state(
@@ -572,7 +568,7 @@ mod tests {
         );
 
         let ledger_consistency = vrpc
-            .root_consistency_between(&StateRoot::genesis(), &publication.signed_root.root)
+            .root_consistency_between(&StateRoot::genesis(), &publication.root)
             .expect("a proof from the genesis root");
         ratchet(
             finalised,
@@ -596,7 +592,7 @@ mod tests {
         let (mut vrpc, exclusion) =
             exclusion_over_one_filler_block(Nullifier::from(finalised.state.pubkey));
 
-        let anchor = exclusion.signed_root.root.digest();
+        let anchor = exclusion.root.digest();
         // Signed over a commitment to a *different* blind than what's
         // checked against below.
         let sigil = id
@@ -606,7 +602,7 @@ mod tests {
         let publication = vrpc
             .inclusion(sigil.nullifier())
             .expect("sigil was ingested");
-        let publication_root = publication.signed_root.root;
+        let publication_root = publication.root;
 
         let new_nullifier = id.ephemeral_privkey(2).derive_pubkey();
         let claimed = crate::testing::advanced_account_state(
@@ -616,7 +612,7 @@ mod tests {
         );
 
         let ledger_consistency = vrpc
-            .root_consistency_between(&StateRoot::genesis(), &publication.signed_root.root)
+            .root_consistency_between(&StateRoot::genesis(), &publication.root)
             .expect("a proof from the genesis root");
         ratchet(
             finalised,

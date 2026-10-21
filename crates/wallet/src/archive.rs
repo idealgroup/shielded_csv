@@ -1,14 +1,14 @@
 //! HTTP client for an archive's REST API (served by `glass_node::archive`).
 //!
-//! A thin wrapper over the shared [`HttpClient`]: the
-//! archive is untrusted, so responses are self-verifying — the inclusion proof
-//! verifies against a validator-signed root, and the caller pins the
-//! validator's public key — see [`InclusionResponse::verify`].
+//! A thin wrapper over the shared [`HttpClient`]: the archive is untrusted
+//! and unsigned, so a response is a hash-only proof under the root it names
+//! — see [`InclusionResponse::verify`]. A caller has that root attested by
+//! the validator it pins ([`crate::validator::ValidatorClient`]).
 
 use crate::rpc::{BlockPublications, ClientError, HttpClient, PublicationLocation};
 use crate::transport::SharedTransport;
 use glass_core::claim::sigil::Nullifier;
-use glass_core::ledger::{SignedRoot, StateRoot};
+use glass_core::ledger::StateRoot;
 use glass_core::vrpc::InclusionResponse;
 use glass_core::vrpc::{RangeNonInclusionResponse, RootConsistencyResponse};
 
@@ -33,12 +33,6 @@ impl ArchiveClient {
         }
     }
 
-    /// Fetch the current validator-signed state root (`GET /root`). The caller
-    /// should check [`SignedRoot::verify`] and that the validator is expected.
-    pub async fn root(&self) -> Result<SignedRoot, ClientError> {
-        self.http.root().await
-    }
-
     /// Where the sigil with `nullifier` sits on the DA layer
     /// (`GET /publication/{hex}`); `Ok(None)` if the archive has not indexed
     /// it (HTTP 404).
@@ -61,7 +55,7 @@ impl ArchiveClient {
 
     /// Fetch a full-history inclusion proof for `nullifier`
     /// (`GET /inclusion/{hex}`). `Ok(None)` if the nullifier was never
-    /// accepted (HTTP 404). The response self-verifies via
+    /// accepted (HTTP 404). The response verifies under the root it names via
     /// [`InclusionResponse::verify`].
     pub async fn inclusion(
         &self,
@@ -133,39 +127,30 @@ mod tests {
 
     use super::*;
     use glass_core::archive::Archive;
-    use glass_core::testing::{bundle, sigil, validator_key};
+    use glass_core::testing::{bundle, sigil};
     use glass_node::archive as server;
     use glass_node::testing::spawn_router;
 
     /// Spin up a real archive server on an ephemeral port and return its base
-    /// URL and validator key.
-    async fn spawn_archive() -> (String, secp256k1::XOnlyPublicKey) {
-        let validator = validator_key(3);
-        let pubkey = validator.public();
-        let mut archive = Archive::new(4, validator);
+    /// URL.
+    async fn spawn_archive() -> String {
+        let mut archive = Archive::new(4);
         archive.ingest_block(1, [bundle(&[sigil(1)])]);
 
-        let base = spawn_router(server::router(
+        spawn_router(server::router(
             Arc::new(Mutex::new(archive)),
             Default::default(),
         ))
-        .await;
-        (base, pubkey)
+        .await
     }
 
     #[tokio::test]
-    async fn round_trips_root_and_inclusion_over_http() {
-        let (base, validator) = spawn_archive().await;
-        let client = ArchiveClient::new(base);
-
-        // The signed root round-trips and binds to the validator.
-        let root = client.root().await.unwrap();
-        assert!(root.verify());
-        assert_eq!(root.validator, validator);
+    async fn round_trips_inclusion_over_http() {
+        let client = ArchiveClient::new(spawn_archive().await);
 
         // An archived nullifier proves inclusion; an unknown one 404s.
         let included = client.inclusion(&sigil(1).nullifier()).await.unwrap();
-        assert!(included.unwrap().verify(&validator, &sigil(1).nullifier()));
+        assert!(included.unwrap().verify(&sigil(1).nullifier()));
         assert!(
             client
                 .inclusion(&sigil(2).nullifier())
@@ -178,9 +163,7 @@ mod tests {
     #[tokio::test]
     async fn range_non_inclusion_round_trips_over_http() {
         // An archive at ten nullifier-bearing blocks (B = 2, retains all).
-        let validator = validator_key(3);
-        let vpub = validator.public();
-        let mut archive = Archive::new(2, validator);
+        let mut archive = Archive::new(2);
         for i in 1..=10u128 {
             archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
@@ -194,12 +177,12 @@ mod tests {
         let client = ArchiveClient::new(base);
 
         // The archive tiles the whole gap from the very first leaf to the tip
-        // — the dormant-client (> B') path — and it self-verifies for B = 2.
+        // — the dormant-client (> B') path — and it verifies for B = 2.
         let response = client
             .range_non_inclusion(&fresh, &StateRoot::genesis())
             .await
             .unwrap()
             .unwrap();
-        assert!(response.verify(&vpub, &fresh, &StateRoot::genesis(), 2));
+        assert!(response.verify(&fresh, &StateRoot::genesis(), 2));
     }
 }
