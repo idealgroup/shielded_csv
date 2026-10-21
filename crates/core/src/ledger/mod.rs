@@ -52,7 +52,6 @@ use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use secp256k1::{Keypair, Message, SECP256K1, SecretKey, XOnlyPublicKey, schnorr};
 use serde::{Deserialize, Serialize};
 
 use crate::claim::sigil::Nullifier;
@@ -172,71 +171,6 @@ impl StateRoot {
     /// ID binds.
     pub fn digest(&self) -> Digest {
         self.0
-    }
-
-    /// The BIP340 message a validator signs to attest this root.
-    pub fn signing_message(&self) -> Message {
-        Message::from_digest(self.0)
-    }
-}
-
-/// A validator's key for attesting [`StateRoot`]s (the permissioned iteration:
-/// the validator signs each root it publishes; the permissionless direction
-/// replaces the signature with a chain-state proof).
-#[derive(Clone)]
-pub struct ValidatorKey(Keypair);
-
-impl ValidatorKey {
-    pub fn new(secret: SecretKey) -> Self {
-        Self(Keypair::from_secret_key(SECP256K1, &secret))
-    }
-
-    /// The validator's x-only public key — the identity a client pins a
-    /// [`SignedRoot`] against.
-    pub fn public(&self) -> XOnlyPublicKey {
-        XOnlyPublicKey::from_keypair(&self.0).0
-    }
-
-    /// Sign `root`, producing a [`SignedRoot`] a client can trust out-of-band.
-    pub fn sign(&self, root: StateRoot) -> SignedRoot {
-        SignedRoot {
-            root,
-            validator: self.public(),
-            signature: SECP256K1.sign_schnorr_no_aux_rand(&root.signing_message(), &self.0),
-        }
-    }
-}
-
-/// A [`StateRoot`] with the validator's BIP340 Schnorr signature over it, so a
-/// client can trust a root fetched from an untrusted RPC by checking the
-/// signature against the validator's known public key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SignedRoot {
-    pub root: StateRoot,
-    pub validator: XOnlyPublicKey,
-    pub signature: schnorr::Signature,
-}
-
-impl SignedRoot {
-    /// Whether `signature` is a valid attestation of `root` by `validator`.
-    /// The caller must *additionally* check `validator` is the validator it
-    /// expects — a valid signature by an unknown key proves nothing.
-    pub fn verify(&self) -> bool {
-        SECP256K1
-            .verify_schnorr(
-                &self.signature,
-                &self.root.signing_message(),
-                &self.validator,
-            )
-            .is_ok()
-    }
-
-    /// The attested [`StateRoot`], but only if this root is signed by *exactly*
-    /// `expected_validator` and the signature verifies — the validator-pinning
-    /// check every self-verifying response shares (a valid signature by any
-    /// other key proves nothing). `None` otherwise.
-    pub fn checked_root(&self, expected_validator: &XOnlyPublicKey) -> Option<StateRoot> {
-        (self.validator == *expected_validator && self.verify()).then_some(self.root)
     }
 }
 

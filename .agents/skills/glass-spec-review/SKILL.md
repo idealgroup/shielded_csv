@@ -6,7 +6,7 @@ description: Compare Glass Coins relations, proof statements, or protocol format
 # Review a protocol constraint
 
 Read [relations](../../../docs/relations.md), [current gaps](../../../docs/status.md),
-and the relevant section of the [local spec](../../../docs/spec/spec.md).
+and the relevant section of the [local spec](../../../docs/spec.md).
 Check [snapshot provenance](../../../docs/spec/README.md) before calling it current
 upstream guidance. Commands run from the repo root.
 

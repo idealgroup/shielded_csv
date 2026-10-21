@@ -10,9 +10,10 @@
 use crate::claim::sigil::PublisherKey;
 use crate::{
     claim::sigil::{Nullifier, Sigil, Signature, encode_bundle},
-    ledger::{Archival, HistoricalNonInclusion, Ledger, SignedRoot, ValidatorKey},
+    ledger::{Archival, HistoricalNonInclusion, Ledger},
     resource::id::PublicKey,
     state::State,
+    validator::{SignedRoot, ValidatorKey},
     vrpc::InclusionResponse,
 };
 
@@ -101,18 +102,17 @@ impl State for Validator {
     /// and the publisher, and the block's history leaf binds its ordinal, so
     /// this attests the whole transition, who submitted it, and in which block
     /// (see [`inclusion_leaf`](crate::claim::sigil::inclusion_leaf)). Served under the root
-    /// the ledger had right after the sigil's block, signed by this validator,
-    /// as the vRPC and archive serve it.
+    /// the ledger had right after the sigil's block, as the vRPC and archive
+    /// serve it.
     fn prove_claim_inclusion(&self, sigil: &Sigil) -> InclusionResponse {
         let (record, block_proof, block) = self
             .ledger
             .prove_nullifier_inclusion(&sigil.nullifier())
             .expect("the sigil is in the ledger");
-        let signed_root = self.key.sign(
-            self.ledger
-                .root_after(block.ordinal)
-                .expect("the block is in the history"),
-        );
+        let root = self
+            .ledger
+            .root_after(block.ordinal)
+            .expect("the block is in the history");
         InclusionResponse {
             nullifier: record.nullifier,
             commitment: record.commitment,
@@ -120,7 +120,7 @@ impl State for Validator {
             publisher: record.publisher,
             block_proof,
             block,
-            signed_root,
+            root,
             tip_height: self.ledger.last_height(),
         }
     }
@@ -171,11 +171,11 @@ mod tests {
         assert_eq!(attestation.validator, validator.public().0);
 
         // The ingested sigil proves inclusion under the root right after its
-        // block, signed by this validator.
+        // block.
         assert!(
             validator
                 .prove_claim_inclusion(&spent)
-                .verify(&validator.public().0, &spent.nullifier())
+                .verify(&spent.nullifier())
         );
 
         // A nullifier never spent proves non-inclusion at the tip.
@@ -204,8 +204,8 @@ mod tests {
         validator.update(&spent, &sig, &genesis);
 
         let proof = validator.prove_claim_inclusion(&spent);
-        let (vpub, nullifier) = (validator.public().0, spent.nullifier());
-        assert!(proof.verify(&vpub, &nullifier));
+        let nullifier = spent.nullifier();
+        assert!(proof.verify(&nullifier));
 
         // The MMR leaf commits to the whole sigil, so swapping in a *different*
         // account-state commitment breaks the proof even though the nullifier
@@ -214,18 +214,18 @@ mod tests {
         let other = signed_sigil(2).0;
         let mut tampered = proof.clone();
         tampered.commitment = other.msg;
-        assert!(!tampered.verify(&vpub, &nullifier));
+        assert!(!tampered.verify(&nullifier));
 
         // Same for the signature that authorised it...
         let mut tampered = proof.clone();
         tampered.signature = other.sig;
-        assert!(!tampered.verify(&vpub, &nullifier));
+        assert!(!tampered.verify(&nullifier));
 
         // ...and for the nullifier itself.
         let mut tampered = proof;
         tampered.nullifier = other.nullifier();
-        assert!(!tampered.verify(&vpub, &nullifier));
-        assert!(!tampered.verify(&vpub, &other.nullifier()));
+        assert!(!tampered.verify(&nullifier));
+        assert!(!tampered.verify(&other.nullifier()));
     }
 
     #[test]

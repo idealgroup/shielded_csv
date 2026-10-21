@@ -78,7 +78,7 @@ balance out of thin air) and no fee handling.
 
 ## Links
 
-- [Glass Coins protocol specification](docs/spec/spec.md) — local snapshot with [provenance](docs/spec/README.md)
+- [Glass Coins protocol specification](docs/spec.md) — local snapshot with [provenance](docs/spec/README.md)
 - [API.md](API.md) — the services' HTTP endpoints
 - [Architecture](docs/architecture.md) and [implementation status](docs/status.md)
 - The protocol specification reads as a book: `mdbook serve docs` (see [Contributing](CONTRIBUTING.md))

@@ -1,4 +1,4 @@
-//! Bincode wire helpers shared by the self-verifying RPC response types.
+//! Bincode wire helpers shared by the RPC response types.
 //!
 //! Every `*Response` in [`crate::vrpc`] / [`crate::archive`] serialises with
 //! bincode and decodes with a "exactly one value, no trailing bytes" check;

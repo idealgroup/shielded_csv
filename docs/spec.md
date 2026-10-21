@@ -16,7 +16,7 @@ This document outlines the key concepts, data structures, relations, and archite
 ### Sigils and finalisation
 Account state transitions and validity proofs are kept off-chain and periodically finalised on-chain. An outgoing coin becomes receivable only after the sender proves that the state containing it was finalised.
 
-![Sigils and finalisation](sigils.png)
+![Sigils and finalisation](spec/sigils.png)
 
 An account progresses through epochs. Within each epoch, it may perform multiple off-chain transitions. At the end of an epoch, it publishes a sigil committing to its final state:
 
@@ -204,7 +204,7 @@ Consensus verifies the BIP340 signature. The publication proof binds the account
 
 Consensus maintains an MMR with one leaf per Shielded CSV block.
 
-![Ledger accumulator](ledger.png)
+![Ledger accumulator](spec/ledger.png)
 
 Each leaf is:
 

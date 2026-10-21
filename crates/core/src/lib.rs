@@ -45,6 +45,8 @@ pub mod relations;
 
 pub mod transaction;
 
+pub mod validator;
+
 pub mod vrpc;
 
 pub mod wire;

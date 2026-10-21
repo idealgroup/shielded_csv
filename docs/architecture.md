@@ -48,7 +48,7 @@ binding empty; see [target validation](../CONTRIBUTING.md#browser-target).
 ## Services (one binary, `glass node`; `crates/node/src/cli.rs`)
 
 `glass node` runs one shared `Ledger<S>`, one DA scan loop, one committer. Config sections
-toggle roles (`[publisher] enable = true`, `[vrpc]`, `[archive]`), bitcoin.conf
+toggle roles (`[publisher] enable = true`, `[vrpc]`, `[archive]`, `[validator]`), bitcoin.conf
 style. The ledger takes the most capable shape any enabled role needs:
 
 - **Publisher** (`crates/node/src/publisher`) — accepts client transactions, enforces uniqueness
@@ -57,19 +57,31 @@ style. The ledger takes the most capable shape any enabled role needs:
   uniqueness proof whose SMT root isn't among the last B. It holds a `PublisherKey`
   — its **protocol identity**, which signs the bundles it publishes — but **no
   root-signing key**: the `ValidatorKey` that attests roots for clients lives on the
-  vRPC/archive, and `glass node` mints one of those and shares it across the enabled
-  serving services. Three distinct keys are in play: the DA *funding* key (`secret`,
+  validator role alone. Three distinct keys are in play: the DA *funding* key (`secret`,
   signs the Bitcoin tx — pure plumbing), the publisher identity
   (`[publisher] secret`), and the validator's root-signing key
-  (`validator_secret`).
-- **vRPC** (`crates/core/src/vrpc`, HTTP in `crates/node/src/vrpc.rs`) — signs the state root and serves non-inclusion / inclusion /
-  range / consistency proofs. `Vrpc` = `Pruned` (window queries only);
+  (`[validator] secret`).
+- **vRPC** (`crates/core/src/vrpc`, HTTP in `crates/node/src/vrpc.rs`) — serves non-inclusion / inclusion /
+  range / consistency proofs, each hash-only under the root it names. It holds no key, so anyone can run one. `Vrpc` = `Pruned` (window queries only);
   `FullVrpc` = `Archival`.
 - **Archive** (`crates/core/src/archive`, HTTP in `crates/node/src/archive.rs`) — `Ledger<Archival>` with unbounded retention; keeps
   all sigils and serves full-history inclusion + historical/range non-inclusion.
-  `ArchiveApi`.
+  `ArchiveApi`. Keyless, like the vRPC.
+- **Validator** (`crates/core/src/validator.rs`, HTTP in `crates/node/src/validator.rs`) — the one
+  permissioned role. It signs a root a client names if the node's ledger has had it, so it needs a
+  publisher, vRPC or archive enabled beside it. A wallet fetches proofs from any vRPC or archive and has
+  the root each verifies under signed here (`glass_wallet::validator::ValidatorClient`). Everything
+  that signs or verifies a root is in those three `validator` modules, and outside `glass-core` a
+  root is signed only through `ValidatorKey::attest`. The wallet's flows and the relations' receive
+  check handle an `AttestedRoot`, not a signature, so replacing the signature with a chain-state
+  proof leaves the proof services' messages unchanged. Two things sit outside those modules: the
+  pinned public key and the validator URL are configuration, carried by `Network`, the CLI flags and
+  the WASM `NetworkConfig` to the one place that builds a `ValidatorClient`; and the exploratory
+  `state::ledger::Validator` signs its own roots inside `glass-core`. An `AttestedRoot` records that
+  a signature was checked against the key its maker used; it cannot itself know that key is the
+  pinned one.
 
-HTTP endpoints for all three services are listed in [API.md](../API.md).
+HTTP endpoints for these services are listed in [API.md](../API.md).
 
 Config: one `glass_coins.toml`, CLI > file > default, `deny_unknown_fields`. See
 the [example config](../config/glass_coins.example.toml) and

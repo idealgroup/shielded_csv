@@ -1,7 +1,7 @@
 # Implementation status and spec differences
 
 This is an experimental demo: unaudited, incomplete, and unsuitable for real
-money. Compare implementation behavior with the [local protocol snapshot](spec/spec.md).
+money. Compare implementation behavior with the [local protocol snapshot](spec.md).
 Its [provenance](spec/README.md) records the source and retrieval date. The list
 below is an implementation guide, not an exhaustive conformance or security audit.
 
@@ -44,7 +44,11 @@ below is an implementation guide, not an exhaustive conformance or security audi
   history. Reorganisation handling, account rollback/migration, and recovery of
   received credits across forks remain future work.
 - **Validator trust remains.** Wallets pin the validator key and authenticate
-  roots outside the relations. Consistency proofs establish extension; they do
+  roots outside the relations. Only the validator role holds that key: vRPCs
+  and archives are keyless and anyone can run one, but every root a wallet
+  relies on is still one that single key signed. A signature says the root
+  was in the validator's history, not that it is current; freshness rests on
+  the publisher's anchor check at submit. Consistency proofs establish extension; they do
   not establish honest consensus execution or prevent validator equivocation.
 - **Coin proofs reveal metadata.** They expose the sent index, finalised count,
   sent root, and account anchor. Coins from the same account can be linked;

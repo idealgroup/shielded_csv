@@ -121,7 +121,7 @@ mod tests {
     fn accepts_a_correctly_derived_warm_genesis_account() {
         let mut vrpc = crate::testing::test_vrpc();
         vrpc.ingest_block(1, [crate::testing::bundle(&[crate::testing::sigil(1)])]);
-        let root = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let root = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let (salt, state) = valid_genesis(IDSeed([3u8; 32]), root);
 
         let account = genesis(salt, state);

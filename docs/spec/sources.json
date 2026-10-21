@@ -2,7 +2,7 @@
   "retrieved": "2026-10-01",
   "files": [
     {
-      "path": "spec.md",
+      "path": "../spec.md",
       "source": "https://hackmd.io/H7BO61ART0CazAh752K2eQ/download",
       "source_sha256": "3d2e0aa7faf4d7ab59536cf4075f16d6510e0997388ca706375bd68c443aa45c",
       "sha256": "fe98cc0c92fc82e77916dbf04b0d7754321a60c067e9483999e4568beb170f8f"

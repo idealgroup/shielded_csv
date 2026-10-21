@@ -107,7 +107,7 @@ mod tests {
     fn warm_vrpc_and_prior() -> (FullVrpc, StateRoot, super::super::Account) {
         let mut vrpc = crate::testing::test_vrpc();
         vrpc.ingest_block(1, [crate::testing::bundle(&[crate::testing::sigil(1)])]);
-        let root_at_from = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let root_at_from = vrpc.non_inclusion(Nullifier::RESERVED).root;
 
         let seed = IDSeed([1u8; 32]);
         let (_, prior) = crate::testing::genesis_account_at(seed, root_at_from);
@@ -118,7 +118,7 @@ mod tests {
     fn advances_ledger_state_once_consistency_checks_out() {
         let (mut vrpc, from, prior) = warm_vrpc_and_prior();
         vrpc.ingest_block(2, [crate::testing::bundle(&[crate::testing::sigil(2)])]);
-        let to = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let to = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let consistency = vrpc
             .root_consistency_between(&from, &to)
             .expect("a real gap to prove consistency over");
@@ -139,7 +139,7 @@ mod tests {
     fn advances_from_the_genesis_root_by_consistency_proof() {
         let mut vrpc = crate::testing::test_vrpc();
         vrpc.ingest_block(1, [crate::testing::bundle(&[crate::testing::sigil(1)])]);
-        let root = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let root = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let consistency = vrpc
             .root_consistency_between(&StateRoot::genesis(), &root)
             .expect("a proof from the genesis root");
@@ -163,7 +163,7 @@ mod tests {
     fn rejects_a_claimed_state_that_changes_another_field() {
         let (mut vrpc, from, prior) = warm_vrpc_and_prior();
         vrpc.ingest_block(2, [crate::testing::bundle(&[crate::testing::sigil(2)])]);
-        let to = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let to = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let consistency = vrpc
             .root_consistency_between(&from, &to)
             .expect("a real gap to prove consistency over");
@@ -182,9 +182,9 @@ mod tests {
     fn rejects_a_root_the_proof_does_not_chain() {
         let (mut vrpc, _from, prior) = warm_vrpc_and_prior();
         vrpc.ingest_block(2, [crate::testing::bundle(&[crate::testing::sigil(2)])]);
-        let mid = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let mid = vrpc.non_inclusion(Nullifier::RESERVED).root;
         vrpc.ingest_block(3, [crate::testing::bundle(&[crate::testing::sigil(3)])]);
-        let to = vrpc.non_inclusion(Nullifier::RESERVED).signed_root.root;
+        let to = vrpc.non_inclusion(Nullifier::RESERVED).root;
         // A proof over a different gap than the one claimed.
         let consistency = vrpc
             .root_consistency_between(&mid, &to)

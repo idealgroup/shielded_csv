@@ -31,7 +31,7 @@ done
 
 # The demo binds the default service ports. Recording against someone else's
 # node silently produces a wrong ledger, so refuse rather than film it.
-for port in 8080 8090 8100; do
+for port in 8080 8090 8100 8120; do
   if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
     echo "port $port is in use — stop what is listening before recording" >&2
     exit 1
