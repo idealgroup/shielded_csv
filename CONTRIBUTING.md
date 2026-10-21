@@ -31,7 +31,10 @@ Rust changes. For documentation-only changes, review the edited text and links.
 It currently contains only the protocol specification and its sources page; the
 implementation guides stay as Markdown in the repository. Run `mdbook build docs`
 (output in `target/book`) to check rendering. Math needs the preprocessor:
-`cargo install mdbook-katex`. Pushes to `main` that touch `docs/` publish the
+`cargo install mdbook-katex`. It renders only math inside `$...$` or `$$...$$`
+(wrap LaTeX environments such as `align*` in `$$`), and a "Rendering failed"
+warning means a formula was published as raw LaTeX; the workflow fails on both.
+Pushes to `main` that touch `docs/` publish the
 book to a public GitHub Pages site ([workflow](.github/workflows/book.yml)).
 Anything added to `SUMMARY.md` or linked from a page in it becomes public.
 
