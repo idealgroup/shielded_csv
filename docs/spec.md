@@ -97,6 +97,26 @@ The publisher collects sigils into bundles, signs the bundles, and submits them 
 
 In the initial iteration, the publisher and validator are the same party. Publisher signatures may provide preconfirmations, but do not replace the publication and exclusion evidence required by the account relations.
 
+### Wallet
+The wallet is the client-side implementation of the account relations. It holds the plaintext account state and keys, and follows these rules, which are not enforced by any circuit.
+
+#### Genesis key generation
+The client generates $P$ and $\mathsf{salt}$ outside the circuit. It should derive $P$ from its seed and $\ell$, so that no two of its accounts share a genesis key.
+
+#### Signing and retries
+A publication key must have at most one live sigil. Retransmitting an identical signed sigil is permitted; signing a changed commitment or anchor under the same key is not, while the earlier sigil may still be accepted.
+
+Before replacing a submitted candidate, the client establishes that:
+
+* the old sigil anchor is no longer admissible for the next publication block; and
+* the account’s publication key has not appeared from the account anchor through the current authenticated tip.
+
+The client then discards the old candidate and signs the current state.
+
+An unsuccessful publication does not itself execute an account transition. A successfully published candidate must be applied to its exact committed state.
+
+Historical exclusion, rather than the signing policy, prevents a later publication under the same key from being accepted as another valid finalisation.
+
 ## System parameters
 A Shielded CSV block corresponds to a DA block containing at least one sigil accepted under the Shielded CSV consensus rules. DA blocks containing no accepted sigils do not advance Shielded CSV height.
 
@@ -307,7 +327,8 @@ The predecessor proofs and commitment-opening witnesses are implicit in the rela
 
 #### Subroutines
 
-##### a) $\mathsf{updateLedgerState}$
+**a) $\mathsf{updateLedgerState}$**
+
 After $\mathsf{Genesis}$, this is the only subroutine that changes an account’s ledger root. Its callers specify which other fields change or remain equal.
 
 $$
@@ -318,7 +339,8 @@ Constraints:
 * Verify that $\sigma.\mathsf{ledgerState}$ is a prefix of $\ell$.
 * Set $\sigma'.\mathsf{ledgerState}:=\ell$.
 
-##### b) $\mathsf{verifySigil}$
+**b) $\mathsf{verifySigil}$**
+
 Checks that $\xi$ is the first publication of the account’s publication key at or after its account anchor and commits to the exact state $\Sigma$.
 
 $$
@@ -341,7 +363,8 @@ Constraints:
   Each snapshot is authenticated under a ledger root of which $\ell_{\mathsf{pub}}$ is an extension, shown by a consistency proof; a snapshot authenticated under $\ell_{\mathsf{pub}}$ itself needs no consistency proof.
 * The publication block follows the exclusion endpoint by at most $B$ blocks: $1\le n-t\le B.$ In other words, the client’s exclusion interval and consensus’s uniqueness window together cover all possible earlier publications from the account anchor through publication.
 
-##### c) $\mathsf{applySigil}$
+**c) $\mathsf{applySigil}$**
+
 $\mathsf{Ratchet}$ uses this subroutine.
 
 $$
@@ -364,14 +387,16 @@ The input must be the exact state committed by the published sigil. Changes to a
 #### 0. Genesis
 $\mathsf{Genesis}$ requires no on-chain publication. The account may receive coins before its first finalisation.
 
-##### Private inputs:
+Private inputs:
+
 * Genesis ledger root $\ell$.
 * Genesis publication key $P$.
 * Salt $\mathsf{salt}$.
 * Newly generated next nullifier key.
 * Output account state $\sigma$.
 
-##### Constraints:
+Constraints:
+
 * Set $\sigma.\mathsf{id}:=\mathsf{H}(\ell,P,\mathsf{salt})$.
 * Set $\sigma.\mathsf{ledgerState}:=\ell$.
 * Set $\sigma.\mathsf{anchor}:=\ell$.
@@ -386,23 +411,6 @@ No other transition changes $\mathsf{id}$ or $\mathsf{pubkey}$, and only $\maths
 
 > **Soundness note.** Two genesis states with the same ID carry the same publication key $P$ and account anchor $\ell$. The first publication of $P$ at or after $\ell$ excludes every later one via $\mathsf{verifySigil}$, so at most one of them is finalised. A coin credited to both is therefore spent at most once.
 $P$ may have been published before $\ell$. Every sigil committing to this account binds $\mathsf{id}$ through $\mathsf{cm}(\Sigma)$ and hence $\ell$, so it is published after $\ell$. A publication under another ID commits to a different state and cannot be applied here.
-
-##### Genesis key generation
-The client generates $P$ and $\mathsf{salt}$ outside the circuit. It should derive $P$ from its seed and $\ell$, so that no two of its accounts share a genesis key.
-
-##### Signing and retries
-A publication key must have at most one live sigil. Retransmitting an identical signed sigil is permitted; signing a changed commitment or anchor under the same key is not, while the earlier sigil may still be accepted.
-
-Before replacing a submitted candidate, the client establishes that:
-
-* the old sigil anchor is no longer admissible for the next publication block; and
-* the account’s publication key has not appeared from the account anchor through the current authenticated tip.
-
-The client then discards the old candidate and signs the current state.
-
-An unsuccessful publication does not itself execute an account transition. A successfully published candidate must be applied to its exact committed state.
-
-Historical exclusion, rather than the signing policy, prevents a later publication under the same key from being accepted as another valid finalisation.
 
 #### 1. Update ledger state
 
