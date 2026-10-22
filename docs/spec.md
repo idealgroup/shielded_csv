@@ -12,7 +12,66 @@ This document outlines the key concepts, data structures, relations, and archite
 ### Sigils and finalisation
 Account state transitions and validity proofs are kept off-chain and periodically finalised on-chain. An outgoing coin becomes receivable only after the sender proves that the state containing it was finalised.
 
-![Sigils and finalisation](spec/sigils.png)
+$$
+\begin{tikzpicture}[
+  font=\small,
+  boxed/.style={text=black!95},
+  state/.style={draw, dashed, rounded corners=2pt, minimum width=3.3cm, align=center, inner sep=6pt, boxed},
+  final/.style={state, solid},
+  sigil/.style={draw, rounded corners=3pt, inner sep=6pt, boxed},
+  e1/.style={fill=green!14}, e2/.style={fill=violet!12}, e3/.style={fill=blue!12},
+  c1/.style={fill=green!32}, c2/.style={fill=violet!26},
+  edge/.style={thick, ->, >=stealth},
+  lbl/.style={font=\scriptsize\itshape},
+  fields/.style={font=\scriptsize},
+]
+
+% ---------------- Off-chain states ----------------
+\node[state, e1] (s1m) at (0, 0)
+  {$\sigma_{1,m}$\\[3pt] \begin{tabular}{@{}l@{}}\scriptsize$\mathsf{anchor}=\ell_0$\\\scriptsize$\mathsf{pubkey}=P_1$\\\scriptsize$\mathsf{nullifier}=P_2$\end{tabular}};
+\node[state, e2] (s21) at (5.2, 0)
+  {$\sigma_{2,1}$\\[3pt] \begin{tabular}{@{}l@{}}\scriptsize$\mathsf{anchor}=\ell_1$\\\scriptsize$\mathsf{pubkey}=P_2$\\\scriptsize$\mathsf{nullifier}=P_3$\end{tabular}};
+\node (dots) at (8.3, 0) {$\cdots$};
+\node[state, e2] (s2n) at (11.4, 0)
+  {$\sigma_{2,n}$\\[3pt] \begin{tabular}{@{}l@{}}\scriptsize$\mathsf{anchor}=\ell_1$\\\scriptsize$\mathsf{pubkey}=P_2$\\\scriptsize$\mathsf{nullifier}=P_3$\end{tabular}};
+\node[state, e3] (s31) at (16.6, 0)
+  {$\sigma_{3,1}$\\[3pt] \begin{tabular}{@{}l@{}}\scriptsize$\mathsf{anchor}=\ell_2$\\\scriptsize$\mathsf{pubkey}=P_3$\\\scriptsize$\mathsf{nullifier}=P_4$\end{tabular}};
+
+% ---------------- Committed states ----------------
+\node[final, c1] (S1) at (0, 3.3)
+  {$\Sigma_1=\sigma_{1,m}$\\[3pt] \begin{tabular}{@{}l@{}}\scriptsize$\mathsf{anchor}=\ell_0$\\\scriptsize$\mathsf{pubkey}=P_1$\\\scriptsize$\mathsf{nullifier}=P_2$\end{tabular}};
+\node[final, c2] (S2) at (11.4, 3.3)
+  {$\Sigma_2=\sigma_{2,n}$\\[3pt] \begin{tabular}{@{}l@{}}\scriptsize$\mathsf{anchor}=\ell_1$\\\scriptsize$\mathsf{pubkey}=P_2$\\\scriptsize$\mathsf{nullifier}=P_3$\end{tabular}};
+
+% ---------------- Sigils on the DA layer ----------------
+\node[sigil, c1] (X1) at (0, 6.4) {$\xi_1=(P_1,\mathsf{cm}(\Sigma_1),\mathsf{anchor}_1,\mathsf{sig}_1)$};
+\node[lbl, above=2pt of X1] {accepted in the block with ledger root $\ell_1$};
+\node[sigil, c2] (X2) at (11.4, 6.4) {$\xi_2=(P_2,\mathsf{cm}(\Sigma_2),\mathsf{anchor}_2,\mathsf{sig}_2)$};
+\node[lbl, above=2pt of X2] {accepted in the block with ledger root $\ell_2$};
+
+\draw[dashed] (-2.2, 5.0) -- (18.8, 5.0);
+\node[lbl, anchor=south east] at (18.8, 5.05) {on-chain};
+\node[lbl, anchor=north east] at (18.8, 4.95) {off-chain};
+
+% ---------------- Transitions ----------------
+\draw[edge] (s1m.north) -- (S1.south) node[midway, right=3pt, lbl, align=left] {epoch 1 ends};
+\draw[edge] (S1.north) -- (X1.south) node[midway, right=3pt, lbl] {sign and publish};
+\draw[edge] (X1.east) -| (3.2, 0) -- (s21.west);
+\node[lbl, anchor=east] at (3.05, -0.7) {Ratchet};
+\node[lbl, align=left, anchor=west] at (3.3, 1.4) {verifies $\Pi_1$ under $\ell_1$};
+
+\draw[edge] (s21.east) -- (dots.west);
+\draw[edge] (dots.east) -- (s2n.west);
+\node[lbl, align=center] at (8.3, 1.45) {Send, Receive,\\Update ledger state};
+
+\draw[edge] (s2n.north) -- (S2.south) node[midway, right=3pt, lbl] {epoch 2 ends};
+\draw[edge] (S2.north) -- (X2.south) node[midway, right=3pt, lbl] {sign and publish};
+\draw[edge] (X2.east) -| (14.6, 0) -- (s31.west);
+\node[lbl, anchor=east] at (14.45, -0.7) {Ratchet};
+\node[lbl, align=left, anchor=west] at (14.7, 1.4) {verifies $\Pi_2$ under $\ell_2$};
+
+\end{tikzpicture}
+$$
 
 An account progresses through epochs. Within each epoch, it may perform multiple off-chain transitions. At the end of an epoch, it publishes a sigil committing to its final state:
 
@@ -294,7 +353,93 @@ Consensus verifies the BIP340 signature of every published sigil; the deposit si
 
 Consensus maintains an MMR with one leaf per Shielded CSV block.
 
-![Ledger accumulator](spec/ledger.png)
+$$
+\begin{tikzpicture}[
+  font=\small,
+  boxed/.style={text=black!95},
+  node/.style={draw, rounded corners=2pt, minimum width=2.2cm, minimum height=0.7cm, fill=blue!8, boxed},
+  peak/.style={node, fill=blue!16},
+  root/.style={node, fill=blue!28, minimum width=3.2cm, thick},
+  leafbox/.style={node, fill=green!12, minimum width=4.2cm},
+  sub/.style={draw, isosceles triangle, shape border rotate=90, isosceles triangle stretches,
+              minimum width=1.0cm, minimum height=0.8cm, fill=orange!15},
+  item/.style={draw, rounded corners=1pt, minimum width=0.85cm, minimum height=0.55cm, fill=red!10, boxed},
+  merge/.style={item, fill=red!22},
+  dep/.style={item, fill=teal!12},
+  edge/.style={thick},
+  bag/.style={thick, dashed},
+  proof/.style={ultra thick, red!75!black},
+  dproof/.style={ultra thick, teal},
+  lbl/.style={font=\scriptsize\itshape},
+]
+
+% ---------------- Ledger MMR ----------------
+\node[root] (root) at (5.6, 4.6) {ledger root $\ell$ $=$ MMR root};
+\node[peak] (p0) at (2.5, 3.0) {$H(\mathsf{leaf}_0 \,\Vert\, \mathsf{leaf}_1)$};
+
+\node[leafbox] (l0) at (0.0, 1.2)  {$\mathsf{leaf}_0 = H(0 \Vert \varnothing \Vert \varnothing)$};
+\node[leafbox] (l1) at (5.0, 1.2)  {$\mathsf{leaf}_1 = H(n_1 \Vert s_1 \Vert t_1)$};
+\node[leafbox] (l2) at (11.0, 1.2) {$\mathsf{leaf}_2 = H(n_2 \Vert s_2 \Vert t_2)$};
+
+\draw[edge] (p0) -- (l0);
+\draw[edge] (p0) -- (l1);
+\draw[bag]  (root) -- (p0) node[midway, above left, lbl] {bag peaks};
+\draw[bag]  (root) -- (l2.north);
+
+\node[lbl, below=1pt of l0] {height 0: genesis leaf, empty roots};
+\node[lbl, below=1pt of l1] {height 1};
+\node[lbl, below=1pt of l2] {height 2 (tip), $h(\ell)=2$};
+
+\node[lbl, anchor=west] at (13.7, 4.5)
+  {\parbox{5.0cm}{append-only: one leaf per DA block\\with accepted sigils; the Shielded\\CSV height is the leaf index.\\An older root is a prefix of a\\newer one (history proof).}};
+
+\node[lbl, anchor=west] at (13.7, 2.4)
+  {\parbox{5.0cm}{$n_i$: DA block height\\$s_i$: smtRoot, nullifiers of the last\\\quad $B$ blocks --- exclusion proofs\\$t_i$: sigilRoot, the accepted sigils,\\\quad the deposit sigil first}};
+
+% ---------------- Collapsed subtrees under height 1 ----------------
+\node[sub] (sub1s) at (4.3, -0.9) {};
+\node[sub] (sub1t) at (5.7, -0.9) {};
+\draw[edge] (l1.250) -- (sub1s.north);
+\draw[edge] (l1.290) -- (sub1t.north);
+\node[lbl] at (4.3, -1.35) {$s_1$};
+\node[lbl] at (5.7, -1.35) {$t_1$};
+
+% ---------------- Height 2, expanded ----------------
+% Window SMT after block 2.
+\node[sub, minimum width=2.0cm, minimum height=1.4cm] (smt2) at (9.6, -1.4) {};
+\node[font=\scriptsize, align=center, boxed] at (9.6, -1.45) {window\\SMT $s_2$};
+\draw[edge] (l2.250) -- (smt2.north);
+
+% Sigil tree of block 2: the deposit sigil and two published sigils.
+\node[merge] (t2) at (13.6, -1.0) {$t_2$};
+\draw[edge] (l2.310) -- (t2.north);
+\node[merge] (m01) at (12.7, -2.2) {$m$};
+\node[item] (x2) at (14.5, -2.2) {$\xi_2$};
+\node[dep] (x0) at (12.1, -3.4) {$\xi_{\mathrm{dep}}$};
+\node[item] (x1) at (13.3, -3.4) {$\xi_1$};
+\draw[edge] (t2) -- (m01);
+\draw[edge] (t2) -- (x2);
+\draw[edge] (m01) -- (x0);
+\draw[edge] (m01) -- (x1);
+\node[lbl, align=center] at (13.6, -4.2)
+  {accepted sigils $\xi_j=(\mathrm{nullifier},\mathrm{cm},\mathrm{anchor},\mathrm{sig})$\\in acceptance order};
+\node[lbl, text=teal, anchor=east, align=right] at (11.4, -3.1)
+  {$\xi_{\mathrm{dep}}=(P_{\mathrm{dep}}(\ell_1),\mathrm{cm}(\Sigma_{\mathrm{dep}}),\ell_1,\bot)$\\inserted by consensus; $\Sigma_{\mathrm{dep}}$'s\\sent coins are block $n_2$'s deposits};
+
+% ---------------- Proof paths ----------------
+\draw[proof, ->] (x1.north) -- (m01.south east);
+\draw[proof, ->] (m01.north) -- (t2.south west);
+\draw[proof, ->] (t2.north) -- (l2.south east);
+\draw[proof, ->] (l2.north) -- (root.south east);
+\node[lbl, text=red!90!white, anchor=west] at (15.3, -1.0)
+  {\parbox{4.2cm}{publication proof for $\xi_1$:\\path to $t_2$, then $\mathsf{leaf}_2$ as\\the newest leaf under $\ell_{\mathrm{pub}}$}};
+
+\draw[dproof, ->] (x0.north) -- (m01.south west);
+\node[lbl, text=teal, anchor=west] at (15.3, -2.6)
+  {\parbox{4.2cm}{a deposit coin proof carries the\\same kind of proof for $\xi_{\mathrm{dep}}$\\in place of an account proof}};
+
+\end{tikzpicture}
+$$
 
 Each leaf is:
 

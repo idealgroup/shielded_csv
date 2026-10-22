@@ -1,0 +1,6 @@
+/* mdbook-tikz sizes its inline SVG figures in em, which can exceed the text
+   column; let them shrink to fit. */
+div[style="margin:1em 0"] > svg {
+  max-width: 100%;
+  height: auto;
+}

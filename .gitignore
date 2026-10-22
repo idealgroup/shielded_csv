@@ -1,4 +1,5 @@
 /target
+/docs/.mdbook-tikz-cache
 /result
 /glass_coins.toml
 docs/demo-raw.gif

@@ -12,8 +12,7 @@ AGENTS.md                      project map and shared non-negotiables
 CLAUDE.md -> AGENTS.md          Claude entry point
 GEMINI.md -> AGENTS.md          Gemini entry point
 docs/                          maintained implementation guides (an mdBook)
-docs/spec.md                   protocol specification
-docs/spec/                     its figures
+docs/spec.md                   protocol specification, figures included
 .agents/skills/                canonical domain workflows
 .claude/skills/<name> -> ../../.agents/skills/<name>
 .gemini/skills/<name> -> ../../.agents/skills/<name>

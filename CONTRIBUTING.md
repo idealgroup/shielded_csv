@@ -34,6 +34,11 @@ guides stay as Markdown in the repository. Run `mdbook build docs`
 `cargo install mdbook-katex`. It renders only math inside `$...$` or `$$...$$`
 (wrap LaTeX environments such as `align*` in `$$`), and a "Rendering failed"
 warning means a formula was published as raw LaTeX; the workflow fails on both.
+Figures are TikZ in `$$...$$` blocks, rendered to inline SVG by `mdbook-tikz`
+(`cargo install mdbook-tikz`), which needs `pdflatex` and `pdf2svg` on `PATH`
+(`brew install pdf2svg` on macOS; the workflow lists the Ubuntu packages). A
+figure that fails to compile shows its error on the page, and the workflow
+fails.
 Pushes to `main` that touch `docs/` publish the
 book to a public GitHub Pages site ([workflow](.github/workflows/book.yml)).
 Anything added to `SUMMARY.md` or linked from a page in it becomes public.
