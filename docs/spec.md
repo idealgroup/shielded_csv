@@ -7,10 +7,6 @@ Shielded CSV is a private payments protocol designed for maximum throughput and 
 
 This document outlines the key concepts, data structures, relations, and architecture of a minimum viable version of Shielded CSV, instantiated as a metaprotocol on Bitcoin. It treats cryptographic primitives, including zk-SNARKs, as black boxes.
 
-**Table of contents**
-
-[toc]
-
 ## Key concepts
 
 ### Sigils and finalisation

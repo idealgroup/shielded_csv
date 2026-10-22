@@ -12,8 +12,8 @@ AGENTS.md                      project map and shared non-negotiables
 CLAUDE.md -> AGENTS.md          Claude entry point
 GEMINI.md -> AGENTS.md          Gemini entry point
 docs/                          maintained implementation guides (an mdBook)
-docs/spec.md                   protocol specification snapshot
-docs/spec/                     its figures and provenance
+docs/spec.md                   protocol specification
+docs/spec/                     its figures
 .agents/skills/                canonical domain workflows
 .claude/skills/<name> -> ../../.agents/skills/<name>
 .gemini/skills/<name> -> ../../.agents/skills/<name>
@@ -84,6 +84,6 @@ small Rust protocol workspace; they do not require a custom agent runtime.
 | [Gemini CLI: context](https://geminicli.com/docs/cli/gemini-md/) and [skills](https://geminicli.com/docs/cli/skills/) | Supply the default `GEMINI.md` entry point and shared workspace skills |
 | [Agent Skills specification](https://agentskills.io/specification) | Portable `name`/`description` metadata and skill bodies that link to local references |
 
-Protocol snapshots are kept locally because they are needed to work on the code.
-Vendor documentation is cited here as rationale and compatibility guidance; it
+The protocol specification is maintained in this repository because it is
+needed to work on the code. Vendor documentation is cited here as rationale and compatibility guidance; it
 does not need to be fetched for ordinary repository work.
