@@ -6,9 +6,8 @@ description: Compare Glass Coins relations, proof statements, or protocol format
 # Review a protocol constraint
 
 Read [relations](../../../docs/relations.md), [current gaps](../../../docs/status.md),
-and the relevant section of the [local spec](../../../docs/spec.md).
-Check [snapshot provenance](../../../docs/spec/README.md) before calling it current
-upstream guidance. Commands run from the repo root.
+and the relevant section of the [specification](../../../docs/spec.md). Commands
+run from the repo root.
 
 1. Write the constraint in terms of inputs, claimed output, and what must remain
    equal. Distinguish the account anchor, latest ledger state, sigil anchor, and

@@ -1,2 +1,0 @@
-# Preserve imported Markdown bytes, including upstream whitespace.
-docs/spec.md -text -whitespace

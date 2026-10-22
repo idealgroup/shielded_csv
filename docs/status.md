@@ -1,9 +1,8 @@
 # Implementation status and spec differences
 
 This is an experimental demo: unaudited, incomplete, and unsuitable for real
-money. Compare implementation behavior with the [local protocol snapshot](spec.md).
-Its [provenance](spec/README.md) records the source and retrieval date. The list
-below is an implementation guide, not an exhaustive conformance or security audit.
+money. Compare implementation behavior with the [protocol specification](spec.md).
+The list below is an implementation guide, not an exhaustive conformance or security audit.
 
 ## Implemented checks
 
@@ -62,7 +61,7 @@ below is an implementation guide, not an exhaustive conformance or security audi
 | Coin identifiers | Relation enforces `coin_identifier` over the post-debit state, index, recipient, amount | Spec permits a recipient-unique identifier without prescribing this derivation |
 | Publication lookup | `/inclusion/{nullifier}` returns the first matching stored publication | Spec lookup also takes the account anchor and returns the first publication at or after it; the endpoint has no anchor parameter |
 
-The snapshot already specifies the received SMT, immutable sent accumulator with
+The specification already specifies the received SMT, immutable sent accumulator with
 a finalised watermark, proof-supplied coin time, the hash-bound genesis key,
 history MMR genesis leaf, and archive publication serving. These are not open divergences.
 

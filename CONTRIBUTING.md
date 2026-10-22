@@ -28,8 +28,8 @@ restriction and the failing command rather than claiming a pass.
 Run the smallest relevant test while iterating, then the Rust checks above for
 Rust changes. For documentation-only changes, review the edited text and links.
 `docs/` is an mdBook whose chapters are listed in [docs/SUMMARY.md](docs/SUMMARY.md).
-It currently contains only the protocol specification and its sources page; the
-implementation guides stay as Markdown in the repository. Run `mdbook build docs`
+It currently contains only the protocol specification; the implementation
+guides stay as Markdown in the repository. Run `mdbook build docs`
 (output in `target/book`) to check rendering. Math needs the preprocessor:
 `cargo install mdbook-katex`. It renders only math inside `$...$` or `$$...$$`
 (wrap LaTeX environments such as `align*` in `$$`), and a "Rendering failed"
