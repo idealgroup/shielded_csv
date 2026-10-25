@@ -76,7 +76,7 @@ impl FileStorage {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
             }
         }
         let lock = owner_only()
@@ -102,6 +102,14 @@ impl FileStorage {
         use std::io::Write;
         let tmp = sibling(&self.path, "tmp");
         let mut file = owner_only().write(true).truncate(true).open(&tmp)?;
+        // `owner_only` sets the mode only when it creates the file; a leftover
+        // temporary file keeps whatever mode it has, which the rename would
+        // hand to the keyfile.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         file.write_all(contents)?;
         file.sync_all()?;
         std::fs::rename(&tmp, &self.path)?;

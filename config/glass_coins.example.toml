@@ -30,7 +30,8 @@ enable = true
 # the DA funding `secret` and from `[validator] secret`. Unset uses the public
 # demo key, which anyone with the repository can sign with: the node then pins a
 # publisher that is not permissioned, and warns at startup.
-#secret = "3333333333333333333333333333333333333333333333333333333333333333"
+# (Uncommented, this is the demo key itself; `pubkey` below is its public key.)
+#secret = "2222222222222222222222222222222222222222222222222222222222222222"
 # The publisher's public key (hex, x-only): the one publisher whose bundles the
 # ledger accepts. Required on a node that does not publish; derived from
 # `secret` on one that does, which refuses a mismatch. Wallets check the

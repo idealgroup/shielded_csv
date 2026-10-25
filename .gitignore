@@ -2,6 +2,12 @@
 /docs/.mdbook-tikz-cache
 /result
 /glass_coins.toml
+/config/glass_coins.toml
+
+# Deploy secrets and local keyfiles
+node.env
+.env
+*.bin
 docs/demo-raw.gif
 .data/
 

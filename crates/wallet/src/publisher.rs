@@ -2,9 +2,13 @@
 //! `glass_node::publisher::server`).
 
 use crate::rpc::HttpClient;
-use crate::transport::{SharedTransport, TransportError, UNBOUNDED};
+use crate::transport::{SharedTransport, TransportError};
 use glass_core::claim::sigil::Signature;
 use glass_core::transaction::Transaction;
+
+/// The most a publisher may answer with: a receipt signature or a short JSON
+/// status.
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// A thin HTTP client for a publisher endpoint. Wraps the shared
 /// [`HttpClient`] for construction/base-URL, but keeps its own request shapes
@@ -119,7 +123,7 @@ impl PublisherClient {
                 &self.http.url("tx"),
                 "application/octet-stream",
                 tx.to_bytes(),
-                UNBOUNDED,
+                MAX_RESPONSE_BYTES,
             )
             .await?;
         if res.is_success() {
@@ -139,7 +143,7 @@ impl PublisherClient {
         let res = self
             .http
             .transport()
-            .get(&self.http.url("status"), UNBOUNDED)
+            .get(&self.http.url("status"), MAX_RESPONSE_BYTES)
             .await?;
         if !res.is_success() {
             return Err(ClientError::Rejected {

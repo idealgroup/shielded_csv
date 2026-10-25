@@ -77,6 +77,7 @@ where
         )
         .with_state(vrpc)
         .merge(index.router())
+        .layer(crate::rpc::timeout())
         .layer(crate::rpc::cors())
 }
 

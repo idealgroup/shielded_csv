@@ -72,6 +72,7 @@ pub fn router<A: ArchiveApi + Send + 'static>(
         )
         .with_state(archive)
         .merge(index.router())
+        .layer(crate::rpc::timeout())
         .layer(crate::rpc::cors())
 }
 

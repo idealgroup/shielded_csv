@@ -68,6 +68,7 @@ where
         .route("/status", get(status::<D, S>))
         .route("/tx", post(submit_tx::<D, S>))
         .with_state(AppState { publisher })
+        .layer(crate::rpc::timeout())
         .layer(crate::rpc::cors())
 }
 

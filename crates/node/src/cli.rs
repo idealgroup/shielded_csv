@@ -151,7 +151,16 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         Some(hex) => {
             SecretKey::from_str(&hex).context("parsing [validator] secret as a hex key")?
         }
-        None => SecretKey::from_slice(&[0x11; 32]).expect("fixed demo key is valid"),
+        None => {
+            if file.validator.enable.unwrap_or(false) {
+                eprintln!(
+                    "warning: [validator] secret is not set, so the validator signs roots with \
+                     the public demo key; anyone with the repository can sign roots that wallets \
+                     pinning this validator accept. Set [validator] secret to a private key."
+                );
+            }
+            SecretKey::from_slice(&[0x11; 32]).expect("fixed demo key is valid")
+        }
     };
 
     // The publisher's protocol identity: what it signs bundles with, and what

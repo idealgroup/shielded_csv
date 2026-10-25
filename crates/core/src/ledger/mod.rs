@@ -49,7 +49,7 @@ mod snapshots;
 pub mod state;
 mod store;
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -862,6 +862,7 @@ impl<I: SigilStore> Ledger<I> {
     ) -> BlockOutcome {
         let mut accepted: Vec<SigilRecord> = Vec::new();
         let mut nullifiers: Vec<Nullifier> = Vec::new();
+        let mut seen: HashSet<Nullifier> = HashSet::new();
         let mut publishers: Vec<PublicKey> = Vec::new();
         let mut rejected = 0usize;
         // Computed once per block, against the history as it stood entering
@@ -883,9 +884,10 @@ impl<I: SigilStore> Ledger<I> {
                 let valid = nullifier != Nullifier::RESERVED
                     && sigil.verify(&sigil.sig)
                     && (leaving.contains(&nullifier) || !self.window.is_spent(&nullifier))
-                    && !nullifiers.contains(&nullifier)
+                    && !seen.contains(&nullifier)
                     && fresh_anchors.contains(&sigil.anchor);
                 if valid {
+                    seen.insert(nullifier);
                     nullifiers.push(nullifier);
                     accepted.push(SigilRecord::of(sigil, bundle.publisher));
                     if !publishers.contains(&bundle.publisher) {
