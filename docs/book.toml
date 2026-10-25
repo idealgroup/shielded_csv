@@ -9,9 +9,21 @@ src = "."
 build-dir = "../target/book"
 create-missing = false
 
+# Figures are TikZ in $$...$$ blocks, rendered to inline SVG by mdbook-tikz,
+# which needs pdflatex and pdf2svg on PATH. It runs before katex so the
+# math renderer never sees them.
+[preprocessor.tikz]
+command = "mdbook-tikz"
+before = ["katex"]
+preamble = '''
+\usepackage{amsmath,amssymb}
+\usetikzlibrary{positioning,shapes.geometric,calc}
+'''
+
 [preprocessor.katex]
 after = ["links"]
 
 [output.html]
 site-url = "/shielded_csv/"
 additional-js = ["page-fixes.js"]
+additional-css = ["book.css"]

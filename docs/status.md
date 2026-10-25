@@ -36,9 +36,18 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   the publisher cannot authenticate a client-chosen account anchor without PCD.
   Tiled range evidence is an unbounded `Vec`; recursive folding into a fixed-size
   proof is future work. See [lifetime uniqueness](consensus.md#lifetime-uniqueness-range-non-inclusion).
-- **No bridge or fees.** `mint` creates demo value without a deposit. Publishers
-  have no accounts or fee-coin completion flow. Publisher attribution is present,
-  but payment to that publisher is not implemented.
+- **No bridge or fees.** The [spec's deposit flow](spec.md#deposit-flow) (per-block
+  deposit account, consensus-inserted deposit sigil, deposit case of the coin
+  proof) is not implemented; the ledger has no deposit extraction and
+  `CoinProof` has no deposit case. `mint` creates demo value without a deposit. **TODO:** remove `mint`
+  once deposits land. Publishers have no accounts or fee-coin completion flow.
+  Publisher attribution is present, but payment to that publisher is not implemented.
+- **Deposit dust is unbounded.** The spec's deposit account holds every deposit
+  of a DA block, so a recipient rebuilds an accumulator with one leaf per
+  deposit in that block, and spam outputs to `BRIDGE_SCRIPT` grow it and the
+  bridge's UTXO set at the spammer's L1 fee cost alone. No minimum deposit value
+  is specified; the alternatives are a consensus minimum or one deposit account
+  per deposit output at one sigil per deposit.
 - **No fork recovery.** Ingest requires a recent root from the local ledger's
   history. Reorganisation handling, account rollback/migration, and recovery of
   received credits across forks remain future work.
@@ -58,7 +67,7 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 | Topic | Current implementation | Spec / next decision |
 | --- | --- | --- |
 | Ephemeral keys | BIP32 children derived from `(seed, ID accumulator, index)`, the genesis key included | Spec requests freshly sampled keys; retain this difference explicitly until key generation is changed |
-| Coin identifiers | Relation enforces `coin_identifier` over the post-debit state, index, recipient, amount | Spec permits a recipient-unique identifier without prescribing this derivation |
+| Coin identifiers | Relation enforces `coin_identifier` over the post-debit state, index, recipient, amount, and the receiver keys `receivedCoins` by it directly | Spec leaves the leaf's `coinTag` to the sender but keys the receiver by `coinID = H_send(coinTag)`, derived inside the coin proof; deposit coins use `H_dep`, so no sent coin can collide with one. The implementation has neither the derivation nor the domain split |
 | Publication lookup | `/inclusion/{nullifier}` returns the first matching stored publication | Spec lookup also takes the account anchor and returns the first publication at or after it; the endpoint has no anchor parameter |
 
 The specification already specifies the received SMT, immutable sent accumulator with
