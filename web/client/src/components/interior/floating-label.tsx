@@ -128,6 +128,7 @@ export type FloatingLabelInputProps = {
   disabled?: boolean;
   readOnly?: boolean;
   inputRef?: React.Ref<HTMLInputElement>;
+  trailing?: React.ReactNode;
   className?: string;
 };
 
@@ -150,6 +151,7 @@ export function FloatingLabelInput({
   disabled = false,
   readOnly = false,
   inputRef,
+  trailing,
   className = "",
 }: FloatingLabelInputProps) {
   const auto = useId();
@@ -214,8 +216,9 @@ export function FloatingLabelInput({
             fieldProps.onChange(event);
             onChange?.(event.currentTarget.value, event);
           }}
-            className="absolute inset-0 h-full w-full rounded-[9px] bg-transparent px-3 py-0 text-[13px] leading-[20px] text-black outline-none focus-visible:outline-none disabled:cursor-not-allowed dark:text-white"
+            className={`absolute inset-0 h-full w-full rounded-[9px] bg-transparent px-3 py-0 text-[13px] leading-[20px] text-black outline-none focus-visible:outline-none disabled:cursor-not-allowed dark:text-white ${trailing ? "pr-20" : ""}`}
           />
+          {trailing && <div className="absolute inset-y-0 right-1.5 flex items-center">{trailing}</div>}
         </div>
 
         <motion.label

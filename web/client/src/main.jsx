@@ -337,6 +337,7 @@ const SHARE_ICON = "M240-80q-33 0-56.5-23.5T160-160v-400q0-33 23.5-56.5T240-640h
 const SCAN_ICON = "M80-680v-200h200v80H160v120H80Zm0 600v-200h80v120h120v80H80Zm600 0v-80h120v-120h80v200H680Zm120-600v-120H680v-80h200v200h-80ZM700-260h60v60h-60v-60Zm0-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm120-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm240-320v240H520v-240h240ZM440-440v240H200v-240h240Zm0-320v240H200v-240h240Zm-60 500v-120H260v120h120Zm0-320v-120H260v120h120Zm320 0v-120H580v120h120Z";
 const ARROW_ICON = "M647-440H160v-80h487L423-744l57-56 320 320-320 320-57-56 224-224Z";
 const COPY_ICON = "M360-240q-33 0-56.5-23.5T280-320v-480q0-33 23.5-56.5T360-880h360q33 0 56.5 23.5T800-800v480q0 33-23.5 56.5T720-240H360Zm0-80h360v-480H360v480ZM200-80q-33 0-56.5-23.5T120-160v-560h80v560h440v80H200Zm160-240v-480 480Z";
+const PASTE_ICON = "M200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h167q11-35 43-57.5t70-22.5q40 0 71.5 22.5T594-840h166q33 0 56.5 23.5T840-760v560q0 33-23.5 56.5T760-120H200Zm0-80h560v-560h-80v120H280v-120h-80v560Zm280-560q17 0 28.5-11.5T520-800q0-17-11.5-28.5T480-840q-17 0-28.5 11.5T440-800q0 17 11.5 28.5T480-760Z";
 const SHIELD_ICON = "M480-80q-139-35-229.5-159.5T160-516v-244l320-120 320 120v244q0 152-90.5 276.5T480-80Z";
 const UPLOAD_ICON = "M440-320v-326L336-542l-56-58 200-200 200 200-56 58-104-104v326h-80ZM240-160q-33 0-56.5-23.5T160-240v-120h80v120h480v-120h80v120q0 33-23.5 56.5T720-160H240Z";
 const CHECK_ICON = "M382-240 154-468l57-57 171 171 367-367 57 57-424 424Z";
@@ -351,6 +352,21 @@ function CopyPress({ value, label = "Copy", disabled }) {
     <PressDepth onClick={() => copy(value)} disabled={disabled} aria-label={label}>
       <Icon path={status === "copied" ? CHECK_ICON : COPY_ICON} className="size-[14px]" />
       {status === "copied" ? "Copied" : status === "error" ? "Failed" : label}
+    </PressDepth>
+  );
+}
+
+// Small, inside the empty request field: one tap pastes the clipboard.
+function PasteButton({ onPaste }) {
+  const paste = async () => {
+    try {
+      onPaste(await navigator.clipboard.readText());
+    } catch {}
+  };
+  return (
+    <PressDepth onClick={paste} depth={2} aria-label="Paste payment request" className="h-6! gap-1! px-2! text-[11px]!">
+      <Icon path={PASTE_ICON} className="size-[12px]" />
+      Paste
     </PressDepth>
   );
 }
@@ -781,6 +797,10 @@ function SendFlow({ start, balance, price, header, onSend, onDone }) {
           autoComplete="off"
           hint={touched ? recipientError : ""}
           invalid={touched && !!recipientError}
+          trailing={!address && navigator.clipboard?.readText && <PasteButton onPaste={(text) => {
+            setTouched(true);
+            resolve(text.trim());
+          }} />}
           className="min-w-0 flex-1"
         />
         <div className="flex gap-1.5 pt-[20px]">
