@@ -1047,8 +1047,8 @@ function History({ transfers, price }) {
                     </div>
                     <div className="text-[12px] text-black dark:text-white">{formatUsd(tx.amount, price)}</div>
                   </div>
-                  {/* Only the payer hands a proof on; the gap keeps the amounts aligned. */}
-                  {incoming ? <span aria-hidden className="w-8" /> : <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} />}
+                  {/* Only the payer hands a proof on. */}
+                  {!incoming && <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} />}
                 </div>
               </motion.li>
             );
