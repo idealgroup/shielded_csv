@@ -32,7 +32,7 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::get,
 };
 use serde::Serialize;
@@ -74,6 +74,15 @@ impl<A> Clone for ArchiveState<A> {
             archive: self.archive.clone(),
             attestations: self.attestations.clone(),
         }
+    }
+}
+
+impl<A: ArchiveApi> ArchiveState<A> {
+    /// `response`, which verifies under `root`, as a proof route's body,
+    /// carrying the consensus the ledger runs ([`Attestations::serve`]).
+    async fn serve<T: Serialize>(&self, response: &T, root: &StateRoot) -> Response {
+        let consensus = self.archive.lock().await.ledger_config().consensus;
+        self.attestations.serve(response, root, consensus).await
     }
 }
 
@@ -149,7 +158,7 @@ async fn inclusion<A: ArchiveApi + Send + 'static>(
     };
     let response = state.archive.lock().await.inclusion(nullifier);
     match response {
-        Some(response) => state.attestations.serve(&response, &response.root).await,
+        Some(response) => state.serve(&response, &response.root).await,
         None => (
             StatusCode::NOT_FOUND,
             "nullifier is not in the archived history",
@@ -172,7 +181,7 @@ async fn range_non_inclusion<A: ArchiveApi + Send + 'static>(
         .await
         .range_non_inclusion(nullifier, &anchor);
     match response {
-        Some(response) => state.attestations.serve(&response, &response.root).await,
+        Some(response) => state.serve(&response, &response.root).await,
         None => (
             StatusCode::NOT_FOUND,
             "the anchor is not in this ledger's history, or there is no block to range over",
@@ -201,7 +210,7 @@ async fn range_non_inclusion_as_of<A: ArchiveApi + Send + 'static>(
         .await
         .range_non_inclusion_as_of(nullifier, &anchor, &end);
     match response {
-        Some(response) => state.attestations.serve(&response, &response.root).await,
+        Some(response) => state.serve(&response, &response.root).await,
         None => (
             StatusCode::NOT_FOUND,
             "a root is not in this ledger's history, or the end precedes the anchor",

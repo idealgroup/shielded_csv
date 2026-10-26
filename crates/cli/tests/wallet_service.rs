@@ -95,7 +95,7 @@ impl Nodes {
                 spawn_router(glass_node::vrpc::router(
                     vrpc.clone(),
                     index.clone(),
-                    Attestations::remote(&validator_url),
+                    Attestations::remote(&validator_url, CONSENSUS, ""),
                 ))
                 .await,
             ),
@@ -1163,26 +1163,32 @@ async fn a_publisher_on_another_consensus_is_refused() {
     assert!(alice.ratchet_pending());
 }
 
-/// A wallet configured for another consensus than the nodes' is refused by
-/// the validator before it signs anything.
+/// A wallet configured for another consensus than the nodes' is refused
+/// before it creates an account or signs anything: the vRPC serves its
+/// proofs under the nodes' consensus, and the validator signs under it.
 #[tokio::test]
 async fn a_validator_on_another_consensus_is_refused() {
     let nodes = Nodes::start().await;
     let (alice, _) = nodes.wallet().await;
     let ours = Consensus::new(B - 1, B);
-    // This vRPC relays no signatures, so the wallet asks the validator.
-    let vrpc = spawn_router(glass_node::vrpc::router(
-        nodes.vrpc.clone(),
-        nodes.index.clone(),
-        Attestations::None,
-    ))
-    .await;
+    assert!(matches!(
+        WalletService::create(
+            Network {
+                consensus: ours,
+                ..nodes.network.clone()
+            },
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+        )
+        .await,
+        Err(Error::OtherConsensus(mismatch))
+            if mismatch == ConsensusMismatch { ours, theirs: CONSENSUS }
+    ));
     let storage = MemoryStorage::new();
     storage.save(&alice.wallet().to_keyfile()).await.unwrap();
     let mut alice = WalletService::open(
         Network {
             consensus: ours,
-            vrpc: Some(vrpc),
             ..nodes.network.clone()
         },
         ReqwestTransport::shared(),

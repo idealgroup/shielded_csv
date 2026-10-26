@@ -34,6 +34,7 @@ use crate::archive::SharedArchive;
 use crate::rpc::{OCTET_STREAM, parse_root};
 use glass_core::hash::Digest;
 use glass_core::ledger::{Archival, Ledger, Pruned, SharedLedger, SigilStore, StateRoot};
+use glass_core::parameters::Consensus;
 use glass_core::validator::{AttestedResponse, RootAttestation, SignedRoot, ValidatorKey};
 
 /// The ledger a validator attests from: whichever one the node runs.
@@ -90,10 +91,13 @@ impl Attestations {
     }
 
     /// Relay the signatures of the validator at `url`, e.g.
-    /// `http://127.0.0.1:8120`.
-    pub fn remote(url: &str) -> Self {
+    /// `http://127.0.0.1:8120`, when it runs this node's `consensus` and DA
+    /// `marker`.
+    pub fn remote(url: &str, consensus: Consensus, marker: &'static str) -> Self {
         Self::Remote(Arc::new(RemoteValidator {
             url: url.trim_end_matches('/').to_string(),
+            consensus,
+            marker,
             http: reqwest::Client::builder()
                 .timeout(REMOTE_TIMEOUT)
                 .build()
@@ -113,11 +117,17 @@ impl Attestations {
     }
 
     /// `response`, which verifies under `root`, as a proof route's body: an
-    /// [`AttestedResponse`] (bincode) carrying the signature over `root` when this
-    /// node has it.
-    pub async fn serve<T: Serialize>(&self, response: &T, root: &StateRoot) -> Response {
+    /// [`AttestedResponse`] (bincode) carrying the `consensus` this node's
+    /// ledger runs, and the signature over `root` when this node has it.
+    pub async fn serve<T: Serialize>(
+        &self,
+        response: &T,
+        root: &StateRoot,
+        consensus: Consensus,
+    ) -> Response {
         let attested = AttestedResponse {
             response,
+            consensus,
             attestation: self.attest(root).await,
         };
         ([OCTET_STREAM], glass_core::wire::encode(&attested)).into_response()
@@ -134,9 +144,15 @@ const CACHE_CAP: usize = 4096;
 
 /// A validator reached over HTTP (`GET /root/{root}`), with the signatures
 /// it has given. A root it has not had is not cached, so it is asked for
-/// again once the validator may have caught up.
+/// again once the validator may have caught up. Nor is a signature from a
+/// validator on another consensus or DA marker than this node's: it is over
+/// another network's roots, so nothing is relayed from it.
 pub struct RemoteValidator {
     url: String,
+    /// The consensus and DA marker this node's ledger runs, which the
+    /// validator's must match.
+    consensus: Consensus,
+    marker: &'static str,
     http: reqwest::Client,
     cache: Mutex<HashMap<Digest, SignedRoot>>,
     /// Whether a failed fetch has been logged: the first one is, so a dead
@@ -176,8 +192,8 @@ impl RemoteValidator {
 
     /// The validator's signature over `root`: `Ok(None)` if it has not had
     /// the root (404), `Err` with the reason for anything else that is not
-    /// a real signature over exactly `root`. Whose key it is, the client
-    /// judges.
+    /// a real signature over exactly `root` made under this node's consensus
+    /// and DA marker. Whose key it is, the client judges.
     async fn fetch(&self, root: &StateRoot) -> Result<Option<SignedRoot>, String> {
         let url = format!("{}/root/{}", self.url, hex::encode(root.digest()));
         let response = self
@@ -195,6 +211,12 @@ impl RemoteValidator {
         let body = response.bytes().await.map_err(|e| e.to_string())?;
         let attestation: RootAttestation = glass_core::wire::decode_exact(&body)
             .ok_or("the response is not a root attestation")?;
+        if attestation.consensus != self.consensus || attestation.marker != self.marker {
+            return Err(format!(
+                "it runs consensus {} with DA marker {:?}, this node {} with {:?}",
+                attestation.consensus, attestation.marker, self.consensus, self.marker
+            ));
+        }
         let signed = attestation.signed;
         if signed.root != *root || !signed.verify() {
             return Err("the response is not a valid signature over the root asked for".into());
@@ -259,7 +281,7 @@ mod tests {
     use super::*;
     use crate::testing::spawn_router;
     use axum::{extract::Request, middleware::Next};
-    use glass_core::ledger::{Ledger, Pruned, share};
+    use glass_core::ledger::{LedgerConfig, share};
     use glass_core::testing::{bundle, sigil, validator_key};
     use glass_core::validator::AttestedResponse;
     use glass_core::vrpc::{NonInclusionResponse, Vrpc, VrpcConfig};
@@ -283,6 +305,27 @@ mod tests {
             .expect("an attested response")
     }
 
+    /// Serve a validator over `ledger`, counting the requests it gets.
+    async fn spawn_counted(
+        key: &ValidatorKey,
+        ledger: ValidatorLedger,
+    ) -> (String, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = {
+            let hits = hits.clone();
+            router(key.clone(), ledger).layer(axum::middleware::from_fn(
+                move |request: Request, next: Next| {
+                    let hits = hits.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        next.run(request).await
+                    }
+                },
+            ))
+        };
+        (spawn_router(counted).await, hits)
+    }
+
     /// A node that runs the validator signs the root of every proof it
     /// serves itself.
     #[tokio::test]
@@ -303,6 +346,7 @@ mod tests {
 
         let served = probe(&base, 2).await;
         assert!(served.response.verify(&sigil(2).nullifier()));
+        assert_eq!(served.consensus, Vrpc::ledger_config(CONFIG).consensus);
         let signed = served.attestation.expect("signed in-process");
         assert_eq!(
             signed.attested(&key.public()).map(|a| a.root()),
@@ -321,33 +365,18 @@ mod tests {
             .lock()
             .unwrap()
             .ingest_block(1, [bundle(&[sigil(1)])]);
-        let hits = Arc::new(AtomicUsize::new(0));
-        let counted = {
-            let hits = hits.clone();
-            router(
-                key.clone(),
-                ValidatorLedger::Pruned(validators_ledger.clone()),
-            )
-            .layer(axum::middleware::from_fn(
-                move |request: Request, next: Next| {
-                    let hits = hits.clone();
-                    async move {
-                        hits.fetch_add(1, Ordering::Relaxed);
-                        next.run(request).await
-                    }
-                },
-            ))
-        };
-        let validator_url = spawn_router(counted).await;
+        let (validator_url, hits) =
+            spawn_counted(&key, ValidatorLedger::Pruned(validators_ledger.clone())).await;
 
         // The vRPC is a block ahead of the validator.
         let mut vrpc = Vrpc::new(CONFIG);
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
         vrpc.ingest_block(2, [bundle(&[sigil(2)])]);
+        let ours = Vrpc::ledger_config(CONFIG);
         let base = spawn_router(crate::vrpc::router(
             Arc::new(tokio::sync::Mutex::new(vrpc)),
             Default::default(),
-            Attestations::remote(&validator_url),
+            Attestations::remote(&validator_url, ours.consensus, ours.marker),
         ))
         .await;
 
@@ -372,5 +401,61 @@ mod tests {
         // ...fetched once per root.
         assert!(probe(&base, 4).await.attestation.is_some());
         assert_eq!(hits.load(Ordering::Relaxed), 2);
+    }
+
+    /// A keyless node relays nothing from a validator on another consensus
+    /// or DA marker, even over a root both share: each proof goes out
+    /// unsigned and still verifies hash-only, the first refusal is logged,
+    /// and nothing is cached, so each proof asks again.
+    #[tokio::test]
+    async fn a_keyless_node_relays_nothing_across_a_consensus_or_marker_mismatch() {
+        let ours = Vrpc::ledger_config(CONFIG);
+        let elsewhere = [
+            LedgerConfig {
+                consensus: Consensus {
+                    version: ours.consensus.version + 1,
+                    ..ours.consensus
+                },
+                ..ours
+            },
+            LedgerConfig {
+                marker: "ab",
+                ..ours
+            },
+        ];
+        for theirs in elsewhere {
+            let validators_ledger = share(Ledger::<Pruned>::new(theirs));
+            validators_ledger
+                .lock()
+                .unwrap()
+                .ingest_block(1, [bundle(&[sigil(1)])]);
+            let (validator_url, hits) = spawn_counted(
+                &validator_key(3),
+                ValidatorLedger::Pruned(validators_ledger),
+            )
+            .await;
+            let mut vrpc = Vrpc::new(CONFIG);
+            vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
+            let attestations = Attestations::remote(&validator_url, ours.consensus, ours.marker);
+            let Attestations::Remote(remote) = attestations.clone() else {
+                unreachable!("a remote validator")
+            };
+            let base = spawn_router(crate::vrpc::router(
+                Arc::new(tokio::sync::Mutex::new(vrpc)),
+                Default::default(),
+                attestations,
+            ))
+            .await;
+
+            for n in [2, 3] {
+                let served = probe(&base, n).await;
+                assert!(served.response.verify(&sigil(n).nullifier()));
+                assert_eq!(served.consensus, ours.consensus);
+                assert!(served.attestation.is_none());
+            }
+            assert_eq!(hits.load(Ordering::Relaxed), 2);
+            assert!(remote.cache.lock().unwrap().is_empty());
+            assert!(remote.warned.load(Ordering::Relaxed));
+        }
     }
 }

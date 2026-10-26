@@ -978,7 +978,7 @@ where
         _ => match &s.validator_url {
             Some(url) => {
                 println!("proofs relay the signatures of the validator at {url}");
-                Attestations::remote(url)
+                Attestations::remote(url, s.consensus, s.marker)
             }
             None => Attestations::None,
         },

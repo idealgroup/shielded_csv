@@ -161,6 +161,16 @@ The consensus travels with every root a wallet relies on and every status:
   root with its ledger's consensus and marker. `ValidatorClient::attest`
   refuses one made under another consensus than the wallet's
   (`Error::OtherConsensus`), so no root is accepted across a mismatch.
+- Every proof the vRPC and archive serve carries their ledger's consensus
+  (`AttestedResponse::consensus`), and the wallet's `VrpcClient` and
+  `ArchiveClient` refuse one served under another (`Error::OtherConsensus`)
+  before looking at it: the wallet checks every proof it receives, not only
+  what the publisher and validator say. A node that relays the signatures of
+  a validator at `[validator] url` compares the consensus and marker of each
+  `RootAttestation` with its own and relays nothing across a mismatch: the
+  proof goes out unsigned, nothing is cached, and the first refusal is logged.
+  A relayed signature thus never reaches a wallet from a validator on another
+  network, and a wallet on another consensus is refused by the proof itself.
 - The publisher, vRPC and archive report `consensus_version`, `max_anchor_age`,
   `uniqueness_window` and `marker` in `/status`. `WalletService::publish`
   compares the publisher's consensus with the wallet's once per process, after

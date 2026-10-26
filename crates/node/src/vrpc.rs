@@ -37,7 +37,7 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::get,
 };
 use serde::Serialize;
@@ -76,6 +76,23 @@ impl<S: SigilStore> Clone for VrpcState<S> {
             vrpc: self.vrpc.clone(),
             attestations: self.attestations.clone(),
         }
+    }
+}
+
+impl<S: SigilStore> VrpcState<S> {
+    /// `response`, which verifies under `root`, as a proof route's body,
+    /// carrying the consensus the ledger runs ([`Attestations::serve`]).
+    async fn serve<T: Serialize>(&self, response: &T, root: &StateRoot) -> Response {
+        let consensus = self
+            .vrpc
+            .lock()
+            .await
+            .ledger()
+            .lock()
+            .unwrap()
+            .config()
+            .consensus;
+        self.attestations.serve(response, root, consensus).await
     }
 }
 
@@ -157,7 +174,7 @@ where
         Err(response) => return response,
     };
     let response = state.vrpc.lock().await.non_inclusion(nullifier);
-    state.attestations.serve(&response, &response.root).await
+    state.serve(&response, &response.root).await
 }
 
 async fn range_non_inclusion<S>(
@@ -177,7 +194,7 @@ where
         .await
         .range_non_inclusion(nullifier, &anchor);
     match response {
-        Some(response) => state.attestations.serve(&response, &response.root).await,
+        Some(response) => state.serve(&response, &response.root).await,
         None => (
             StatusCode::NOT_FOUND,
             "the anchor is not in this ledger's history, there is no block to range over, or an \
@@ -210,7 +227,7 @@ where
         .await
         .range_non_inclusion_as_of(nullifier, &anchor, &end);
     match response {
-        Some(response) => state.attestations.serve(&response, &response.root).await,
+        Some(response) => state.serve(&response, &response.root).await,
         None => (
             StatusCode::NOT_FOUND,
             "a root is not in this ledger's history, the end precedes the anchor, or an older \
@@ -233,7 +250,7 @@ where
     };
     let response = state.vrpc.lock().await.inclusion(nullifier);
     match response {
-        Some(response) => state.attestations.serve(&response, &response.root).await,
+        Some(response) => state.serve(&response, &response.root).await,
         None => (
             StatusCode::NOT_FOUND,
             "nullifier is not in the retained window",

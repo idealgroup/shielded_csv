@@ -7,12 +7,16 @@ One service per config section, each on its own `addr` (defaults: publisher
 root they verify under. The vRPC and archive hold no key and sign nothing: a
 response is a hash-only proof, and the client has the root it names signed by
 the [validator](#validator) it pins. Each response that names a root is wrapped
-in an `AttestedResponse { response, attestation }` (`crates/core/src/validator.rs`):
+in an `AttestedResponse { response, consensus, attestation }` (`crates/core/src/validator.rs`):
+`consensus` is the `Consensus` the serving node's ledger runs, which a client
+compares with its own before anything else and refuses on a mismatch;
 `attestation` is the validator's `SignedRoot` over that root when the serving
 node has it — its own signature if it runs the validator, else one fetched
-from `[validator] url` and cached — and `None` otherwise. A client uses it only
-if it is the pinned key's over exactly the response's root, and asks the
-validator itself if not. A consistency proof names no root; it is served bare
+from `[validator] url` and cached — and `None` otherwise. A node relays a
+fetched signature only from a validator whose `RootAttestation` names the
+node's own consensus and DA marker; across a mismatch its proofs go out with
+`None`. A client uses `attestation` only if it is the pinned key's over exactly
+the response's root, and asks the validator itself if not. A consistency proof names no root; it is served bare
 and checked between two roots the client already holds. `{nullifier}`, `{anchor}`,
 `{from}`, `{to}` and `{root}` are 64-char hex: a nullifier, or a history-MMR
 root the service looks up in its own history.
@@ -70,7 +74,7 @@ reads the ledger of the node it runs in.
 |---|---|
 | `GET /health` | `OK` |
 | `GET /status` | `{ validator }`: the x-only public key clients pin. |
-| `GET /root/{root}` | `RootAttestation { signed, consensus, marker }`: the `SignedRoot` over exactly `{root}`, if this node's ledger has had it: its tip or any earlier root, with the ledger's `Consensus` and DA marker. `404` otherwise: the validator is behind the node that served the proof, or that node's root is not the ledger's. A signature states that the root was in the validator's history, not that it is the tip. A wallet refuses an attestation made under another consensus (it ignores `marker`). |
+| `GET /root/{root}` | `RootAttestation { signed, consensus, marker }`: the `SignedRoot` over exactly `{root}`, if this node's ledger has had it: its tip or any earlier root, with the ledger's `Consensus` and DA marker. `404` otherwise: the validator is behind the node that served the proof, or that node's root is not the ledger's. A signature states that the root was in the validator's history, not that it is the tip. A wallet refuses an attestation made under another consensus (it ignores `marker`); a node relaying signatures from `[validator] url` relays none made under another consensus or marker than its own. |
 
 ## Courier
 

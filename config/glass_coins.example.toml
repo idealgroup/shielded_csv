@@ -91,7 +91,8 @@ pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 #secret = "1111111111111111111111111111111111111111111111111111111111111111"
 # For a node that does NOT run the validator (enable = false): the validator
 # whose signatures its vRPC and archive fetch and serve beside their proofs,
-# sparing wallets a round trip. A node that runs the validator signs
+# sparing wallets a round trip. It relays none from a validator on another
+# consensus or marker than its own. A node that runs the validator signs
 # in-process; unset, proofs go out unsigned and wallets ask the validator.
 #url = "http://127.0.0.1:8120"
 

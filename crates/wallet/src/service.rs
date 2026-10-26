@@ -425,8 +425,8 @@ pub enum Error {
     PublisherBacklogged,
     /// The publisher holds a different sigil under this account's key.
     PublisherConflict,
-    /// The publisher or validator runs another consensus than the
-    /// [`Network`]'s.
+    /// The publisher, validator, vRPC or archive runs another consensus than
+    /// the [`Network`]'s.
     OtherConsensus(ConsensusMismatch),
     /// The finalisation's sigil is not on the ledger (yet).
     NotOnLedger,
@@ -535,7 +535,10 @@ impl From<StorageError> for Error {
 }
 impl From<rpc::ClientError> for Error {
     fn from(e: rpc::ClientError) -> Self {
-        Error::Rpc(e)
+        match e {
+            rpc::ClientError::OtherConsensus(e) => Error::OtherConsensus(e),
+            e => Error::Rpc(e),
+        }
     }
 }
 impl From<AttestError> for Error {
@@ -648,6 +651,9 @@ impl WalletService {
                                 .to_string(),
                         )),
                     },
+                    Err(rpc::ClientError::OtherConsensus(e)) => {
+                        return Err(Error::OtherConsensus(e));
+                    }
                     Err(e) => Err(Some(format!(
                         "could not reach the vRPC ({e}); creating the account offline"
                     ))),
@@ -1735,11 +1741,10 @@ impl WalletService {
     fn proofs_for(network: &Network, transport: &SharedTransport) -> Result<Option<Proofs>, Error> {
         match (&network.vrpc, network.validator, &network.validator_url) {
             (Some(vrpc), Some(validator), Some(validator_url)) => Ok(Some(Proofs {
-                vrpc: VrpcClient::with_transport(vrpc, transport.clone()),
-                archive: network
-                    .archive
-                    .as_ref()
-                    .map(|url| ArchiveClient::with_transport(url, transport.clone())),
+                vrpc: VrpcClient::with_transport(vrpc, network.consensus, transport.clone()),
+                archive: network.archive.as_ref().map(|url| {
+                    ArchiveClient::with_transport(url, network.consensus, transport.clone())
+                }),
                 validator: ValidatorClient::with_transport(
                     validator_url,
                     validator,

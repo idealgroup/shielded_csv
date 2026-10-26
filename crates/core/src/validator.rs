@@ -114,17 +114,21 @@ pub struct RootAttestation {
     pub marker: String,
 }
 
-/// A proof service's response, with the validator's signature over the root
-/// it verifies under when the service has it: a vRPC or archive serves
-/// hash-only proofs, but may relay the signature so a client is spared the
-/// round trip to the validator. The relay is a convenience, not evidence: a
-/// client checks the signature against the key it pins exactly as one it
-/// fetched itself, and fetches itself when none comes. This lives here, not
-/// with the proof types, so removing signatures removes the attested response and
-/// leaves the proofs unchanged.
+/// A proof service's response, with the consensus the serving node's ledger
+/// runs and the validator's signature over the root it verifies under when
+/// the service has it: a vRPC or archive serves hash-only proofs, but may
+/// relay the signature so a client is spared the round trip to the
+/// validator. A proof from a node on another consensus is over another
+/// network's history, so a client compares `consensus` with its own before
+/// anything else. The relay is a convenience, not evidence: a client checks
+/// the signature against the key it pins exactly as one it fetched itself,
+/// and fetches itself when none comes. This lives here, not with the proof
+/// types, so removing signatures removes the attested response and leaves
+/// the proofs unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttestedResponse<T> {
     pub response: T,
+    pub consensus: Consensus,
     pub attestation: Option<SignedRoot>,
 }
 
