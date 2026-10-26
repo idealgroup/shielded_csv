@@ -187,6 +187,23 @@ function downloadProof(id, proof) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+const PROOF_PLACEHOLDER_SIZE = 200 * 1024;
+
+// Share a transfer's coin proof as a file, or save it where files cannot be
+// shared. Recursive proofs are stubs, so the file is a ~200 KB placeholder.
+// It is made synchronously: share() must run within the tap, before any
+// await, or Safari refuses it, so a real proof will have to be fetched ahead.
+async function shareProof(id) {
+  const note = `Shielded CSV coin proof for transfer ${id}\nPlaceholder: recursive proofs are stubs, so this file proves nothing.\n`;
+  const file = new File([note.padEnd(PROOF_PLACEHOLDER_SIZE, ".")], `glass-coin-proof-${id}.txt`, { type: "text/plain" });
+  if (!navigator.canShare?.({ files: [file] })) return downloadProof(id, file);
+  try {
+    await navigator.share({ files: [file] });
+  } catch (e) {
+    if (e.name !== "AbortError") downloadProof(id, file);
+  }
+}
+
 async function openStored() {
   await ensureReady();
   return serialized(async () => {
@@ -393,6 +410,7 @@ export {
   payLightningInvoice,
   receive,
   setTransferMeta,
+  shareProof,
   storedMnemonic,
   subscribeEvents,
   takeIssuedRequest,

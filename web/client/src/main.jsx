@@ -405,6 +405,15 @@ function ShareButton({ data, onError }) {
   );
 }
 
+// Small, one per history row: each transfer has its own proof.
+function ProofButton({ id }) {
+  return (
+    <PressDepth onClick={() => wallet.shareProof(id)} aria-label="Share proof" className="h-8! w-8! px-0!">
+      <Icon path={SHARE_ICON} className="size-[14px]" />
+    </PressDepth>
+  );
+}
+
 function SlideToSend({ onConfirm }) {
   const track = useRef(null);
   const reduced = useReducedMotion();
@@ -964,12 +973,16 @@ function History({ transfers, price }) {
                   {desc && <div className="truncate text-[12px] text-black dark:text-white">{desc}</div>}
                   <div className="text-[12px] text-black dark:text-white">{tx.created ? timeAgo(tx.created) : ""}</div>
                 </div>
-                <div className="shrink-0 text-right tabular-nums">
-                  <div className={`text-[14px] font-medium ${incoming ? "text-black dark:text-white" : ""}`}>
-                    {incoming ? "+" : "-"}
-                    {formatBtc(tx.amount)}
+                <div className="flex shrink-0 items-center gap-3">
+                  <div className="text-right tabular-nums">
+                    <div className={`text-[14px] font-medium ${incoming ? "text-black dark:text-white" : ""}`}>
+                      {incoming ? "+" : "-"}
+                      {formatBtc(tx.amount)}
+                    </div>
+                    <div className="text-[12px] text-black dark:text-white">{formatUsd(tx.amount, price)}</div>
                   </div>
-                  <div className="text-[12px] text-black dark:text-white">{formatUsd(tx.amount, price)}</div>
+                  {/* A pending transfer has no proof yet; the gap keeps the amounts aligned. */}
+                  {tx.status === "COMPLETED" ? <ProofButton id={tx.id} /> : <span aria-hidden className="w-8" />}
                 </div>
               </motion.li>
             );
