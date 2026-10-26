@@ -12,22 +12,29 @@
 //!   [`SignedRoot`](glass_core::validator::SignedRoot) over the root given as
 //!   64 hex chars, with this ledger's consensus and DA marker (bincode); 404
 //!   if this ledger has not had it.
+//!
+//! The vRPC and archive relay these signatures inside the proofs they serve
+//! ([`Attestations`]), so a client usually has the root attested without a
+//! round trip here.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::get,
 };
 use serde::Serialize;
 
 use crate::archive::SharedArchive;
 use crate::rpc::{OCTET_STREAM, parse_root};
+use glass_core::hash::Digest;
 use glass_core::ledger::{Archival, Ledger, Pruned, SharedLedger, SigilStore, StateRoot};
-use glass_core::validator::{RootAttestation, ValidatorKey};
+use glass_core::validator::{AttestedResponse, RootAttestation, SignedRoot, ValidatorKey};
 
 /// The ledger a validator attests from: whichever one the node runs.
 #[derive(Clone)]
@@ -57,6 +64,143 @@ fn attest<S: SigilStore>(
         consensus: ledger.config().consensus,
         marker: ledger.config().marker.into(),
     })
+}
+
+/// Where a proof service gets the validator's signature over the root a
+/// proof names, to serve inside the proof's [`AttestedResponse`]. Serving goes on
+/// without one: a proof whose root this node cannot get signed goes out
+/// unsigned, and the client asks the validator itself.
+#[derive(Clone, Default)]
+pub enum Attestations {
+    /// Proofs go out unsigned.
+    #[default]
+    None,
+    /// This node runs the validator: sign in-process.
+    Local {
+        key: ValidatorKey,
+        ledger: ValidatorLedger,
+    },
+    /// Fetched from a validator elsewhere, once per root.
+    Remote(Arc<RemoteValidator>),
+}
+
+impl Attestations {
+    pub fn local(key: ValidatorKey, ledger: ValidatorLedger) -> Self {
+        Self::Local { key, ledger }
+    }
+
+    /// Relay the signatures of the validator at `url`, e.g.
+    /// `http://127.0.0.1:8120`.
+    pub fn remote(url: &str) -> Self {
+        Self::Remote(Arc::new(RemoteValidator {
+            url: url.trim_end_matches('/').to_string(),
+            http: reqwest::Client::builder()
+                .timeout(REMOTE_TIMEOUT)
+                .build()
+                .expect("a default HTTP client"),
+            cache: Mutex::new(HashMap::new()),
+            warned: AtomicBool::new(false),
+        }))
+    }
+
+    /// The validator's signature over `root`, if this node has or can get it.
+    pub async fn attest(&self, root: &StateRoot) -> Option<SignedRoot> {
+        match self {
+            Self::None => None,
+            Self::Local { key, ledger } => ledger.attest(key, root).await.map(|a| a.signed),
+            Self::Remote(validator) => validator.attest(root).await,
+        }
+    }
+
+    /// `response`, which verifies under `root`, as a proof route's body: an
+    /// [`AttestedResponse`] (bincode) carrying the signature over `root` when this
+    /// node has it.
+    pub async fn serve<T: Serialize>(&self, response: &T, root: &StateRoot) -> Response {
+        let attested = AttestedResponse {
+            response,
+            attestation: self.attest(root).await,
+        };
+        ([OCTET_STREAM], glass_core::wire::encode(&attested)).into_response()
+    }
+}
+
+/// Deadline for a fetch from the remote validator, so a validator that hangs
+/// delays a proof rather than stalling it.
+const REMOTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Signatures the cache keeps before it is emptied: enough for every root a
+/// client asks about, and refilled one fetch per root after.
+const CACHE_CAP: usize = 4096;
+
+/// A validator reached over HTTP (`GET /root/{root}`), with the signatures
+/// it has given. A root it has not had is not cached, so it is asked for
+/// again once the validator may have caught up.
+pub struct RemoteValidator {
+    url: String,
+    http: reqwest::Client,
+    cache: Mutex<HashMap<Digest, SignedRoot>>,
+    /// Whether a failed fetch has been logged: the first one is, so a dead
+    /// or misconfigured URL shows up without a line per proof served.
+    warned: AtomicBool,
+}
+
+impl RemoteValidator {
+    async fn attest(&self, root: &StateRoot) -> Option<SignedRoot> {
+        if let Some(signed) = self.cache.lock().unwrap().get(&root.digest()) {
+            return Some(*signed);
+        }
+        match self.fetch(root).await {
+            // The validator has not had the root yet: expected while it is
+            // behind the node, so not worth a line.
+            Ok(None) => None,
+            Ok(Some(signed)) => {
+                let mut cache = self.cache.lock().unwrap();
+                if cache.len() >= CACHE_CAP {
+                    cache.clear();
+                }
+                cache.insert(root.digest(), signed);
+                Some(signed)
+            }
+            Err(reason) => {
+                if !self.warned.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "warning: could not relay the validator's signature from {} ({reason}); \
+                         proofs go out unsigned and wallets ask the validator themselves",
+                        self.url
+                    );
+                }
+                None
+            }
+        }
+    }
+
+    /// The validator's signature over `root`: `Ok(None)` if it has not had
+    /// the root (404), `Err` with the reason for anything else that is not
+    /// a real signature over exactly `root`. Whose key it is, the client
+    /// judges.
+    async fn fetch(&self, root: &StateRoot) -> Result<Option<SignedRoot>, String> {
+        let url = format!("{}/root/{}", self.url, hex::encode(root.digest()));
+        let response = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(format!("HTTP {}", response.status()));
+        }
+        let body = response.bytes().await.map_err(|e| e.to_string())?;
+        let attestation: RootAttestation = glass_core::wire::decode_exact(&body)
+            .ok_or("the response is not a root attestation")?;
+        let signed = attestation.signed;
+        if signed.root != *root || !signed.verify() {
+            return Err("the response is not a valid signature over the root asked for".into());
+        }
+        Ok(Some(signed))
+    }
 }
 
 #[derive(Serialize)]
@@ -107,5 +251,126 @@ async fn root(State(shared): State<Shared>, Path(root): Path<String>) -> impl In
             "the root is not in this validator's history; it may not have reached it yet",
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::spawn_router;
+    use axum::{extract::Request, middleware::Next};
+    use glass_core::ledger::{Ledger, Pruned, share};
+    use glass_core::testing::{bundle, sigil, validator_key};
+    use glass_core::validator::AttestedResponse;
+    use glass_core::vrpc::{NonInclusionResponse, Vrpc, VrpcConfig};
+    use std::sync::atomic::AtomicUsize;
+
+    const CONFIG: VrpcConfig = VrpcConfig {
+        uniqueness_window: 4,
+        max_anchor_age: 4,
+        retention: 8,
+    };
+
+    /// `GET` a vRPC's non-inclusion proof for `sigil(n)`'s nullifier.
+    async fn probe(base: &str, n: u128) -> AttestedResponse<NonInclusionResponse> {
+        let url = format!(
+            "{base}/non-inclusion/{}",
+            hex::encode(sigil(n).nullifier().0)
+        );
+        let response = reqwest::get(url).await.unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        glass_core::wire::decode_exact(&response.bytes().await.unwrap())
+            .expect("an attested response")
+    }
+
+    /// A node that runs the validator signs the root of every proof it
+    /// serves itself.
+    #[tokio::test]
+    async fn a_validator_node_serves_its_proofs_with_the_root_signed() {
+        let key = validator_key(3);
+        let ledger = share(Ledger::<Pruned>::new(Vrpc::ledger_config(CONFIG)));
+        let vrpc = Arc::new(tokio::sync::Mutex::new(Vrpc::with_ledger(
+            CONFIG,
+            ledger.clone(),
+        )));
+        vrpc.lock().await.ingest_block(1, [bundle(&[sigil(1)])]);
+        let base = spawn_router(crate::vrpc::router(
+            vrpc,
+            Default::default(),
+            Attestations::local(key.clone(), ValidatorLedger::Pruned(ledger)),
+        ))
+        .await;
+
+        let served = probe(&base, 2).await;
+        assert!(served.response.verify(&sigil(2).nullifier()));
+        let signed = served.attestation.expect("signed in-process");
+        assert_eq!(
+            signed.attested(&key.public()).map(|a| a.root()),
+            Some(served.response.root)
+        );
+    }
+
+    /// A keyless node fetches the signature from the validator it is pointed
+    /// at, once per root. A root the validator has not had yet is served
+    /// unsigned and asked for again next time.
+    #[tokio::test]
+    async fn a_keyless_node_relays_and_caches_the_validators_signature() {
+        let key = validator_key(3);
+        let validators_ledger = share(Ledger::<Pruned>::new(Vrpc::ledger_config(CONFIG)));
+        validators_ledger
+            .lock()
+            .unwrap()
+            .ingest_block(1, [bundle(&[sigil(1)])]);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = {
+            let hits = hits.clone();
+            router(
+                key.clone(),
+                ValidatorLedger::Pruned(validators_ledger.clone()),
+            )
+            .layer(axum::middleware::from_fn(
+                move |request: Request, next: Next| {
+                    let hits = hits.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        next.run(request).await
+                    }
+                },
+            ))
+        };
+        let validator_url = spawn_router(counted).await;
+
+        // The vRPC is a block ahead of the validator.
+        let mut vrpc = Vrpc::new(CONFIG);
+        vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
+        vrpc.ingest_block(2, [bundle(&[sigil(2)])]);
+        let base = spawn_router(crate::vrpc::router(
+            Arc::new(tokio::sync::Mutex::new(vrpc)),
+            Default::default(),
+            Attestations::remote(&validator_url),
+        ))
+        .await;
+
+        // Its tip is not in the validator's history: served unsigned.
+        let served = probe(&base, 3).await;
+        assert!(served.attestation.is_none());
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // The validator catches up: the next proof carries its signature...
+        validators_ledger
+            .lock()
+            .unwrap()
+            .ingest_block(2, [bundle(&[sigil(2)])]);
+        let served = probe(&base, 3).await;
+        let signed = served.attestation.expect("relayed from the validator");
+        assert_eq!(
+            signed.attested(&key.public()).map(|a| a.root()),
+            Some(served.response.root)
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        // ...fetched once per root.
+        assert!(probe(&base, 4).await.attestation.is_some());
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
     }
 }

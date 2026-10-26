@@ -65,7 +65,8 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 - **Validator trust remains.** Wallets pin the validator key and authenticate
   roots outside the relations. Only the validator role holds that key: vRPCs
   and archives are keyless and anyone can run one, but every root a wallet
-  relies on is still one that single key signed. A signature says the root
+  relies on is still one that single key signed, whether the wallet fetched
+  the signature or the serving node relayed it. A signature says the root
   was in the validator's history, not that it is current; freshness rests on
   the publisher's anchor check at submit. Consistency proofs establish extension; they do
   not establish honest consensus execution or prevent validator equivocation.

@@ -25,9 +25,10 @@
 //! wallet status                                 # query the publisher
 //! ```
 //!
-//! Proofs come unsigned from `--vrpc` and `--archive`, which anyone can run.
-//! The root each one verifies under is attested at `--validator-url`, the
-//! one service holding the key `--validator` pins.
+//! Proofs come from `--vrpc` and `--archive`, which anyone can run. The root
+//! each one verifies under is attested by the key `--validator` pins: from
+//! the signature the serving node relays with the proof, else at
+//! `--validator-url`, the one service holding that key.
 //!
 //! The account state (seed, balance, coins, the pending sigil) is persisted
 //! to `--keyfile`, which a command holds locked while it runs.

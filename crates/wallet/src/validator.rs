@@ -1,15 +1,16 @@
 //! HTTP client for a validator's REST API (served by `glass_node::validator`).
 //!
 //! The one place a wallet handles a signed root. Proofs come hash-only from
-//! any vRPC or archive; the root one verifies under is brought here, and
-//! what comes back is an [`AttestedRoot`]: that root, signed by the
-//! validator this client pins, which runs the wallet's consensus.
+//! any vRPC or archive; the root one verifies under is brought here, with
+//! the signature the serving node relayed if it did, and what comes back is
+//! an [`AttestedRoot`]: that root, signed by the validator this client pins,
+//! which runs the wallet's consensus.
 
 use crate::rpc::HttpClient;
 use crate::transport::SharedTransport;
 use glass_core::ledger::StateRoot;
 use glass_core::parameters::{Consensus, ConsensusMismatch};
-use glass_core::validator::{AttestedRoot, RootAttestation};
+use glass_core::validator::{AttestedRoot, RootAttestation, SignedRoot};
 use secp256k1::XOnlyPublicKey;
 
 pub use crate::rpc::ClientError;
@@ -126,6 +127,24 @@ impl ValidatorClient {
             .ok_or(AttestError::Untrusted)
     }
 
+    /// `root` attested: by `relayed` when it is the pinned validator's
+    /// signature over exactly `root` — what a proof service serves beside
+    /// its proof (an [`AttestedResponse`](glass_core::validator::AttestedResponse)), sparing
+    /// the round trip — else by asking the validator ([`Self::attest`]).
+    pub async fn attest_relayed(
+        &self,
+        root: &StateRoot,
+        relayed: Option<&SignedRoot>,
+    ) -> Result<AttestedRoot, AttestError> {
+        if let Some(attested) = relayed
+            .and_then(|signed| signed.attested(&self.pubkey))
+            .filter(|attested| attested.root() == *root)
+        {
+            return Ok(attested);
+        }
+        self.attest(root).await
+    }
+
     /// What a `404` for a root means, read off the endpoint's `/status`: a
     /// validator with the pinned key has simply not had the root; anything
     /// else is a misconfigured endpoint, which no retry fixes.
@@ -212,6 +231,84 @@ mod tests {
         ));
     }
 
+    /// A signature the serving node relayed spares the round trip: the
+    /// pinned key's over the proof's root is taken as is, and no validator
+    /// is contacted. Anything else is ignored and the validator asked.
+    #[tokio::test]
+    async fn a_relayed_signature_by_the_pinned_key_spares_the_validator() {
+        let key = validator_key(3);
+        let ledger = share(Ledger::<Pruned>::new(LedgerConfig::new(4)));
+        ledger
+            .lock()
+            .unwrap()
+            .ingest_block(1, [bundle(&[sigil(1)])]);
+        let root = ledger.lock().unwrap().root();
+        let relayed = key.attest(&ledger.lock().unwrap(), &root).unwrap();
+        let strangers = validator_key(4)
+            .attest(&ledger.lock().unwrap(), &root)
+            .unwrap();
+        let consensus = LedgerConfig::new(4).consensus;
+
+        // Nothing listens here: the relayed signature is all the client has.
+        let unreachable = ValidatorClient::new("http://127.0.0.1:1", key.public(), consensus);
+        assert_eq!(
+            unreachable
+                .attest_relayed(&root, Some(&relayed))
+                .await
+                .unwrap()
+                .root(),
+            root
+        );
+        // Another key's signature, or the right key's over another root, is
+        // not it: the validator is asked, and here cannot be reached.
+        assert!(matches!(
+            unreachable.attest_relayed(&root, Some(&strangers)).await,
+            Err(AttestError::Client(_))
+        ));
+        assert!(matches!(
+            unreachable
+                .attest_relayed(&StateRoot::genesis(), Some(&relayed))
+                .await,
+            Err(AttestError::Client(_))
+        ));
+
+        // With a validator to ask, those fall back to it.
+        let base = spawn_router(router(key.clone(), ValidatorLedger::Pruned(ledger))).await;
+        let client = ValidatorClient::new(&base, key.public(), consensus);
+        assert_eq!(
+            client
+                .attest_relayed(&root, Some(&strangers))
+                .await
+                .unwrap()
+                .root(),
+            root
+        );
+        assert_eq!(
+            client
+                .attest_relayed(&StateRoot::genesis(), Some(&relayed))
+                .await
+                .unwrap()
+                .root(),
+            StateRoot::genesis()
+        );
+        assert_eq!(
+            client.attest_relayed(&root, None).await.unwrap().root(),
+            root
+        );
+
+        // Falling back keeps the validator's consensus check.
+        let elsewhere = Consensus {
+            version: consensus.version + 1,
+            ..consensus
+        };
+        assert!(matches!(
+            ValidatorClient::new(&base, key.public(), elsewhere)
+                .attest_relayed(&root, None)
+                .await,
+            Err(AttestError::OtherConsensus(_))
+        ));
+    }
+
     /// A vRPC has no `/root/{root}` route, so pointing the validator
     /// endpoint at one must not read as a validator that is behind.
     #[tokio::test]
@@ -225,6 +322,7 @@ mod tests {
         });
         let base = spawn_router(glass_node::vrpc::router(
             std::sync::Arc::new(tokio::sync::Mutex::new(vrpc)),
+            Default::default(),
             Default::default(),
         ))
         .await;

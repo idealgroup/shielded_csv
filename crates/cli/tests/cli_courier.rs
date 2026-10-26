@@ -64,6 +64,7 @@ impl Nodes {
         let vrpc_url = serve(vrpc_server::router(
             vrpc.clone(),
             glass_node::publications::PublicationIndex::default(),
+            Default::default(),
         ))
         .await;
         let publisher_url = serve(publisher_server::router(publisher.clone())).await;

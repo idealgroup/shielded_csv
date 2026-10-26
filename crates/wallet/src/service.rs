@@ -52,14 +52,16 @@ use glass_core::resource::{
     id::{Address, PublicKey},
     value::Value,
 };
+use glass_core::validator::AttestedResponse;
 use glass_core::vrpc::{InclusionResponse, RangeNonInclusionResponse};
 
 /// The services a wallet talks to. `vrpc`, `validator` and `validator_url`
 /// go together: a proof is fetched from the vRPC, or the archive behind it,
-/// and the root it verifies under is attested at `validator_url` by the
-/// pinned `validator`. Without all three, `publish`, `ratchet`, `pay` and
-/// `update_ledger_state` refuse, and `receive` and `coin_proof` work only
-/// when no root has to be fetched.
+/// and the root it verifies under is attested by the pinned `validator`:
+/// from the signature the serving node relayed with the proof when it has
+/// one, else at `validator_url`. Without all three, `publish`, `ratchet`,
+/// `pay` and `update_ledger_state` refuse, and `receive` and `coin_proof`
+/// work only when no root has to be fetched.
 #[derive(Debug, Clone)]
 pub struct Network {
     /// Publisher REST endpoint.
@@ -629,7 +631,11 @@ impl WalletService {
                 // accumulator and genesis anchor, where every later lifetime
                 // range starts.
                 match proofs.vrpc.non_inclusion(&Nullifier::RESERVED).await {
-                    Ok(probe) => match proofs.validator.attest(&probe.root).await {
+                    Ok(probe) => match proofs
+                        .validator
+                        .attest_relayed(&probe.response.root, probe.attestation.as_ref())
+                        .await
+                    {
                         Ok(attested) => Ok(attested.root()),
                         Err(AttestError::Client(e)) => Err(Some(format!(
                             "could not reach the validator ({e}); creating the account offline"
@@ -1136,7 +1142,11 @@ impl WalletService {
                 (range, Source::Archive)
             }
         };
-        let attested = proofs.validator.attest(&range.root).await?;
+        let attested = proofs
+            .validator
+            .attest_relayed(&range.response.root, range.attestation.as_ref())
+            .await?;
+        let range = range.response;
         self.wallet.verify_lifetime_uniqueness(
             &range,
             &attested,
@@ -1179,10 +1189,13 @@ impl WalletService {
                     ))?
             }
         };
-        let attested = proofs.validator.attest(&range.root).await?;
+        let attested = proofs
+            .validator
+            .attest_relayed(&range.response.root, range.attestation.as_ref())
+            .await?;
         self.wallet.abandon_dead_finalisation(
             &attested,
-            &range,
+            &range.response,
             self.network.consensus.uniqueness_window,
             self.network.consensus.max_anchor_age,
         )?;
@@ -1214,7 +1227,12 @@ impl WalletService {
                     .and_then(|range| range.range.tip_ordinal())
                     .expect("a pending sigil keeps a verified range");
                 let tip = proofs.vrpc.non_inclusion(&Nullifier::RESERVED).await?;
-                let since_anchor = tip.proof.block.ordinal.saturating_sub(anchor_block);
+                let since_anchor = tip
+                    .response
+                    .proof
+                    .block
+                    .ordinal
+                    .saturating_sub(anchor_block);
                 Ok(RatchetOutcome::NotLanded {
                     blocks_until_stale: u64::from(self.network.consensus.max_anchor_age)
                         .saturating_sub(since_anchor),
@@ -1244,7 +1262,10 @@ impl WalletService {
         proofs: &Proofs,
     ) -> Result<LedgerStateAdvance, Error> {
         let probe = proofs.vrpc.non_inclusion(&Nullifier::RESERVED).await?;
-        let tip = proofs.validator.attest(&probe.root).await?;
+        let tip = proofs
+            .validator
+            .attest_relayed(&probe.response.root, probe.attestation.as_ref())
+            .await?;
         let advance = self.advance_ledger_state(proofs, tip.root()).await?;
         self.persist().await?;
         Ok(advance)
@@ -1259,7 +1280,10 @@ impl WalletService {
         // The wallet holds the root its sigil was signed against, which is
         // before the sigil's block, so the advance onto the block's root is a
         // real gap and its consistency proof is fetched.
-        let attested = proofs.validator.attest(&publication.root).await?;
+        let attested = proofs
+            .validator
+            .attest_relayed(&publication.response.root, publication.attestation.as_ref())
+            .await?;
         let published_at = attested.root();
         let consistency = self.consistency_to(proofs, published_at).await?;
         // The pending range ends at the ledger state held, so the proof that
@@ -1273,7 +1297,7 @@ impl WalletService {
             chain: consistency.clone(),
         };
         self.wallet.ratchet(
-            &publication,
+            &publication.response,
             &attested,
             &consistency,
             exclusion,
@@ -1459,17 +1483,17 @@ impl WalletService {
     async fn verified_inclusion(
         proofs: &Proofs,
         nullifier: &Nullifier,
-    ) -> Result<Option<(InclusionResponse, Publication)>, Error> {
+    ) -> Result<Option<(AttestedResponse<InclusionResponse>, Publication)>, Error> {
         if let Some(proof) = proofs.vrpc.inclusion(nullifier).await? {
-            if !proof.verify(nullifier) {
+            if !proof.response.verify(nullifier) {
                 return Err(Error::InvalidProof(
                     "vRPC returned an invalid inclusion proof",
                 ));
             }
             let publication = Publication {
                 via: Source::Vrpc,
-                height: proof.block.height,
-                tip_height: proof.tip_height,
+                height: proof.response.block.height,
+                tip_height: proof.response.tip_height,
             };
             return Ok(Some((proof, publication)));
         }
@@ -1479,15 +1503,15 @@ impl WalletService {
         let Some(proof) = archive.inclusion(nullifier).await? else {
             return Ok(None);
         };
-        if !proof.verify(nullifier) {
+        if !proof.response.verify(nullifier) {
             return Err(Error::InvalidProof(
                 "archive returned an invalid inclusion proof",
             ));
         }
         let publication = Publication {
             via: Source::Archive,
-            height: proof.block.height,
-            tip_height: proof.tip_height,
+            height: proof.response.block.height,
+            tip_height: proof.response.tip_height,
         };
         Ok(Some((proof, publication)))
     }
@@ -1641,7 +1665,10 @@ impl WalletService {
              trusts, so it has to be checked against a validator-signed root that extends it",
         ))?;
         let probe = proofs.vrpc.non_inclusion(&Nullifier::RESERVED).await?;
-        let tip = proofs.validator.attest(&probe.root).await?;
+        let tip = proofs
+            .validator
+            .attest_relayed(&probe.response.root, probe.attestation.as_ref())
+            .await?;
         let tip_root = tip.root();
         let consistency = if tip_root == anchor {
             MmrConsistencyProof::identity()

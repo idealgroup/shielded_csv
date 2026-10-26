@@ -18,8 +18,10 @@ flags or config, and the keyfile never stores them.
 
 A client fetches proofs from a vRPC, or an archive behind it, neither of which
 it trusts or which signs anything. Each proof names the root it verifies under,
-and the client asks the validator it pins to attest exactly that root
-(`ValidatorClient::attest`, `GET /root/{root}` on `validator_url`). The
+and the client has the validator it pins attest exactly that root
+(`ValidatorClient::attest_relayed`): from the signature the serving node
+relayed in the proof's `AttestedResponse`, if that is the pinned key's over that root,
+else by asking the validator (`GET /root/{root}` on `validator_url`). The
 validator signs any root its ledger has had, so it need not be at the tip; one
 it has not had is refused, the wallet relies on nothing from that proof, and
 the operation is retried (`Error::Unattested`; `pay` keeps asking until its

@@ -2,13 +2,16 @@
 //!
 //! A thin wrapper over the shared [`HttpClient`]: the vRPC is untrusted and
 //! unsigned, so a response is a hash-only proof under the root it names —
-//! see [`NonInclusionResponse::verify`]. A caller has that root attested by
-//! the validator it pins ([`crate::validator::ValidatorClient`]).
+//! see [`NonInclusionResponse::verify`]. It comes in an [`AttestedResponse`] with the
+//! validator's signature over that root when the vRPC had it to relay; a
+//! caller has the root attested by the validator it pins either way
+//! ([`crate::validator::ValidatorClient::attest_relayed`]).
 
 use crate::rpc::{BlockPublications, HttpClient, PublicationLocation};
 use crate::transport::SharedTransport;
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::StateRoot;
+use glass_core::validator::AttestedResponse;
 use glass_core::vrpc::{
     InclusionResponse, NonInclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse,
 };
@@ -62,7 +65,7 @@ impl VrpcClient {
     pub async fn non_inclusion(
         &self,
         nullifier: &Nullifier,
-    ) -> Result<NonInclusionResponse, ClientError> {
+    ) -> Result<AttestedResponse<NonInclusionResponse>, ClientError> {
         self.http
             .get_one(&format!("non-inclusion/{}", hex::encode(nullifier.0)))
             .await
@@ -79,7 +82,7 @@ impl VrpcClient {
         &self,
         nullifier: &Nullifier,
         anchor: &StateRoot,
-    ) -> Result<Option<RangeNonInclusionResponse>, ClientError> {
+    ) -> Result<Option<AttestedResponse<RangeNonInclusionResponse>>, ClientError> {
         self.http
             .get_optional(&format!(
                 "non-inclusion-range/{}/{}",
@@ -98,7 +101,7 @@ impl VrpcClient {
         nullifier: &Nullifier,
         anchor: &StateRoot,
         end: &StateRoot,
-    ) -> Result<Option<RangeNonInclusionResponse>, ClientError> {
+    ) -> Result<Option<AttestedResponse<RangeNonInclusionResponse>>, ClientError> {
         self.http
             .get_optional(&format!(
                 "non-inclusion-range/{}/{}/{}",
@@ -117,7 +120,7 @@ impl VrpcClient {
     pub async fn inclusion(
         &self,
         nullifier: &Nullifier,
-    ) -> Result<Option<InclusionResponse>, ClientError> {
+    ) -> Result<Option<AttestedResponse<InclusionResponse>>, ClientError> {
         self.http
             .get_optional(&format!("inclusion/{}", hex::encode(nullifier.0)))
             .await
@@ -164,6 +167,7 @@ mod tests {
         spawn_router(server::router(
             Arc::new(Mutex::new(vrpc)),
             Default::default(),
+            Default::default(),
         ))
         .await
     }
@@ -172,15 +176,17 @@ mod tests {
     async fn round_trips_non_inclusion_and_inclusion_over_http() {
         let client = VrpcClient::new(spawn_vrpc().await);
 
-        // An unseen nullifier verifies; a spent one does not.
+        // An unseen nullifier verifies; a spent one does not. A vRPC with no
+        // validator to relay serves its proofs unsigned.
         let unseen = client.non_inclusion(&sigil(2).nullifier()).await.unwrap();
-        assert!(unseen.verify(&sigil(2).nullifier()));
+        assert!(unseen.response.verify(&sigil(2).nullifier()));
+        assert!(unseen.attestation.is_none());
         let spent = client.non_inclusion(&sigil(1).nullifier()).await.unwrap();
-        assert!(!spent.verify(&sigil(1).nullifier()));
+        assert!(!spent.response.verify(&sigil(1).nullifier()));
 
         // Inclusion: the spent nullifier proves acceptance; an unseen one 404s.
         let included = client.inclusion(&sigil(1).nullifier()).await.unwrap();
-        assert!(included.unwrap().verify(&sigil(1).nullifier()));
+        assert!(included.unwrap().response.verify(&sigil(1).nullifier()));
         assert!(
             client
                 .inclusion(&sigil(2).nullifier())
@@ -207,6 +213,7 @@ mod tests {
         let base = spawn_router(server::router(
             Arc::new(Mutex::new(vrpc)),
             Default::default(),
+            Default::default(),
         ))
         .await;
         let client = VrpcClient::new(base);
@@ -217,7 +224,8 @@ mod tests {
             .range_non_inclusion(&fresh, &empty)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .response;
         assert!(response.verify(&fresh, &empty, 4));
         // An anchor the ledger never had is out of range → 404 (None).
         assert!(
@@ -257,6 +265,7 @@ mod tests {
 
         let base = spawn_router(server::router(
             Arc::new(Mutex::new(vrpc)),
+            Default::default(),
             Default::default(),
         ))
         .await;

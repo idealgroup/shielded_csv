@@ -23,6 +23,7 @@ use glass_node::da::{NullifierDa, NullifierScanner};
 use glass_node::publications::{PublicationIndex, PublishedBlock};
 use glass_node::publisher::{Publisher, PublisherConfig};
 use glass_node::testing::spawn_router;
+use glass_node::validator::{Attestations, ValidatorLedger};
 use glass_wallet::publisher::PublisherStatus;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
@@ -78,11 +79,33 @@ impl Nodes {
         })));
         let archive = Arc::new(Mutex::new(Archive::new(B)));
         let index = PublicationIndex::default();
+        // The validator attests from the archive's ledger: the only key
+        // holder, and the one node with every root. The archive signs the
+        // roots of its own proofs in-process; the keyless vRPC relays the
+        // validator's signatures.
+        let validators_ledger = ValidatorLedger::Archive(archive.clone());
+        let validator_url = spawn_router(glass_node::validator::router(
+            validator.clone(),
+            validators_ledger.clone(),
+        ))
+        .await;
         let network = Network {
             publisher: spawn_router(glass_node::publisher::server::router(publisher.clone())).await,
-            vrpc: Some(spawn_router(glass_node::vrpc::router(vrpc.clone(), index.clone())).await),
+            vrpc: Some(
+                spawn_router(glass_node::vrpc::router(
+                    vrpc.clone(),
+                    index.clone(),
+                    Attestations::remote(&validator_url),
+                ))
+                .await,
+            ),
             archive: Some(
-                spawn_router(glass_node::archive::router(archive.clone(), index.clone())).await,
+                spawn_router(glass_node::archive::router(
+                    archive.clone(),
+                    index.clone(),
+                    Attestations::local(validator, validators_ledger),
+                ))
+                .await,
             ),
             courier: None,
             chain: Chain::Local,
@@ -92,15 +115,7 @@ impl Nodes {
                     .public()
                     .0,
             ),
-            // The validator attests from the archive's ledger: the only key
-            // holder, and the one node with every root.
-            validator_url: Some(
-                spawn_router(glass_node::validator::router(
-                    validator,
-                    glass_node::validator::ValidatorLedger::Archive(archive.clone()),
-                ))
-                .await,
-            ),
+            validator_url: Some(validator_url),
             consensus: CONSENSUS,
             explorer: Some("https://explorer.test/".into()),
         };
@@ -866,6 +881,7 @@ async fn a_vrpc_on_a_history_the_validator_never_had_is_refused() {
     let url = spawn_router(glass_node::vrpc::router(
         Arc::new(Mutex::new(stranger)),
         PublicationIndex::default(),
+        Attestations::None,
     ))
     .await;
 
@@ -886,6 +902,51 @@ async fn a_vrpc_on_a_history_the_validator_never_had_is_refused() {
         Err(Error::Unattested)
     ));
     assert_eq!(wallet.wallet().ledger_state(), StateRoot::genesis());
+}
+
+/// The vRPC and archive relay the validator's signature with each proof, so
+/// a wallet that can reach only them pays, is paid, and confirms without a
+/// round trip to the validator: here none is possible, as nothing listens
+/// at its URL.
+#[tokio::test]
+async fn relayed_signatures_spare_the_wallet_the_validator_round_trip() {
+    let mut nodes = Nodes::start().await;
+    nodes.network.validator_url = Some("http://127.0.0.1:1".into());
+    let (mut alice, binding) = nodes.wallet().await;
+    assert_eq!(
+        binding,
+        Binding::Root {
+            root: StateRoot::genesis()
+        }
+    );
+    let (mut bob, _) = nodes.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, bob.new_address().await.unwrap());
+
+    let sent = alice.create_outgoing_coin(&to, Value(3)).await.unwrap();
+    let finalised = alice.publish().await.unwrap();
+    assert_eq!(finalised.checks.unwrap().via, Source::Vrpc);
+    nodes.flush_and_scan().await;
+    let RatchetOutcome::Landed(ratcheted) = alice.ratchet().await.unwrap() else {
+        panic!("the sigil landed");
+    };
+    assert_eq!(ratcheted.nullifier, sent.nullifier);
+    assert_eq!(alice.history()[0].status, Status::Confirmed);
+    let proven = alice.coin_proof(sent.code).await.unwrap();
+
+    // Bob's ledger state is still genesis: crediting checks the coin's
+    // anchor against the vRPC's root, attested as it was relayed.
+    let handoff: Handoff = proven.proof.to_string().parse().unwrap();
+    let receipts = bob.receive(Origin::Handoff(handoff)).await.unwrap();
+    assert_eq!(receipts.received[0].amount, Value(3));
+    assert!(matches!(
+        receipts.received[0].ledger_state,
+        LedgerStateAdvance::Advanced { .. }
+    ));
+    assert_eq!(
+        bob.update_ledger_state().await.unwrap(),
+        LedgerStateAdvance::Unchanged
+    );
 }
 
 /// The validator may be a block behind the vRPC that serves a publication.
@@ -1109,11 +1170,19 @@ async fn a_validator_on_another_consensus_is_refused() {
     let nodes = Nodes::start().await;
     let (alice, _) = nodes.wallet().await;
     let ours = Consensus::new(B - 1, B);
+    // This vRPC relays no signatures, so the wallet asks the validator.
+    let vrpc = spawn_router(glass_node::vrpc::router(
+        nodes.vrpc.clone(),
+        nodes.index.clone(),
+        Attestations::None,
+    ))
+    .await;
     let storage = MemoryStorage::new();
     storage.save(&alice.wallet().to_keyfile()).await.unwrap();
     let mut alice = WalletService::open(
         Network {
             consensus: ours,
+            vrpc: Some(vrpc),
             ..nodes.network.clone()
         },
         ReqwestTransport::shared(),

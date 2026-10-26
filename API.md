@@ -6,8 +6,14 @@ One service per config section, each on its own `addr` (defaults: publisher
 (`crates/core/src/vrpc/mod.rs`, `crates/core/src/archive/mod.rs`) that name the
 root they verify under. The vRPC and archive hold no key and sign nothing: a
 response is a hash-only proof, and the client has the root it names signed by
-the [validator](#validator) it pins. A consistency proof names no root; it is
-checked between two roots the client already holds. `{nullifier}`, `{anchor}`,
+the [validator](#validator) it pins. Each response that names a root is wrapped
+in an `AttestedResponse { response, attestation }` (`crates/core/src/validator.rs`):
+`attestation` is the validator's `SignedRoot` over that root when the serving
+node has it — its own signature if it runs the validator, else one fetched
+from `[validator] url` and cached — and `None` otherwise. A client uses it only
+if it is the pinned key's over exactly the response's root, and asks the
+validator itself if not. A consistency proof names no root; it is served bare
+and checked between two roots the client already holds. `{nullifier}`, `{anchor}`,
 `{from}`, `{to}` and `{root}` are 64-char hex: a nullifier, or a history-MMR
 root the service looks up in its own history.
 

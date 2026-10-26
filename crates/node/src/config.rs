@@ -130,6 +130,11 @@ pub struct ValidatorSection {
     /// The validator's *signing* key (hex) — what the service attests roots
     /// with. Unset means the fixed demo key.
     pub secret: Option<String>,
+    /// A validator elsewhere (e.g. `http://127.0.0.1:8120`) whose signatures
+    /// this node's vRPC and archive fetch and serve beside their proofs.
+    /// Only for a node that does not run the validator: one that does signs
+    /// in-process.
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]

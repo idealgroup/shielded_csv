@@ -47,7 +47,7 @@ use crate::publications::{PublicationIndex, PublishedBlock};
 use crate::publisher::MAX_BUNDLE_SIGILS;
 use crate::publisher::server as publisher_server;
 use crate::publisher::{Publisher, PublisherConfig, server::SharedPublisher};
-use crate::validator::{self as validator_server, ValidatorLedger};
+use crate::validator::{self as validator_server, Attestations, ValidatorLedger};
 use crate::vrpc as vrpc_server;
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::ledger::sigil_log::SigilRecord;
@@ -107,6 +107,9 @@ struct Settings {
     archive: Option<ArchiveSettings>,
     courier: Option<CourierSettings>,
     validator: Option<ValidatorSettings>,
+    /// A validator elsewhere whose signatures the proof services relay, when
+    /// this node does not run one.
+    validator_url: Option<String>,
 }
 
 struct PublisherSettings {
@@ -161,6 +164,12 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         }
         None => SecretKey::from_slice(&[0x11; 32]).expect("fixed demo key is valid"),
     };
+    if file.validator.url.is_some() && file.validator.enable.unwrap_or(false) {
+        anyhow::bail!(
+            "[validator] url names a validator elsewhere, but this node runs the validator \
+             itself and signs its proofs' roots in-process — remove one of the two"
+        );
+    }
 
     // The publisher's protocol identity: what it signs bundles with, and what
     // ingest attributes accepted sigils to. Separate from both the DA funding
@@ -293,6 +302,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                     .unwrap_or_else(|| "127.0.0.1:8120".into()),
                 key: ValidatorKey::new(validator_secret),
             }),
+        validator_url: file.validator.url,
         courier,
     };
 
@@ -960,16 +970,30 @@ where
             }
         }
     }
+    // The proofs the vRPC and archive serve carry the validator's signature
+    // over their root: this node's own when it runs the validator, else the
+    // one at `[validator] url`, if any.
+    let attestations = match (&services.validator, &s.validator) {
+        (Some(ledger), Some(cfg)) => Attestations::local(cfg.key.clone(), ledger.clone()),
+        _ => match &s.validator_url {
+            Some(url) => {
+                println!("proofs relay the signatures of the validator at {url}");
+                Attestations::remote(url)
+            }
+            None => Attestations::None,
+        },
+    };
     if let (Some(handle), Some(cfg)) = (&services.vrpc, &s.vrpc) {
         let addr = cfg.addr.clone();
         let index = services.index.clone();
+        let attestations = attestations.clone();
         println!("vRPC listening on http://{addr}");
         match handle.clone() {
             WindowHandle::Pruned(v) => {
-                set.spawn(async move { vrpc_server::serve(v, index, &addr).await });
+                set.spawn(async move { vrpc_server::serve(v, index, attestations, &addr).await });
             }
             WindowHandle::Full(v) => {
-                set.spawn(async move { vrpc_server::serve(v, index, &addr).await });
+                set.spawn(async move { vrpc_server::serve(v, index, attestations, &addr).await });
             }
         }
     }
@@ -979,10 +1003,14 @@ where
         println!("archive listening on http://{addr}");
         match handle.clone() {
             HistoryHandle::Own(a) => {
-                set.spawn(async move { archive_server::serve(a, index, &addr).await });
+                set.spawn(
+                    async move { archive_server::serve(a, index, attestations, &addr).await },
+                );
             }
             HistoryHandle::Shared(v) => {
-                set.spawn(async move { archive_server::serve(v, index, &addr).await });
+                set.spawn(
+                    async move { archive_server::serve(v, index, attestations, &addr).await },
+                );
             }
         }
     }
@@ -1150,6 +1178,7 @@ mod tests {
             archive: None,
             courier: None,
             validator: None,
+            validator_url: None,
         };
         let services = build_services(&settings, da.clone()).unwrap();
         start_scan(&services, da).await.unwrap();

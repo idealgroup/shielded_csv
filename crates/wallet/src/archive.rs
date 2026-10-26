@@ -2,13 +2,16 @@
 //!
 //! A thin wrapper over the shared [`HttpClient`]: the archive is untrusted
 //! and unsigned, so a response is a hash-only proof under the root it names
-//! — see [`InclusionResponse::verify`]. A caller has that root attested by
-//! the validator it pins ([`crate::validator::ValidatorClient`]).
+//! — see [`InclusionResponse::verify`]. It comes in an [`AttestedResponse`] with the
+//! validator's signature over that root when the archive had it to relay; a
+//! caller has the root attested by the validator it pins either way
+//! ([`crate::validator::ValidatorClient::attest_relayed`]).
 
 use crate::rpc::{BlockPublications, ClientError, HttpClient, PublicationLocation};
 use crate::transport::SharedTransport;
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::StateRoot;
+use glass_core::validator::AttestedResponse;
 use glass_core::vrpc::InclusionResponse;
 use glass_core::vrpc::{RangeNonInclusionResponse, RootConsistencyResponse};
 
@@ -60,7 +63,7 @@ impl ArchiveClient {
     pub async fn inclusion(
         &self,
         nullifier: &Nullifier,
-    ) -> Result<Option<InclusionResponse>, ClientError> {
+    ) -> Result<Option<AttestedResponse<InclusionResponse>>, ClientError> {
         self.http
             .get_optional(&format!("inclusion/{}", hex::encode(nullifier.0)))
             .await
@@ -71,7 +74,7 @@ impl ArchiveClient {
         &self,
         nullifier: &Nullifier,
         anchor: &StateRoot,
-    ) -> Result<Option<RangeNonInclusionResponse>, ClientError> {
+    ) -> Result<Option<AttestedResponse<RangeNonInclusionResponse>>, ClientError> {
         self.http
             .get_optional(&format!(
                 "non-inclusion-range/{}/{}",
@@ -89,7 +92,7 @@ impl ArchiveClient {
         nullifier: &Nullifier,
         anchor: &StateRoot,
         end: &StateRoot,
-    ) -> Result<Option<RangeNonInclusionResponse>, ClientError> {
+    ) -> Result<Option<AttestedResponse<RangeNonInclusionResponse>>, ClientError> {
         self.http
             .get_optional(&format!(
                 "non-inclusion-range/{}/{}/{}",
@@ -140,6 +143,7 @@ mod tests {
         spawn_router(server::router(
             Arc::new(Mutex::new(archive)),
             Default::default(),
+            Default::default(),
         ))
         .await
     }
@@ -150,7 +154,7 @@ mod tests {
 
         // An archived nullifier proves inclusion; an unknown one 404s.
         let included = client.inclusion(&sigil(1).nullifier()).await.unwrap();
-        assert!(included.unwrap().verify(&sigil(1).nullifier()));
+        assert!(included.unwrap().response.verify(&sigil(1).nullifier()));
         assert!(
             client
                 .inclusion(&sigil(2).nullifier())
@@ -172,6 +176,7 @@ mod tests {
         let base = spawn_router(server::router(
             Arc::new(Mutex::new(archive)),
             Default::default(),
+            Default::default(),
         ))
         .await;
         let client = ArchiveClient::new(base);
@@ -182,7 +187,8 @@ mod tests {
             .range_non_inclusion(&fresh, &StateRoot::genesis())
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .response;
         assert!(response.verify(&fresh, &StateRoot::genesis(), 2));
     }
 }

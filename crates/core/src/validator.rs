@@ -114,6 +114,20 @@ pub struct RootAttestation {
     pub marker: String,
 }
 
+/// A proof service's response, with the validator's signature over the root
+/// it verifies under when the service has it: a vRPC or archive serves
+/// hash-only proofs, but may relay the signature so a client is spared the
+/// round trip to the validator. The relay is a convenience, not evidence: a
+/// client checks the signature against the key it pins exactly as one it
+/// fetched itself, and fetches itself when none comes. This lives here, not
+/// with the proof types, so removing signatures removes the attested response and
+/// leaves the proofs unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestedResponse<T> {
+    pub response: T,
+    pub attestation: Option<SignedRoot>,
+}
+
 /// A [`StateRoot`] with a verified signature by the key its maker checked it
 /// against: what a client holds before relying on a proof that verifies
 /// under that root. Only [`SignedRoot::attested`] makes one, so code that

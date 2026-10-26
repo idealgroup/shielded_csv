@@ -4,20 +4,25 @@
 //! `node` binary), so the API layer only needs shared read access to the
 //! [`VrpcService`].
 //!
+//! Each proof that names a root is served inside an
+//! [`AttestedResponse`](glass_core::validator::AttestedResponse) carrying the validator's
+//! signature over that root when the node has it ([`Attestations`]); a
+//! consistency proof names no root and is served bare.
+//!
 //! Routes:
 //! - `GET /health`                 — liveness probe.
 //! - `GET /status`                 — consensus, DA marker and tip height (JSON).
-//! - `GET /non-inclusion/{hex}`    — a [`NonInclusionResponse`](glass_core::vrpc::NonInclusionResponse) for a nullifier
-//!   given as 64 hex chars (bincode).
-//! - `GET /non-inclusion-range/{hex}/{anchor}` — a
-//!   [`RangeNonInclusionResponse`](glass_core::vrpc::RangeNonInclusionResponse) tiling
-//!   history from the account anchor root `anchor` (hex) to the tip
+//! - `GET /non-inclusion/{hex}`    — an `AttestedResponse<`[`NonInclusionResponse`](glass_core::vrpc::NonInclusionResponse)`>`
+//!   for a nullifier given as 64 hex chars (bincode).
+//! - `GET /non-inclusion-range/{hex}/{anchor}` — an
+//!   `AttestedResponse<`[`RangeNonInclusionResponse`](glass_core::vrpc::RangeNonInclusionResponse)`>`
+//!   tiling history from the account anchor root `anchor` (hex) to the tip
 //!   (bincode); 404 if the anchor is unknown or an older hop is pruned.
 //! - `GET /non-inclusion-range/{hex}/{anchor}/{end}` — the same, ending at
 //!   the root `end` (hex) and verifying under it.
-//! - `GET /inclusion/{hex}`        — an [`InclusionResponse`](glass_core::vrpc::InclusionResponse) proving the
-//!   nullifier's sigil was accepted, within the retained blocks (bincode);
-//!   404 past them (fall back to an archive).
+//! - `GET /inclusion/{hex}`        — an `AttestedResponse<`[`InclusionResponse`](glass_core::vrpc::InclusionResponse)`>`
+//!   proving the nullifier's sigil was accepted, within the retained blocks
+//!   (bincode); 404 past them (fall back to an archive).
 //! - `GET /consistency-roots/{from}/{to}` — a
 //!   [`RootConsistencyResponse`](glass_core::vrpc::RootConsistencyResponse) proving
 //!   root `to` an append-only extension of root `from` (both hex; bincode);
@@ -40,6 +45,7 @@ use tokio::sync::Mutex;
 
 use crate::publications::PublicationIndex;
 use crate::rpc::{OCTET_STREAM, parse_nullifier};
+use crate::validator::Attestations;
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::{SigilStore, StateRoot};
 use glass_core::vrpc::VrpcService;
@@ -58,9 +64,29 @@ struct StatusResponse {
     tip_height: Option<u32>,
 }
 
+/// The router's state: the service, and where it gets roots signed.
+struct VrpcState<S: SigilStore> {
+    vrpc: Arc<Mutex<VrpcService<S>>>,
+    attestations: Attestations,
+}
+
+impl<S: SigilStore> Clone for VrpcState<S> {
+    fn clone(&self) -> Self {
+        Self {
+            vrpc: self.vrpc.clone(),
+            attestations: self.attestations.clone(),
+        }
+    }
+}
+
 /// Build the vRPC API router over a shared [`VrpcService`] of either ledger
-/// shape (pruned `Vrpc` or `FullVrpc`), and the node's publication index.
-pub fn router<S>(vrpc: Arc<Mutex<VrpcService<S>>>, index: PublicationIndex) -> Router
+/// shape (pruned `Vrpc` or `FullVrpc`), the node's publication index, and
+/// where it gets the roots its proofs name signed.
+pub fn router<S>(
+    vrpc: Arc<Mutex<VrpcService<S>>>,
+    index: PublicationIndex,
+    attestations: Attestations,
+) -> Router
 where
     S: SigilStore + Send + 'static,
 {
@@ -81,7 +107,7 @@ where
             "/consistency-roots/{from}/{to}",
             get(consistency_roots::<S>),
         )
-        .with_state(vrpc)
+        .with_state(VrpcState { vrpc, attestations })
         .merge(index.router())
         .layer(crate::rpc::cors())
 }
@@ -90,24 +116,25 @@ where
 pub async fn serve<S>(
     vrpc: Arc<Mutex<VrpcService<S>>>,
     index: PublicationIndex,
+    attestations: Attestations,
     addr: &str,
 ) -> std::io::Result<()>
 where
     S: SigilStore + Send + 'static,
 {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(vrpc, index)).await
+    axum::serve(listener, router(vrpc, index, attestations)).await
 }
 
 async fn health() -> &'static str {
     "OK"
 }
 
-async fn status<S>(State(vrpc): State<Arc<Mutex<VrpcService<S>>>>) -> impl IntoResponse
+async fn status<S>(State(state): State<VrpcState<S>>) -> impl IntoResponse
 where
     S: SigilStore + Send + 'static,
 {
-    let vrpc = vrpc.lock().await;
+    let vrpc = state.vrpc.lock().await;
     let config = *vrpc.ledger().lock().unwrap().config();
     Json(StatusResponse {
         consensus_version: config.consensus.version,
@@ -119,7 +146,7 @@ where
 }
 
 async fn non_inclusion<S>(
-    State(vrpc): State<Arc<Mutex<VrpcService<S>>>>,
+    State(state): State<VrpcState<S>>,
     Path(nullifier): Path<String>,
 ) -> impl IntoResponse
 where
@@ -129,12 +156,12 @@ where
         Ok(nullifier) => Nullifier(nullifier),
         Err(response) => return response,
     };
-    let response = vrpc.lock().await.non_inclusion(nullifier);
-    ([OCTET_STREAM], response.to_bytes()).into_response()
+    let response = state.vrpc.lock().await.non_inclusion(nullifier);
+    state.attestations.serve(&response, &response.root).await
 }
 
 async fn range_non_inclusion<S>(
-    State(vrpc): State<Arc<Mutex<VrpcService<S>>>>,
+    State(state): State<VrpcState<S>>,
     Path((nullifier, anchor)): Path<(String, String)>,
 ) -> impl IntoResponse
 where
@@ -144,8 +171,13 @@ where
         (Ok(nullifier), Ok(anchor)) => (Nullifier(nullifier), StateRoot(anchor)),
         (Err(response), _) | (_, Err(response)) => return response,
     };
-    match vrpc.lock().await.range_non_inclusion(nullifier, &anchor) {
-        Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
+    let response = state
+        .vrpc
+        .lock()
+        .await
+        .range_non_inclusion(nullifier, &anchor);
+    match response {
+        Some(response) => state.attestations.serve(&response, &response.root).await,
         None => (
             StatusCode::NOT_FOUND,
             "the anchor is not in this ledger's history, there is no block to range over, or an \
@@ -156,7 +188,7 @@ where
 }
 
 async fn range_non_inclusion_as_of<S>(
-    State(vrpc): State<Arc<Mutex<VrpcService<S>>>>,
+    State(state): State<VrpcState<S>>,
     Path((nullifier, anchor, end)): Path<(String, String, String)>,
 ) -> impl IntoResponse
 where
@@ -172,12 +204,13 @@ where
         }
         (Err(response), _, _) | (_, Err(response), _) | (_, _, Err(response)) => return response,
     };
-    match vrpc
+    let response = state
+        .vrpc
         .lock()
         .await
-        .range_non_inclusion_as_of(nullifier, &anchor, &end)
-    {
-        Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
+        .range_non_inclusion_as_of(nullifier, &anchor, &end);
+    match response {
+        Some(response) => state.attestations.serve(&response, &response.root).await,
         None => (
             StatusCode::NOT_FOUND,
             "a root is not in this ledger's history, the end precedes the anchor, or an older \
@@ -188,7 +221,7 @@ where
 }
 
 async fn inclusion<S>(
-    State(vrpc): State<Arc<Mutex<VrpcService<S>>>>,
+    State(state): State<VrpcState<S>>,
     Path(nullifier): Path<String>,
 ) -> impl IntoResponse
 where
@@ -198,8 +231,9 @@ where
         Ok(nullifier) => Nullifier(nullifier),
         Err(response) => return response,
     };
-    match vrpc.lock().await.inclusion(nullifier) {
-        Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
+    let response = state.vrpc.lock().await.inclusion(nullifier);
+    match response {
+        Some(response) => state.attestations.serve(&response, &response.root).await,
         None => (
             StatusCode::NOT_FOUND,
             "nullifier is not in the retained window",
@@ -209,7 +243,7 @@ where
 }
 
 async fn consistency_roots<S>(
-    State(vrpc): State<Arc<Mutex<VrpcService<S>>>>,
+    State(state): State<VrpcState<S>>,
     Path((from, to)): Path<(String, String)>,
 ) -> impl IntoResponse
 where
@@ -219,7 +253,7 @@ where
         (Ok(from), Ok(to)) => (StateRoot(from), StateRoot(to)),
         (Err(response), _) | (_, Err(response)) => return response,
     };
-    match vrpc.lock().await.root_consistency_between(&from, &to) {
+    match state.vrpc.lock().await.root_consistency_between(&from, &to) {
         Some(response) => ([OCTET_STREAM], response.to_bytes()).into_response(),
         None => (
             StatusCode::NOT_FOUND,

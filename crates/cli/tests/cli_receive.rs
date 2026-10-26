@@ -81,7 +81,12 @@ async fn spawn_vrpc() -> (
         retention: 2 * WINDOW,
     })));
     let index = PublicationIndex::default();
-    let url = serve(server::router(vrpc.clone(), index.clone())).await;
+    let url = serve(server::router(
+        vrpc.clone(),
+        index.clone(),
+        Default::default(),
+    ))
+    .await;
     let ledger = ValidatorLedger::Full(vrpc.lock().await.ledger().clone());
     let validator_url = serve(validator_server::router(validator, ledger)).await;
     (vrpc, index, url, validator_hex, validator_url)
