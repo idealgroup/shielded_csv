@@ -28,9 +28,9 @@ if [ "$("$WASM_BINDGEN" --version 2>/dev/null)" != "wasm-bindgen $WASM_BINDGEN_V
   cargo install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --locked
 fi
 
-cargo build -p glass-wallet-wasm --release --target wasm32-unknown-unknown --target-dir target/wasm
+cargo build -p glass-wallet-wasm --profile wasm-release --target wasm32-unknown-unknown --target-dir target/wasm
 mkdir -p "$OUT"
-"$WASM_BINDGEN" target/wasm/wasm32-unknown-unknown/release/glass_wallet_wasm.wasm \
+"$WASM_BINDGEN" target/wasm/wasm32-unknown-unknown/wasm-release/glass_wallet_wasm.wasm \
   --out-dir "$OUT" --out-name glass_wallet --target web --no-typescript
 if command -v wasm-opt >/dev/null; then
   wasm-opt -Oz -o "$OUT/glass_wallet_bg.wasm" "$OUT/glass_wallet_bg.wasm"
