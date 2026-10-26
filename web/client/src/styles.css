@@ -10,3 +10,11 @@ html {
     /* Panes differ in height; a scrollbar coming and going would shift the column. */
     scrollbar-gutter: stable;
 }
+
+/* A list that scrolls inside its frame without showing a scrollbar. */
+@utility no-scrollbar {
+    scrollbar-width: none;
+    &::-webkit-scrollbar {
+        display: none;
+    }
+}

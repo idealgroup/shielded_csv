@@ -945,7 +945,7 @@ function BackupWords() {
 function History({ transfers, price }) {
   return (
     <section>
-      <ul className="overflow-hidden rounded-[12px] border border-black bg-white shadow-[0_1px_2px_rgba(28,25,23,0.06)] dark:border-white dark:bg-black">
+      <ul>
         <AnimatePresence initial={false}>
           {transfers.map((tx) => {
             const incoming = tx.direction === "INCOMING";
@@ -957,7 +957,7 @@ function History({ transfers, price }) {
                 initial={{ opacity: 0, y: -6 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={SPRING}
-                className="flex items-start justify-between gap-3 border-b border-black px-3.5 py-3 last:border-b-0 dark:border-white"
+                className="flex items-start justify-between gap-3 border-b border-black px-3.5 py-3 dark:border-white"
               >
                 <div className="min-w-0">
                   <div className="text-[14px] font-medium">{historyLabel(tx)}</div>

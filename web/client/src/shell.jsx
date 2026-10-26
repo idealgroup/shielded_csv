@@ -43,29 +43,32 @@ export function WalletFrame({ tab, onSelect, top, topRef, children }) {
 
 export function Balance({ balance, usd }) {
   return (
-    <section className="flex h-full flex-col items-center justify-center">
+    <section className="flex h-full flex-col items-center justify-center gap-1 pb-4">
       {/* Hidden only until a wallet without a cached balance first opens. */}
       {/* The ₿ sits in a slot as wide as ValueFlash's arrow slot on the
           right, so the digits themselves are centred over the fiat value. */}
-      <div className={`flex items-center text-[44px] ${balance === null ? "invisible" : ""}`}>
+      <div className={`flex items-center text-[44px] leading-none ${balance === null ? "invisible" : ""}`}>
         <span aria-hidden className="w-[calc(1em+0.375rem)] pr-[0.2em] text-right font-semibold tracking-tight">
           ₿
         </span>
-        <ValueFlash value={balance ?? 0} format={formatDigits} label="Balance in ₿" className="px-0! py-1! text-[1em]! font-semibold! tracking-tight" />
+        <ValueFlash value={balance ?? 0} format={formatDigits} label="Balance in ₿" className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
       </div>
       <div className="h-5 text-[14px] text-black dark:text-white">{usd}</div>
     </section>
   );
 }
 
-// The Activity pane's layout: notices on top, the history scrolling in the
-// space left, the backup button at the foot.
+// The Activity pane's layout: notices on top, then the history in a closed
+// frame filling the space left, its rows scrolling inside (no scrollbar), and
+// the backup button after the last of them.
 export function ActivityLayout({ top, history, foot }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
       {top}
-      <div className="min-h-0 flex-1 overflow-y-auto">{history}</div>
-      {foot && <div className="flex justify-center">{foot}</div>}
+      <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
+        {history}
+        {foot && <div className="flex justify-center py-3">{foot}</div>}
+      </div>
     </div>
   );
 }
@@ -81,7 +84,7 @@ export function BackupWordsButton({ onClick }) {
       <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
         <path d={KEY_ICON} />
       </svg>
-      Backup words
+      Backup
     </PressDepth>
   );
 }
