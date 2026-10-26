@@ -13,6 +13,10 @@ export const TABS = [
   { value: "send", label: "Send" },
 ];
 
+export function formatDigits(amount) {
+  return Number(amount).toLocaleString("en-US").replace(/,/g, "\u2009");
+}
+
 export function formatBtc(amount) {
   return "₿ " + Number(amount).toLocaleString("en-US").replace(/,/g, " ");
 }
@@ -41,9 +45,13 @@ export function Balance({ balance, usd }) {
   return (
     <section className="flex h-full flex-col items-center justify-center">
       {/* Hidden only until a wallet without a cached balance first opens. */}
-      <div className={`text-[44px] ${balance === null ? "invisible" : ""}`}>
-        {/* The left padding matches ValueFlash's arrow slot on the right, so the number itself is centred. */}
-        <ValueFlash value={balance ?? 0} format={formatBtc} label="Balance" className="py-1! pr-3! pl-[calc(0.75rem+1em+0.375rem)]! text-[1em]! font-semibold! tracking-tight" />
+      {/* The ₿ sits in a slot as wide as ValueFlash's arrow slot on the
+          right, so the digits themselves are centred over the fiat value. */}
+      <div className={`flex items-center text-[44px] ${balance === null ? "invisible" : ""}`}>
+        <span aria-hidden className="w-[calc(1em+0.375rem)] pr-[0.2em] text-right font-semibold tracking-tight">
+          ₿
+        </span>
+        <ValueFlash value={balance ?? 0} format={formatDigits} label="Balance in ₿" className="px-0! py-1! text-[1em]! font-semibold! tracking-tight" />
       </div>
       <div className="h-5 text-[14px] text-black dark:text-white">{usd}</div>
     </section>
