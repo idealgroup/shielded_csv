@@ -9,8 +9,9 @@ The spec calls non-inclusion proofs **exclusion proofs**, inclusion proofs
 **publication proofs**, and the old Finalise relation **Ratchet**. Ledger and
 HTTP APIs retain `non_inclusion` / `inclusion`; relation and coin-proof types use
 the spec's vocabulary. Keep these names at their existing boundaries until an
-API change warrants a coordinated migration. Wallet `finalise` signs/submits;
-wallet `ratchet` applies the published transition and rotates keys.
+API change warrants a coordinated migration. The wallet SDK's `publish` signs
+and submits the sigil; its `ratchet` applies the published transition and
+rotates keys.
 
 ## What a client posts
 
@@ -20,11 +21,19 @@ identity and BIP340-signed over a fixed canonical preimage
 (`bundle_signing_message`, protocol format: `publisher ‖ count_le ‖ sigil…`, each
 sigil in its 160-byte `canonical_bytes` form, including the anchor). Ingest verifies
 the signature under the key the bundle *names* and rejects the whole payload if it
-fails, exactly like an undecodable one. There is deliberately **no allowlist** —
-the DA layer is open, so consensus cannot stop foreign publications; what the
-signature buys is that every accepted sigil has a cryptographically attributable
-submitter, which is what the `(sigil, publisher)` leaf, fee attribution, and future
-preconfirmation accountability need. `BlockOutcome::publishers` reports the
+fails, exactly like an undecodable one. In the permissioned iteration ingest also
+**pins the publisher**: every node is configured with the one publisher key whose
+bundles count (`LedgerConfig::publisher`, `[publisher] pubkey`), and a validly
+signed bundle under any other key is rejected whole. The DA layer is open, so
+anyone can write a bundle; pinning keeps everyone else's bundles from landing
+sigils or advancing the ledger, which the publisher relies on to promise
+inclusion. That protection holds only while the pinned key is private. A publishing
+node whose `[publisher] secret` is unset signs with a fixed demo key that anyone with
+the repository has; it warns at startup, but it pins that key, so such a node is **not
+actually permissioned** — anyone can sign a bundle it accepts. The shipped
+`deploy/glass_coins.toml` sets no secret and has this property until one is provisioned.
+The signature also makes every accepted sigil attributable, which the
+`(sigil, publisher)` leaf and fee attribution need. `BlockOutcome::publishers` reports the
 attribution per block; the sigil log records it per sigil. On the wire
 (`encode_bundle`, protocol format, hand-rolled rather than bincode since every
 node must agree on it byte for byte) each anchor is written once per group of
@@ -55,12 +64,12 @@ ingest for **freshness** — it must name one of the last `A` roots of this
 ledger's own history. Fork recovery and account rollback are not implemented.
 
 **Coins are not posted to DA.** A coin is the value object that moves between
-accounts: `send` emits one (the spec's outgoing-coin transition, signing
-nothing — any number accumulate on the current state until `finalise` signs
-the one sigil that publishes them together; while a publication awaits
-`ratchet`, every transition on the account — `send`, `finalise`, `receive`,
-advancing the ledger state — is refused, since the sigil commits to the state
-as it stands). `send` returns a
+accounts: `create_outgoing_coin` emits one (the spec's outgoing-coin
+transition, signing nothing — any number accumulate on the current state
+until `publish` signs the one sigil that publishes them together; while a
+publication awaits `ratchet`, every transition on the account — a new coin,
+`publish`, `receive`, updating the ledger state — is refused, since the sigil
+commits to the state as it stands). It returns a
 `CoinCode { identifier, recipient, amount, nullifier }` for the sender to use
 after publication and ratcheting. The recipient handoff is the **coin proof**
 (`CoinProof`, `crates/core/src/relations/coin.rs`): the untimed outgoing coin,
@@ -74,7 +83,7 @@ check made outside the relations), moves its own ledger state up to that
 root, and then places the coin's time in its own history
 (`Wallet::receive_proof`, the incoming-coin relation's tie, hash-only).
 Nothing less than the sender's proof credits a coin: the bare `CoinCode` a
-`send` prints is the sender's own handle for `coin-proof`, carrying no time
+`create-coin` prints is the sender's own handle for `deliver`, carrying no time
 and no proof, and a receiver refuses it. A coin's validity/uniqueness lives in
 the account's client-side PCD (stubbed here), not in a DA publication.
 
@@ -147,6 +156,36 @@ only account-transition sigils reach the DA layer.
 
 Validity is a client-side PCD proof; on the ledger side, validity is just the
 validator's signature over the state root.
+
+## Publisher receipts
+
+When the permissioned publisher accepts a sigil, it answers with a receipt: a
+BIP340 signature by the publisher key over
+
+```
+H(0x07 ‖ publisher ‖ nullifier ‖ cm(σ) ‖ anchor ‖ sig)   // 1 + 32 + 160 bytes
+```
+
+the publisher's x-only key and the sigil in its `canonical_bytes` form
+(`receipt_message`, `verify_receipt` in `claim::sigil`; **protocol format**,
+pinned in its tests). `0x07` sits next to the `0x01`–`0x06` preimage tags. The
+receipt promises the sigil will be ingested, which the publisher can keep
+because it controls every condition ingest applies (see the publisher in
+[architecture](architecture.md)); the key inside the preimage keeps a receipt
+from being lifted onto another publisher.
+
+The preimage binds no network. The protocol has no per-network identifier that
+both publisher and wallet hold: the genesis root is a constant shared by every
+ledger, the wallet's `Chain` is a coarse payment-request prefix the publisher
+does not know (Mutinynet and any other test network are both `tscsv`), and the
+validator key belongs to another role. Publisher keys therefore have to be
+per-network, and where two deployments share one (the default demo key, which the example
+config, `scripts/demo.sh` and the deployed demo node all use), a receipt for a sigil anchored at a root both
+ledgers share, the genesis root at the least, verifies on both. A later anchor
+names one ledger's history, since history leaves commit to its SMT and sigil
+roots, and a genesis-anchored sigil is itself valid on both networks, so the
+receipt adds no reach the sigil lacks. Pin a distinct publisher key per network;
+adding a network identifier to the preimage would need a new protocol concept.
 
 ## Payment requests
 

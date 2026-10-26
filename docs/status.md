@@ -10,7 +10,9 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   commitments, BIP340 verification, and Merkle/MMR openings are executable.
   All ledger shapes maintain the same root. Persistence has checkpoint/reopen
   and crash-recovery tests. See [consensus](consensus.md).
-- The account relations check concrete witnesses and output states in Rust.
+- The account relations check concrete witnesses and output states in Rust,
+  and the wallet runs them on its own transitions and keeps the account proof
+  they return.
   Amount checks use `MAX_MONEY` and checked arithmetic. Received coins occupy
   an SMT keyed by identifier; sent coins occupy an append-only MMR with a
   `finalised_index`. See [relations](relations.md) and [coin formats](protocol.md).
@@ -19,7 +21,12 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   time. The receiver verifies the opening, recipient, absence, and history tie.
   `CoinCode` alone cannot credit a receiver. The wallet records ratcheted keys
   and refuses a keyfile whose rotation index differs from that count.
-- Publisher bundles authenticate attribution without an allowlist. The annex
+- Nodes, `WalletService` and the CLI refuse a consensus window `B` not above the
+  anchor window `A`: a sigil may land up to `A − 1` blocks after its anchor, and
+  the wallet cannot ratchet one landing `B` or more blocks after its stored
+  range. See [wallet lifecycle](wallet.md).
+- Publisher bundles authenticate attribution, and ingest accepts only the
+  configured publisher's bundles. The annex
   DA implementation can publish to Mutinynet. A local test pass does not prove
   a live-chain publication.
 
@@ -48,9 +55,13 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   bridge's UTXO set at the spammer's L1 fee cost alone. No minimum deposit value
   is specified; the alternatives are a consensus minimum or one deposit account
   per deposit output at one sigil per deposit.
-- **No fork recovery.** Ingest requires a recent root from the local ledger's
-  history. Reorganisation handling, account rollback/migration, and recovery of
-  received credits across forks remain future work.
+- **DA reorganisations do not roll the ledger back.** The node detects a
+  reorganisation from its scan trail and rescans from the fork point; ledger
+  blocks from orphaned DA blocks stay, and rescanned bundles change nothing.
+  The ledger is therefore the validator's scan history, not a function of the
+  best chain: a separately scanning node can diverge after a reorganisation,
+  and rebuilding the ledger from the DA chain alone is not supported. Account
+  rollback/migration across ledger forks remains future work.
 - **Validator trust remains.** Wallets pin the validator key and authenticate
   roots outside the relations. Only the validator role holds that key: vRPCs
   and archives are keyless and anyone can run one, but every root a wallet

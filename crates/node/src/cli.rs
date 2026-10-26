@@ -42,14 +42,20 @@ use glass_core::archive::Archive;
 use crate::config::Config;
 use crate::courier::{self, CourierLimits, CourierStore};
 use crate::da::memory::MemoryDa;
-use crate::da::{NullifierDa, NullifierScanner};
+use crate::da::{NullifierDa, NullifierScanner, ScannedBlock};
 use crate::publications::{PublicationIndex, PublishedBlock};
+use crate::publisher::MAX_BUNDLE_SIGILS;
 use crate::publisher::server as publisher_server;
 use crate::publisher::{Publisher, PublisherConfig, server::SharedPublisher};
 use crate::validator::{self as validator_server, ValidatorLedger};
 use crate::vrpc as vrpc_server;
 use glass_core::claim::sigil::PublisherKey;
-use glass_core::ledger::{Archival, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, share};
+use glass_core::ledger::sigil_log::SigilRecord;
+use glass_core::ledger::{
+    Archival, Cursor, Ledger, LedgerConfig, Pruned, SCAN_TRAIL_LEN, SharedLedger, SigilStore,
+    StateRoot, share,
+};
+use glass_core::resource::id::PublicKey;
 use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{FullVrpc, Vrpc, VrpcConfig};
 
@@ -64,7 +70,8 @@ pub struct NodeArgs {
     #[arg(long)]
     da: Option<String>,
     /// Consensus uniqueness window `B`, in nullifier-bearing blocks
-    /// [default: 8]. A protocol parameter — identical on every node.
+    /// [default: `B` = 10000]; must be above the anchor window `A` = 100. A
+    /// protocol parameter — identical on every node.
     #[arg(long)]
     window: Option<u32>,
     /// Funded secret key (hex) — required for `--da mutinynet`.
@@ -84,6 +91,8 @@ struct Settings {
     da: String,
     /// Consensus window `B`, shared by every service.
     window: u32,
+    /// The one publisher whose bundles the ledger accepts.
+    publisher_key: PublicKey,
     secret: Option<String>,
     marker: String,
     publisher: Option<PublisherSettings>,
@@ -152,8 +161,44 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         Some(hex) => {
             SecretKey::from_str(&hex).context("parsing [publisher] secret as a hex key")?
         }
-        None => SecretKey::from_slice(&[0x22; 32]).expect("fixed demo key is valid"),
+        None => {
+            if file.publisher.enable.unwrap_or(false) {
+                eprintln!(
+                    "warning: [publisher] secret is not set, so the publisher signs with the \
+                     public demo key; anyone with the repository can sign bundles this node \
+                     accepts, so the pinned publisher is not permissioned. Set [publisher] \
+                     secret to a private key."
+                );
+            }
+            SecretKey::from_slice(&[0x22; 32]).expect("fixed demo key is valid")
+        }
     };
+    // Every node role pins the publisher: a node that does not publish names
+    // it by `[publisher] pubkey`; one that does derives it from its secret.
+    let publisher_key = PublisherKey::new(publisher_secret).public();
+    let publisher_key = match file.publisher.pubkey.as_deref() {
+        Some(hex) => {
+            let pinned = secp256k1::XOnlyPublicKey::from_str(hex)
+                .map(PublicKey)
+                .context("parsing [publisher] pubkey as an x-only key")?;
+            if file.publisher.enable.unwrap_or(false) && pinned != publisher_key {
+                anyhow::bail!("[publisher] pubkey does not match [publisher] secret");
+            }
+            pinned
+        }
+        None if file.publisher.enable.unwrap_or(false) => publisher_key,
+        None => anyhow::bail!(
+            "[publisher] pubkey is required on a node that does not publish: it names the one \
+             publisher whose bundles the ledger accepts"
+        ),
+    };
+    let bundle = file.publisher.bundle.unwrap_or(MAX_BUNDLE_SIGILS);
+    if bundle == 0 || bundle > MAX_BUNDLE_SIGILS {
+        anyhow::bail!(
+            "[publisher] bundle must be between 1 and {MAX_BUNDLE_SIGILS}: a larger bundle may \
+             not fit one DA payload"
+        );
+    }
 
     let courier = if file.courier.enable.unwrap_or(false) {
         let Some(data_dir) = file.courier.data_dir else {
@@ -181,12 +226,21 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         None
     };
 
+    let window = opts
+        .window
+        .or(file.window)
+        .unwrap_or(glass_core::parameters::B);
+    // A bundle scanned again after a DA reorganisation must change nothing:
+    // its sigils are either still in the window or anchored too far back,
+    // which holds only while the window is at least the anchor window. A
+    // wallet also cannot ratchet a sigil that lands `B` or more blocks after
+    // its anchor, so the window has to leave a block of margin: above A.
+    glass_core::parameters::check_window(window)?;
+
     let settings = Settings {
         da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
-        window: opts
-            .window
-            .or(file.window)
-            .unwrap_or(glass_core::parameters::B),
+        window,
+        publisher_key,
         secret: opts.secret.or(file.secret),
         marker: opts.marker.or(file.marker).unwrap_or_default(),
         publisher: file
@@ -198,14 +252,14 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                     .publisher
                     .addr
                     .unwrap_or_else(|| "127.0.0.1:8080".into()),
-                bundle: file.publisher.bundle.unwrap_or(4),
+                bundle,
                 interval: file.publisher.interval.unwrap_or(2),
                 data_dir: file.publisher.data_dir,
                 key: PublisherKey::new(publisher_secret),
             }),
         vrpc: file.vrpc.enable.unwrap_or(false).then(|| VrpcSettings {
             addr: file.vrpc.addr.unwrap_or_else(|| "127.0.0.1:8090".into()),
-            retention: file.vrpc.retention.unwrap_or(16),
+            retention: file.vrpc.retention.unwrap_or(window.saturating_mul(2)),
             data_dir: file.vrpc.data_dir,
         }),
         archive: file
@@ -313,6 +367,33 @@ impl<D: NullifierDa> Clone for Committer<D> {
     }
 }
 
+/// What the scan loop reads and moves on a ledger of either shape: its scan
+/// trail, and where it accepted a sigil.
+trait ScanTrail {
+    fn trail(&self) -> Vec<Cursor>;
+    fn rewind_trail(&mut self, height: u32) -> std::io::Result<()>;
+    fn start_trail(&mut self, start: &[Cursor]) -> std::io::Result<()>;
+    fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot>;
+}
+
+impl<I: SigilStore> ScanTrail for Ledger<I> {
+    fn trail(&self) -> Vec<Cursor> {
+        Ledger::trail(self).iter().copied().collect()
+    }
+
+    fn rewind_trail(&mut self, height: u32) -> std::io::Result<()> {
+        Ledger::rewind_trail(self, height)
+    }
+
+    fn start_trail(&mut self, start: &[Cursor]) -> std::io::Result<()> {
+        Ledger::start_trail(self, start)
+    }
+
+    fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot> {
+        Ledger::accepted_root(self, record)
+    }
+}
+
 impl<D: NullifierDa> Committer<D> {
     async fn cursor(&self) -> Option<Cursor> {
         match self {
@@ -321,6 +402,17 @@ impl<D: NullifierDa> Committer<D> {
             Self::VrpcPruned(v) => v.lock().await.cursor(),
             Self::VrpcFull(v) => v.lock().await.cursor(),
             Self::Archive(a) => a.lock().await.cursor(),
+        }
+    }
+
+    /// Run `f` on the shared ledger's scan trail.
+    async fn with_trail<R>(&self, f: impl FnOnce(&mut dyn ScanTrail) -> R) -> R {
+        match self {
+            Self::PublisherPruned(p) => f(&mut *p.lock().await.validator().lock().unwrap()),
+            Self::PublisherFull(p) => f(&mut *p.lock().await.validator().lock().unwrap()),
+            Self::VrpcPruned(v) => f(&mut *v.lock().await.ledger().lock().unwrap()),
+            Self::VrpcFull(v) => f(&mut *v.lock().await.ledger().lock().unwrap()),
+            Self::Archive(a) => f(a.lock().await.ledger_mut()),
         }
     }
 
@@ -418,10 +510,10 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         let a = a_cfg.expect("at least one service is enabled");
         let archive = match &a.data_dir {
             Some(dir) => resume(
-                Archive::open(settings.window, dir.clone(), a.persist_snapshots),
+                Archive::open(archive_config(settings, a), dir.clone()),
                 "opening archive state",
             )?,
-            None => Archive::new(settings.window),
+            None => Archive::with_config(archive_config(settings, a)),
         };
         let archive = Arc::new(Mutex::new(archive));
         println!("services [{label}] use one standalone archive ledger");
@@ -445,11 +537,11 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         retention_blocks: v_cfg.map_or(settings.window, |v| v.retention),
     };
     let ledger_config = match a_cfg {
-        Some(a) => LedgerConfig {
-            persist_snapshots: a.persist_snapshots,
-            ..LedgerConfig::unbounded_retention(settings.window)
+        Some(a) => archive_config(settings, a),
+        None => LedgerConfig {
+            publisher: Some(settings.publisher_key),
+            ..Vrpc::ledger_config(vrpc_config)
         },
-        None => Vrpc::ledger_config(vrpc_config),
     };
     let data_dir = a_cfg
         .and_then(|a| a.data_dir.clone())
@@ -485,14 +577,9 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             vrpc_config,
             ledger.clone(),
         )));
-        let publisher = p_cfg.map(|p| {
-            Arc::new(Mutex::new(Publisher::with_ledger(
-                da,
-                publisher_config(p),
-                p.key.clone(),
-                ledger.clone(),
-            )))
-        });
+        let publisher = p_cfg
+            .map(|p| open_publisher(da, publisher_config(p), p, ledger.clone(), &data_dir))
+            .transpose()?;
         let committer = match &publisher {
             Some(p) => Committer::PublisherFull(p.clone()),
             None => Committer::VrpcFull(service.clone()),
@@ -516,14 +603,9 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             None => Ledger::new(ledger_config),
         });
         let service = Arc::new(Mutex::new(Vrpc::with_ledger(vrpc_config, ledger.clone())));
-        let publisher = p_cfg.map(|p| {
-            Arc::new(Mutex::new(Publisher::with_ledger(
-                da,
-                publisher_config(p),
-                p.key.clone(),
-                ledger.clone(),
-            )))
-        });
+        let publisher = p_cfg
+            .map(|p| open_publisher(da, publisher_config(p), p, ledger.clone(), &data_dir))
+            .transpose()?;
         let committer = match &publisher {
             Some(p) => Committer::PublisherPruned(p.clone()),
             None => Committer::VrpcPruned(service.clone()),
@@ -540,6 +622,34 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     }
 }
 
+/// The publisher over the node's shared ledger, keeping its queue and
+/// publication log in the node's data directory when there is one.
+fn open_publisher<D: NullifierDa, S: SigilStore>(
+    da: D,
+    config: PublisherConfig,
+    settings: &PublisherSettings,
+    ledger: SharedLedger<S>,
+    data_dir: &Option<PathBuf>,
+) -> anyhow::Result<SharedPublisher<D, S>> {
+    let mut publisher = Publisher::with_ledger(da, config, settings.key.clone(), ledger);
+    if let Some(dir) = data_dir {
+        publisher
+            .persist(dir)
+            .context("opening the publisher's queue and publication log")?;
+    }
+    Ok(Arc::new(Mutex::new(publisher)))
+}
+
+/// The ledger an archive runs: all history retained, the node's publisher
+/// pinned.
+fn archive_config(settings: &Settings, archive: &ArchiveSettings) -> LedgerConfig {
+    LedgerConfig {
+        persist_snapshots: archive.persist_snapshots,
+        publisher: Some(settings.publisher_key),
+        ..LedgerConfig::unbounded_retention(settings.window)
+    }
+}
+
 /// The publication index persisted under `dir`, or an in-memory one.
 fn open_index(dir: Option<&std::path::Path>) -> anyhow::Result<PublicationIndex> {
     Ok(match dir {
@@ -548,14 +658,217 @@ fn open_index(dir: Option<&std::path::Path>) -> anyhow::Result<PublicationIndex>
     })
 }
 
-/// The DA height to resume scanning from: one past the committer's cursor
-/// (all services share its ledger), or `default_resume`.
-async fn resume_height<D: NullifierDa>(services: &Services<D>, default_resume: u32) -> u32 {
+/// How long the scan loop waits, when no new block is mined, before looking
+/// again — after checking that the block it scanned last is still on the best
+/// chain, which notices a reorganisation onto a chain no longer than the old
+/// one.
+const SCAN_POLL: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(5)
+};
+
+/// On a ledger that has scanned nothing yet, record the DA tip as where
+/// scanning starts, before any service answers: a restart then resumes after
+/// it, never at whatever the tip is by then, so a bundle that landed in
+/// between is still scanned. The trail starts with the tip's last
+/// `SCAN_TRAIL_LEN` blocks, not the tip alone, so a reorganisation of the
+/// first blocks scanned still has a fork point.
+async fn start_scan<D: NullifierDa>(services: &Services<D>, da: &D) -> anyhow::Result<()> {
+    if services.committer.cursor().await.is_some() {
+        return Ok(());
+    }
+    let tip = da
+        .tip_height()
+        .await
+        .map_err(|e| anyhow::anyhow!("reading the DA tip: {e:?}"))?;
+    let Some(height) = tip else {
+        return Ok(());
+    };
+    let mut start = Vec::new();
+    for height in height.saturating_sub(SCAN_TRAIL_LEN as u32 - 1)..=height {
+        let block_hash = da
+            .block_hash(height)
+            .await
+            .map_err(|e| anyhow::anyhow!("reading the hash of DA block {height}: {e:?}"))?
+            .with_context(|| format!("DA block {height} vanished while starting"))?;
+        start.push(Cursor { height, block_hash });
+    }
     services
         .committer
-        .cursor()
+        .with_trail(|trail| trail.start_trail(&start))
         .await
-        .map_or(default_resume, |c| c.height + 1)
+        .context("recording where scanning starts")
+}
+
+/// Scan the DA chain into the node's ledger, block by block, from after the
+/// last block scanned. A block whose parent is not the block scanned before
+/// it — or, while waiting, a last-scanned block no longer on the best chain —
+/// is a reorganisation: the scanner finds the newest trail entry still on the
+/// chain and rescans from there. The ledger itself is never rolled back;
+/// blocks scanned again only re-present bundles it already holds.
+///
+/// Returns only when no block of the trail is on the chain any more: a
+/// reorganisation deeper than the trail, which cannot be resumed.
+async fn scan<D: NullifierDa>(services: Services<D>, da: D) -> anyhow::Error {
+    let mut scanner = da.scanner(
+        services
+            .committer
+            .cursor()
+            .await
+            .map_or(0, |last| last.height + 1),
+    );
+    loop {
+        let last = services.committer.cursor().await;
+        let block = match scanner.try_next_block().await {
+            Ok(block) => block,
+            Err(e) => {
+                eprintln!("scan error (retrying): {e:?}");
+                tokio::time::sleep(SCAN_POLL).await;
+                continue;
+            }
+        };
+        let on_chain = match (&block, last) {
+            (_, None) => true,
+            (Some(block), Some(last)) => block.prev_hash() == last.block_hash,
+            (None, Some(last)) => match da.block_hash(last.height).await {
+                Ok(hash) => hash == Some(last.block_hash),
+                Err(e) => {
+                    eprintln!("scan error (retrying): {e:?}");
+                    tokio::time::sleep(SCAN_POLL).await;
+                    continue;
+                }
+            },
+        };
+        if !on_chain {
+            let fork = match fork_point(&services, &da).await {
+                Ok(Some(fork)) => fork,
+                Ok(None) => {
+                    // Only a backend that can lag is behind the trail and
+                    // catching up; any other is on a different chain.
+                    if D::MAY_LAG {
+                        match behind_trail(&services, &da).await {
+                            Ok(true) => {
+                                eprintln!(
+                                    "scan error (retrying): the DA backend is behind the scan \
+                                     trail"
+                                );
+                                tokio::time::sleep(SCAN_POLL).await;
+                                continue;
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                eprintln!("scan error (retrying): {e:?}");
+                                tokio::time::sleep(SCAN_POLL).await;
+                                continue;
+                            }
+                        }
+                    }
+                    return anyhow::anyhow!(
+                        "none of the last {SCAN_TRAIL_LEN} scanned blocks is on the DA chain any \
+                         more — a reorganisation deeper than the scan trail, or a different chain \
+                         (e.g. a restarted in-memory DA behind a persisted data directory)"
+                    );
+                }
+                Err(e) => {
+                    eprintln!("scan error (retrying): {e:?}");
+                    tokio::time::sleep(SCAN_POLL).await;
+                    continue;
+                }
+            };
+            // The publisher logs the fork before the trail forgets it, so a
+            // restart in between still knows which bundles to watch.
+            match &services.publisher {
+                Some(PubHandle::Pruned(p)) => p.lock().await.reorganised(fork),
+                Some(PubHandle::Full(p)) => p.lock().await.reorganised(fork),
+                None => {}
+            }
+            if let Err(e) = services
+                .committer
+                .with_trail(|trail| trail.rewind_trail(fork))
+                .await
+            {
+                die(e);
+            }
+            println!("DA reorganisation: rescanning from height {}", fork + 1);
+            scanner = da.scanner(fork + 1);
+            continue;
+        }
+        let Some(block) = block else {
+            tokio::time::sleep(SCAN_POLL).await;
+            continue;
+        };
+        let (height, block_hash) = (block.height(), block.hash());
+        let publications = block.publications();
+        let payloads: Vec<Vec<u8>> = publications.iter().map(|(_, data)| data.clone()).collect();
+        commit_all(&services, height, block_hash, &payloads).await;
+        // The bundles of the ledger's own in this block, under the root their
+        // sigils were accepted at: this block's for what it accepted, an older
+        // one for what a reorganisation re-landed here, which the index
+        // follows to this block.
+        let indexed = services
+            .committer
+            .with_trail(|ledger| {
+                PublishedBlock::scanned(
+                    height,
+                    block_hash,
+                    publications
+                        .iter()
+                        .map(|(handle, data)| (handle.clone(), data.as_slice())),
+                    |record| ledger.accepted_root(record),
+                )
+            })
+            .await;
+        for indexed in indexed {
+            if let Err(e) = services.index.record(indexed) {
+                die(e);
+            }
+        }
+    }
+}
+
+/// Run [`scan`] in the background; the node stops if it gives up, with the
+/// status of a data directory that cannot be resumed ([`EXIT_STALE_DATA`]).
+fn spawn_scan<D>(services: Services<D>, da: D)
+where
+    D: NullifierDa + Send + Sync + 'static,
+    D::Handle: Send + Sync,
+    D::Error: Send,
+    D::Scanner: Send,
+    <D::Scanner as NullifierScanner>::Block: Send,
+{
+    tokio::spawn(async move {
+        let e = scan(services, da).await;
+        eprintln!("fatal: {e}");
+        std::process::exit(EXIT_STALE_DATA);
+    });
+}
+
+/// The newest block of the scan trail still on the DA chain; `None` if none
+/// is.
+async fn fork_point<D: NullifierDa>(
+    services: &Services<D>,
+    da: &D,
+) -> Result<Option<u32>, D::Error> {
+    let trail = services.committer.with_trail(|trail| trail.trail()).await;
+    for scanned in trail.iter().rev() {
+        if da.block_hash(scanned.height).await? == Some(scanned.block_hash) {
+            return Ok(Some(scanned.height));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the DA chain ends below the oldest block of the scan trail: on a
+/// backend that can lag ([`NullifierDa::MAY_LAG`]), one behind the node's
+/// cursor (a fail-over replica, a reindex) that will catch up, not a
+/// reorganisation deeper than the trail.
+async fn behind_trail<D: NullifierDa>(services: &Services<D>, da: &D) -> Result<bool, D::Error> {
+    let trail = services.committer.with_trail(|trail| trail.trail()).await;
+    let tip = da.tip_height().await?;
+    Ok(trail
+        .first()
+        .is_some_and(|oldest| tip.is_none_or(|tip| tip < oldest.height)))
 }
 
 /// Commit a scanned block ONCE into the shared ledger (via the committer —
@@ -584,10 +897,11 @@ async fn commit_all<D: NullifierDa>(
 
 /// Exit status (sysexits' `EX_DATAERR`) for a data directory this binary
 /// cannot resume: an older on-disk format, a changed consensus window, a
-/// switch between archival and pruned, or a corrupt file. Every such error
-/// says the remedy is a re-sync into a fresh directory, so a supervisor can
-/// act on this status without parsing the message; the deploy workflow moves
-/// the directory aside and starts over.
+/// switch between archival and pruned, a corrupt file, or a DA reorganisation
+/// deeper than the scan trail. Every such error says the remedy is a re-sync
+/// into a fresh directory, so a supervisor can act on this status without
+/// parsing the message; the deploy workflow moves the directory aside and
+/// starts over.
 const EXIT_STALE_DATA: i32 = 65;
 
 fn resume<T>(opened: std::io::Result<T>, what: &'static str) -> anyhow::Result<T> {
@@ -699,12 +1013,11 @@ async fn join_servers(mut set: JoinSet<std::io::Result<()>>) -> anyhow::Result<(
     }
 }
 
-/// Spawn the publisher's periodic flush loop (publishing happens outside the
-/// publisher lock; see the publisher module docs).
+/// Spawn the publisher's periodic flush loop.
 fn spawn_flush_loop<D, S>(publisher: SharedPublisher<D, S>, da: D, interval: u64)
 where
-    D: NullifierDa + Clone + Send + 'static,
-    D::Handle: Send,
+    D: NullifierDa + Clone + Send + Sync + 'static,
+    D::Handle: Send + Sync,
     D::Error: Send,
     D::Scanner: Send,
     S: glass_core::ledger::SigilStore + Send + 'static,
@@ -712,27 +1025,36 @@ where
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(interval)).await;
-            loop {
-                let next = {
-                    let mut publisher = publisher.lock().await;
-                    publisher.next_bundle()
-                };
-                let Some(bundle) = next else { break };
-                let payload = glass_core::claim::sigil::encode_bundle(&bundle);
-                match da.publish(&payload).await {
-                    Ok(_) => println!(
-                        "flushed 1 bundle ({} sigils) to the DA layer",
-                        bundle.sigils.len()
-                    ),
-                    Err(e) => {
-                        publisher.lock().await.requeue(bundle.sigils);
-                        eprintln!("flush error: {e:?}");
-                        break;
-                    }
-                }
+            if let Err(e) = flush_round(&publisher, &da).await {
+                eprintln!("flush error: {e:?}");
             }
         }
     });
+}
+
+/// One round of [`Publisher::flush`](crate::publisher::Publisher::flush),
+/// releasing the publisher around the (slow) DA calls so submissions are not
+/// held up behind them.
+async fn flush_round<D, S>(publisher: &SharedPublisher<D, S>, da: &D) -> Result<(), D::Error>
+where
+    D: NullifierDa,
+    S: glass_core::ledger::SigilStore,
+{
+    let watched = publisher.lock().await.watched();
+    for (bid, bytes, handles) in watched {
+        if !crate::publisher::known(da, &handles).await? {
+            let handle = da.publish(&bytes).await?;
+            println!("republished a bundle the DA layer lost: {handle:?}");
+            publisher.lock().await.broadcast(bid, handle);
+        }
+    }
+    let next = publisher.lock().await.next_bundle();
+    if let Some((bid, bytes)) = next {
+        let handle = da.publish(&bytes).await?;
+        println!("published a bundle to the DA layer: {handle:?}");
+        publisher.lock().await.broadcast(bid, handle);
+    }
+    Ok(())
 }
 
 async fn run_memory(settings: Settings) -> anyhow::Result<()> {
@@ -740,7 +1062,7 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
     // vRPC/archive scan — the full verified loop works offline in-process.
     let da = MemoryDa::default();
     let services = build_services(&settings, da.clone())?;
-    let resume = resume_height(&services, 0).await;
+    start_scan(&services, &da).await?;
 
     if let (Some(handle), Some(cfg)) = (&services.publisher, &settings.publisher) {
         match handle {
@@ -748,26 +1070,7 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
             PubHandle::Full(p) => spawn_flush_loop(p.clone(), da.clone(), cfg.interval),
         }
     }
-
-    {
-        let scan_da = da.clone();
-        let services = services.clone();
-        tokio::spawn(async move {
-            let mut scanner = scan_da.scanner(resume);
-            loop {
-                let block = match scanner.next_block().await {
-                    Ok(block) => block,
-                    Err(e) => {
-                        eprintln!("scan error (retrying): {e:?}");
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        continue;
-                    }
-                };
-                // The in-memory DA has no real block hash.
-                commit_all(&services, block.height, [0u8; 32], &block.payloads).await;
-            }
-        });
-    }
+    spawn_scan(services.clone(), da);
 
     let mut set = JoinSet::new();
     spawn_servers(&mut set, &services, &settings)?;
@@ -777,7 +1080,6 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
 async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
     use crate::da::annex::AnnexDa;
     use crate::da::network::BitcoinNetwork;
-    use bitcoin::hashes::Hash;
 
     let secret = settings
         .secret
@@ -791,9 +1093,8 @@ async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
         &settings.marker,
     )?));
 
-    let start_tip = da.backend().tip_height().await?;
     let services = build_services(&settings, da)?;
-    let resume = resume_height(&services, start_tip + 1).await;
+    start_scan(&services, &da).await?;
 
     if services.publisher.is_some() {
         println!("publisher address: {}", da.address());
@@ -804,43 +1105,316 @@ async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
             PubHandle::Full(p) => spawn_flush_loop(p.clone(), da, cfg.interval),
         }
     }
-
-    {
-        let services = services.clone();
-        tokio::spawn(async move {
-            let mut scanner = da.scanner(resume);
-            loop {
-                let block = match scanner.next_block().await {
-                    Ok(block) => block,
-                    Err(e) => {
-                        eprintln!("scan error (retrying): {e:?}");
-                        tokio::time::sleep(Duration::from_secs(5)).await;
-                        continue;
-                    }
-                };
-                let payloads: Vec<Vec<u8>> =
-                    block.publications.iter().map(|p| p.data.clone()).collect();
-                let block_hash = block.hash.to_byte_array();
-                let outcome = commit_all(&services, block.height, block_hash, &payloads).await;
-                if outcome.accepted > 0 {
-                    let indexed = PublishedBlock::new(
-                        block.height,
-                        block_hash,
-                        outcome.root,
-                        block
-                            .publications
-                            .iter()
-                            .map(|p| (p.handle.0.to_string(), p.data.as_slice())),
-                    );
-                    if let Err(e) = services.index.record(indexed) {
-                        die(e);
-                    }
-                }
-            }
-        });
-    }
+    spawn_scan(services.clone(), da);
 
     let mut set = JoinSet::new();
     spawn_servers(&mut set, &services, &settings)?;
     join_servers(set).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glass_core::testing::{bundle, sigil, sigil_anchored, test_publisher};
+
+    /// A vRPC-only node over an in-memory DA, scanning in the background.
+    async fn scanning_node(da: &MemoryDa) -> Services<MemoryDa> {
+        let settings = Settings {
+            da: "memory".into(),
+            window: 200,
+            publisher_key: test_publisher().public(),
+            secret: None,
+            marker: String::new(),
+            publisher: None,
+            vrpc: Some(VrpcSettings {
+                addr: String::new(),
+                retention: 400,
+                data_dir: None,
+            }),
+            archive: None,
+            courier: None,
+            validator: None,
+        };
+        let services = build_services(&settings, da.clone()).unwrap();
+        start_scan(&services, da).await.unwrap();
+        tokio::spawn(scan(services.clone(), da.clone()));
+        services
+    }
+
+    fn root(services: &Services<MemoryDa>) -> StateRoot {
+        let Some(WindowHandle::Pruned(vrpc)) = &services.vrpc else {
+            unreachable!("a pruned vRPC")
+        };
+        vrpc.try_lock().unwrap().ledger().lock().unwrap().root()
+    }
+
+    /// Wait until the node has scanned up to `height` on the current chain.
+    async fn scanned(services: &Services<MemoryDa>, da: &MemoryDa, height: u32) {
+        for _ in 0..200 {
+            if let Some(last) = services.committer.cursor().await
+                && last.height == height
+                && da.block_hash(height).await.unwrap() == Some(last.block_hash)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the node did not scan height {height}");
+    }
+
+    /// A reorganisation that orphans an ingested block leaves the ledger as it
+    /// is: the node rescans from the fork point, the bundle re-landed on the
+    /// new chain appends nothing, and a new bundle lands normally on top.
+    #[tokio::test]
+    async fn a_reorg_rescans_from_the_fork_and_keeps_the_ledger() {
+        let da = MemoryDa::default();
+        let services = scanning_node(&da).await;
+        da.mine(vec![]);
+        let landed = bundle(&[sigil(1)]);
+        da.mine(vec![landed.clone()]);
+        da.mine(vec![]);
+        scanned(&services, &da, 2).await;
+        let after = root(&services);
+        assert_ne!(after, StateRoot::genesis());
+
+        da.reorg(0);
+        da.mine(vec![]);
+        da.mine(vec![landed]);
+        da.mine(vec![]);
+        scanned(&services, &da, 3).await;
+        assert_eq!(
+            root(&services),
+            after,
+            "the re-landed bundle appends nothing"
+        );
+
+        let next = bundle(&[sigil_anchored(2, after)]);
+        da.mine(vec![next]);
+        scanned(&services, &da, 4).await;
+        assert_ne!(root(&services), after);
+    }
+
+    /// A shorter chain replacing the scanned one is noticed while waiting
+    /// for the next block, and scanning resumes after the fork point.
+    #[tokio::test]
+    async fn a_shorter_chain_is_noticed_while_waiting() {
+        let da = MemoryDa::default();
+        let services = scanning_node(&da).await;
+        for _ in 0..4 {
+            da.mine(vec![]);
+        }
+        scanned(&services, &da, 3).await;
+
+        da.reorg(1);
+        for _ in 0..200 {
+            if services.committer.cursor().await.map(|last| last.height) == Some(1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        da.mine(vec![]);
+        scanned(&services, &da, 2).await;
+    }
+
+    /// The trail keeps the last `SCAN_TRAIL_LEN` blocks; a reorganisation
+    /// below all of them has no fork point the node can repair from.
+    #[tokio::test]
+    async fn a_reorg_deeper_than_the_trail_has_no_fork_point() {
+        let da = MemoryDa::default();
+        let services = scanning_node(&da).await;
+        for _ in 0..SCAN_TRAIL_LEN + 5 {
+            da.mine(vec![]);
+        }
+        scanned(&services, &da, SCAN_TRAIL_LEN as u32 + 4).await;
+        assert_eq!(
+            fork_point(&services, &da).await.unwrap(),
+            Some(SCAN_TRAIL_LEN as u32 + 4)
+        );
+
+        da.reorg(2);
+        da.mine(vec![]);
+        assert_eq!(fork_point(&services, &da).await.unwrap(), None);
+    }
+
+    /// A backend whose tip is below the whole trail has not caught up yet,
+    /// if it can lag; one that reaches the trail and still matches nothing
+    /// is a different chain.
+    #[tokio::test]
+    async fn a_backend_behind_the_trail_is_not_a_stale_one() {
+        let da = MemoryDa::default();
+        let services = scanning_node(&da).await;
+        for _ in 0..SCAN_TRAIL_LEN + 5 {
+            da.mine(vec![]);
+        }
+        scanned(&services, &da, SCAN_TRAIL_LEN as u32 + 4).await;
+        assert!(!behind_trail(&services, &da).await.unwrap());
+
+        // The trail spans heights 5..=29.
+        da.reorg(2);
+        da.mine(vec![]);
+        assert_eq!(fork_point(&services, &da).await.unwrap(), None);
+        assert!(behind_trail(&services, &da).await.unwrap());
+
+        for _ in 0..2 {
+            da.mine(vec![]);
+        }
+        assert_eq!(fork_point(&services, &da).await.unwrap(), None);
+        assert!(!behind_trail(&services, &da).await.unwrap());
+    }
+
+    /// A memory DA cannot lag, so one restarted behind a node's scanned
+    /// blocks is a different chain: the scan gives up instead of waiting for
+    /// blocks only the node's own publisher would mine.
+    #[tokio::test]
+    async fn a_restarted_memory_da_is_stale_data() {
+        let da = MemoryDa::default();
+        let services = scanning_node(&da).await;
+        for _ in 0..3 {
+            da.mine(vec![]);
+        }
+        scanned(&services, &da, 2).await;
+
+        let restarted = MemoryDa::default();
+        let e = tokio::time::timeout(Duration::from_secs(5), scan(services, restarted))
+            .await
+            .expect("the scan gives up");
+        assert!(e.to_string().contains("different chain"), "{e}");
+    }
+
+    /// A fresh node records the DA tip as where scanning starts, before it
+    /// serves anything, so blocks mined meanwhile are scanned from there.
+    #[tokio::test]
+    async fn a_fresh_node_starts_at_the_tip() {
+        let da = MemoryDa::default();
+        da.mine(vec![]);
+        da.mine(vec![]);
+        let services = scanning_node(&da).await;
+        let start = services.committer.cursor().await.unwrap();
+        assert_eq!(start.height, 1);
+        da.mine(vec![]);
+        scanned(&services, &da, 2).await;
+    }
+
+    /// The trail of a fresh node is the DA's last blocks, not the tip alone,
+    /// so orphaning the tip it started at is repaired like any other reorg.
+    #[tokio::test]
+    async fn a_reorg_of_the_start_tip_has_a_fork_point() {
+        let da = MemoryDa::default();
+        da.mine(vec![]);
+        da.mine(vec![]);
+        let services = scanning_node(&da).await;
+        let trail = services.committer.with_trail(|trail| trail.trail()).await;
+        assert_eq!(
+            trail
+                .iter()
+                .map(|scanned| scanned.height)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+
+        da.reorg(0);
+        da.mine(vec![]);
+        assert_eq!(fork_point(&services, &da).await.unwrap(), Some(0));
+        scanned(&services, &da, 1).await;
+    }
+
+    /// A bundle re-landed by a reorganisation moves its publication receipt to
+    /// the block carrying it now, but a bundle that only reuses its nullifier
+    /// does not.
+    #[tokio::test]
+    async fn a_relanded_bundle_moves_its_publication_receipt() {
+        let da = MemoryDa::default();
+        let services = scanning_node(&da).await;
+        da.mine(vec![]);
+        let landed = bundle(&[sigil(1)]);
+        da.mine(vec![landed.clone()]);
+        scanned(&services, &da, 1).await;
+        let after = root(&services);
+        let nullifier = sigil(1).nullifier().0;
+        let first = services.index.publication(&nullifier).unwrap();
+        assert_eq!(first.height, 1);
+
+        da.reorg(0);
+        da.mine(vec![]);
+        da.mine(vec![landed]);
+        scanned(&services, &da, 2).await;
+        let now = services.index.publication(&nullifier).unwrap();
+        assert_eq!(now.height, 2);
+        assert_eq!(
+            now.block_hash,
+            hex::encode(da.block_hash(2).await.unwrap().unwrap())
+        );
+        let at_root = services.index.publications_at(&after).unwrap();
+        assert_eq!(at_root.block_hash, now.block_hash);
+        assert_eq!(
+            at_root.txids,
+            vec![now.txid.clone()],
+            "replaced, not appended"
+        );
+
+        // The same nullifier under a different sigil is rejected, and not
+        // the ledger's: the receipt stays.
+        da.mine(vec![bundle(&[sigil_anchored(1, after)])]);
+        scanned(&services, &da, 3).await;
+        assert_eq!(root(&services), after);
+        assert_eq!(services.index.publication(&nullifier), Some(now));
+    }
+
+    /// A re-landed bundle moves the root's publications even when its block
+    /// also accepts a new bundle.
+    #[tokio::test]
+    async fn a_relanded_bundle_in_an_accepting_block_moves_its_receipt() {
+        let da = MemoryDa::default();
+        let services = scanning_node(&da).await;
+        da.mine(vec![]);
+        let landed = bundle(&[sigil(1)]);
+        da.mine(vec![landed.clone()]);
+        scanned(&services, &da, 1).await;
+        let after = root(&services);
+
+        da.reorg(0);
+        da.mine(vec![]);
+        da.mine(vec![landed, bundle(&[sigil(2)])]);
+        scanned(&services, &da, 2).await;
+        assert_ne!(root(&services), after);
+        let hash = hex::encode(da.block_hash(2).await.unwrap().unwrap());
+        assert_eq!(
+            services
+                .index
+                .publication(&sigil(1).nullifier().0)
+                .unwrap()
+                .block_hash,
+            hash
+        );
+        assert_eq!(
+            services.index.publications_at(&after).unwrap().block_hash,
+            hash
+        );
+    }
+
+    /// A block that accepts a new bundle lists only that bundle under its
+    /// root: one reusing an accepted nullifier is rejected and leaves the
+    /// receipt where it was.
+    #[tokio::test]
+    async fn an_accepting_block_indexes_only_what_the_ledger_accepted() {
+        let da = MemoryDa::default();
+        let services = scanning_node(&da).await;
+        da.mine(vec![]);
+        da.mine(vec![bundle(&[sigil(1)])]);
+        scanned(&services, &da, 1).await;
+        let after = root(&services);
+        let nullifier = sigil(1).nullifier().0;
+        let first = services.index.publication(&nullifier).unwrap();
+
+        da.mine(vec![]);
+        da.mine(vec![
+            bundle(&[sigil_anchored(2, after)]),
+            bundle(&[sigil_anchored(1, after)]),
+        ]);
+        scanned(&services, &da, 3).await;
+        assert_eq!(services.index.publication(&nullifier), Some(first));
+        let at_root = services.index.publications_at(&root(&services)).unwrap();
+        assert_eq!(at_root.height, 3);
+        assert_eq!(at_root.txids.len(), 1);
+    }
 }

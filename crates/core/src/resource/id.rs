@@ -73,6 +73,9 @@ pub(crate) mod tag {
     /// The message a sigil's signature is over: the account commitment and
     /// the sigil anchor (`claim::sigil`).
     pub const SIGIL_MESSAGE: u8 = 0x06;
+    /// The message a publisher's receipt is over: its key and the sigil it
+    /// accepted (`claim::sigil`).
+    pub const RECEIPT_MESSAGE: u8 = 0x07;
 }
 
 /// The account's **identity** — its account id: the ledger accumulator the

@@ -8,6 +8,7 @@ use crate::{
         StateRoot,
         mmr::{MmrAccumulator, MmrConsistencyProof},
     },
+    relations::{RelationError, ensure},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -41,19 +42,19 @@ pub(super) fn check_ledger_state_advance(
     from: StateRoot,
     to: StateRoot,
     consistency: &MmrConsistencyProof,
-) -> StateRoot {
+) -> Result<StateRoot, RelationError> {
     if to == from {
-        assert!(
+        ensure(
             MmrAccumulator::verify_consistency(&to.digest(), &from.digest(), consistency),
-            "ledger state does not move, but the consistency proof is not the identity"
-        );
-        return to;
+            "ledger state does not move, but the consistency proof is not the identity",
+        )?;
+        return Ok(to);
     }
-    assert!(
+    ensure(
         MmrAccumulator::verify_consistency(&to.digest(), &from.digest(), consistency),
-        "consistency proof does not extend the account's ledger state"
-    );
-    to
+        "consistency proof does not extend the account's ledger state",
+    )?;
+    Ok(to)
 }
 
 /// Check that `claimed` is `prior` with only `ledgerState` advanced to the
@@ -67,25 +68,25 @@ pub fn update_ledger_state(
     prior: super::Account,
     claimed: AccountState,
     consistency: impl Into<MmrConsistencyProof>,
-) -> super::Account {
-    assert!(
+) -> Result<super::Account, RelationError> {
+    ensure(
         prior.verify(),
-        "prior account validity proof does not verify"
-    );
+        "prior account validity proof does not verify",
+    )?;
     let advanced = check_ledger_state_advance(
         prior.state.ledger_state,
         claimed.ledger_state,
         &consistency.into(),
-    );
+    )?;
 
     let mut expected = prior.state;
     expected.ledger_state = advanced;
-    assert_eq!(
-        claimed, expected,
-        "claimed state changes a field other than ledgerState"
-    );
+    ensure(
+        claimed == expected,
+        "claimed state changes a field other than ledgerState",
+    )?;
 
-    super::Account {
+    Ok(super::Account {
         state: claimed,
         // ledgerState moves; anchor does not.
         proof: prior
@@ -93,7 +94,7 @@ pub fn update_ledger_state(
             .advanced_by(super::RelationProof::UpdateLedgerState(
                 UpdateLedgerStateProof,
             )),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -126,7 +127,7 @@ mod tests {
         let mut claimed = prior.state.clone();
         claimed.ledger_state = to;
 
-        let account = update_ledger_state(prior, claimed.clone(), consistency);
+        let account = update_ledger_state(prior, claimed.clone(), consistency).unwrap();
 
         assert!(account.proof.verify());
         assert_eq!(account.state, claimed);
@@ -149,7 +150,7 @@ mod tests {
         let mut claimed = prior.state.clone();
         claimed.ledger_state = root;
 
-        let account = update_ledger_state(prior, claimed.clone(), consistency);
+        let account = update_ledger_state(prior, claimed.clone(), consistency).unwrap();
 
         assert!(account.proof.verify());
         assert_eq!(account.state, claimed);
@@ -172,7 +173,7 @@ mod tests {
         claimed.ledger_state = to;
         claimed.balance = crate::resource::value::Value(1);
 
-        update_ledger_state(prior, claimed, consistency);
+        update_ledger_state(prior, claimed, consistency).unwrap();
     }
 
     /// A target root the proof does not chain to the account's own is
@@ -193,6 +194,6 @@ mod tests {
         let mut claimed = prior.state.clone();
         claimed.ledger_state = to;
 
-        update_ledger_state(prior, claimed, consistency);
+        update_ledger_state(prior, claimed, consistency).unwrap();
     }
 }

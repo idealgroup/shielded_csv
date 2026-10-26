@@ -10,7 +10,7 @@ use crate::{
     account::AccountState,
     claim::{coin::CoinAccumulatorRoot, sigil::Sigil},
     ledger::{StateRoot, mmr::MmrAccumulator, mmr::MmrConsistencyProof},
-    relations::exclusion::ExclusionEvidence,
+    relations::{RelationError, ensure, exclusion::ExclusionEvidence},
     validator::AttestedRoot,
     vrpc::InclusionResponse,
 };
@@ -207,7 +207,8 @@ impl Account {
 /// input the evidence checks need: the ledger's rule, held by the verifier,
 /// never read off a witness.
 ///
-/// Returns the new state's [`AccountValidityProof`].
+/// Returns the new state's [`AccountValidityProof`], or the first violated
+/// constraint.
 #[allow(clippy::too_many_arguments)]
 fn check_advance(
     finalised: &AccountState,
@@ -219,18 +220,17 @@ fn check_advance(
     ledger_consistency: &MmrConsistencyProof,
     window_blocks: u32,
     relation: RelationProof,
-) -> AccountValidityProof {
+) -> Result<AccountValidityProof, RelationError> {
     // Established first, so the evidence below is about this state's own key
     // rather than whatever key the sigil happens to name.
-    assert_eq!(
-        sigil.pubkey, finalised.pubkey,
-        "sigil does not nullify this state"
-    );
-    assert_eq!(
-        sigil.msg,
-        finalised.commit(blind),
-        "sigil's commitment does not open to the finalised state"
-    );
+    ensure(
+        sigil.pubkey == finalised.pubkey,
+        "sigil does not nullify this state",
+    )?;
+    ensure(
+        sigil.msg == finalised.commit(blind),
+        "sigil's commitment does not open to the finalised state",
+    )?;
 
     let covered_through = crate::relations::exclusion::check_exclusion(
         finalised.pubkey,
@@ -238,14 +238,14 @@ fn check_advance(
         claimed.anchor,
         exclusion,
         window_blocks,
-    );
+    )?;
     crate::relations::publication::check_publication(
         sigil,
         covered_through,
         publication,
         &claimed.anchor,
         window_blocks,
-    );
+    )?;
 
     let mut expected = finalised.clone();
     // σ_{i+1}.pubkey = Σ_i.nullifier — the key ξ_i just exposed moves to the
@@ -263,7 +263,7 @@ fn check_advance(
         finalised.ledger_state,
         published_at,
         ledger_consistency,
-    );
+    )?;
     expected.anchor = published_at;
     expected.ledger_state = ledger_state;
     // Every coin sent so far is finalised by this publication: the sigil
@@ -271,15 +271,15 @@ fn check_advance(
     // count.
     expected.finalised_index = expected.sent_count();
 
-    assert_eq!(
-        *claimed, expected,
-        "claimed state does not match the transition's constraints"
-    );
+    ensure(
+        *claimed == expected,
+        "claimed state does not match the transition's constraints",
+    )?;
 
-    AccountValidityProof {
+    Ok(AccountValidityProof {
         relation,
         anchor: published_at,
         sent_root: claimed.sent_root(),
         finalised_index: claimed.finalised_index,
-    }
+    })
 }

@@ -3,7 +3,7 @@
 //! the witnesses the CLI has to fetch for them.
 //!
 //! The sender side is driven through the library, since what is under test
-//! is the receiver's command line; its `coin-proof` runs through the binary
+//! is the receiver's command line; its `deliver` runs through the binary
 //! too, so the handoff is the real one.
 
 use glass_node::publications::{PublicationIndex, PublishedBlock};
@@ -18,11 +18,16 @@ use secp256k1::SecretKey;
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::claim::sigil::{AccountStateCommitment, Sigil, encode_bundle};
 use glass_core::ledger::StateRoot;
+use glass_core::relations::exclusion::ExclusionEvidence;
 use glass_core::resource::value::Value;
 use glass_core::validator::{AttestedRoot, ValidatorKey};
 use glass_core::vrpc::{FullVrpc, VrpcConfig};
 use glass_wallet::{CoinCode, Wallet};
 use tokio::sync::Mutex;
+
+/// The consensus window the nodes run: a configured window must exceed the
+/// anchor window `A`.
+const WINDOW: u32 = glass_core::parameters::A + 1;
 
 /// A filler sigil distinct per `i`, from a throwaway key.
 fn filler(i: u8) -> Sigil {
@@ -71,8 +76,8 @@ async fn spawn_vrpc() -> (
     let validator = validator_key();
     let validator_hex = hex::encode(validator.public().serialize());
     let vrpc = Arc::new(Mutex::new(FullVrpc::new(VrpcConfig {
-        window_blocks: 8,
-        retention_blocks: 64,
+        window_blocks: WINDOW,
+        retention_blocks: 2 * WINDOW,
     })));
     let index = PublicationIndex::default();
     let url = serve(server::router(vrpc.clone(), index.clone())).await;
@@ -125,7 +130,13 @@ fn pay(
     glass_core::transaction::Transaction,
 ) {
     let coin = w.send(to, amount).unwrap();
-    (coin, w.finalise().unwrap())
+    // A stand-in exclusion range — the right key and end root, proving
+    // nothing: the ratchet hands its relation real evidence.
+    let mut range = glass_core::testing::range_vrpc()
+        .range_non_inclusion(w.next_nullifier(), &StateRoot::genesis())
+        .unwrap();
+    range.root = w.ledger_state();
+    (coin, w.finalise(range).unwrap())
 }
 
 fn save(path: &Path, wallet: &Wallet) {
@@ -163,7 +174,22 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
             .root_consistency_between(&alice.ledger_state(), &publication.root)
             .unwrap();
         alice
-            .ratchet(&publication, &attest(publication.root), &chain.proof)
+            .ratchet(
+                &publication,
+                &attest(publication.root),
+                &chain.proof,
+                ExclusionEvidence {
+                    range: v
+                        .range_non_inclusion_as_of(
+                            alice.next_nullifier(),
+                            &alice.anchor(),
+                            &alice.ledger_state(),
+                        )
+                        .unwrap(),
+                    chain: chain.proof.clone(),
+                },
+                v.window_blocks(),
+            )
             .unwrap();
         publication.root
     };
@@ -172,23 +198,39 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
     let root2 = {
         let mut v = vrpc.lock().await;
         let payload = bundle(vec![tx2.sigil]);
-        let outcome = v.ingest_block(2, [payload.clone()]);
+        v.ingest_block(2, [payload.clone()]);
         // What the node's scan loop would record for the block: its one
         // publication under a made-up txid.
-        index
-            .record(PublishedBlock::new(
-                2,
-                [2u8; 32],
-                outcome.root,
-                [("ab".repeat(32), payload.as_slice())],
-            ))
-            .unwrap();
+        let indexed = PublishedBlock::scanned(
+            2,
+            [2u8; 32],
+            [("ab".repeat(32), payload.as_slice())],
+            |record| v.ledger().lock().unwrap().accepted_root(record),
+        );
+        for indexed in indexed {
+            index.record(indexed).unwrap();
+        }
         let publication = v.inclusion(tx2.sigil.nullifier()).unwrap();
         let chain = v
             .root_consistency_between(&root1, &publication.root)
             .unwrap();
         alice
-            .ratchet(&publication, &attest(publication.root), &chain.proof)
+            .ratchet(
+                &publication,
+                &attest(publication.root),
+                &chain.proof,
+                ExclusionEvidence {
+                    range: v
+                        .range_non_inclusion_as_of(
+                            alice.next_nullifier(),
+                            &alice.anchor(),
+                            &alice.ledger_state(),
+                        )
+                        .unwrap(),
+                    chain: chain.proof.clone(),
+                },
+                v.window_blocks(),
+            )
             .unwrap();
         publication.root
     };
@@ -204,12 +246,8 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
 
     // Alice's coin proof for the older coin needs no service: the coin is
     // timed at her current anchor, root 2.
-    let (ok, proof, err) = glass(&dir, &alice_key, &["coin-proof", &code]).await;
-    assert!(ok, "coin-proof failed: {err}");
-    assert!(
-        err.contains(&format!("coin's time:    {}", hex::encode(root2.digest()))),
-        "{err}"
-    );
+    let (ok, proof, err) = glass(&dir, &alice_key, &["deliver", &code, "-"]).await;
+    assert!(ok, "deliver failed: {err}");
 
     // Bob receives it cold. Without a vRPC nothing can be attested or placed.
     let (ok, _, err) = glass(
@@ -219,7 +257,7 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
     )
     .await;
     assert!(!ok);
-    assert!(err.contains("--vrpc is required"), "{err}");
+    assert!(err.contains("must be configured together"), "{err}");
     assert_eq!(load(&bob_key).balance(), Value(0));
 
     let (ok, out, err) = glass(
@@ -244,13 +282,9 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
     // time placed from its own point.
     assert!(
         out.contains(&format!(
-            "attested by the validator's root {}",
+            "ledger state: advanced to root {}",
             hex::encode(root3.digest())
         )),
-        "{out}"
-    );
-    assert!(
-        out.contains("coin's time: placed within this wallet's history"),
         "{out}"
     );
     assert!(out.contains("received 3; balance is now 3"), "{out}");
@@ -314,7 +348,22 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
             .root_consistency_between(&alice.ledger_state(), &publication.root)
             .unwrap();
         alice
-            .ratchet(&publication, &attest(publication.root), &chain.proof)
+            .ratchet(
+                &publication,
+                &attest(publication.root),
+                &chain.proof,
+                ExclusionEvidence {
+                    range: v
+                        .range_non_inclusion_as_of(
+                            alice.next_nullifier(),
+                            &alice.anchor(),
+                            &alice.ledger_state(),
+                        )
+                        .unwrap(),
+                    chain: chain.proof.clone(),
+                },
+                v.window_blocks(),
+            )
             .unwrap();
     }
     save(&alice_key, &alice);
@@ -328,11 +377,11 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
         let chain = e
             .root_consistency_between(&StateRoot::genesis(), &root)
             .unwrap();
-        bob.try_advance_anchor(root, &chain.proof).unwrap();
+        bob.update_ledger_state(root, &chain.proof).unwrap();
     }
     save(&bob_key, &bob);
 
-    let (ok, proof, err) = glass(&dir, &alice_key, &["coin-proof", &code]).await;
+    let (ok, proof, err) = glass(&dir, &alice_key, &["deliver", &code, "-"]).await;
     assert!(ok, "{err}");
     let (ok, _, err) = glass(
         &dir,
@@ -379,7 +428,22 @@ async fn a_bare_coin_code_is_refused() {
             .root_consistency_between(&alice.ledger_state(), &publication.root)
             .unwrap();
         alice
-            .ratchet(&publication, &attest(publication.root), &chain.proof)
+            .ratchet(
+                &publication,
+                &attest(publication.root),
+                &chain.proof,
+                ExclusionEvidence {
+                    range: v
+                        .range_non_inclusion_as_of(
+                            alice.next_nullifier(),
+                            &alice.anchor(),
+                            &alice.ledger_state(),
+                        )
+                        .unwrap(),
+                    chain: chain.proof.clone(),
+                },
+                v.window_blocks(),
+            )
             .unwrap();
     }
     save(&alice_key, &alice);
@@ -402,11 +466,11 @@ async fn a_bare_coin_code_is_refused() {
     )
     .await;
     assert!(!ok);
-    assert!(err.contains("not a coin proof"), "{err}");
+    assert!(err.contains("not enough to credit"), "{err}");
     assert_eq!(load(&bob_key).balance(), Value(0));
 
     // The proof it names, on the other hand, is credited.
-    let (ok, proof, err) = glass(&dir, &alice_key, &["coin-proof", &code]).await;
+    let (ok, proof, err) = glass(&dir, &alice_key, &["deliver", &code, "-"]).await;
     assert!(ok, "{err}");
     let (ok, out, err) = glass(
         &dir,

@@ -71,10 +71,32 @@ or an incompatible version. `glass node` exits with status 65 when it refuses
 its data directory this way, so a supervisor can tell "re-sync into a fresh
 directory" from other startup failures; the demo deploy does exactly that.
 
+A disk-backed ledger keeps the history MMR (`history/`), the archival sigil
+log (`sigils`, `sigil_blocks`), and the retained blocks (`blocks.<n>.log`,
+`ledger/block_log.rs`) in append-only files, and the small sidecar
+(`state.bin`) checkpoints how far to keep each, with the scan trail. Every
+append is synced before the sidecar that covers it is atomically replaced,
+and `Ledger::open` truncates each file back to its checkpoint, so a crash
+reopens at the last checkpoint and the scan re-ingests what was cut. A
+checkpoint therefore writes the trail and counts, not the retained history.
+Blocks that leave retention stay in the block log as a counted prefix until
+they outweigh the retained blocks; then the retained blocks are written to
+the next `blocks.<n+1>.log`, synced, the sidecar switched to it, and only
+then the old file removed. Open removes whichever of the two a crash left
+behind. An unbounded-retention archive never drops a block, so it never
+rewrites the log. This layout is sidecar format 9; a directory written in an
+earlier format is refused like any other and re-synced, not migrated.
+
 ### System parameters and the two windows
 
 `A` and `B` are protocol constants in `crates/core/src/parameters.rs`, identical for every
-service and every wallet.
+service and every wallet. A node refuses to start with a configured `B` not above `A`:
+a bundle scanned a second time after a DA reorganisation must change nothing, and
+that holds only while `A ≤ B` (its sigils are then either still in the window or
+anchored too far back). A wallet also cannot ratchet a sigil that lands `B` or more
+blocks after its anchor, while consensus admits one up to `A − 1` blocks after it;
+`B ≥ A` is sufficient and the strict `B > A` leaves a block of margin. Shipped
+networks run `window = 200`.
 
 - **A** — anchor freshness. `Ledger::ingest_block` rejects a sigil whose
   `anchor` is not one of the last A roots of its own history.
@@ -85,19 +107,92 @@ service and every wallet.
   that would leave the window with it (`Ledger::nullifier_is_spent`, which
   the publisher applies ahead of time), and expires that block before
   applying the new one. A config `window` overrides `B` only to stand up a
-  separate network (tests, devnets).
+  separate network (tests, devnets), and never at or below `A`: nodes and
+  wallets refuse one at startup.
 - **B' = `retention_blocks` ≥ B** — how far back a server will *serve* historical
   proofs. Retention does **not** change the root; it only bounds reach.
 
 The relations bound the gap between an exclusion range's end and the block a
 sigil lands in by `B`: within `B` blocks the window still covers the gap, so
 consensus itself rules out a publication there. A sigil that lands later than
-that is not stuck — its prover fetches a range reaching further, ending at
-any root within `B` of the landing block and chained to the anchor the claim
-names (`/non-inclusion-range/{nullifier}/{anchor}/{end}`) — so `A` and `B`
-need no relation to each other for provability. There is no rangeless case:
+that is not stuck in the relation — a prover can fetch a range reaching further,
+ending at any root within `B` of the landing block and chained to the anchor the
+claim names (`/non-inclusion-range/{nullifier}/{anchor}/{end}`). The wallet,
+though, ratchets with the range it stored when it signed, which ends at the
+sigil's anchor, and consensus admits a landing up to `A − 1` blocks after that
+anchor. So a configured `B` must exceed `A` (`parameters::check_window`, applied
+to node and wallet config): with a smaller `B`, a late-landing sigil would be
+on the ledger yet could never be ratcheted. `B ≥ A` would suffice; the extra
+block is margin. There is no rangeless case:
 an account bound to the genesis root ranges from the genesis leaf, like any
 other account from its anchor's newest leaf.
+
+### DA reorganisations: the ledger never rolls back
+
+The ledger is the validator's: a block, once ingested, is never removed, even
+if the DA block it was scanned from is later orphaned. Every root the
+validator has attested therefore stays a prefix of every later root, and
+nothing a wallet holds is invalidated by a reorganisation. The DA chain is
+where the ledger's bundles are made available; the leaf's height is the height
+of the DA block the node scanned them from, which need not increase along the
+ledger after a reorganisation.
+
+The scan loop (`crates/node/src/cli.rs`, `scan`) asks the DA backend for every
+block, including blocks without publications, and keeps the last
+`SCAN_TRAIL_LEN` (25) scanned blocks' heights and hashes as the **scan trail**
+in the ledger checkpoint (`Ledger::trail`). A block whose parent hash is not
+the last scanned block's — or, while waiting for a block, a last scanned block
+no longer on the best chain, which catches a shorter replacing chain — is a
+reorganisation. The scanner takes the newest trail entry still on the chain as
+the fork point, rewinds the trail to it (`Ledger::rewind_trail`), and rescans
+from there. A reorganisation deeper than the trail cannot be resumed: the node
+exits with status 65, like a data directory it refuses, and a supervisor
+re-syncs into a fresh one. On a networked backend (`NullifierDa::MAY_LAG`), a
+tip below the whole trail is not that, just a backend behind the node (a
+fail-over replica, a reindex): the node waits and retries until the backend
+catches up, and exits only when the backend reaches the trail and still matches
+none of it. The in-process memory DA cannot lag, so there a chain ending below
+the trail is a different chain — a restarted DA behind a persisted data
+directory, which grows only when the node's own publisher publishes — and the
+node exits 65 at once.
+
+A checkpoint is a synced file replace, so a block that accepted nothing
+checkpoints the trail only every `SCAN_TRAIL_LEN` heights. Such a block changes
+nothing else, so after a crash the node rescans the blocks since the last
+checkpoint, and they re-present nothing the ledger has not already refused.
+
+Rescanning is safe because a bundle scanned a second time changes nothing.
+Every sigil in it was accepted the first time, at ledger block `n` with anchor
+height `a`, `1 ≤ n − a ≤ A`. At a later block `m`, either `m − n < B` and the
+sigil is still in the window, or `m − n ≥ B ≥ A` and its anchor is too old —
+which is why nodes refuse `B ≤ A`.
+
+A fresh node records the DA tip as its scan start before any service answers
+(`Ledger::start_trail`), seeding the trail with the DA's last `SCAN_TRAIL_LEN`
+block hashes so even the first blocks scanned have a fork point, and every
+start resumes after the newest trail entry, never at the current tip, so a
+block mined while the node was down is still scanned. Making orphaned bundles
+available on the new chain is the publisher's job.
+
+A bundle that re-lands is not ingested again, but the publication index
+(`/publication`, `/publications`) follows it to its new block. The index lists,
+for every scanned block, the sigils the ledger itself accepted
+(`Ledger::accepted_root`) under the root they were accepted at: the block's own
+root for what it accepted, an older root for what a reorganisation re-landed
+there. A bundle the ledger rejected, including one that merely reuses an
+accepted nullifier, is not listed and does not move the receipt. Only the
+pinned publisher's records can match, but a byte-identical replay of its bundle
+by a third party moves the receipt to the replayer's transaction.
+
+Under a root, the index keeps one transaction per bundle, identified by the
+nullifiers accepted from it there: each nullifier is accepted once, and every
+copy of a bundle lists the same ones. The latest scanned transaction carrying
+the bundle wins, so a re-land, a republish in a new transaction (once the DA
+no longer knows the old one), or a third party's copy replaces the bundle's
+transaction, while the root's other bundles stay listed beside it. A wallet
+links the sender's transaction only when a root lists exactly one: the root's
+block then accepted sigils from one bundle, and the listed transaction carries
+a copy of it — possibly a third party's, never one without the sender's sigil.
 
 ## Lifetime uniqueness (range non-inclusion)
 
@@ -178,7 +273,7 @@ vector does not fit the intended fixed-size recursive proof interface.
 anchor root and its own known `B` — the anchor is never read out of the
 response, which is what stops a server shrinking the range (by opening a later
 block, or by stopping short of the tip) to trivialise it. `crates/wallet/src/service.rs`'s
-`finalise` runs it before fresh signing when a vRPC is configured, tiles from the vRPC within B' and the
+`publish` runs it before every fresh signing, tiles from the vRPC within B' and the
 archive beyond, has the validator attest the root the range ends at, and then moves the wallet onto that root so the
 sigil anchors where its exclusion evidence was checked.
 

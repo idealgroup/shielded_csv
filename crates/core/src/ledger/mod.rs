@@ -40,6 +40,7 @@
 //! and quiet periods never leave the window stale.
 
 pub mod accumulator;
+mod block_log;
 pub mod block_tree;
 pub mod mmr;
 pub mod sigil_log;
@@ -58,6 +59,7 @@ use crate::claim::sigil::Nullifier;
 use crate::claim::sigil::{Bundle, decode_bundle};
 use crate::hash::Digest;
 use crate::ledger::accumulator::{Accumulator, InclusionAccumulator, NonInclusionAccumulator};
+use crate::ledger::block_log::{BlockLog, BlockLogCheckpoint};
 use crate::ledger::block_tree::BlockTreeProof;
 use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof, MmrInclusionProof};
 use crate::ledger::sigil_log::SigilRecord;
@@ -91,8 +93,12 @@ pub struct LedgerConfig {
     /// `SnapshotStore`) — an *archive* capability: the store grows without
     /// bound and lets grid tiles be served over any gap. `false` (the
     /// default) keeps a vRPC's serving reach bounded by `retention_blocks`
-    /// and its disk footprint bounded by the window sidecar.
+    /// and its disk footprint bounded by the retained block log.
     pub persist_snapshots: bool,
+    /// The one publisher whose bundles count, in the permissioned iteration;
+    /// a bundle signed by any other key is rejected whole. `None` accepts
+    /// every validly signed bundle, which only tests rely on.
+    pub publisher: Option<PublicKey>,
 }
 
 impl LedgerConfig {
@@ -107,6 +113,7 @@ impl LedgerConfig {
             window_blocks,
             retention_blocks: window_blocks,
             persist_snapshots: false,
+            publisher: None,
         }
     }
 
@@ -121,6 +128,7 @@ impl LedgerConfig {
             window_blocks,
             retention_blocks: retention_blocks.max(window_blocks),
             persist_snapshots: false,
+            publisher: None,
         }
     }
 
@@ -269,37 +277,44 @@ impl BlockCommitment {
 
 /// Parse a DA payload as a publisher-signed [`Bundle`]. A payload is rejected
 /// **whole** — as one unit, exactly like an undecodable one — if it is
-/// malformed (bad encoding, trailing bytes), carries no sigils, or its
-/// signature does not verify under the publisher key it names.
+/// malformed (bad encoding, trailing bytes), carries no sigils, its
+/// signature does not verify under the publisher key it names, or that key is
+/// not the pinned `publisher` (when one is pinned).
 ///
-/// Note the signature is checked against the *embedded* key, with no allowlist:
-/// the DA layer is open, so consensus cannot stop foreign publications. What
-/// this buys is that every accepted sigil has a cryptographically attributable
-/// submitter — see [`Bundle`].
-fn parse_bundle(data: &[u8]) -> Option<Bundle> {
+/// The DA layer is open, so anyone can write a bundle to it; pinning the
+/// permissioned publisher is what keeps everyone else's bundles from landing
+/// sigils or advancing the ledger.
+fn parse_bundle(data: &[u8], publisher: Option<&PublicKey>) -> Option<Bundle> {
     let bundle = decode_bundle(data)?;
-    bundle.verify().then_some(bundle)
+    (bundle.verify() && publisher.is_none_or(|key| *key == bundle.publisher)).then_some(bundle)
 }
 
-/// The scan cursor: the last DA block a node ingested, for resume and reorg
-/// detection on restart.
+/// A scanned DA block: its height and hash. The newest is the scan cursor;
+/// the last [`SCAN_TRAIL_LEN`] form the scan trail a reorganisation is
+/// detected and located against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
     pub height: u32,
     pub block_hash: [u8; 32],
 }
 
-/// Basename of the bincode sidecar holding a node's window + cursor. The MMR
-/// lives in its own files (see [`MmrAccumulator::open`]).
+/// How many scanned DA blocks the scan trail keeps: the deepest DA
+/// reorganisation a node repairs on its own. The ledger never rolls back, so
+/// a repair only rescans from the fork point.
+pub const SCAN_TRAIL_LEN: usize = 25;
+
+/// Basename of the bincode sidecar holding a node's cursor and checkpoints.
+/// The MMR, the sigil log, and the retained blocks live in their own files
+/// (see [`MmrAccumulator::open`] and `BlockLog`).
 const SIDECAR_FILE: &str = "state.bin";
 
 /// The sidecar's on-disk format version. [`Sidecar::load`] refuses any other
 /// value, so a data directory written by an incompatible version fails with a
 /// clear error instead of a decode artifact.
-const SIDECAR_FORMAT: u32 = 6;
+const SIDECAR_FORMAT: u32 = 9;
 
 /// One retained nullifier-bearing block.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct BlockEntry {
     height: u32,
     /// The block's sigil-tree root (a [`history_leaf`] component).
@@ -319,16 +334,18 @@ impl BlockEntry {
     }
 }
 
-/// On-disk snapshot of the non-MMR state: the sliding window (from which the
-/// SMT is rebuilt) and the scan cursor.
+/// On-disk checkpoint of the state outside the append-only files: the scan
+/// cursor, and how far to keep each of those files on reopen.
 #[derive(Serialize, Deserialize)]
 struct Sidecar {
     /// Always [`SIDECAR_FORMAT`]; first field so version checking never
     /// depends on the rest of the layout.
     format: u32,
-    window: VecDeque<BlockEntry>,
+    /// The retained blocks' crash-consistency checkpoint (see [`BlockLog`]),
+    /// from which the window SMT is rebuilt.
+    block_log: BlockLogCheckpoint,
     last_height: Option<u32>,
-    last_block_hash: Option<[u8; 32]>,
+    trail: VecDeque<Cursor>,
     /// The sigil store's crash-consistency checkpoint (see
     /// [`SigilCheckpoint`]). Living in the sidecar keeps it atomic with the
     /// cursor: a crash between an append and a checkpoint reopens at the old
@@ -343,18 +360,25 @@ struct Sidecar {
     /// diverges from consensus, so [`Ledger::open`] rejects a mismatch.
     /// `None` only in a freshly defaulted (never saved) sidecar.
     window_blocks: Option<u32>,
+    /// The pinned publisher this checkpoint was written under
+    /// ([`LedgerConfig::publisher`]). It decides which bundles count, so a
+    /// history built under one publisher reopened under another would keep
+    /// blocks the configured one would never accept; [`Ledger::open`] rejects
+    /// a mismatch. Meaningful only once `window_blocks` is set.
+    publisher: Option<PublicKey>,
 }
 
 impl Default for Sidecar {
     fn default() -> Self {
         Self {
             format: SIDECAR_FORMAT,
-            window: VecDeque::new(),
+            block_log: BlockLogCheckpoint::default(),
             last_height: None,
-            last_block_hash: None,
+            trail: VecDeque::new(),
             sigils: None,
             history_counts: None,
             window_blocks: None,
+            publisher: None,
         }
     }
 }
@@ -394,8 +418,20 @@ impl Sidecar {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
-        std::fs::rename(&tmp, dir.join(SIDECAR_FILE))
+        std::fs::rename(&tmp, dir.join(SIDECAR_FILE))?;
+        sync_dir(dir)
     }
+}
+
+/// Sync a directory, so a file renamed into it survives a crash: syncing the
+/// file alone persists its contents, not the directory entry pointing at it.
+/// Unix only; elsewhere a directory cannot be opened as a file.
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 /// A ledger shared between co-located services (e.g. the node's publisher,
@@ -430,9 +466,11 @@ pub struct Ledger<I: SigilStore> {
 
     last_height: Option<u32>,
     /// Hash of the block at `last_height`, for reorg detection on resume.
-    last_block_hash: Option<[u8; 32]>,
+    trail: VecDeque<Cursor>,
     /// Data directory for persistence; `None` for an in-memory node.
     dir: Option<PathBuf>,
+    /// The retained blocks on disk; `None` for an in-memory node.
+    block_log: Option<BlockLog>,
     /// Materialized historical window SMTs for historical/range proofs (see
     /// [`SnapshotCache`]). Interior mutability because the query surface takes
     /// `&self`; the ledger itself is shared behind [`SharedLedger`]'s mutex,
@@ -456,8 +494,9 @@ impl<I: SigilStore> Ledger<I> {
             blocks: VecDeque::new(),
             expired_prefix: 0,
             last_height: None,
-            last_block_hash: None,
+            trail: VecDeque::new(),
             dir: None,
+            block_log: None,
             snapshots: std::sync::Mutex::default(),
             snapshot_store: None,
         };
@@ -488,8 +527,9 @@ impl<I: SigilStore> Ledger<I> {
     }
 
     /// Open a disk-backed node under `dir`, reloading persisted state (the
-    /// archival MMR from its own files, plus the window and cursor from the
-    /// sidecar) and rebuilding the sliding window. Later [`Ledger::commit_block`]
+    /// history MMR, sigil log, and retained blocks from their own files, cut
+    /// back to the sidecar's checkpoints, plus the cursor from the sidecar)
+    /// and rebuilding the sliding window. Later [`Ledger::commit_block`]
     /// calls checkpoint back to `dir`. Reused by any service that owns a full
     /// node (the publisher today, a standalone full-node binary later).
     pub fn open(config: LedgerConfig, dir: PathBuf) -> io::Result<Self> {
@@ -512,6 +552,17 @@ impl<I: SigilStore> Ledger<I> {
                 ),
             ));
         }
+        if sidecar.window_blocks.is_some() && sidecar.publisher != config.publisher {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "ledger at {} was checkpointed under another pinned publisher than the one \
+                     configured; the history would keep bundles the configured publisher never \
+                     signed — re-sync into a fresh directory",
+                    dir.display(),
+                ),
+            ));
+        }
         let mut window = WindowState::open(&dir)?;
         let mut sigils = I::open(&dir)?;
         // Crash-consistency: roll the accumulators back to the last checkpoint
@@ -524,14 +575,11 @@ impl<I: SigilStore> Ledger<I> {
         let (history_leaves, history_nodes) = sidecar.history_counts.unwrap_or((0, 0));
         window.truncate_history(history_leaves, history_nodes);
         sigils.restore(sidecar.sigils.take(), history_leaves)?;
+        let (block_log, blocks) = BlockLog::open(&dir, sidecar.block_log, history_leaves)?;
         // Only the last `window_blocks` retained entries are live in the SMT;
         // older retained entries are history for rebuilding past windows.
-        let expired_prefix = sidecar
-            .window
-            .len()
-            .saturating_sub(config.window_blocks as usize);
-        let window_nullifiers: Vec<Nullifier> = sidecar
-            .window
+        let expired_prefix = blocks.len().saturating_sub(config.window_blocks as usize);
+        let window_nullifiers: Vec<Nullifier> = blocks
             .iter()
             .skip(expired_prefix)
             .flat_map(|entry| entry.records.iter().map(|record| record.nullifier))
@@ -541,15 +589,16 @@ impl<I: SigilStore> Ledger<I> {
             config,
             window,
             sigils,
-            blocks: sidecar.window,
+            blocks,
             expired_prefix,
             last_height: sidecar.last_height,
-            last_block_hash: sidecar.last_block_hash,
+            trail: sidecar.trail,
             snapshot_store: config
                 .persist_snapshots
                 .then(|| SnapshotStore::open(&dir))
                 .transpose()?,
             dir: Some(dir),
+            block_log: Some(block_log),
             snapshots: std::sync::Mutex::default(),
         };
         // A directory with no checkpoint yet starts its history here.
@@ -557,21 +606,52 @@ impl<I: SigilStore> Ledger<I> {
         Ok(ledger)
     }
 
-    /// The last ingested block as a resume cursor (height + block hash), or
-    /// `None` if no block has been committed with its hash yet. Only
-    /// [`Ledger::commit_block`] records the hash; a bare [`Ledger::ingest_block`]
+    /// The last scanned block as a resume cursor (height + block hash), or
+    /// `None` if none has been recorded. Only [`Ledger::commit_block`] and
+    /// [`Ledger::start_trail`] record one; a bare [`Ledger::ingest_block`]
     /// (the in-memory test path) leaves no cursor rather than fabricating a
     /// zero hash that reorg detection would take for a real one.
     pub fn cursor(&self) -> Option<Cursor> {
-        Some(Cursor {
-            height: self.last_height?,
-            block_hash: self.last_block_hash?,
-        })
+        self.trail.back().copied()
+    }
+
+    /// The scan trail: the last [`SCAN_TRAIL_LEN`] scanned blocks, oldest
+    /// first.
+    pub fn trail(&self) -> &VecDeque<Cursor> {
+        &self.trail
+    }
+
+    /// Record where scanning starts on a ledger that has scanned nothing yet,
+    /// and checkpoint it, so a restart resumes after the newest of `start`
+    /// (oldest first) rather than at whatever the DA tip is by then. `start`
+    /// is the DA's own last blocks, so a reorganisation of the first blocks
+    /// scanned still finds a fork point. A no-op once the trail has an entry.
+    pub fn start_trail(&mut self, start: &[Cursor]) -> io::Result<()> {
+        if !self.trail.is_empty() {
+            return Ok(());
+        }
+        self.trail.extend(start);
+        self.checkpoint()
+    }
+
+    /// Forget the scanned blocks above `height`, the fork point of a DA
+    /// reorganisation, and checkpoint. Only the trail moves: the ledger keeps
+    /// every block it ingested, and rescanning from `height + 1` re-presents
+    /// bundles it already holds, which changes nothing.
+    pub fn rewind_trail(&mut self, height: u32) -> io::Result<()> {
+        self.trail.retain(|scanned| scanned.height <= height);
+        self.checkpoint()
     }
 
     /// Ingest a block and, for a disk-backed node, record its hash and
     /// checkpoint to disk. This is the persistence-aware entry point services
     /// should drive; [`Ledger::ingest_block`] is the pure in-memory core.
+    ///
+    /// A block that accepted nothing changes only the scan trail, so it is
+    /// checkpointed once per [`SCAN_TRAIL_LEN`] heights rather than every
+    /// time: a checkpoint is small but still a synced file replace, and a
+    /// crash only costs a restart rescanning the blocks since, which
+    /// re-present nothing the unchanged ledger has not already refused.
     pub fn commit_block(
         &mut self,
         height: u32,
@@ -580,8 +660,13 @@ impl<I: SigilStore> Ledger<I> {
     ) -> io::Result<BlockOutcome> {
         let outcome = self.ingest_block(height, payloads);
         self.persist_grid_snapshot()?;
-        self.last_block_hash = Some(block_hash);
-        self.checkpoint()?;
+        self.trail.push_back(Cursor { height, block_hash });
+        if self.trail.len() > SCAN_TRAIL_LEN {
+            self.trail.pop_front();
+        }
+        if outcome.accepted > 0 || height.is_multiple_of(SCAN_TRAIL_LEN as u32) {
+            self.checkpoint()?;
+        }
         Ok(outcome)
     }
 
@@ -612,23 +697,40 @@ impl<I: SigilStore> Ledger<I> {
         )
     }
 
-    /// Persist the retained blocks + cursor + sigil checkpoint sidecar (a
-    /// no-op for an in-memory node); the history MMR persists itself as it
-    /// appends.
-    pub fn checkpoint(&self) -> io::Result<()> {
-        let Some(dir) = &self.dir else {
+    /// Checkpoint to disk (a no-op for an in-memory node): append newly
+    /// retained blocks to the block log (or rewrite it, see [`BlockLog`]),
+    /// then save the sidecar with the cursor and every file's checkpoint. The
+    /// history MMR and sigil log persist themselves as they append.
+    pub fn checkpoint(&mut self) -> io::Result<()> {
+        let (Some(dir), Some(log)) = (&self.dir, &mut self.block_log) else {
             return Ok(());
         };
+        let start = self.window.history().leaf_count() - self.blocks.len() as u64;
+        let superseded = log.sync(&self.blocks, start)?;
+        self.sidecar().save(dir)?;
+        if let Some(path) = superseded {
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    /// The sidecar for a disk-backed ledger whose block log is synced.
+    fn sidecar(&self) -> Sidecar {
+        let start = self.window.history().leaf_count() - self.blocks.len() as u64;
         Sidecar {
             format: SIDECAR_FORMAT,
-            window: self.blocks.clone(),
+            block_log: self
+                .block_log
+                .as_ref()
+                .expect("a disk-backed ledger has a block log")
+                .checkpoint(start),
             last_height: self.last_height,
-            last_block_hash: self.last_block_hash,
+            trail: self.trail.clone(),
             sigils: Some(self.sigils.checkpoint()),
             history_counts: Some(self.window.history_counts()),
             window_blocks: Some(self.config.window_blocks),
+            publisher: self.config.publisher,
         }
-        .save(dir)
     }
 
     pub fn config(&self) -> &LedgerConfig {
@@ -713,6 +815,28 @@ impl<I: SigilStore> Ledger<I> {
             .map(StateRoot)
     }
 
+    /// The root this ledger had right after the retained block that accepted
+    /// exactly `record`, or `None` if no retained block did. A rescanned
+    /// bundle is the ledger's own only if its sigils pass this: a different
+    /// sigil under an accepted nullifier is not. A record of a publisher other
+    /// than the pinned one was never accepted, and is refused without
+    /// scanning the retained blocks.
+    pub fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot> {
+        if self
+            .config
+            .publisher
+            .is_some_and(|key| key != record.publisher)
+        {
+            return None;
+        }
+        let deque_start = self.history_leaf_count() - self.blocks.len() as u64;
+        let idx = self
+            .blocks
+            .iter()
+            .position(|entry| entry.records.contains(record))?;
+        self.root_after(deque_start + idx as u64)
+    }
+
     pub fn last_height(&self) -> Option<u32> {
         self.last_height
     }
@@ -723,24 +847,19 @@ impl<I: SigilStore> Ledger<I> {
     /// `Publication::data` from the Mutinynet scanner), each a bundle of
     /// wire-encoded sigils.
     ///
-    /// Heights may arrive with gaps (the scanner skips blocks carrying no
-    /// publications). Only blocks that contribute at least one accepted
+    /// The scan loop presents every DA block, with or without publications,
+    /// and heights may skip in direct callers. Only blocks that contribute at least one accepted
     /// nullifier occupy a slot in the uniqueness window; see
     /// [`LedgerConfig::window_blocks`].
     ///
-    /// # Panics
-    ///
-    /// Panics if `height` does not increase monotonically.
+    /// `height` normally increases, but after a DA reorganisation the scanner
+    /// rescans from the fork point: the ledger is never rolled back, and a
+    /// block it scans again only re-presents bundles it already holds.
     pub fn ingest_block(
         &mut self,
         height: u32,
         payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> BlockOutcome {
-        assert!(
-            self.last_height.is_none_or(|last| height > last),
-            "DA blocks must be ingested in increasing height order"
-        );
-
         let mut accepted: Vec<SigilRecord> = Vec::new();
         let mut nullifiers: Vec<Nullifier> = Vec::new();
         let mut publishers: Vec<PublicKey> = Vec::new();
@@ -752,7 +871,8 @@ impl<I: SigilStore> Ledger<I> {
         for payload in payloads {
             // An unsigned, mis-signed, or malformed bundle is rejected whole —
             // its sigils are never attributable, so none of them are accepted.
-            let Some(bundle) = parse_bundle(payload.as_ref()) else {
+            let Some(bundle) = parse_bundle(payload.as_ref(), self.config.publisher.as_ref())
+            else {
                 rejected += 1;
                 continue;
             };
@@ -1322,13 +1442,33 @@ mod tests {
         assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
         assert!(outcome.publishers.is_empty());
 
-        // A bundle from an unknown publisher is accepted — there is no
-        // allowlist; what matters is that the signature verifies under the key
-        // it names, so the sigils are attributable.
+        // With no publisher pinned, a bundle from any key is accepted as long
+        // as its signature verifies under the key it names.
         let foreign = publisher_key(0x42);
         let outcome = node.ingest_block(2, [encode_bundle(&foreign.sign(vec![sigil(1)]))]);
         assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
         assert_eq!(outcome.publishers, vec![foreign.public()]);
+    }
+
+    /// With a publisher pinned, a correctly signed bundle under any other key
+    /// is rejected whole and leaves the ledger untouched; the pinned
+    /// publisher's bundles land as before.
+    #[test]
+    fn only_the_pinned_publisher_lands_bundles() {
+        use crate::claim::sigil::encode_bundle;
+        use crate::testing::{publisher_key, test_publisher};
+
+        let mut node = Ledger::<Archival>::new(LedgerConfig {
+            publisher: Some(test_publisher().public()),
+            ..LedgerConfig::new(4)
+        });
+        let foreign = publisher_key(0x42).sign(vec![sigil(1)]);
+        let outcome = node.ingest_block(1, [encode_bundle(&foreign)]);
+        assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
+        assert_eq!(node.root(), StateRoot::genesis());
+
+        let outcome = node.ingest_block(2, [block(&[1])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
     }
 
     #[test]
@@ -1932,6 +2072,104 @@ mod tests {
         assert_eq!((outcome.accepted, outcome.rejected), (1, 1));
     }
 
+    /// The scan trail keeps the last `SCAN_TRAIL_LEN` scanned blocks, starts
+    /// only on an empty ledger, survives a reopen, and rewinds to a fork
+    /// point without touching the ledger.
+    #[test]
+    fn the_scan_trail_persists_and_rewinds() {
+        let dir = std::env::temp_dir().join("scsv_scan_trail_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = LedgerConfig::new(4);
+        let start = [8u32, 9].map(|height| Cursor {
+            height,
+            block_hash: [height as u8; 32],
+        });
+        let root = {
+            let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+            node.start_trail(&start).unwrap();
+            node.start_trail(&[Cursor {
+                height: 50,
+                block_hash: [50u8; 32],
+            }])
+            .unwrap();
+            assert_eq!(node.trail(), &start, "starts only once");
+            for height in 10..40u32 {
+                let payloads = if height == 12 {
+                    vec![block(&[1])]
+                } else {
+                    vec![]
+                };
+                node.commit_block(height, [height as u8; 32], payloads)
+                    .unwrap();
+            }
+            assert_eq!(node.trail().len(), SCAN_TRAIL_LEN);
+            assert_eq!(
+                node.trail().front().unwrap().height,
+                40 - SCAN_TRAIL_LEN as u32
+            );
+            node.root()
+        };
+
+        // Blocks that accepted nothing checkpoint the trail only every
+        // `SCAN_TRAIL_LEN` heights: the reopened trail ends at height 25.
+        let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        assert_eq!(node.cursor().unwrap().height, 25);
+        node.rewind_trail(20).unwrap();
+        assert_eq!(node.cursor().unwrap().height, 20);
+        assert_eq!(node.root(), root);
+        let reopened = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        assert_eq!(reopened.cursor().unwrap().height, 20);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `accepted_root` finds the root after the block that accepted exactly
+    /// this record, and nothing for the same nullifier under another sigil.
+    #[test]
+    fn accepted_root_matches_only_the_accepted_record() {
+        use crate::testing::{sigil_anchored, test_publisher};
+        let mut node = archival_test_node(4);
+        node.ingest_block(1, [block(&[1])]);
+        let after = node.root();
+        node.ingest_block(2, [block(&[2])]);
+
+        let record = SigilRecord::of(&sigil(1), test_publisher().public());
+        assert_eq!(node.accepted_root(&record), Some(after));
+        let other = SigilRecord::of(&sigil_anchored(1, after), test_publisher().public());
+        assert_eq!(other.nullifier, record.nullifier);
+        assert_eq!(node.accepted_root(&other), None);
+    }
+
+    /// The pinned publisher is part of the checkpoint: reopening a directory
+    /// under another one (or none) is refused.
+    #[test]
+    fn reopening_under_another_publisher_is_refused() {
+        use crate::testing::{publisher_key, test_publisher};
+        let dir = std::env::temp_dir().join("scsv_publisher_pin_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let pinned = LedgerConfig {
+            publisher: Some(test_publisher().public()),
+            ..LedgerConfig::new(4)
+        };
+        Ledger::<Archival>::open(pinned, dir.clone())
+            .unwrap()
+            .commit_block(1, [1u8; 32], [block(&[1])])
+            .unwrap();
+        for other in [
+            LedgerConfig {
+                publisher: Some(publisher_key(9).public()),
+                ..pinned
+            },
+            LedgerConfig::new(4),
+        ] {
+            let Err(err) = Ledger::<Archival>::open(other, dir.clone()) else {
+                panic!("reopening under another publisher must fail");
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+        assert!(Ledger::<Archival>::open(pinned, dir.clone()).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn disk_node_reloads_state_and_cursor_on_reopen() {
         let dir = std::env::temp_dir().join("scsv_fullnode_persist_test");
@@ -2270,5 +2508,245 @@ mod tests {
         );
         let current = node.tip_non_inclusion(&spent);
         assert!(!current.verify_tip(&root, &spent));
+    }
+
+    /// A reopened ledger matches one fed the same blocks in memory: the
+    /// signed root, the window SMT, and the retained blocks.
+    fn assert_same_ledger<I: SigilStore, J: SigilStore>(disk: &Ledger<I>, mem: &Ledger<J>) {
+        assert_eq!(disk.root(), mem.root());
+        assert_eq!(
+            disk.window().smt().get_root(),
+            mem.window().smt().get_root()
+        );
+        assert_eq!(disk.blocks, mem.blocks);
+        assert_eq!(disk.expired_prefix, mem.expired_prefix);
+    }
+
+    /// The block log files in `dir`, by name.
+    fn block_logs(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("blocks."))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Sync a disk ledger's block log as [`Ledger::checkpoint`] does, without
+    /// saving the sidecar; returns the file a rewrite superseded.
+    fn sync_block_log<I: SigilStore>(node: &mut Ledger<I>) -> Option<PathBuf> {
+        let start = node.history_leaf_count() - node.blocks.len() as u64;
+        node.block_log
+            .as_mut()
+            .unwrap()
+            .sync(&node.blocks, start)
+            .unwrap()
+    }
+
+    /// A block whose entry reached the block log but whose checkpoint did not
+    /// is dropped on reopen, log tail included, and ingests again cleanly; a
+    /// log shorter than its checkpoint is refused.
+    #[test]
+    fn open_drops_a_block_log_append_no_checkpoint_covered() {
+        let dir = std::env::temp_dir().join("scsv_block_log_tail_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = LedgerConfig::new(8);
+        let log = dir.join("blocks.0.log");
+        let len = || std::fs::metadata(&log).unwrap().len();
+
+        let (root_after_1, len_after_1) = {
+            let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+            node.commit_block(1, [1u8; 32], [block(&[1])]).unwrap();
+            (node.root(), len())
+        };
+        // Crash: block 2's entry is appended and synced, the sidecar never
+        // saved.
+        {
+            let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+            node.ingest_block(2, [block(&[2])]);
+            assert_eq!(sync_block_log(&mut node), None);
+            assert!(len() > len_after_1);
+        }
+
+        let mut reopened = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        assert_eq!(len(), len_after_1);
+        assert_eq!(reopened.root(), root_after_1);
+        assert_eq!(reopened.blocks.len(), 2);
+        reopened.commit_block(2, [2u8; 32], [block(&[2])]).unwrap();
+        let mut clean = Ledger::<Archival>::new(config);
+        clean.ingest_block(1, [block(&[1])]);
+        clean.ingest_block(2, [block(&[2])]);
+        assert_same_ledger(&reopened, &clean);
+        drop(reopened);
+        assert_same_ledger(
+            &Ledger::<Archival>::open(config, dir.clone()).unwrap(),
+            &clean,
+        );
+
+        // The checkpoint covers bytes the file no longer has.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_len(len() - 1)
+            .unwrap();
+        let Err(err) = Ledger::<Archival>::open(config, dir.clone()) else {
+            panic!("a block log shorter than its checkpoint must be refused");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Blocks leaving retention are dropped from the reopened deque, and once
+    /// they outweigh the retained ones the log is rewritten into one file of
+    /// retained blocks; a reopen after any block matches the in-memory
+    /// ledger, on the shape that keeps no sigil log too.
+    #[test]
+    fn reopen_after_retention_expiry_matches_the_in_memory_ledger() {
+        let dir = std::env::temp_dir().join("scsv_block_log_expiry_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = LedgerConfig::with_retention(2, 3);
+        let mut mem = Ledger::<Pruned>::new(config);
+        for height in 1..=20u32 {
+            let payloads = match height % 4 {
+                0 => vec![],
+                1 => vec![block(&[height as u128, 100 + height as u128])],
+                _ => vec![block(&[height as u128])],
+            };
+            let mut node = Ledger::<Pruned>::open(config, dir.clone()).unwrap();
+            node.commit_block(height, [height as u8; 32], payloads.clone())
+                .unwrap();
+            mem.ingest_block(height, payloads);
+            assert_same_ledger(&node, &mem);
+            drop(node);
+            assert_same_ledger(&Ledger::<Pruned>::open(config, dir.clone()).unwrap(), &mem);
+            assert_eq!(block_logs(&dir).len(), 1);
+        }
+        assert_ne!(block_logs(&dir), ["blocks.0.log"], "the log was rewritten");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A disk ledger at B = 2, retention 2, with blocks 1..=3 committed and
+    /// block 4 ingested. Block 4 drops a third block out of retention, which
+    /// then outweighs the two retained, so its checkpoint rewrites the log.
+    fn ledger_before_a_rewrite(dir: &Path) -> Ledger<Archival> {
+        let _ = std::fs::remove_dir_all(dir);
+        let mut node =
+            Ledger::<Archival>::open(LedgerConfig::with_retention(2, 2), dir.to_path_buf())
+                .unwrap();
+        for height in 1..=3u32 {
+            node.commit_block(height, [height as u8; 32], [block(&[height as u128])])
+                .unwrap();
+        }
+        node.ingest_block(4, [block(&[4])]);
+        node
+    }
+
+    /// The in-memory ledger after blocks `1..=last`, at B = 2, retention 2.
+    fn clean_ledger(last: u32) -> Ledger<Archival> {
+        let mut node = Ledger::<Archival>::new(LedgerConfig::with_retention(2, 2));
+        for height in 1..=last {
+            node.ingest_block(height, [block(&[height as u128])]);
+        }
+        node
+    }
+
+    /// A crash anywhere in a log rewrite reopens consistently: before the
+    /// sidecar names the new file, the reopen is at the old checkpoint over
+    /// the old file and the block ingests again; after, it is at the new
+    /// one. Either way the other file is removed.
+    #[test]
+    fn a_crash_during_a_block_log_rewrite_reopens_consistently() {
+        let config = LedgerConfig::with_retention(2, 2);
+
+        // Mid-write: the new file is partial.
+        let dir = std::env::temp_dir().join("scsv_block_log_rewrite_partial_test");
+        drop(ledger_before_a_rewrite(&dir));
+        assert_eq!(block_logs(&dir), ["blocks.0.log"]);
+        std::fs::write(dir.join("blocks.1.log"), [0xaa; 10]).unwrap();
+        let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        assert_eq!(block_logs(&dir), ["blocks.0.log"]);
+        assert_same_ledger(&node, &clean_ledger(3));
+        node.commit_block(4, [4u8; 32], [block(&[4])]).unwrap();
+        assert_eq!(block_logs(&dir), ["blocks.1.log"]);
+        drop(node);
+        assert_same_ledger(
+            &Ledger::<Archival>::open(config, dir.clone()).unwrap(),
+            &clean_ledger(4),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Written and synced, but the sidecar still names the old file.
+        let dir = std::env::temp_dir().join("scsv_block_log_rewrite_unsaved_test");
+        let mut node = ledger_before_a_rewrite(&dir);
+        assert_eq!(sync_block_log(&mut node), Some(dir.join("blocks.0.log")));
+        drop(node);
+        assert_eq!(block_logs(&dir), ["blocks.0.log", "blocks.1.log"]);
+        let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        assert_eq!(block_logs(&dir), ["blocks.0.log"]);
+        assert_same_ledger(&node, &clean_ledger(3));
+        node.commit_block(4, [4u8; 32], [block(&[4])]).unwrap();
+        node.commit_block(5, [5u8; 32], [block(&[5])]).unwrap();
+        drop(node);
+        assert_same_ledger(
+            &Ledger::<Archival>::open(config, dir.clone()).unwrap(),
+            &clean_ledger(5),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // The sidecar names the new file, the old one is not yet removed.
+        let dir = std::env::temp_dir().join("scsv_block_log_rewrite_saved_test");
+        let mut node = ledger_before_a_rewrite(&dir);
+        assert!(sync_block_log(&mut node).is_some());
+        node.sidecar().save(&dir).unwrap();
+        drop(node);
+        assert_eq!(block_logs(&dir), ["blocks.0.log", "blocks.1.log"]);
+        let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        assert_eq!(block_logs(&dir), ["blocks.1.log"]);
+        assert_same_ledger(&node, &clean_ledger(4));
+        node.commit_block(5, [5u8; 32], [block(&[5])]).unwrap();
+        drop(node);
+        assert_same_ledger(
+            &Ledger::<Archival>::open(config, dir.clone()).unwrap(),
+            &clean_ledger(5),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An unbounded-retention archive only ever appends to its first log
+    /// file, reopens to the in-memory archive's state and range proofs, and
+    /// its sidecar does not grow with the history.
+    #[test]
+    fn an_archive_reopens_from_a_log_it_never_rewrites() {
+        let dir = std::env::temp_dir().join("scsv_block_log_archive_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = LedgerConfig::unbounded_retention(2);
+        let mut mem = archival_node(2);
+        let mut sidecar_len = Vec::new();
+        for height in 1..=40u32 {
+            let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+            node.commit_block(height, [height as u8; 32], [block(&[height as u128])])
+                .unwrap();
+            mem.ingest_block(height, [block(&[height as u128])]);
+            sidecar_len.push(std::fs::metadata(dir.join(SIDECAR_FILE)).unwrap().len());
+        }
+        assert_eq!(block_logs(&dir), ["blocks.0.log"]);
+        assert_eq!(sidecar_len[29], sidecar_len[39]);
+
+        let node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        assert_same_ledger(&node, &mem);
+        assert_eq!(node.blocks.len(), 41);
+        let fresh = sigil(999).nullifier();
+        let range = node
+            .range_non_inclusion(&fresh, &StateRoot::genesis(), &node.root())
+            .unwrap();
+        assert_eq!(
+            Some(&range),
+            mem.range_non_inclusion(&fresh, &StateRoot::genesis(), &mem.root())
+                .as_ref()
+        );
+        assert!(range.verify(&node.root().digest(), &fresh, &StateRoot::genesis(), 2));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

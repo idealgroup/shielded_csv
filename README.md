@@ -41,16 +41,16 @@ BOB="./target/release/glass wallet --keyfile .data/bob.bin"
 $ALICE init && $BOB init          # accounts are created offline
 $ALICE mint --amount 10           # bootstrap a balance
 $BOB address --new                # a payment request on a fresh, unlinkable address
-$ALICE send --to <request> --amount 3   # offline; repeat for more payments
-$ALICE finalise                         # one sigil for everything sent
-$ALICE ratchet                          # once the sigil lands; delivers to Bob's courier
+$ALICE pay --to <request> 3             # one sigil for every --to; waits for the block,
+                                        # ratchets and delivers to Bob's courier
 $BOB receive                            # pull proofs from the courier
-# Manual handoff: $ALICE coin-proof <code> > coin.proof; $BOB receive coin.proof
+# Step by step: create-coin (repeatable), publish, ratchet, deliver <id>.
+# Manual handoff: $ALICE pay --to <request> 3 coin.proof; $BOB receive coin.proof
 $ALICE balance && $BOB balance
 ```
 
-`glass wallet --help` documents the rest (`ratchet`, `status`, diversified addresses,
-endpoint overrides).
+`glass wallet --help` documents the rest (each payment-flow step,
+`update-ledger-state`, `status`, diversified addresses, endpoint overrides).
 
 Configuration is one `glass_coins.toml`, bitcoin.conf style, read from the
 working directory unless `--config` points elsewhere, with CLI flags taking
