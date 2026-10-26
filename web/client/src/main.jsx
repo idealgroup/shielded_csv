@@ -432,7 +432,6 @@ function ProofButton({ id, ready }) {
         open={open}
         onOpenChange={(next) => setOpen(next || hovered.current)}
         side="top"
-        align="end"
         className="w-[200px] p-2.5! text-[12px] leading-snug"
         trigger={
           <span className="inline-flex opacity-40">
@@ -1047,6 +1046,8 @@ function History({ transfers, price }) {
                   <div className="text-[12px] text-black dark:text-white">{tx.created ? timeAgo(tx.created) : ""}</div>
                 </div>
                 <div className="flex shrink-0 items-center gap-3">
+                  {/* Only the payer hands a proof on. */}
+                  {!incoming && <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} />}
                   <div className="text-right tabular-nums">
                     <div className={`text-[14px] font-medium ${incoming ? "text-black dark:text-white" : ""}`}>
                       {incoming ? "+" : "-"}
@@ -1054,8 +1055,6 @@ function History({ transfers, price }) {
                     </div>
                     <div className="text-[12px] text-black dark:text-white">{formatUsd(tx.amount, price)}</div>
                   </div>
-                  {/* Only the payer hands a proof on. */}
-                  {!incoming && <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} />}
                 </div>
               </motion.li>
             );
