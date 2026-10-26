@@ -265,6 +265,22 @@ impl BitcoinNetwork {
         }
     }
 
+    /// Hash of the parent of the block with `hash`.
+    pub async fn prev_block_hash(&self, hash: &BlockHash) -> Result<BlockHash, DaError> {
+        match self {
+            Self::MutinynetEsplora(esplora) => Ok(esplora
+                .client
+                .get_header_by_hash(hash)
+                .await?
+                .prev_blockhash),
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+                let node = rpc.node().await?;
+                let hash = *hash;
+                blocking(move || Ok(node.get_block_header(&hash)?.prev_blockhash)).await
+            }
+        }
+    }
+
     /// Txids of the block with `hash`.
     pub async fn block_txids(&self, hash: &BlockHash) -> Result<Vec<Txid>, DaError> {
         match self {

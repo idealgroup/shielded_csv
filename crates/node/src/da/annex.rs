@@ -27,7 +27,7 @@
 //! [annex]: https://github.com/bitcoin/bips/blob/master/bip-0341.mediawiki
 
 use super::network::BitcoinNetwork;
-use super::{NullifierDa, NullifierScanner};
+use super::{NullifierDa, NullifierScanner, ScannedBlock};
 use ::bitcoin::{
     Address, Amount, BlockHash, OutPoint, ScriptBuf, Sequence, TapSighashType, Transaction, TxIn,
     TxOut, Txid, Weight, Witness,
@@ -54,11 +54,15 @@ const MAX_MINING_ATTEMPTS: u32 = 1_000_000;
 /// Maximum payload size; keeps the tx well under the block weight limit.
 const MAX_DATA_LEN: usize = 360_000;
 
+// A full bundle fits even when every sigil opens its own anchor group: a
+// 96-byte header, then 161 bytes per sigil (`encode_bundle`).
+const _: () = assert!(96 + 161 * crate::publisher::MAX_BUNDLE_SIGILS <= MAX_DATA_LEN);
+
 /// Witness weight of a plain Taproot key-path spend input (stack count + sig).
 const KEY_SPEND_WITNESS_WEIGHT: Weight = Weight::from_wu(66);
 
 /// Identifies an annex publication by the transaction that carries it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AnnexId(pub Txid);
 
 impl core::fmt::Display for AnnexId {
@@ -78,18 +82,40 @@ pub struct Publication {
     pub data: Vec<u8>,
 }
 
-/// Our publications carried by a single block, returned by
-/// [`AnnexScanner::next_block`] (which only yields blocks that carry at
-/// least one, so `publications` is never empty there). The block height lives
-/// here rather than on each [`Publication`].
+/// One scanned block and our publications in it, returned by
+/// [`AnnexScanner::next_block`] for every height (`publications` may be
+/// empty). The block height lives here rather than on each [`Publication`].
 #[derive(Clone, Debug)]
 pub struct BlockPublications {
     /// Height of the block.
     pub height: u32,
-    /// Hash of the block, for reorg detection by the caller.
+    /// Hash of the block.
     pub hash: BlockHash,
+    /// Hash of its parent, for reorg detection by the caller.
+    pub prev_hash: BlockHash,
     /// Our publications in this block, in transaction order.
     pub publications: Vec<Publication>,
+}
+
+impl ScannedBlock for BlockPublications {
+    fn height(&self) -> u32 {
+        self.height
+    }
+
+    fn hash(&self) -> [u8; 32] {
+        self.hash.to_byte_array()
+    }
+
+    fn prev_hash(&self) -> [u8; 32] {
+        self.prev_hash.to_byte_array()
+    }
+
+    fn publications(&self) -> Vec<(String, Vec<u8>)> {
+        self.publications
+            .iter()
+            .map(|publication| (publication.handle.0.to_string(), publication.data.clone()))
+            .collect()
+    }
 }
 
 /// How often [`AnnexScanner::next_block`] re-checks the tip while waiting
@@ -295,9 +321,9 @@ impl AnnexDa {
 }
 
 /// A long-running, pull-based block scanner. Each [`next_block`] call returns
-/// the next block that carries our publications, skipping blocks with none of
-/// our data and awaiting the chain if no such block has been mined yet, so a
-/// consumer can simply loop:
+/// the block at the next height with our publications in it (possibly none),
+/// awaiting the chain if it has not been mined yet, so a consumer can simply
+/// loop:
 ///
 /// ```no_run
 /// use glass_node::da::{NullifierDa, NullifierScanner};
@@ -320,8 +346,8 @@ impl AnnexDa {
 /// and retries instead of propagating with `?`.
 ///
 /// Note: blocks are returned as soon as they reach the tip, which can be
-/// reorged. To act only on stable blocks, start the scanner a confirmation
-/// margin behind and/or track [`BlockPublications::hash`].
+/// reorged; the caller compares [`BlockPublications::prev_hash`] with the
+/// block it scanned before to notice.
 ///
 /// [`next_block`]: AnnexScanner::next_block
 pub struct AnnexScanner {
@@ -335,26 +361,25 @@ impl NullifierScanner for AnnexScanner {
     type Error = DaError;
     type Block = BlockPublications;
 
-    /// Return the next block that carries at least one of our publications,
-    /// polling the tip until such a block is mined. Blocks containing none of
-    /// our data are skipped — the cursor advances past them silently — so the
-    /// returned [`BlockPublications`] always has a non-empty `publications` vec.
-    /// The cursor advances only past successfully scanned blocks, so a transient
-    /// error leaves it in place.
+    /// Return the block at the next height with our publications in it,
+    /// polling the tip until it is mined. The cursor advances only past
+    /// successfully scanned blocks, so a transient error leaves it in place.
     async fn next_block(&mut self) -> Result<BlockPublications, DaError> {
         loop {
-            let tip = self.backend.tip_height().await?;
-            if self.next_height > tip {
-                tokio::time::sleep(self.poll_interval).await;
-                continue;
-            }
-
-            let block = scan_block(&self.backend, self.next_height, &self.marker_prefix).await?;
-            self.next_height += 1;
-            if !block.publications.is_empty() {
+            if let Some(block) = self.try_next_block().await? {
                 return Ok(block);
             }
+            tokio::time::sleep(self.poll_interval).await;
         }
+    }
+
+    async fn try_next_block(&mut self) -> Result<Option<BlockPublications>, DaError> {
+        if self.next_height > self.backend.tip_height().await? {
+            return Ok(None);
+        }
+        let block = scan_block(&self.backend, self.next_height, &self.marker_prefix).await?;
+        self.next_height += 1;
+        Ok(Some(block))
     }
 }
 
@@ -365,6 +390,7 @@ async fn scan_block(
     marker_prefix: &[u8],
 ) -> Result<BlockPublications, DaError> {
     let hash = backend.block_hash(height).await?;
+    let prev_hash = backend.prev_block_hash(&hash).await?;
     let txids = backend.block_txids(&hash).await?;
 
     let mut publications = Vec::new();
@@ -386,6 +412,7 @@ async fn scan_block(
     Ok(BlockPublications {
         height,
         hash,
+        prev_hash,
         publications,
     })
 }
@@ -394,6 +421,10 @@ impl NullifierDa for AnnexDa {
     type Handle = AnnexId;
     type Error = DaError;
     type Scanner = AnnexScanner;
+
+    /// A networked esplora or bitcoind can fail over to a replica that is
+    /// behind, or reindex.
+    const MAY_LAG: bool = true;
 
     async fn publish(&self, data: &[u8]) -> Result<AnnexId, DaError> {
         // Serialize publishing: hold the lock across the whole publish so two
@@ -405,6 +436,23 @@ impl NullifierDa for AnnexDa {
         let id = self.broadcast(&tx).await?;
         self.wait_until_ingested(id.0).await?;
         Ok(id)
+    }
+
+    async fn known(&self, handle: &AnnexId) -> Result<bool, DaError> {
+        self.backend
+            .is_ingested(handle.0, &self.address(), &self.descriptor)
+            .await
+    }
+
+    async fn tip_height(&self) -> Result<Option<u32>, DaError> {
+        Ok(Some(self.backend.tip_height().await?))
+    }
+
+    async fn block_hash(&self, height: u32) -> Result<Option<[u8; 32]>, DaError> {
+        if height > self.backend.tip_height().await? {
+            return Ok(None);
+        }
+        Ok(Some(self.backend.block_hash(height).await?.to_byte_array()))
     }
 
     /// Build a stateful, pull-based scanner that yields one complete block at a

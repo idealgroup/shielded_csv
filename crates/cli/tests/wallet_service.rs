@@ -3,13 +3,15 @@
 //! The scan loop is driven by hand so the test is deterministic.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use secp256k1::SecretKey;
 use tokio::sync::Mutex;
 
 use glass_core::archive::Archive;
-use glass_core::claim::sigil::PublisherKey;
+use glass_core::claim::sigil::{Nullifier, PublisherKey};
 use glass_core::ledger::StateRoot;
+use glass_core::parameters::WindowTooSmall;
 use glass_core::resource::value::Value;
 use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{Vrpc, VrpcConfig};
@@ -20,12 +22,17 @@ use glass_node::publications::{PublicationIndex, PublishedBlock};
 use glass_node::publisher::{Publisher, PublisherConfig};
 use glass_node::testing::spawn_router;
 use glass_wallet::request::{Chain, PaymentRequest};
-use glass_wallet::service::{AnchorAdvance, Binding, Error, Event, Handoff, Source};
+use glass_wallet::service::{
+    Binding, Delivered, Destination, Error, Event, Handoff, LedgerStateAdvance, Origin,
+    RatchetOutcome, Recipient, Source,
+};
 use glass_wallet::storage::{MemoryStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{Direction, Network, Status, WalletError, WalletService};
 
-const B: u32 = 8;
+/// The consensus window every node runs: a configured window must exceed the
+/// anchor window `A`.
+const B: u32 = glass_core::parameters::A + 1;
 
 struct Nodes {
     da: MemoryDa,
@@ -72,6 +79,11 @@ impl Nodes {
             courier: None,
             chain: Chain::Local,
             validator: Some(vpub),
+            publisher_key: Some(
+                PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap())
+                    .public()
+                    .0,
+            ),
             // The validator attests from the archive's ledger: the only key
             // holder, and the one node with every root.
             validator_url: Some(
@@ -127,21 +139,19 @@ impl Nodes {
                 .await
                 .commit_block(block.height, [0u8; 32], payloads.clone())
                 .unwrap();
-            let outcome = self
-                .archive
-                .lock()
-                .await
+            let mut archive = self.archive.lock().await;
+            archive
                 .commit_block(block.height, [0u8; 32], payloads.clone())
                 .unwrap();
-            if outcome.accepted > 0 {
-                let indexed = PublishedBlock::new(
-                    block.height,
-                    [0u8; 32],
-                    outcome.root,
-                    payloads
-                        .iter()
-                        .map(|p| (fake_txid(block.height), p.as_slice())),
-                );
+            let indexed = PublishedBlock::scanned(
+                block.height,
+                [0u8; 32],
+                payloads
+                    .iter()
+                    .map(|p| (fake_txid(block.height), p.as_slice())),
+                |record| archive.ledger().accepted_root(record),
+            );
+            for indexed in indexed {
                 self.index.record(indexed).unwrap();
             }
             self.scanned = block.height + 1;
@@ -177,40 +187,45 @@ async fn pays_and_receives_through_the_service() {
     let to = PaymentRequest::new(Chain::Local, bob.new_address().await.unwrap());
 
     // Send: offline, the coin pending its finalisation.
-    let sent = alice.send(&to, Value(3)).await.unwrap();
+    let sent = alice.create_outgoing_coin(&to, Value(3)).await.unwrap();
     assert_eq!(sent.balance, Value(7));
     assert_eq!(alice.history()[0].status, Status::Pending);
     assert_eq!(alice.history()[0].nullifier, Some(sent.nullifier));
 
     // Finalise: ranged over the key's lifetime (the genesis leaf alone),
     // anchored at the vRPC's root, published.
-    let finalised = alice.finalise().await.unwrap();
+    let finalised = alice.publish().await.unwrap();
     assert_eq!(finalised.nullifier, sent.nullifier);
     assert!(!finalised.already_published && !finalised.resubmitted && !finalised.resigned);
     let checks = finalised.checks.unwrap();
-    assert_eq!(checks.anchor, AnchorAdvance::Unchanged);
+    assert_eq!(checks.ledger_state, LedgerStateAdvance::Unchanged);
     assert_eq!(checks.via, Source::Vrpc);
     assert_eq!(alice.history()[0].status, Status::Published);
     assert!(alice.ratchet_pending());
     assert!(matches!(
-        alice.send(&to, Value(1)).await,
+        alice.create_outgoing_coin(&to, Value(1)).await,
         Err(Error::Wallet(WalletError::PublicationPending))
     ));
 
     // Not on the ledger until the publisher flushes and the nodes scan.
-    assert!(matches!(alice.ratchet().await, Err(Error::NotOnLedger)));
+    assert!(matches!(
+        alice.ratchet().await,
+        Ok(RatchetOutcome::NotLanded { blocks_until_stale }) if blocks_until_stale > 0
+    ));
     nodes.flush_and_scan().await;
-    let ratcheted = alice.ratchet().await.unwrap();
+    let RatchetOutcome::Landed(ratcheted) = alice.ratchet().await.unwrap() else {
+        panic!("the sigil landed");
+    };
     assert_eq!(ratcheted.nullifier, sent.nullifier);
     assert_eq!(ratcheted.publication.via, Source::Vrpc);
     assert_eq!(ratcheted.confirmed.len(), 1);
-    assert_eq!(ratcheted.confirmed[0].transfer.id, 0);
+    assert_eq!(ratcheted.confirmed[0].id, 0);
     assert_eq!(alice.history()[0].status, Status::Confirmed);
     assert!(matches!(alice.ratchet().await, Err(Error::NothingPending)));
     // The ratchet links the payment to the DA transaction carrying the
     // sigil (the first block on the memory DA is height 0).
     assert_eq!(alice.history()[0].txid, Some(fake_txid(0)));
-    assert_eq!(ratcheted.confirmed[0].transfer.txid, Some(fake_txid(0)));
+    assert_eq!(ratcheted.confirmed[0].txid, Some(fake_txid(0)));
     assert_eq!(
         alice.explorer_url(&alice.history()[0]).unwrap(),
         format!("https://explorer.test/tx/{}", fake_txid(0))
@@ -221,12 +236,13 @@ async fn pays_and_receives_through_the_service() {
     let proven = alice.coin_proof(sent.code).await.unwrap();
     let handoff: Handoff = proven.proof.to_string().parse().unwrap();
     assert!(matches!(handoff, Handoff::Proof(_)));
-    let received = bob.receive(handoff).await.unwrap();
+    let receipts = bob.receive(Origin::Handoff(handoff)).await.unwrap();
+    let received = &receipts.received[0];
     assert_eq!(received.amount, Value(3));
     assert_eq!(received.balance, Value(3));
     assert_eq!(
-        received.anchor,
-        AnchorAdvance::Advanced {
+        received.ledger_state,
+        LedgerStateAdvance::Advanced {
             to: ratcheted.anchored_at,
             via: Source::Vrpc
         }
@@ -237,34 +253,54 @@ async fn pays_and_receives_through_the_service() {
     // The same coin is refused a second time; a bare code never credits.
     let again: Handoff = proven.proof.to_string().parse().unwrap();
     assert!(matches!(
-        bob.receive(again).await,
+        bob.receive(Origin::Handoff(again)).await,
         Err(Error::Wallet(WalletError::Balance(_)))
     ));
     let code: Handoff = sent.code.to_string().parse().unwrap();
     assert!(matches!(code, Handoff::Code(_)));
-    assert!(matches!(bob.receive(code).await, Err(Error::NeedsProof)));
+    assert!(matches!(
+        bob.receive(Origin::Handoff(code)).await,
+        Err(Error::NeedsProof)
+    ));
     assert_eq!(bob.balance(), Value(3));
 
-    // A second payment, sent and finalised in one go, ranges over real
-    // history; `sync` ratchets on it once it lands.
-    let payment = alice.pay(&to, Value(2)).await.unwrap();
-    assert_eq!(payment.balance, Value(5));
-    assert!(payment.checks.unwrap().tiles >= 1);
-    nodes.flush_and_scan().await;
-    let report = alice.sync().await.unwrap();
-    assert_eq!(report.confirmed.len(), 1);
-    assert_eq!(report.confirmed[0].transfer.id, 1);
-    assert!(report.unconfirmed.is_empty());
-    // The sync's proof is the one `coin_proof_for` builds.
-    let proven = alice.coin_proof_for(1).await.unwrap();
-    assert_eq!(proven.proof, report.confirmed[0].proof);
-    let received = bob
-        .receive(Handoff::Proof(Box::new(proven.proof)))
+    // A second payment, through `pay` with no wait, ranges over real
+    // history; the ratchet takes it up once it lands, and `deliver` hands
+    // its proof back for download.
+    let paid = alice
+        .pay(
+            vec![recipient(&to, Some(2), Some(Destination::FileDownload))],
+            Duration::ZERO,
+            |_| async {},
+        )
         .await
         .unwrap();
-    assert_eq!(received.balance, Value(5));
-    assert!(matches!(received.anchor, AnchorAdvance::Advanced { .. }));
+    assert_eq!(paid.ids, vec![1]);
+    assert!(paid.ratcheted.is_none() && paid.deliveries.is_empty());
+    assert!(paid.published.checks.unwrap().tiles >= 1);
     assert_eq!(alice.balance(), Value(5));
+    nodes.flush_and_scan().await;
+    let RatchetOutcome::Landed(ratcheted) = alice.ratchet().await.unwrap() else {
+        panic!("the payment landed");
+    };
+    assert_eq!(ratcheted.confirmed.len(), 1);
+    assert_eq!(ratcheted.confirmed[0].id, 1);
+    let Delivered::Download(proof) = alice.deliver(1, Destination::FileDownload).await.unwrap()
+    else {
+        panic!("a download hands the proof back");
+    };
+    assert_eq!(alice.history()[1].status, Status::Delivered);
+    // The delivered proof is the one `coin_proof_for` builds.
+    assert_eq!(*proof, alice.coin_proof_for(1).await.unwrap().proof);
+    let receipts = bob
+        .receive(Origin::Handoff(Handoff::Proof(proof)))
+        .await
+        .unwrap();
+    assert_eq!(receipts.received[0].balance, Value(5));
+    assert!(matches!(
+        receipts.received[0].ledger_state,
+        LedgerStateAdvance::Advanced { .. }
+    ));
 
     // The first coin, finalised by the earlier ratchet, is proven from the
     // keyfile alone, timed at the account's current anchor.
@@ -274,70 +310,131 @@ async fn pays_and_receives_through_the_service() {
     assert!(older.proof.verify());
 }
 
+/// A recipient of `request`.
+fn recipient(
+    request: &PaymentRequest,
+    amount: Option<u64>,
+    destination: Option<Destination>,
+) -> Recipient {
+    Recipient {
+        to: request.clone(),
+        amount: amount.map(Value),
+        destination,
+    }
+}
+
 #[tokio::test]
-async fn pay_and_prove_runs_the_whole_sender_side() {
+async fn pay_runs_the_whole_sender_side_for_every_recipient() {
     let nodes = Arc::new(Mutex::new(Nodes::start().await));
     let (mut alice, _) = nodes.lock().await.wallet().await;
     let (mut bob, _) = nodes.lock().await.wallet().await;
     alice.mint(Value(10)).await.unwrap();
     let to = PaymentRequest::new(Chain::Local, bob.address());
+    let download = Some(Destination::FileDownload);
 
-    // The wait lands the block: the second ask finds the sigil.
+    // Checked whole before any coin is made.
+    let refused = [
+        (vec![recipient(&to, None, download.clone())], "no amount"),
+        (vec![recipient(&to, Some(3), None)], "no destination"),
+        (
+            vec![
+                recipient(&to, Some(6), download.clone()),
+                recipient(&to, Some(6), download.clone()),
+            ],
+            "more than the balance",
+        ),
+    ];
+    for (recipients, why) in refused {
+        assert!(
+            alice
+                .pay(recipients, Duration::ZERO, |_| async {})
+                .await
+                .is_err(),
+            "{why}"
+        );
+        assert!(alice.history().is_empty(), "{why}");
+        assert_eq!(alice.balance(), Value(10), "{why}");
+    }
+    let mut couriered = to.clone();
+    couriered.courier = Some("http://courier.test".into());
+    assert!(matches!(
+        alice
+            .pay(
+                vec![recipient(
+                    &couriered,
+                    Some(1),
+                    Some(Destination::Courier("http://elsewhere.test".into()))
+                )],
+                Duration::ZERO,
+                |_| async {},
+            )
+            .await,
+        Err(Error::CourierMismatch { .. })
+    ));
+
+    // Two recipients, one sigil; each sleep lands the next block.
     let flush = nodes.clone();
     let paid = alice
-        .pay_and_prove(&to, Value(3), 5, || {
-            let nodes = flush.clone();
-            async move { nodes.lock().await.flush_and_scan().await }
-        })
+        .pay(
+            vec![
+                recipient(&to, Some(3), download.clone()),
+                recipient(&to, Some(1), download.clone()),
+            ],
+            Duration::from_secs(60),
+            |_| {
+                let nodes = flush.clone();
+                async move { nodes.lock().await.flush_and_scan().await }
+            },
+        )
         .await
         .unwrap();
-    assert_eq!(paid.polls, 2);
-    assert_eq!(paid.id, 0);
-    assert_eq!(paid.payment.balance, Value(7));
-    assert_eq!(paid.ratcheted.confirmed.len(), 1);
-    assert_eq!(alice.history()[0].status, Status::Confirmed);
-    let handoff: Handoff = paid.proof.to_string().parse().unwrap();
-    assert_eq!(bob.receive(handoff).await.unwrap().balance, Value(3));
+    assert_eq!(paid.ids, vec![0, 1]);
+    assert_eq!(paid.ratcheted.as_ref().unwrap().confirmed.len(), 2);
+    assert_eq!(alice.balance(), Value(6));
+    for (id, delivered) in paid.deliveries {
+        let Ok(Delivered::Download(proof)) = delivered else {
+            panic!("payment {id} was handed back");
+        };
+        bob.receive(Origin::Handoff(Handoff::Proof(proof)))
+            .await
+            .unwrap();
+    }
+    assert_eq!(bob.balance(), Value(4));
+    assert_eq!(alice.history()[0].status, Status::Delivered);
 
-    // A sigil that never lands within the budget leaves the payment
-    // published and pending; the next payment ratchets on it first.
-    let err = alice
-        .pay_and_prove(&to, Value(2), 2, || async {})
+    // A sigil that has not landed by the timeout leaves the payment
+    // published; the next payment ratchets on it first.
+    let paid = alice
+        .pay(
+            vec![recipient(&to, Some(2), download.clone())],
+            Duration::from_secs(10),
+            |_| async {},
+        )
         .await
-        .unwrap_err();
-    assert!(matches!(err, Error::StillPending(2)));
+        .unwrap();
+    assert!(paid.ratcheted.is_none());
     assert!(alice.ratchet_pending());
-    assert_eq!(alice.history()[1].status, Status::Published);
+    assert_eq!(alice.history()[2].status, Status::Published);
     let flush = nodes.clone();
     let paid = alice
-        .pay_and_prove(&to, Value(1), 5, || {
-            let nodes = flush.clone();
-            async move { nodes.lock().await.flush_and_scan().await }
-        })
+        .pay(
+            vec![recipient(&to, Some(1), download)],
+            Duration::from_secs(60),
+            |_| {
+                let nodes = flush.clone();
+                async move { nodes.lock().await.flush_and_scan().await }
+            },
+        )
         .await
         .unwrap();
-    assert_eq!(paid.id, 2);
-    assert_eq!(alice.history()[1].status, Status::Confirmed);
-    assert_eq!(alice.balance(), Value(4));
-    let earlier = alice.coin_proof_for(1).await.unwrap();
-    assert_eq!(
-        bob.receive(Handoff::Proof(Box::new(earlier.proof)))
-            .await
-            .unwrap()
-            .balance,
-        Value(5)
-    );
-    assert_eq!(
-        bob.receive(Handoff::Proof(Box::new(paid.proof)))
-            .await
-            .unwrap()
-            .balance,
-        Value(6)
-    );
+    assert_eq!(paid.ids, vec![3]);
+    assert_eq!(alice.history()[2].status, Status::Confirmed);
+    assert_eq!(alice.history()[3].status, Status::Delivered);
+    assert_eq!(alice.balance(), Value(3));
 }
 
 #[tokio::test]
-async fn sync_confirms_pending_payments_and_emits_events() {
+async fn ratchet_confirms_pending_payments_and_emits_events() {
     let mut nodes = Nodes::start().await;
     let (mut alice, _) = nodes.wallet().await;
     let (mut bob, _) = nodes.wallet().await;
@@ -351,43 +448,53 @@ async fn sync_confirms_pending_payments_and_emits_events() {
 
     alice.mint(Value(10)).await.unwrap();
     let to = PaymentRequest::new(Chain::Local, bob.address());
-    let sent = alice.send(&to, Value(4)).await.unwrap();
+    let sent = alice.create_outgoing_coin(&to, Value(4)).await.unwrap();
     let record = &alice.history()[0];
     assert_eq!(record.direction, Direction::Sent);
     assert_eq!(record.status, Status::Pending);
     assert_eq!(record.timestamp, Some(42));
     assert_eq!(record.coin_code(), sent.code);
 
-    // Nothing finalised yet: the sync has nothing to ratchet on.
-    let report = alice.sync().await.unwrap();
-    assert_eq!(report.ratcheted, None);
-    assert_eq!(report.unconfirmed.len(), 1);
+    // Nothing published yet: nothing to ratchet on.
+    assert!(matches!(alice.ratchet().await, Err(Error::NothingPending)));
 
-    // Finalised but not landed: still pending, and the sync says so.
-    alice.finalise().await.unwrap();
-    let report = alice.sync().await.unwrap();
-    assert_eq!(report.ratcheted, None);
-    assert_eq!(report.confirmed, vec![]);
-    assert_eq!(report.unconfirmed[0].status, Status::Published);
+    // Published but not landed: still pending, and the ratchet says so.
+    alice.publish().await.unwrap();
+    assert!(matches!(
+        alice.ratchet().await,
+        Ok(RatchetOutcome::NotLanded { .. })
+    ));
+    assert_eq!(alice.history()[0].status, Status::Published);
+    assert!(matches!(
+        alice.update_ledger_state().await,
+        Err(Error::Wallet(WalletError::PublicationPending))
+    ));
 
     nodes.flush_and_scan().await;
-    let report = alice.sync().await.unwrap();
-    assert!(report.ratcheted.is_some());
-    assert_eq!(report.confirmed.len(), 1);
-    assert_eq!(report.confirmed[0].transfer.status, Status::Confirmed);
+    let RatchetOutcome::Landed(ratcheted) = alice.ratchet().await.unwrap() else {
+        panic!("the sigil landed");
+    };
+    assert_eq!(ratcheted.confirmed.len(), 1);
+    assert_eq!(ratcheted.confirmed[0].status, Status::Confirmed);
     assert_eq!(alice.history()[0].status, Status::Confirmed);
-    assert!(report.unconfirmed.is_empty());
     // The ratchet put the wallet on the root after the block, the tip.
-    assert_eq!(report.anchor, AnchorAdvance::Unchanged);
+    assert_eq!(
+        alice.update_ledger_state().await.unwrap(),
+        LedgerStateAdvance::Unchanged
+    );
 
-    // The sync hands over the proof, addressed by the record's counterparty.
-    let confirmed = &report.confirmed[0];
-    assert_eq!(confirmed.transfer.counterparty, to.address);
-    let received = bob
-        .receive(Handoff::Proof(Box::new(confirmed.proof.clone())))
+    // The proof is handed over by `deliver`, addressed by the record's
+    // counterparty.
+    assert_eq!(ratcheted.confirmed[0].counterparty, to.address);
+    let Delivered::Download(proof) = alice.deliver(0, Destination::FileDownload).await.unwrap()
+    else {
+        panic!("a download hands the proof back");
+    };
+    let receipts = bob
+        .receive(Origin::Handoff(Handoff::Proof(proof)))
         .await
         .unwrap();
-    assert_eq!(received.amount, Value(4));
+    assert_eq!(receipts.received[0].amount, Value(4));
     assert_eq!(bob.history()[0].direction, Direction::Received);
     assert_eq!(bob.history()[0].status, Status::Confirmed);
     assert!(matches!(
@@ -398,15 +505,21 @@ async fn sync_confirms_pending_payments_and_emits_events() {
     let events = events.lock().unwrap();
     assert!(matches!(events[0], Event::BalanceUpdate(Value(10))));
     assert!(matches!(events[1], Event::BalanceUpdate(Value(6))));
-    assert!(events.iter().any(
-        |e| matches!(e, Event::PaymentConfirmed(c) if c.transfer.id == 0 && c.proof == confirmed.proof)
-    ));
-    let bob_events = bob_events.lock().unwrap();
     assert!(
-        bob_events
+        events
             .iter()
-            .any(|e| matches!(e, Event::AnchorAdvanced(AnchorAdvance::Advanced { .. })))
+            .any(|e| matches!(e, Event::PaymentConfirmed(t) if t.id == 0))
     );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::PaymentDelivered(t) if t.id == 0))
+    );
+    let bob_events = bob_events.lock().unwrap();
+    assert!(bob_events.iter().any(|e| matches!(
+        e,
+        Event::LedgerStateUpdated(LedgerStateAdvance::Advanced { .. })
+    )));
     assert!(
         bob_events
             .iter()
@@ -424,7 +537,7 @@ async fn a_failed_submit_leaves_the_finalisation_pending() {
     let (mut alice, _) = nodes.wallet().await;
     alice.mint(Value(10)).await.unwrap();
     let to = PaymentRequest::new(Chain::Local, alice.address());
-    alice.send(&to, Value(1)).await.unwrap();
+    alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
     let before = alice.wallet().clone();
 
     // Reopen the same wallet against a publisher that is not there: the
@@ -445,31 +558,121 @@ async fn a_failed_submit_leaves_the_finalisation_pending() {
         before.to_keyfile(),
     )
     .await;
-    assert!(matches!(alice.finalise().await, Err(Error::Publisher(_))));
+    assert!(matches!(alice.publish().await, Err(Error::Publisher(_))));
     assert!(alice.ratchet_pending());
     assert_ne!(alice.wallet(), &before);
     assert!(matches!(
-        alice.send(&to, Value(1)).await,
+        alice.create_outgoing_coin(&to, Value(1)).await,
         Err(Error::Wallet(WalletError::PublicationPending))
     ));
 
     // With the publisher back, exactly that sigil goes out.
     let pending = alice.wallet().clone();
     let mut alice = reopen(nodes.network.clone(), pending.to_keyfile()).await;
-    let finalised = alice.finalise().await.unwrap();
+    let finalised = alice.publish().await.unwrap();
     assert!(finalised.resubmitted);
     assert!(!finalised.already_published);
+    // The publisher's receipt was checked against its pinned key and kept.
+    assert!(alice.wallet().pending_receipt().is_some());
     assert_eq!(finalised.checks, None);
     assert_eq!(finalised.nullifier, before.next_nullifier());
     assert_eq!(alice.history()[0].status, Status::Published);
 
-    // Submitting it once more is answered as already held.
+    // A receipt that does not verify under the pinned key is refused.
+    let wrong = Network {
+        publisher_key: Some(
+            PublisherKey::new(SecretKey::from_slice(&[8u8; 32]).unwrap())
+                .public()
+                .0,
+        ),
+        ..nodes.network.clone()
+    };
+    assert!(matches!(
+        reopen(wrong, pending.to_keyfile()).await.publish().await,
+        Err(Error::InvalidProof(_))
+    ));
+
+    // Submitting it once more is accepted again, unchanged.
     let again = reopen(nodes.network.clone(), pending.to_keyfile())
         .await
-        .finalise()
+        .publish()
         .await
         .unwrap();
-    assert!(again.resubmitted && again.already_published);
+    assert!(again.resubmitted && !again.already_published);
+}
+
+/// A sigil that never reached the publisher goes stale once its anchor
+/// falls out of the ledger's last `A` roots. `publish` is then told so,
+/// proves the sigil dead from a fresh exclusion range, and signs the same
+/// state once more under the same key; the ratchet relation accepts the
+/// replacement and the exclusion range it was signed on.
+#[tokio::test]
+async fn a_stale_pending_sigil_is_proven_dead_and_signed_again() {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, alice.address());
+    alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
+
+    let reopen = async |network: Network, keyfile: Vec<u8>| {
+        let storage = MemoryStorage::new();
+        storage.save(&keyfile).await.unwrap();
+        WalletService::open(network, ReqwestTransport::shared(), Box::new(storage))
+            .await
+            .unwrap()
+    };
+    // Signed and persisted, but the publisher is not there to take it.
+    let mut alice = reopen(
+        Network {
+            publisher: "http://127.0.0.1:1".into(),
+            ..nodes.network.clone()
+        },
+        alice.wallet().to_keyfile(),
+    )
+    .await;
+    assert!(matches!(alice.publish().await, Err(Error::Publisher(_))));
+    let stale = *alice.wallet().pending_sigil().unwrap();
+
+    // The ledger moves `A` blocks past the sigil's anchor.
+    for i in 0..=glass_core::parameters::A {
+        let root = nodes
+            .vrpc
+            .lock()
+            .await
+            .non_inclusion(Nullifier::RESERVED)
+            .root;
+        nodes
+            .publisher
+            .lock()
+            .await
+            .submit(glass_core::testing::sigil_anchored(
+                10_000 + u128::from(i),
+                root,
+            ))
+            .unwrap();
+        nodes.flush_and_scan().await;
+    }
+
+    let mut alice = reopen(nodes.network.clone(), alice.wallet().to_keyfile()).await;
+    assert!(matches!(
+        alice.ratchet().await,
+        Ok(RatchetOutcome::NotLanded {
+            blocks_until_stale: 0
+        })
+    ));
+    let finalised = alice.publish().await.unwrap();
+    assert!(finalised.resigned);
+    assert!(finalised.checks.is_some());
+    assert_eq!(finalised.nullifier, stale.nullifier());
+    let resigned = *alice.wallet().pending_sigil().unwrap();
+    assert_ne!(resigned.anchor, stale.anchor);
+
+    nodes.flush_and_scan().await;
+    let RatchetOutcome::Landed(ratcheted) = alice.ratchet().await.unwrap() else {
+        panic!("the replacement landed");
+    };
+    assert_eq!(ratcheted.nullifier, stale.nullifier());
+    assert_eq!(ratcheted.confirmed.len(), 1);
 }
 
 #[tokio::test]
@@ -485,7 +688,7 @@ async fn an_empty_store_has_no_wallet() {
 }
 
 #[tokio::test]
-async fn exchange_moves_proofs_through_the_courier() {
+async fn deliver_and_receive_move_proofs_through_the_courier() {
     let mut nodes = Nodes::start().await;
     let (url, courier, dir) = nodes.courier_url().await;
     let (alice, _) = nodes.wallet().await;
@@ -513,12 +716,27 @@ async fn exchange_moves_proofs_through_the_courier() {
     alice.mint(Value(10)).await.unwrap();
     let request = bob.new_request(None, None).await.unwrap();
     let to = request.address;
-    let payment = alice.pay(&request, Value(3)).await.unwrap();
+    // No destination given: the proof goes to the courier the request names.
+    let paid = alice
+        .pay(
+            vec![recipient(&request, Some(3), None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
     nodes.flush_and_scan().await;
-    alice.sync().await.unwrap();
-    let report = alice.exchange().await.unwrap();
-    assert_eq!(report.delivered, vec![0]);
-    assert!(report.failed.is_empty());
+    assert!(matches!(
+        alice.ratchet().await,
+        Ok(RatchetOutcome::Landed(_))
+    ));
+    let courier_url = alice.history()[0].courier.clone().unwrap();
+    assert!(matches!(
+        alice
+            .deliver(paid.ids[0], Destination::Courier(courier_url))
+            .await,
+        Ok(Delivered::Courier { .. })
+    ));
     assert_eq!(alice.history()[0].status, Status::Delivered);
     assert!(
         events
@@ -527,29 +745,42 @@ async fn exchange_moves_proofs_through_the_courier() {
             .iter()
             .any(|e| matches!(e, Event::PaymentDelivered(t) if t.id == 0))
     );
-    let mut unknown = alice.coin_proof(payment.code).await.unwrap().proof;
+    let code = alice.history()[0].coin_code();
+    let mut unknown = alice.coin_proof(code).await.unwrap().proof;
     unknown.account.anchor = StateRoot([0xab; 32]);
     let first = courier.list(&to, 0).unwrap()[0].posted_at;
     courier
         .post(&to, &glass_core::wire::encode(&unknown), first - 1)
         .unwrap();
     courier.post(&to, b"not a coin proof", first).unwrap();
-    let report = bob.exchange().await.unwrap();
-    assert_eq!(report.received.len(), 1);
-    assert_eq!(report.deferred, 1);
-    assert_eq!(report.rejected, 1);
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.received.len(), 1);
+    assert_eq!(receipts.deferred, 1);
+    assert_eq!(receipts.rejected, 1);
     assert_eq!(bob.balance(), Value(3));
-    let again = bob.exchange().await.unwrap();
+    let again = bob.receive(Origin::Courier).await.unwrap();
     assert!(again.received.is_empty());
     assert_eq!(again.rejected, 0);
-    assert!(alice.exchange().await.unwrap().delivered.is_empty());
 
     // A failure of the wallet's own services, here an unreachable vRPC, fails
-    // the exchange rather than deferring the entry.
-    alice.pay(&request, Value(2)).await.unwrap();
-    nodes.flush_and_scan().await;
-    alice.sync().await.unwrap();
-    assert_eq!(alice.exchange().await.unwrap().delivered, vec![1]);
+    // the pull rather than deferring the entry.
+    let flush = Arc::new(Mutex::new(nodes));
+    let lander = flush.clone();
+    let paid = alice
+        .pay(
+            vec![recipient(&request, Some(2), None)],
+            Duration::from_secs(60),
+            |_| {
+                let nodes = lander.clone();
+                async move { nodes.lock().await.flush_and_scan().await }
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        paid.deliveries[..],
+        [(1, Ok(Delivered::Courier { .. }))]
+    ));
     let storage = MemoryStorage::new();
     storage.save(&bob.wallet().to_keyfile()).await.unwrap();
     let mut offline = WalletService::open(
@@ -562,8 +793,40 @@ async fn exchange_moves_proofs_through_the_courier() {
     )
     .await
     .unwrap();
-    assert!(matches!(offline.exchange().await, Err(Error::Rpc(_))));
+    assert!(matches!(
+        offline.receive(Origin::Courier).await,
+        Err(Error::Rpc(_))
+    ));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A sigil may land up to `A - 1` blocks after its anchor, and the ratchet
+/// refuses a gap of `B` or more, so a window not above `A` would leave a
+/// late-landing sigil on the ledger that its wallet can never ratchet.
+#[tokio::test]
+async fn a_network_window_not_above_the_anchor_window_is_refused() {
+    let nodes = Nodes::start().await;
+    let window_blocks = glass_core::parameters::A;
+    let network = Network {
+        window_blocks,
+        ..nodes.network.clone()
+    };
+    assert!(matches!(
+        WalletService::create(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new())
+        )
+        .await,
+        Err(Error::Window(WindowTooSmall(w))) if w == window_blocks
+    ));
+    let (wallet, _) = nodes.wallet().await;
+    let storage = MemoryStorage::new();
+    storage.save(&wallet.wallet().to_keyfile()).await.unwrap();
+    assert!(matches!(
+        WalletService::open(network, ReqwestTransport::shared(), Box::new(storage)).await,
+        Err(Error::Window(_))
+    ));
 }
 
 /// Anyone can run a vRPC, so one may serve proofs under a history the
@@ -609,15 +872,18 @@ async fn a_vrpc_on_a_history_the_validator_never_had_is_refused() {
     )
     .await
     .unwrap();
-    assert!(matches!(wallet.sync().await, Err(Error::Unattested)));
+    assert!(matches!(
+        wallet.update_ledger_state().await,
+        Err(Error::Unattested)
+    ));
     assert_eq!(wallet.wallet().ledger_state(), StateRoot::genesis());
 }
 
 /// The validator may be a block behind the vRPC that serves a publication.
-/// `pay_and_prove` keeps asking through that, as it does while the sigil
-/// has not landed at all.
+/// `pay` keeps asking through that, as it does while the sigil has not
+/// landed at all.
 #[tokio::test]
-async fn pay_and_prove_waits_for_a_validator_that_is_behind() {
+async fn pay_waits_for_a_validator_that_is_behind() {
     let nodes = Arc::new(Mutex::new(Nodes::start().await));
     let (mut alice, _) = nodes.lock().await.wallet().await;
     let (bob, _) = nodes.lock().await.wallet().await;
@@ -628,11 +894,14 @@ async fn pay_and_prove_waits_for_a_validator_that_is_behind() {
     let held = Arc::new(Mutex::new(None::<(u32, Vec<Vec<u8>>)>));
     let (flush, stash) = (nodes.clone(), held.clone());
     let paid = alice
-        .pay_and_prove(
-            &PaymentRequest::new(Chain::Local, bob.address()),
-            Value(3),
-            5,
-            || {
+        .pay(
+            vec![recipient(
+                &PaymentRequest::new(Chain::Local, bob.address()),
+                Some(3),
+                Some(Destination::FileDownload),
+            )],
+            Duration::from_secs(60),
+            |_| {
                 let (nodes, held) = (flush.clone(), stash.clone());
                 async move {
                     let nodes = nodes.lock().await;
@@ -657,13 +926,16 @@ async fn pay_and_prove_waits_for_a_validator_that_is_behind() {
         )
         .await
         .unwrap();
-    assert_eq!(paid.polls, 3);
-    assert_eq!(alice.history()[0].status, Status::Confirmed);
+    assert!(paid.ratcheted.is_some());
+    assert_eq!(alice.history()[0].status, Status::Delivered);
 }
 
+/// A courier that does not take a proof marks the payment
+/// `DeliveryFailed`; nothing retries it on its own, and it holds up no other
+/// payment's delivery.
 #[tokio::test]
-async fn a_failing_courier_backs_off_and_does_not_hold_up_other_deliveries() {
-    let mut nodes = Nodes::start().await;
+async fn a_failed_delivery_is_marked_and_left_to_the_user() {
+    let nodes = Nodes::start().await;
     let (url, _courier, dir) = nodes.courier_url().await;
     let (mut alice, _) = nodes.wallet().await;
     let (bob, _) = nodes.wallet().await;
@@ -680,20 +952,135 @@ async fn a_failing_courier_backs_off_and_does_not_hold_up_other_deliveries() {
     let request = bob.new_request(None, None).await.unwrap();
     let mut unreachable = request.clone();
     unreachable.courier = Some("http://127.0.0.1:1".into());
-    alice.pay(&unreachable, Value(3)).await.unwrap();
-    nodes.flush_and_scan().await;
-    alice.sync().await.unwrap();
 
-    // Failed, retried on the next exchange, then left alone for one.
-    assert_eq!(alice.exchange().await.unwrap().failed, vec![0]);
-    assert_eq!(alice.exchange().await.unwrap().failed, vec![0]);
-    assert!(alice.exchange().await.unwrap().failed.is_empty());
+    let flush = Arc::new(Mutex::new(nodes));
+    let lander = flush.clone();
+    let paid = alice
+        .pay(
+            vec![
+                recipient(&unreachable, Some(3), None),
+                recipient(&request, Some(2), None),
+            ],
+            Duration::from_secs(60),
+            |_| {
+                let nodes = lander.clone();
+                async move { nodes.lock().await.flush_and_scan().await }
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        paid.deliveries[..],
+        [
+            (0, Err(Error::Courier(_))),
+            (1, Ok(Delivered::Courier { .. }))
+        ]
+    ));
+    assert_eq!(alice.history()[0].status, Status::DeliveryFailed);
+    assert_eq!(alice.history()[1].status, Status::Delivered);
+    assert!(alice.wallet().undelivered_payments().next().is_none());
 
-    alice.pay(&request, Value(2)).await.unwrap();
-    nodes.flush_and_scan().await;
-    alice.sync().await.unwrap();
-    let report = alice.exchange().await.unwrap();
-    assert_eq!(report.delivered, vec![1]);
-    assert_eq!(report.failed, vec![0]);
+    // The user hands it over another way.
+    assert!(matches!(
+        alice.deliver(0, Destination::FileDownload).await,
+        Ok(Delivered::Download(_))
+    ));
+    assert_eq!(alice.history()[0].status, Status::Delivered);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A publisher that answers every `POST /tx` with `status` and `body`,
+/// counting the submissions.
+async fn stub_publisher(
+    status: axum::http::StatusCode,
+    body: &'static str,
+) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = hits.clone();
+    let router = axum::Router::new().route(
+        "/tx",
+        axum::routing::post(move || {
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (status, body)
+            }
+        }),
+    );
+    (spawn_router(router).await, hits)
+}
+
+/// A `409 conflict` — the publisher holds another sigil under the key — is
+/// an error, not a completed submission; the sigil stays pending.
+#[tokio::test]
+async fn a_conflicting_sigil_at_the_publisher_is_an_error() {
+    let nodes = Nodes::start().await;
+    let (alice, _) = nodes.wallet().await;
+    let (url, _) = stub_publisher(
+        axum::http::StatusCode::CONFLICT,
+        "conflict: a different sigil under this nullifier is queued or in flight",
+    )
+    .await;
+    let storage = MemoryStorage::new();
+    storage.save(&alice.wallet().to_keyfile()).await.unwrap();
+    let mut alice = WalletService::open(
+        Network {
+            publisher: url,
+            ..nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, alice.address());
+    alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
+    assert!(matches!(
+        alice.publish().await,
+        Err(Error::PublisherConflict)
+    ));
+    assert!(alice.ratchet_pending());
+    assert!(alice.wallet().pending_receipt().is_none());
+}
+
+/// `pay` resends a sigil the publisher answers `429 backlogged` until its
+/// timeout, then reports the backlog with the sigil still pending.
+#[tokio::test]
+async fn pay_resends_a_backlogged_sigil_until_its_timeout() {
+    let nodes = Nodes::start().await;
+    let (alice, _) = nodes.wallet().await;
+    let (url, hits) = stub_publisher(
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        "backlogged: the queue is too long for this anchor to stay admissible; resend later",
+    )
+    .await;
+    let storage = MemoryStorage::new();
+    storage.save(&alice.wallet().to_keyfile()).await.unwrap();
+    let mut alice = WalletService::open(
+        Network {
+            publisher: url,
+            ..nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, alice.address());
+    let paid = alice
+        .pay(
+            vec![recipient(
+                &to,
+                Some(1),
+                Some(Destination::File(std::env::temp_dir().join("unused.proof"))),
+            )],
+            Duration::from_secs(20),
+            |_| async {},
+        )
+        .await;
+    assert!(matches!(paid, Err(Error::PublisherBacklogged)));
+    assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > 1, "resent");
+    assert!(alice.ratchet_pending());
 }

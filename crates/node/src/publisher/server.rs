@@ -9,7 +9,8 @@
 //! Routes:
 //! - `GET  /health` — liveness probe.
 //! - `GET  /status` — pending count and the uniqueness window.
-//! - `POST /tx`     — submit a bincode-encoded [`Transaction`].
+//! - `POST /tx`     — submit a bincode-encoded [`Transaction`]; answers its
+//!   64-byte receipt.
 
 use std::sync::Arc;
 
@@ -17,7 +18,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::State,
-    http::StatusCode,
+    http::{StatusCode, header},
     response::IntoResponse,
     routing::{get, post},
 };
@@ -114,7 +115,12 @@ where
 
     let mut publisher = state.publisher.lock().await;
     match publisher.submit(tx.sigil) {
-        Ok(()) => (StatusCode::OK, "accepted").into_response(),
+        Ok(receipt) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            receipt.0.serialize().to_vec(),
+        )
+            .into_response(),
         Err(e) => (submit_error_status(e), submit_error_message(e)).into_response(),
     }
 }
@@ -125,7 +131,8 @@ fn submit_error_status(e: SubmitError) -> StatusCode {
         SubmitError::InvalidSignature => StatusCode::BAD_REQUEST,
         SubmitError::UnknownAnchor => StatusCode::SERVICE_UNAVAILABLE,
         SubmitError::StaleAnchor => StatusCode::UNPROCESSABLE_ENTITY,
-        SubmitError::Spent | SubmitError::AlreadyQueued => StatusCode::CONFLICT,
+        SubmitError::Spent | SubmitError::Conflict => StatusCode::CONFLICT,
+        SubmitError::Backlogged => StatusCode::TOO_MANY_REQUESTS,
     }
 }
 
@@ -134,10 +141,16 @@ fn submit_error_message(e: SubmitError) -> &'static str {
     match e {
         SubmitError::InvalidSignature => "invalid sigil signature",
         SubmitError::UnknownAnchor => {
-            "sigil anchor is not a root this publisher has seen yet; resend once it has caught up"
+            "behind: sigil anchor is not a root this publisher has seen yet; resend once it has \
+             caught up"
         }
-        SubmitError::StaleAnchor => "sigil anchor is older than the ledger's last A roots",
-        SubmitError::Spent => "nullifier already spent within the uniqueness window",
-        SubmitError::AlreadyQueued => "nullifier already waiting in the publisher queue",
+        SubmitError::StaleAnchor => "stale: sigil anchor is older than the ledger's last A roots",
+        SubmitError::Spent => "in-ledger: nullifier already spent within the uniqueness window",
+        SubmitError::Conflict => {
+            "conflict: a different sigil under this nullifier is queued or in flight"
+        }
+        SubmitError::Backlogged => {
+            "backlogged: the queue is too long for this anchor to stay admissible; resend later"
+        }
     }
 }

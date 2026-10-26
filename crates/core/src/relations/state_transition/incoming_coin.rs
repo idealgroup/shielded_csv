@@ -9,7 +9,7 @@ use crate::{
         StateRoot,
         mmr::{MmrAccumulator, MmrConsistencyProof},
     },
-    relations::coin::CoinProof,
+    relations::{RelationError, coin::CoinProof, ensure},
     resource::id::Address,
 };
 
@@ -46,7 +46,7 @@ fn check_coin_anchor(
     ledger_state: StateRoot,
     coin_anchor: StateRoot,
     consistency: &MmrConsistencyProof,
-) -> StateRoot {
+) -> Result<StateRoot, RelationError> {
     let receiver_is_ahead = coin_anchor != ledger_state
         && MmrAccumulator::verify_consistency(
             &ledger_state.digest(),
@@ -54,7 +54,7 @@ fn check_coin_anchor(
             consistency,
         );
     if receiver_is_ahead {
-        return ledger_state;
+        return Ok(ledger_state);
     }
     super::update_ledger_state::check_ledger_state_advance(ledger_state, coin_anchor, consistency)
 }
@@ -104,31 +104,30 @@ pub fn update_incoming_coin_accumulator(
     blind: Digest,
     absence: CompiledNonInclusionProof,
     ledger_consistency: impl Into<MmrConsistencyProof>,
-) -> super::Account {
-    assert!(state.verify(), "account validity proof does not verify");
-    assert!(coin_proof.verify(), "coin proof does not verify");
+) -> Result<super::Account, RelationError> {
+    ensure(state.verify(), "account validity proof does not verify")?;
+    ensure(coin_proof.verify(), "coin proof does not verify")?;
     let coin = coin_proof.credited();
 
-    assert_eq!(
-        coin.recipient,
-        Address::derive(&state.state.identity, &blind),
-        "coin is not addressed to this account"
-    );
-    assert!(
+    ensure(
+        coin.recipient == Address::derive(&state.state.identity, &blind),
+        "coin is not addressed to this account",
+    )?;
+    ensure(
         SmtAccumulator::verify_compiled_non_inclusion(
             &state.state.received_root().digest(),
             &key_of(&coin.identifier),
             &absence,
         ),
-        "coin is not proven unreceived"
-    );
+        "coin is not proven unreceived",
+    )?;
 
     let mut expected = state.state;
     expected.ledger_state = check_coin_anchor(
         expected.ledger_state,
         coin.anchor,
         &ledger_consistency.into(),
-    );
+    )?;
     // The same proof that showed the identifier absent yields the root with
     // the coin's leaf inserted: the one way the received root moves.
     expected.received = crate::claim::coin::CoinAccumulatorRoot(
@@ -140,22 +139,22 @@ pub fn update_incoming_coin_accumulator(
         )
         .expect("verified above"),
     );
-    assert!(coin.amount.in_range(), "coin value out of range");
+    ensure(coin.amount.in_range(), "coin value out of range")?;
     expected.balance = expected
         .balance
         .checked_add(coin.amount)
-        .expect("balance out of range");
-    assert_eq!(
-        claimed, expected,
-        "claimed state does not match the incoming-coin update"
-    );
+        .ok_or(RelationError::Violated("balance out of range"))?;
+    ensure(
+        claimed == expected,
+        "claimed state does not match the incoming-coin update",
+    )?;
 
-    super::Account {
+    Ok(super::Account {
         state: claimed,
         proof: state
             .proof
             .advanced_by(super::RelationProof::IncomingCoin(IncomingCoinProof)),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -256,7 +255,8 @@ mod tests {
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
-        );
+        )
+        .unwrap();
 
         assert!(account.proof.verify());
         assert_eq!(account.state, claimed);
@@ -302,7 +302,8 @@ mod tests {
             blind,
             absence,
             consistency,
-        );
+        )
+        .unwrap();
 
         assert_eq!(account.state, claimed);
         assert_eq!(account.state.ledger_state, second);
@@ -334,7 +335,8 @@ mod tests {
             blind,
             absence,
             consistency,
-        );
+        )
+        .unwrap();
 
         assert_eq!(account.state, claimed);
         assert_eq!(account.state.ledger_state, second);
@@ -360,7 +362,8 @@ mod tests {
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
-        );
+        )
+        .unwrap();
     }
 
     /// A receiver that has never advanced holds the genesis root and moves
@@ -390,7 +393,8 @@ mod tests {
             blind,
             absence,
             consistency,
-        );
+        )
+        .unwrap();
 
         assert_eq!(account.state, claimed);
         assert_eq!(account.state.ledger_state, first);
@@ -419,7 +423,8 @@ mod tests {
             .unwrap();
 
         let absence = absence(&[], &proof);
-        update_incoming_coin_accumulator(state, claimed, proof, blind, absence, consistency);
+        update_incoming_coin_accumulator(state, claimed, proof, blind, absence, consistency)
+            .unwrap();
     }
 
     /// The identity proof chains nothing: a receiver behind the coin's anchor
@@ -446,7 +451,8 @@ mod tests {
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
-        );
+        )
+        .unwrap();
     }
 
     /// The coin credited is the one the proof names, time included: a claim
@@ -477,7 +483,8 @@ mod tests {
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
-        );
+        )
+        .unwrap();
     }
 
     #[test]
@@ -496,7 +503,8 @@ mod tests {
             [9u8; 32],
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
-        );
+        )
+        .unwrap();
     }
 
     #[test]
@@ -526,7 +534,8 @@ mod tests {
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
-        );
+        )
+        .unwrap();
     }
 
     #[test]
@@ -551,6 +560,7 @@ mod tests {
             blind,
             absence,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
-        );
+        )
+        .unwrap();
     }
 }

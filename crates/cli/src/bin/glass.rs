@@ -5,7 +5,7 @@
 //! glass wallet --config glass_coins.toml … # drive an account
 //! ```
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use glass_cli::wallet::WalletArgs;
 use glass_node::cli::NodeArgs;
@@ -30,11 +30,19 @@ enum Command {
 }
 
 fn main() -> anyhow::Result<()> {
-    match Cli::parse().command {
+    // The matches go along to the wallet: `pay` reads its `--to` groups
+    // from them, which the derived arguments flatten.
+    let matches = Cli::command().get_matches();
+    match Cli::from_arg_matches(&matches)?.command {
         Command::Node(args) => tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?
             .block_on(glass_node::cli::run(args)),
-        Command::Wallet(args) => glass_cli::wallet::run(args),
+        Command::Wallet(args) => glass_cli::wallet::run(
+            args,
+            matches
+                .subcommand_matches("wallet")
+                .expect("the wallet subcommand"),
+        ),
     }
 }

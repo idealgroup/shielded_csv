@@ -3,6 +3,17 @@
 Read for account keys, signing retries, recovery, or wallet service changes.
 See [payment objects](protocol.md) for coin commitments.
 
+`WalletService` (`crates/wallet/src/service.rs`) is the wallet SDK the CLI and
+the browser wallet both run on. Its functions follow the spec's payment flow:
+`create_outgoing_coin` (Send), `publish` (exclusion proof, then sign and
+submit the sigil), `ratchet` (Ratchet), `deliver` (the coin proof to a courier,
+a file or the platform's download), `receive` (Receive, from a handoff or this
+wallet's courier) and `update_ledger_state` (Update ledger state); `pay` runs
+the sender side for many recipients on one sigil, waiting up to a
+caller-given timeout with a caller-supplied `sleep`. Service endpoints are
+deployment configuration: each frontend builds the `Network` from its own
+flags or config, and the keyfile never stores them.
+
 ## Client root-update
 
 A client fetches proofs from a vRPC, or an archive behind it, neither of which
@@ -11,19 +22,30 @@ and the client asks the validator it pins to attest exactly that root
 (`ValidatorClient::attest`, `GET /root/{root}` on `validator_url`). The
 validator signs any root its ledger has had, so it need not be at the tip; one
 it has not had is refused, the wallet relies on nothing from that proof, and
-the operation is retried (`Error::Unattested`; `pay_and_prove` and `exchange`
-retry it themselves). An endpoint that is not a validator, or is one with
+the operation is retried (`Error::Unattested`; `pay` keeps asking until its
+timeout, and a courier pull defers the entry). An endpoint that is not a validator, or is one with
 another key, is told apart from one that is behind (`Error::NotAValidator`,
 `Error::WrongValidator`), since no retry fixes those. `Wallet` takes the result as an
 `AttestedRoot` and checks the proof's root equals it. To adopt a newer root the
 client advances its **ledger state** with an MMR consistency proof that the old root is
 a prefix of the new one. Its **account anchor** stays at the last finalisation
 (or the ID's bound root before its first ratchet). Each flow fetches its evidence:
-`finalise` needs a lifetime exclusion range; `ratchet` needs the pending sigil's
+`publish` needs a lifetime exclusion range; `ratchet` needs the pending sigil's
 publication; `receive` needs the sender's coin proof and a history connection to
 the receiver's ledger state. Services supply proofs within vRPC retention, with
 archive fallback beyond it. See `crates/wallet/src/wallet.rs` and
-`crates/wallet/src/service.rs` (`advance_anchor`, `fetch_consistency`, `Wallet::try_advance_anchor`).
+`crates/wallet/src/service.rs` (`update_ledger_state`, `fetch_consistency`, `Wallet::update_ledger_state`).
+
+Each wallet transition runs the spec relation that checks it
+(`crates/core/src/relations/state_transition`): genesis at creation, the
+outgoing-coin relation on a send, the incoming-coin relation on a receive,
+update ledger state, and ratchet. The wallet keeps the account validity proof
+the last relation returned and hands that proof out in coin proofs; with the
+recursive proofs stubbed it only carries the anchor, sent root and finalised
+index, and `Wallet::build` checks they are the state's own. `mint` runs no
+relation and leaves the proof as it is, since the balance is not one of its
+public inputs. The pending sigil is kept together with the exclusion range it
+was signed on, which the ratchet relation checks again (verifySigil).
 
 ## Account ID, addresses, and keys
 
@@ -87,28 +109,57 @@ consensus could not stop if they arrived more than `B` blocks apart, and
 which would leave the account unable to prove exclusion at its next spend —
 cannot arise from the wallet's own retries.
 
-`WalletService::finalise` persists the signed sigil *before* submitting it
+The ratchet relation refuses a publication more than `B − 1` blocks after the
+end of the stored exclusion range, which is the sigil's anchor, while consensus
+admits a sigil up to `A − 1` blocks after its anchor. Recovery therefore
+depends on **`B > A`**: with a smaller window a late-landing sigil would be
+accepted but could never be ratcheted, `abandon_dead_finalisation` would refuse
+it (`ExclusionRejected`), and send, mint and receive would stay blocked on
+`PublicationPending`. `WalletService::create` and `open` and the CLI refuse a
+window not above `A`; `B ≥ A` would suffice, and the extra block is margin.
+Wallet construction from a keyfile also refuses a pending sigil whose
+exclusion range has no tiles, since the ratchet reads the range's last tile.
+
+`WalletService::publish` persists the signed sigil *before* submitting it
 (`crates/wallet/src/service.rs`). A failed submit leaves the account pending on that
-sigil, and the next `finalise` resends it unchanged. The service treats an
-already-submitted response as a completed submission; the subsequent `ratchet`
-must still match the accepted publication to the exact pending sigil.
+sigil, and the next `publish` resends it unchanged; the publisher accepts the
+same sigil again. Accepting answers with a **receipt**: the publisher's
+signature over the sigil (`receipt_message`), promising it will be ingested.
+`publish` requires the pinned publisher key (`Network::publisher_key`,
+`[publisher] pubkey`, `--publisher-key`), verifies the receipt against it and
+the pending sigil, and keeps it with the pending sigil (`Pending::receipt`,
+keyfile format 8). The payment is then **preconfirmed**: certain to land, not
+yet in the ledger, and the account makes no other transition until it lands
+and is ratcheted on. Frontends label a published payment preconfirmed only while
+`WalletService::holds_receipt` is true. A `409 in-ledger` means the sigil already landed after an
+attempt whose answer was lost, and `publish` proceeds without a receipt; a
+`409 conflict` (a different sigil under the key, e.g. from an old keyfile) is
+an error. `429 backlogged` leaves the sigil pending, and `pay` resends it
+until its timeout. The subsequent `ratchet` must still match the accepted
+publication to the exact pending sigil.
 The publisher refuses a stale-anchored sigil at `submit`
 (`SubmitError::StaleAnchor`, the same rule ingest applies, via
-`Ledger::anchor_is_fresh`), and on that answer `finalise` proves the sigil
+`Ledger::anchor_is_fresh`), and on that answer `publish` proves the sigil
 dead, drops it, and signs afresh in the same command. A root the publisher's
 ledger has never had is a different answer (`SubmitError::UnknownAnchor`,
 HTTP 503): the publisher is most likely behind the vRPC that signed it, so the
-sigil stays pending and `finalise` says to resend later. No other path
+sigil stays pending and `publish` says to resend later. While it is
+pending, `WalletService::ratchet` reports how many blocks the sigil can still
+land in before its anchor goes stale. No other path
 re-signs a state, at any rotation index.
 
 The keyfile (format-versioned; `Wallet::from_keyfile` refuses another
 version) stores the committed `AccountState` whole, plus the wallet-only
 material around it (seed, the BIP39 entropy it derives from, rotation index,
-state blind, ID accumulator, issued-address counter, the pending sigil, the
+state blind, ID accumulator, issued-address counter, the pending sigil with
+the exclusion range it was signed on, the account validity proof, the
 transfer history, and the plaintext received and sent coins behind the
 state's accumulator roots). Keys, salt and address blinds re-derive from the
 seed, bound accumulator, and counters; pending state and coin witnesses do
-not, and must be preserved. A mnemonic
+not, and must be preserved. On disk, `FileStorage` writes a temporary file,
+syncs it, and renames it over the keyfile, so a crash cannot leave a truncated
+keyfile without its pending sigil; it holds an exclusive lock on
+`<keyfile>.lock` while open, so two processes cannot save over each other. A mnemonic
 alone is not full wallet recovery. `Wallet::build` reconstructs identity and
 keys, checks coin roots and the finalised watermark, and refuses a pending sigil
 whose pubkey, commitment, or anchor differs from the stored state. This field
@@ -151,16 +202,16 @@ recovery with the same ID accumulator restores every address.
 `Wallet::new_address` issues; `wallet address --new` on the CLI.
 A payee hands out an address inside a [payment request](protocol.md#payment-requests)
 naming its own courier; the payer's sent `Transfer` keeps that courier, and
-`WalletService::exchange` (or the CLI's `ratchet`) delivers the coin proof
-there once the payment is confirmed. That courier is the payee's choice and
-may never answer: a failed delivery waits twice as many exchanges before each
-further attempt (up to 64, kept in memory only), and one exchange stops
-delivering at its first failure, so failing couriers cost it at most one
-request timeout. The payee pulls its issued addresses'
-mailboxes from its own courier — `exchange` lists every issued address,
-since a request carries no expiry and a payment may arrive on an old one. A payment to a bare
-address, or a request without a courier, is delivered by hand (`coin-proof`;
-the web app downloads the proof as a file).
+`WalletService::deliver` posts the coin proof there once the payment is
+confirmed (`pay` does so for its recipients once the sigil lands). That
+courier is the payee's choice and may never answer: a failed delivery marks
+the payment `DeliveryFailed`, and nothing retries it on its own — the user
+delivers again or hands the proof over by hand. The payee pulls its issued
+addresses' mailboxes from its own courier — `receive(Origin::Courier)` lists
+every issued address, since a request carries no expiry and a payment may
+arrive on an old one. A payment to a bare address, or a request without a
+courier, goes to a file (`Destination::File`) or the platform's download
+(`Destination::FileDownload`, the web app).
 
 **The accumulator is a creation lower bound, not a freshness requirement**, so
 `generate` never needs connectivity. `Wallet::generate_at` binds the best root the

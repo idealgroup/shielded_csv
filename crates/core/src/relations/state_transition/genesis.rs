@@ -6,6 +6,7 @@
 use crate::{
     account::AccountState,
     hash::Digest,
+    relations::{RelationError, ensure},
     resource::{id::identity, value::Value},
 };
 
@@ -40,27 +41,25 @@ impl GenesisProof {
 ///
 /// Genesis is the root of the relation graph — no prior [`super::Account`] to
 /// verify — so it returns a fresh one wrapping `state` and its own proof.
-pub fn genesis(salt: Digest, state: AccountState) -> super::Account {
-    assert_eq!(
-        state.anchor, state.ledger_state,
-        "σ.anchor is not σ.ledgerState"
-    );
-    assert_eq!(
-        state.identity,
-        identity(&state.anchor.digest(), &state.pubkey, &salt),
-        "σ.identity does not bind σ.anchor and σ.pubkey"
-    );
-    assert_eq!(state.balance, Value::default(), "genesis balance != 0");
-    assert_eq!(
-        state.received,
-        crate::claim::coin::CoinAccumulatorRoot::empty(),
-        "genesis account has received coins"
-    );
-    assert_eq!(state.sent_count(), 0, "genesis account has sent coins");
-    assert_eq!(
-        state.finalised_index, 0,
-        "genesis account has finalised coins"
-    );
+pub fn genesis(salt: Digest, state: AccountState) -> Result<super::Account, RelationError> {
+    ensure(
+        state.anchor == state.ledger_state,
+        "σ.anchor is not σ.ledgerState",
+    )?;
+    ensure(
+        state.identity == identity(&state.anchor.digest(), &state.pubkey, &salt),
+        "σ.identity does not bind σ.anchor and σ.pubkey",
+    )?;
+    ensure(state.balance == Value::default(), "genesis balance != 0")?;
+    ensure(
+        state.received == crate::claim::coin::CoinAccumulatorRoot::empty(),
+        "genesis account has received coins",
+    )?;
+    ensure(state.sent_count() == 0, "genesis account has sent coins")?;
+    ensure(
+        state.finalised_index == 0,
+        "genesis account has finalised coins",
+    )?;
 
     let proof = super::AccountValidityProof {
         relation: super::RelationProof::Genesis(GenesisProof),
@@ -68,7 +67,7 @@ pub fn genesis(salt: Digest, state: AccountState) -> super::Account {
         sent_root: state.sent_root(),
         finalised_index: state.finalised_index,
     };
-    super::Account { state, proof }
+    Ok(super::Account { state, proof })
 }
 
 #[cfg(test)]
@@ -87,7 +86,7 @@ mod tests {
     fn accepts_a_correctly_derived_genesis_account_at_the_empty_root() {
         let (salt, state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
 
-        assert!(genesis(salt, state).proof.verify());
+        assert!(genesis(salt, state).unwrap().proof.verify());
     }
 
     /// The proof's public inputs are the state's anchor, sent root and
@@ -96,7 +95,7 @@ mod tests {
     #[test]
     fn the_proof_carries_the_states_anchor_sent_root_and_finalised_index() {
         let (salt, state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
-        let account = genesis(salt, state);
+        let account = genesis(salt, state).unwrap();
         assert_eq!(account.proof.anchor, account.state.anchor);
         assert_eq!(
             account.proof.sent_root,
@@ -124,7 +123,7 @@ mod tests {
         let root = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let (salt, state) = valid_genesis(IDSeed([3u8; 32]), root);
 
-        let account = genesis(salt, state);
+        let account = genesis(salt, state).unwrap();
 
         assert!(account.proof.verify());
         assert_eq!(account.state.anchor, root);
@@ -137,7 +136,7 @@ mod tests {
         let (salt, mut state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
         state.anchor = StateRoot([4u8; 32]);
 
-        genesis(salt, state);
+        genesis(salt, state).unwrap();
     }
 
     /// An identity bound to one root cannot stand up an account anchored at
@@ -152,7 +151,7 @@ mod tests {
         state.anchor = later;
         state.ledger_state = later;
 
-        genesis(salt, state);
+        genesis(salt, state).unwrap();
     }
 
     /// The identity fixes the account's first nullifier: a state carrying
@@ -163,7 +162,7 @@ mod tests {
         let (salt, mut state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
         state.pubkey = state.nullifier_pubkey;
 
-        genesis(salt, state);
+        genesis(salt, state).unwrap();
     }
 
     #[test]
@@ -171,6 +170,6 @@ mod tests {
     fn rejects_a_salt_that_does_not_open_the_identity() {
         let (_, state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
 
-        genesis([9u8; 32], state);
+        genesis([9u8; 32], state).unwrap();
     }
 }

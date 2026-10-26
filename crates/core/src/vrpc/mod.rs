@@ -164,7 +164,7 @@ impl<S: SigilStore> VrpcService<S> {
 
     /// A consistency proof between two roots this ledger has had — that `to`
     /// is an append-only extension of `from` — for a client that holds the
-    /// two roots (see [`crate::wallet::Wallet::try_advance_anchor`]). `None`
+    /// two roots (see [`crate::wallet::Wallet::update_ledger_state`]). `None`
     /// if either root is not in this ledger's history or `to` is earlier
     /// than `from`.
     pub fn root_consistency_between(
@@ -300,7 +300,7 @@ pub struct NonInclusionResponse {
 
 /// A consistency proof between two roots the client named — hash-only, and
 /// checked by the client against roots it already holds and has verified by
-/// other means ([`Wallet::try_advance_anchor`](crate::wallet::Wallet::try_advance_anchor)),
+/// other means ([`Wallet::update_ledger_state`](crate::wallet::Wallet::update_ledger_state)),
 /// so it carries no signature.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootConsistencyResponse {

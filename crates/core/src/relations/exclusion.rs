@@ -22,6 +22,7 @@
 //! no root outside this history can carry evidence about it. The response's
 //! own signature is ignored, and the sigil's `anchor` field plays no part.
 
+use super::{RelationError, ensure};
 use crate::{
     claim::sigil::Nullifier,
     ledger::{
@@ -59,26 +60,26 @@ pub fn check_exclusion(
     claimed_anchor: StateRoot,
     exclusion: &ExclusionEvidence,
     window_blocks: u32,
-) -> u64 {
+) -> Result<u64, RelationError> {
     let ExclusionEvidence { range, chain } = exclusion;
     let end = range.root;
-    assert!(
+    ensure(
         range.verify_against_root(
             &end,
             &Nullifier::from(nullifier),
             &finalised_anchor,
             window_blocks,
         ),
-        "exclusion proof does not verify under its own root"
-    );
-    assert!(
+        "exclusion proof does not verify under its own root",
+    )?;
+    ensure(
         MmrAccumulator::verify_consistency(&claimed_anchor.digest(), &end.digest(), chain),
-        "exclusion range's root does not chain to the claimed anchor"
-    );
-    range
+        "exclusion range's root does not chain to the claimed anchor",
+    )?;
+    Ok(range
         .range
         .tip_ordinal()
-        .expect("a verified range has tiles")
+        .expect("a verified range has tiles"))
 }
 
 #[cfg(test)]
@@ -122,7 +123,8 @@ mod tests {
             claimed_anchor,
             &exclusion,
             crate::parameters::B,
-        );
+        )
+        .unwrap();
         // The range ends at its root's newest leaf: block 2, ordinal 2.
         assert_eq!(covered_through, 2);
     }
@@ -160,7 +162,8 @@ mod tests {
             claimed_anchor,
             &exclusion,
             crate::parameters::B,
-        );
+        )
+        .unwrap();
         assert_eq!(covered_through, 5);
     }
 
@@ -188,7 +191,8 @@ mod tests {
             claimed_anchor,
             &exclusion,
             crate::parameters::B,
-        );
+        )
+        .unwrap();
         assert_eq!(covered_through, 1);
     }
 
@@ -218,7 +222,8 @@ mod tests {
             claimed_anchor,
             &exclusion,
             crate::parameters::B,
-        );
+        )
+        .unwrap();
     }
 
     #[test]
@@ -247,7 +252,8 @@ mod tests {
             later,
             &exclusion,
             crate::parameters::B,
-        );
+        )
+        .unwrap();
     }
 
     /// A range whose tiles do not verify under the root it names is refused
@@ -273,6 +279,7 @@ mod tests {
             StateRoot([9u8; 32]),
             &exclusion,
             crate::parameters::B,
-        );
+        )
+        .unwrap();
     }
 }

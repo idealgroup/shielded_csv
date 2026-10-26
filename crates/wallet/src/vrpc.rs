@@ -249,7 +249,7 @@ mod tests {
             .root_consistency_between(&StateRoot::genesis(), &root_at_1)
             .unwrap();
         wallet
-            .try_advance_anchor(root_at_1, &from_genesis.proof)
+            .update_ledger_state(root_at_1, &from_genesis.proof)
             .unwrap();
 
         let base = spawn_router(server::router(
@@ -267,7 +267,7 @@ mod tests {
             .unwrap()
             .unwrap();
         wallet
-            .try_advance_anchor(root_at_3, &consistency.proof)
+            .update_ledger_state(root_at_3, &consistency.proof)
             .unwrap();
         assert_eq!(wallet.ledger_state(), root_at_3);
 
@@ -276,7 +276,7 @@ mod tests {
         assert!(
             wallet
                 .clone()
-                .try_advance_anchor(forged, &consistency.proof)
+                .update_ledger_state(forged, &consistency.proof)
                 .is_err()
         );
     }

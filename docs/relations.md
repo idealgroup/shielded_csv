@@ -7,7 +7,10 @@ Read for relation or witness changes alongside the corresponding section of the
 
 The spec's relations as executable checkers. Each takes the witnesses a prover
 would present — the claimed output state included — and constrains them against
-each other, panicking on the first violated constraint. `state_transition` holds
+each other, returning the first violated constraint as a `RelationError`
+(`StaleExclusion` when the sigil landed `B` or more blocks after its exclusion
+range, which fresher evidence can fix; `Violated` naming any other), so a
+wallet can run them on its own transitions. `state_transition` holds
 the five account transitions (genesis, update ledgerState, ratchet, incoming
 coin, outgoing coin); `exclusion`, `publication` and `coin` hold the
 evidence checks they share.
@@ -50,9 +53,11 @@ a number.
 forward unchanged, so every later state is bound by that one check. An
 account's first publication is an ordinary `ratchet`.
 
-`wallet::tests::a_wallet_satisfies_the_whole_relation_chain` drives one real
-wallet through all five in order, each relation's output feeding the next, and
-ends by asserting the chain's account equals the wallet's own state.
+The wallet runs these checkers on its own transitions (`Wallet::advance` in
+`crates/wallet/src/wallet.rs`) and persists the `Account.proof` each returns;
+`wallet::tests::a_wallet_satisfies_the_whole_relation_chain` also drives one
+real wallet through all five in order, each relation's output feeding the
+next, and ends by asserting the chain's account equals the wallet's own state.
 
 ## Proof boundary
 

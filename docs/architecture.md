@@ -53,7 +53,21 @@ style. The ledger takes the most capable shape any enabled role needs:
 
 - **Publisher** (`crates/node/src/publisher`) — accepts client transactions, enforces uniqueness
   and anchor freshness (a sigil no block would take is refused at submit),
-  bundles sigils to DA, and commits scanned blocks into its ledger view. Rejects a
+  bundles sigils to DA, and commits scanned blocks into its ledger view. A sigil
+  it accepts is certain to be ingested, and its answer is a signed receipt
+  promising so: one sigil per key, one bundle in flight
+  at a time, a submission refused when too many bundles are ahead for its
+  anchor to stay admissible, and the queue and a log of published bundles
+  written before it answers or broadcasts (`queue.bin`, `bundles.jsonl`, next
+  to the shared ledger's checkpoint: the first `data_dir` of `[archive]`,
+  `[vrpc]`, `[publisher]`; back it up). Without any `data_dir` both live in
+  memory only, so a restart forgets accepted sigils and the guarantee holds
+  only while the process runs. The log is append-only and never compacted:
+  it grows with every bundle, and startup reads all of it and keeps every
+  bundle's bytes in memory. After a restart the ledger, not the
+  log, decides whether the newest bundle was ingested. A bundle the DA layer
+  loses — in flight, or disconnected by a reorganisation until a copy lands
+  again — is published again, byte for byte. Rejects a
   uniqueness proof whose SMT root isn't among the last B. It holds a `PublisherKey`
   — its **protocol identity**, which signs the bundles it publishes — but **no
   root-signing key**: the `ValidatorKey` that attests roots for clients lives on the
