@@ -36,6 +36,10 @@ pub struct Config {
     /// protocol parameter, identical for every service and every wallet.
     /// Unset means the protocol's [`B`](glass_core::parameters::UNIQUENESS_WINDOW).
     pub uniqueness_window: Option<u32>,
+    /// The consensus maximum anchor age `A`, in nullifier-bearing blocks — a
+    /// protocol parameter like `B`, at most `B`. Unset means the protocol's
+    /// [`A`](glass_core::parameters::MAX_ANCHOR_AGE).
+    pub max_anchor_age: Option<u32>,
     /// Funded secret key (hex) for the DA layer (publishing and scanner
     /// construction).
     pub secret: Option<String>,
@@ -273,6 +277,7 @@ mod tests {
         );
         // Consensus + services.
         assert_eq!(config.uniqueness_window, Some(200));
+        assert_eq!(config.max_anchor_age, Some(100));
         assert_eq!(config.vrpc.retention, Some(400));
         assert!(config.archive.data_dir.is_some());
         assert_eq!(config.courier.enable, Some(true));
@@ -342,6 +347,7 @@ mod tests {
         assert_eq!(shipped.validator.addr.as_deref(), Some("127.0.0.1:8120"));
         assert_eq!(shipped.publisher.addr.as_deref(), Some("127.0.0.1:8080"));
         assert_eq!(shipped.uniqueness_window, Some(200));
+        assert_eq!(shipped.max_anchor_age, Some(100));
         assert_eq!(shipped.publisher.bundle, None);
         assert_eq!(shipped.publisher.interval, Some(2));
         // A memory-DA ledger is not persisted: its chain is gone on restart.
@@ -372,6 +378,7 @@ mod tests {
         let full: Config = toml::from_str(&uncommented).expect("example options all parse");
         assert!(full.da.is_some());
         assert!(full.uniqueness_window.is_some());
+        assert!(full.max_anchor_age.is_some());
         assert!(full.secret.is_some());
         assert!(full.marker.is_some());
         assert!(full.validator.pubkey.is_some());

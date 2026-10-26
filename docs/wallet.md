@@ -109,14 +109,14 @@ consensus could not stop if they arrived more than `B` blocks apart, and
 which would leave the account unable to prove exclusion at its next spend —
 cannot arise from the wallet's own retries.
 
-The ratchet relation refuses a publication more than `B − 1` blocks after the
-end of the stored exclusion range, which is the sigil's anchor, while consensus
-admits a sigil up to `A − 1` blocks after its anchor. Recovery therefore
-depends on **`B > A`**: with a smaller window a late-landing sigil would be
-accepted but could never be ratcheted, `abandon_dead_finalisation` would refuse
-it (`ExclusionRejected`), and send, mint and receive would stay blocked on
-`PublicationPending`. `WalletService::create` and `open` and the CLI refuse a
-window not above `A`; `B ≥ A` would suffice, and the extra block is margin.
+The ratchet relation refuses a publication more than `B` blocks after the end
+of the stored exclusion range, which is the sigil's anchor, while consensus
+admits a sigil up to `A` blocks after its anchor. Recovery therefore depends on
+**`A ≤ B`**: otherwise a late-landing sigil would be accepted but could never be
+ratcheted, `abandon_dead_finalisation` would refuse it (`ExclusionRejected`),
+and send, mint and receive would stay blocked on `PublicationPending`.
+`WalletService::create` and `open` refuse a network whose `max_anchor_age`
+exceeds its `uniqueness_window` (`parameters::check_window_bounds`).
 Wallet construction from a keyfile also refuses a pending sigil whose
 exclusion range has no tiles, since the ratchet reads the range's last tile.
 

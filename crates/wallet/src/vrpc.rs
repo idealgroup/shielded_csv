@@ -156,6 +156,7 @@ mod tests {
     async fn spawn_vrpc() -> String {
         let mut vrpc = Vrpc::new(VrpcConfig {
             uniqueness_window: 4,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
             retention: 8,
         });
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
@@ -194,6 +195,7 @@ mod tests {
         // A vRPC at several nullifier-bearing blocks (B = 4, ample retention).
         let mut vrpc = Vrpc::new(VrpcConfig {
             uniqueness_window: 4,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
             retention: 64,
         });
         for i in 1..=6u128 {
@@ -235,6 +237,7 @@ mod tests {
         // root as of block 1.
         let mut vrpc = Vrpc::new(VrpcConfig {
             uniqueness_window: 2,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
             retention: 8,
         });
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);

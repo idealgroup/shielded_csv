@@ -227,6 +227,7 @@ mod tests {
         let key = validator_key(5);
         let mut vrpc = crate::vrpc::FullVrpc::new(crate::vrpc::VrpcConfig {
             uniqueness_window: 4,
+            max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
             retention: 8,
         });
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
@@ -271,6 +272,7 @@ mod tests {
         let key = validator_key(5);
         let mut vrpc = crate::vrpc::FullVrpc::new(crate::vrpc::VrpcConfig {
             uniqueness_window: 4,
+            max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
             retention: 8,
         });
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);

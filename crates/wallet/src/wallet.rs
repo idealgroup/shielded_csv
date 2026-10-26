@@ -847,13 +847,14 @@ impl Wallet {
     /// afresh. `exclusion` must prove, under the root `attested`, that the
     /// sigil's nullifier has not been published since the sigil's own
     /// anchor — the sigil did not land — and that at least the
-    /// protocol's `A` blocks have since, so no block will ever accept it:
-    /// the same rule ingest applies, read off the range's two ends.
+    /// network's `max_anchor_age` blocks have since, so no block will ever
+    /// accept it: the same rule ingest applies, read off the range's two ends.
     pub fn abandon_dead_finalisation(
         &mut self,
         attested: &AttestedRoot,
         exclusion: &RangeNonInclusionResponse,
         uniqueness_window: u32,
+        max_anchor_age: u32,
     ) -> Result<(), WalletError> {
         let Some(sigil) = self.pending_sigil().copied() else {
             return Err(WalletError::NothingToRatchet);
@@ -872,7 +873,7 @@ impl Wallet {
             .tip_ordinal()
             .expect("a verified range has tiles");
         let since_anchor = tip - exclusion.range.anchor_block.ordinal;
-        if since_anchor < u64::from(glass_core::parameters::MAX_ANCHOR_AGE) {
+        if since_anchor < u64::from(max_anchor_age) {
             return Err(WalletError::FinalisationLive);
         }
         self.pending = None;
@@ -1732,7 +1733,7 @@ mod tests {
         vrpc.ingest_block(2, [bundle(&[filler(2, anchor)])]);
         let range = vrpc.range_non_inclusion(nullifier, &root1).unwrap();
         assert_eq!(
-            w.abandon_dead_finalisation(&attest(range.root), &range, window),
+            w.abandon_dead_finalisation(&attest(range.root), &range, window, MAX_ANCHOR_AGE),
             Err(WalletError::FinalisationLive)
         );
         assert!(w.ratchet_pending());
@@ -1749,15 +1750,15 @@ mod tests {
             .range_non_inclusion(sigil(9).nullifier(), &root1)
             .unwrap();
         assert_eq!(
-            w.abandon_dead_finalisation(&attest(other.root), &other, window),
+            w.abandon_dead_finalisation(&attest(other.root), &other, window, MAX_ANCHOR_AGE),
             Err(WalletError::ExclusionRejected)
         );
         // Nor does the right range when the validator attested another root.
         assert_eq!(
-            w.abandon_dead_finalisation(&attest(root1), &range, window),
+            w.abandon_dead_finalisation(&attest(root1), &range, window, MAX_ANCHOR_AGE),
             Err(WalletError::ExclusionRejected)
         );
-        w.abandon_dead_finalisation(&attest(range.root), &range, window)
+        w.abandon_dead_finalisation(&attest(range.root), &range, window, MAX_ANCHOR_AGE)
             .unwrap();
         assert!(!w.ratchet_pending());
         // The coins are still pending, and the fresh sigil, anchored at the
@@ -1783,7 +1784,7 @@ mod tests {
         }
         let landed = vrpc.range_non_inclusion(nullifier, &tip).unwrap();
         assert_eq!(
-            w.abandon_dead_finalisation(&attest(landed.root), &landed, window),
+            w.abandon_dead_finalisation(&attest(landed.root), &landed, window, MAX_ANCHOR_AGE),
             Err(WalletError::ExclusionRejected)
         );
     }

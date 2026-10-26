@@ -84,35 +84,47 @@ they outweigh the retained blocks; then the retained blocks are written to
 the next `blocks.<n+1>.log`, synced, the sidecar switched to it, and only
 then the old file removed. Open removes whichever of the two a crash left
 behind. An unbounded-retention archive never drops a block, so it never
-rewrites the log. This layout is sidecar format 9; a directory written in an
+rewrites the log. This layout is sidecar format 10; a directory written in an
 earlier format is refused like any other and re-synced, not migrated.
 
 ### System parameters and the two windows
 
-`MAX_ANCHOR_AGE` (**A**) and `UNIQUENESS_WINDOW` (**B**) are protocol constants in
-`crates/core/src/parameters.rs`, identical for every service and every wallet. A
-node refuses to start with a configured `B` not above `A`: a bundle scanned a
-second time after a DA reorganisation must change nothing, and that holds only
-while `A ≤ B` (its sigils are then either still in the window or anchored too far
-back). A wallet also cannot ratchet a sigil that lands `B` or more blocks after
-its anchor, while consensus admits one up to `A − 1` blocks after it; `B ≥ A` is
-sufficient and the strict `B > A` leaves a block of margin. Shipped networks run
-`uniqueness_window = 200`.
+**A** and **B** are consensus parameters: every service and wallet of a network
+runs the same pair, and changing either changes which sigils the ledger accepts.
+Each network configures its own (`max_anchor_age` and `uniqueness_window` in
+configs, `--max-anchor-age` and `--uniqueness-window` on the node and wallet);
+`MAX_ANCHOR_AGE` and `UNIQUENESS_WINDOW` in `crates/core/src/parameters.rs` are
+only the defaults. Shipped networks run `uniqueness_window = 200` and
+`max_anchor_age = 100`. The ledger sidecar records both, and `Ledger::open`
+refuses a data directory written under other values (exit 65, as above).
 
-- **A = `MAX_ANCHOR_AGE`** — anchor freshness. `Ledger::ingest_block` rejects a
-  sigil whose `anchor` is not one of the last A roots of its own history.
-- **B = `UNIQUENESS_WINDOW`** (`uniqueness_window` in configs) — the uniqueness
-  window. A nullifier is admitted into nullifier-bearing block `n` only if it is
-  in none of blocks `(n − B, n]`, so one published in block `j` is spendable
+- **A** (`max_anchor_age`) — anchor freshness. `Ledger::ingest_block` rejects a
+  sigil whose `anchor` is not one of the last A roots of its own history, and
+  the publisher refuses one whose anchor would age out before its bundle lands.
+- **B** (`uniqueness_window`) — the uniqueness window. A nullifier is admitted
+  into nullifier-bearing block `n` only if it is in none of blocks `(n − B, n]`, so one published in block `j` is spendable
   again in block `j + B`: ingest checks a candidate block against the SMT minus
   the block that would leave the window with it (`Ledger::nullifier_is_spent`,
   which the publisher applies ahead of time), and expires that block before
-  applying the new one. A config `uniqueness_window` overrides `B` only to stand
-  up a separate network (tests, devnets), and never at or below `A`: nodes and
-  wallets refuse one at startup.
+  applying the new one.
 - **B' = `retention` ≥ B** — how many recent nullifier-bearing blocks a node
   keeps in full; the history MMR is always kept whole. What a server can *serve*
   follows from this. Retention does **not** change the root.
+
+Nodes, `WalletService` and the CLI refuse at startup a pair outside
+`1 ≤ A ≤ B` (`parameters::check_window_bounds`; `A = B` is allowed). Lifetime
+uniqueness never depends on `A`, but two other rules need `A ≤ B`, both tight at
+`A = B`:
+
+- **Reorg idempotence.** A bundle from block `n`, anchored at `a`, scanned again
+  at `n'` after a DA reorganisation (see below) is refused as spent while
+  `n' − n < B` and as stale once `n' − a > A`. With `n − a ≥ 1` the two cover
+  every `n'` exactly when `A ≤ B`.
+- **Ratchetability.** The wallet anchors its sigil at the root `t` its exclusion
+  evidence ends at. Ingest admits the sigil into block `n` while `n − t ≤ A`;
+  the ratchet relation composes evidence and publication only while
+  `n − t ≤ B`. With `A > B` a sigil could land that its wallet can never
+  ratchet.
 
 The relations bound the gap between an exclusion range's end and the block a
 sigil lands in by `B`: within `B` blocks the window still covers the gap, so
@@ -121,11 +133,8 @@ that is not stuck in the relation — a prover can fetch a range reaching furthe
 ending at any root within `B` of the landing block and chained to the anchor the
 claim names (`/non-inclusion-range/{nullifier}/{anchor}/{end}`). The wallet,
 though, ratchets with the range it stored when it signed, which ends at the
-sigil's anchor, and consensus admits a landing up to `A − 1` blocks after that
-anchor. So a configured `B` must exceed `A`
-(`parameters::check_uniqueness_window`, applied to node and wallet config): with a
-smaller `B`, a late-landing sigil would be on the ledger yet could never be
-ratcheted. `B ≥ A` would suffice; the extra block is margin. There is no
+sigil's anchor, and consensus admits a landing up to `A` blocks after that
+anchor — the ratchetability bound above. There is no
 rangeless case: an account bound to the genesis root ranges from the genesis
 leaf, like any other account from its anchor's newest leaf.
 

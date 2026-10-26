@@ -42,7 +42,7 @@ use clap::{ArgAction, ArgMatches, Args, Subcommand};
 use secp256k1::XOnlyPublicKey;
 
 use glass_core::ledger::StateRoot;
-use glass_core::parameters::UNIQUENESS_WINDOW;
+use glass_core::parameters::{MAX_ANCHOR_AGE, UNIQUENESS_WINDOW};
 use glass_core::resource::value::Value;
 use glass_node::config::Config;
 use glass_wallet::request::{Chain, PaymentRequest};
@@ -85,6 +85,10 @@ pub struct WalletArgs {
     /// file. Only set this to talk to a network running a different `B`.
     #[arg(long)]
     uniqueness_window: Option<u32>,
+    /// The maximum anchor age `A`, overriding `max_anchor_age` in the config
+    /// file. Only set this to talk to a network running a different `A`.
+    #[arg(long)]
+    max_anchor_age: Option<u32>,
     /// Archive REST endpoint. Optional fallback for proofs the vRPC has
     /// pruned: the archive serves the full history.
     #[arg(long)]
@@ -235,6 +239,7 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
         validator_url,
         publisher_key,
         uniqueness_window,
+        max_anchor_age,
         archive,
         courier,
         keyfile,
@@ -267,6 +272,9 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
         uniqueness_window: uniqueness_window
             .or(file.uniqueness_window)
             .unwrap_or(UNIQUENESS_WINDOW),
+        max_anchor_age: max_anchor_age
+            .or(file.max_anchor_age)
+            .unwrap_or(MAX_ANCHOR_AGE),
         explorer: explorer.or(file.wallet.explorer),
     };
     let keyfile = keyfile
@@ -278,6 +286,7 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
         println!("publisher status");
         println!("  pending:           {}", status.pending);
         println!("  uniqueness window: {}", status.uniqueness_window);
+        println!("  max anchor age:    {}", status.max_anchor_age);
         return Ok(());
     }
     let storage = Box::new(FileStorage::open(&keyfile)?);

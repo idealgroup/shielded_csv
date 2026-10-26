@@ -52,6 +52,7 @@ impl<D: NullifierDa, S: SigilStore> Clone for AppState<D, S> {
 struct StatusResponse {
     pending: usize,
     uniqueness_window: u32,
+    max_anchor_age: u32,
 }
 
 /// Build the publisher API router over a shared [`Publisher`].
@@ -97,6 +98,7 @@ where
     Json(StatusResponse {
         pending: publisher.pending(),
         uniqueness_window: publisher.config().uniqueness_window,
+        max_anchor_age: publisher.config().max_anchor_age,
     })
 }
 

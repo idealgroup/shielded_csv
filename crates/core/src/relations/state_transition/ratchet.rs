@@ -297,6 +297,7 @@ mod tests {
         let uniqueness_window = 2;
         let mut vrpc = crate::vrpc::FullVrpc::new(crate::vrpc::VrpcConfig {
             uniqueness_window,
+            max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
             retention: 3,
         });
         let mut archive = crate::archive::Archive::new(uniqueness_window);

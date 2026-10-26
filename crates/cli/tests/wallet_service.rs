@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 use glass_core::archive::Archive;
 use glass_core::claim::sigil::{Nullifier, PublisherKey};
 use glass_core::ledger::StateRoot;
-use glass_core::parameters::UniquenessWindowTooSmall;
+use glass_core::parameters::InvalidWindowBounds;
 use glass_core::resource::value::Value;
 use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{Vrpc, VrpcConfig};
@@ -30,9 +30,9 @@ use glass_wallet::storage::{MemoryStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{Direction, Network, Status, WalletError, WalletService};
 
-/// The consensus window every node runs: a configured window must exceed the
-/// maximum anchor age `A`.
-const B: u32 = glass_core::parameters::MAX_ANCHOR_AGE + 1;
+/// The consensus window every node runs: the smallest window a
+/// network may configure, the maximum anchor age `A`.
+const B: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
 
 struct Nodes {
     da: MemoryDa,
@@ -61,11 +61,13 @@ impl Nodes {
             PublisherConfig {
                 max_bundle_size: 4,
                 uniqueness_window: B,
+                max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
             },
             PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
         )));
         let vrpc = Arc::new(Mutex::new(Vrpc::new(VrpcConfig {
             uniqueness_window: B,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
             retention: B,
         })));
         let archive = Arc::new(Mutex::new(Archive::new(B)));
@@ -94,6 +96,7 @@ impl Nodes {
                 .await,
             ),
             uniqueness_window: B,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
             explorer: Some("https://explorer.test/".into()),
         };
         Self {
@@ -800,15 +803,14 @@ async fn deliver_and_receive_move_proofs_through_the_courier() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A sigil may land up to `A - 1` blocks after its anchor, and the ratchet
-/// refuses a gap of `B` or more, so a window not above `A` would leave a
-/// late-landing sigil on the ledger that its wallet can never ratchet.
+/// A maximum anchor age above the uniqueness window would let a sigil land
+/// that its wallet can never ratchet, and a bundle scanned again after a DA
+/// reorganisation be accepted twice.
 #[tokio::test]
-async fn a_uniqueness_window_not_above_the_max_anchor_age_is_refused() {
+async fn a_max_anchor_age_above_the_uniqueness_window_is_refused() {
     let nodes = Nodes::start().await;
-    let uniqueness_window = glass_core::parameters::MAX_ANCHOR_AGE;
     let network = Network {
-        uniqueness_window,
+        max_anchor_age: B + 1,
         ..nodes.network.clone()
     };
     assert!(matches!(
@@ -818,14 +820,15 @@ async fn a_uniqueness_window_not_above_the_max_anchor_age_is_refused() {
             Box::new(MemoryStorage::new())
         )
         .await,
-        Err(Error::UniquenessWindow(UniquenessWindowTooSmall(w))) if w == uniqueness_window
+        Err(Error::WindowBounds(InvalidWindowBounds { max_anchor_age, uniqueness_window }))
+            if (max_anchor_age, uniqueness_window) == (B + 1, B)
     ));
     let (wallet, _) = nodes.wallet().await;
     let storage = MemoryStorage::new();
     storage.save(&wallet.wallet().to_keyfile()).await.unwrap();
     assert!(matches!(
         WalletService::open(network, ReqwestTransport::shared(), Box::new(storage)).await,
-        Err(Error::UniquenessWindow(_))
+        Err(Error::WindowBounds(_))
     ));
 }
 
@@ -840,6 +843,7 @@ async fn a_vrpc_on_a_history_the_validator_never_had_is_refused() {
 
     let mut stranger = Vrpc::new(VrpcConfig {
         uniqueness_window: B,
+        max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
         retention: B,
     });
     let mut seed = [0u8; 32];

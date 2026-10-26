@@ -123,6 +123,7 @@ pub fn attested(key: &ValidatorKey, root: StateRoot) -> AttestedRoot {
 pub fn test_vrpc() -> FullVrpc {
     FullVrpc::new(VrpcConfig {
         uniqueness_window: 8,
+        max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
         retention: 16,
     })
 }
@@ -136,6 +137,7 @@ pub fn test_vrpc() -> FullVrpc {
 pub fn range_vrpc() -> FullVrpc {
     FullVrpc::new(VrpcConfig {
         uniqueness_window: crate::parameters::UNIQUENESS_WINDOW,
+        max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
         retention: crate::parameters::UNIQUENESS_WINDOW,
     })
 }

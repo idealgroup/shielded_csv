@@ -23,9 +23,9 @@ use glass_node::publisher::{Publisher, PublisherConfig, server as publisher_serv
 use glass_wallet::Wallet;
 use tokio::sync::Mutex;
 
-/// The consensus window the nodes run: a configured window must exceed the
-/// maximum anchor age `A`.
-const WINDOW: u32 = glass_core::parameters::MAX_ANCHOR_AGE + 1;
+/// The consensus window the nodes run: the smallest window a
+/// network may configure, the maximum anchor age `A`.
+const WINDOW: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
 
 /// A publisher, a vRPC and a validator over one in-memory DA, each served on
 /// an ephemeral port. The handles let the test flush and scan between CLI calls.
@@ -47,6 +47,7 @@ impl Nodes {
         let validator_hex = hex::encode(validator.public().serialize());
         let vrpc = Arc::new(Mutex::new(FullVrpc::new(VrpcConfig {
             uniqueness_window: WINDOW,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
             retention: 2 * WINDOW,
         })));
         let ledger = ValidatorLedger::Full(vrpc.lock().await.ledger().clone());
@@ -56,6 +57,7 @@ impl Nodes {
             PublisherConfig {
                 max_bundle_size: 4,
                 uniqueness_window: WINDOW,
+                max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
             },
             PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
         )));

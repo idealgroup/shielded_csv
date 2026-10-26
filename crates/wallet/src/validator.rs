@@ -186,6 +186,7 @@ mod tests {
 
         let vrpc = Vrpc::new(VrpcConfig {
             uniqueness_window: 4,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
             retention: 8,
         });
         let base = spawn_router(glass_node::vrpc::router(

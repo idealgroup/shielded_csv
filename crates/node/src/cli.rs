@@ -70,10 +70,15 @@ pub struct NodeArgs {
     #[arg(long)]
     da: Option<String>,
     /// Consensus uniqueness window `B`, in nullifier-bearing blocks
-    /// [default: `B` = 10000]; must be above the maximum anchor age `A` = 100. A
+    /// [default: `B` = 10000]; at least the maximum anchor age `A`. A
     /// protocol parameter — identical on every node.
     #[arg(long)]
     uniqueness_window: Option<u32>,
+    /// Consensus maximum anchor age `A`, in nullifier-bearing blocks
+    /// [default: `A` = 100]; at most `B`. A protocol parameter — identical on
+    /// every node.
+    #[arg(long)]
+    max_anchor_age: Option<u32>,
     /// Funded secret key (hex) — required for `--da mutinynet`.
     #[arg(long)]
     secret: Option<String>,
@@ -91,6 +96,8 @@ struct Settings {
     da: String,
     /// Consensus uniqueness window `B`, shared by every service.
     uniqueness_window: u32,
+    /// Consensus maximum anchor age `A`, shared by every service.
+    max_anchor_age: u32,
     /// The one publisher whose bundles the ledger accepts.
     publisher_key: PublicKey,
     secret: Option<String>,
@@ -231,16 +238,16 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         .uniqueness_window
         .or(file.uniqueness_window)
         .unwrap_or(glass_core::parameters::UNIQUENESS_WINDOW);
-    // A bundle scanned again after a DA reorganisation must change nothing:
-    // its sigils are either still in the window or anchored too far back,
-    // which holds only while the window is at least the maximum anchor age. A
-    // wallet also cannot ratchet a sigil that lands `B` or more blocks after
-    // its anchor, so the window has to leave a block of margin: above A.
-    glass_core::parameters::check_uniqueness_window(uniqueness_window)?;
+    let max_anchor_age = opts
+        .max_anchor_age
+        .or(file.max_anchor_age)
+        .unwrap_or(glass_core::parameters::MAX_ANCHOR_AGE);
+    glass_core::parameters::check_window_bounds(max_anchor_age, uniqueness_window)?;
 
     let settings = Settings {
         da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
         uniqueness_window,
+        max_anchor_age,
         publisher_key,
         secret: opts.secret.or(file.secret),
         marker: opts.marker.or(file.marker).unwrap_or_default(),
@@ -538,6 +545,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     // everything"), and the vRPC served from it can prove over any gap too.
     let vrpc_config = VrpcConfig {
         uniqueness_window: settings.uniqueness_window,
+        max_anchor_age: settings.max_anchor_age,
         retention: v_cfg.map_or(settings.uniqueness_window, |v| v.retention),
     };
     let ledger_config = match a_cfg {
@@ -555,11 +563,13 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     let publisher_config = |p: &PublisherSettings| PublisherConfig {
         max_bundle_size: p.bundle,
         uniqueness_window: settings.uniqueness_window,
+        max_anchor_age: settings.max_anchor_age,
     };
     println!(
-        "services [{label}] share one {} ledger (B={}, retention {})",
+        "services [{label}] share one {} ledger (B={}, A={}, retention {})",
         if a_cfg.is_some() { "full" } else { "pruned" },
         settings.uniqueness_window,
+        settings.max_anchor_age,
         if a_cfg.is_some() {
             "unbounded".to_string()
         } else {
@@ -649,6 +659,7 @@ fn open_publisher<D: NullifierDa, S: SigilStore>(
 fn archive_config(settings: &Settings, archive: &ArchiveSettings) -> LedgerConfig {
     LedgerConfig {
         persist_snapshots: archive.persist_snapshots,
+        max_anchor_age: settings.max_anchor_age,
         publisher: Some(settings.publisher_key),
         ..LedgerConfig::unbounded_retention(settings.uniqueness_window)
     }
@@ -1126,6 +1137,7 @@ mod tests {
         let settings = Settings {
             da: "memory".into(),
             uniqueness_window: 200,
+            max_anchor_age: 100,
             publisher_key: test_publisher().public(),
             secret: None,
             marker: String::new(),

@@ -16,7 +16,7 @@ root the service looks up in its own history.
 | Route | Returns |
 |---|---|
 | `GET /health` | `OK` |
-| `GET /status` | `{ pending, uniqueness_window }` |
+| `GET /status` | `{ pending, uniqueness_window, max_anchor_age }`: the queue length and the consensus parameters `B` and `A` |
 | `POST /tx` | Submit a wire-encoded `Transaction`; `200` once the sigil is accepted, which makes it certain to be ingested, with the 64-byte BIP340 receipt promising so (octet-stream; `receipt_message` in `claim::sigil`) — the same sigil again is accepted again, with the same receipt. Accepted means durable only when the node has a `data_dir` (`[archive]`, `[vrpc]` or `[publisher]`); without one the queue and publication log live in memory and a restart forgets them. Refusals start with a code word: `400` malformed/bad proof or signature; `409 in-ledger` nullifier spent for the next block; `409 conflict` a different sigil under the nullifier is queued or in flight; `422 stale` anchor older than the ledger's last `A` roots, so no block would accept it; `429 backlogged` too many bundles ahead for the anchor to stay admissible — resend later; `503 behind` anchor is a root this publisher has not seen yet (it may be behind the vRPC that signed it) — resend later. |
 
 ## vRPC
@@ -26,7 +26,7 @@ Non-inclusion and inclusion proofs within retention `B'`; same routes for pruned
 | Route | Returns |
 |---|---|
 | `GET /health` | `OK` |
-| `GET /status` | `{ uniqueness_window, tip_height }` |
+| `GET /status` | `{ uniqueness_window, max_anchor_age, tip_height }` |
 | `GET /non-inclusion/{nullifier}` | Unspent *now* (window SMT), under the vRPC's tip root — used by `receive` to obtain the root the validator is asked to attest and the sender's anchor is checked against; `publish` gets the same statement as the last tile of its lifetime range. Wallet `init` creates an account offline. |
 | `GET /non-inclusion-range/{nullifier}/{anchor}` | Tiled lifetime-uniqueness range from the account anchor root `{anchor}` to the tip — fetched by `publish` with the wallet's own anchor; the response opens the anchor's newest block under that root and ends at the newest leaf of the root it names. `404` if the anchor is not in the vRPC's history or an older hop is out of reach (use archive). |
 | `GET /non-inclusion-range/{nullifier}/{anchor}/{end}` | The same, ending at the root `{end}` and verifying under it — what a prover fetches after its sigil landed, to reach a root within `B` of the landing block; the response's root is `{end}`. |

@@ -83,6 +83,11 @@ pub struct LedgerConfig {
     /// its [`SigilStore`] parameter; the accumulators this value governs are
     /// maintained by every shape.
     pub uniqueness_window: u32,
+    /// The *consensus* maximum anchor age `A`: a sigil is accepted only if its
+    /// anchor is among the last `A` roots of this history. Like `B`, every
+    /// node runs the same `A`; the constructors default it to
+    /// [`MAX_ANCHOR_AGE`].
+    pub max_anchor_age: u32,
     /// How many nullifier-bearing block entries to *retain* (`>= B`).
     /// Retention does not affect consensus: entries past `B` are already
     /// expired from the SMT, but keeping them lets the node rebuild the
@@ -111,6 +116,7 @@ impl LedgerConfig {
         assert!(uniqueness_window >= 1, "consensus window B must be >= 1");
         Self {
             uniqueness_window,
+            max_anchor_age: MAX_ANCHOR_AGE,
             retention: uniqueness_window,
             persist_snapshots: false,
             publisher: None,
@@ -126,6 +132,7 @@ impl LedgerConfig {
         assert!(uniqueness_window >= 1, "consensus window B must be >= 1");
         Self {
             uniqueness_window,
+            max_anchor_age: MAX_ANCHOR_AGE,
             retention: retention.max(uniqueness_window),
             persist_snapshots: false,
             publisher: None,
@@ -311,7 +318,7 @@ const SIDECAR_FILE: &str = "state.bin";
 /// The sidecar's on-disk format version. [`Sidecar::load`] refuses any other
 /// value, so a data directory written by an incompatible version fails with a
 /// clear error instead of a decode artifact.
-const SIDECAR_FORMAT: u32 = 9;
+const SIDECAR_FORMAT: u32 = 10;
 
 /// One retained nullifier-bearing block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,6 +367,11 @@ struct Sidecar {
     /// diverges from consensus, so [`Ledger::open`] rejects a mismatch.
     /// `None` only in a freshly defaulted (never saved) sidecar.
     uniqueness_window: Option<u32>,
+    /// The maximum anchor age `A` this checkpoint was written under. It
+    /// decides which sigils were accepted, so [`Ledger::open`] rejects a
+    /// mismatch like a changed `B`. Meaningful only once `uniqueness_window`
+    /// is set.
+    max_anchor_age: Option<u32>,
     /// The pinned publisher this checkpoint was written under
     /// ([`LedgerConfig::publisher`]). It decides which bundles count, so a
     /// history built under one publisher reopened under another would keep
@@ -378,6 +390,7 @@ impl Default for Sidecar {
             sigils: None,
             history_counts: None,
             uniqueness_window: None,
+            max_anchor_age: None,
             publisher: None,
         }
     }
@@ -549,6 +562,20 @@ impl<I: SigilStore> Ledger<I> {
                      restart would silently diverge the rebuilt SMT root from consensus",
                     dir.display(),
                     config.uniqueness_window,
+                ),
+            ));
+        }
+        if let Some(saved) = sidecar.max_anchor_age
+            && saved != config.max_anchor_age
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "ledger at {} was checkpointed with max_anchor_age={saved} but is being \
+                     reopened with max_anchor_age={}; the history holds the sigils the old A \
+                     accepted — re-sync into a fresh directory",
+                    dir.display(),
+                    config.max_anchor_age,
                 ),
             ));
         }
@@ -731,6 +758,7 @@ impl<I: SigilStore> Ledger<I> {
             sigils: Some(self.sigils.checkpoint()),
             history_counts: Some(self.window.history_counts()),
             uniqueness_window: Some(self.config.uniqueness_window),
+            max_anchor_age: Some(self.config.max_anchor_age),
             publisher: self.config.publisher,
         }
     }
@@ -754,7 +782,7 @@ impl<I: SigilStore> Ledger<I> {
     }
 
     /// The roots recent enough to name as a sigil's `anchor` under the
-    /// protocol's `A`: the last `A` roots of this history, the current one
+    /// configured `A`: the last `A` roots of this history, the current one
     /// included — historical views of the same unpruned MMR node store
     /// `consistency_proof_between` relies on. `A` is small, so a handful of
     /// root computations is cheaper than consulting the root index.
@@ -764,7 +792,7 @@ impl<I: SigilStore> Ledger<I> {
         // Leaf count 0 is the MMR before its genesis leaf: never a root this
         // ledger had, so never fresh.
         let earliest_fresh_leaves = tip_leaves
-            .saturating_sub(u64::from(MAX_ANCHOR_AGE).saturating_sub(1))
+            .saturating_sub(u64::from(self.config.max_anchor_age).saturating_sub(1))
             .max(1);
         (earliest_fresh_leaves..=tip_leaves)
             .map(|leaves| {
@@ -1620,6 +1648,20 @@ mod tests {
     }
 
     #[test]
+    fn a_configured_max_anchor_age_bounds_anchor_freshness() {
+        let mut node: Ledger<Archival> = Ledger::new(LedgerConfig {
+            max_anchor_age: 3,
+            ..LedgerConfig::new(8)
+        });
+        for height in 1..3 {
+            node.ingest_block(height, [block(&[1_000_000 + height as u128])]);
+        }
+        assert!(node.anchor_is_fresh(&StateRoot::genesis().digest()));
+        node.ingest_block(3, [block(&[1_000_003])]);
+        assert!(!node.anchor_is_fresh(&StateRoot::genesis().digest()));
+    }
+
+    #[test]
     fn ledger_serves_both_proofs() {
         let mut node = archival_test_node(2);
         node.ingest_block(1, [block(&[1, 2])]);
@@ -2139,6 +2181,33 @@ mod tests {
         let other = SigilRecord::of(&sigil_anchored(1, after), test_publisher().public());
         assert_eq!(other.nullifier, record.nullifier);
         assert_eq!(node.accepted_root(&other), None);
+    }
+
+    /// The consensus parameters are part of the checkpoint: reopening a
+    /// directory under another `B` or `A` is refused.
+    #[test]
+    fn reopening_under_other_consensus_parameters_is_refused() {
+        let dir = std::env::temp_dir().join("scsv_consensus_parameters_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = LedgerConfig::new(4);
+        Ledger::<Archival>::open(config, dir.clone())
+            .unwrap()
+            .commit_block(1, [1u8; 32], [block(&[1])])
+            .unwrap();
+        for other in [
+            LedgerConfig::new(5),
+            LedgerConfig {
+                max_anchor_age: config.max_anchor_age - 1,
+                ..config
+            },
+        ] {
+            let Err(err) = Ledger::<Archival>::open(other, dir.clone()) else {
+                panic!("reopening under other consensus parameters must fail");
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+        assert!(Ledger::<Archival>::open(config, dir.clone()).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The pinned publisher is part of the checkpoint: reopening a directory

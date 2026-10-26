@@ -48,6 +48,8 @@ use glass_core::vrpc::VrpcService;
 struct StatusResponse {
     /// The consensus uniqueness window `B`, in nullifier-bearing blocks.
     uniqueness_window: u32,
+    /// The consensus maximum anchor age `A`, in nullifier-bearing blocks.
+    max_anchor_age: u32,
     /// Last ingested DA height, or `null` before the first block.
     tip_height: Option<u32>,
 }
@@ -104,6 +106,7 @@ where
     let vrpc = vrpc.lock().await;
     Json(StatusResponse {
         uniqueness_window: vrpc.uniqueness_window(),
+        max_anchor_age: vrpc.max_anchor_age(),
         tip_height: vrpc.tip_height(),
     })
 }

@@ -21,10 +21,10 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   time. The receiver verifies the opening, recipient, absence, and history tie.
   `CoinCode` alone cannot credit a receiver. The wallet records ratcheted keys
   and refuses a keyfile whose rotation index differs from that count.
-- Nodes, `WalletService` and the CLI refuse a uniqueness window `B` not above the
-  maximum anchor age `A`: a sigil may land up to `A − 1` blocks after its anchor,
-  and the wallet cannot ratchet one landing `B` or more blocks after its stored
-  range. See [wallet lifecycle](wallet.md).
+- Nodes, `WalletService` and the CLI refuse a maximum anchor age `A` above the
+  uniqueness window `B`: a sigil may land up to `A` blocks after its anchor, and
+  the wallet cannot ratchet one landing more than `B` blocks after its stored
+  range. See [consensus](consensus.md#system-parameters-and-the-two-windows).
 - Publisher bundles authenticate attribution, and ingest accepts only the
   configured publisher's bundles. The annex
   DA implementation can publish to Mutinynet. A local test pass does not prove

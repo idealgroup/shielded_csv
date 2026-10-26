@@ -42,7 +42,6 @@ use glass_core::hash::{Digest, hash_bytes};
 use glass_core::ledger::{
     BlockOutcome, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, SigilStore, share,
 };
-use glass_core::parameters::MAX_ANCHOR_AGE;
 use glass_core::resource::id::PublicKey;
 
 pub mod server;
@@ -66,6 +65,9 @@ pub struct PublisherConfig {
     pub max_bundle_size: usize,
     /// Uniqueness window `B` of the internal validator view.
     pub uniqueness_window: u32,
+    /// Maximum anchor age `A` of the internal validator view, which also
+    /// bounds the queue ahead of a sigil.
+    pub max_anchor_age: u32,
 }
 
 /// Why a submission was rejected.
@@ -174,14 +176,17 @@ impl<D: NullifierDa> Publisher<D, Pruned> {
     }
 
     fn validator_config(config: PublisherConfig) -> LedgerConfig {
-        LedgerConfig::new(config.uniqueness_window)
+        LedgerConfig {
+            max_anchor_age: config.max_anchor_age,
+            ..LedgerConfig::new(config.uniqueness_window)
+        }
     }
 }
 
 impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// A publisher over an externally owned (shared) ledger — how the node
     /// runs one ledger under several services. The caller is responsible for
-    /// the ledger's window matching `config.uniqueness_window`.
+    /// the ledger's window and anchor age matching `config`.
     pub fn with_ledger(
         da: D,
         config: PublisherConfig,
@@ -463,7 +468,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         let ahead = u64::from(self.in_flight().is_some())
             + (self.queue.len() / self.config.max_bundle_size) as u64;
         let age = validator.history_leaf_count() - anchor;
-        if ahead + age > u64::from(MAX_ANCHOR_AGE) - 1 {
+        if ahead + age > u64::from(self.config.max_anchor_age) - 1 {
             return Err(SubmitError::Backlogged);
         }
         drop(validator);
@@ -635,6 +640,7 @@ mod tests {
     use crate::da::memory::MemoryDa;
     use glass_core::claim::sigil::AccountStateCommitment;
     use glass_core::ledger::StateRoot;
+    use glass_core::parameters::MAX_ANCHOR_AGE;
     use glass_core::resource::id::IDSeed;
     use glass_core::testing::{bundle, sigil};
 
@@ -642,6 +648,7 @@ mod tests {
         PublisherConfig {
             max_bundle_size,
             uniqueness_window: 200,
+            max_anchor_age: MAX_ANCHOR_AGE,
         }
     }
 
@@ -1100,6 +1107,7 @@ mod tests {
                     PublisherConfig {
                         max_bundle_size: 3,
                         uniqueness_window: 8,
+                        max_anchor_age: MAX_ANCHOR_AGE,
                     },
                     glass_core::testing::test_publisher(),
                 );

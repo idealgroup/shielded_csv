@@ -198,6 +198,7 @@ write_config() {
   cat > "$1/glass_coins.toml" <<EOF
 da = "memory"
 uniqueness_window = 200
+max_anchor_age = 100
 marker = "5c05"
 
 [publisher]

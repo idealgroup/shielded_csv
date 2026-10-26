@@ -21,6 +21,8 @@ pub struct PublisherStatus {
     pub pending: usize,
     /// The publisher's uniqueness window `B`, in nullifier-bearing blocks.
     pub uniqueness_window: u32,
+    /// The publisher's maximum anchor age `A`, in nullifier-bearing blocks.
+    pub max_anchor_age: u32,
 }
 
 /// Errors talking to a publisher.
