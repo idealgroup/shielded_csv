@@ -32,7 +32,7 @@
 //! 4. appends accepted nullifiers to the accumulators, and
 //! 5. if the block contributed at least one nullifier, enters it into the
 //!    window and expires the oldest window block beyond
-//!    [`LedgerConfig::window_blocks`].
+//!    [`LedgerConfig::uniqueness_window`].
 //!
 //! The window counts nullifier-bearing blocks, not heights: blocks without
 //! accepted nullifiers never occupy (or expire) a window slot, so DA heights
@@ -65,7 +65,7 @@ use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof, MmrInclusionProof}
 use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::smt::{CompiledNonInclusionProof, SmtAccumulator, key_of};
 use crate::ledger::snapshots::{ProofContext, SnapshotCache, SnapshotStore, prove_range};
-use crate::parameters::A;
+use crate::parameters::MAX_ANCHOR_AGE;
 use crate::resource::id::PublicKey;
 
 pub use crate::ledger::state::{Archival, Pruned, SigilCheckpoint, SigilStore, WindowState};
@@ -82,17 +82,17 @@ pub struct LedgerConfig {
     /// Whether the ledger keeps sigil records is chosen at the type level by
     /// its [`SigilStore`] parameter; the accumulators this value governs are
     /// maintained by every shape.
-    pub window_blocks: u32,
+    pub uniqueness_window: u32,
     /// How many nullifier-bearing block entries to *retain* (`>= B`).
     /// Retention does not affect consensus: entries past `B` are already
     /// expired from the SMT, but keeping them lets the node rebuild the
     /// window SMT as of a recent historical block and serve non-inclusion
     /// proofs against historical roots (what a vRPC does over `B'`).
-    pub retention_blocks: u32,
+    pub retention: u32,
     /// Whether a disk-backed ledger persists grid window snapshots (see
     /// `SnapshotStore`) — an *archive* capability: the store grows without
     /// bound and lets grid tiles be served over any gap. `false` (the
-    /// default) keeps a vRPC's serving reach bounded by `retention_blocks`
+    /// default) keeps a vRPC's serving reach bounded by `retention`
     /// and its disk footprint bounded by the retained block log.
     pub persist_snapshots: bool,
     /// The one publisher whose bundles count, in the permissioned iteration;
@@ -105,28 +105,28 @@ impl LedgerConfig {
     /// A consensus-only config: retain exactly the window.
     ///
     /// # Panics
-    /// If `window_blocks == 0` (a degenerate window; the SMT/expiry and range
+    /// If `uniqueness_window == 0` (a degenerate window; the SMT/expiry and range
     /// arithmetic assume `B >= 1`).
-    pub const fn new(window_blocks: u32) -> Self {
-        assert!(window_blocks >= 1, "consensus window B must be >= 1");
+    pub const fn new(uniqueness_window: u32) -> Self {
+        assert!(uniqueness_window >= 1, "consensus window B must be >= 1");
         Self {
-            window_blocks,
-            retention_blocks: window_blocks,
+            uniqueness_window,
+            retention: uniqueness_window,
             persist_snapshots: false,
             publisher: None,
         }
     }
 
-    /// Retain `retention_blocks` (clamped to at least the window) of history
+    /// Retain `retention` (clamped to at least the window) of history
     /// beyond consensus, for serving historical non-inclusion proofs.
     ///
     /// # Panics
-    /// If `window_blocks == 0` (see [`LedgerConfig::new`]).
-    pub fn with_retention(window_blocks: u32, retention_blocks: u32) -> Self {
-        assert!(window_blocks >= 1, "consensus window B must be >= 1");
+    /// If `uniqueness_window == 0` (see [`LedgerConfig::new`]).
+    pub fn with_retention(uniqueness_window: u32, retention: u32) -> Self {
+        assert!(uniqueness_window >= 1, "consensus window B must be >= 1");
         Self {
-            window_blocks,
-            retention_blocks: retention_blocks.max(window_blocks),
+            uniqueness_window,
+            retention: retention.max(uniqueness_window),
             persist_snapshots: false,
             publisher: None,
         }
@@ -137,10 +137,10 @@ impl LedgerConfig {
     /// when disk-backed — persist grid window snapshots so historical/range
     /// tiles are served without O(B) rebuilds. The window deque grows without
     /// bound — demo-grade; a production archive would page it to disk.
-    pub fn unbounded_retention(window_blocks: u32) -> Self {
+    pub fn unbounded_retention(uniqueness_window: u32) -> Self {
         Self {
             persist_snapshots: true,
-            ..Self::with_retention(window_blocks, u32::MAX)
+            ..Self::with_retention(uniqueness_window, u32::MAX)
         }
     }
 }
@@ -359,12 +359,12 @@ struct Sidecar {
     /// reopening with a different one would silently rebuild an SMT root that
     /// diverges from consensus, so [`Ledger::open`] rejects a mismatch.
     /// `None` only in a freshly defaulted (never saved) sidecar.
-    window_blocks: Option<u32>,
+    uniqueness_window: Option<u32>,
     /// The pinned publisher this checkpoint was written under
     /// ([`LedgerConfig::publisher`]). It decides which bundles count, so a
     /// history built under one publisher reopened under another would keep
     /// blocks the configured one would never accept; [`Ledger::open`] rejects
-    /// a mismatch. Meaningful only once `window_blocks` is set.
+    /// a mismatch. Meaningful only once `uniqueness_window` is set.
     publisher: Option<PublicKey>,
 }
 
@@ -377,7 +377,7 @@ impl Default for Sidecar {
             trail: VecDeque::new(),
             sigils: None,
             history_counts: None,
-            window_blocks: None,
+            uniqueness_window: None,
             publisher: None,
         }
     }
@@ -457,8 +457,8 @@ pub struct Ledger<I: SigilStore> {
     sigils: I,
     /// Retained nullifier-bearing blocks, oldest first. An entry is expired
     /// *from the SMT* once it slides past the consensus window
-    /// (`config.window_blocks`) but stays retained here up to
-    /// `config.retention_blocks` entries, for rebuilding historical windows.
+    /// (`config.uniqueness_window`) but stays retained here up to
+    /// `config.retention` entries, for rebuilding historical windows.
     blocks: VecDeque<BlockEntry>,
     /// How many front entries of `blocks` are already expired from the SMT
     /// (they are retention-only history).
@@ -484,7 +484,7 @@ pub struct Ledger<I: SigilStore> {
 impl<I: SigilStore> Ledger<I> {
     pub fn new(config: LedgerConfig) -> Self {
         assert!(
-            config.retention_blocks >= config.window_blocks,
+            config.retention >= config.uniqueness_window,
             "retention must cover at least the consensus window"
         );
         let mut ledger = Self {
@@ -534,25 +534,25 @@ impl<I: SigilStore> Ledger<I> {
     /// node (the publisher today, a standalone full-node binary later).
     pub fn open(config: LedgerConfig, dir: PathBuf) -> io::Result<Self> {
         assert!(
-            config.retention_blocks >= config.window_blocks,
+            config.retention >= config.uniqueness_window,
             "retention must cover at least the consensus window"
         );
         let mut sidecar = Sidecar::load(&dir)?;
-        if let Some(saved) = sidecar.window_blocks
-            && saved != config.window_blocks
+        if let Some(saved) = sidecar.uniqueness_window
+            && saved != config.uniqueness_window
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "ledger at {} was checkpointed with window_blocks={saved} but is being \
-                     reopened with window_blocks={}; changing the consensus window B across a \
+                    "ledger at {} was checkpointed with uniqueness_window={saved} but is being \
+                     reopened with uniqueness_window={}; changing the consensus window B across a \
                      restart would silently diverge the rebuilt SMT root from consensus",
                     dir.display(),
-                    config.window_blocks,
+                    config.uniqueness_window,
                 ),
             ));
         }
-        if sidecar.window_blocks.is_some() && sidecar.publisher != config.publisher {
+        if sidecar.uniqueness_window.is_some() && sidecar.publisher != config.publisher {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -576,9 +576,11 @@ impl<I: SigilStore> Ledger<I> {
         window.truncate_history(history_leaves, history_nodes);
         sigils.restore(sidecar.sigils.take(), history_leaves)?;
         let (block_log, blocks) = BlockLog::open(&dir, sidecar.block_log, history_leaves)?;
-        // Only the last `window_blocks` retained entries are live in the SMT;
+        // Only the last `uniqueness_window` retained entries are live in the SMT;
         // older retained entries are history for rebuilding past windows.
-        let expired_prefix = blocks.len().saturating_sub(config.window_blocks as usize);
+        let expired_prefix = blocks
+            .len()
+            .saturating_sub(config.uniqueness_window as usize);
         let window_nullifiers: Vec<Nullifier> = blocks
             .iter()
             .skip(expired_prefix)
@@ -682,7 +684,7 @@ impl<I: SigilStore> Ledger<I> {
         let (leaves, _) = self.window.history_counts();
         // `leaves` history leaves means tip ordinal `leaves - 1`; on-grid ⇔
         // `(leaves - 1) ≡ B-1 (mod B)` ⇔ `leaves % B == 0`.
-        if leaves == 0 || leaves % self.config.window_blocks as u64 != 0 {
+        if leaves == 0 || leaves % self.config.uniqueness_window as u64 != 0 {
             return Ok(());
         }
         let entry = self
@@ -728,7 +730,7 @@ impl<I: SigilStore> Ledger<I> {
             trail: self.trail.clone(),
             sigils: Some(self.sigils.checkpoint()),
             history_counts: Some(self.window.history_counts()),
-            window_blocks: Some(self.config.window_blocks),
+            uniqueness_window: Some(self.config.uniqueness_window),
             publisher: self.config.publisher,
         }
     }
@@ -762,7 +764,7 @@ impl<I: SigilStore> Ledger<I> {
         // Leaf count 0 is the MMR before its genesis leaf: never a root this
         // ledger had, so never fresh.
         let earliest_fresh_leaves = tip_leaves
-            .saturating_sub(u64::from(A).saturating_sub(1))
+            .saturating_sub(u64::from(MAX_ANCHOR_AGE).saturating_sub(1))
             .max(1);
         (earliest_fresh_leaves..=tip_leaves)
             .map(|leaves| {
@@ -789,7 +791,7 @@ impl<I: SigilStore> Ledger<I> {
     /// the window is not yet full.
     fn leaving_window(&self) -> Vec<Nullifier> {
         let live = self.blocks.len() - self.expired_prefix;
-        if live >= self.config.window_blocks as usize {
+        if live >= self.config.uniqueness_window as usize {
             self.blocks[self.expired_prefix].nullifiers()
         } else {
             Vec::new()
@@ -850,7 +852,7 @@ impl<I: SigilStore> Ledger<I> {
     /// The scan loop presents every DA block, with or without publications,
     /// and heights may skip in direct callers. Only blocks that contribute at least one accepted
     /// nullifier occupy a slot in the uniqueness window; see
-    /// [`LedgerConfig::window_blocks`].
+    /// [`LedgerConfig::uniqueness_window`].
     ///
     /// `height` normally increases, but after a DA reorganisation the scanner
     /// rescans from the fork point: the ledger is never rolled back, and a
@@ -917,14 +919,14 @@ impl<I: SigilStore> Ledger<I> {
             });
             // Consensus expiry: entries sliding past B leave the SMT (but stay
             // retained in the deque, marked by `expired_prefix`).
-            while self.blocks.len() - self.expired_prefix > self.config.window_blocks as usize {
+            while self.blocks.len() - self.expired_prefix > self.config.uniqueness_window as usize {
                 let expired = self.blocks[self.expired_prefix].nullifiers();
                 self.window.expire(&expired);
                 self.expired_prefix += 1;
             }
             self.window.apply(&nullifiers);
-            // Retention: drop history-only entries beyond `retention_blocks`.
-            while self.blocks.len() > self.config.retention_blocks as usize {
+            // Retention: drop history-only entries beyond `retention`.
+            while self.blocks.len() > self.config.retention as usize {
                 self.blocks.pop_front().expect("blocks is non-empty");
                 self.expired_prefix -= 1;
             }
@@ -1014,7 +1016,7 @@ pub struct RangeNonInclusion {
 impl RangeNonInclusion {
     /// Verify the tiles prove `nullifier` absent across every ordinal from
     /// `anchor`'s newest leaf to `history_root`'s, for consensus window
-    /// `window_blocks` (`B`). In order: `anchor_block` is `anchor`'s newest
+    /// `uniqueness_window` (`B`). In order: `anchor_block` is `anchor`'s newest
     /// leaf; every tile verifies against
     /// `history_root` for `nullifier`; the first tile's window reaches back to
     /// the anchor block; consecutive tiles advance by at most `B` (overlap —
@@ -1022,7 +1024,7 @@ impl RangeNonInclusion {
     ///
     /// # Precondition (soundness)
     ///
-    /// `window_blocks` **must be the protocol's `B`**, held by the caller as a
+    /// `uniqueness_window` **must be the protocol's `B`**, held by the caller as a
     /// consensus rule rather than taken from wire data: an SMT root does not
     /// reveal how many blocks it aggregated, so a `B` larger than consensus
     /// accepts a gapped range. A smaller one only over-rejects.
@@ -1031,7 +1033,7 @@ impl RangeNonInclusion {
         history_root: &Digest,
         nullifier: &Nullifier,
         anchor: &StateRoot,
-        window_blocks: u32,
+        uniqueness_window: u32,
     ) -> bool {
         if !self.anchor_block.verify_tip(&anchor.digest()) {
             return false;
@@ -1040,7 +1042,7 @@ impl RangeNonInclusion {
         let Some((last, rest)) = self.tiles.split_last() else {
             return false;
         };
-        let b = window_blocks as u64;
+        let b = uniqueness_window as u64;
         let mut prev: Option<u64> = None;
         for tile in rest.iter().chain(std::iter::once(last)) {
             if !tile.verify(history_root, nullifier) {
@@ -1308,7 +1310,7 @@ impl<I: SigilStore> Ledger<I> {
             history: self.window.history(),
             live_smt: self.window.smt(),
             store: self.snapshot_store.as_ref(),
-            window_blocks: self.config.window_blocks,
+            uniqueness_window: self.config.uniqueness_window,
         }
     }
 }
@@ -1345,8 +1347,8 @@ mod tests {
         bundle(&indices.iter().map(|i| sigil(*i)).collect::<Vec<_>>())
     }
 
-    fn archival_test_node(window_blocks: u32) -> Ledger<Archival> {
-        Ledger::new(LedgerConfig::new(window_blocks))
+    fn archival_test_node(uniqueness_window: u32) -> Ledger<Archival> {
+        Ledger::new(LedgerConfig::new(uniqueness_window))
     }
 
     /// The tip history leaf carries the *live* window SMT root: the leaf is
@@ -1589,31 +1591,31 @@ mod tests {
 
     #[test]
     fn rejects_a_sigil_whose_anchor_is_a_or_more_blocks_stale() {
-        // `window_blocks` well above `A` so nothing expires from the SMT
+        // `uniqueness_window` well above `A` so nothing expires from the SMT
         // mid-test — this is about the anchor-freshness check, not the
         // uniqueness window.
-        let mut node = archival_test_node(A * 2);
-        for height in 1..=A {
+        let mut node = archival_test_node(MAX_ANCHOR_AGE * 2);
+        for height in 1..=MAX_ANCHOR_AGE {
             // Distinct nullifiers, offset clear of `sigil(1)` below.
             node.ingest_block(height, [block(&[1_000_000 + height as u128])]);
         }
-        assert_eq!(node.history_leaf_count(), u64::from(A) + 1);
+        assert_eq!(node.history_leaf_count(), u64::from(MAX_ANCHOR_AGE) + 1);
 
         // `sigil(1)` anchors at the genesis root — genuine `A` blocks ago,
         // exactly at the staleness boundary.
-        let outcome = node.ingest_block(A + 1, [block(&[1])]);
+        let outcome = node.ingest_block(MAX_ANCHOR_AGE + 1, [block(&[1])]);
         assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
     }
 
     #[test]
     fn accepts_a_sigil_whose_anchor_is_within_a_blocks() {
-        let mut node = archival_test_node(A * 2);
-        for height in 1..A {
+        let mut node = archival_test_node(MAX_ANCHOR_AGE * 2);
+        for height in 1..MAX_ANCHOR_AGE {
             node.ingest_block(height, [block(&[1_000_000 + height as u128])]);
         }
-        assert_eq!(node.history_leaf_count(), u64::from(A));
+        assert_eq!(node.history_leaf_count(), u64::from(MAX_ANCHOR_AGE));
 
-        let outcome = node.ingest_block(A, [block(&[1])]);
+        let outcome = node.ingest_block(MAX_ANCHOR_AGE, [block(&[1])]);
         assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
     }
 
@@ -1683,8 +1685,8 @@ mod tests {
 
     /// A ledger with unbounded retention (so every historical window is
     /// rebuildable), like an archive.
-    fn archival_node(window_blocks: u32) -> Ledger<Archival> {
-        Ledger::new(LedgerConfig::unbounded_retention(window_blocks))
+    fn archival_node(uniqueness_window: u32) -> Ledger<Archival> {
+        Ledger::new(LedgerConfig::unbounded_retention(uniqueness_window))
     }
 
     #[test]
@@ -2051,7 +2053,7 @@ mod tests {
         assert!(node.anchor_is_fresh(&genesis));
         assert!(!node.anchor_is_fresh(&ZERO_DIGEST));
         let mut roots = vec![genesis];
-        for i in 1..=u128::from(A) {
+        for i in 1..=u128::from(MAX_ANCHOR_AGE) {
             let anchor = *roots.last().unwrap();
             let sigil = fresh_sigil(i, anchor);
             let outcome = node.ingest_block(i as u32, [bundle(&[sigil])]);
@@ -2068,7 +2070,7 @@ mod tests {
         // Ingest agrees on both sides of the line.
         let stale = fresh_sigil(1_000, genesis);
         let fresh = fresh_sigil(1_001, roots[1]);
-        let outcome = node.ingest_block(A + 1, [bundle(&[stale, fresh])]);
+        let outcome = node.ingest_block(MAX_ANCHOR_AGE + 1, [bundle(&[stale, fresh])]);
         assert_eq!((outcome.accepted, outcome.rejected), (1, 1));
     }
 

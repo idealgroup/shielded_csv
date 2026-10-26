@@ -197,7 +197,7 @@ warm_ledger() {
 write_config() {
   cat > "$1/glass_coins.toml" <<EOF
 da = "memory"
-window = 200
+uniqueness_window = 200
 marker = "5c05"
 
 [publisher]

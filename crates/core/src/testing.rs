@@ -122,21 +122,21 @@ pub fn attested(key: &ValidatorKey, root: StateRoot) -> AttestedRoot {
 /// too, not just the window queries a pruned `Vrpc` would.
 pub fn test_vrpc() -> FullVrpc {
     FullVrpc::new(VrpcConfig {
-        window_blocks: 8,
-        retention_blocks: 16,
+        uniqueness_window: 8,
+        retention: 16,
     })
 }
 
 /// As [`test_vrpc`], but configured with the protocol's real consensus window
-/// [`crate::parameters::B`] rather than a small test-speed window — needed
+/// [`crate::parameters::UNIQUENESS_WINDOW`] rather than a small test-speed window — needed
 /// wherever [`crate::vrpc::RangeNonInclusionResponse::verify`]'s window-match
-/// check is exercised, since it rejects a response whose `window_blocks`
+/// check is exercised, since it rejects a response whose `uniqueness_window`
 /// disagrees with the caller's trusted `B` (see
 /// [`crate::relations::exclusion::check_exclusion`]).
 pub fn range_vrpc() -> FullVrpc {
     FullVrpc::new(VrpcConfig {
-        window_blocks: crate::parameters::B,
-        retention_blocks: crate::parameters::B,
+        uniqueness_window: crate::parameters::UNIQUENESS_WINDOW,
+        retention: crate::parameters::UNIQUENESS_WINDOW,
     })
 }
 

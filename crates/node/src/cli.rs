@@ -70,10 +70,10 @@ pub struct NodeArgs {
     #[arg(long)]
     da: Option<String>,
     /// Consensus uniqueness window `B`, in nullifier-bearing blocks
-    /// [default: `B` = 10000]; must be above the anchor window `A` = 100. A
+    /// [default: `B` = 10000]; must be above the maximum anchor age `A` = 100. A
     /// protocol parameter — identical on every node.
     #[arg(long)]
-    window: Option<u32>,
+    uniqueness_window: Option<u32>,
     /// Funded secret key (hex) — required for `--da mutinynet`.
     #[arg(long)]
     secret: Option<String>,
@@ -89,8 +89,8 @@ pub struct NodeArgs {
 /// Everything resolved from CLI + config + defaults.
 struct Settings {
     da: String,
-    /// Consensus window `B`, shared by every service.
-    window: u32,
+    /// Consensus uniqueness window `B`, shared by every service.
+    uniqueness_window: u32,
     /// The one publisher whose bundles the ledger accepts.
     publisher_key: PublicKey,
     secret: Option<String>,
@@ -113,7 +113,8 @@ struct PublisherSettings {
 
 struct VrpcSettings {
     addr: String,
-    /// Retention `B'`: how far back historical proofs are served.
+    /// Retention `B'`: how many recent nullifier-bearing blocks the vRPC keeps
+    /// in full, which bounds how far back it can serve proofs.
     retention: u32,
     data_dir: Option<std::path::PathBuf>,
 }
@@ -226,20 +227,20 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         None
     };
 
-    let window = opts
-        .window
-        .or(file.window)
-        .unwrap_or(glass_core::parameters::B);
+    let uniqueness_window = opts
+        .uniqueness_window
+        .or(file.uniqueness_window)
+        .unwrap_or(glass_core::parameters::UNIQUENESS_WINDOW);
     // A bundle scanned again after a DA reorganisation must change nothing:
     // its sigils are either still in the window or anchored too far back,
-    // which holds only while the window is at least the anchor window. A
+    // which holds only while the window is at least the maximum anchor age. A
     // wallet also cannot ratchet a sigil that lands `B` or more blocks after
     // its anchor, so the window has to leave a block of margin: above A.
-    glass_core::parameters::check_window(window)?;
+    glass_core::parameters::check_uniqueness_window(uniqueness_window)?;
 
     let settings = Settings {
         da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
-        window,
+        uniqueness_window,
         publisher_key,
         secret: opts.secret.or(file.secret),
         marker: opts.marker.or(file.marker).unwrap_or_default(),
@@ -259,7 +260,10 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             }),
         vrpc: file.vrpc.enable.unwrap_or(false).then(|| VrpcSettings {
             addr: file.vrpc.addr.unwrap_or_else(|| "127.0.0.1:8090".into()),
-            retention: file.vrpc.retention.unwrap_or(window.saturating_mul(2)),
+            retention: file
+                .vrpc
+                .retention
+                .unwrap_or(uniqueness_window.saturating_mul(2)),
             data_dir: file.vrpc.data_dir,
         }),
         archive: file
@@ -533,8 +537,8 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     // then the shared ledger retains everything (the archive "stores
     // everything"), and the vRPC served from it can prove over any gap too.
     let vrpc_config = VrpcConfig {
-        window_blocks: settings.window,
-        retention_blocks: v_cfg.map_or(settings.window, |v| v.retention),
+        uniqueness_window: settings.uniqueness_window,
+        retention: v_cfg.map_or(settings.uniqueness_window, |v| v.retention),
     };
     let ledger_config = match a_cfg {
         Some(a) => archive_config(settings, a),
@@ -550,16 +554,16 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     let index = open_index(data_dir.as_deref())?;
     let publisher_config = |p: &PublisherSettings| PublisherConfig {
         max_bundle_size: p.bundle,
-        window_blocks: settings.window,
+        uniqueness_window: settings.uniqueness_window,
     };
     println!(
         "services [{label}] share one {} ledger (B={}, retention {})",
         if a_cfg.is_some() { "full" } else { "pruned" },
-        settings.window,
+        settings.uniqueness_window,
         if a_cfg.is_some() {
             "unbounded".to_string()
         } else {
-            format!("B'={}", vrpc_config.retention_blocks)
+            format!("B'={}", vrpc_config.retention)
         },
     );
 
@@ -646,7 +650,7 @@ fn archive_config(settings: &Settings, archive: &ArchiveSettings) -> LedgerConfi
     LedgerConfig {
         persist_snapshots: archive.persist_snapshots,
         publisher: Some(settings.publisher_key),
-        ..LedgerConfig::unbounded_retention(settings.window)
+        ..LedgerConfig::unbounded_retention(settings.uniqueness_window)
     }
 }
 
@@ -1121,7 +1125,7 @@ mod tests {
     async fn scanning_node(da: &MemoryDa) -> Services<MemoryDa> {
         let settings = Settings {
             da: "memory".into(),
-            window: 200,
+            uniqueness_window: 200,
             publisher_key: test_publisher().public(),
             secret: None,
             marker: String::new(),

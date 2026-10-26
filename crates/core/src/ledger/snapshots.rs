@@ -41,7 +41,7 @@ pub(super) const SNAPSHOTS_DIR: &str = "snapshots";
 /// history plus tree overhead. That growth is why it is an *archive*
 /// capability, enabled by [`LedgerConfig::persist_snapshots`](super::LedgerConfig::persist_snapshots)
 /// ([`LedgerConfig::unbounded_retention`](super::LedgerConfig::unbounded_retention) sets it): a vRPC persists nothing
-/// here and keeps its serving reach bounded by `retention_blocks`.
+/// here and keeps its serving reach bounded by `retention`.
 pub(super) struct SnapshotStore {
     dir: PathBuf,
 }
@@ -168,13 +168,13 @@ impl SnapshotCache {
 fn rebuild_snapshot(
     blocks: &VecDeque<BlockEntry>,
     deque_start: u64,
-    window_blocks: u32,
+    uniqueness_window: u32,
     idx: usize,
 ) -> Option<SmtAccumulator> {
     let ordinal = deque_start + idx as u64;
     // The window at that time covered ordinals (ordinal-B, ordinal]; all of
     // them must still be retained to rebuild the snapshot.
-    let start_ordinal = ordinal.saturating_sub(window_blocks as u64 - 1);
+    let start_ordinal = ordinal.saturating_sub(uniqueness_window as u64 - 1);
     if start_ordinal < deque_start {
         return None;
     }
@@ -195,7 +195,7 @@ pub(super) struct ProofContext<'a> {
     pub(super) history: &'a MmrAccumulator,
     pub(super) live_smt: &'a SmtAccumulator,
     pub(super) store: Option<&'a SnapshotStore>,
-    pub(super) window_blocks: u32,
+    pub(super) uniqueness_window: u32,
 }
 
 /// The tile at `ordinal`, with its history path generated against the MMR
@@ -254,11 +254,11 @@ pub(super) fn tile_at_ordinal(
         // Rebuild tier: replay the retained deque, retention permitting.
         let idx = usize::try_from(ordinal.checked_sub(deque_start)?).ok()?;
         let entry = ctx.blocks.get(idx)?;
-        let snapshot = rebuild_snapshot(ctx.blocks, deque_start, ctx.window_blocks, idx)?;
+        let snapshot = rebuild_snapshot(ctx.blocks, deque_start, ctx.uniqueness_window, idx)?;
         // Backfill the write-once store (grid ordinals only) so this rebuild
         // never happens again; best-effort — a failed write only means the
         // next miss rebuilds too.
-        if (ordinal + 1).is_multiple_of(ctx.window_blocks as u64)
+        if (ordinal + 1).is_multiple_of(ctx.uniqueness_window as u64)
             && let Some(store) = ctx.store
         {
             let _ = store.save(ordinal, entry.height, &entry.sigil_root, &snapshot);
@@ -317,7 +317,7 @@ pub(super) fn prove_range(
     if anchor > tip || as_of_leaves > ctx.history.leaf_count() {
         return None;
     }
-    let b = ctx.window_blocks as u64;
+    let b = ctx.uniqueness_window as u64;
 
     let mut tiles = Vec::new();
     // The tip tile covers [tip-B+1, tip]; when the anchor lies inside, it

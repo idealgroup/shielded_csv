@@ -42,7 +42,7 @@ use clap::{ArgAction, ArgMatches, Args, Subcommand};
 use secp256k1::XOnlyPublicKey;
 
 use glass_core::ledger::StateRoot;
-use glass_core::parameters::B;
+use glass_core::parameters::UNIQUENESS_WINDOW;
 use glass_core::resource::value::Value;
 use glass_node::config::Config;
 use glass_wallet::request::{Chain, PaymentRequest};
@@ -81,10 +81,10 @@ pub struct WalletArgs {
     /// publisher's receipt against it. Defaults to `[publisher] pubkey`.
     #[arg(long)]
     publisher_key: Option<String>,
-    /// The uniqueness window `B`, overriding `window` in the config file. Only
-    /// set this to talk to a network running a different `B`.
+    /// The uniqueness window `B`, overriding `uniqueness_window` in the config
+    /// file. Only set this to talk to a network running a different `B`.
     #[arg(long)]
-    window: Option<u32>,
+    uniqueness_window: Option<u32>,
     /// Archive REST endpoint. Optional fallback for proofs the vRPC has
     /// pruned: the archive serves the full history.
     #[arg(long)]
@@ -234,7 +234,7 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
         validator,
         validator_url,
         publisher_key,
-        window,
+        uniqueness_window,
         archive,
         courier,
         keyfile,
@@ -264,7 +264,9 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
             .map(|key| parse_key("--publisher-key", &key))
             .transpose()?,
         validator_url: validator_url.or(file.wallet_validator()),
-        window_blocks: window.or(file.window).unwrap_or(B),
+        uniqueness_window: uniqueness_window
+            .or(file.uniqueness_window)
+            .unwrap_or(UNIQUENESS_WINDOW),
         explorer: explorer.or(file.wallet.explorer),
     };
     let keyfile = keyfile
@@ -274,8 +276,8 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
     if let Commands::Status = command {
         let status = WalletService::publisher_status(&network, ReqwestTransport::shared()).await?;
         println!("publisher status");
-        println!("  pending:       {}", status.pending);
-        println!("  window blocks: {}", status.window_blocks);
+        println!("  pending:           {}", status.pending);
+        println!("  uniqueness window: {}", status.uniqueness_window);
         return Ok(());
     }
     let storage = Box::new(FileStorage::open(&keyfile)?);

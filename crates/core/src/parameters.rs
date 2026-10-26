@@ -1,43 +1,45 @@
 //! Protocol-wide constants (`protocol.md`, "System parameters").
 
-/// The number of blocks within which a sigil's `anchor` must fall, relative
-/// to the current chain tip.
-pub const A: u32 = 100;
+/// The maximum age, in Shielded CSV blocks, of a sigil's `anchor`: ingest
+/// accepts an anchor only among the last `A` roots of its own history.
+pub const MAX_ANCHOR_AGE: u32 = 100;
 
-/// The number of blocks maintained by the Glass Coins consensus. Older
-/// blocks are committed to in an MMR accumulator, but pruned from the
-/// validator node's state.
-pub const B: u32 = 10000;
+/// The nullifier uniqueness window `B`, in nullifier-bearing blocks: a
+/// nullifier is admitted into block `n` only if it is in none of blocks
+/// `(n - B, n]`. Identical on every node and wallet; a node's retention `B'`
+/// is a separate, per-node bound.
+pub const UNIQUENESS_WINDOW: u32 = 10000;
 
-/// A configured consensus window `B` not above [`A`].
+/// A configured uniqueness window `B` not above [`MAX_ANCHOR_AGE`] `A`.
 ///
 /// A sigil may land up to `A - 1` blocks after its anchor, but the ratchet
 /// relation rejects a gap of `B` or more: with `B <= A` a late-landing sigil is
 /// accepted by the ledger and its wallet can never ratchet it. `B >= A` would
 /// suffice; one block of margin is required on top.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WindowTooSmall(pub u32);
+pub struct UniquenessWindowTooSmall(pub u32);
 
-impl std::fmt::Display for WindowTooSmall {
+impl std::fmt::Display for UniquenessWindowTooSmall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "window {} must be above the anchor window A = {A}: a sigil that lands late would \
-             be accepted but could never be ratcheted; set the window to at least {}",
+            "uniqueness window {} must be above the maximum anchor age A = {MAX_ANCHOR_AGE}: a \
+             sigil that lands late would be accepted but could never be ratcheted; set the \
+             uniqueness window to at least {}",
             self.0,
-            A + 1
+            MAX_ANCHOR_AGE + 1
         )
     }
 }
 
-impl std::error::Error for WindowTooSmall {}
+impl std::error::Error for UniquenessWindowTooSmall {}
 
-/// Require `B > A` of a configured consensus window.
-pub fn check_window(window: u32) -> Result<(), WindowTooSmall> {
-    if window > A {
+/// Require `B > A` of a configured uniqueness window.
+pub fn check_uniqueness_window(uniqueness_window: u32) -> Result<(), UniquenessWindowTooSmall> {
+    if uniqueness_window > MAX_ANCHOR_AGE {
         Ok(())
     } else {
-        Err(WindowTooSmall(window))
+        Err(UniquenessWindowTooSmall(uniqueness_window))
     }
 }
 
@@ -51,9 +53,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_window_must_be_strictly_above_the_anchor_window() {
-        assert_eq!(check_window(A), Err(WindowTooSmall(A)));
-        assert_eq!(check_window(A + 1), Ok(()));
-        assert_eq!(check_window(B), Ok(()));
+    fn a_uniqueness_window_must_be_strictly_above_the_max_anchor_age() {
+        assert_eq!(
+            check_uniqueness_window(MAX_ANCHOR_AGE),
+            Err(UniquenessWindowTooSmall(MAX_ANCHOR_AGE))
+        );
+        assert_eq!(check_uniqueness_window(MAX_ANCHOR_AGE + 1), Ok(()));
+        assert_eq!(check_uniqueness_window(UNIQUENESS_WINDOW), Ok(()));
     }
 }

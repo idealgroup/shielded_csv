@@ -40,7 +40,7 @@
 //! timer tick only after the previous call resolves.
 //!
 //! `network` is
-//! `{ publisher, vrpc, archive?, courier?, chain, validator, validator_url, window_blocks }`,
+//! `{ publisher, vrpc, archive?, courier?, chain, validator, validator_url, uniqueness_window }`,
 //! `chain` one of `"main"`, `"test"`, `"local"`: the network payment requests
 //! are written for (`scsv1…`, `tscsv1…`, `rscsv1…`) and checked against.
 
@@ -228,7 +228,7 @@ struct NetworkConfig {
     validator_url: Option<String>,
     /// The publisher's x-only key, whose receipts `publish` checks.
     publisher_key: Option<String>,
-    window_blocks: u32,
+    uniqueness_window: u32,
     /// The DA chain's block explorer, e.g. `https://mutinynet.com`.
     explorer: Option<String>,
 }
@@ -266,7 +266,7 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         validator,
         publisher_key,
         validator_url: config.validator_url,
-        window_blocks: config.window_blocks,
+        uniqueness_window: config.uniqueness_window,
         explorer: config.explorer,
     })
 }
@@ -939,7 +939,7 @@ impl GlassWallet {
         })
     }
 
-    /// The publisher's status: `{ pending, window_blocks }`.
+    /// The publisher's status: `{ pending, uniqueness_window }`.
     pub async fn status(&self) -> Result<JsValue, JsValue> {
         let service = self.service.clone();
         let status = service.borrow().status().await.map_err(error)?;

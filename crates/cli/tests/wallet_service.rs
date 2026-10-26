@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 use glass_core::archive::Archive;
 use glass_core::claim::sigil::{Nullifier, PublisherKey};
 use glass_core::ledger::StateRoot;
-use glass_core::parameters::WindowTooSmall;
+use glass_core::parameters::UniquenessWindowTooSmall;
 use glass_core::resource::value::Value;
 use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{Vrpc, VrpcConfig};
@@ -31,8 +31,8 @@ use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{Direction, Network, Status, WalletError, WalletService};
 
 /// The consensus window every node runs: a configured window must exceed the
-/// anchor window `A`.
-const B: u32 = glass_core::parameters::A + 1;
+/// maximum anchor age `A`.
+const B: u32 = glass_core::parameters::MAX_ANCHOR_AGE + 1;
 
 struct Nodes {
     da: MemoryDa,
@@ -60,13 +60,13 @@ impl Nodes {
             da.clone(),
             PublisherConfig {
                 max_bundle_size: 4,
-                window_blocks: B,
+                uniqueness_window: B,
             },
             PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
         )));
         let vrpc = Arc::new(Mutex::new(Vrpc::new(VrpcConfig {
-            window_blocks: B,
-            retention_blocks: B,
+            uniqueness_window: B,
+            retention: B,
         })));
         let archive = Arc::new(Mutex::new(Archive::new(B)));
         let index = PublicationIndex::default();
@@ -93,7 +93,7 @@ impl Nodes {
                 ))
                 .await,
             ),
-            window_blocks: B,
+            uniqueness_window: B,
             explorer: Some("https://explorer.test/".into()),
         };
         Self {
@@ -634,7 +634,7 @@ async fn a_stale_pending_sigil_is_proven_dead_and_signed_again() {
     let stale = *alice.wallet().pending_sigil().unwrap();
 
     // The ledger moves `A` blocks past the sigil's anchor.
-    for i in 0..=glass_core::parameters::A {
+    for i in 0..=glass_core::parameters::MAX_ANCHOR_AGE {
         let root = nodes
             .vrpc
             .lock()
@@ -804,11 +804,11 @@ async fn deliver_and_receive_move_proofs_through_the_courier() {
 /// refuses a gap of `B` or more, so a window not above `A` would leave a
 /// late-landing sigil on the ledger that its wallet can never ratchet.
 #[tokio::test]
-async fn a_network_window_not_above_the_anchor_window_is_refused() {
+async fn a_uniqueness_window_not_above_the_max_anchor_age_is_refused() {
     let nodes = Nodes::start().await;
-    let window_blocks = glass_core::parameters::A;
+    let uniqueness_window = glass_core::parameters::MAX_ANCHOR_AGE;
     let network = Network {
-        window_blocks,
+        uniqueness_window,
         ..nodes.network.clone()
     };
     assert!(matches!(
@@ -818,14 +818,14 @@ async fn a_network_window_not_above_the_anchor_window_is_refused() {
             Box::new(MemoryStorage::new())
         )
         .await,
-        Err(Error::Window(WindowTooSmall(w))) if w == window_blocks
+        Err(Error::UniquenessWindow(UniquenessWindowTooSmall(w))) if w == uniqueness_window
     ));
     let (wallet, _) = nodes.wallet().await;
     let storage = MemoryStorage::new();
     storage.save(&wallet.wallet().to_keyfile()).await.unwrap();
     assert!(matches!(
         WalletService::open(network, ReqwestTransport::shared(), Box::new(storage)).await,
-        Err(Error::Window(_))
+        Err(Error::UniquenessWindow(_))
     ));
 }
 
@@ -839,8 +839,8 @@ async fn a_vrpc_on_a_history_the_validator_never_had_is_refused() {
     let (wallet, _) = nodes.wallet().await;
 
     let mut stranger = Vrpc::new(VrpcConfig {
-        window_blocks: B,
-        retention_blocks: B,
+        uniqueness_window: B,
+        retention: B,
     });
     let mut seed = [0u8; 32];
     (seed[0], seed[31]) = (7, 1);
