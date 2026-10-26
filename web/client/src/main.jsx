@@ -431,7 +431,7 @@ function ProofButton({ id, ready }) {
         label="Proof not ready"
         open={open}
         onOpenChange={(next) => setOpen(next || hovered.current)}
-        side="top"
+        side="left"
         className="w-[200px] p-2.5! text-[12px] leading-snug"
         trigger={
           <span className="inline-flex opacity-40">
