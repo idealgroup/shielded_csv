@@ -42,7 +42,8 @@ export function Balance({ balance, usd }) {
     <section className="flex h-full flex-col items-center justify-center">
       {/* Hidden only until a wallet without a cached balance first opens. */}
       <div className={`text-[44px] ${balance === null ? "invisible" : ""}`}>
-        <ValueFlash value={balance ?? 0} format={formatBtc} label="Balance" className="px-3! py-1! text-[1em]! font-semibold! tracking-tight" />
+        {/* The left padding matches ValueFlash's arrow slot on the right, so the number itself is centred. */}
+        <ValueFlash value={balance ?? 0} format={formatBtc} label="Balance" className="py-1! pr-3! pl-[calc(0.75rem+1em+0.375rem)]! text-[1em]! font-semibold! tracking-tight" />
       </div>
       <div className="h-5 text-[14px] text-black dark:text-white">{usd}</div>
     </section>
