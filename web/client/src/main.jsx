@@ -390,7 +390,7 @@ function QrCanvas({ text, onClick, label }) {
   );
 }
 
-function ShareButton({ data, onError }) {
+function ShareButton({ data, onError, label = "Share" }) {
   if (!navigator.share) return null;
   const share = async () => {
     try {
@@ -402,7 +402,7 @@ function ShareButton({ data, onError }) {
   return (
     <PressDepth onClick={share}>
       <Icon path={SHARE_ICON} className="size-[14px]" />
-      Share
+      {label}
     </PressDepth>
   );
 }
@@ -882,18 +882,25 @@ function SendFlow({ start, balance, price, header, onSend, onDone }) {
 function RequestPanel({ request, link }) {
   const uri = request ? `web+scsv:${request}` : link;
   const copyButton = useRef(null);
+  const { copy, status } = useCopyToClipboard();
+  const share = navigator.share && uri;
   return (
     <div className="flex flex-col items-center gap-3">
       {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
+      {/* Tapping the QR always copies; Share then says it copied. */}
       <QrCanvas
         text={request ? `scsv:${request}`.toUpperCase() : link}
-        onClick={() => copyButton.current?.querySelector("button")?.click()}
-        label={navigator.share ? "Share payment request" : "Copy payment request"}
+        onClick={() => (share ? copy(uri) : copyButton.current?.querySelector("button")?.click())}
+        label="Copy payment request"
       />
       {/* The share sheet copies too, so Copy shows only where it is missing. */}
       <div className="flex gap-2">
         <span ref={copyButton} className="contents">
-          {navigator.share && uri ? <ShareButton data={{ text: uri }} onError={() => {}} /> : <CopyPress value={uri} disabled={!uri} />}
+          {share ? (
+            <ShareButton data={{ text: uri }} onError={() => {}} label={status === "copied" ? "Copied" : "Share"} />
+          ) : (
+            <CopyPress value={uri} disabled={!uri} />
+          )}
         </span>
         <ImportProof />
       </div>
