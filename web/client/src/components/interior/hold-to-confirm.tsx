@@ -65,6 +65,18 @@ export function useHoldToConfirm({
     move("idle");
   }, [move]);
 
+  const commit = useCallback(() => {
+    cancelAnimationFrame(raf.current);
+    raf.current = 0;
+    elapsed.current = duration;
+    down.current = false;
+    origin.current = null;
+    setStep(steps);
+    move("committed");
+    if (haptic) navigator.vibrate?.(14);
+    confirm.current();
+  }, [duration, steps, haptic, move]);
+
   const begin = useCallback(
     (point?: { x: number; y: number }) => {
       if (disabled) return;
@@ -80,23 +92,21 @@ export function useHoldToConfirm({
       last.current = performance.now();
 
       const loop = (now: number) => {
-        const dt = Math.min(64, now - last.current);
+        // Wall-clock time, not capped per frame: while the page is busy
+        // (the wasm wallet syncing) frames come late, and a capped step made
+        // a one-second hold take many. Hiding the page or losing focus
+        // already releases the hold. A frame's timestamp can precede the
+        // press that started the loop; that step counts as nothing.
+        const dt = Math.max(0, now - last.current);
         last.current = now;
         elapsed.current += down.current ? dt : -dt * releaseRate;
 
         if (elapsed.current >= duration) {
-          raf.current = 0;
-          elapsed.current = duration;
-          down.current = false;
-          origin.current = null;
-          setStep(steps);
-          move("committed");
-          if (haptic) navigator.vibrate?.(14);
-          confirm.current();
+          commit();
           return;
         }
 
-        if (elapsed.current <= 0) {
+        if (!down.current && elapsed.current <= 0) {
           raf.current = 0;
           elapsed.current = 0;
           origin.current = null;
@@ -115,16 +125,25 @@ export function useHoldToConfirm({
 
       raf.current = requestAnimationFrame(loop);
     },
-    [disabled, duration, steps, releaseRate, haptic, move],
+    [disabled, duration, steps, releaseRate, move, commit],
   );
 
   const release = useCallback(() => {
     if (phaseRef.current !== "holding") return;
+    // Count the time held up to this release, frames or not: frames stall
+    // while the page is busy, and a full hold must still confirm.
+    const now = performance.now();
+    elapsed.current += now - last.current;
+    last.current = now;
+    if (elapsed.current >= duration) {
+      commit();
+      return;
+    }
     down.current = false;
     origin.current = null;
     move("releasing");
     abort.current?.();
-  }, [move]);
+  }, [move, duration, commit]);
 
   useEffect(() => {
     const bail = () => release();
@@ -156,7 +175,14 @@ export function useHoldToConfirm({
     },
     onPointerUp: release,
     onPointerCancel: release,
-    onPointerLeave: release,
+    // Browsers can send a leave while the pointer is still on the button
+    // (its capture is still pending); only a pointer really outside
+    // releases. Sliding away is also caught by the tolerance check above.
+    onPointerLeave: (e: React.PointerEvent) => {
+      const r = e.currentTarget.getBoundingClientRect();
+      const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+      if (!inside) release();
+    },
     onKeyDown: (e: React.KeyboardEvent) => {
       if (e.key === "Escape") {
         if (phaseRef.current === "holding" || phaseRef.current === "releasing") {
