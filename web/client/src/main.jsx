@@ -28,6 +28,7 @@ import { useCopyToClipboard } from "./components/interior/copy-button";
 import { FloatingLabelInput } from "./components/interior/floating-label";
 import { CollapsibleBanner } from "./components/interior/collapsible-banner";
 import { Modal } from "./components/interior/modal";
+import { Popover } from "./components/interior/popover";
 import { PressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { MnemonicInput } from "./mnemonic-input.jsx";
@@ -336,6 +337,7 @@ const SHARE_ICON = "M240-80q-33 0-56.5-23.5T160-160v-400q0-33 23.5-56.5T240-640h
 const SCAN_ICON = "M80-680v-200h200v80H160v120H80Zm0 600v-200h80v120h120v80H80Zm600 0v-80h120v-120h80v200H680Zm120-600v-120H680v-80h200v200h-80ZM700-260h60v60h-60v-60Zm0-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm120-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm240-320v240H520v-240h240ZM440-440v240H200v-240h240Zm0-320v240H200v-240h240Zm-60 500v-120H260v120h120Zm0-320v-120H260v120h120Zm320 0v-120H580v120h120Z";
 const ARROW_ICON = "M647-440H160v-80h487L423-744l57-56 320 320-320 320-57-56 224-224Z";
 const COPY_ICON = "M360-240q-33 0-56.5-23.5T280-320v-480q0-33 23.5-56.5T360-880h360q33 0 56.5 23.5T800-800v480q0 33-23.5 56.5T720-240H360Zm0-80h360v-480H360v480ZM200-80q-33 0-56.5-23.5T120-160v-560h80v560h440v80H200Zm160-240v-480 480Z";
+const UPLOAD_ICON = "M440-320v-326L336-542l-56-58 200-200 200 200-56 58-104-104v326h-80ZM240-160q-33 0-56.5-23.5T160-240v-120h80v120h480v-120h80v120q0 33-23.5 56.5T720-160H240Z";
 const CHECK_ICON = "M382-240 154-468l57-57 171 171 367-367 57 57-424 424Z";
 const BACKSPACE_ICON = "m456-320 104-104 104 104 56-56-104-104 104-104-56-56-104 104-104-104-56 56 104 104-104 104 56 56Zm-96 160q-19 0-36-8.5T296-192L80-480l216-288q11-15 28-23.5t36-8.5h440q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H360ZM180-480l180 240h440v-480H360L180-480Zm400 0Z";
 
@@ -405,12 +407,75 @@ function ShareButton({ data, onError }) {
   );
 }
 
-// Small, one per history row: each transfer has its own proof.
-function ProofButton({ id }) {
+// Small, one per sent transfer: each has its own proof, which exists only
+// once the transfer's sigil is on-chain. Until then the button is greyed and
+// a tap or hover says why.
+function ProofButton({ id, ready }) {
+  const [open, setOpen] = useState(false);
+  const hovered = useRef(false);
+  if (ready) {
+    return (
+      <PressDepth onClick={() => wallet.shareProof(id)} aria-label="Share proof" className="h-8! w-8! px-0!">
+        <Icon path={SHARE_ICON} className="size-[14px]" />
+      </PressDepth>
+    );
+  }
+  const hover = (over) => (event) => {
+    if (event.pointerType !== "mouse") return;
+    hovered.current = over;
+    setOpen(over);
+  };
   return (
-    <PressDepth onClick={() => wallet.shareProof(id)} aria-label="Share proof" className="h-8! w-8! px-0!">
-      <Icon path={SHARE_ICON} className="size-[14px]" />
-    </PressDepth>
+    <span className="inline-flex" onPointerEnter={hover(true)} onPointerLeave={hover(false)}>
+      <Popover
+        label="Proof not ready"
+        open={open}
+        onOpenChange={(next) => setOpen(next || hovered.current)}
+        side="top"
+        align="end"
+        className="w-[200px] p-2.5! text-[12px] leading-snug"
+        trigger={
+          <span className="inline-flex opacity-40">
+            <PressDepth aria-label="Proof not ready yet" className="h-8! w-8! px-0!">
+              <Icon path={SHARE_ICON} className="size-[14px]" />
+            </PressDepth>
+          </span>
+        }
+      >
+        Proof will be available once the sigil is on-chain.
+      </Popover>
+    </span>
+  );
+}
+
+// A payer's proof file, picked from the device; like Copy, the button says
+// how it went.
+function ImportProof() {
+  const input = useRef(null);
+  const [status, setStatus] = useState("");
+  const show = (next) => {
+    setStatus(next);
+    setTimeout(() => setStatus(""), 2000);
+  };
+  const pick = async (event) => {
+    const file = event.target.files[0];
+    event.target.value = "";
+    if (!file) return;
+    try {
+      const result = await wallet.importProof(file);
+      show(result.placeholder ? "Placeholder" : result.received.length ? "Imported" : "Nothing new");
+    } catch {
+      show("Failed");
+    }
+  };
+  return (
+    <>
+      <input ref={input} type="file" accept=".txt,text/plain" onChange={pick} hidden />
+      <PressDepth onClick={() => input.current.click()} aria-label="Import proof">
+        <Icon path={status === "Imported" ? CHECK_ICON : UPLOAD_ICON} className="size-[14px]" />
+        {status || "Import"}
+      </PressDepth>
+    </>
   );
 }
 
@@ -823,13 +888,14 @@ function RequestPanel({ request, link }) {
       <QrCanvas
         text={request ? `scsv:${request}`.toUpperCase() : link}
         onClick={() => copyButton.current?.querySelector("button")?.click()}
-        label="Copy payment request"
+        label={navigator.share ? "Share payment request" : "Copy payment request"}
       />
+      {/* The share sheet copies too, so Copy shows only where it is missing. */}
       <div className="flex gap-2">
         <span ref={copyButton} className="contents">
-          <CopyPress value={uri} disabled={!uri} />
+          {navigator.share && uri ? <ShareButton data={{ text: uri }} onError={() => {}} /> : <CopyPress value={uri} disabled={!uri} />}
         </span>
-        {uri && <ShareButton data={{ text: uri }} onError={() => {}} />}
+        <ImportProof />
       </div>
     </div>
   );
@@ -981,8 +1047,8 @@ function History({ transfers, price }) {
                     </div>
                     <div className="text-[12px] text-black dark:text-white">{formatUsd(tx.amount, price)}</div>
                   </div>
-                  {/* A pending transfer has no proof yet; the gap keeps the amounts aligned. */}
-                  {tx.status === "COMPLETED" ? <ProofButton id={tx.id} /> : <span aria-hidden className="w-8" />}
+                  {/* Only the payer hands a proof on; the gap keeps the amounts aligned. */}
+                  {incoming ? <span aria-hidden className="w-8" /> : <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} />}
                 </div>
               </motion.li>
             );

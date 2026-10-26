@@ -193,8 +193,10 @@ const PROOF_PLACEHOLDER_SIZE = 200 * 1024;
 // shared. Recursive proofs are stubs, so the file is a ~200 KB placeholder.
 // It is made synchronously: share() must run within the tap, before any
 // await, or Safari refuses it, so a real proof will have to be fetched ahead.
+const PROOF_PLACEHOLDER_HEADER = "Shielded CSV coin proof for transfer ";
+
 async function shareProof(id) {
-  const note = `Shielded CSV coin proof for transfer ${id}\nPlaceholder: recursive proofs are stubs, so this file proves nothing.\n`;
+  const note = `${PROOF_PLACEHOLDER_HEADER}${id}\nPlaceholder: recursive proofs are stubs, so this file proves nothing.\n`;
   const file = new File([note.padEnd(PROOF_PLACEHOLDER_SIZE, ".")], `glass-coin-proof-${id}.txt`, { type: "text/plain" });
   if (!navigator.canShare?.({ files: [file] })) return downloadProof(id, file);
   try {
@@ -387,6 +389,14 @@ function receive(handoff) {
   return serialized(() => requireWallet().receive(String(handoff || "").trim()));
 }
 
+// Credit the coin a payer's proof file carries. A shared placeholder carries
+// none: that coin arrives through the courier.
+async function importProof(file) {
+  const text = await file.text();
+  if (text.startsWith(PROOF_PLACEHOLDER_HEADER)) return { placeholder: true };
+  return receive(text);
+}
+
 function mint(amount) {
   return serialized(() => requireWallet().mint(BigInt(amount)));
 }
@@ -404,6 +414,7 @@ export {
   getHistory,
   getSparkAddress,
   hasStoredWallet,
+  importProof,
   initialize,
   mint,
   parseRequest,
