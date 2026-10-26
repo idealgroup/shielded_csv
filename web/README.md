@@ -2,6 +2,21 @@
 
 Browser wallet over `crates/wallet-wasm`, plus a small Node.js server (`server.js`) for the static files and onboarding rendezvous. Coin proofs travel through the node's courier.
 
+The UI is React with [interior.dev](https://www.interior.dev/) components, copied as source into `client/src/components/interior` (MIT, see the `LICENSE` there), styled with Tailwind in black and white only: white on black in dark mode, black on white in light mode, no greys or accent colour (errors stay red). Every button is a PressDepth, copying included. `client/src/main.jsx` is the app; `client/src/client-wallet.js` drives the wasm wallet. It is one screen with no overlays, sized for the visible area of a small phone (an iPhone mini or SE with the browser's bars): the page itself never scrolls, and a long history scrolls in its own area. A segmented control in the middle switches between Activity (balance and history), Request (balance and the QR; tapping the QR presses its Copy button) and Send (the payment request field, with scan and invite, above the bar; the number pad and slide to send below it; scanning and inviting show numbered steps above the bar and Back below). Every tab's top section has the same height, so the bar never moves, and the whole wallet is a fixed-height block centred on taller screens. The 12 backup words are entered and shown in a numbered grid in a modal (`client/src/mnemonic-input.jsx`): paste fills it, words complete from the BIP39 list (`client/src/bip39-english.js`, taken from the `bip39` crate), and unknown words are marked. Restoring from the words alone is not supported yet (`initialize` in `client-wallet.js` opens only the stored wallet): the balance lives in the keyfile.
+
+## Loading without waiting
+
+Nothing on screen waits for the wasm (about 320 KB compressed: `scripts/build-wasm.sh` builds it for size, with libsecp256k1's small tables and URL parsing for ASCII hostnames only), which loads underneath:
+
+- a stored wallet renders at once with the balance, history and BTC price it last showed, kept in `localStorage` next to the keyfile;
+- without a stored wallet, `index.html` carries the login screen and a new wallet's Activity prerendered (`client/src/login.jsx`, `client/src/shell.jsx`, rendered by `build.mjs`), so both show before any script runs: Create swaps in the wallet at once, and the app takes over from the last tap when its script arrives. A wallet is made in the background meanwhile. Until it can issue a request, the Request screen shows a payment link instead (`?pay-room=…`, relayed by the onboarding rooms in `server.js`): whoever opens it goes straight to the amount, and the wallet hands its request over through the room as soon as it has one; a payment confirmed before then goes out when it arrives, and fails at once if the payee leaves first. The link works only with this app on the same origin. A stored wallet or an invite hides the prerendered screens before the first paint;
+- an onboarding link opens the wallet screen at once with a banner; the wallet is made behind it once the sender's room confirms the link;
+- the wallet always keeps one payment request issued ahead (`glass_next_request`); its address is issued and saved in the keyfile like any other, so the Request screen shows its QR in the first frame and issues the next behind it;
+- the sender's app makes the onboarding room id and secret, so the invite QR shows before the server has registered the room;
+- a payment returns to Activity as the slide completes: its pending row appears there and the balance flashes; a failure shows as a banner there with a retry.
+
+The build (`build.mjs`) names everything under `dist/assets/` by content hash and writes brotli and gzip copies; `server.js` serves those with a one-year immutable cache and revalidates `index.html`, which preloads the bundle and the wasm and carries the stylesheet and `client/network.json` inline.
+
 ## Build
 
 From the repository root ([toolchain](../CONTRIBUTING.md#browser-target)):
@@ -10,10 +25,10 @@ From the repository root ([toolchain](../CONTRIBUTING.md#browser-target)):
 scripts/build-wasm.sh web/client/pkg
 cd web
 npm ci
-npm run build:client
+npm run build
 ```
 
-Rebuild after changing the wallet crates or `client/src/`; neither output is committed.
+Rebuild after changing the wallet crates, `client/` or `client/network.json`; the output (`dist/`) is not committed.
 
 ## Run
 
@@ -24,7 +39,7 @@ cargo run -p glass-cli --bin glass -- node --config config/glass_coins.example.t
 cd web && npm start
 ```
 
-Open http://localhost:3000. `client/network.json` points the wallet at that node and its courier.
+Open http://localhost:3000. `client/network.json` points the wallet at that node and its courier; it is built into `dist/index.html`, so rebuild after editing it.
 
 ## Deploy
 

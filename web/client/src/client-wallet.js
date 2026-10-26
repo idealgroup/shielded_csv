@@ -1,10 +1,11 @@
-// The browser wallet: `globalThis.clientWallet` over the Glass Coins wasm
-// package (client/pkg, built from the glass-wallet-wasm crate). The surface
+// The browser wallet over the Glass Coins wasm package (client/pkg, built
+// from the glass-wallet-wasm crate). The surface
 // is the one the app already speaks — a Lightning-shaped API — mapped onto
 // Glass Coins:
 //
 // - an "invoice" is a payment request (`tscsv1…`, see docs/protocol.md) on a
-//   fresh address, naming this wallet's courier from network.json;
+//   fresh address, naming this wallet's courier from network.json (which
+//   index.html carries inline);
 // - paying it publishes a coin to that address; once the background cycle
 //   sees the payment on the ledger and ratchets on it, `deliver` hands the
 //   coin proof to the courier the request named (or downloads it), and the
@@ -15,16 +16,21 @@
 //
 // Calls into the wasm wallet are serialised: it is single-threaded and a
 // second call while one is in flight would fail.
+//
+// Importing this module starts loading the wasm, so it compiles while the
+// page renders.
 
 import init, { GlassWallet } from "../pkg/glass_wallet.js";
-import jsQR from "jsqr";
+import wasmUrl from "../pkg/glass_wallet_bg.wasm";
+import { DEMO_STARTING_BALANCE } from "./demo.js";
 
-const NETWORK_URL = "/network.json";
+const network = JSON.parse(document.getElementById("network").textContent);
 const BACKGROUND_MS = 4000;
-const DEMO_STARTING_BALANCE = 100;
+// Where the wasm wallet keeps its keyfile (`KEYFILE_KEY` in crates/wallet-wasm).
+const KEYFILE_KEY = "glass_wallet_keyfile";
+const NEXT_REQUEST_KEY = "glass_next_request";
 
 let wallet = null;
-let network = null;
 let ready = null;
 let queue = Promise.resolve();
 let backgroundTimer = null;
@@ -50,12 +56,7 @@ function emitWalletEvent(event) {
 
 async function ensureReady() {
   if (!ready) {
-    ready = (async () => {
-      await init(new URL("/pkg/glass_wallet_bg.wasm", location.origin));
-      const res = await fetch(NETWORK_URL, { cache: "no-store" });
-      if (!res.ok) throw new Error("network.json is missing");
-      network = await res.json();
-    })().catch((err) => {
+    ready = init({ module_or_path: new URL(wasmUrl, location.origin) }).catch((err) => {
       ready = null;
       throw err;
     });
@@ -75,6 +76,15 @@ function requireWallet() {
     throw new Error("Wallet is locked");
   }
   return wallet;
+}
+
+// Whether this browser holds a wallet, known without the wasm.
+function hasStoredWallet() {
+  try {
+    return localStorage.getItem(KEYFILE_KEY) !== null;
+  } catch {
+    return false;
+  }
 }
 
 // The backup words of the stored wallet, read from its keyfile.
@@ -181,6 +191,7 @@ async function openStored() {
   await ensureReady();
   return serialized(async () => {
     attach(await GlassWallet.open(network));
+    if (!issuedRequest()) await issueRequest(wallet);
   });
 }
 
@@ -190,10 +201,12 @@ async function createFresh() {
     // Cleared inside the queue: an old wallet's step still in flight cannot
     // save its keyfile back after the clear.
     GlassWallet.clear_keyfile();
+    localStorage.removeItem(NEXT_REQUEST_KEY);
     const created = await GlassWallet.create(network);
     attach(created.wallet);
     // Demo bootstrap: there is no bridge yet, so a new wallet starts funded.
     if (DEMO_STARTING_BALANCE > 0) await wallet.mint(BigInt(DEMO_STARTING_BALANCE));
+    await issueRequest(wallet);
     return created;
   });
 }
@@ -264,6 +277,35 @@ async function getHistory(limit = 20) {
   return { transfers: transfers.slice(0, limit) };
 }
 
+// The payment request issued ahead, for this network: one is always kept
+// in storage so the Request screen shows it at once, even before the wasm
+// has loaded. Its address is issued and saved in the keyfile like any
+// other, so payments to it are received.
+function issuedRequest() {
+  try {
+    const { request, courier, chain } = JSON.parse(localStorage.getItem(NEXT_REQUEST_KEY));
+    if (courier === network.courier && chain === network.chain) return request;
+  } catch {}
+  return null;
+}
+
+async function issueRequest(w) {
+  const request = await w.new_request(undefined, undefined);
+  localStorage.setItem(
+    NEXT_REQUEST_KEY,
+    JSON.stringify({ request, courier: network.courier, chain: network.chain }),
+  );
+}
+
+// The request issued ahead, handed out once; the next is issued behind it.
+// `null` when none is stored yet: `createLightningInvoice` makes one then.
+function takeIssuedRequest() {
+  const request = issuedRequest();
+  localStorage.removeItem(NEXT_REQUEST_KEY);
+  serialized(() => issueRequest(requireWallet())).catch(() => {});
+  return request;
+}
+
 // A payment request on a fresh diversified address, as an "invoice".
 async function createLightningInvoice({ amount_sats = 0 } = {}) {
   const request = await serialized(() => requireWallet().new_request(undefined, undefined));
@@ -332,17 +374,19 @@ function mint(amount) {
   return serialized(() => requireWallet().mint(BigInt(amount)));
 }
 
-// app.js scans QR codes with the global jsQR.
-globalThis.jsQR = jsQR;
+ensureReady().catch(() => {});
 
-globalThis.clientWallet = {
+export {
+  DEMO_STARTING_BALANCE,
   coinProof,
   createLightningInvoice,
   createWallet,
+  ensureReady,
   exportKeyfile,
   getBalance,
   getHistory,
   getSparkAddress,
+  hasStoredWallet,
   initialize,
   mint,
   parseRequest,
@@ -351,5 +395,6 @@ globalThis.clientWallet = {
   setTransferMeta,
   storedMnemonic,
   subscribeEvents,
+  takeIssuedRequest,
   unlockStored,
 };

@@ -1,0 +1,12 @@
+@import "tailwindcss";
+
+@source "../index.html";
+
+html {
+    color-scheme: light dark;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior: none;
+    /* Panes differ in height; a scrollbar coming and going would shift the column. */
+    scrollbar-gutter: stable;
+}

@@ -1,0 +1,96 @@
+// The wallet screen's frame: each tab's top section, then the tab bar, then
+// the tab's pane. index.html also carries it prerendered with a new wallet's Activity
+// (build.mjs), so Create on a first visit shows the wallet at once, before
+// any script has run.
+
+import { PressDepth } from "./components/interior/press-depth";
+import { SegmentedControl } from "./components/interior/segmented-control";
+import { ValueFlash } from "./components/interior/value-flash";
+
+export const TABS = [
+  { value: "activity", label: "Activity" },
+  { value: "request", label: "Request" },
+  { value: "send", label: "Send" },
+];
+
+export function formatBtc(amount) {
+  return "₿ " + Number(amount).toLocaleString("en-US").replace(/,/g, " ");
+}
+
+export function WalletFrame({ tab, onSelect, top, topRef, children }) {
+  // The page never scrolls: the wallet is a block as tall as a small phone's
+  // screen allows, centred, so a taller screen pads it above and below rather
+  // than stretching it. Every tab's top section has the same height, so the
+  // tab bar never moves; a pane scrolls inside if it must.
+  return (
+    <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
+      <div className="flex h-full max-h-[500px] min-h-0 flex-col">
+        <div ref={topRef} className="h-[92px] shrink-0">
+          {top}
+        </div>
+        <div className="py-3">
+          <SegmentedControl label="Wallet" options={TABS} value={tab} onValueChange={onSelect} className="w-full" />
+        </div>
+        {children}
+      </div>
+    </main>
+  );
+}
+
+export function Balance({ balance, usd }) {
+  return (
+    <section className="flex h-full flex-col items-center justify-center">
+      {/* Hidden only until a wallet without a cached balance first opens. */}
+      <div className={`text-[44px] ${balance === null ? "invisible" : ""}`}>
+        <ValueFlash value={balance ?? 0} format={formatBtc} label="Balance" className="px-3! py-1! text-[1em]! font-semibold! tracking-tight" />
+      </div>
+      <div className="h-5 text-[14px] text-black dark:text-white">{usd}</div>
+    </section>
+  );
+}
+
+// The Activity pane's layout: notices on top, the history scrolling in the
+// space left, the backup button at the foot.
+export function ActivityLayout({ top, history, foot }) {
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-3">
+      {top}
+      <div className="min-h-0 flex-1 overflow-y-auto">{history}</div>
+      {foot && <div className="flex justify-center">{foot}</div>}
+    </div>
+  );
+}
+
+export function NoTransactions() {
+  return <p className="py-10 text-center text-[13px] text-black dark:text-white">No transactions yet</p>;
+}
+
+// Small and at the foot: backing up is rare, so it stays out of the way.
+export function BackupWordsButton({ onClick }) {
+  return (
+    <PressDepth onClick={onClick}>
+      <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
+        <path d={KEY_ICON} />
+      </svg>
+      Backup words
+    </PressDepth>
+  );
+}
+
+const KEY_ICON =
+  "M280-400q-33 0-56.5-23.5T200-480q0-33 23.5-56.5T280-560q33 0 56.5 23.5T360-480q0 33-23.5 56.5T280-400Zm0 160q-100 0-170-70T40-480q0-100 70-170t170-70q67 0 121.5 33t86.5 87h352l120 120-180 180-80-60-80 60-85-60h-47q-32 54-86.5 87T280-240Zm0-80q56 0 98.5-34t56.5-86h125l58 41 82-61 71 55 75-75-40-40H435q-14-52-56.5-86T280-640q-66 0-113 47t-47 113q0 66 47 113t113 47Z";
+
+// A new wallet's Activity, as the prerendered shell shows it.
+export function NewWalletShell({ balance }) {
+  return (
+    <WalletFrame
+      tab="activity"
+      onSelect={() => {}}
+      top={<Balance balance={balance} usd="" />}
+    >
+      <div className="flex min-h-0 flex-1 flex-col">
+        <ActivityLayout history={<NoTransactions />} foot={<BackupWordsButton onClick={() => {}} />} />
+      </div>
+    </WalletFrame>
+  );
+}
