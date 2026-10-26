@@ -364,16 +364,23 @@ function QrCanvas({ text, onClick, label }) {
       return;
     }
     const size = QR_SIZE * Math.ceil(window.devicePixelRatio || 1);
-    // No modules in a circle round the centre (level H corrects for them),
-    // and a shield in it.
-    globalThis.QrCode.render({ text, radius: 0.5, ecLevel: "H", fill: "#000", background: "#fff", quiet: 2, size, hole: 0.14 }, canvas);
+    // A shield in the centre, with no module within about one module of it
+    // (level H corrects for the ones left out).
+    const scale = (size * 0.2) / 960;
+    const shield = new Path2D();
+    shield.addPath(new Path2D(SHIELD_ICON), new DOMMatrix([scale, 0, 0, scale, size * 0.4, size * 0.6]));
+    const probe = document.createElement("canvas").getContext("2d");
+    const clear = (row, col, count) => {
+      const unit = size / count;
+      const [x, y] = [(col + 0.5) * unit, (row + 0.5) * unit];
+      if (Math.abs(x - size / 2) > size * 0.15 || Math.abs(y - size / 2) > size * 0.15) return false;
+      probe.lineWidth = 2.8 * unit;
+      return probe.isPointInPath(shield, x, y) || probe.isPointInStroke(shield, x, y);
+    };
+    globalThis.QrCode.render({ text, radius: 0.5, ecLevel: "H", fill: "#000", background: "#fff", quiet: 2, size, clear }, canvas);
     const ctx = canvas.getContext("2d");
-    const shield = size * 0.2;
-    ctx.translate((size - shield) / 2, (size - shield) / 2 + shield);
-    ctx.scale(shield / 960, shield / 960);
     ctx.fillStyle = "#000";
-    ctx.fill(new Path2D(SHIELD_ICON));
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fill(shield);
   }, [text]);
   return (
     <motion.button
