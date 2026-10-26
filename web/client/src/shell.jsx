@@ -3,7 +3,7 @@
 // (build.mjs), so Create on a first visit shows the wallet at once, before
 // any script has run.
 
-import { PressDepth } from "./components/interior/press-depth";
+import { HoldToConfirm } from "./components/interior/hold-to-confirm";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { ValueFlash } from "./components/interior/value-flash";
 
@@ -60,15 +60,15 @@ export function Balance({ balance, usd }) {
 
 // The Activity pane's layout: notices on top, then the history in a closed
 // frame filling the space left, its rows scrolling inside (no scrollbar), and
-// the backup button after the last of them.
+// the backup action at the bottom, below the frame.
 export function ActivityLayout({ top, history, foot }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
       {top}
       <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
         {history}
-        {foot && <div className="flex justify-center py-3">{foot}</div>}
       </div>
+      {foot && <div className="flex justify-center">{foot}</div>}
     </div>
   );
 }
@@ -77,15 +77,18 @@ export function NoTransactions() {
   return <p className="py-10 text-center text-[13px] text-black dark:text-white">No transactions yet</p>;
 }
 
-// Small and at the foot: backing up is rare, so it stays out of the way.
+// At the foot, behind a hold: backing up is rare, and holding guards the
+// 12 words against an accidental tap.
 export function BackupWordsButton({ onClick }) {
   return (
-    <PressDepth onClick={onClick}>
-      <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
-        <path d={KEY_ICON} />
-      </svg>
-      Backup
-    </PressDepth>
+    <HoldToConfirm onConfirm={onClick} duration={1000} resetAfter={600} confirmLabel="Backup">
+      <span className="flex items-center gap-2">
+        <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
+          <path d={KEY_ICON} />
+        </svg>
+        Hold for backup
+      </span>
+    </HoldToConfirm>
   );
 }
 
