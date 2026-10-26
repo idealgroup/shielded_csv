@@ -32,7 +32,7 @@
 //! 4. appends accepted nullifiers to the accumulators, and
 //! 5. if the block contributed at least one nullifier, enters it into the
 //!    window and expires the oldest window block beyond
-//!    [`LedgerConfig::uniqueness_window`].
+//!    the consensus uniqueness window `B` ([`LedgerConfig::consensus`]).
 //!
 //! The window counts nullifier-bearing blocks, not heights: blocks without
 //! accepted nullifiers never occupy (or expire) a window slot, so DA heights
@@ -65,29 +65,33 @@ use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof, MmrInclusionProof}
 use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::smt::{CompiledNonInclusionProof, SmtAccumulator, key_of};
 use crate::ledger::snapshots::{ProofContext, SnapshotCache, SnapshotStore, prove_range};
-use crate::parameters::MAX_ANCHOR_AGE;
+use crate::parameters::{Consensus, MAX_ANCHOR_AGE};
 use crate::resource::id::PublicKey;
 
 pub use crate::ledger::state::{Archival, Pruned, SigilCheckpoint, SigilStore, WindowState};
 
 #[derive(Debug, Clone, Copy)]
 pub struct LedgerConfig {
-    /// The *consensus* uniqueness window `B`: a nullifier is admitted into
+    /// The consensus this ledger runs; every node runs the same one.
+    ///
+    /// Its uniqueness window `B`: a nullifier is admitted into
     /// nullifier-bearing block `n` only if it appears in none of blocks
     /// `(n − B, n]`, so a nullifier published in block `j` is spendable
     /// again in block `j + B`. Blocks without accepted nullifiers do not
-    /// occupy a window slot. Every node runs the same `B` — the SMT always
-    /// expires after `B` blocks, so all nodes agree on the SMT root.
+    /// occupy a window slot. The SMT always expires after `B` blocks, so all
+    /// nodes agree on the SMT root. Whether the ledger keeps sigil records is
+    /// chosen at the type level by its [`SigilStore`] parameter; the
+    /// accumulators `B` governs are maintained by every shape.
     ///
-    /// Whether the ledger keeps sigil records is chosen at the type level by
-    /// its [`SigilStore`] parameter; the accumulators this value governs are
-    /// maintained by every shape.
-    pub uniqueness_window: u32,
-    /// The *consensus* maximum anchor age `A`: a sigil is accepted only if its
-    /// anchor is among the last `A` roots of this history. Like `B`, every
-    /// node runs the same `A`; the constructors default it to
-    /// [`MAX_ANCHOR_AGE`].
-    pub max_anchor_age: u32,
+    /// Its maximum anchor age `A`: a sigil is accepted only if its anchor is
+    /// among the last `A` roots of this history. The constructors default it
+    /// to [`MAX_ANCHOR_AGE`].
+    pub consensus: Consensus,
+    /// The DA txid marker the node scans for (hex, as configured), opaque
+    /// here. Nodes scanning different markers see different transactions and
+    /// diverge, so like the consensus it is part of a data directory's
+    /// identity; the constructors leave it empty.
+    pub marker: &'static str,
     /// How many nullifier-bearing block entries to *retain* (`>= B`).
     /// Retention does not affect consensus: entries past `B` are already
     /// expired from the SMT, but keeping them lets the node rebuild the
@@ -115,8 +119,8 @@ impl LedgerConfig {
     pub const fn new(uniqueness_window: u32) -> Self {
         assert!(uniqueness_window >= 1, "consensus window B must be >= 1");
         Self {
-            uniqueness_window,
-            max_anchor_age: MAX_ANCHOR_AGE,
+            consensus: Consensus::new(MAX_ANCHOR_AGE, uniqueness_window),
+            marker: "",
             retention: uniqueness_window,
             persist_snapshots: false,
             publisher: None,
@@ -131,8 +135,8 @@ impl LedgerConfig {
     pub fn with_retention(uniqueness_window: u32, retention: u32) -> Self {
         assert!(uniqueness_window >= 1, "consensus window B must be >= 1");
         Self {
-            uniqueness_window,
-            max_anchor_age: MAX_ANCHOR_AGE,
+            consensus: Consensus::new(MAX_ANCHOR_AGE, uniqueness_window),
+            marker: "",
             retention: retention.max(uniqueness_window),
             persist_snapshots: false,
             publisher: None,
@@ -318,7 +322,7 @@ const SIDECAR_FILE: &str = "state.bin";
 /// The sidecar's on-disk format version. [`Sidecar::load`] refuses any other
 /// value, so a data directory written by an incompatible version fails with a
 /// clear error instead of a decode artifact.
-const SIDECAR_FORMAT: u32 = 10;
+const SIDECAR_FORMAT: u32 = 12;
 
 /// One retained nullifier-bearing block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,22 +365,22 @@ struct Sidecar {
     sigils: Option<SigilCheckpoint>,
     /// Same crash-consistency checkpoint for the history MMR.
     history_counts: Option<(u64, u64)>,
-    /// The consensus window `B` this checkpoint was written under. The window
-    /// deque and the recorded history leaves are only meaningful for that `B`;
-    /// reopening with a different one would silently rebuild an SMT root that
-    /// diverges from consensus, so [`Ledger::open`] rejects a mismatch.
-    /// `None` only in a freshly defaulted (never saved) sidecar.
-    uniqueness_window: Option<u32>,
-    /// The maximum anchor age `A` this checkpoint was written under. It
-    /// decides which sigils were accepted, so [`Ledger::open`] rejects a
-    /// mismatch like a changed `B`. Meaningful only once `uniqueness_window`
-    /// is set.
-    max_anchor_age: Option<u32>,
+    /// The consensus this checkpoint was written under. The window deque and
+    /// the recorded history leaves are only meaningful for that `B`, and `A`
+    /// and the version decided which sigils were accepted; reopening under
+    /// another would silently diverge from consensus, so [`Ledger::open`]
+    /// rejects a mismatch. `None` only in a freshly defaulted (never saved)
+    /// sidecar.
+    consensus: Option<Consensus>,
+    /// The DA marker this checkpoint was written under
+    /// ([`LedgerConfig::marker`]); [`Ledger::open`] rejects a mismatch.
+    /// Meaningful only once `consensus` is set.
+    marker: String,
     /// The pinned publisher this checkpoint was written under
     /// ([`LedgerConfig::publisher`]). It decides which bundles count, so a
     /// history built under one publisher reopened under another would keep
     /// blocks the configured one would never accept; [`Ledger::open`] rejects
-    /// a mismatch. Meaningful only once `uniqueness_window` is set.
+    /// a mismatch. Meaningful only once `consensus` is set.
     publisher: Option<PublicKey>,
 }
 
@@ -389,8 +393,8 @@ impl Default for Sidecar {
             trail: VecDeque::new(),
             sigils: None,
             history_counts: None,
-            uniqueness_window: None,
-            max_anchor_age: None,
+            consensus: None,
+            marker: String::new(),
             publisher: None,
         }
     }
@@ -470,7 +474,7 @@ pub struct Ledger<I: SigilStore> {
     sigils: I,
     /// Retained nullifier-bearing blocks, oldest first. An entry is expired
     /// *from the SMT* once it slides past the consensus window
-    /// (`config.uniqueness_window`) but stays retained here up to
+    /// (`config.consensus.uniqueness_window`) but stays retained here up to
     /// `config.retention` entries, for rebuilding historical windows.
     blocks: VecDeque<BlockEntry>,
     /// How many front entries of `blocks` are already expired from the SMT
@@ -497,7 +501,7 @@ pub struct Ledger<I: SigilStore> {
 impl<I: SigilStore> Ledger<I> {
     pub fn new(config: LedgerConfig) -> Self {
         assert!(
-            config.retention >= config.uniqueness_window,
+            config.retention >= config.consensus.uniqueness_window,
             "retention must cover at least the consensus window"
         );
         let mut ledger = Self {
@@ -547,39 +551,39 @@ impl<I: SigilStore> Ledger<I> {
     /// node (the publisher today, a standalone full-node binary later).
     pub fn open(config: LedgerConfig, dir: PathBuf) -> io::Result<Self> {
         assert!(
-            config.retention >= config.uniqueness_window,
+            config.retention >= config.consensus.uniqueness_window,
             "retention must cover at least the consensus window"
         );
         let mut sidecar = Sidecar::load(&dir)?;
-        if let Some(saved) = sidecar.uniqueness_window
-            && saved != config.uniqueness_window
+        if let Some(saved) = sidecar.consensus
+            && let Err(mismatch) = config.consensus.same_as(&saved)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "ledger at {} was checkpointed with uniqueness_window={saved} but is being \
-                     reopened with uniqueness_window={}; changing the consensus window B across a \
-                     restart would silently diverge the rebuilt SMT root from consensus",
+                    "ledger at {} was checkpointed under consensus {} but is being reopened \
+                     under {}; the history holds the sigils the old consensus accepted — re-sync \
+                     into a fresh directory",
                     dir.display(),
-                    config.uniqueness_window,
+                    mismatch.theirs,
+                    mismatch.ours,
                 ),
             ));
         }
-        if let Some(saved) = sidecar.max_anchor_age
-            && saved != config.max_anchor_age
-        {
+        if sidecar.consensus.is_some() && sidecar.marker != config.marker {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "ledger at {} was checkpointed with max_anchor_age={saved} but is being \
-                     reopened with max_anchor_age={}; the history holds the sigils the old A \
-                     accepted — re-sync into a fresh directory",
+                    "ledger at {} was checkpointed scanning DA marker `{}` but is being reopened \
+                     with marker `{}`; the history holds the transactions the old marker matched \
+                     — re-sync into a fresh directory",
                     dir.display(),
-                    config.max_anchor_age,
+                    sidecar.marker,
+                    config.marker,
                 ),
             ));
         }
-        if sidecar.uniqueness_window.is_some() && sidecar.publisher != config.publisher {
+        if sidecar.consensus.is_some() && sidecar.publisher != config.publisher {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -607,7 +611,7 @@ impl<I: SigilStore> Ledger<I> {
         // older retained entries are history for rebuilding past windows.
         let expired_prefix = blocks
             .len()
-            .saturating_sub(config.uniqueness_window as usize);
+            .saturating_sub(config.consensus.uniqueness_window as usize);
         let window_nullifiers: Vec<Nullifier> = blocks
             .iter()
             .skip(expired_prefix)
@@ -711,7 +715,7 @@ impl<I: SigilStore> Ledger<I> {
         let (leaves, _) = self.window.history_counts();
         // `leaves` history leaves means tip ordinal `leaves - 1`; on-grid ⇔
         // `(leaves - 1) ≡ B-1 (mod B)` ⇔ `leaves % B == 0`.
-        if leaves == 0 || leaves % self.config.uniqueness_window as u64 != 0 {
+        if leaves == 0 || leaves % self.config.consensus.uniqueness_window as u64 != 0 {
             return Ok(());
         }
         let entry = self
@@ -757,8 +761,8 @@ impl<I: SigilStore> Ledger<I> {
             trail: self.trail.clone(),
             sigils: Some(self.sigils.checkpoint()),
             history_counts: Some(self.window.history_counts()),
-            uniqueness_window: Some(self.config.uniqueness_window),
-            max_anchor_age: Some(self.config.max_anchor_age),
+            consensus: Some(self.config.consensus),
+            marker: self.config.marker.to_string(),
             publisher: self.config.publisher,
         }
     }
@@ -792,7 +796,7 @@ impl<I: SigilStore> Ledger<I> {
         // Leaf count 0 is the MMR before its genesis leaf: never a root this
         // ledger had, so never fresh.
         let earliest_fresh_leaves = tip_leaves
-            .saturating_sub(u64::from(self.config.max_anchor_age).saturating_sub(1))
+            .saturating_sub(u64::from(self.config.consensus.max_anchor_age).saturating_sub(1))
             .max(1);
         (earliest_fresh_leaves..=tip_leaves)
             .map(|leaves| {
@@ -819,7 +823,7 @@ impl<I: SigilStore> Ledger<I> {
     /// the window is not yet full.
     fn leaving_window(&self) -> Vec<Nullifier> {
         let live = self.blocks.len() - self.expired_prefix;
-        if live >= self.config.uniqueness_window as usize {
+        if live >= self.config.consensus.uniqueness_window as usize {
             self.blocks[self.expired_prefix].nullifiers()
         } else {
             Vec::new()
@@ -880,7 +884,7 @@ impl<I: SigilStore> Ledger<I> {
     /// The scan loop presents every DA block, with or without publications,
     /// and heights may skip in direct callers. Only blocks that contribute at least one accepted
     /// nullifier occupy a slot in the uniqueness window; see
-    /// [`LedgerConfig::uniqueness_window`].
+    /// the consensus `B` ([`LedgerConfig::consensus`]).
     ///
     /// `height` normally increases, but after a DA reorganisation the scanner
     /// rescans from the fork point: the ledger is never rolled back, and a
@@ -947,7 +951,9 @@ impl<I: SigilStore> Ledger<I> {
             });
             // Consensus expiry: entries sliding past B leave the SMT (but stay
             // retained in the deque, marked by `expired_prefix`).
-            while self.blocks.len() - self.expired_prefix > self.config.uniqueness_window as usize {
+            while self.blocks.len() - self.expired_prefix
+                > self.config.consensus.uniqueness_window as usize
+            {
                 let expired = self.blocks[self.expired_prefix].nullifiers();
                 self.window.expire(&expired);
                 self.expired_prefix += 1;
@@ -1338,7 +1344,7 @@ impl<I: SigilStore> Ledger<I> {
             history: self.window.history(),
             live_smt: self.window.smt(),
             store: self.snapshot_store.as_ref(),
-            uniqueness_window: self.config.uniqueness_window,
+            uniqueness_window: self.config.consensus.uniqueness_window,
         }
     }
 }
@@ -1650,7 +1656,7 @@ mod tests {
     #[test]
     fn a_configured_max_anchor_age_bounds_anchor_freshness() {
         let mut node: Ledger<Archival> = Ledger::new(LedgerConfig {
-            max_anchor_age: 3,
+            consensus: Consensus::new(3, 8),
             ..LedgerConfig::new(8)
         });
         for height in 1..3 {
@@ -2183,10 +2189,10 @@ mod tests {
         assert_eq!(node.accepted_root(&other), None);
     }
 
-    /// The consensus parameters are part of the checkpoint: reopening a
-    /// directory under another `B` or `A` is refused.
+    /// The consensus and the DA marker are part of the checkpoint: reopening
+    /// a directory under another version, `A`, `B` or marker is refused.
     #[test]
-    fn reopening_under_other_consensus_parameters_is_refused() {
+    fn reopening_under_another_consensus_is_refused() {
         let dir = std::env::temp_dir().join("scsv_consensus_parameters_test");
         let _ = std::fs::remove_dir_all(&dir);
         let config = LedgerConfig::new(4);
@@ -2197,12 +2203,26 @@ mod tests {
         for other in [
             LedgerConfig::new(5),
             LedgerConfig {
-                max_anchor_age: config.max_anchor_age - 1,
+                consensus: Consensus {
+                    max_anchor_age: config.consensus.max_anchor_age - 1,
+                    ..config.consensus
+                },
+                ..config
+            },
+            LedgerConfig {
+                consensus: Consensus {
+                    version: config.consensus.version + 1,
+                    ..config.consensus
+                },
+                ..config
+            },
+            LedgerConfig {
+                marker: "5c06",
                 ..config
             },
         ] {
             let Err(err) = Ledger::<Archival>::open(other, dir.clone()) else {
-                panic!("reopening under other consensus parameters must fail");
+                panic!("reopening under another consensus must fail");
             };
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }

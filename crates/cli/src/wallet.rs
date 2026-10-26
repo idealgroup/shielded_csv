@@ -42,7 +42,7 @@ use clap::{ArgAction, ArgMatches, Args, Subcommand};
 use secp256k1::XOnlyPublicKey;
 
 use glass_core::ledger::StateRoot;
-use glass_core::parameters::{MAX_ANCHOR_AGE, UNIQUENESS_WINDOW};
+use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE, UNIQUENESS_WINDOW};
 use glass_core::resource::value::Value;
 use glass_node::config::Config;
 use glass_wallet::request::{Chain, PaymentRequest};
@@ -269,12 +269,14 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
             .map(|key| parse_key("--publisher-key", &key))
             .transpose()?,
         validator_url: validator_url.or(file.wallet_validator()),
-        uniqueness_window: uniqueness_window
-            .or(file.uniqueness_window)
-            .unwrap_or(UNIQUENESS_WINDOW),
-        max_anchor_age: max_anchor_age
-            .or(file.max_anchor_age)
-            .unwrap_or(MAX_ANCHOR_AGE),
+        consensus: Consensus::new(
+            max_anchor_age
+                .or(file.max_anchor_age)
+                .unwrap_or(MAX_ANCHOR_AGE),
+            uniqueness_window
+                .or(file.uniqueness_window)
+                .unwrap_or(UNIQUENESS_WINDOW),
+        ),
         explorer: explorer.or(file.wallet.explorer),
     };
     let keyfile = keyfile
@@ -284,6 +286,7 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
     if let Commands::Status = command {
         let status = WalletService::publisher_status(&network, ReqwestTransport::shared()).await?;
         println!("publisher status");
+        println!("  consensus version: {}", status.consensus_version);
         println!("  pending:           {}", status.pending);
         println!("  uniqueness window: {}", status.uniqueness_window);
         println!("  max anchor age:    {}", status.max_anchor_age);

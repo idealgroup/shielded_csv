@@ -42,6 +42,7 @@ use glass_core::hash::{Digest, hash_bytes};
 use glass_core::ledger::{
     BlockOutcome, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, SigilStore, share,
 };
+use glass_core::parameters::Consensus;
 use glass_core::resource::id::PublicKey;
 
 pub mod server;
@@ -177,7 +178,7 @@ impl<D: NullifierDa> Publisher<D, Pruned> {
 
     fn validator_config(config: PublisherConfig) -> LedgerConfig {
         LedgerConfig {
-            max_anchor_age: config.max_anchor_age,
+            consensus: Consensus::new(config.max_anchor_age, config.uniqueness_window),
             ..LedgerConfig::new(config.uniqueness_window)
         }
     }

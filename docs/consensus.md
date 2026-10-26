@@ -84,7 +84,7 @@ they outweigh the retained blocks; then the retained blocks are written to
 the next `blocks.<n+1>.log`, synced, the sidecar switched to it, and only
 then the old file removed. Open removes whichever of the two a crash left
 behind. An unbounded-retention archive never drops a block, so it never
-rewrites the log. This layout is sidecar format 10; a directory written in an
+rewrites the log. This layout is sidecar format 12; a directory written in an
 earlier format is refused like any other and re-synced, not migrated.
 
 ### System parameters and the two windows
@@ -96,7 +96,8 @@ configs, `--max-anchor-age` and `--uniqueness-window` on the node and wallet);
 `MAX_ANCHOR_AGE` and `UNIQUENESS_WINDOW` in `crates/core/src/parameters.rs` are
 only the defaults. Shipped networks run `uniqueness_window = 200` and
 `max_anchor_age = 100`. The ledger sidecar records both, and `Ledger::open`
-refuses a data directory written under other values (exit 65, as above).
+refuses a data directory written under other values (exit 65, as above); see
+[Consensus version](#consensus-version).
 
 - **A** (`max_anchor_age`) — anchor freshness. `Ledger::ingest_block` rejects a
   sigil whose `anchor` is not one of the last A roots of its own history, and
@@ -112,7 +113,7 @@ refuses a data directory written under other values (exit 65, as above).
   follows from this. Retention does **not** change the root.
 
 Nodes, `WalletService` and the CLI refuse at startup a pair outside
-`1 ≤ A ≤ B` (`parameters::check_window_bounds`; `A = B` is allowed). Lifetime
+`1 ≤ A ≤ B` (`Consensus::check_bounds`; `A = B` is allowed). Lifetime
 uniqueness never depends on `A`, but two other rules need `A ≤ B`, both tight at
 `A = B`:
 
@@ -137,6 +138,37 @@ sigil's anchor, and consensus admits a landing up to `A` blocks after that
 anchor — the ratchetability bound above. There is no
 rangeless case: an account bound to the genesis root ranges from the genesis
 leaf, like any other account from its anchor's newest leaf.
+
+### Consensus version
+
+A network is identified by its `Consensus` (`crates/core/src/parameters.rs`):
+`CONSENSUS_VERSION`, which any change to a hash preimage, wire or persistence
+format, ingest rule or relation bumps, together with its `A` and `B`. Two parties
+agree on which sigils the ledger accepts, and so on every root, only if all
+three match. On chain, networks are already kept apart by the DA txid marker
+(`marker`): a node scans only transactions whose txid starts with it, so the
+ledger and its roots do not commit to the consensus. The marker is node-only
+DA identity: nodes scanning different markers see different transactions and
+diverge, so a node treats it like the consensus; wallets never see it.
+
+The consensus travels with every root a wallet relies on and every status:
+
+- The ledger sidecar records the consensus and the marker, and `Ledger::open`
+  refuses a data directory written under another version, `A`, `B` or marker.
+  `glass node` then exits 65 and the deploy moves the data directory aside and
+  re-syncs, so a version bump re-syncs every node.
+- The validator answers `GET /root/{root}` with a `RootAttestation`: the signed
+  root with its ledger's consensus and marker. `ValidatorClient::attest`
+  refuses one made under another consensus than the wallet's
+  (`Error::OtherConsensus`), so no root is accepted across a mismatch.
+- The publisher, vRPC and archive report `consensus_version`, `max_anchor_age`,
+  `uniqueness_window` and `marker` in `/status`. `WalletService::publish`
+  compares the publisher's consensus with the wallet's once per process, after
+  signing and before its first submission, and refuses a mismatch
+  (`Error::OtherConsensus`).
+
+A wallet's version is always the build's `CONSENSUS_VERSION`; its `A` and `B`
+come from its configuration.
 
 ### DA reorganisations: the ledger never rolls back
 

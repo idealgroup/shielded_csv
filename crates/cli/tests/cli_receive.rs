@@ -108,6 +108,7 @@ async fn glass(dir: &Path, keyfile: &Path, args: &[&str]) -> (bool, String, Stri
             .arg("wallet")
             .arg("--keyfile")
             .arg(&keyfile)
+            .args(["--uniqueness-window", &WINDOW.to_string()])
             .args(&args)
             .output()
             .expect("the glass binary runs");

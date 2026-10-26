@@ -11,7 +11,9 @@ use tokio::sync::Mutex;
 use glass_core::archive::Archive;
 use glass_core::claim::sigil::{Nullifier, PublisherKey};
 use glass_core::ledger::StateRoot;
-use glass_core::parameters::InvalidWindowBounds;
+use glass_core::parameters::{
+    CONSENSUS_VERSION, Consensus, ConsensusMismatch, InvalidWindowBounds,
+};
 use glass_core::resource::value::Value;
 use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{Vrpc, VrpcConfig};
@@ -21,6 +23,7 @@ use glass_node::da::{NullifierDa, NullifierScanner};
 use glass_node::publications::{PublicationIndex, PublishedBlock};
 use glass_node::publisher::{Publisher, PublisherConfig};
 use glass_node::testing::spawn_router;
+use glass_wallet::publisher::PublisherStatus;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
     Binding, Delivered, Destination, Error, Event, Handoff, LedgerStateAdvance, Origin,
@@ -33,6 +36,9 @@ use glass_wallet::{Direction, Network, Status, WalletError, WalletService};
 /// The consensus window every node runs: the smallest window a
 /// network may configure, the maximum anchor age `A`.
 const B: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
+
+/// The consensus every node and wallet runs.
+const CONSENSUS: Consensus = Consensus::new(glass_core::parameters::MAX_ANCHOR_AGE, B);
 
 struct Nodes {
     da: MemoryDa,
@@ -95,8 +101,7 @@ impl Nodes {
                 ))
                 .await,
             ),
-            uniqueness_window: B,
-            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            consensus: CONSENSUS,
             explorer: Some("https://explorer.test/".into()),
         };
         Self {
@@ -810,7 +815,7 @@ async fn deliver_and_receive_move_proofs_through_the_courier() {
 async fn a_max_anchor_age_above_the_uniqueness_window_is_refused() {
     let nodes = Nodes::start().await;
     let network = Network {
-        max_anchor_age: B + 1,
+        consensus: Consensus::new(B + 1, B),
         ..nodes.network.clone()
     };
     assert!(matches!(
@@ -993,24 +998,37 @@ async fn a_failed_delivery_is_marked_and_left_to_the_user() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A publisher that answers every `POST /tx` with `status` and `body`,
-/// counting the submissions.
+/// A publisher on `consensus` that answers every `POST /tx` with `status`
+/// and `body`, counting the submissions.
 async fn stub_publisher(
+    consensus: Consensus,
     status: axum::http::StatusCode,
     body: &'static str,
 ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = hits.clone();
-    let router = axum::Router::new().route(
-        "/tx",
-        axum::routing::post(move || {
-            let counted = counted.clone();
-            async move {
-                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                (status, body)
-            }
-        }),
-    );
+    let router = axum::Router::new()
+        .route(
+            "/status",
+            axum::routing::get(move || async move {
+                axum::Json(PublisherStatus {
+                    consensus_version: consensus.version,
+                    pending: 0,
+                    uniqueness_window: consensus.uniqueness_window,
+                    max_anchor_age: consensus.max_anchor_age,
+                })
+            }),
+        )
+        .route(
+            "/tx",
+            axum::routing::post(move || {
+                let counted = counted.clone();
+                async move {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (status, body)
+                }
+            }),
+        );
     (spawn_router(router).await, hits)
 }
 
@@ -1021,6 +1039,7 @@ async fn a_conflicting_sigil_at_the_publisher_is_an_error() {
     let nodes = Nodes::start().await;
     let (alice, _) = nodes.wallet().await;
     let (url, _) = stub_publisher(
+        CONSENSUS,
         axum::http::StatusCode::CONFLICT,
         "conflict: a different sigil under this nullifier is queued or in flight",
     )
@@ -1048,6 +1067,72 @@ async fn a_conflicting_sigil_at_the_publisher_is_an_error() {
     assert!(alice.wallet().pending_receipt().is_none());
 }
 
+/// A publisher on another consensus is refused before anything is
+/// submitted to it; the sigil stays signed and pending.
+#[tokio::test]
+async fn a_publisher_on_another_consensus_is_refused() {
+    let nodes = Nodes::start().await;
+    let (alice, _) = nodes.wallet().await;
+    let theirs = Consensus {
+        version: CONSENSUS_VERSION + 1,
+        ..CONSENSUS
+    };
+    let (url, hits) = stub_publisher(theirs, axum::http::StatusCode::OK, "").await;
+    let storage = MemoryStorage::new();
+    storage.save(&alice.wallet().to_keyfile()).await.unwrap();
+    let mut alice = WalletService::open(
+        Network {
+            publisher: url,
+            ..nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, alice.address());
+    alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
+    assert!(matches!(
+        alice.publish().await,
+        Err(Error::OtherConsensus(ConsensusMismatch { ours, theirs: served }))
+            if ours == CONSENSUS && served == theirs
+    ));
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(alice.ratchet_pending());
+}
+
+/// A wallet configured for another consensus than the nodes' is refused by
+/// the validator before it signs anything.
+#[tokio::test]
+async fn a_validator_on_another_consensus_is_refused() {
+    let nodes = Nodes::start().await;
+    let (alice, _) = nodes.wallet().await;
+    let ours = Consensus::new(B - 1, B);
+    let storage = MemoryStorage::new();
+    storage.save(&alice.wallet().to_keyfile()).await.unwrap();
+    let mut alice = WalletService::open(
+        Network {
+            consensus: ours,
+            ..nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, alice.address());
+    alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
+    assert!(matches!(
+        alice.publish().await,
+        Err(Error::OtherConsensus(mismatch))
+            if mismatch == ConsensusMismatch { ours, theirs: CONSENSUS }
+    ));
+    assert!(!alice.ratchet_pending());
+    assert_eq!(nodes.publisher.lock().await.pending(), 0);
+}
+
 /// `pay` resends a sigil the publisher answers `429 backlogged` until its
 /// timeout, then reports the backlog with the sigil still pending.
 #[tokio::test]
@@ -1055,6 +1140,7 @@ async fn pay_resends_a_backlogged_sigil_until_its_timeout() {
     let nodes = Nodes::start().await;
     let (alice, _) = nodes.wallet().await;
     let (url, hits) = stub_publisher(
+        CONSENSUS,
         axum::http::StatusCode::TOO_MANY_REQUESTS,
         "backlogged: the queue is too long for this anchor to stay admissible; resend later",
     )

@@ -268,8 +268,10 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         validator,
         publisher_key,
         validator_url: config.validator_url,
-        uniqueness_window: config.uniqueness_window,
-        max_anchor_age: config.max_anchor_age,
+        consensus: glass_core::parameters::Consensus::new(
+            config.max_anchor_age,
+            config.uniqueness_window,
+        ),
         explorer: config.explorer,
     })
 }
@@ -942,7 +944,8 @@ impl GlassWallet {
         })
     }
 
-    /// The publisher's status: `{ pending, uniqueness_window, max_anchor_age }`.
+    /// The publisher's status:
+    /// `{ consensus_version, pending, uniqueness_window, max_anchor_age }`.
     pub async fn status(&self) -> Result<JsValue, JsValue> {
         let service = self.service.clone();
         let status = service.borrow().status().await.map_err(error)?;

@@ -6,7 +6,7 @@
 //!
 //! Routes:
 //! - `GET /health`          — liveness probe.
-//! - `GET /status`          — tip height (JSON).
+//! - `GET /status`          — consensus, DA marker and tip height (JSON).
 //! - `GET /inclusion/{hex}` — an [`InclusionResponse`](glass_core::vrpc::InclusionResponse)
 //!   for a nullifier given as 64 hex chars (bincode); 404 if never accepted.
 //! - `GET /non-inclusion-range/{hex}/{anchor}` — a range non-inclusion proof
@@ -43,6 +43,14 @@ pub type SharedArchive = Arc<Mutex<Archive>>;
 
 #[derive(Serialize)]
 struct StatusResponse {
+    /// The consensus rules' version.
+    consensus_version: u32,
+    /// The consensus uniqueness window `B`, in nullifier-bearing blocks.
+    uniqueness_window: u32,
+    /// The consensus maximum anchor age `A`, in nullifier-bearing blocks.
+    max_anchor_age: u32,
+    /// The DA txid marker the node scans for (hex).
+    marker: &'static str,
     /// Last ingested DA height, or `null` before the first block.
     tip_height: Option<u32>,
 }
@@ -93,7 +101,12 @@ async fn status<A: ArchiveApi + Send + 'static>(
     State(archive): State<Arc<Mutex<A>>>,
 ) -> impl IntoResponse {
     let archive = archive.lock().await;
+    let config = archive.ledger_config();
     Json(StatusResponse {
+        consensus_version: config.consensus.version,
+        uniqueness_window: config.consensus.uniqueness_window,
+        max_anchor_age: config.consensus.max_anchor_age,
+        marker: config.marker,
         tip_height: archive.tip_height(),
     })
 }

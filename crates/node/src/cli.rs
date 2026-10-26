@@ -55,6 +55,7 @@ use glass_core::ledger::{
     Archival, Cursor, Ledger, LedgerConfig, Pruned, SCAN_TRAIL_LEN, SharedLedger, SigilStore,
     StateRoot, share,
 };
+use glass_core::parameters::Consensus;
 use glass_core::resource::id::PublicKey;
 use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{FullVrpc, Vrpc, VrpcConfig};
@@ -94,14 +95,13 @@ pub struct NodeArgs {
 /// Everything resolved from CLI + config + defaults.
 struct Settings {
     da: String,
-    /// Consensus uniqueness window `B`, shared by every service.
-    uniqueness_window: u32,
-    /// Consensus maximum anchor age `A`, shared by every service.
-    max_anchor_age: u32,
+    /// The consensus every service runs, persisted with the ledger.
+    consensus: Consensus,
     /// The one publisher whose bundles the ledger accepts.
     publisher_key: PublicKey,
     secret: Option<String>,
-    marker: String,
+    /// The DA txid marker (hex), persisted with the ledger.
+    marker: &'static str,
     publisher: Option<PublisherSettings>,
     vrpc: Option<VrpcSettings>,
     archive: Option<ArchiveSettings>,
@@ -242,15 +242,15 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         .max_anchor_age
         .or(file.max_anchor_age)
         .unwrap_or(glass_core::parameters::MAX_ANCHOR_AGE);
-    glass_core::parameters::check_window_bounds(max_anchor_age, uniqueness_window)?;
+    let consensus = Consensus::new(max_anchor_age, uniqueness_window);
+    consensus.check_bounds()?;
 
     let settings = Settings {
         da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
-        uniqueness_window,
-        max_anchor_age,
+        consensus,
         publisher_key,
         secret: opts.secret.or(file.secret),
-        marker: opts.marker.or(file.marker).unwrap_or_default(),
+        marker: opts.marker.or(file.marker).unwrap_or_default().leak(),
         publisher: file
             .publisher
             .enable
@@ -544,13 +544,14 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     // then the shared ledger retains everything (the archive "stores
     // everything"), and the vRPC served from it can prove over any gap too.
     let vrpc_config = VrpcConfig {
-        uniqueness_window: settings.uniqueness_window,
-        max_anchor_age: settings.max_anchor_age,
-        retention: v_cfg.map_or(settings.uniqueness_window, |v| v.retention),
+        uniqueness_window: settings.consensus.uniqueness_window,
+        max_anchor_age: settings.consensus.max_anchor_age,
+        retention: v_cfg.map_or(settings.consensus.uniqueness_window, |v| v.retention),
     };
     let ledger_config = match a_cfg {
         Some(a) => archive_config(settings, a),
         None => LedgerConfig {
+            marker: settings.marker,
             publisher: Some(settings.publisher_key),
             ..Vrpc::ledger_config(vrpc_config)
         },
@@ -562,14 +563,13 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     let index = open_index(data_dir.as_deref())?;
     let publisher_config = |p: &PublisherSettings| PublisherConfig {
         max_bundle_size: p.bundle,
-        uniqueness_window: settings.uniqueness_window,
-        max_anchor_age: settings.max_anchor_age,
+        uniqueness_window: settings.consensus.uniqueness_window,
+        max_anchor_age: settings.consensus.max_anchor_age,
     };
     println!(
-        "services [{label}] share one {} ledger (B={}, A={}, retention {})",
+        "services [{label}] share one {} ledger under consensus {} (retention {})",
         if a_cfg.is_some() { "full" } else { "pruned" },
-        settings.uniqueness_window,
-        settings.max_anchor_age,
+        settings.consensus,
         if a_cfg.is_some() {
             "unbounded".to_string()
         } else {
@@ -659,9 +659,10 @@ fn open_publisher<D: NullifierDa, S: SigilStore>(
 fn archive_config(settings: &Settings, archive: &ArchiveSettings) -> LedgerConfig {
     LedgerConfig {
         persist_snapshots: archive.persist_snapshots,
-        max_anchor_age: settings.max_anchor_age,
+        consensus: settings.consensus,
+        marker: settings.marker,
         publisher: Some(settings.publisher_key),
-        ..LedgerConfig::unbounded_retention(settings.uniqueness_window)
+        ..LedgerConfig::unbounded_retention(settings.consensus.uniqueness_window)
     }
 }
 
@@ -911,7 +912,7 @@ async fn commit_all<D: NullifierDa>(
 }
 
 /// Exit status (sysexits' `EX_DATAERR`) for a data directory this binary
-/// cannot resume: an older on-disk format, a changed consensus window, a
+/// cannot resume: an older on-disk format, a changed consensus or DA marker, a
 /// switch between archival and pruned, a corrupt file, or a DA reorganisation
 /// deeper than the scan trail. Every such error says the remedy is a re-sync
 /// into a fresh directory, so a supervisor can act on this status without
@@ -1105,7 +1106,7 @@ async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
     let da: &'static AnnexDa = Box::leak(Box::new(AnnexDa::new(
         secret_key,
         backend,
-        &settings.marker,
+        settings.marker,
     )?));
 
     let services = build_services(&settings, da)?;
@@ -1136,11 +1137,10 @@ mod tests {
     async fn scanning_node(da: &MemoryDa) -> Services<MemoryDa> {
         let settings = Settings {
             da: "memory".into(),
-            uniqueness_window: 200,
-            max_anchor_age: 100,
+            consensus: Consensus::new(100, 200),
             publisher_key: test_publisher().public(),
             secret: None,
-            marker: String::new(),
+            marker: "",
             publisher: None,
             vrpc: Some(VrpcSettings {
                 addr: String::new(),

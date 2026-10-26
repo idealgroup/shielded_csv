@@ -14,6 +14,7 @@ use secp256k1::{Keypair, Message, SECP256K1, SecretKey, XOnlyPublicKey, schnorr}
 use serde::{Deserialize, Serialize};
 
 use crate::ledger::{Ledger, SigilStore, StateRoot};
+use crate::parameters::Consensus;
 
 /// The BIP340 message a validator signs to attest `root`.
 fn signing_message(root: &StateRoot) -> Message {
@@ -99,6 +100,18 @@ impl SignedRoot {
     pub fn attested(&self, expected_validator: &XOnlyPublicKey) -> Option<AttestedRoot> {
         self.checked_root(expected_validator).map(AttestedRoot)
     }
+}
+
+/// A validator's answer to a request for a root's signature: the
+/// [`SignedRoot`], with the consensus and DA marker its ledger runs. A
+/// signature is worth something only to a party on the validator's
+/// consensus, so a client compares `consensus` with its own before using it;
+/// a node relaying it compares `marker` too, which wallets ignore.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootAttestation {
+    pub signed: SignedRoot,
+    pub consensus: Consensus,
+    pub marker: String,
 }
 
 /// A [`StateRoot`] with a verified signature by the key its maker checked it

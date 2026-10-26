@@ -46,7 +46,7 @@ use glass_core::account::BalanceError;
 use glass_core::claim::sigil::{Nullifier, verify_receipt};
 use glass_core::hash::Digest;
 use glass_core::ledger::{StateRoot, mmr::MmrConsistencyProof};
-use glass_core::parameters::{InvalidWindowBounds, check_window_bounds};
+use glass_core::parameters::{Consensus, ConsensusMismatch, InvalidWindowBounds};
 use glass_core::relations::exclusion::ExclusionEvidence;
 use glass_core::resource::{
     id::{Address, PublicKey},
@@ -83,10 +83,11 @@ pub struct Network {
     /// Validator REST endpoint: the only service that has to hold that
     /// validator's key.
     pub validator_url: Option<String>,
-    /// The consensus uniqueness window `B`.
-    pub uniqueness_window: u32,
-    /// The consensus maximum anchor age `A`.
-    pub max_anchor_age: u32,
+    /// The consensus the wallet runs: always this build's
+    /// [`CONSENSUS_VERSION`](glass_core::parameters::CONSENSUS_VERSION), with
+    /// the network's maximum anchor age `A` and uniqueness window `B`
+    /// ([`Consensus::new`]). The publisher and validator must run the same.
+    pub consensus: Consensus,
     /// The block explorer of the DA chain, e.g. [`MUTINYNET_EXPLORER`], for
     /// [`WalletService::explorer_url`]; `None` links nothing.
     pub explorer: Option<String>,
@@ -422,6 +423,9 @@ pub enum Error {
     PublisherBacklogged,
     /// The publisher holds a different sigil under this account's key.
     PublisherConflict,
+    /// The publisher or validator runs another consensus than the
+    /// [`Network`]'s.
+    OtherConsensus(ConsensusMismatch),
     /// The finalisation's sigil is not on the ledger (yet).
     NotOnLedger,
     /// No finalisation awaits its ratchet.
@@ -481,6 +485,7 @@ impl std::fmt::Display for Error {
                  signed by an older copy of this wallet; the account is stuck until the \
                  publisher's operator intervenes"
             ),
+            Error::OtherConsensus(e) => AttestError::OtherConsensus(*e).fmt(f),
             Error::PublisherBacklogged => write!(
                 f,
                 "the publisher is backlogged; the finalisation stays pending — publish again later"
@@ -539,6 +544,7 @@ impl From<AttestError> for Error {
             AttestError::Untrusted => Error::UntrustedRoot,
             AttestError::NotAValidator => Error::NotAValidator,
             AttestError::WrongValidator { served } => Error::WrongValidator { served },
+            AttestError::OtherConsensus(e) => Error::OtherConsensus(e),
         }
     }
 }
@@ -590,6 +596,9 @@ pub struct WalletService {
     clock: Option<Clock>,
     listeners: Vec<Listener>,
     seen: HashSet<Digest>,
+    /// Whether the publisher's consensus has matched the [`Network`]'s,
+    /// which [`Self::publish`] checks once.
+    consensus_checked: bool,
 }
 
 /// How long [`WalletService::pay`] waits between asks for its sigil.
@@ -610,7 +619,7 @@ impl WalletService {
         transport: SharedTransport,
         storage: Box<dyn Storage>,
     ) -> Result<(Self, Created), Error> {
-        check_window_bounds(network.max_anchor_age, network.uniqueness_window)?;
+        network.consensus.check_bounds()?;
         if storage.load().await?.is_some() {
             return Err(Error::WalletExists(storage.describe()));
         }
@@ -625,6 +634,9 @@ impl WalletService {
                         Err(AttestError::Client(e)) => Err(Some(format!(
                             "could not reach the validator ({e}); creating the account offline"
                         ))),
+                        Err(AttestError::OtherConsensus(e)) => {
+                            return Err(Error::OtherConsensus(e));
+                        }
                         Err(_) => Err(Some(
                             "the pinned validator did not attest the vRPC's root; ignoring it"
                                 .to_string(),
@@ -650,6 +662,7 @@ impl WalletService {
             clock: default_clock(),
             listeners: Vec::new(),
             seen: HashSet::new(),
+            consensus_checked: false,
         };
         service.persist().await?;
         let created = Created {
@@ -667,7 +680,7 @@ impl WalletService {
         transport: SharedTransport,
         storage: Box<dyn Storage>,
     ) -> Result<Self, Error> {
-        check_window_bounds(network.max_anchor_age, network.uniqueness_window)?;
+        network.consensus.check_bounds()?;
         let bytes = storage
             .load()
             .await?
@@ -681,6 +694,7 @@ impl WalletService {
             clock: default_clock(),
             listeners: Vec::new(),
             seen: HashSet::new(),
+            consensus_checked: false,
         })
     }
 
@@ -995,7 +1009,9 @@ impl WalletService {
     /// has gone stale — no block will ever accept it — does the wallet prove
     /// it dead against the validator's root, drop it, and sign afresh, once. A sigil is persisted before it is
     /// submitted, so whatever the publisher answers a retry resends that
-    /// same sigil; any other submit failure leaves it pending.
+    /// same sigil; any other submit failure leaves it pending. Before its
+    /// first submission the wallet checks the publisher runs its consensus:
+    /// the same version, `A` and `B`.
     ///
     /// A fresh signing first proves the next nullifier unspent over the
     /// key's lifetime and moves the wallet onto the root that range reaches,
@@ -1031,6 +1047,18 @@ impl WalletService {
                     tx
                 }
             };
+            if !self.consensus_checked {
+                let status = publisher.status().await?;
+                self.network
+                    .consensus
+                    .same_as(&Consensus {
+                        version: status.consensus_version,
+                        max_anchor_age: status.max_anchor_age,
+                        uniqueness_window: status.uniqueness_window,
+                    })
+                    .map_err(Error::OtherConsensus)?;
+                self.consensus_checked = true;
+            }
             match publisher.submit(&tx).await {
                 // The receipt: the publisher's promise that this sigil will
                 // be ingested.
@@ -1112,7 +1140,7 @@ impl WalletService {
         self.wallet.verify_lifetime_uniqueness(
             &range,
             &attested,
-            self.network.uniqueness_window,
+            self.network.consensus.uniqueness_window,
         )?;
         // The range ends at the root the validator attested; the sigil anchors there.
         let advance = self.advance_ledger_state(proofs, attested.root()).await?;
@@ -1155,8 +1183,8 @@ impl WalletService {
         self.wallet.abandon_dead_finalisation(
             &attested,
             &range,
-            self.network.uniqueness_window,
-            self.network.max_anchor_age,
+            self.network.consensus.uniqueness_window,
+            self.network.consensus.max_anchor_age,
         )?;
         Ok(())
     }
@@ -1188,7 +1216,7 @@ impl WalletService {
                 let tip = proofs.vrpc.non_inclusion(&Nullifier::RESERVED).await?;
                 let since_anchor = tip.proof.block.ordinal.saturating_sub(anchor_block);
                 Ok(RatchetOutcome::NotLanded {
-                    blocks_until_stale: u64::from(self.network.max_anchor_age)
+                    blocks_until_stale: u64::from(self.network.consensus.max_anchor_age)
                         .saturating_sub(since_anchor),
                 })
             }
@@ -1249,7 +1277,7 @@ impl WalletService {
             &attested,
             &consistency,
             exclusion,
-            self.network.uniqueness_window,
+            self.network.consensus.uniqueness_window,
         )?;
         if let Some(txid) = Self::locate_publication(proofs, &nullifier).await {
             self.wallet.link_publication(&nullifier, &txid);
@@ -1688,6 +1716,7 @@ impl WalletService {
                 validator: ValidatorClient::with_transport(
                     validator_url,
                     validator,
+                    network.consensus,
                     transport.clone(),
                 ),
             })),

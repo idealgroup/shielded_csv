@@ -8,7 +8,9 @@ da = "memory"
 # blocks (protocol parameters — identical on every node and every wallet).
 # Nodes and wallets refuse A above B: a bundle re-landed after a DA
 # reorganisation must change nothing, and a wallet cannot ratchet a sigil that
-# lands more than B blocks after its anchor.
+# lands more than B blocks after its anchor. With the build's consensus version
+# they identify the network: a node refuses a data directory written under
+# another (exit 65), and a wallet refuses a validator or publisher on another.
 uniqueness_window = 200
 max_anchor_age = 100
 
@@ -17,7 +19,8 @@ max_anchor_age = 100
 # scanners never see each other's publications. "5c05" = sigil-bundle v5
 # (each anchor written once per group of sigils sharing it); v4 carried an
 # anchor per sigil, v3 a stored Schnorr challenge, v2 hashed with SHA-256, v1
-# bundles were bare sigil lists.
+# bundles were bare sigil lists. A node records it with its ledger and refuses a
+# data directory written under another (exit 65); wallets ignore it.
 marker = "5c05"
 
 # Funded secret key (hex, 32 bytes); required for da = "mutinynet". Testnet keys only!

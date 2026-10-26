@@ -6,7 +6,7 @@
 //!
 //! Routes:
 //! - `GET /health`                 — liveness probe.
-//! - `GET /status`                 — window and tip height (JSON).
+//! - `GET /status`                 — consensus, DA marker and tip height (JSON).
 //! - `GET /non-inclusion/{hex}`    — a [`NonInclusionResponse`](glass_core::vrpc::NonInclusionResponse) for a nullifier
 //!   given as 64 hex chars (bincode).
 //! - `GET /non-inclusion-range/{hex}/{anchor}` — a
@@ -46,10 +46,14 @@ use glass_core::vrpc::VrpcService;
 
 #[derive(Serialize)]
 struct StatusResponse {
+    /// The consensus rules' version.
+    consensus_version: u32,
     /// The consensus uniqueness window `B`, in nullifier-bearing blocks.
     uniqueness_window: u32,
     /// The consensus maximum anchor age `A`, in nullifier-bearing blocks.
     max_anchor_age: u32,
+    /// The DA txid marker the node scans for (hex).
+    marker: &'static str,
     /// Last ingested DA height, or `null` before the first block.
     tip_height: Option<u32>,
 }
@@ -104,9 +108,12 @@ where
     S: SigilStore + Send + 'static,
 {
     let vrpc = vrpc.lock().await;
+    let config = *vrpc.ledger().lock().unwrap().config();
     Json(StatusResponse {
-        uniqueness_window: vrpc.uniqueness_window(),
-        max_anchor_age: vrpc.max_anchor_age(),
+        consensus_version: config.consensus.version,
+        uniqueness_window: config.consensus.uniqueness_window,
+        max_anchor_age: config.consensus.max_anchor_age,
+        marker: config.marker,
         tip_height: vrpc.tip_height(),
     })
 }

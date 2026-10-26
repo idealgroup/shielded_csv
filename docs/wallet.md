@@ -116,7 +116,11 @@ admits a sigil up to `A` blocks after its anchor. Recovery therefore depends on
 ratcheted, `abandon_dead_finalisation` would refuse it (`ExclusionRejected`),
 and send, mint and receive would stay blocked on `PublicationPending`.
 `WalletService::create` and `open` refuse a network whose `max_anchor_age`
-exceeds its `uniqueness_window` (`parameters::check_window_bounds`).
+exceeds its `uniqueness_window` (`Consensus::check_bounds`).
+The wallet runs `Network::consensus`, this build's `CONSENSUS_VERSION` with
+the configured `A` and `B`, and refuses a validator attestation or a publisher
+status made under another (`Error::OtherConsensus`; see
+[Consensus version](consensus.md#consensus-version)).
 Wallet construction from a keyfile also refuses a pending sigil whose
 exclusion range has no tiles, since the ratchet reads the range's last tile.
 

@@ -1,4 +1,10 @@
 //! Protocol-wide constants (`protocol.md`, "System parameters").
+//!
+//! A network is identified by its [`Consensus`]: the [`CONSENSUS_VERSION`]
+//! plus its `A` and `B`. Any change to a hash preimage, wire or persistence
+//! format, ingest rule or relation bumps [`CONSENSUS_VERSION`].
+
+use serde::{Deserialize, Serialize};
 
 /// The maximum age, in Shielded CSV blocks, of a sigil's `anchor`: ingest
 /// accepts an anchor only among the last `A` roots of its own history. The
@@ -11,8 +17,88 @@ pub const MAX_ANCHOR_AGE: u32 = 100;
 /// is a separate, per-node bound. The default; each network configures its own.
 pub const UNIQUENESS_WINDOW: u32 = 10000;
 
-// The defaults are one network's parameters, so they pass `check_window_bounds`.
+/// The version of the consensus rules this build runs.
+pub const CONSENSUS_VERSION: u32 = 1;
+
+// The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);
+
+/// The consensus a node or wallet runs: the rules' version and the network's
+/// `A` and `B`. Two parties agree on which sigils the ledger accepts, and so
+/// on every root, only if they run the same one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Consensus {
+    pub version: u32,
+    pub max_anchor_age: u32,
+    pub uniqueness_window: u32,
+}
+
+impl Consensus {
+    /// This build's version with the default `A` and `B`.
+    pub const DEFAULT: Self = Self::new(MAX_ANCHOR_AGE, UNIQUENESS_WINDOW);
+
+    /// This build's version with a network's `A` and `B`.
+    pub const fn new(max_anchor_age: u32, uniqueness_window: u32) -> Self {
+        Self {
+            version: CONSENSUS_VERSION,
+            max_anchor_age,
+            uniqueness_window,
+        }
+    }
+
+    /// Require `1 <= A <= B`.
+    pub fn check_bounds(&self) -> Result<(), InvalidWindowBounds> {
+        if 1 <= self.max_anchor_age && self.max_anchor_age <= self.uniqueness_window {
+            Ok(())
+        } else {
+            Err(InvalidWindowBounds {
+                max_anchor_age: self.max_anchor_age,
+                uniqueness_window: self.uniqueness_window,
+            })
+        }
+    }
+
+    /// Require `other`, a peer's consensus, to be this one.
+    pub fn same_as(&self, other: &Consensus) -> Result<(), ConsensusMismatch> {
+        if self == other {
+            Ok(())
+        } else {
+            Err(ConsensusMismatch {
+                ours: *self,
+                theirs: *other,
+            })
+        }
+    }
+}
+
+impl std::fmt::Display for Consensus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "(version {}, A={}, B={})",
+            self.version, self.max_anchor_age, self.uniqueness_window
+        )
+    }
+}
+
+/// A peer running another [`Consensus`] than ours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsensusMismatch {
+    pub ours: Consensus,
+    pub theirs: Consensus,
+}
+
+impl std::fmt::Display for ConsensusMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "consensus {} but the peer runs {}",
+            self.ours, self.theirs
+        )
+    }
+}
+
+impl std::error::Error for ConsensusMismatch {}
 
 /// A configured maximum anchor age `A` and uniqueness window `B` outside
 /// `1 <= A <= B`.
@@ -43,22 +129,6 @@ impl std::fmt::Display for InvalidWindowBounds {
 
 impl std::error::Error for InvalidWindowBounds {}
 
-/// Require `1 <= A <= B` of a configured maximum anchor age and uniqueness
-/// window.
-pub fn check_window_bounds(
-    max_anchor_age: u32,
-    uniqueness_window: u32,
-) -> Result<(), InvalidWindowBounds> {
-    if 1 <= max_anchor_age && max_anchor_age <= uniqueness_window {
-        Ok(())
-    } else {
-        Err(InvalidWindowBounds {
-            max_anchor_age,
-            uniqueness_window,
-        })
-    }
-}
-
 /// The largest amount, in satoshis, a balance or a coin may hold: every
 /// amount the relations produce is range-checked against it, on top of
 /// integer arithmetic that never wraps.
@@ -70,18 +140,37 @@ mod tests {
 
     #[test]
     fn the_max_anchor_age_may_reach_but_not_exceed_the_uniqueness_window() {
-        assert_eq!(check_window_bounds(200, 200), Ok(()));
+        assert_eq!(Consensus::new(200, 200).check_bounds(), Ok(()));
         assert_eq!(
-            check_window_bounds(201, 200),
+            Consensus::new(201, 200).check_bounds(),
             Err(InvalidWindowBounds {
                 max_anchor_age: 201,
                 uniqueness_window: 200
             })
         );
-        assert!(check_window_bounds(0, 200).is_err());
+        assert!(Consensus::new(0, 200).check_bounds().is_err());
+        assert_eq!(Consensus::DEFAULT.check_bounds(), Ok(()));
+    }
+
+    #[test]
+    fn a_consensus_is_the_same_only_in_version_a_and_b() {
+        let ours = Consensus::new(100, 200);
+        assert_eq!(ours.same_as(&Consensus::new(100, 200)), Ok(()));
+        let theirs = Consensus {
+            version: CONSENSUS_VERSION + 1,
+            ..ours
+        };
+        let mismatch = ours.same_as(&theirs).unwrap_err();
+        assert_eq!(mismatch, ConsensusMismatch { ours, theirs });
         assert_eq!(
-            check_window_bounds(MAX_ANCHOR_AGE, UNIQUENESS_WINDOW),
-            Ok(())
+            mismatch.to_string(),
+            format!(
+                "consensus (version {CONSENSUS_VERSION}, A=100, B=200) but the peer runs \
+                 (version {}, A=100, B=200)",
+                CONSENSUS_VERSION + 1
+            )
         );
+        assert!(ours.same_as(&Consensus::new(99, 200)).is_err());
+        assert!(ours.same_as(&Consensus::new(100, 201)).is_err());
     }
 }

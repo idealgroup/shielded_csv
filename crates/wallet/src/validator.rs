@@ -3,21 +3,24 @@
 //! The one place a wallet handles a signed root. Proofs come hash-only from
 //! any vRPC or archive; the root one verifies under is brought here, and
 //! what comes back is an [`AttestedRoot`]: that root, signed by the
-//! validator this client pins.
+//! validator this client pins, which runs the wallet's consensus.
 
 use crate::rpc::HttpClient;
 use crate::transport::SharedTransport;
 use glass_core::ledger::StateRoot;
-use glass_core::validator::{AttestedRoot, SignedRoot};
+use glass_core::parameters::{Consensus, ConsensusMismatch};
+use glass_core::validator::{AttestedRoot, RootAttestation};
 use secp256k1::XOnlyPublicKey;
 
 pub use crate::rpc::ClientError;
 
-/// A thin HTTP client for a validator endpoint, pinned to its key.
+/// A thin HTTP client for a validator endpoint, pinned to its key and the
+/// wallet's consensus.
 #[derive(Debug, Clone)]
 pub struct ValidatorClient {
     http: HttpClient,
     pubkey: XOnlyPublicKey,
+    consensus: Consensus,
 }
 
 /// Why a root came back unattested.
@@ -37,6 +40,9 @@ pub enum AttestError {
     WrongValidator {
         served: String,
     },
+    /// The validator runs another consensus than the wallet: its signature
+    /// is over another network's roots.
+    OtherConsensus(ConsensusMismatch),
 }
 
 impl std::fmt::Display for AttestError {
@@ -63,6 +69,11 @@ impl std::fmt::Display for AttestError {
                 f,
                 "the validator endpoint signs with key {served}, not the pinned validator key"
             ),
+            AttestError::OtherConsensus(e) => write!(
+                f,
+                "this wallet runs {e}; point the wallet at its own network's services, fix its \
+                 max_anchor_age and uniqueness_window, or upgrade the side on the older version"
+            ),
         }
     }
 }
@@ -71,11 +82,12 @@ impl std::error::Error for AttestError {}
 
 impl ValidatorClient {
     /// A client targeting `base_url`, e.g. `http://127.0.0.1:8120`, that
-    /// accepts only `pubkey`'s signatures.
-    pub fn new(base_url: impl Into<String>, pubkey: XOnlyPublicKey) -> Self {
+    /// accepts only `pubkey`'s signatures, made under `consensus`.
+    pub fn new(base_url: impl Into<String>, pubkey: XOnlyPublicKey, consensus: Consensus) -> Self {
         Self {
             http: HttpClient::new(base_url),
             pubkey,
+            consensus,
         }
     }
 
@@ -83,25 +95,32 @@ impl ValidatorClient {
     pub fn with_transport(
         base_url: impl Into<String>,
         pubkey: XOnlyPublicKey,
+        consensus: Consensus,
         transport: SharedTransport,
     ) -> Self {
         Self {
             http: HttpClient::with_transport(base_url, transport),
             pubkey,
+            consensus,
         }
     }
 
-    /// Have the validator attest exactly `root` (`GET /root/{hex}`).
+    /// Have the validator attest exactly `root` (`GET /root/{hex}`), under
+    /// the wallet's consensus.
     pub async fn attest(&self, root: &StateRoot) -> Result<AttestedRoot, AttestError> {
-        let signed: Option<SignedRoot> = self
+        let attestation: Option<RootAttestation> = self
             .http
             .get_optional(&format!("root/{}", hex::encode(root.digest())))
             .await
             .map_err(AttestError::Client)?;
-        let Some(signed) = signed else {
+        let Some(attestation) = attestation else {
             return Err(self.why_unknown().await);
         };
-        signed
+        self.consensus
+            .same_as(&attestation.consensus)
+            .map_err(AttestError::OtherConsensus)?;
+        attestation
+            .signed
             .attested(&self.pubkey)
             .filter(|attested| attested.root() == *root)
             .ok_or(AttestError::Untrusted)
@@ -153,7 +172,8 @@ mod tests {
         let base = spawn_router(router(key.clone(), ValidatorLedger::Pruned(ledger))).await;
 
         // The tip and an earlier root are both attested, each as itself.
-        let client = ValidatorClient::new(&base, key.public());
+        let consensus = LedgerConfig::new(4).consensus;
+        let client = ValidatorClient::new(&base, key.public(), consensus);
         assert_eq!(client.attest(&earlier).await.unwrap().root(), earlier);
         assert_eq!(client.attest(&tip).await.unwrap().root(), tip);
 
@@ -164,7 +184,7 @@ mod tests {
         ));
 
         // A genuine signature is worthless pinned to another key.
-        let stranger = ValidatorClient::new(&base, validator_key(4).public());
+        let stranger = ValidatorClient::new(&base, validator_key(4).public(), consensus);
         assert!(matches!(
             stranger.attest(&tip).await,
             Err(AttestError::Untrusted)
@@ -175,6 +195,20 @@ mod tests {
             stranger.attest(&StateRoot([0xab; 32])).await,
             Err(AttestError::WrongValidator { served })
                 if served == hex::encode(key.public().serialize())
+        ));
+
+        // The pinned validator's signature is refused under another
+        // consensus.
+        let elsewhere = Consensus {
+            version: consensus.version + 1,
+            ..consensus
+        };
+        assert!(matches!(
+            ValidatorClient::new(&base, key.public(), elsewhere)
+                .attest(&tip)
+                .await,
+            Err(AttestError::OtherConsensus(ConsensusMismatch { ours, theirs }))
+                if ours == elsewhere && theirs == consensus
         ));
     }
 
@@ -194,7 +228,11 @@ mod tests {
             Default::default(),
         ))
         .await;
-        let client = ValidatorClient::new(&base, validator_key(3).public());
+        let client = ValidatorClient::new(
+            &base,
+            validator_key(3).public(),
+            glass_core::parameters::Consensus::DEFAULT,
+        );
         assert!(matches!(
             client.attest(&StateRoot::genesis()).await,
             Err(AttestError::NotAValidator)

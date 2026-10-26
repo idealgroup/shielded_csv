@@ -11,12 +11,17 @@ checked between two roots the client already holds. `{nullifier}`, `{anchor}`,
 `{from}`, `{to}` and `{root}` are 64-char hex: a nullifier, or a history-MMR
 root the service looks up in its own history.
 
+The publisher, vRPC and archive report their node's consensus in `/status` as
+`consensus_version`, `max_anchor_age` (`A`) and `uniqueness_window` (`B`),
+with `marker`, the DA txid marker the node scans for (hex, as configured;
+empty when unset). See [Consensus version](docs/consensus.md#consensus-version).
+
 ## Publisher
 
 | Route | Returns |
 |---|---|
 | `GET /health` | `OK` |
-| `GET /status` | `{ pending, uniqueness_window, max_anchor_age }`: the queue length and the consensus parameters `B` and `A` |
+| `GET /status` | `{ consensus_version, pending, uniqueness_window, max_anchor_age, marker }`: the queue length, the consensus and the DA marker. A wallet compares the consensus with its own before its first submission and refuses a mismatch. |
 | `POST /tx` | Submit a wire-encoded `Transaction`; `200` once the sigil is accepted, which makes it certain to be ingested, with the 64-byte BIP340 receipt promising so (octet-stream; `receipt_message` in `claim::sigil`) — the same sigil again is accepted again, with the same receipt. Accepted means durable only when the node has a `data_dir` (`[archive]`, `[vrpc]` or `[publisher]`); without one the queue and publication log live in memory and a restart forgets them. Refusals start with a code word: `400` malformed/bad proof or signature; `409 in-ledger` nullifier spent for the next block; `409 conflict` a different sigil under the nullifier is queued or in flight; `422 stale` anchor older than the ledger's last `A` roots, so no block would accept it; `429 backlogged` too many bundles ahead for the anchor to stay admissible — resend later; `503 behind` anchor is a root this publisher has not seen yet (it may be behind the vRPC that signed it) — resend later. |
 
 ## vRPC
@@ -26,7 +31,7 @@ Non-inclusion and inclusion proofs within retention `B'`; same routes for pruned
 | Route | Returns |
 |---|---|
 | `GET /health` | `OK` |
-| `GET /status` | `{ uniqueness_window, max_anchor_age, tip_height }` |
+| `GET /status` | `{ consensus_version, uniqueness_window, max_anchor_age, marker, tip_height }` |
 | `GET /non-inclusion/{nullifier}` | Unspent *now* (window SMT), under the vRPC's tip root — used by `receive` to obtain the root the validator is asked to attest and the sender's anchor is checked against; `publish` gets the same statement as the last tile of its lifetime range. Wallet `init` creates an account offline. |
 | `GET /non-inclusion-range/{nullifier}/{anchor}` | Tiled lifetime-uniqueness range from the account anchor root `{anchor}` to the tip — fetched by `publish` with the wallet's own anchor; the response opens the anchor's newest block under that root and ends at the newest leaf of the root it names. `404` if the anchor is not in the vRPC's history or an older hop is out of reach (use archive). |
 | `GET /non-inclusion-range/{nullifier}/{anchor}/{end}` | The same, ending at the root `{end}` and verifying under it — what a prover fetches after its sigil landed, to reach a root within `B` of the landing block; the response's root is `{end}`. |
@@ -42,7 +47,7 @@ Full history, any gap. Standalone `Archive` or co-located `FullVrpc`.
 | Route | Returns |
 |---|---|
 | `GET /health` | `OK` |
-| `GET /status` | `{ tip_height }` |
+| `GET /status` | `{ consensus_version, uniqueness_window, max_anchor_age, marker, tip_height }` |
 | `GET /inclusion/{nullifier}` | Full-history inclusion of the *sigil* (ever accepted — finality). Two levels: a path from the leaf `H(nullifier ‖ cm(σ) ‖ sig ‖ publisher)` to its block's sigil-tree root, then the block's history leaf at its ordinal. Carries the account-state commitment, signature, and publisher the leaf is recomputed from, so it attests which transition landed, who published it, and in which block. The response's root is the one the ledger had right after that block, of which the block is the newest leaf — the root an account ratcheting on the sigil anchors at — however far the tip has moved since. The vRPC serves the same response within its retained blocks; the archive serves it over any gap. |
 | `GET /non-inclusion-range/{nullifier}/{anchor}` | Range non-inclusion from the anchor root, any gap. |
 | `GET /non-inclusion-range/{nullifier}/{anchor}/{end}` | Range non-inclusion from the anchor root ending at `{end}`, any gap. |
@@ -59,7 +64,7 @@ reads the ledger of the node it runs in.
 |---|---|
 | `GET /health` | `OK` |
 | `GET /status` | `{ validator }`: the x-only public key clients pin. |
-| `GET /root/{root}` | `SignedRoot` over exactly `{root}`, if this node's ledger has had it: its tip or any earlier root. `404` otherwise: the validator is behind the node that served the proof, or that node's root is not the ledger's. A signature states that the root was in the validator's history, not that it is the tip. |
+| `GET /root/{root}` | `RootAttestation { signed, consensus, marker }`: the `SignedRoot` over exactly `{root}`, if this node's ledger has had it: its tip or any earlier root, with the ledger's `Consensus` and DA marker. `404` otherwise: the validator is behind the node that served the proof, or that node's root is not the ledger's. A signature states that the root was in the validator's history, not that it is the tip. A wallet refuses an attestation made under another consensus (it ignores `marker`). |
 
 ## Courier
 

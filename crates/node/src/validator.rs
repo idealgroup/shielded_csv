@@ -8,9 +8,10 @@
 //! Routes:
 //! - `GET /health`      — liveness probe.
 //! - `GET /status`      — the validator key (JSON).
-//! - `GET /root/{root}` — a [`SignedRoot`](glass_core::validator::SignedRoot)
-//!   over the root given as 64 hex chars (bincode); 404 if this ledger has
-//!   not had it.
+//! - `GET /root/{root}` — a [`RootAttestation`]: the
+//!   [`SignedRoot`](glass_core::validator::SignedRoot) over the root given as
+//!   64 hex chars, with this ledger's consensus and DA marker (bincode); 404
+//!   if this ledger has not had it.
 
 use std::sync::Arc;
 
@@ -25,8 +26,8 @@ use serde::Serialize;
 
 use crate::archive::SharedArchive;
 use crate::rpc::{OCTET_STREAM, parse_root};
-use glass_core::ledger::{Archival, Pruned, SharedLedger, StateRoot};
-use glass_core::validator::{SignedRoot, ValidatorKey};
+use glass_core::ledger::{Archival, Ledger, Pruned, SharedLedger, SigilStore, StateRoot};
+use glass_core::validator::{RootAttestation, ValidatorKey};
 
 /// The ledger a validator attests from: whichever one the node runs.
 #[derive(Clone)]
@@ -37,13 +38,25 @@ pub enum ValidatorLedger {
 }
 
 impl ValidatorLedger {
-    async fn attest(&self, key: &ValidatorKey, root: &StateRoot) -> Option<SignedRoot> {
+    async fn attest(&self, key: &ValidatorKey, root: &StateRoot) -> Option<RootAttestation> {
         match self {
-            Self::Pruned(ledger) => key.attest(&ledger.lock().unwrap(), root),
-            Self::Full(ledger) => key.attest(&ledger.lock().unwrap(), root),
-            Self::Archive(archive) => key.attest(archive.lock().await.ledger(), root),
+            Self::Pruned(ledger) => attest(key, &ledger.lock().unwrap(), root),
+            Self::Full(ledger) => attest(key, &ledger.lock().unwrap(), root),
+            Self::Archive(archive) => attest(key, archive.lock().await.ledger(), root),
         }
     }
+}
+
+fn attest<S: SigilStore>(
+    key: &ValidatorKey,
+    ledger: &Ledger<S>,
+    root: &StateRoot,
+) -> Option<RootAttestation> {
+    key.attest(ledger, root).map(|signed| RootAttestation {
+        signed,
+        consensus: ledger.config().consensus,
+        marker: ledger.config().marker.into(),
+    })
 }
 
 #[derive(Serialize)]
@@ -86,7 +99,9 @@ async fn root(State(shared): State<Shared>, Path(root): Path<String>) -> impl In
         Err(response) => return response,
     };
     match shared.1.attest(&shared.0, &root).await {
-        Some(signed) => ([OCTET_STREAM], glass_core::wire::encode(&signed)).into_response(),
+        Some(attestation) => {
+            ([OCTET_STREAM], glass_core::wire::encode(&attestation)).into_response()
+        }
         None => (
             StatusCode::NOT_FOUND,
             "the root is not in this validator's history; it may not have reached it yet",

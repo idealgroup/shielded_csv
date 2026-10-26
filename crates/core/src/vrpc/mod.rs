@@ -43,6 +43,7 @@ use crate::ledger::{
     Archival, BlockCommitment, BlockOutcome, Cursor, HistoricalNonInclusion, Ledger, LedgerConfig,
     Pruned, RangeNonInclusion, SharedLedger, SigilStore, StateRoot, share,
 };
+use crate::parameters::Consensus;
 use crate::resource::id::PublicKey;
 
 /// Configuration for a [`Vrpc`] service.
@@ -112,7 +113,7 @@ impl<S: SigilStore> VrpcService<S> {
         // whole deque; a range tile needs its full grid partition, so range
         // reach is B' - B + 1 in the worst grid alignment.
         LedgerConfig {
-            max_anchor_age: config.max_anchor_age,
+            consensus: Consensus::new(config.max_anchor_age, config.uniqueness_window),
             ..LedgerConfig::with_retention(config.uniqueness_window, config.retention)
         }
     }
@@ -290,6 +291,10 @@ impl ArchiveApi for FullVrpc {
 
     fn tip_height(&self) -> Option<u32> {
         FullVrpc::tip_height(self)
+    }
+
+    fn ledger_config(&self) -> LedgerConfig {
+        *self.ledger.lock().unwrap().config()
     }
 }
 

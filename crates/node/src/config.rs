@@ -43,7 +43,8 @@ pub struct Config {
     /// Funded secret key (hex) for the DA layer (publishing and scanner
     /// construction).
     pub secret: Option<String>,
-    /// txid marker prefix (hex); empty disables it.
+    /// txid marker prefix (hex); empty disables it. Nodes record it with
+    /// their ledger and refuse a data directory written under another.
     pub marker: Option<String>,
     #[serde(default)]
     pub publisher: PublisherSection,
