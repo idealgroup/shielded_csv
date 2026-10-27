@@ -47,7 +47,7 @@ pub fn genesis(salt: Digest, state: AccountState) -> Result<super::Account, Rela
         "σ.anchor is not σ.ledgerState",
     )?;
     ensure(
-        state.identity == identity(&state.anchor.digest(), &state.pubkey, &salt),
+        state.identity == identity(&state.anchor.digest(), &state.pubkey.to_bytes(), &salt),
         "σ.identity does not bind σ.anchor and σ.pubkey",
     )?;
     ensure(state.balance == Value::default(), "genesis balance != 0")?;

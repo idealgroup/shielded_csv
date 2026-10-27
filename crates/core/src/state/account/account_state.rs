@@ -13,7 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::claim::coin::{Coin, CoinAccumulatorRoot, CoinId, coin_identifier};
+use crate::claim::coin::{Coin, CoinAccumulatorRoot, CoinId, ReceivedCoin, coin_tag};
 use crate::claim::sigil::AccountStateCommitment;
 use crate::hash::{Digest, hash_bytes};
 use crate::ledger::StateRoot;
@@ -35,7 +35,7 @@ pub enum BalanceError {
     WrongRecipient,
     /// The coin was already received by this account.
     AlreadyReceived,
-    /// The proof offered does not show the coin's identifier absent from the
+    /// The proof offered does not show the coin's ID absent from the
     /// received accumulator under its current root.
     NotProvenUnreceived,
 }
@@ -122,9 +122,9 @@ pub struct AccountState {
     /// existed any earlier than, per the ID binding.
     pub anchor: StateRoot,
     /// The root of the received-coins accumulator — the spec's
-    /// `incomingCoinAccumulator`: a sparse Merkle tree keyed by coin
-    /// identifier and holding each coin's whole leaf, so a repeated
-    /// identifier is refused by non-inclusion whatever payee or time it is
+    /// `receivedCoins`: a sparse Merkle tree keyed by coin ID and holding
+    /// each coin's whole leaf, so a repeated ID is refused by non-inclusion
+    /// whatever payee or time it is
     /// presented with, and every received coin's terms and time stay bound: a
     /// fork rollback has to find which credits sat in the rolled-back
     /// history, and it is the coin's time that says so. Updated from a
@@ -209,35 +209,23 @@ impl AccountState {
     /// address blinds
     /// ([`IDSeed::address_blind`](crate::resource::id::IDSeed::address_blind)).
     pub fn commit(&self, blind: u128) -> AccountStateCommitment {
-        let mut preimage = Vec::with_capacity(
-            1 // tag
-            + 32 // identity
-            + 8 // balance
-            + 32 // pubkey
-            + 32 // nullifier_pubkey
-            + 32 // ledger_state
-            + 32 // anchor
-            + 2 * 32 // coin accumulator roots
-            + 8 // finalised_index
-            + 16, // blind
-        );
-        preimage.push(tag::ACCOUNT_COMMITMENT);
-        preimage.extend_from_slice(&self.identity);
-        preimage.extend_from_slice(&self.balance.0.to_le_bytes());
-        preimage.extend_from_slice(&self.pubkey.to_bytes());
-        preimage.extend_from_slice(&self.nullifier_pubkey.to_bytes());
-        preimage.extend_from_slice(&self.ledger_state.digest());
-        preimage.extend_from_slice(&self.anchor.digest());
-        preimage.extend_from_slice(&self.received_root().digest());
-        preimage.extend_from_slice(&self.sent_root().digest());
-        preimage.extend_from_slice(&self.finalised_index.to_le_bytes());
-        preimage.extend_from_slice(&blind.to_le_bytes());
-        AccountStateCommitment(hash_bytes(&preimage))
+        CommittedFields {
+            identity: self.identity,
+            balance: self.balance,
+            pubkey: self.pubkey.to_bytes(),
+            nullifier_pubkey: self.nullifier_pubkey.to_bytes(),
+            ledger_state: self.ledger_state,
+            anchor: self.anchor,
+            received: self.received_root(),
+            sent: self.sent_root(),
+            finalised_index: self.finalised_index,
+        }
+        .commit(blind)
     }
 
     /// A hash of the account state — identity, balance, and current public
-    /// key, under [`tag::ACCOUNT_STATE_HASH`] — used as the base preimage for
-    /// coin identifiers.
+    /// key, under [`tag::ACCOUNT_STATE_HASH`] — the base preimage of this
+    /// wallet's coin tags ([`coin_tag`]).
     pub fn hash(&self) -> [u8; 32] {
         let mut preimage = Vec::with_capacity(73);
         preimage.push(tag::ACCOUNT_STATE_HASH);
@@ -258,10 +246,11 @@ impl AccountState {
     }
 
     /// Spend `amount` to `recipient`, debiting the balance and returning the
-    /// coin. Its identifier binds the post-debit account-state hash, the coin's
-    /// index, and the payee and amount — see [`coin_identifier`]. The coin's
-    /// leaf is appended to the sent accumulator through its peaks; the coin
-    /// itself is the caller's to keep.
+    /// coin. Its tag is this implementation's choice, over the post-debit
+    /// account-state hash, the coin's index, and the payee and amount — see
+    /// [`coin_tag`]; no relation checks it. The coin's leaf is appended to
+    /// the sent accumulator through its peaks; the coin itself is the
+    /// caller's to keep.
     pub fn send(&mut self, recipient: Address, amount: Value) -> Result<Coin, BalanceError> {
         if !amount.in_range() {
             return Err(BalanceError::Overflow);
@@ -270,13 +259,11 @@ impl AccountState {
             .balance
             .checked_sub(amount)
             .ok_or(BalanceError::InsufficientBalance)?;
-        let identifier = coin_identifier(self.hash(), self.sent_count(), recipient, amount);
+        let tag = coin_tag(self.hash(), self.sent_count(), recipient, amount);
         let coin = Coin {
-            identifier,
+            tag,
             recipient,
             amount,
-            // A sent coin is never timed in its sender's accumulator.
-            anchor: crate::ledger::StateRoot::empty(),
         };
         self.sent = self.sent.append(&coin.outgoing_leaf());
         Ok(coin)
@@ -302,16 +289,16 @@ impl AccountState {
     /// see the wallet's `receive`.)
     ///
     /// Receiving the *same* coin twice is a separate check — non-inclusion
-    /// of the coin's identifier in the received accumulator, which `absence`
-    /// must prove under the current root ([`received_coin_absence`] produces
-    /// it from the coins the wallet keeps). The same proof then yields the
-    /// root with the coin's leaf inserted. A coin is the same coin by its
-    /// identifier, whatever address or time it is presented with; a proof
-    /// that does not show the identifier absent — stale, malformed, or for
-    /// another root — is refused as [`BalanceError::NotProvenUnreceived`].
+    /// of the coin's ID in the received accumulator, which `absence` must
+    /// prove under the current root ([`received_coin_absence`] produces it
+    /// from the coins the wallet keeps). The same proof then yields the root
+    /// with the coin's leaf inserted. A coin is the same coin by its ID,
+    /// whatever address or time it is presented with; a proof that does not
+    /// show the ID absent — stale, malformed, or for another root — is
+    /// refused as [`BalanceError::NotProvenUnreceived`].
     pub fn receive(
         &mut self,
-        coin: &Coin,
+        coin: &ReceivedCoin,
         key: &PublicKey,
         blind: &Digest,
         absence: &CompiledNonInclusionProof,
@@ -321,7 +308,7 @@ impl AccountState {
         }
         let received = SmtAccumulator::root_after_insert(
             &self.received.digest(),
-            &key_of(&coin.identifier),
+            &key_of(&coin.coin_id),
             &coin.received_leaf(),
             absence,
         )
@@ -335,30 +322,89 @@ impl AccountState {
     }
 }
 
+/// The fields an account-state commitment binds, in preimage order, with the
+/// two keys as their 32 bytes. [`AccountState::commit`] fills it from an
+/// account; a deposit account ([`crate::claim::deposit::DepositAccount`]),
+/// whose key is a hash and no curve point, fills it directly — so the two
+/// commit over one layout, and a circuit opening either does the same work:
+///
+/// ```text
+/// cm = H(0x20 ‖ identity ‖ balance_le ‖ pubkey ‖ nullifier_pubkey ‖ ledger_state
+///        ‖ anchor ‖ received_root ‖ sent_root ‖ finalised_index_le ‖ blind_le)
+/// //     1    ‖ 32       ‖ 8          ‖ 32     ‖ 32              ‖ 32
+/// //     ‖ 32     ‖ 32            ‖ 32        ‖ 8                  ‖ 16
+/// ```
+///
+/// **Protocol format.** Every field is fixed-width, so the preimage needs no
+/// framing beyond its tag ([`tag::ACCOUNT_COMMITMENT`]) and the length prefix
+/// the hash itself applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommittedFields {
+    pub identity: Digest,
+    pub balance: Value,
+    pub pubkey: Digest,
+    pub nullifier_pubkey: Digest,
+    pub ledger_state: StateRoot,
+    pub anchor: StateRoot,
+    pub received: CoinAccumulatorRoot,
+    pub sent: CoinAccumulatorRoot,
+    pub finalised_index: u64,
+}
+
+impl CommittedFields {
+    /// The commitment to these fields, hidden by `blind`.
+    pub fn commit(&self, blind: u128) -> AccountStateCommitment {
+        let mut preimage = Vec::with_capacity(
+            1 // tag
+            + 32 // identity
+            + 8 // balance
+            + 32 // pubkey
+            + 32 // nullifier_pubkey
+            + 32 // ledger_state
+            + 32 // anchor
+            + 2 * 32 // coin accumulator roots
+            + 8 // finalised_index
+            + 16, // blind
+        );
+        preimage.push(tag::ACCOUNT_COMMITMENT);
+        preimage.extend_from_slice(&self.identity);
+        preimage.extend_from_slice(&self.balance.0.to_le_bytes());
+        preimage.extend_from_slice(&self.pubkey);
+        preimage.extend_from_slice(&self.nullifier_pubkey);
+        preimage.extend_from_slice(&self.ledger_state.digest());
+        preimage.extend_from_slice(&self.anchor.digest());
+        preimage.extend_from_slice(&self.received.digest());
+        preimage.extend_from_slice(&self.sent.digest());
+        preimage.extend_from_slice(&self.finalised_index.to_le_bytes());
+        preimage.extend_from_slice(&blind.to_le_bytes());
+        AccountStateCommitment(hash_bytes(&preimage))
+    }
+}
+
 /// The received-coins accumulator over `coins`, as the wallet holding them
-/// rebuilds it: each coin's leaf ([`Coin::received_leaf`]) under
-/// [`key_of`]`(identifier)`. Its root is [`AccountState::received`] for an
+/// rebuilds it: each coin's leaf ([`ReceivedCoin::received_leaf`]) under
+/// [`key_of`]`(coin_id)`. Its root is [`AccountState::received`] for an
 /// account that received exactly these.
-pub fn received_coins_smt(coins: &[Coin]) -> SmtAccumulator {
+pub fn received_coins_smt(coins: &[ReceivedCoin]) -> SmtAccumulator {
     let mut smt = SmtAccumulator::new();
     for coin in coins {
-        smt.insert(&key_of(&coin.identifier), &coin.received_leaf());
+        smt.insert(&key_of(&coin.coin_id), &coin.received_leaf());
     }
     smt
 }
 
-/// Non-inclusion of `identifier` among `coins`, verifiable under
+/// Non-inclusion of `coin_id` among `coins`, verifiable under
 /// [`received_coins_smt`]`(coins)`'s root — the witness
 /// [`AccountState::receive`] and the incoming-coin relation take. `None` if
-/// a coin with that identifier is among them.
+/// a coin with that ID is among them.
 pub fn received_coin_absence(
-    coins: &[Coin],
-    identifier: &CoinId,
+    coins: &[ReceivedCoin],
+    coin_id: &CoinId,
 ) -> Option<CompiledNonInclusionProof> {
-    if coins.iter().any(|c| &c.identifier == identifier) {
+    if coins.iter().any(|c| &c.coin_id == coin_id) {
         return None;
     }
-    let key = key_of(identifier);
+    let key = key_of(coin_id);
     Some(
         received_coins_smt(coins)
             .get_non_inclusion_proof(&key)
@@ -406,9 +452,9 @@ mod tests {
         )
     }
 
-    fn coin(i: u8, anchor: StateRoot) -> Coin {
-        Coin {
-            identifier: [i; 32],
+    fn coin(i: u8, anchor: StateRoot) -> ReceivedCoin {
+        ReceivedCoin {
+            coin_id: [i; 32],
             recipient: Address([2u8; 32]),
             amount: Value(u64::from(i)),
             anchor,
@@ -429,8 +475,7 @@ mod tests {
         s.mint(Value(10)).unwrap();
         let a = s.send(Address([2u8; 32]), Value(1)).unwrap();
         let b = s.send(Address([2u8; 32]), Value(2)).unwrap();
-        assert_ne!(a.identifier, b.identifier);
-        assert!(!a.is_finalised());
+        assert_ne!(a.tag, b.tag);
         let coins = [a, b];
         assert_eq!(s.sent_count(), 2);
         assert_eq!(s.sent, sent_coins_mmr(&coins).peaks());
@@ -462,16 +507,16 @@ mod tests {
         let blind = IDSeed([1u8; 32]).address_blind(0);
         let key = IDSeed([1u8; 32]).address_key(0).derive_pubkey();
         let mine = Address::open(&key, &s.identity, &blind);
-        let first = Coin {
+        let first = ReceivedCoin {
             recipient: mine,
             ..coin(4, StateRoot::genesis())
         };
-        let second = Coin {
+        let second = ReceivedCoin {
             recipient: mine,
             ..coin(5, StateRoot::genesis())
         };
 
-        let absent = received_coin_absence(&[], &first.identifier).expect("nothing received");
+        let absent = received_coin_absence(&[], &first.coin_id).expect("nothing received");
         s.receive(&first, &key, &blind, &absent).unwrap();
         assert_eq!(s.balance, Value(4));
         assert_eq!(
@@ -481,13 +526,13 @@ mod tests {
         assert_ne!(s.received_root(), CoinAccumulatorRoot::empty());
 
         // Received: no absence proof exists, and the old one is stale.
-        assert_eq!(received_coin_absence(&[first], &first.identifier), None);
+        assert_eq!(received_coin_absence(&[first], &first.coin_id), None);
         assert_eq!(
             s.receive(&first, &key, &blind, &absent),
             Err(BalanceError::NotProvenUnreceived)
         );
         // The same identifier under other terms is the same coin.
-        let retimed = Coin {
+        let retimed = ReceivedCoin {
             anchor: StateRoot([7u8; 32]),
             amount: Value(40),
             ..first
@@ -498,7 +543,7 @@ mod tests {
         );
 
         // Another coin, with a proof from the coins now held.
-        let absent = received_coin_absence(&[first], &second.identifier).expect("not received");
+        let absent = received_coin_absence(&[first], &second.coin_id).expect("not received");
         s.receive(&second, &key, &blind, &absent).unwrap();
         assert_eq!(
             s.received_root().digest(),
@@ -548,7 +593,14 @@ mod tests {
         assert_ne!(finalised.commit(7), base);
 
         let mut resent = s.clone();
-        resent.sent = MmrPeaks::empty().append(&coin(1, StateRoot::empty()).outgoing_leaf());
+        resent.sent = MmrPeaks::empty().append(
+            &Coin {
+                tag: [1u8; 32],
+                recipient: Address([2u8; 32]),
+                amount: Value(1),
+            }
+            .outgoing_leaf(),
+        );
         assert_ne!(resent.commit(7), base);
 
         let mut received = s.clone();

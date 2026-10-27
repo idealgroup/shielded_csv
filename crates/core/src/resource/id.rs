@@ -134,19 +134,19 @@ pub(crate) mod tag {
     ///
     /// [`AccountState::commit`]: crate::account::AccountState::commit
     pub const ACCOUNT_COMMITMENT: u8 = 0x20;
-    /// [`AccountState::hash`] — the account-state hash coin identifiers are
-    /// built on.
+    /// [`AccountState::hash`] — the account-state hash this wallet's coin
+    /// tags are built on.
     ///
     /// [`AccountState::hash`]: crate::account::AccountState::hash
     pub const ACCOUNT_STATE_HASH: u8 = 0x21;
-    /// [`coin_identifier`] — a coin's identifier.
+    /// [`coin_tag`] — this wallet's choice of tag for a coin it sends.
     ///
-    /// [`coin_identifier`]: crate::claim::coin::coin_identifier
-    pub const COIN_IDENTIFIER: u8 = 0x22;
-    /// [`Coin::received_leaf`] — a coin's leaf in its receiver's
+    /// [`coin_tag`]: crate::claim::coin::coin_tag
+    pub const COIN_TAG: u8 = 0x22;
+    /// [`ReceivedCoin::received_leaf`] — a coin's leaf in its receiver's
     /// accumulator.
     ///
-    /// [`Coin::received_leaf`]: crate::claim::coin::Coin::received_leaf
+    /// [`ReceivedCoin::received_leaf`]: crate::claim::coin::ReceivedCoin::received_leaf
     pub const RECEIVED_LEAF: u8 = 0x23;
     /// [`Coin::outgoing_leaf`] — a coin's leaf in its sender's accumulator.
     ///
@@ -193,6 +193,18 @@ pub(crate) mod tag {
     ///
     /// [`block_body_digest`]: crate::claim::sigil::block_body_digest
     pub const BLOCK_BODY: u8 = 0x2e;
+    /// [`deposit_key`](crate::claim::deposit::deposit_key) — the key of a
+    /// block's deposit account, a hash nobody can sign for.
+    pub const DEPOSIT_KEY: u8 = 0x2f;
+    /// [`deposit_coin_tag`](crate::claim::deposit::deposit_coin_tag) — a
+    /// deposit coin's tag, from its L1 outpoint.
+    pub const DEPOSIT_COIN: u8 = 0x30;
+    /// [`send_coin_id`](crate::claim::coin::send_coin_id) — the spec's
+    /// `H_send`, a sent coin's ID from its tag.
+    pub const SEND_COIN_ID: u8 = 0x31;
+    /// [`deposit_coin_id`](crate::claim::coin::deposit_coin_id) — the spec's
+    /// `H_dep`, a deposit coin's ID from its tag.
+    pub const DEPOSIT_COIN_ID: u8 = 0x32;
 }
 
 /// The account's **identity** — its account id: the ledger accumulator the
@@ -209,14 +221,19 @@ pub(crate) mod tag {
 /// a coin credited to both is spent at most once. The salt keeps the identity
 /// unguessable from the published key and the public roots.
 ///
+/// `genesis_key` is the key's 32 bytes — an x-only key's serialisation
+/// ([`PublicKey::to_bytes`]) for an account, and the hash a deposit account
+/// uses as its key ([`crate::claim::deposit::deposit_key`]), which is no
+/// curve point.
+///
 /// **Layout is protocol format** — the genesis relation recomputes it, and the
 /// transition-4 circuit ("verify recipient: Address belongs to current
 /// account") opens addresses against it.
-pub fn identity(ledger_accumulator: &Digest, genesis_pubkey: &PublicKey, salt: &Digest) -> Digest {
+pub fn identity(ledger_accumulator: &Digest, genesis_key: &Digest, salt: &Digest) -> Digest {
     let mut preimage = [0u8; 97];
     preimage[0] = tag::IDENTITY;
     preimage[1..33].copy_from_slice(ledger_accumulator);
-    preimage[33..65].copy_from_slice(&genesis_pubkey.to_bytes());
+    preimage[33..65].copy_from_slice(genesis_key);
     preimage[65..].copy_from_slice(salt);
     hash_bytes(&preimage)
 }
@@ -273,7 +290,10 @@ impl IDSeed {
     pub fn identity(&self, ledger_accumulator: &Digest) -> Digest {
         identity(
             ledger_accumulator,
-            &self.genesis_privkey(ledger_accumulator).derive_pubkey(),
+            &self
+                .genesis_privkey(ledger_accumulator)
+                .derive_pubkey()
+                .to_bytes(),
             &self.salt(),
         )
     }
@@ -589,7 +609,8 @@ mod tests {
     /// here from its documented layout.
     #[test]
     fn the_ledger_side_preimages_open_with_their_tags() {
-        use crate::claim::coin::{Coin, coin_identifier};
+        use crate::claim::coin::{Coin, coin_tag, deposit_coin_id, send_coin_id};
+        use crate::claim::deposit::{deposit_coin_tag, deposit_key};
         use crate::claim::sigil::{block_body_digest, bundle_signing_message};
         use crate::ledger::accumulator::Accumulator;
         use crate::ledger::mmr::MmrAccumulator;
@@ -638,11 +659,11 @@ mod tests {
         );
 
         let recipient = Address([3; 32]);
-        let identifier = coin_identifier([1; 32], 2, recipient, Value(5));
+        let coin_tag = coin_tag([1; 32], 2, recipient, Value(5));
         assert_eq!(
-            identifier,
+            coin_tag,
             tagged(
-                tag::COIN_IDENTIFIER,
+                tag::COIN_TAG,
                 &[
                     &[1; 32],
                     &2u64.to_be_bytes(),
@@ -652,18 +673,37 @@ mod tests {
             )
         );
         let coin = Coin {
-            identifier,
+            tag: coin_tag,
             recipient,
             amount: Value(5),
-            anchor: StateRoot([9; 32]),
         };
         assert_eq!(
-            coin.received_leaf(),
-            tagged(tag::RECEIVED_LEAF, &[&coin.to_bytes()])
+            coin.outgoing_leaf(),
+            tagged(
+                tag::OUTGOING_LEAF,
+                &[&coin_tag, &recipient.to_bytes(), &5u64.to_le_bytes()]
+            )
         );
         assert_eq!(
-            coin.outgoing_leaf(),
-            tagged(tag::OUTGOING_LEAF, &[&coin.to_bytes()[..72]])
+            send_coin_id(&coin_tag),
+            tagged(tag::SEND_COIN_ID, &[&coin_tag])
+        );
+        assert_eq!(
+            deposit_coin_id(&coin_tag),
+            tagged(tag::DEPOSIT_COIN_ID, &[&coin_tag])
+        );
+        let received = coin.sent(StateRoot([9; 32]));
+        assert_eq!(
+            received.received_leaf(),
+            tagged(tag::RECEIVED_LEAF, &[&received.to_bytes()])
+        );
+        assert_eq!(
+            deposit_coin_tag(&[4; 32], 6),
+            tagged(tag::DEPOSIT_COIN, &[&[4; 32], &6u32.to_le_bytes()])
+        );
+        assert_eq!(
+            deposit_key(&StateRoot([9; 32])).0,
+            tagged(tag::DEPOSIT_KEY, &[&[9; 32]])
         );
 
         let sigil = sigil(1).published();

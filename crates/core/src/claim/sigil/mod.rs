@@ -200,7 +200,10 @@ impl PublishedSigil {
 /// //         1  ‖    32     ‖  32   ‖   32   ‖  32   ‖    32   = 161 bytes
 /// ```
 ///
-/// under the tag [`tag::INCLUSION_LEAF`].
+/// under the tag [`tag::INCLUSION_LEAF`]. A block's deposit sigil, which
+/// consensus inserts itself, takes the same leaf with 32 zero bytes — the
+/// spec's `⊥` — in the nonce slot and the consensus publisher constant in
+/// the publisher slot ([`crate::claim::deposit::deposit_sigil_record`]).
 ///
 /// **This preimage and its ordering are consensus format**: every node computes
 /// the same leaf for the same sigil, and a verifier recomputes it from the

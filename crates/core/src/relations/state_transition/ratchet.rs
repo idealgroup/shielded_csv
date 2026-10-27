@@ -81,10 +81,9 @@ mod tests {
     /// A coin this account has sent but not yet finalised.
     fn unfinalised_coin() -> Coin {
         Coin {
-            identifier: [9u8; 32],
+            tag: [9u8; 32],
             recipient: crate::resource::id::Address(crate::hash::ZERO_DIGEST),
             amount: crate::resource::value::Value(1),
-            anchor: crate::ledger::StateRoot::empty(),
         }
     }
 

@@ -98,6 +98,18 @@ impl Archive {
         self.ledger.ingest_block(height, payloads)
     }
 
+    /// [`Self::ingest_block`] for a block carrying deposit outputs
+    /// ([`Ledger::ingest_block_with_deposits`]); used by tests.
+    pub fn ingest_block_with_deposits(
+        &mut self,
+        height: u32,
+        deposits: &[crate::claim::deposit::DepositOutput],
+        payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
+    ) -> BlockOutcome {
+        self.ledger
+            .ingest_block_with_deposits(height, deposits, payloads)
+    }
+
     /// The height of the last ingested DA block, or `None`.
     pub fn tip_height(&self) -> Option<u32> {
         self.ledger.last_height()

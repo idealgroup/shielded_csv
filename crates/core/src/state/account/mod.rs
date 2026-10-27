@@ -25,7 +25,10 @@ pub mod account_state;
 pub use account_state::{AccountState, BalanceError};
 
 use crate::{
-    claim::{coin::Coin, sigil::AccountStateCommitment},
+    claim::{
+        coin::{Coin, ReceivedCoin},
+        sigil::AccountStateCommitment,
+    },
     ledger::StateRoot,
     resource::{
         id::{Address, ID, PrivateKey},
@@ -49,7 +52,7 @@ pub struct Account {
     state: AccountState,
     /// The coins received, kept beside the state as the witness its
     /// received root is updated from.
-    received: Vec<Coin>,
+    received: Vec<ReceivedCoin>,
 }
 
 impl Account {
@@ -116,13 +119,13 @@ impl Account {
 
     /// Receive a coin addressed to one of this account's issued addresses,
     /// scanning blind indices `0..issued` for the opening.
-    pub fn receive(&mut self, coin: &Coin, issued: u32) -> Result<(), BalanceError> {
+    pub fn receive(&mut self, coin: &ReceivedCoin, issued: u32) -> Result<(), BalanceError> {
         let index = (0..issued)
             .find(|&index| self.id.address(index) == coin.recipient)
             .ok_or(BalanceError::WrongRecipient)?;
         let key = self.id.randomness.address_key(index).derive_pubkey();
         let blind = self.id.randomness.address_blind(index);
-        let absence = account_state::received_coin_absence(&self.received, &coin.identifier)
+        let absence = account_state::received_coin_absence(&self.received, &coin.coin_id)
             .ok_or(BalanceError::AlreadyReceived)?;
         self.state.receive(coin, &key, &blind, &absence)?;
         self.received.push(*coin);
@@ -160,7 +163,7 @@ mod tests {
         assert_eq!(coin.amount, Value(3));
         assert_eq!(coin.recipient(), bob.address(0));
 
-        bob.receive(&coin, 1).unwrap();
+        bob.receive(&coin.sent(StateRoot::genesis()), 1).unwrap();
         assert_eq!(bob.balance(), Value(3));
     }
 
@@ -185,6 +188,7 @@ mod tests {
         alice.mint(Value(10)).unwrap();
         let coin = alice.send(bob.address(0), Value(4)).unwrap();
 
+        let coin = coin.sent(StateRoot::genesis());
         // A coin for Bob cannot be received by Mallory.
         assert_eq!(mallory.receive(&coin, 1), Err(BalanceError::WrongRecipient));
         // Bob receives it once...
@@ -213,15 +217,14 @@ mod tests {
         // The received/sent boundary is unambiguous: the same coin lands in
         // different commitments depending on which list holds it.
         let coin = Coin {
-            identifier: [9u8; 32],
+            tag: [9u8; 32],
             recipient: Address(crate::hash::ZERO_DIGEST),
             amount: Value(1),
-            anchor: StateRoot::empty(),
         };
         let mut received = alice.state().clone();
         received.received = crate::claim::coin::CoinAccumulatorRoot(
             crate::ledger::accumulator::Accumulator::get_root(&account_state::received_coins_smt(
-                &[coin],
+                &[coin.sent(StateRoot::empty())],
             )),
         );
         let mut sent = alice.state().clone();
@@ -238,6 +241,10 @@ mod tests {
         alice.mint(Value(10)).unwrap();
         let a = alice.send(bob.address(0), Value(1)).unwrap();
         let b = alice.send(bob.address(0), Value(1)).unwrap();
-        assert_ne!(a.identifier, b.identifier);
+        assert_ne!(a.tag, b.tag);
+        assert_ne!(
+            a.sent(StateRoot::empty()).coin_id,
+            b.sent(StateRoot::empty()).coin_id
+        );
     }
 }

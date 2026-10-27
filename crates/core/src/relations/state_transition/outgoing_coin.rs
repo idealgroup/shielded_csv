@@ -3,7 +3,7 @@
 
 use crate::{
     account::AccountState,
-    claim::coin::{Coin, coin_identifier},
+    claim::coin::Coin,
     relations::{RelationError, ensure},
 };
 
@@ -21,18 +21,19 @@ impl OutgoingCoinProof {
 /// [`AccountState::send`], which would fold the checks and the construction
 /// into one opaque call:
 ///
-/// - `σ.balance >= c.value`.
-/// - `c.identifier = H(account_state_hash ‖ index_be ‖ recipient ‖
-///   amount_le)` ([`coin_identifier`]), where the state hashed is the one the
-///   debit produces and `index` is this state's outgoing coin count so far.
+/// - `0 <= c.value <= MAX_MONEY` and `σ.balance >= c.value`.
 ///
 /// then `claimed` must equal `state` with `σ.balance -= c.value` (checked
-/// subtraction) and `σ.sentCoins.push(c)` applied — the coin in the clear,
-/// so the committed list binds the payee and amount a receiver later
-/// credits — and nothing else changed.
+/// subtraction) and `σ.sentCoins.push(c)` applied — the coin's leaf in the
+/// clear, so the committed list binds the tag, payee and amount a receiver
+/// later credits — and nothing else changed.
 ///
-/// `c.anchor` is set only once `state` itself finalises — see
-/// [`super::ratchet`].
+/// The tag is the sender's to choose, as the spec has it: no derivation is
+/// checked here, and keeping tags distinct among the coins sent to one
+/// recipient is the wallet's job ([`crate::claim::coin::coin_tag`] is this
+/// implementation's). A [`Coin`] carries no anchor — the spec's "check that
+/// `c.anchor` is unset" is the type's shape — and gets its time from the
+/// ratchet that finalises it ([`super::ratchet`]).
 pub fn update_outgoing_coin_accumulator(
     state: super::Account,
     claimed: AccountState,
@@ -41,28 +42,12 @@ pub fn update_outgoing_coin_accumulator(
     ensure(state.verify(), "account validity proof does not verify")?;
     ensure(coin.amount.in_range(), "coin value out of range")?;
     ensure(state.state.balance >= coin.amount, "insufficient balance")?;
-    // A coin's anchor is set by the ratchet that finalises it, so an outgoing
-    // one has none yet. `coin_identifier` does not cover the anchor but the
-    // committed list does, so without this a fabricated anchor would ride
-    // into `sentCoins` — and into the sigil that publishes this state.
-    ensure(
-        !coin.is_finalised(),
-        "an outgoing coin already carries an anchor",
-    )?;
-
-    let index = state.state.sent_count();
 
     let mut expected = state.state;
     expected.balance = expected
         .balance
         .checked_sub(coin.amount)
         .expect("insufficient balance");
-    // The identifier hashes the account state *after* the debit — the coin is
-    // named by the state it leaves behind, not the one it was drawn from.
-    ensure(
-        coin.identifier == coin_identifier(expected.hash(), index, coin.recipient, coin.amount),
-        "coin identifier does not match its derivation",
-    )?;
     // The leaf joins the sent accumulator through its peaks: the one
     // append this relation makes, and the only way the sent root moves.
     expected.sent = expected.sent.append(&coin.outgoing_leaf());
@@ -131,10 +116,9 @@ mod tests {
         let recipient = Address(ZERO_DIGEST);
         // The account holds nothing, so the debit itself is what fails.
         let coin = Coin {
-            identifier: [1u8; 32],
+            tag: [1u8; 32],
             recipient,
             amount: Value(1),
-            anchor: crate::ledger::StateRoot::empty(),
         };
         let mut claimed = state.state.clone();
         claimed.balance = Value(0);
@@ -143,45 +127,44 @@ mod tests {
         update_outgoing_coin_accumulator(state, claimed, coin).unwrap();
     }
 
-    /// `coin_identifier` covers the payee and amount but not the anchor, so
-    /// only this check keeps a coin claiming a finalisation time it has not
-    /// had out of `sentCoins`.
+    /// The tag is the sender's: a coin tagged any way the sender likes is
+    /// appended as long as the debit and the leaf are right. Keeping tags
+    /// distinct is wallet policy, not a relation constraint.
     #[test]
-    #[should_panic(expected = "already carries an anchor")]
-    fn rejects_an_outgoing_coin_that_claims_a_finalisation_time() {
+    fn accepts_any_tag_the_sender_chooses() {
+        let mut state = account();
+        state.state.mint(Value(10)).unwrap();
+
+        let recipient = Address(ZERO_DIGEST);
+        let coin = Coin {
+            tag: [0xffu8; 32],
+            recipient,
+            amount: Value(4),
+        };
+        let mut claimed = state.state.clone();
+        claimed.balance = Value(6);
+        claimed.sent = claimed.sent.append(&coin.outgoing_leaf());
+
+        let account = update_outgoing_coin_accumulator(state, claimed.clone(), coin).unwrap();
+        assert_eq!(account.state, claimed);
+    }
+
+    /// The committed leaf is the coin's tag, payee and amount: a claim that
+    /// appended a leaf for other terms than the coin's does not match.
+    #[test]
+    #[should_panic(expected = "does not match")]
+    fn rejects_a_claim_whose_leaf_is_not_the_coins() {
         let mut state = account();
         state.state.mint(Value(10)).unwrap();
 
         let recipient = Address(ZERO_DIGEST);
         let mut claimed = state.state.clone();
         let sent = claimed.send(recipient, Value(4)).unwrap();
-        // Never finalised, but claims to have been.
-        let coin = Coin {
-            anchor: crate::ledger::StateRoot([3u8; 32]),
+        let other = Coin {
+            amount: Value(5),
             ..sent
         };
 
-        update_outgoing_coin_accumulator(state, claimed, coin).unwrap();
-    }
-
-    #[test]
-    #[should_panic(expected = "does not match its derivation")]
-    fn rejects_a_coin_with_the_wrong_identifier() {
-        let mut state = account();
-        state.state.mint(Value(10)).unwrap();
-
-        let recipient = Address(ZERO_DIGEST);
-        let amount = Value(4);
-        let coin = Coin {
-            identifier: [0xffu8; 32],
-            recipient,
-            amount,
-            anchor: crate::ledger::StateRoot::empty(),
-        };
-        let mut claimed = state.state.clone();
-        claimed.balance = Value(6);
-        claimed.sent = claimed.sent.append(&coin.outgoing_leaf());
-
-        update_outgoing_coin_accumulator(state, claimed, coin).unwrap();
+        update_outgoing_coin_accumulator(state, claimed, other).unwrap();
     }
 }

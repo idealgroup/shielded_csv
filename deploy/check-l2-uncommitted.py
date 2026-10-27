@@ -15,7 +15,7 @@ The publisher SQLite cache is rebuildable and is created before origin
 validation: only the known empty schema is admissible, its log offset zero
 or the length of that one line.
 Ledger files may already hold genesis and a scan checkpoint before catch-up
-starts, of the current format 23 or of format 21 or 22, which a first install
+starts, of the current format 24 or of formats 21 to 23, which a first install
 interrupted before this format left behind. Bound their histories to one genesis entry and sigils to zero;
 a checkpoint alone is scan policy, not a signed block. Any observed ledger
 history beyond genesis pins identity. Bounds mirror the fixed records in
@@ -48,7 +48,7 @@ DIRECTORIES = {'archive', 'archive/history', 'archive/snapshots'}
 CHECKPOINTS = {'archive/state.bin', 'archive/state.bin.tmp'}
 # The checkpoint formats whose first byte is known here. Both lay the ledger
 # files out as FILE_SIZES bounds them.
-CHECKPOINT_FORMATS = {21, 22, 23}
+CHECKPOINT_FORMATS = {21, 22, 23, 24}
 INDEX_FILES = {
     'archive/publisher-index.sqlite',
     'archive/publisher-index.sqlite-wal',

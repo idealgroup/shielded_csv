@@ -44,7 +44,11 @@ pub const UNIQUENESS_WINDOW: u32 = 10000;
 // receive relation: `H_addr(Q, H_bid(identity, blind))`.
 // Version 16 authenticates compact sigil bundles by a BIP 458 aggregate and
 // commits anchors and public nonces in inclusion leaves.
-pub const CONSENSUS_VERSION: u32 = 16;
+// Version 17 names a sent coin by a tag and a received one by an ID derived
+// from it in the coin proof, gives the coin proof a deposit case, and has
+// ingest insert a block's deposit sigil. It changes the outgoing and received
+// leaves' meaning, every account commitment and the coin handoff.
+pub const CONSENSUS_VERSION: u32 = 17;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);

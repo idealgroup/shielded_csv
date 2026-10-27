@@ -58,6 +58,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::claim::deposit::{DepositOutput, deposit_sigil_record};
 use crate::claim::sigil::Nullifier;
 use crate::claim::sigil::Sigil;
 use crate::claim::sigil::{
@@ -450,7 +451,7 @@ const SIDECAR_FILE: &str = "state.bin";
 /// The sidecar's on-disk format version. [`Sidecar::load`] refuses any other
 /// value, so a data directory written by an incompatible version fails with a
 /// clear error instead of a decode artifact.
-const SIDECAR_FORMAT: u32 = 23;
+const SIDECAR_FORMAT: u32 = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct ReplayPoint {
@@ -574,6 +575,10 @@ struct Sidecar {
     replay_start: Option<ReplayPoint>,
     replay_until: Option<u32>,
     replay_chain: Option<ReplayChain>,
+    /// [`Ledger::highest_block_height`] as of this checkpoint. Kept here and
+    /// not derived from the retained blocks: retention drops old blocks, and
+    /// the newest block need not be the highest.
+    highest_block_height: Option<u32>,
 }
 
 impl Default for Sidecar {
@@ -595,6 +600,7 @@ impl Default for Sidecar {
             replay_start: None,
             replay_until: None,
             replay_chain: None,
+            highest_block_height: None,
         }
     }
 }
@@ -683,6 +689,12 @@ pub struct Ledger<I: SigilStore> {
     /// (they are retention-only history).
     expired_prefix: usize,
 
+    /// The highest DA height any block of this ledger was recorded at, over
+    /// its whole history. Ledger blocks are not appended in height order: a
+    /// rescan after a DA reorganisation can accept a bundle at a height below
+    /// the newest block's. Deposits are taken only above this height
+    /// ([`Self::ingest_block_with_deposits`]), so it never moves backward.
+    highest_block_height: Option<u32>,
     last_height: Option<u32>,
     /// Hash of the block at `last_height`, for reorg detection on resume.
     trail: VecDeque<Cursor>,
@@ -768,6 +780,7 @@ impl<I: SigilStore> Ledger<I> {
             replay_start: None,
             replay_until: None,
             replay_chain: None,
+            highest_block_height: None,
             replay_ready: false,
         };
         ledger.seed_genesis();
@@ -973,6 +986,7 @@ impl<I: SigilStore> Ledger<I> {
             replay_start: sidecar.replay_start,
             replay_until: sidecar.replay_until,
             replay_chain: sidecar.replay_chain,
+            highest_block_height: sidecar.highest_block_height,
             replay_ready: sidecar.deferred_from.is_some(),
         };
         // A directory with no checkpoint yet starts its history here.
@@ -1339,6 +1353,7 @@ impl<I: SigilStore> Ledger<I> {
             replay_start: self.replay_start,
             replay_until: self.replay_until,
             replay_chain: self.replay_chain.clone(),
+            highest_block_height: self.highest_block_height,
         }
     }
 
@@ -1501,14 +1516,74 @@ impl<I: SigilStore> Ledger<I> {
     /// `height` normally increases, but after a DA reorganisation the scanner
     /// rescans from the fork point: the ledger is never rolled back, and a
     /// block it scans again only re-presents bundles it already holds.
+    ///
+    /// A block with deposit outputs goes through
+    /// [`Self::ingest_block_with_deposits`]; this is that call with none.
     pub fn ingest_block(
         &mut self,
         height: u32,
         payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> BlockOutcome {
+        self.ingest_block_with_deposits(height, &[], payloads)
+    }
+
+    /// [`Self::ingest_block`] for a block that also carries `deposits`: the
+    /// block's deposit outputs, in (transaction index, `vout`) order, as the
+    /// caller extracted them from the L1 block — the ledger reads no L1
+    /// itself, and no scanner extracts them yet.
+    ///
+    /// With at least one, consensus builds the block's deposit account over
+    /// the ledger root entering this block and inserts its deposit sigil
+    /// ([`crate::claim::deposit::deposit_sigil_record`]) as the block's
+    /// **first** accepted sigil, ahead of every bundled one. It is the one
+    /// sigil a block accepts unsigned: it comes from the L1 block, not from a
+    /// bundle. A bundled sigil cannot carry a deposit key as its nullifier —
+    /// the key is a hash, which is in general no x-only key, so a bundle
+    /// naming it does not decode, and when it happens to be one nobody can
+    /// sign for it, so the bundle's aggregate does not verify; either way the
+    /// bundle is rejected, and the nullifier is spent by the deposit sigil in
+    /// this block besides. A block with deposits and no accepted bundle is
+    /// still nullifier-bearing. With no deposits the block is ingested
+    /// exactly as before this entry point existed.
+    ///
+    /// Deposits are defined under L1 sequencing only: a validator-sequenced
+    /// block is not bound to the L1 state it was built against, so under
+    /// validator sequencing `deposits` are not credited and the block's
+    /// batches are ingested as [`Self::ingest_block`] ingests them.
+    ///
+    /// A **rescanned** block — one at or below the highest DA height any
+    /// ledger block was recorded at, as the scanner re-presents after a DA
+    /// reorganisation — is ingested with no deposits: a block with deposits
+    /// always leaves a ledger block at its height, so its deposit sigil was
+    /// inserted the first time, and the ledger is never rolled back, so a
+    /// second deposit account on the newer root would be a second sigil for
+    /// the same deposits. Like the bundles of a rescanned block, they change
+    /// nothing. The bound is neither the scan cursor
+    /// ([`Self::last_height`]), which a rescan moves back, nor the newest
+    /// block's height, which is lower than an earlier block's when a rescan
+    /// accepts a bundle below it: it is the highest height recorded, kept
+    /// across retention and reopening, and it never decreases. Two ledgers
+    /// holding the same recorded history therefore take the same deposits.
+    /// A deposit a reorganisation adds at or below that height is not
+    /// credited, and one it removes stays credited: a real bridge extracts
+    /// deposits only below a confirmation depth, which nothing here enforces.
+    pub fn ingest_block_with_deposits(
+        &mut self,
+        height: u32,
+        deposits: &[DepositOutput],
+        payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
+    ) -> BlockOutcome {
         if self.config.consensus.sequencing == Sequencing::Validator {
             return self.ingest_batches(height, payloads);
         }
+        let rescanned = self
+            .highest_block_height
+            .is_some_and(|highest| height <= highest);
+        // The deposit sigil first: built on the root entering this block —
+        // the spec's ℓ at height h − 1 — and its nullifier, the deposit key,
+        // is specific to that root, so it is fresh by construction.
+        let deposit = (!deposits.is_empty() && !rescanned)
+            .then(|| deposit_sigil_record(&self.root(), deposits));
         let mut candidates = Vec::new();
         let mut malformed = 0usize;
         for payload in payloads {
@@ -1526,7 +1601,7 @@ impl<I: SigilStore> Ledger<I> {
                     .map(|sigil| (sigil, bundle.publisher)),
             );
         }
-        let accepted = self.accept(&candidates, |sigil| *sigil);
+        let accepted = self.accept(deposit, &candidates, |sigil| *sigil);
         let accepted_count = accepted.records.len();
         if accepted_count > 0 {
             self.append_block(height, accepted.records);
@@ -1547,16 +1622,22 @@ impl<I: SigilStore> Ledger<I> {
     /// individually or with a bundle's or batch's aggregate: a nullifier neither reserved,
     /// spent in the window nor repeated in this block, and a fresh anchor.
     /// Computed against the history as it stands entering the block.
+    ///
+    /// `deposit` is the block's deposit sigil, if it has one: consensus's own
+    /// record, taken first and unconditionally, whose nullifier no candidate
+    /// may then repeat. It has no publisher and no submitted form, so it
+    /// appears among the accepted records alone.
     fn accept<S: Copy>(
         &self,
+        deposit: Option<SigilRecord>,
         candidates: &[(S, PublicKey)],
         published: impl Fn(&S) -> PublishedSigil,
     ) -> Accepted<S> {
         let fresh_anchors = self.fresh_anchors();
         let leaving = self.leaving_window();
-        let mut seen: HashSet<Nullifier> = HashSet::new();
+        let mut seen: HashSet<Nullifier> = deposit.iter().map(|record| record.nullifier).collect();
         let mut accepted = Accepted {
-            records: Vec::new(),
+            records: deposit.into_iter().collect(),
             sigils: Vec::new(),
             publishers: Vec::new(),
             rejected: 0,
@@ -1593,6 +1674,7 @@ impl<I: SigilStore> Ledger<I> {
     /// expiry.
     fn append_block(&mut self, height: u32, records: Vec<SigilRecord>) {
         debug_assert!(!records.is_empty(), "only nullifier-bearing blocks append");
+        self.highest_block_height = self.highest_block_height.max(Some(height));
         let nullifiers: Vec<Nullifier> = records.iter().map(|record| record.nullifier).collect();
         // The block's sigil tree: one leaf per accepted sigil, in order.
         let leaves: Vec<Digest> = records.iter().map(SigilRecord::inclusion_leaf).collect();
@@ -1741,7 +1823,7 @@ impl<I: SigilStore> Ledger<I> {
             .map(|sigil| (*sigil, publisher))
             .collect();
         candidates.sort_by_key(|(sigil, _)| publication_order(sigil));
-        let accepted = self.accept(&candidates, Sigil::published);
+        let accepted = self.accept(None, &candidates, Sigil::published);
         if accepted.records.is_empty() {
             return None;
         }
@@ -1805,7 +1887,7 @@ impl<I: SigilStore> Ledger<I> {
             .iter()
             .map(|sigil| (*sigil, publisher))
             .collect();
-        let accepted = self.accept(&candidates, |sigil| *sigil);
+        let accepted = self.accept(None, &candidates, |sigil| *sigil);
         if accepted.rejected > 0 || accepted.records.is_empty() {
             return Err(refuse("the rules reject a sigil in it"));
         }
@@ -2677,6 +2759,76 @@ mod tests {
             assert_eq!(minimal, retained);
             assert!(replay_at_n_plus_b(b + 1, b, b).0);
         }
+    }
+
+    /// The deposit cutoff is the highest DA height any block was recorded at,
+    /// and it never moves backward: not when a rescan accepts an ordinary
+    /// bundle at a lower height, making the newest block lower than an older
+    /// one, not when retention drops the higher block, and not across a
+    /// reopen. A deposit block already recorded is never inserted again.
+    #[test]
+    fn the_deposit_cutoff_survives_a_lower_block_retention_and_reopening() {
+        use crate::claim::deposit::{DepositOutput, deposit_key};
+        use crate::resource::{id::Address, value::Value};
+        use crate::testing::{bundle, sigil_anchored};
+
+        let deposit = |n: u8| DepositOutput {
+            txid: [n; 32],
+            vout: 0,
+            value: Value(u64::from(n)),
+            recipient: Address([n; 32]),
+        };
+        let none = Vec::<Vec<u8>>::new;
+        let dir = std::env::temp_dir().join("scsv_deposit_cutoff_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        // One retained block: the higher deposit block is dropped as soon as
+        // the lower one is appended.
+        let config = LedgerConfig {
+            consensus: Consensus::new(1, 1),
+            retention: 1,
+            ..LedgerConfig::new(1)
+        };
+        let mut node = Ledger::<Pruned>::open_for_testing(config, dir.clone()).unwrap();
+        assert_eq!(
+            node.ingest_block_with_deposits(1, &[deposit(1)], none())
+                .accepted,
+            1
+        );
+        assert_eq!(
+            node.ingest_block_with_deposits(2, &[deposit(2)], none())
+                .accepted,
+            1
+        );
+
+        // A reorganisation: block 1 is rescanned and now carries a bundle the
+        // ledger never saw, which is accepted into a new block at height 1.
+        let fresh = bundle(&[sigil_anchored(7, node.root())]);
+        let rescanned = node.ingest_block_with_deposits(1, &[deposit(1)], [fresh]);
+        assert_eq!((rescanned.accepted, rescanned.rejected), (1, 0));
+        assert_eq!(node.blocks.back().map(|block| block.height), Some(1));
+        assert_eq!(node.blocks.len(), 1);
+        let root = node.root();
+
+        // Block 2's deposits were recorded at the higher height: not again.
+        let again = node.ingest_block_with_deposits(2, &[deposit(2)], none());
+        assert_eq!((again.accepted, again.root), (0, root));
+        node.checkpoint().unwrap();
+        drop(node);
+
+        let mut node = Ledger::<Pruned>::open_for_testing(config, dir.clone()).unwrap();
+        assert_eq!(node.root(), root);
+        for height in [1, 2] {
+            let again = node.ingest_block_with_deposits(height, &[deposit(height as u8)], none());
+            assert_eq!((again.accepted, again.root), (0, root));
+        }
+        // A block above every recorded height is new.
+        let next = node.ingest_block_with_deposits(3, &[deposit(3)], none());
+        assert_eq!(next.accepted, 1);
+        assert_eq!(
+            node.blocks.back().map(|block| block.records[0].nullifier),
+            Some(deposit_key(&root))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The production constructors refuse a config outside

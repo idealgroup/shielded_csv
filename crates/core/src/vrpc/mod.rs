@@ -34,6 +34,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::archive::ArchiveApi;
+use crate::claim::deposit::DepositOutput;
 use crate::claim::sigil::Nullifier;
 use crate::claim::sigil::{AccountStateCommitment, inclusion_leaf};
 use crate::hash::Digest;
@@ -179,6 +180,20 @@ impl<S: SigilStore> VrpcService<S> {
         payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> BlockOutcome {
         self.ledger.lock().unwrap().ingest_block(height, payloads)
+    }
+
+    /// [`Self::ingest_block`] for a block carrying deposit outputs
+    /// ([`Ledger::ingest_block_with_deposits`]); used by tests.
+    pub fn ingest_block_with_deposits(
+        &mut self,
+        height: u32,
+        deposits: &[DepositOutput],
+        payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
+    ) -> BlockOutcome {
+        self.ledger
+            .lock()
+            .unwrap()
+            .ingest_block_with_deposits(height, deposits, payloads)
     }
 
     /// The consensus uniqueness window `B`.

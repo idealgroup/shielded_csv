@@ -5,7 +5,7 @@
 //! - resource: value
 //!     - claim: Coin
 //!         - validityProof: coin proof
-//!         - nullifier: Coin.identifier
+//!         - nullifier: Coin.coin_id
 //!         - uniquenessProof: relative to account
 //!
 //! For accounts:

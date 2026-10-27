@@ -42,7 +42,9 @@ fn main() {
     let coin = alice.send(bob.address(0), Value(3)).expect("send");
     assert_eq!(alice.balance(), Value(7));
 
-    // Bob receives the coin (manual handoff for now): his balance is credited.
+    // Bob receives the coin (manual handoff for now, with no proof to time
+    // it): his balance is credited.
+    let coin = coin.sent(glass_core::ledger::StateRoot::empty());
     bob.receive(&coin, 1).expect("receive");
     assert_eq!(bob.balance(), Value(3));
 

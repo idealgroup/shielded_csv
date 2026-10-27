@@ -63,25 +63,29 @@ fn check_coin_anchor(
 /// Check that `claimed` is `state` correctly credited with the coin
 /// `coin_proof` proves.
 ///
-/// The coin is read off the proof: as the sender addressed it, opened
-/// against the sent root the proof states and shown finalised by its index
-/// ([`CoinProof::verify`]), and timed at the root the finalising sigil's
-/// publication verified under ([`CoinProof::credited`]).
+/// The coin is read off the proof's public statement, and only that: once
+/// [`CoinProof::verify`] holds — the witness proves the statement, whichever
+/// of the two cases it is — the relation reads the coin the statement
+/// carries (ID, value, recipient, anchor;
+/// [`CoinStatement`](crate::relations::coin::CoinStatement)), timed at the
+/// root the finalising sigil's publication verified under, and never the
+/// witness, as it would with an opaque wrapper proof.
 ///
 /// The constraints are checked directly rather than through
 /// [`AccountState::receive`], which would fold them into one opaque
 /// check-and-mutate call:
 ///
 /// - `coin_proof` recursively verifies: the stub, plus the hash-only
-///   opening of the coin below the sent count its statement carries.
+///   opening of the coin below the sent count its statement carries, or
+///   the deposit case in full.
 /// - `c.recipient == H_addr(Q, H_bid(σ.identity, blind))` ([`Address::open`]).
 ///   `Q` and `blind` are supplied by the caller; `identity` is read from
 ///   `state`, the account being credited — so knowing another account's
 ///   identity and blinds proves nothing here. `Q` is a free witness that is
 ///   only hashed: no curve operation, and nothing ties it to the account
 ///   beyond the address itself.
-/// - `c ∉ σ.receivedCoins`, by identifier: `absence` proves
-///   `key_of(c.identifier)` unset in the received-coins accumulator under
+/// - `c ∉ σ.receivedCoins`, by ID: `absence` proves
+///   `key_of(c.coin_id)` unset in the received-coins accumulator under
 ///   the root `σ` commits to
 ///   ([`SmtAccumulator::verify_compiled_non_inclusion`]) — the recipient is
 ///   not double-receiving, whatever time or address the coin is presented
@@ -110,7 +114,9 @@ pub fn update_incoming_coin_accumulator(
 ) -> Result<super::Account, RelationError> {
     ensure(state.verify(), "account validity proof does not verify")?;
     ensure(coin_proof.verify(), "coin proof does not verify")?;
-    let coin = coin_proof.credited();
+    // From here on only the public statement is read: the witness is the
+    // prover's, and an opaque proof could stand in its place.
+    let coin = coin_proof.statement.coin;
 
     ensure(
         coin.recipient == Address::open(&key, &state.state.identity, &blind),
@@ -119,7 +125,7 @@ pub fn update_incoming_coin_accumulator(
     ensure(
         SmtAccumulator::verify_compiled_non_inclusion(
             &state.state.received_root().digest(),
-            &key_of(&coin.identifier),
+            &key_of(&coin.coin_id),
             &absence,
         ),
         "coin is not proven unreceived",
@@ -131,12 +137,12 @@ pub fn update_incoming_coin_accumulator(
         coin.anchor,
         &ledger_consistency.into(),
     )?;
-    // The same proof that showed the identifier absent yields the root with
+    // The same proof that showed the ID absent yields the root with
     // the coin's leaf inserted: the one way the received root moves.
     expected.received = crate::claim::coin::CoinAccumulatorRoot(
         SmtAccumulator::root_after_insert(
             &expected.received.digest(),
-            &key_of(&coin.identifier),
+            &key_of(&coin.coin_id),
             &coin.received_leaf(),
             &absence,
         )
@@ -165,10 +171,14 @@ mod tests {
     use super::*;
     use crate::claim::sigil::Nullifier;
     use crate::ledger::accumulator::Accumulator;
+    use crate::relations::coin::CoinWitness;
     use crate::state::account::account_state::{received_coin_absence, received_coins_smt};
     use crate::{
-        claim::coin::Coin,
-        relations::{coin::CoinRelationProof, state_transition::Account},
+        claim::coin::{Coin, ReceivedCoin},
+        relations::{
+            coin::{CoinOpening, CoinRelationProof, CoinStatement},
+            state_transition::Account,
+        },
         resource::{id::IDSeed, value::Value},
         vrpc::FullVrpc,
     };
@@ -205,33 +215,37 @@ mod tests {
     fn proof(recipient: Address, anchor: StateRoot) -> CoinProof {
         use crate::ledger::accumulator::Accumulator;
         let coin = Coin {
-            identifier: [3u8; 32],
+            tag: [3u8; 32],
             recipient,
             amount: Value(5),
-            anchor: StateRoot::empty(),
         };
         let mut mmr = crate::ledger::mmr::MmrAccumulator::new();
         mmr.append(coin.outgoing_leaf());
         CoinProof {
-            coin,
-            index: 0,
-            opening: mmr.inclusion_proof_as_of(0, 1).expect("in range"),
-            sent_root: crate::claim::coin::CoinAccumulatorRoot(mmr.get_root()),
-            sent_count: 1,
-            anchor,
+            statement: CoinStatement {
+                coin: coin.sent(anchor),
+                sent_root: crate::claim::coin::CoinAccumulatorRoot(mmr.get_root()),
+                sent_count: 1,
+            },
+            witness: CoinWitness::Account(CoinOpening {
+                coin,
+                index: 0,
+                opening: mmr.inclusion_proof_as_of(0, 1).expect("in range"),
+            }),
             proof: CoinRelationProof,
         }
     }
 
-    /// The coin as the relation credits it: timed at the sender's anchor.
-    fn coin(proof: &CoinProof) -> Coin {
-        proof.credited()
+    /// The coin as the relation credits it: the statement, timed at the
+    /// sender's anchor.
+    fn coin(proof: &CoinProof) -> ReceivedCoin {
+        proof.statement.coin
     }
 
     /// The receiver's witness that it has not received the proof's coin,
     /// from the coins it holds.
-    fn absence(received: &[Coin], proof: &CoinProof) -> CompiledNonInclusionProof {
-        received_coin_absence(received, &proof.coin.identifier).expect("not yet received")
+    fn absence(received: &[ReceivedCoin], proof: &CoinProof) -> CompiledNonInclusionProof {
+        received_coin_absence(received, &proof.statement.coin.coin_id).expect("not yet received")
     }
 
     /// The receiver stands exactly where the coin was finalised: the anchor
@@ -249,10 +263,6 @@ mod tests {
             .receive(&coin, &key(), &blind, &absence(&[], &proof))
             .unwrap();
 
-        let bare = Coin {
-            anchor: StateRoot::empty(),
-            ..proof.coin
-        };
         let absence = absence(&[], &proof);
         let account = update_incoming_coin_accumulator(
             state,
@@ -275,12 +285,119 @@ mod tests {
             account.state.received_root().digest(),
             received_coins_smt(&[coin]).get_root()
         );
-        assert_ne!(coin, bare);
         assert_eq!(account.state.ledger_state, first);
         // The receiver's own anchor is untouched: only a publication of this
         // account's own sigil moves that.
         assert_eq!(account.state.anchor, first);
         assert_eq!(account.proof.anchor, first);
+    }
+
+    /// The relation takes the coin-proof wrapper whole: a deposit coin,
+    /// proved through its block's deposit sigil, is credited on the same
+    /// terms as a payment, timed at the deposit sigil's publication root,
+    /// with the receiver placing that root in its history as for any coin.
+    #[test]
+    fn credits_a_deposit_coin_through_its_deposit_sigil() {
+        use crate::claim::deposit::{DepositOutput, deposit_key};
+        use crate::relations::coin::DepositCoinWitness;
+
+        let (vrpc, first, _second) = ledger();
+        let state = account_at(first);
+        let blind = [1u8; 32];
+        let deposits = vec![
+            DepositOutput {
+                txid: [0xa1; 32],
+                vout: 0,
+                value: Value(9),
+                recipient: Address([0x99; 32]),
+            },
+            DepositOutput {
+                txid: [0xa1; 32],
+                vout: 1,
+                value: Value(5),
+                recipient: Address::open(&key(), &state.state.identity, &blind),
+            },
+        ];
+        let mut vrpc = vrpc;
+        let before = vrpc.non_inclusion(Nullifier::RESERVED).root;
+        vrpc.ingest_block_with_deposits(3, &deposits, Vec::<Vec<u8>>::new());
+        let publication = vrpc
+            .inclusion(deposit_key(&before))
+            .expect("consensus inserted the deposit sigil");
+        let publication_root = publication.root;
+        let proof = CoinProof::prove_deposit(
+            DepositCoinWitness::new(before, deposits.clone(), 1, publication).expect("in range"),
+        )
+        .unwrap();
+        assert!(proof.verify());
+        let coin = coin(&proof);
+        assert_eq!(coin.anchor, publication_root);
+        let consistency = vrpc
+            .root_consistency_between(&first, &publication_root)
+            .expect("the receiver is behind the deposit's block");
+
+        let mut claimed = state.state.clone();
+        claimed
+            .receive(&coin, &key(), &blind, &absence(&[], &proof))
+            .unwrap();
+        claimed.ledger_state = publication_root;
+
+        let absence = absence(&[], &proof);
+        let account = update_incoming_coin_accumulator(
+            state,
+            claimed.clone(),
+            proof,
+            key(),
+            blind,
+            absence,
+            consistency,
+        )
+        .unwrap();
+        assert_eq!(account.state, claimed);
+        assert_eq!(account.state.balance, Value(5));
+        assert_eq!(account.state.ledger_state, publication_root);
+        assert_eq!(
+            account.state.received_root().digest(),
+            received_coins_smt(&[deposits[1].received(publication_root)]).get_root()
+        );
+    }
+
+    /// A deposit addressed elsewhere is refused by the recipient check, like
+    /// any coin: the deposit account is public, but crediting its coins is
+    /// not.
+    #[test]
+    #[should_panic(expected = "not addressed to this account")]
+    fn rejects_a_deposit_addressed_elsewhere() {
+        use crate::claim::deposit::{DepositOutput, deposit_key};
+        use crate::relations::coin::DepositCoinWitness;
+
+        let (mut vrpc, first, _second) = ledger();
+        let state = account_at(first);
+        let deposits = vec![DepositOutput {
+            txid: [0xa1; 32],
+            vout: 0,
+            value: Value(9),
+            recipient: Address([0x99; 32]),
+        }];
+        let before = vrpc.non_inclusion(Nullifier::RESERVED).root;
+        vrpc.ingest_block_with_deposits(3, &deposits, Vec::<Vec<u8>>::new());
+        let publication = vrpc.inclusion(deposit_key(&before)).expect("inserted");
+        let proof = CoinProof::prove_deposit(
+            DepositCoinWitness::new(before, deposits, 0, publication).expect("in range"),
+        )
+        .unwrap();
+        let claimed = state.state.clone();
+        let absence = absence(&[], &proof);
+        update_incoming_coin_accumulator(
+            state,
+            claimed,
+            proof,
+            key(),
+            [1u8; 32],
+            absence,
+            crate::ledger::mmr::MmrConsistencyProof::identity(),
+        )
+        .unwrap();
     }
 
     /// The receiver is behind the coin's anchor, so it advances onto it on a
@@ -479,9 +596,9 @@ mod tests {
         let proof = proof(Address::open(&key(), &state.state.identity, &blind), first);
 
         let mut claimed = state.state.clone();
-        let bare = Coin {
+        let bare = ReceivedCoin {
             anchor: StateRoot::empty(),
-            ..proof.coin
+            ..proof.statement.coin
         };
         claimed
             .receive(&bare, &key(), &blind, &absence(&[], &proof))
@@ -564,7 +681,7 @@ mod tests {
             .receive(&coin(&proof), &key(), &blind, &absence)
             .unwrap();
         assert_eq!(
-            received_coin_absence(&[coin(&proof)], &proof.coin.identifier),
+            received_coin_absence(&[coin(&proof)], &proof.statement.coin.coin_id),
             None
         );
         let claimed = state.state.clone();
