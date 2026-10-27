@@ -178,7 +178,7 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
             vrpc.uniqueness_window(),
         )
         .unwrap();
-    assert_eq!(finalised, vec![coin.anchored(landed.root)]);
+    assert_eq!(finalised, vec![coin.sent(landed.root)]);
     let proof = wallet
         .coin_proof(&CoinCode::new(&coin), vrpc.uniqueness_window())
         .unwrap();

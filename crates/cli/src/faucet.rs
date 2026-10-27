@@ -568,7 +568,7 @@ impl Welcomes {
                 self.payment_coins
                     .entry(t.counterparty.0)
                     .or_default()
-                    .insert(t.coin);
+                    .insert(t.coin_id());
                 if t.status != Status::Delivered {
                     self.undelivered.insert(t.counterparty.0);
                 }

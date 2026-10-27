@@ -1172,8 +1172,8 @@ impl GlassWallet {
     /// Payments handed to this wallet pending their sigil's publication —
     /// verified, with a receipt from the party that signs receipts on this
     /// network — and not yet credited, oldest first:
-    /// `[{ coin, address, amount, timestamp }]`, `coin` the coin identifier
-    /// and `address` this wallet's address it pays, in hex, `timestamp` when
+    /// `[{ coin, address, amount, timestamp }]`, `coin` the coin ID the
+    /// payment will be credited under and `address` this wallet's address it pays, in hex, `timestamp` when
     /// the courier took it or null. Preconfirmed, not in the balance:
     /// `receive` or the background `update_ledger_state` credits each once
     /// its sigil lands.
@@ -1189,7 +1189,7 @@ impl GlassWallet {
         let views: Vec<View> = service
             .incoming()
             .map(|i| View {
-                coin: hex::encode(i.code.identifier),
+                coin: hex::encode(glass_core::claim::coin::send_coin_id(&i.code.tag)),
                 address: hex::encode(i.code.recipient),
                 amount: i.code.amount,
                 timestamp: i.posted_at,
@@ -1831,7 +1831,8 @@ impl GlassWallet {
     /// account has a keyfile of its own, kept in
     /// this browser through delivery and destination credit, so a sweep cut
     /// short is finished by calling this again. Returns `{ delivered, coin }`, where
-    /// `coin` is the sweep payment's identifier (hex). Even after delivery the
+    /// `coin` is the coin ID (hex) the destination credits the sweep payment
+    /// under. Even after delivery the
     /// keyfile stays until the caller verifies credit in the destination
     /// wallet and calls `clear_gift`. Refused when
     /// the gift holds no coin (`NothingToSweep`) or was received already
@@ -1878,7 +1879,7 @@ impl GlassWallet {
                 .history()
                 .iter()
                 .find(|t| t.direction == Direction::Sent)
-                .map(|t| hex::encode(t.coin)),
+                .map(|t| hex::encode(t.coin_id())),
         })
     }
 

@@ -1675,7 +1675,7 @@ async fn welcome_recovery_redelivers_expired_proof_without_another_payment() {
     let saved = std::fs::read(dir.join("faucet/wallet/wallet.bin")).unwrap();
     let payer = glass_wallet::Wallet::from_keyfile(&saved).unwrap();
     assert_eq!(payer.history().len(), 2);
-    assert_eq!(payer.history()[0].coin, coin);
+    assert_eq!(payer.history()[0].coin_id(), coin);
     assert_eq!(payer.balance(), Value(0));
     drop(faucet);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -1809,7 +1809,7 @@ async fn an_active_recovery_does_not_delay_a_later_payment_to_the_same_address()
                         let (parts, body) = req.into_parts();
                         let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
                         if gate.load(Ordering::SeqCst)
-                            && posted_proof(&bytes).is_some_and(|proof| proof.index == 0)
+                            && posted_proof(&bytes).is_some_and(|proof| proof.witness.index() == 0)
                         {
                             return StatusCode::SERVICE_UNAVAILABLE.into_response();
                         }
@@ -1928,8 +1928,8 @@ async fn recovery_gets_a_turn_before_the_normal_delivery_backlog() {
                         if let Some(proof) = posted_proof(&bytes) {
                             let delayed = {
                                 let mut uploads = observed.lock().unwrap();
-                                uploads.push(proof.index);
-                                uploads.len() == 2 && proof.index == 0
+                                uploads.push(proof.witness.index());
+                                uploads.len() == 2 && proof.witness.index() == 0
                             };
                             if delayed {
                                 tokio::time::sleep(std::time::Duration::from_secs(6)).await;

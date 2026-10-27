@@ -363,9 +363,9 @@ async fn pays_and_receives_through_the_service() {
     // The first coin, finalised by the earlier ratchet, is proven from the
     // keyfile alone, under the later finalisation's sent coins and time.
     let older = alice.coin_proof_for(0).await.unwrap();
-    assert_eq!(older.proof.index, 0);
-    assert_eq!(older.proof.sent_count, 2);
-    assert_eq!(older.proof.anchor, ratcheted.anchored_at);
+    assert_eq!(older.proof.witness.index(), 0);
+    assert_eq!(older.proof.statement.sent_count, 2);
+    assert_eq!(older.proof.time(), ratcheted.anchored_at);
     assert!(older.proof.verify());
 }
 
@@ -1229,7 +1229,11 @@ async fn a_handoff_is_readable_only_by_its_recipient_and_deleted_once_processed(
         .unwrap()
         .unwrap();
     // Nothing of the coin shows in what the courier holds.
-    assert!(!envelope.windows(32).any(|w| w == pending.coin.identifier));
+    assert!(
+        !envelope
+            .windows(32)
+            .any(|w| w == pending.coin.tag || w == pending.coin_id())
+    );
     assert!(
         !envelope
             .windows(32)
@@ -3043,7 +3047,7 @@ async fn deliver_and_receive_move_proofs_through_the_courier() {
     );
     let code = alice.history()[0].coin_code();
     let mut unknown = alice.coin_proof(code).await.unwrap().proof;
-    unknown.anchor = StateRoot([0xab; 32]);
+    unknown.statement.coin.anchor = StateRoot([0xab; 32]);
     let first = courier.list(&to, 0).unwrap()[0].posted_at;
     courier
         .post(
@@ -3216,7 +3220,7 @@ async fn a_failing_courier_entry_does_not_block_the_ones_after_it() {
     // An intrinsically invalid sender proof is rejected too, rather than
     // being confused with a proof-service verification failure.
     let mut invalid = proof.clone();
-    invalid.coin.amount = Value(1);
+    invalid.statement.coin.amount = Value(1);
     assert!(!invalid.verify());
     courier
         .post(

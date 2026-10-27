@@ -1084,7 +1084,7 @@ fn sent_payment(wallet: &WalletService, payment: &str) -> anyhow::Result<Transfe
                 .history()
                 .iter()
                 .filter(sent)
-                .find(|t| t.coin == code.identifier)
+                .find(|t| t.coin == code.tag)
         }
     };
     found
@@ -1421,7 +1421,7 @@ fn print_incoming(
 ) -> std::io::Result<()> {
     let mut seen = std::collections::HashSet::new();
     for candidate in incoming {
-        if seen.insert(candidate.code.identifier) {
+        if seen.insert(candidate.code.tag) {
             writeln!(
                 out,
                 "incoming {} pending its sender's publication (preconfirmed, not in the balance)",
@@ -1498,10 +1498,10 @@ mod tests {
     }
 
     #[test]
-    fn incoming_output_shows_one_payment_per_coin_identifier() {
-        let candidate = |identifier, amount| Incoming {
+    fn incoming_output_shows_one_payment_per_coin_tag() {
+        let candidate = |tag, amount| Incoming {
             code: CoinCode {
-                identifier: [identifier; 32],
+                tag: [tag; 32],
                 recipient: [9; 32],
                 amount,
             },
