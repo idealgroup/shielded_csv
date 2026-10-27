@@ -28,12 +28,33 @@ const FLIP: Record<PopoverSide, PopoverSide> = {
   right: "left",
 };
 
-const ARROW_EDGE: Record<PopoverSide, string> = {
-  bottom: "border-t border-l",
-  top: "border-b border-r",
-  right: "border-b border-l",
-  left: "border-t border-r",
-};
+// The panel's outline and its arrow as one path, so the stroke runs
+// unbroken from the box into the arrow: a rounded rectangle `w`×`h`, the
+// arrow on the side facing the anchor (`side` is where the panel sits),
+// centred at `point`, `size` wide at its base. The stroke is 1px, drawn on
+// the half pixel so it stays crisp.
+function outline(w: number, h: number, side: PopoverSide, point: number, size: number) {
+  const [x0, y0, x1, y1, r] = [0.5, 0.5, w - 0.5, h - 0.5, RADIUS - 0.5];
+  const b = size * 0.75;
+  const t = size * 0.75;
+  const arc = (x: number, y: number) => `A${r} ${r} 0 0 1 ${x} ${y}`;
+  return [
+    `M${x0 + r} ${y0}`,
+    side === "bottom" ? `L${point - b} ${y0}L${point} ${y0 - t}L${point + b} ${y0}` : "",
+    `L${x1 - r} ${y0}`,
+    arc(x1, y0 + r),
+    side === "left" ? `L${x1} ${point - b}L${x1 + t} ${point}L${x1} ${point + b}` : "",
+    `L${x1} ${y1 - r}`,
+    arc(x1 - r, y1),
+    side === "top" ? `L${point + b} ${y1}L${point} ${y1 + t}L${point - b} ${y1}` : "",
+    `L${x0 + r} ${y1}`,
+    arc(x0, y1 - r),
+    side === "right" ? `L${x0} ${point + b}L${x0 - t} ${point}L${x0} ${point - b}` : "",
+    `L${x0} ${y0 + r}`,
+    arc(x0 + r, y0),
+    "Z",
+  ].join("");
+}
 
 const FROM: Record<PopoverSide, { x?: number; y?: number }> = {
   top: { y: 6 },
@@ -61,7 +82,7 @@ export type UsePopoverResult<A extends HTMLElement = HTMLElement> = {
   floatingRef: React.RefObject<HTMLDivElement | null>;
   panelRef: React.RefObject<HTMLDivElement | null>;
   contentRef: React.RefObject<HTMLDivElement | null>;
-  arrowRef: React.RefObject<HTMLSpanElement | null>;
+  arrowRef: React.RefObject<SVGSVGElement | null>;
   side: PopoverSide;
   update: () => void;
 };
@@ -79,7 +100,7 @@ export function usePopover<A extends HTMLElement = HTMLElement>({
   const floatingRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
-  const arrowRef = useRef<HTMLSpanElement>(null);
+  const arrowRef = useRef<SVGSVGElement>(null);
 
   const [resolved, setResolved] = useState<PopoverSide>(side);
 
@@ -158,7 +179,8 @@ export function usePopover<A extends HTMLElement = HTMLElement>({
     wrap.style.left = `${Math.round(x - originX)}px`;
     wrap.style.top = `${Math.round(y - originY)}px`;
 
-    const half = arrowSize / 2;
+    // The arrow's base stays clear of the corners.
+    const half = arrowSize * 0.75;
     const point = horizontal
       ? clamp(a.left + a.width / 2 - x, RADIUS + half, w - RADIUS - half)
       : clamp(a.top + a.height / 2 - y, RADIUS + half, h - RADIUS - half);
@@ -167,19 +189,11 @@ export function usePopover<A extends HTMLElement = HTMLElement>({
       ? `${Math.round(point)}px ${next === "top" ? h : 0}px`
       : `${next === "left" ? w : 0}px ${Math.round(point)}px`;
 
-    // The arrow is placed from the panel's padding edge, inside its border,
-    // so the border's width comes off to put it on the panel's outer edge.
-    const arrow = arrowRef.current;
-    if (arrow) {
-      const bx = panel.clientLeft;
-      const by = panel.clientTop;
-      if (horizontal) {
-        arrow.style.left = `${Math.round(point - half - bx)}px`;
-        arrow.style.top = `${Math.round((next === "top" ? h - half : -half) - by)}px`;
-      } else {
-        arrow.style.top = `${Math.round(point - half - by)}px`;
-        arrow.style.left = `${Math.round((next === "left" ? w - half : -half) - bx)}px`;
-      }
+    const frame = arrowRef.current;
+    if (frame) {
+      frame.setAttribute("width", String(w));
+      frame.setAttribute("height", String(h));
+      frame.firstElementChild?.setAttribute("d", outline(w, h, next, point, arrowSize));
     }
 
     setResolved((prev) => (prev === next ? prev : next));
@@ -359,14 +373,15 @@ export function Popover({
                   ? { duration: 0 }
                   : { ...CROSSFADE, opacity: { duration: 0.14, ease: EASE } }
               }
-              className={`relative rounded-[11px] border border-black bg-white p-3 text-black shadow-[0_18px_40px_-24px_rgba(28,25,23,0.5)] focus-visible:outline-none dark:border-white dark:bg-black dark:text-white ${className}`}
+              className={`relative rounded-[11px] p-3 text-black shadow-[0_18px_40px_-24px_rgba(28,25,23,0.5)] focus-visible:outline-none dark:text-white ${className}`}
             >
-              <span
+              <svg
                 ref={arrowRef}
                 aria-hidden
-                style={{ width: arrowSize, height: arrowSize, transform: "rotate(45deg)" }}
-                className={`absolute block bg-white dark:bg-black border-black dark:border-white ${ARROW_EDGE[at]}`}
-              />
+                className="absolute left-0 top-0 overflow-visible fill-white stroke-black dark:fill-black dark:stroke-white"
+              >
+                <path strokeWidth={1} strokeLinejoin="round" />
+              </svg>
               <div ref={contentRef} className="relative overflow-y-auto overscroll-contain">
                 {children}
               </div>
