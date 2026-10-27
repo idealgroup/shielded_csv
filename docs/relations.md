@@ -95,6 +95,49 @@ The wallet runs these checkers on its own transitions (`Wallet::advance` in
 `wallet::tests::a_wallet_satisfies_the_whole_relation_chain` also drives one
 real wallet through all five in order, each relation's output feeding the
 next, and ends by asserting the chain's account equals the wallet's own state.
+`an_account_funded_by_a_deposit_satisfies_the_whole_relation_chain` does the
+same for an account whose first coin is a deposit.
+
+**The outgoing relation checks no tag derivation.** The spec leaves `coinTag`
+to the sender, so `outgoing_coin` checks the debit and the leaf and nothing
+about how the tag was chosen; `claim::coin::coin_tag` is this wallet's policy.
+A `Coin` carries no anchor, so the spec's "check that `c.anchor` is unset" is
+the type's shape.
+
+**The coin proof has the spec's two cases under one statement.** `CoinProof`
+is a public `CoinStatement` — the `ReceivedCoin` (coin ID, value, recipient,
+anchor) with the sent-coin accumulator `(R, N)` its leaf opens under — and a
+`CoinWitness`. Each case derives the ID from the leaf's tag under its own
+domain (`send_coin_id`, `deposit_coin_id`), so the two never share an ID.
+`CoinProof::verify` checks the witness against its case and the statement
+against the witness, and the receive relation reads the statement's coin
+alone from then on, so an opaque proof could replace the witness without
+touching anything downstream.
+
+- **Account** (`CoinProof::prove` over an `AccountCoinWitness`): the prepared
+  sigil verifies, `verify_sigil` places it under `ℓ_pub`, and the outgoing leaf
+  opens below `N` under the `R` the prepared sigil exposes. The proof carries
+  only the leaf, its index and opening (`CoinOpening`), which `verify`
+  re-opens; the prepared sigil and publication evidence stay with the prover,
+  behind the stub.
+- **Deposit** (`CoinProof::prove_deposit` over a `DepositCoinWitness`): the
+  ledger root `ℓ` a block's deposit account was built on, the block's deposit
+  outputs in order, the coin's index, the publication root `ℓ_pub` and the
+  deposit sigil's `InclusionResponse`. `verify` rebuilds the deposit account
+  (`claim::deposit::DepositAccount`), so the record the publication proof must
+  place in the newest block under `ℓ_pub` — the deposit key `H(0x2f ‖ ℓ)` as
+  nullifier, `cm(Σ_dep)`, `ℓ` as anchor, the absent nonce and the consensus
+  publisher constant (`deposit_sigil_record`) — is a function of the witness,
+  all of it tagged Keccak hashes. A deposit list other than the one consensus
+  recorded has no sigil in any block. It checks the coin is the indexed
+  deposit's leaf and its value in range, and involves no prepared sigil and no
+  exclusion proof. `(R, N)` are the deposit account's sent root and count. The
+  whole witness travels with the proof and is rechecked in full.
+
+Both cases time the coin at `ℓ_pub`, and `CoinProof::anchor_is_attested` is
+the receiver's out-of-circuit check on that time. A deposit is credited on
+the same terms as a payment. The spec's coin proof hides which case was
+proved and the leaf's tag; this witness is plaintext and does not.
 
 ## Proof boundary
 

@@ -69,6 +69,42 @@ ordinal via `MmrAccumulator::verify_inclusion_at`. It attests *which transition*
 landed, *who submitted it*, and *in which block* — the last of which is what the
 account-chain PCD needs and a flat all-sigils MMR cannot express.
 
+A block with **deposit outputs** gets one more leaf, first in its sigil tree:
+the **deposit sigil** (`claim::deposit`). `Ledger::ingest_block_with_deposits`
+takes the block's deposit outputs, already extracted from L1 by the caller
+(nothing extracts them yet — see [status](status.md)), builds the block's
+deposit account over the ledger root `ℓ` entering the block, and records
+`H(0x25 ‖ P_dep ‖ cm(Σ_dep) ‖ ℓ ‖ 0^32 ‖ consensus_publisher)` ahead of every
+bundled sigil. That is the usual leaf with `ℓ` as the anchor, 32 zero bytes
+where a signed sigil's leaf holds its public nonce, and a
+nothing-up-my-sleeve constant in the publisher slot, since consensus and no
+publisher produced it. The deposit key `P_dep = H(0x2f ‖ ℓ)` enters the window
+SMT like any nullifier. It is a hash, so a bundle naming it usually does not
+decode as an x-only key, and when it does nobody can sign under it and the
+bundle's aggregate does not verify; no bundled sigil ever carries it. A block
+with deposits and no accepted bundle is nullifier-bearing. `ingest_block` is
+that call with no deposits and ingests exactly as before.
+
+A rescanned block — one re-presented at or below the highest DA height any
+ledger block was recorded at, after a DA reorganisation — is ingested with no
+deposits: a block with deposits always leaves a ledger block at its height,
+so its deposit sigil was recorded the first time, and like its bundles the
+deposits change nothing on the rescan. The bound is neither the scan cursor,
+which a rescan moves back, nor the newest block's height, which is below an
+earlier block's when a rescan accepts a bundle at a lower height. It is the
+highest height recorded, which the sidecar keeps across retention and
+reopening and which never decreases, so rescanning deposit blocks inserts
+none of them again. Two ledgers that hold the same recorded history take the
+same deposits. That says nothing about a node syncing afresh after a
+reorganisation: a rescanned ledger keeps the blocks of the orphaned chain,
+so its history can differ from one built from the current DA chain alone,
+for deposits as for bundles. A real bridge extracts deposits only below a confirmation
+depth, which nothing here enforces. Deposits are defined under L1 sequencing
+only: under validator sequencing `ingest_block_with_deposits` ingests the
+block's batches and credits no deposit, since a validator-sequenced block is
+not bound to the L1 state it was built against. The sigil log stores the
+deposit record in the same 160-byte format as any other.
+
 A current-window non-inclusion proof is just a tip-anchored historical one, so
 both share the `HistoricalNonInclusion` type. Every history MMR starts with a
 **genesis leaf** at ordinal 0 (`ledger::genesis_leaf`: height 0, the empty
@@ -78,8 +114,8 @@ so every root, the very first included, has a newest leaf to anchor a proof
 at. `StateRoot::genesis_of(network)` is that first root, a constant of the
 network that each of its nodes and wallets computes from its configuration;
 no other network has it. The all-zero `StateRoot::empty()` is never a ledger
-root and survives only as the "untimed" sentinel on a coin that has not been
-finalised.
+root and survives only as the "no time" sentinel a wallet refuses on a
+received coin.
 
 Node shapes differ along exactly one axis, which `ledger/state.rs` makes
 type-level. Every `Ledger` owns the same `WindowState` (the SMT and the history
@@ -123,7 +159,7 @@ they outweigh the retained blocks; then the retained blocks are written to
 the next `blocks.<n+1>.log`, synced, the sidecar switched to it, and only
 then the old file removed. Open removes whichever of the two a crash left
 behind. An unbounded-retention archive never drops a block, so it never
-rewrites the log. This layout is sidecar format 23; a directory written in an
+rewrites the log. This layout is sidecar format 24; a directory written in an
 earlier format is refused like any other and re-synced, not migrated.
 The saved consensus is checked before opening the backing files, so
 incompatible MMR root encodings are refused independently of the layout version.
@@ -396,7 +432,7 @@ when the DA marker is empty.
 root, account identity, address, commitment and signed root differs from
 consensus version 13, with the other format changes of version 14. Data
 directories and keyfiles written before the current version are refused (the
-sidecar is format 23, the keyfile format 29) and are not migrated: the ledger is re-synced and
+sidecar is format 24, the keyfile format 30) and are not migrated: the ledger is re-synced and
 wallets are created anew. In both sequencing modes a wallet needs the
 network's `marker`, windows and sequencing mode, and its publisher key: under
 L1 sequencing the configured publisher key, and under validator sequencing
@@ -465,7 +501,10 @@ to its own key. Version 16 half-aggregates account
 signatures, per bundle under L1 sequencing and per batch under validator
 sequencing (whose blocks carry only their sigils' anchor groups, the
 validator being their publisher and their only signer), and binds anchors
-and public nonces in inclusion leaves; both modes now report version 16.
+and public nonces in inclusion leaves. Version 17 names a sent coin by a
+tag and a received one by a coin ID derived in the coin proof, adds the coin
+proof's deposit case and inserts a block's deposit sigil at ingest; both
+modes now report version 17.
 Earlier-version data directories are refused (exit 65) and must be rebuilt;
 wallets and services must run matching versions. Existing MMR roots retain
 version 3's counted encoding; withdrawal hash domains are specified in
@@ -904,7 +943,7 @@ checks each opening against the permanent history MMR before using its sigil
 root. This allows pruned nodes to index complete L2 batches larger than
 retention, including after a crash/reopen, without retaining their sigils.
 Open requires the checkpointed prefix, refuses missing/short files, and
-truncates uncheckpointed tails. Sidecar format 23 and consensus version 16 refuse
+truncates uncheckpointed tails. Sidecar format 24 and consensus version 17 refuse
 older data. Version 16 introduced compact BIP 458 publication bundles and
 anchor-and-nonce inclusion records. Version 14 changed every hash, root and signature (see
 [Consensus version](#consensus-version)) and added the network identity to
@@ -949,8 +988,11 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
+Consensus version 17 changes what coin leaves name and the coin handoff;
+wallet keyfile and backup format 30 holds sent coins by tag and received
+coins by coin ID, and the bridge's store is format 2.
 Consensus version 16 half-aggregates sigil signatures; wallet keyfile and
-backup format 29 holds its compact publication proofs under version 16's roots.
+backup format 29 held its compact publication proofs under version 16's roots.
 Consensus version 15 commits each address to its own key,
 `H_addr(Q, H_bid(identity, blind))`, with `Q` a free witness of the receive
 relation that is only hashed; wallet keyfile format 25 and later follow it.

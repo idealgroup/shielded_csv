@@ -92,8 +92,10 @@ client advances its **ledger state** with an MMR consistency proof that the old 
 a prefix of the new one. Its **account anchor** stays at the last finalisation
 (or the ID's bound root before its first ratchet). Each flow fetches its evidence:
 `publish` needs a lifetime exclusion range; `ratchet` needs the pending sigil's
-publication; `receive` needs the sender's coin proof and a history connection to
-the receiver's ledger state. Services supply proofs within vRPC retention, with
+publication; `receive` needs a coin proof — the sender's, or a deposit's,
+`Wallet::receive_proof` taking either case — and a history connection to the
+receiver's ledger state. No flow builds a deposit proof yet: the wallet credits
+one it is handed. Services supply proofs within vRPC retention, with
 archive fallback beyond it. See `crates/wallet/src/wallet.rs` and
 `crates/wallet/src/service.rs` (`update_ledger_state`, `fetch_consistency`, `Wallet::update_ledger_state`).
 
@@ -336,11 +338,12 @@ is kept, once the validator has authenticated its prepared endpoint,
 in the keyfile (`Wallet::receive_pending`, `WalletService::incoming`),
 preconfirmed and not in the balance. An unknown endpoint is deferred without
 being persisted or marked seen, so a lagging validator can catch up.
-Pending candidates are identified by coin identifier and prepared statement,
-not coin identifier alone: a replacement handoff may coexist with the dead
+Pending candidates are identified by coin tag and prepared statement,
+not coin tag alone: a replacement handoff may coexist with the dead
 candidate for that coin. Expiry removes only the exact sigil's candidates;
 a completion refusal removes only that coin's prepared candidate. Successful
-credit still removes all candidates for that identifier and prevents replay.
+credit still removes all candidates for that coin, matched by the coin ID
+its tag derives, and prevents replay.
 
 The persisted incoming queue is bounded to 50 candidates, four per coin, and
 256 KiB of encoded candidate data, including courier timestamps. Keyfiles and
@@ -365,7 +368,7 @@ the ratchet; the signed pending state is never modified by the pull.
 wallet's pending sigil and suggests `glass wallet ratchet`. Its deferred-entry
 summary does not attribute all deferrals to proof services, and it does not
 report an empty courier when entries were deferred. Incoming payment lines are
-deduplicated by coin identifier, while the wallet retains every prepared
+deduplicated by coin tag, while the wallet retains every prepared
 candidate for verification.
 
 A pending receipt that fails the pinned key returns `PendingReceiptRejected`,
@@ -677,9 +680,9 @@ that carries the account's secret.
   receiving wallet normally requests payment by file or uses another courier.
   A network with no default courier refuses a gift sweep before it starts.
   In the browser, delivery alone does not complete the claim: `sweep_gift`
-  returns the sweep's coin identifier and retains its keyfile. The app pulls
+  returns the sweep's coin ID and retains its keyfile. The app pulls
   from the default courier, restoring the wallet's ordinary courier afterward,
-  and checks that exact identifier in the destination's received history.
+  and checks that exact ID in the destination's received history.
   Failed or deferred receipt keeps the claim pending across reloads; unrelated
   credits do not complete it. Only a verified credit clears the gift keyfile
   (`clear_gift`) and recovery entry and shows "Gift received". An exact credit
@@ -1114,7 +1117,7 @@ pending coin exactly as a payee would get it, plus the opening — goes to the
 bridge (`POST /claims`; `WalletService::claim_withdrawal`), so the wallet may
 go offline: the bridge completes the proof itself once the sigil lands, as a
 payee does. The bridge's acknowledgement, its signature over the coin's
-**withdrawal key** `H(0x0f ‖ identifier ‖ recipient ‖ amount_le)`, is checked
+**withdrawal key** `H(0x0f ‖ tag ‖ recipient ‖ amount_le)`, is checked
 under `bridge_key` and kept; the payment is marked `Delivered`, as a payee's
 coin is on delivery. A wallet that held no receipt, or could not reach the
 bridge, claims later with the proof once ratcheted (`wallet withdrawals` does
@@ -1295,8 +1298,9 @@ drops the DA height and confirmations from a paid outcome. Format 23 adds
 typed Lightning withdrawal openings and pending payout state. Format 24 adds
 the identity of the network the account was made on, under consensus version 14, which changed every commitment, coin
 identifier and root a keyfile holds. Format 29 holds the compact publication
-proofs of consensus version 16; older formats are refused, and a wallet
-is created anew.
+proofs of consensus version 16. Format 30 holds sent coins by tag and
+received coins by coin ID, under consensus version 17's coin proofs; older
+formats are refused, and a wallet is created anew.
 
 **Post gate.** A bridge may admit a coin it holds no claim for only with a
 withdrawal token ([API](../API.md#post-gate)), which its `/status` says
@@ -1651,8 +1655,8 @@ another payment (a previous claim's payout also counts), and schedules re-delive
 of that address’s existing transfer proofs. Settlement includes previously
 Delivered transfers on this explicit request: a courier acknowledgement does
 not establish that the recipient received the coin, and its proof may have
-expired while the recipient was offline. Recovery reuses the transfer and coin
-identifier, never creating another coin or sigil. A proof is built from the
+expired while the recipient was offline. Recovery reuses the transfer and coin,
+never creating another coin or sigil. A proof is built from the
 current account state when first prepared; it need not match the first delivery's
 bytes after a later payout. Within one recovery request, each prepared proof is
 retained across failures, and each successful transfer is removed independently.
@@ -1776,8 +1780,9 @@ purpose, admission status and payment identities are separate: a `new`
 response always means a new admission, even if the browser remembers an old
 claim or recovery at that address.
 
-The optional `payment_coins` field lists every exact coin identifier the
-faucet has already paid to the requested address. The cache is rebuilt from
+The optional `payment_coins` field lists the coin ID of every coin the
+faucet has already paid to the requested address: the ID the payee's
+received history records it under (`Transfer::coin_id`), not the faucet's tag. The cache is rebuilt from
 saved sent history and read under the admission lock without waiting for the
 wallet. The list covers all payout kinds, not proof of welcome/claim
 provenance. An empty list means no payout existed at admission; an absent
@@ -1976,7 +1981,8 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 29 holds the compact publication proof and
+Wallet keyfile and backup format 30 holds sent coins by tag and received
+coins by coin ID. Format 29 holds the compact publication proof and
 version-16 ledger roots.
 Format 28 records pending and applied contact-card
 rotations and the known courier routes for restored lookahead addresses.
@@ -1995,7 +2001,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 29.
+record and require format 30.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

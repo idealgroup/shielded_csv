@@ -15,7 +15,8 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   and the wallet runs them on its own transitions and keeps the account proof
   they return.
   Amount checks use `MAX_MONEY` and checked arithmetic. Received coins occupy
-  an SMT keyed by identifier; sent coins occupy an append-only MMR with a
+  an SMT keyed by coin ID, derived by the coin proof from the sender's tag
+  under the send or deposit domain; sent coins occupy an append-only MMR with a
   `finalised_index`. See [relations](relations.md) and [coin formats](protocol.md).
 - The spec's prepared sigils: `finalise` proves `PrepareSigil` over the
   sigil it signs, and once the receipt is held the sender hands each payee a
@@ -103,16 +104,30 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   the publisher cannot authenticate a client-chosen account anchor without PCD.
   Tiled range evidence is an unbounded `Vec`; recursive folding into a fixed-size
   proof is future work. See [lifetime uniqueness](consensus.md#lifetime-uniqueness-range-non-inclusion).
-- **No deposits, no backed L1 payouts, no fees.** The [spec's deposit flow](spec.md#deposit-flow) (per-block
-  deposit account, consensus-inserted deposit sigil, deposit case of the coin
-  proof) is not implemented; the ledger has no deposit extraction and
-  `CoinProof` has no deposit case. The bridge records the payout a withdrawal
+- The spec's deposit case of the coin proof is executable
+  (`CoinProof::prove_deposit`, `crates/core/src/claim/deposit.rs`): the deposit
+  key, deposit account, deposit coin tag and deposit sigil are derived from a
+  ledger root and a block's deposit outputs, and
+  `Ledger::ingest_block_with_deposits` inserts the deposit sigil first in its
+  block when given those outputs, under L1 sequencing. A receiver credits a
+  deposit through the same `receive_proof` as a payment. See
+  [relations](relations.md) and [coin formats](protocol.md#deposits).
+- **No L1 deposit extraction, no backed L1 payouts, no fees.** Of the
+  [spec's deposit flow](spec.md#deposit-flow), the per-block deposit account,
+  the consensus-inserted deposit sigil and the deposit case of the coin proof
+  are implemented, but nothing extracts deposit outputs from L1:
+  `BRIDGE_SCRIPT` is undefined, no scanner parses bridge outputs and their
+  `OP_RETURN` addresses, and the node's scan loop ingests blocks with no
+  deposits, so no live ledger ever carries a deposit sigil. Only tests supply
+  deposit outputs. The wallet has no flow that watches L1 for deposits to its
+  addresses or builds the deposit proof itself; it credits one handed to it.
+  The bridge records the payout a withdrawal
   earns, and broadcasts it only when given a funded key of its own: nothing
   backs the ledger's value, so such a payout spends whatever was sent to that
   key, for value that was minted, and the multisig that would sign is outside
   this demo (a single hot key signs). Payouts are not rolled back after a
   reorganisation, the fee rate is fixed at 1 sat/vB, and the wallet does not
-  record the payout's txid; the bridge's API reports it. `mint` creates demo value without a deposit. **TODO:** remove `mint` once deposits land. Publishers have no accounts or fee-coin completion flow.
+  record the payout's txid; the bridge's API reports it. `mint` creates demo value without a deposit. **TODO:** remove `mint` once L1 extraction lands. Publishers have no accounts or fee-coin completion flow.
   Publisher attribution is present, but payment to that publisher is not
   implemented. A fee flow needs the recipient-completed coin proof below:
   the publisher is paid in the state its sigil commits to and must finish
@@ -213,7 +228,9 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 | Topic | Current implementation | Spec / next decision |
 | --- | --- | --- |
 | Ephemeral keys | BIP32 children derived from `(seed, ID accumulator, index)`, the genesis key included | Spec requests freshly sampled keys; retain this difference explicitly until key generation is changed |
-| Coin identifiers | Relation enforces `coin_identifier` over the post-debit state, index, recipient, amount, and the receiver keys `receivedCoins` by it directly | Spec leaves the leaf's `coinTag` to the sender but keys the receiver by `coinID = H_send(coinTag)`, derived inside the coin proof; deposit coins use `H_dep`, so no sent coin can collide with one. The implementation has neither the derivation nor the domain split |
+| Coin tags and IDs | Implemented: the outgoing leaf is `(coinTag, recipient, value)`, the coin proof derives `coinID` under `H_send` or `H_dep`, and the receiver keys `receivedCoins` by it. The tag is this wallet's `coin_tag` over the post-debit state, index, recipient and amount; no relation checks it | Spec leaves the leaf's `coinTag` to the sender |
+| Coin proof witness | The proof's `CoinWitness` travels in plaintext beside the statement: the leaf with its tag, index and opening for an account coin, or the block's whole deposit list for a deposit. A receiver that looks sees which case was proved | Spec keeps the witness inside the proof, under one verification key for both cases |
+| Deposit sigil leaf | `H(0x25 ‖ P_dep ‖ cm(Σ_dep) ‖ ℓ ‖ 0^32 ‖ consensus_publisher)`: the ordinary `(sigil, publisher)` leaf with 32 zero bytes in the nonce slot for `⊥` and BIP 341's NUMS x-only key in the publisher slot | Spec writes the sigil as `(P_dep(ℓ), cm(Σ_dep), ℓ, ⊥)` and fixes no leaf encoding for `⊥` or for a sigil with no publisher; this is the implementation's choice, and consensus format |
 | Publication lookup | `/inclusion/{nullifier}` returns the first matching stored publication | Spec lookup also takes the prepared sigil's exclusion endpoint and returns the first publication after it; the endpoint has no root parameter |
 | Address keys and courier messages | Implemented in the wallet, node and core: addresses commit to a key `H_addr(Q, H_bid(id, r))`, and requests carry the opening, a nonce and a signature; mailbox list, read and delete are signed, one batch request lists many mailboxes, and list responses are sealed; every courier message is an HPKE envelope, base mode for introductions and recoverable handoffs, optional HPKE-authenticated handoff attribution, and authenticated control messages scoped to one contact; the wallet has a public card (rotatable), introductions with accept and dismiss, per-contact cards, contact updates (strictly later times, applied once, durable rotation retries and courier changes while awaiting peer confirmation, earlier cards kept for verifying attribution, courier-only changes keeping the card, a fresh card only on request, a fresh update to every contact after a restore, due per contact, and to one that accepts an introduction; requests, cancellations and updates open under the contact's current card, with exact applied rotation replays under the previous key accepted solely for re-acknowledgement), signed requests between contacts with cancellation and persisted tombstones (cancellations kept per contact) that also delete the entry from the courier, and a handoff that tells a contact who paid when the user opts in; the keyfile and backup record the issued count and which addresses are the public and contact cards, and a restore collects two addresses beyond the count at courier routes known to the backup and can receive attributed handoffs there without the original contact assignment; a card may name no courier (pay directly only, no messages); each contact's mailboxes are also collected at the courier its last card named, and an unopenable entry on a contact's mailbox is retried by later pulls | Remaining gaps: the backup records no deposit addresses, because the wallet issues none, so a wallet that gains deposit addresses must exclude them from collection; a pending coin credited later and a stored history row do not name an authenticated payer (only a coin credited at once does, `Received::from`); a wallet collects at its own courier (not required), the one set for its contacts, the one a contact's cards name and its session's collection couriers, which name nothing in a card, and a card left at a courier the wallet has since left is no longer collected there. A card-rotation acknowledgement can end collection at the old courier before the peer reads a later courier-only update. Contacts cannot yet be deleted or have a card edited by hand; the wallet sends a fresh update only after a restore, a courier change or the user's request |
 | Range proof naming | A lifetime range's per-window proofs are "tiles" (`RangeNonInclusion::tiles`, `tile_source`, `Checks::tiles`, the "N tiles" the CLI and web wallet print), after the `B`-grid the vRPC cuts them on | The spec calls them SMT snapshots. Rename to `snapshots` (the verb forms to "cover"); it touches about 20 files of code and docs with no wire or behaviour change, so it waits for a quiet moment rather than riding along with a protocol change |
@@ -221,6 +238,11 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 The specification already specifies the received SMT, immutable sent accumulator with
 a finalised watermark, proof-supplied coin time, the hash-bound genesis key,
 history MMR genesis leaf, and archive publication serving. These are not open divergences.
+Nor is the wallet's choice of coin tag (`claim::coin::coin_tag`): the spec leaves
+the tag to the sender. A wallet that reuses a tag towards a payee loses the
+later coin, since the receiver credits one coin per ID, and a tag a third party
+can predict lets them pre-empt the coin by sending it first, which is why this
+wallet's tags hash the account's private state.
 
 Archive storage still involves a deliberate tradeoff: it keeps 160-byte sigil
 records (nullifier, commitment, anchor, public nonce, publisher) plus block
