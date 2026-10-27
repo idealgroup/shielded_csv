@@ -87,10 +87,12 @@ unpriced, so anyone can fill the store, after which deliveries are refused
 (`507`) until entries expire. A wallet pulling lists every address it has
 issued from one client, so the courier can link them.
 
-Besides proofs, a payer posts each payment's coin code (identifier, payee,
-amount) to the payee's mailbox once the publisher has accepted its sigil, so
-the payee sees the payment coming; the wallet tells the two apart by
-encoding and credits nothing from a code.
+Besides proofs, a payer posts an announcement to the payee's mailbox once the
+publisher has accepted its sigil — the payment's coin code (identifier, payee,
+amount), the sigil and the publisher's receipt — so the payee sees the payment
+coming. The wallet tries an entry as a proof first, then as an announcement,
+lists only announcements whose receipt verifies under the pinned publisher key,
+and credits nothing from one.
 
 The courier may lose or withhold proofs; receivers verify every proof themselves,
 with the same caveat as the rest of this demo: the client-side PCD proof system

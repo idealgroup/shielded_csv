@@ -59,7 +59,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
 use glass_core::resource::value::Value;
-use glass_wallet::request::Chain;
+use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
     Binding, Checks, Delivered, Destination, Event, Handoff, LedgerStateAdvance, Origin,
     Publication, RatchetOutcome, Ratcheted, Recipient,
@@ -633,10 +633,12 @@ impl GlassWallet {
         to_js(&views)
     }
 
-    /// Payments their payers announced in this wallet's courier mailboxes
-    /// and not yet received, oldest first: `[{ coin, amount, timestamp }]`,
-    /// `coin` the coin identifier in hex. The payer's word only — never in
-    /// the balance — until `receive` credits the coin from its proof.
+    /// Payments their payers announced in this wallet's courier mailboxes,
+    /// with a receipt from the pinned publisher, and not yet received,
+    /// oldest first: `[{ coin, amount, timestamp }]`, `coin` the coin
+    /// identifier in hex. The payer's word only — the receipt does not show
+    /// the coin is in the sigil — never in the balance, until `receive`
+    /// credits the coin from its proof.
     pub fn incoming(&self) -> Result<JsValue, JsValue> {
         #[derive(Serialize)]
         struct View {
@@ -699,14 +701,12 @@ impl GlassWallet {
         request.encode().map_err(error)
     }
 
-    /// Read a payment request for this wallet's network, or a bare 64-hex
-    /// address: `{ address, courier, amount, memo }`.
-    pub fn parse_request(&self, request: String) -> Result<JsValue, JsValue> {
-        let request = self
-            .service
-            .borrow()
-            .parse_request(&request)
-            .map_err(error)?;
+    /// Read a payment request for `network`, or a bare 64-hex address:
+    /// `{ address, courier, amount, memo }`. Static, so reading one never
+    /// waits for the wallet's own calls.
+    pub fn parse_request(network: JsValue, request: String) -> Result<JsValue, JsValue> {
+        let request =
+            PaymentRequest::parse(&request, parse_network(network)?.chain).map_err(error)?;
         #[derive(Serialize)]
         struct View {
             address: String,
@@ -916,6 +916,14 @@ impl GlassWallet {
         let service = self.service.clone();
         let delivered = service.borrow_mut().deliver(payment, destination).await;
         to_js(&DeliveredView::new(payment, Ok(delivered.map_err(error)?)))
+    }
+
+    /// Announce the pending sigil's payments to their payees' couriers,
+    /// with the publisher's receipt, once it is held; best effort, each coin
+    /// once a session. `pay` with a zero timeout leaves this to the caller.
+    pub async fn announce(&self) {
+        let service = self.service.clone();
+        service.borrow_mut().announce().await;
     }
 
     /// Credit coins: from the sender's coin proof `handoff`, or — without

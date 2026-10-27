@@ -735,6 +735,7 @@ function SendFlow({ start, balance, price, header, onSend, onDone }) {
         setSats(fixed);
       }
       setStatus(request.memo || "");
+      setRecipientError("");
       setRecipient(request);
     } catch (e) {
       if (read === reads.current) setRecipientError(uiError(e, "Not a payment request"));

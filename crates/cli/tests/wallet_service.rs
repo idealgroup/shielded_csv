@@ -15,12 +15,14 @@ use glass_core::parameters::WindowTooSmall;
 use glass_core::resource::value::Value;
 use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{Vrpc, VrpcConfig};
+use glass_core::wire;
 use glass_node::courier::{CourierLimits, CourierStore};
 use glass_node::da::memory::MemoryDa;
 use glass_node::da::{NullifierDa, NullifierScanner};
 use glass_node::publications::{PublicationIndex, PublishedBlock};
 use glass_node::publisher::{Publisher, PublisherConfig};
 use glass_node::testing::spawn_router;
+use glass_wallet::courier::Announcement;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
     Binding, Delivered, Destination, Error, Event, Handoff, LedgerStateAdvance, Origin,
@@ -28,7 +30,7 @@ use glass_wallet::service::{
 };
 use glass_wallet::storage::{MemoryStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
-use glass_wallet::{Direction, Network, Status, WalletError, WalletService};
+use glass_wallet::{CoinCode, Direction, Network, Status, WalletError, WalletService};
 
 /// The consensus window every node runs: a configured window must exceed the
 /// anchor window `A`.
@@ -710,8 +712,9 @@ async fn a_preconfirmed_payment_is_announced_to_the_payee() {
     alice.mint(Value(10)).await.unwrap();
     let request = bob.new_request(None, None).await.unwrap();
 
-    // Accepted by the publisher: the payee's mailbox holds the coin code, and
-    // a pull lists the payment as announced, credited with nothing.
+    // Accepted by the publisher. A payment that does not wait leaves the
+    // announcement to its caller; then the payee's mailbox holds it, once
+    // however often it is asked for.
     alice
         .pay(
             vec![recipient(&request, Some(3), None)],
@@ -721,7 +724,34 @@ async fn a_preconfirmed_payment_is_announced_to_the_payee() {
         .await
         .unwrap();
     assert!(alice.holds_receipt());
+    assert!(courier.list(&request.address, 0).unwrap().is_empty());
+    alice.announce().await;
+    alice.announce().await;
     assert_eq!(courier.list(&request.address, 0).unwrap().len(), 1);
+
+    // An announcement whose receipt is not the pinned publisher's is ignored.
+    let sigil = *alice.wallet().pending_sigil().unwrap();
+    let forged = Announcement {
+        code: CoinCode {
+            identifier: [9; 32],
+            recipient: request.address.0,
+            amount: 99,
+        },
+        sigil,
+        receipt: PublisherKey::new(SecretKey::from_slice(&[0x44; 32]).unwrap()).receipt(&sigil),
+    };
+    courier
+        .post(
+            &request.address,
+            &wire::encode(&forged),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+
+    // A pull lists the payment as announced, credited with nothing.
     let receipts = bob.receive(Origin::Courier).await.unwrap();
     assert!(receipts.received.is_empty());
     assert_eq!(receipts.rejected, 0);

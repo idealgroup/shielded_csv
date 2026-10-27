@@ -33,7 +33,7 @@ use std::time::Duration;
 use secp256k1::XOnlyPublicKey;
 
 use crate::archive::ArchiveClient;
-use crate::courier::{self, CourierClient, Mail};
+use crate::courier::{self, Announcement, CourierClient, Mail};
 use crate::publisher::{self, PublisherClient, PublisherStatus};
 use crate::request::{Chain, PaymentRequest, RequestError};
 use crate::rpc;
@@ -589,12 +589,16 @@ pub struct WalletService {
     seen: HashSet<Digest>,
     /// Payments announced in this wallet's mailboxes, not yet received.
     incoming: Vec<Incoming>,
+    /// Coins this session has announced to their payees.
+    announced: HashSet<[u8; 32]>,
 }
 
 /// A payment its payer announced once the publisher accepted its sigil: the
-/// coin code found in one of this wallet's courier mailboxes. Nothing about
-/// it is proven — the payer's word alone, never credited — until the coin
-/// proof arrives and [`WalletService::receive`] credits the coin.
+/// coin code of an [`Announcement`] found in one of this wallet's courier
+/// mailboxes, whose receipt the pinned publisher key verified. The receipt
+/// does not show the coin is in the sigil, so this is the payer's word,
+/// never credited, until the coin proof arrives and
+/// [`WalletService::receive`] credits the coin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Incoming {
     pub code: CoinCode,
@@ -661,6 +665,7 @@ impl WalletService {
             listeners: Vec::new(),
             seen: HashSet::new(),
             incoming: Vec::new(),
+            announced: HashSet::new(),
         };
         service.persist().await?;
         let created = Created {
@@ -693,6 +698,7 @@ impl WalletService {
             listeners: Vec::new(),
             seen: HashSet::new(),
             incoming: Vec::new(),
+            announced: HashSet::new(),
         })
     }
 
@@ -961,9 +967,12 @@ impl WalletService {
             }
         };
 
+        // A caller that does not wait announces from its own background
+        // work (the web wallet's cycle), so the payment returns at once.
         let ratcheted = if timeout.is_zero() {
             None
         } else {
+            self.announce().await;
             self.ratchet_until(timeout, &mut waited, &mut sleep).await?
         };
         if ratcheted.is_some() {
@@ -1091,9 +1100,6 @@ impl WalletService {
         if let Some(checks) = &checks {
             self.emit_ledger_state(checks.ledger_state);
         }
-        if !already_published {
-            self.announce().await;
-        }
         Ok(Finalised {
             nullifier,
             balance: self.wallet.balance(),
@@ -1105,16 +1111,37 @@ impl WalletService {
     }
 
     /// Tell each payee of the pending sigil, through its courier, that a
-    /// payment is on its way: its coin code, posted now that the publisher
-    /// has promised to ingest the sigil. Best effort — the proof follows to
-    /// the same mailbox once the sigil lands — and repeated posts are one
-    /// entry, since a courier keys entries by content.
-    async fn announce(&self) {
-        for transfer in self.wallet.unconfirmed_payments() {
-            if let Some(courier) = &transfer.courier {
-                let _ = CourierClient::with_transport(courier, self.transport.clone())
-                    .notify(&transfer.coin_code())
-                    .await;
+    /// payment is on its way: an [`Announcement`] with the publisher's
+    /// receipt, so only once the publisher has accepted the sigil. Best
+    /// effort — the proof follows to the same mailbox once the sigil lands —
+    /// and kept out of [`Self::publish`], so a slow courier never holds up a
+    /// payment; each coin is announced once a session, and one that failed
+    /// is tried again on the next call.
+    pub async fn announce(&mut self) {
+        let (Some(sigil), Some(receipt)) = (
+            self.wallet.pending_sigil().copied(),
+            self.wallet.pending_receipt().copied(),
+        ) else {
+            return;
+        };
+        let due: Vec<_> = self
+            .wallet
+            .unconfirmed_payments()
+            .filter_map(|t| Some((t.courier.clone()?, t.coin_code())))
+            .filter(|(_, code)| !self.announced.contains(&code.identifier))
+            .collect();
+        for (courier, code) in due {
+            let announcement = Announcement {
+                code,
+                sigil,
+                receipt,
+            };
+            if CourierClient::with_transport(&courier, self.transport.clone())
+                .announce(&announcement)
+                .await
+                .is_ok()
+            {
+                self.announced.insert(code.identifier);
             }
         }
     }
@@ -1367,9 +1394,19 @@ impl WalletService {
                 }
                 let outcome = match client.fetch(&address, &entry.id).await {
                     Ok(None) => continue,
-                    Ok(Some(Mail::Code(code))) => {
+                    Ok(Some(Mail::Announcement(announcement))) => {
                         self.seen.insert(entry.id);
-                        if code.recipient == address.0
+                        let Announcement {
+                            code,
+                            sigil,
+                            receipt,
+                        } = *announcement;
+                        let receipted = self
+                            .network
+                            .publisher_key
+                            .is_some_and(|key| verify_receipt(&PublicKey(key), &sigil, &receipt));
+                        if receipted
+                            && code.recipient == address.0
                             && !self.incoming.iter().any(|i| i.code == code)
                         {
                             self.incoming.push(Incoming {

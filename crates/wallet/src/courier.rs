@@ -3,11 +3,12 @@
 use crate::CoinCode;
 use crate::rpc::HttpClient;
 use crate::transport::{Response, SharedTransport, TransportError};
+use glass_core::claim::sigil::{Sigil, Signature};
 use glass_core::hash::Digest;
 use glass_core::relations::coin::CoinProof;
 use glass_core::resource::id::Address;
 use glass_core::wire;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Most of a courier's response the wallet reads: twice the largest entry a
 /// courier holds (512 KiB). A payment request names its payee's courier, so
@@ -30,12 +31,23 @@ pub struct Entry {
 }
 
 /// What a mailbox entry holds: a payment's coin proof, or the payer's early
-/// notice of it — its coin code, posted once the publisher has accepted the
-/// sigil. The two encodings are disjoint (see [`crate::service::Handoff`]).
+/// notice of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mail {
     Proof(Box<CoinProof>),
-    Code(CoinCode),
+    Announcement(Box<Announcement>),
+}
+
+/// A payer's notice that a payment is on its way, posted once the publisher
+/// has accepted its sigil: the coin's code, the sigil, and the publisher's
+/// receipt for it. The receipt shows that an accepted sigil stands behind
+/// the notice, not that the coin is in it — the sigil commits to the payer's
+/// state through one blinded hash — so the payee credits nothing from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Announcement {
+    pub code: CoinCode,
+    pub sigil: Sigil,
+    pub receipt: Signature,
 }
 
 /// A delivery's entry id, and whether the courier lacked it before.
@@ -105,11 +117,14 @@ impl CourierClient {
         self.post(&proof.coin.recipient, wire::encode(proof)).await
     }
 
-    /// Post `code` to its recipient's mailbox: the payer's notice that a
-    /// payment is on its way, before its proof can be made.
-    pub async fn notify(&self, code: &CoinCode) -> Result<Delivered, ClientError> {
-        self.post(&Address(code.recipient), wire::encode(code))
-            .await
+    /// Post `announcement` to its payee's mailbox, before the payment's
+    /// proof can be made.
+    pub async fn announce(&self, announcement: &Announcement) -> Result<Delivered, ClientError> {
+        self.post(
+            &Address(announcement.code.recipient),
+            wire::encode(announcement),
+        )
+        .await
     }
 
     async fn post(&self, recipient: &Address, bytes: Vec<u8>) -> Result<Delivered, ClientError> {
@@ -168,7 +183,10 @@ impl CourierClient {
             .collect()
     }
 
-    /// Entry `id`, decoded; `None` if absent or expired.
+    /// Entry `id`, decoded; `None` if absent or expired. A proof is tried
+    /// first: the encodings are not disjoint by construction, and a proof is
+    /// verified before anything is credited from it, so a misread entry can
+    /// at worst lose an announcement.
     pub async fn fetch(&self, address: &Address, id: &Digest) -> Result<Option<Mail>, ClientError> {
         let response = self
             .http
@@ -186,7 +204,7 @@ impl CourierClient {
         let bytes = body(response)?;
         wire::decode_exact(&bytes)
             .map(|proof| Mail::Proof(Box::new(proof)))
-            .or_else(|| wire::decode_exact(&bytes).map(Mail::Code))
+            .or_else(|| wire::decode_exact(&bytes).map(|a| Mail::Announcement(Box::new(a))))
             .map(Some)
             .ok_or(ClientError::Malformed)
     }
@@ -245,11 +263,16 @@ mod tests {
             Some(Mail::Proof(Box::new(proof)))
         );
         assert_eq!(client.fetch(&coin.recipient, &[0; 32]).await.unwrap(), None);
-        let code = CoinCode::new(&coin);
-        let notified = client.notify(&code).await.unwrap();
+        let sigil = glass_core::testing::sigil(1);
+        let announcement = Announcement {
+            code: CoinCode::new(&coin),
+            sigil,
+            receipt: glass_core::testing::test_publisher().receipt(&sigil),
+        };
+        let announced = client.announce(&announcement).await.unwrap();
         assert_eq!(
-            client.fetch(&coin.recipient, &notified.id).await.unwrap(),
-            Some(Mail::Code(code))
+            client.fetch(&coin.recipient, &announced.id).await.unwrap(),
+            Some(Mail::Announcement(Box::new(announcement)))
         );
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

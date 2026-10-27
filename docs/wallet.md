@@ -131,13 +131,22 @@ the pending sigil, and keeps it with the pending sigil (`Pending::receipt`,
 keyfile format 8). The payment is then **preconfirmed**: certain to land, not
 yet in the ledger, and the account makes no other transition until it lands
 and is ratcheted on. Frontends label a published payment preconfirmed only while
-`WalletService::holds_receipt` is true. With a receipt in hand, `publish` also
-posts each payee's coin code (identifier, payee, amount) to the courier its
-request named — best effort, and the same mailbox the proof goes to later — so
-the payee learns of the payment before it lands. A courier pull lists these
-announcements (`WalletService::incoming`, kept for the session) and credits
-nothing from them: a code is the payer's word alone, so it never reaches the
-balance, and it drops out once the coin's proof is received. A `409 in-ledger` means the sigil already landed after an
+`WalletService::holds_receipt` is true. With a receipt in hand,
+`WalletService::announce` posts each payee an announcement — the coin code
+(identifier, payee, amount), the sigil and the receipt — to the courier its
+request named, the mailbox the proof goes to later, so the payee learns of the
+payment before it lands. It is best effort and kept out of `publish`, so a slow
+courier never holds up a payment: `pay` announces when it waits for the sigil,
+the CLI's `publish` after publishing, and a caller of `pay` with a zero timeout
+(the web wallet) calls it itself; each coin is announced once a session. A
+courier pull lists announcements (`WalletService::incoming`, kept for the
+session) whose receipt verifies under the pinned `publisher_key`, and ignores
+the rest. The receipt shows that an accepted sigil stands behind the
+announcement, which makes a fake one cost a real publication, but not that the
+coin is in it — the sigil commits to the payer's state through one blinded
+hash — so an announcement is still the payer's word: it never reaches the
+balance, and it drops out once the coin's proof is received. With the demo
+publisher key, whose secret is public, anyone can sign a receipt. A `409 in-ledger` means the sigil already landed after an
 attempt whose answer was lost, and `publish` proceeds without a receipt; a
 `409 conflict` (a different sigil under the key, e.g. from an old keyfile) is
 an error. `429 backlogged` leaves the sigil pending, and `pay` resends it

@@ -571,6 +571,7 @@ async fn create_coin(
 
 async fn publish(wallet: &mut WalletService) -> anyhow::Result<()> {
     let published = wallet.publish().await?;
+    wallet.announce().await;
     print_published(&mut std::io::stdout(), &published)?;
     println!("run `ratchet` once it lands; the coins it carries are transferable after that");
     Ok(())

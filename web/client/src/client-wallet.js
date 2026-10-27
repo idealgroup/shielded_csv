@@ -159,7 +159,11 @@ async function cycle() {
       return fn();
     });
   if (await step(() => w.ratchet_pending())) await step(() => w.ratchet());
-  if (await step(() => w.ratchet_pending())) return;
+  if (await step(() => w.ratchet_pending())) {
+    // Tell the payees, once the publisher's receipt is in hand.
+    await step(() => w.announce());
+    return;
+  }
   // Confirmed payments' proofs come from the saved wallet alone, so they are
   // delivered even when the ledger state cannot move up.
   await step(() => w.update_ledger_state()).catch(() => {});
@@ -353,8 +357,10 @@ async function createLightningInvoice({ amount_sats = 0 } = {}) {
 
 // `{ address, courier, amount, memo }` of a request, or a bare address;
 // throws for anything else.
-function parseRequest(request) {
-  return serialized(() => requireWallet().parse_request(String(request || "").trim()));
+// Outside the wallet queue: a pasted request is read at once, not after the
+// background cycle's network calls.
+async function parseRequest(request) {
+  return GlassWallet.parse_request(network, String(request || "").trim());
 }
 
 async function payLightningInvoice({ invoice, amount_sats } = {}) {
@@ -372,6 +378,9 @@ async function payLightningInvoice({ invoice, amount_sats } = {}) {
   const payment = await serialized(() =>
     requireWallet().pay([{ to, amount, download: !request.courier }], 0),
   );
+  // Announced to the payee straight away, not awaited: a slow courier must
+  // not hold up the payment.
+  serialized(() => requireWallet().announce()).catch(() => {});
   const id = String(payment.ids[0]);
   return { id, transfer_id: id, status: "PENDING" };
 }
