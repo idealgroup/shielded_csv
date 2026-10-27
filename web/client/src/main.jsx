@@ -1292,6 +1292,9 @@ function App() {
       }
       if (resent) updateQueued((list) => list.filter((q) => q.id !== resent));
       saveRecipient(address);
+      // The payee hears of it once the pending row is on screen.
+      refresh().then(() => wallet.announce());
+      return;
     } catch (e) {
       // The wallet's own wording (glass-wallet's PublicationPending) is for
       // the CLI; here it is a wait, not a fault.

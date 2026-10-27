@@ -357,6 +357,13 @@ async function createLightningInvoice({ amount_sats = 0 } = {}) {
 
 // `{ address, courier, amount, memo }` of a request, or a bare address;
 // throws for anything else.
+// Tell the payees of the pending payment, once the publisher's receipt is
+// in hand. The app calls it after a send has shown, since it waits in the
+// wallet queue for the courier; the background cycle tries again.
+function announce() {
+  return serialized(() => requireWallet().announce()).catch(() => {});
+}
+
 // Outside the wallet queue: a pasted request is read at once, not after the
 // background cycle's network calls.
 async function parseRequest(request) {
@@ -378,9 +385,6 @@ async function payLightningInvoice({ invoice, amount_sats } = {}) {
   const payment = await serialized(() =>
     requireWallet().pay([{ to, amount, download: !request.courier }], 0),
   );
-  // Announced to the payee straight away, not awaited: a slow courier must
-  // not hold up the payment.
-  serialized(() => requireWallet().announce()).catch(() => {});
   const id = String(payment.ids[0]);
   return { id, transfer_id: id, status: "PENDING" };
 }
@@ -443,6 +447,7 @@ export {
   initialize,
   mint,
   parseRequest,
+  announce,
   payLightningInvoice,
   receive,
   setTransferMeta,
