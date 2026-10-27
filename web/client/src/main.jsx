@@ -38,6 +38,8 @@ import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, Walle
 const CACHE_KEY = "glass_app_cache";
 const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
 const RECIPIENTS_KEY = "recipients";
+// Payments to send again later: `[{ id, address, amount, created }]`.
+const QUEUED_KEY = "glass_queued";
 const LIGHTNING_MAX_FEE_SATS = 100;
 const WALLET_EVENT_REFRESH_DELAY_MS = 300;
 const WALLET_FALLBACK_POLL_MS = 60000;
@@ -182,6 +184,7 @@ function registerProtocolHandler() {
 // History
 
 function historyDescription(tx) {
+  if (tx.status === "QUEUED") return "Send it once the last one lands";
   if (tx.type === "ONCHAIN_DEPOSIT" && tx.status === "PENDING") return "Usually ready in 10-30 min";
   if (tx.memo && !isCrypticPaymentString(tx.memo)) return tx.memo;
   return "";
@@ -189,6 +192,8 @@ function historyDescription(tx) {
 
 function historyLabel(tx) {
   if (tx.type === "ONCHAIN_DEPOSIT" && tx.status === "PENDING") return "Pending deposit";
+  if (tx.status === "QUEUED") return "Queued";
+  if (tx.status === "QUEUED") return "Queued";
   if (tx.status === "PENDING") return "Pending";
   const recipient = tx.recipient && !isCrypticPaymentString(tx.recipient) ? String(tx.recipient).trim() : "";
   if (recipient) return tx.direction === "INCOMING" ? `Received from ${recipient}` : `Paid ${recipient}`;
@@ -337,6 +342,8 @@ const SHARE_ICON = "M240-80q-33 0-56.5-23.5T160-160v-400q0-33 23.5-56.5T240-640h
 const SCAN_ICON = "M80-680v-200h200v80H160v120H80Zm0 600v-200h80v120h120v80H80Zm600 0v-80h120v-120h80v200H680Zm120-600v-120H680v-80h200v200h-80ZM700-260h60v60h-60v-60Zm0-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm120-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm240-320v240H520v-240h240ZM440-440v240H200v-240h240Zm0-320v240H200v-240h240Zm-60 500v-120H260v120h120Zm0-320v-120H260v120h120Zm320 0v-120H580v120h120Z";
 const ARROW_ICON = "M647-440H160v-80h487L423-744l57-56 320 320-320 320-57-56 224-224Z";
 const COPY_ICON = "M360-240q-33 0-56.5-23.5T280-320v-480q0-33 23.5-56.5T360-880h360q33 0 56.5 23.5T800-800v480q0 33-23.5 56.5T720-240H360Zm0-80h360v-480H360v480ZM200-80q-33 0-56.5-23.5T120-160v-560h80v560h440v80H200Zm160-240v-480 480Z";
+const RESEND_ICON = "M480-160q-134 0-227-93t-93-227q0-134 93-227t227-93q69 0 132 28.5T720-690v-110h80v280H520v-80h168q-32-56-87.5-88T480-720q-100 0-170 70t-70 170q0 100 70 170t170 70q77 0 139-44t87-116h84q-28 106-114 173t-196 67Z";
+const HOURGLASS_ICON = "M320-160h320v-120q0-66-47-113t-113-47q-66 0-113 47t-47 113v120Zm160-360q66 0 113-47t47-113v-120H320v120q0 66 47 113t113 47ZM160-80v-80h80v-120q0-61 28.5-114.5T348-480q-51-32-79.5-85.5T240-680v-120h-80v-80h640v80h-80v120q0 61-28.5 114.5T612-480q51 32 79.5 85.5T720-280v120h80v80H160Z";
 const PASTE_ICON = "M200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h167q11-35 43-57.5t70-22.5q40 0 71.5 22.5T594-840h166q33 0 56.5 23.5T840-760v560q0 33-23.5 56.5T760-120H200Zm0-80h560v-560h-80v120H280v-120h-80v560Zm280-560q17 0 28.5-11.5T520-800q0-17-11.5-28.5T480-840q-17 0-28.5 11.5T440-800q0 17 11.5 28.5T480-760Z";
 const SHIELD_ICON = "M480-80q-139-35-229.5-159.5T160-516v-244l320-120 320 120v244q0 152-90.5 276.5T480-80Z";
 const UPLOAD_ICON = "M440-320v-326L336-542l-56-58 200-200 200 200-56 58-104-104v326h-80ZM240-160q-33 0-56.5-23.5T160-240v-120h80v120h480v-120h80v120q0 33-23.5 56.5T720-160H240Z";
@@ -672,9 +679,9 @@ function SendFlow({ start, balance, price, header, onSend, onDone }) {
   const reads = useRef(0);
   const field = useRef(null);
   const [status, setStatus] = useState("");
-  const [amountStr, setAmountStr] = useState("");
+  const [amountStr, setAmountStr] = useState(start.amount ? String(start.amount) : "");
   const [inUsd, setInUsd] = useState(false);
-  const [sats, setSats] = useState(0);
+  const [sats, setSats] = useState(start.amount || 0);
   const [requested, setRequested] = useState(null);
   const [amountScope, animateAmount] = useAnimate();
 
@@ -777,7 +784,7 @@ function SendFlow({ start, balance, price, header, onSend, onDone }) {
       shake();
       return false;
     }
-    onSend({ address: recipient.link ? pending.current : address, amount: sats, roomId });
+    onSend({ address: recipient.link ? pending.current : address, amount: sats, roomId, queued: start.queued });
     setTimeout(onDone, 450);
     return true;
   };
@@ -1049,12 +1056,21 @@ function BackupWords() {
   );
 }
 
-function History({ transfers, price }) {
+// Queued payments first, newest first, then the wallet's history.
+function History({ transfers, queued, price, onResend }) {
+  const waiting = [...queued].reverse().map((q) => ({
+    id: q.id,
+    direction: "OUTGOING",
+    amount: q.amount,
+    status: "QUEUED",
+    created: q.created,
+    queued: q,
+  }));
   return (
     <section>
       <ul>
         <AnimatePresence initial={false}>
-          {transfers.map((tx) => {
+          {[...waiting, ...transfers].map((tx) => {
             const incoming = tx.direction === "INCOMING";
             const desc = historyDescription(tx);
             return (
@@ -1073,7 +1089,13 @@ function History({ transfers, price }) {
                 </div>
                 <div className="flex shrink-0 items-center gap-3">
                   {/* Only the payer hands a proof on. */}
-                  {!incoming && <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} />}
+                  {tx.queued ? (
+                    <PressDepth onClick={() => onResend(tx.queued)} aria-label="Send again" className="h-8! w-8! px-0!">
+                      <Icon path={RESEND_ICON} className="size-[14px]" />
+                    </PressDepth>
+                  ) : (
+                    !incoming && <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} />
+                  )}
                   <div className="text-right tabular-nums">
                     <div className={`text-[14px] font-medium ${incoming ? "text-black dark:text-white" : ""}`}>
                       {incoming ? "+" : "-"}
@@ -1101,6 +1123,13 @@ function App() {
   // 0 until a tab is chosen: the first pane replaces prerendered markup, so it does not slide in.
   const direction = useRef(0);
   const [sendStart, setSendStart] = useState({ address: "", roomId: null, key: 0 });
+  const [queued, setQueued] = useState(() => readJson(QUEUED_KEY, []));
+  const updateQueued = (change) =>
+    setQueued((list) => {
+      const next = change(list);
+      writeJson(QUEUED_KEY, next);
+      return next;
+    });
   const [request, setRequest] = useState("");
   const [requestLink, setRequestLink] = useState("");
   // The top section above the tab bar, where Send puts its payment request field.
@@ -1179,8 +1208,9 @@ function App() {
     });
   }, []);
 
-  const openSend = useCallback((address = "", roomId = null) => {
-    setSendStart((prev) => ({ address, roomId, key: prev.key + 1 }));
+  // `amount` and `queued` (its id) when a queued payment is sent again.
+  const openSend = useCallback((address = "", roomId = null, amount = 0, queued = null) => {
+    setSendStart((prev) => ({ address, roomId, amount, queued, key: prev.key + 1 }));
     showTab("send");
   }, [showTab]);
 
@@ -1201,7 +1231,7 @@ function App() {
     showTab("request");
   };
 
-  const send = async ({ address: to, amount, roomId }) => {
+  const send = async ({ address: to, amount, roomId, queued: resent }) => {
     setFailure(null);
     let address = typeof to === "string" ? to : "";
     try {
@@ -1220,16 +1250,34 @@ function App() {
           body: JSON.stringify({ room_id: roomId, transfer_id: data.id, status: data.status, amount_sats: amount }),
         }).catch(() => {});
       }
+      if (resent) updateQueued((list) => list.filter((q) => q.id !== resent));
       saveRecipient(address);
     } catch (e) {
+      // The wallet's own wording (glass-wallet's PublicationPending) is for
+      // the CLI; here it is a wait, not a fault.
+      const landing = /not in the ledger yet/.test(e?.message);
+      // A payment link's payee waits on this payment, so it is retried
+      // rather than queued; a queued payment stays queued.
+      const queueable = landing && !roomId && !resent;
+      const retry = () => {
+        setFailure(null);
+        openSend(address, roomId, amount, resent);
+      };
+      const queue = () => {
+        setFailure(null);
+        updateQueued((list) => [...list, { id: randomToken(8), address, amount, created: new Date().toISOString() }]);
+      };
       setFailure({
         key: Date.now(),
-        title: `Sending ${formatBtc(amount)} failed`,
-        detail: uiError(e, "Could not send payment"),
-        retry: () => {
-          setFailure(null);
-          openSend(address, roomId);
-        },
+        landing,
+        title: landing ? "Last payment still landing" : `Sending ${formatBtc(amount)} failed`,
+        detail: queueable
+          ? `Queue ${formatBtc(amount)} to send it later.`
+          : landing
+            ? `Send ${formatBtc(amount)} again once it is on-chain.`
+            : uiError(e, "Could not send payment"),
+        actionLabel: queueable ? "Queue" : "Retry",
+        action: queueable ? queue : retry,
       });
     }
     refresh();
@@ -1249,6 +1297,7 @@ function App() {
     setBalance(wallet.DEMO_STARTING_BALANCE);
     setTransfers([]);
     writeCache({ balance: wallet.DEMO_STARTING_BALANCE, transfers: [] });
+    updateQueued(() => []);
     setScreen("wallet");
   };
 
@@ -1315,10 +1364,16 @@ function App() {
                           key={failure.key}
                           title={failure.title}
                           description={failure.detail}
-                          icon={<span className="text-[13px] font-semibold text-red-600 dark:text-red-400">!</span>}
+                          icon={
+                            failure.landing ? (
+                              <Icon path={HOURGLASS_ICON} className="size-[14px]" />
+                            ) : (
+                              <span className="text-[13px] font-semibold text-red-600 dark:text-red-400">!</span>
+                            )
+                          }
                           action={
-                            <PressDepth onClick={failure.retry} className="h-8!">
-                              Retry
+                            <PressDepth onClick={failure.action} className="h-8!">
+                              {failure.actionLabel}
                             </PressDepth>
                           }
                           onDismiss={() => setFailure(null)}
@@ -1327,7 +1382,18 @@ function App() {
                       )}
                     </>
                   }
-                  history={transfers.length ? <History transfers={transfers} price={price} /> : <NoTransactions />}
+                  history={
+                    transfers.length || queued.length ? (
+                      <History
+                        transfers={transfers}
+                        queued={queued}
+                        price={price}
+                        onResend={(q) => openSend(q.address, null, q.amount, q.id)}
+                      />
+                    ) : (
+                      <NoTransactions />
+                    )
+                  }
                   foot={<BackupWords />}
                 />
               )}
