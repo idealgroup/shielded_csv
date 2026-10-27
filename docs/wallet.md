@@ -131,7 +131,13 @@ the pending sigil, and keeps it with the pending sigil (`Pending::receipt`,
 keyfile format 8). The payment is then **preconfirmed**: certain to land, not
 yet in the ledger, and the account makes no other transition until it lands
 and is ratcheted on. Frontends label a published payment preconfirmed only while
-`WalletService::holds_receipt` is true. A `409 in-ledger` means the sigil already landed after an
+`WalletService::holds_receipt` is true. With a receipt in hand, `publish` also
+posts each payee's coin code (identifier, payee, amount) to the courier its
+request named — best effort, and the same mailbox the proof goes to later — so
+the payee learns of the payment before it lands. A courier pull lists these
+announcements (`WalletService::incoming`, kept for the session) and credits
+nothing from them: a code is the payer's word alone, so it never reaches the
+balance, and it drops out once the coin's proof is received. A `409 in-ledger` means the sigil already landed after an
 attempt whose answer was lost, and `publish` proceeds without a receipt; a
 `409 conflict` (a different sigil under the key, e.g. from an old keyfile) is
 an error. `429 backlogged` leaves the sigil pending, and `pay` resends it

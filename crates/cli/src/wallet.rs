@@ -722,7 +722,13 @@ async fn receive(wallet: &mut WalletService, proof: Option<&str>) -> anyhow::Res
         }
     }
     if pulled {
-        if receipts.received.is_empty() {
+        for incoming in wallet.incoming() {
+            println!(
+                "incoming {} announced by its payer, not yet provable (not in the balance)",
+                incoming.code.amount
+            );
+        }
+        if receipts.received.is_empty() && wallet.incoming().next().is_none() {
             println!("nothing new at the courier");
         }
         if receipts.rejected > 0 {

@@ -1,5 +1,6 @@
 //! HTTP client for opaque courier mailboxes; proof decoding belongs to the wallet.
 
+use crate::CoinCode;
 use crate::rpc::HttpClient;
 use crate::transport::{Response, SharedTransport, TransportError};
 use glass_core::hash::Digest;
@@ -26,6 +27,15 @@ pub struct Entry {
     pub id: Digest,
     pub size: u64,
     pub posted_at: u64,
+}
+
+/// What a mailbox entry holds: a payment's coin proof, or the payer's early
+/// notice of it — its coin code, posted once the publisher has accepted the
+/// sigil. The two encodings are disjoint (see [`crate::service::Handoff`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mail {
+    Proof(Box<CoinProof>),
+    Code(CoinCode),
 }
 
 /// A delivery's entry id, and whether the courier lacked it before.
@@ -92,13 +102,24 @@ impl CourierClient {
 
     /// Post `proof` to its recipient's mailbox.
     pub async fn deliver(&self, proof: &CoinProof) -> Result<Delivered, ClientError> {
+        self.post(&proof.coin.recipient, wire::encode(proof)).await
+    }
+
+    /// Post `code` to its recipient's mailbox: the payer's notice that a
+    /// payment is on its way, before its proof can be made.
+    pub async fn notify(&self, code: &CoinCode) -> Result<Delivered, ClientError> {
+        self.post(&Address(code.recipient), wire::encode(code))
+            .await
+    }
+
+    async fn post(&self, recipient: &Address, bytes: Vec<u8>) -> Result<Delivered, ClientError> {
         let response = self
             .http
             .transport()
             .post(
-                &self.http.url(&hex::encode(proof.coin.recipient.0)),
+                &self.http.url(&hex::encode(recipient.0)),
                 "application/octet-stream",
-                wire::encode(proof),
+                bytes,
                 MAX_RESPONSE_BYTES,
             )
             .await?;
@@ -147,12 +168,8 @@ impl CourierClient {
             .collect()
     }
 
-    /// Entry `id` decoded as a coin proof; `None` if absent or expired.
-    pub async fn fetch(
-        &self,
-        address: &Address,
-        id: &Digest,
-    ) -> Result<Option<CoinProof>, ClientError> {
+    /// Entry `id`, decoded; `None` if absent or expired.
+    pub async fn fetch(&self, address: &Address, id: &Digest) -> Result<Option<Mail>, ClientError> {
         let response = self
             .http
             .transport()
@@ -166,7 +183,10 @@ impl CourierClient {
         if response.status == 404 {
             return Ok(None);
         }
-        wire::decode_exact(&body(response)?)
+        let bytes = body(response)?;
+        wire::decode_exact(&bytes)
+            .map(|proof| Mail::Proof(Box::new(proof)))
+            .or_else(|| wire::decode_exact(&bytes).map(Mail::Code))
             .map(Some)
             .ok_or(ClientError::Malformed)
     }
@@ -222,9 +242,15 @@ mod tests {
         assert_eq!(entries[0].size, wire::encode(&proof).len() as u64);
         assert_eq!(
             client.fetch(&coin.recipient, &delivered.id).await.unwrap(),
-            Some(proof)
+            Some(Mail::Proof(Box::new(proof)))
         );
         assert_eq!(client.fetch(&coin.recipient, &[0; 32]).await.unwrap(), None);
+        let code = CoinCode::new(&coin);
+        let notified = client.notify(&code).await.unwrap();
+        assert_eq!(
+            client.fetch(&coin.recipient, &notified.id).await.unwrap(),
+            Some(Mail::Code(code))
+        );
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

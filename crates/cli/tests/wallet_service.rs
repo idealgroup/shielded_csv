@@ -688,6 +688,68 @@ async fn an_empty_store_has_no_wallet() {
 }
 
 #[tokio::test]
+async fn a_preconfirmed_payment_is_announced_to_the_payee() {
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(url),
+        ..nodes.network.clone()
+    };
+    let open = async || {
+        WalletService::create(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+        )
+        .await
+        .unwrap()
+        .0
+    };
+    let mut alice = open().await;
+    let mut bob = open().await;
+    alice.mint(Value(10)).await.unwrap();
+    let request = bob.new_request(None, None).await.unwrap();
+
+    // Accepted by the publisher: the payee's mailbox holds the coin code, and
+    // a pull lists the payment as announced, credited with nothing.
+    alice
+        .pay(
+            vec![recipient(&request, Some(3), None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert!(alice.holds_receipt());
+    assert_eq!(courier.list(&request.address, 0).unwrap().len(), 1);
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert!(receipts.received.is_empty());
+    assert_eq!(receipts.rejected, 0);
+    let incoming: Vec<_> = bob.incoming().cloned().collect();
+    assert_eq!(incoming.len(), 1);
+    assert_eq!(incoming[0].code, alice.history()[0].coin_code());
+    assert_eq!(bob.balance(), Value(0));
+
+    // Once the sigil lands the proof follows; the coin is credited and the
+    // announcement is gone.
+    nodes.flush_and_scan().await;
+    assert!(matches!(
+        alice.ratchet().await,
+        Ok(RatchetOutcome::Landed(_))
+    ));
+    let courier_url = alice.history()[0].courier.clone().unwrap();
+    alice
+        .deliver(0, Destination::Courier(courier_url))
+        .await
+        .unwrap();
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.received.len(), 1);
+    assert_eq!(bob.balance(), Value(3));
+    assert_eq!(bob.incoming().count(), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn deliver_and_receive_move_proofs_through_the_courier() {
     let mut nodes = Nodes::start().await;
     let (url, courier, dir) = nodes.courier_url().await;

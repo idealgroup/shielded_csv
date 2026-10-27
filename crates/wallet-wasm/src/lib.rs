@@ -633,6 +633,29 @@ impl GlassWallet {
         to_js(&views)
     }
 
+    /// Payments their payers announced in this wallet's courier mailboxes
+    /// and not yet received, oldest first: `[{ coin, amount, timestamp }]`,
+    /// `coin` the coin identifier in hex. The payer's word only — never in
+    /// the balance — until `receive` credits the coin from its proof.
+    pub fn incoming(&self) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct View {
+            coin: String,
+            amount: u64,
+            timestamp: u64,
+        }
+        let service = self.service.borrow();
+        let views: Vec<View> = service
+            .incoming()
+            .map(|i| View {
+                coin: hex::encode(i.code.identifier),
+                amount: i.code.amount,
+                timestamp: i.posted_at,
+            })
+            .collect();
+        to_js(&views)
+    }
+
     /// Whether the publisher's receipt for the pending sigil is held, which
     /// makes a `published` transfer preconfirmed.
     pub fn holds_receipt(&self) -> bool {

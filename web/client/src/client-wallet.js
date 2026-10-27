@@ -174,7 +174,11 @@ async function cycle() {
       emitWalletEvent({ type: "delivery_failed", transfer_id: String(t.id) });
     }
   }
-  if (network.courier) await step(() => w.receive());
+  if (network.courier) {
+    const announced = await step(() => w.incoming().length);
+    await step(() => w.receive());
+    if ((await step(() => w.incoming().length)) !== announced) emitWalletEvent({ type: "incoming_announced" });
+  }
 }
 
 // Save a coin proof as a file the payer hands the payee, who receives it.
@@ -272,10 +276,22 @@ async function getBalance() {
 }
 
 async function getHistory(limit = 20) {
-  const { history, receipt } = await serialized(() => {
+  const { history, receipt, incoming } = await serialized(() => {
     const w = requireWallet();
-    return { history: w.history(), receipt: w.holds_receipt() };
+    return { history: w.history(), receipt: w.holds_receipt(), incoming: w.incoming() };
   });
+  // Announced by their payers once preconfirmed; not in the balance until
+  // their proofs arrive.
+  const announced = incoming.reverse().map((i) => ({
+    id: `incoming-${i.coin}`,
+    direction: "INCOMING",
+    amount: Number(i.amount),
+    status: "PRECONFIRMED",
+    type: "TRANSFER",
+    created: new Date(Number(i.timestamp) * 1000).toISOString(),
+    memo: "Preconfirmed, not yet in balance",
+    recipient: null,
+  }));
   const transfers = history.map((t) => {
     const incoming = t.direction === "received";
     return {
@@ -293,7 +309,7 @@ async function getHistory(limit = 20) {
       recipient: null,
     };
   });
-  return { transfers: transfers.slice(0, limit) };
+  return { transfers: [...announced, ...transfers].slice(0, limit) };
 }
 
 // The payment request issued ahead, for this network: one is always kept

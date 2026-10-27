@@ -193,7 +193,7 @@ function historyDescription(tx) {
 function historyLabel(tx) {
   if (tx.type === "ONCHAIN_DEPOSIT" && tx.status === "PENDING") return "Pending deposit";
   if (tx.status === "QUEUED") return "Queued";
-  if (tx.status === "QUEUED") return "Queued";
+  if (tx.status === "PRECONFIRMED") return "Incoming";
   if (tx.status === "PENDING") return "Pending";
   const recipient = tx.recipient && !isCrypticPaymentString(tx.recipient) ? String(tx.recipient).trim() : "";
   if (recipient) return tx.direction === "INCOMING" ? `Received from ${recipient}` : `Paid ${recipient}`;
