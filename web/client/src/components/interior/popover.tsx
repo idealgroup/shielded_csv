@@ -167,14 +167,18 @@ export function usePopover<A extends HTMLElement = HTMLElement>({
       ? `${Math.round(point)}px ${next === "top" ? h : 0}px`
       : `${next === "left" ? w : 0}px ${Math.round(point)}px`;
 
+    // The arrow is placed from the panel's padding edge, inside its border,
+    // so the border's width comes off to put it on the panel's outer edge.
     const arrow = arrowRef.current;
     if (arrow) {
+      const bx = panel.clientLeft;
+      const by = panel.clientTop;
       if (horizontal) {
-        arrow.style.left = `${Math.round(point - half)}px`;
-        arrow.style.top = `${Math.round(next === "top" ? h - half : -half)}px`;
+        arrow.style.left = `${Math.round(point - half - bx)}px`;
+        arrow.style.top = `${Math.round((next === "top" ? h - half : -half) - by)}px`;
       } else {
-        arrow.style.top = `${Math.round(point - half)}px`;
-        arrow.style.left = `${Math.round(next === "left" ? w - half : -half)}px`;
+        arrow.style.top = `${Math.round(point - half - by)}px`;
+        arrow.style.left = `${Math.round((next === "left" ? w - half : -half) - bx)}px`;
       }
     }
 
