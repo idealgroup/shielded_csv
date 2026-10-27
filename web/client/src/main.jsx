@@ -343,6 +343,7 @@ const SCAN_ICON = "M80-680v-200h200v80H160v120H80Zm0 600v-200h80v120h120v80H80Zm
 const ARROW_ICON = "M647-440H160v-80h487L423-744l57-56 320 320-320 320-57-56 224-224Z";
 const COPY_ICON = "M360-240q-33 0-56.5-23.5T280-320v-480q0-33 23.5-56.5T360-880h360q33 0 56.5 23.5T800-800v480q0 33-23.5 56.5T720-240H360Zm0-80h360v-480H360v480ZM200-80q-33 0-56.5-23.5T120-160v-560h80v560h440v80H200Zm160-240v-480 480Z";
 const RESEND_ICON = "M480-160q-134 0-227-93t-93-227q0-134 93-227t227-93q69 0 132 28.5T720-690v-110h80v280H520v-80h168q-32-56-87.5-88T480-720q-100 0-170 70t-70 170q0 100 70 170t170 70q77 0 139-44t87-116h84q-28 106-114 173t-196 67Z";
+const DELETE_ICON = "M280-120q-33 0-56.5-23.5T200-200v-520h-40v-80h200v-40h240v40h200v80h-40v520q0 33-23.5 56.5T680-120H280Zm400-600H280v520h400v-520ZM360-280h80v-360h-80v360Zm160 0h80v-360h-80v360ZM280-720v520-520Z";
 const HOURGLASS_ICON = "M320-160h320v-120q0-66-47-113t-113-47q-66 0-113 47t-47 113v120Zm160-360q66 0 113-47t47-113v-120H320v120q0 66 47 113t113 47ZM160-80v-80h80v-120q0-61 28.5-114.5T348-480q-51-32-79.5-85.5T240-680v-120h-80v-80h640v80h-80v120q0 61-28.5 114.5T612-480q51 32 79.5 85.5T720-280v120h80v80H160Z";
 const PASTE_ICON = "M200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h167q11-35 43-57.5t70-22.5q40 0 71.5 22.5T594-840h166q33 0 56.5 23.5T840-760v560q0 33-23.5 56.5T760-120H200Zm0-80h560v-560h-80v120H280v-120h-80v560Zm280-560q17 0 28.5-11.5T520-800q0-17-11.5-28.5T480-840q-17 0-28.5 11.5T440-800q0 17 11.5 28.5T480-760Z";
 const SHIELD_ICON = "M480-80q-139-35-229.5-159.5T160-516v-244l320-120 320 120v244q0 152-90.5 276.5T480-80Z";
@@ -1056,8 +1057,43 @@ function BackupWords() {
   );
 }
 
+// A queued payment's row button: a menu to send it again or remove it, so a
+// stray tap does neither.
+function QueuedButton({ onResend, onRemove }) {
+  const [open, setOpen] = useState(false);
+  const choose = (action) => () => {
+    setOpen(false);
+    action();
+  };
+  return (
+    <Popover
+      label="Queued payment"
+      open={open}
+      onOpenChange={setOpen}
+      side="left"
+      className="p-2!"
+      trigger={
+        <PressDepth aria-label="Queued payment" className="h-8! w-8! px-0!">
+          <Icon path={RESEND_ICON} className="size-[14px]" />
+        </PressDepth>
+      }
+    >
+      <div className="flex gap-2">
+        <PressDepth onClick={choose(onResend)} className="whitespace-nowrap">
+          <Icon path={RESEND_ICON} className="size-[14px]" />
+          Send
+        </PressDepth>
+        <PressDepth onClick={choose(onRemove)} className="whitespace-nowrap">
+          <Icon path={DELETE_ICON} className="size-[14px]" />
+          Remove
+        </PressDepth>
+      </div>
+    </Popover>
+  );
+}
+
 // Queued payments first, newest first, then the wallet's history.
-function History({ transfers, queued, price, onResend }) {
+function History({ transfers, queued, price, onResend, onRemove }) {
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -1090,9 +1126,7 @@ function History({ transfers, queued, price, onResend }) {
                 <div className="flex shrink-0 items-center gap-3">
                   {/* Only the payer hands a proof on. */}
                   {tx.queued ? (
-                    <PressDepth onClick={() => onResend(tx.queued)} aria-label="Send again" className="h-8! w-8! px-0!">
-                      <Icon path={RESEND_ICON} className="size-[14px]" />
-                    </PressDepth>
+                    <QueuedButton onResend={() => onResend(tx.queued)} onRemove={() => onRemove(tx.queued)} />
                   ) : (
                     !incoming && <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} />
                   )}
@@ -1389,6 +1423,7 @@ function App() {
                         queued={queued}
                         price={price}
                         onResend={(q) => openSend(q.address, null, q.amount, q.id)}
+                        onRemove={(q) => updateQueued((list) => list.filter((item) => item.id !== q.id))}
                       />
                     ) : (
                       <NoTransactions />
