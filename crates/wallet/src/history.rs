@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::CoinCode;
+use glass_core::claim::coin::{CoinId, send_coin_id};
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::StateRoot;
 use glass_core::resource::{
@@ -67,6 +68,8 @@ pub struct Transfer {
     /// The payee (sent) or the address of ours the coin was paid to
     /// (received).
     pub counterparty: Address,
+    /// The coin's tag for a sent payment — what its coin code carries — and
+    /// its coin ID for a received one.
     pub coin: [u8; 32],
     /// For a sent payment, the key the finalising sigil exposes — fixed
     /// from the moment the coin is sent, since the key only rotates at the
@@ -123,10 +126,20 @@ impl Transfer {
             .map(|txid| format!("{}/tx/{txid}", explorer.trim_end_matches('/')))
     }
 
+    /// The coin ID the payee records this payment under: the ID a sent
+    /// coin's proof derives from its tag, or the ID a received coin was
+    /// credited by. What a payer tells a payee to look for in its history.
+    pub fn coin_id(&self) -> CoinId {
+        match self.direction {
+            Direction::Sent => send_coin_id(&self.coin),
+            Direction::Received => self.coin,
+        }
+    }
+
     /// The handoff code for a sent payment.
     pub fn coin_code(&self) -> CoinCode {
         CoinCode {
-            identifier: self.coin,
+            tag: self.coin,
             recipient: self.counterparty.0,
             amount: self.amount.0,
         }

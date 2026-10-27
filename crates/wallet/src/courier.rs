@@ -426,7 +426,9 @@ mod tests {
     use crate::transport::ReqwestTransport;
     use glass_core::claim::coin::{Coin, CoinAccumulatorRoot};
     use glass_core::ledger::{StateRoot, accumulator::Accumulator, mmr::MmrAccumulator};
-    use glass_core::relations::coin::{CoinHandoff, CoinProof, CoinRelationProof};
+    use glass_core::relations::coin::{
+        CoinHandoff, CoinOpening, CoinProof, CoinRelationProof, CoinStatement, CoinWitness,
+    };
     use glass_core::resource::id::IDSeed;
     use glass_core::resource::value::Value;
     use glass_node::courier::{CourierLimits, CourierStore};
@@ -448,20 +450,23 @@ mod tests {
     /// directly, since the courier reads none of it.
     fn handoff_to(mailbox: &Mailbox) -> CoinHandoff {
         let coin = Coin {
-            identifier: [1; 32],
+            tag: [1; 32],
             recipient: mailbox.address(),
             amount: Value(3),
-            anchor: StateRoot::empty(),
         };
         let mut mmr = MmrAccumulator::new();
         mmr.append(coin.outgoing_leaf());
         CoinHandoff::Proof(Box::new(CoinProof {
-            coin,
-            index: 0,
-            opening: mmr.inclusion_proof_as_of(0, 1).unwrap(),
-            sent_root: CoinAccumulatorRoot(mmr.get_root()),
-            sent_count: 1,
-            anchor: StateRoot([3; 32]),
+            statement: CoinStatement {
+                coin: coin.sent(StateRoot([3; 32])),
+                sent_root: CoinAccumulatorRoot(mmr.get_root()),
+                sent_count: 1,
+            },
+            witness: CoinWitness::Account(CoinOpening {
+                coin,
+                index: 0,
+                opening: mmr.inclusion_proof_as_of(0, 1).unwrap(),
+            }),
             proof: CoinRelationProof,
         }))
     }

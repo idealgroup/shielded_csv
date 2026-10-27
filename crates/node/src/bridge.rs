@@ -114,8 +114,10 @@ const LOCK_FILE: &str = "withdrawals.lock";
 const LOCK_WAIT: Duration = Duration::from_secs(1);
 /// Interval between attempts while waiting for the lock.
 const LOCK_POLL: Duration = Duration::from_millis(2);
-/// Version 1 introduces typed withdrawal destinations and durable LN intent.
-const STORE_FORMAT: u32 = 1;
+/// Version 1 introduced typed withdrawal destinations and durable LN intent.
+/// Version 2 follows the coin handoff's encoding: a coin proof is a statement
+/// and a witness, and a coin is named by its tag.
+const STORE_FORMAT: u32 = 2;
 const FORMAT_FILE: &str = "withdrawals.format";
 /// Largest claim body accepted: a handoff with its Merkle paths, and room
 /// for a PCD-sized proof.
@@ -971,7 +973,7 @@ impl<S: SigilStore> Bridge<S> {
                 }
             }
             CoinHandoff::Proof(proof) => {
-                if !self.ledger_had(&proof.anchor).await {
+                if !self.ledger_had(&proof.time()).await {
                     return Err(SubmitError::UnknownAnchor);
                 }
             }
@@ -1054,8 +1056,8 @@ impl<S: SigilStore> Bridge<S> {
                             // Different bytes alone do not advance settlement.
                             // Repair missing evidence once; alternating proofs
                             // cannot force durable full-claim writes.
-                            self.index.publications_at(&old.anchor).is_none()
-                                && self.index.publications_at(&new.anchor).is_some()
+                            self.index.publications_at(&old.time()).is_none()
+                                && self.index.publications_at(&new.time()).is_some()
                         }
                         (CoinHandoff::Pending(_), CoinHandoff::Proof(_)) => true,
                         _ => false,
@@ -1144,7 +1146,7 @@ impl<S: SigilStore> Bridge<S> {
             .ordinal;
         for record in pending {
             let outcome = match &record.claim.handoff {
-                CoinHandoff::Proof(proof) => Outcome::Proven((**proof).clone()),
+                CoinHandoff::Proof(proof) => Outcome::Proven(proof.clone()),
                 CoinHandoff::Pending(pending) => match ledger.inclusion(pending.nullifier()) {
                     None => {
                         // Admission checked the stated ordinal against this
@@ -1184,7 +1186,7 @@ impl<S: SigilStore> Bridge<S> {
                                 chain,
                                 uniqueness_window,
                             ) {
-                                Ok(proof) if proof.verify() => Outcome::Proven(proof),
+                                Ok(proof) if proof.verify() => Outcome::Proven(Box::new(proof)),
                                 Ok(_) => {
                                     Outcome::Rejected("completed proof does not verify".into())
                                 }
@@ -1208,7 +1210,7 @@ impl<S: SigilStore> Bridge<S> {
                     let landed = match &record.claim.handoff {
                         CoinHandoff::Pending(pending) => self
                             .index
-                            .publication_in_block(&proof.anchor, &pending.nullifier().0)
+                            .publication_in_block(&proof.time(), &pending.nullifier().0)
                             .map(|location| BlockPublications {
                                 height: location.height,
                                 block_hash: location.block_hash,
@@ -1217,7 +1219,7 @@ impl<S: SigilStore> Bridge<S> {
                         // A completed coin proof keeps its publication key
                         // private. Complete canonical block availability at
                         // its verified anchor is the required L1 evidence.
-                        CoinHandoff::Proof(_) => self.index.publications_at(&proof.anchor),
+                        CoinHandoff::Proof(_) => self.index.publications_at(&proof.time()),
                     };
                     let confirmations = match (landed.as_ref(), scanned) {
                         (Some(landed), Some(scanned)) if scanned >= landed.height => {
@@ -1234,8 +1236,8 @@ impl<S: SigilStore> Bridge<S> {
                         script: hex::encode(
                             record.claim.opening.onchain_script().unwrap_or_default(),
                         ),
-                        value: proof.coin.amount.0,
-                        anchor: hex::encode(proof.anchor.digest()),
+                        value: proof.credited().amount.0,
+                        anchor: hex::encode(proof.time().digest()),
                         height: landed.expect("counted").height,
                         confirmations,
                         recorded_at: now(),
@@ -1767,7 +1769,7 @@ enum Outcome {
     Waiting,
     Expired,
     Rejected(String),
-    Proven(CoinProof),
+    Proven(Box<CoinProof>),
 }
 
 // ---- HTTP
@@ -2398,16 +2400,14 @@ mod tests {
             salt: [2; 32],
         };
         let coin = Coin {
-            identifier: [1; 32],
+            tag: [1; 32],
             recipient: opening.commitment(),
             amount: Value(5_000),
-            anchor: StateRoot::empty(),
         };
         let second_coin = Coin {
-            identifier: [2; 32],
+            tag: [2; 32],
             recipient: second_opening.commitment(),
             amount: Value(5_000),
-            anchor: StateRoot::empty(),
         };
         let (ledger, pending, sigil_bundle) = sender(&[coin, second_coin], 0);
         let (_, other_pending, _) = sender(&[coin, second_coin], 1);
@@ -2504,16 +2504,14 @@ mod tests {
             salt: [2; 32],
         };
         let coin = Coin {
-            identifier: [1; 32],
+            tag: [1; 32],
             recipient: opening.commitment(),
             amount: Value(5_000),
-            anchor: StateRoot::empty(),
         };
         let wrong_coin = Coin {
-            identifier: [2; 32],
+            tag: [2; 32],
             recipient: wrong_opening.commitment(),
             amount: Value(4_000),
-            anchor: StateRoot::empty(),
         };
         let (ledger, pending, sigil_bundle) = sender(&[coin, wrong_coin], 0);
         let (_, wrong_pending, _) = sender(&[coin, wrong_coin], 1);
@@ -2602,10 +2600,9 @@ mod tests {
         let lnurl =
             crate::lnurl::Lnurl::test_at(url.trim_start_matches("http://").parse().unwrap());
         let coin = Coin {
-            identifier: [1; 32],
+            tag: [1; 32],
             recipient: glass_core::resource::id::Address([1; 32]),
             amount: Value(5_000),
-            anchor: StateRoot::empty(),
         };
         let ledger = Arc::new(Mutex::new(sender(&[coin], 0).0));
         let dir = temp_dir("lightning-address");
@@ -2691,10 +2688,9 @@ mod tests {
             salt: [1; 32],
         };
         let coin = Coin {
-            identifier: [1; 32],
+            tag: [1; 32],
             recipient: opening.commitment(),
             amount: Value(5_000),
-            anchor: StateRoot::empty(),
         };
         let (ledger, pending, sigil_bundle) = sender(&[coin], 0);
         let nullifier = pending.nullifier();
@@ -2799,10 +2795,9 @@ mod tests {
             salt: [salt; 32],
         };
         let coin = Coin {
-            identifier: [i; 32],
+            tag: [i; 32],
             recipient: opening.commitment(),
             amount: Value(amount),
-            anchor: StateRoot::empty(),
         };
         (opening, coin)
     }
@@ -3786,7 +3781,7 @@ mod tests {
             );
             let mut bad_proof = proven.clone();
             if let CoinHandoff::Proof(proof) = &mut bad_proof.handoff {
-                proof.sent_count = 0;
+                proof.statement.sent_count = 0;
             }
             assert_eq!(
                 bridge.submit(bad_proof).await,
@@ -3856,13 +3851,13 @@ mod tests {
         // occupy this leaf forever: a later valid completed proof replaces it.
         let mut without_evidence = claim.clone();
         if let CoinHandoff::Proof(proof) = &mut without_evidence.handoff {
-            proof.anchor = StateRoot::genesis();
+            proof.statement.coin.anchor = StateRoot::genesis();
         }
         bridge.submit(without_evidence.clone()).await.unwrap();
         let initial_len = std::fs::metadata(dir.join(LOG_FILE)).unwrap().len();
         let mut equivalent = without_evidence.clone();
         if let CoinHandoff::Proof(proof) = &mut equivalent.handoff {
-            proof.sent_count += 1;
+            proof.statement.sent_count += 1;
         }
         assert!(equivalent.verify(&WithdrawalPolicy::default()).is_ok());
         assert!(bridge.submit(equivalent).await.is_err());
@@ -3875,7 +3870,7 @@ mod tests {
         let repaired_len = std::fs::metadata(dir.join(LOG_FILE)).unwrap().len();
         let mut equivalent = claim.clone();
         if let CoinHandoff::Proof(proof) = &mut equivalent.handoff {
-            proof.sent_count += 1;
+            proof.statement.sent_count += 1;
         }
         for _ in 0..4 {
             assert!(bridge.submit(without_evidence.clone()).await.is_err());

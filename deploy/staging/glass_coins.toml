@@ -93,7 +93,7 @@ depth = 1
 min_value = 800
 max_value = 20000
 scripts = ["p2wpkh", "p2wsh", "p2tr"]
-data_dir = "/var/lib/glass-faucet-test/bridge-v1"
+data_dir = "/var/lib/glass-faucet-test/bridge-v2"
 
 # Lightning payouts use the funded Mutinynet LND on the staging host.
 # The operator installs the restricted macaroon and CA certificate locally.

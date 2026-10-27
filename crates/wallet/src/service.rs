@@ -2226,9 +2226,9 @@ impl WalletService {
                 continue;
             };
             match handoff {
-                CoinHandoff::Proof(proof) if proof.coin.recipient == gift.address => {
+                CoinHandoff::Proof(proof) if proof.credited().recipient == gift.address => {
                     return Ok(GiftStatus::Ready {
-                        amount: proof.coin.amount,
+                        amount: proof.credited().amount,
                     });
                 }
                 CoinHandoff::Pending(pending) if pending.coin.recipient == gift.address => {
@@ -4336,7 +4336,7 @@ impl WalletService {
         mailbox: Address,
         posted_at: u64,
     ) -> Result<Option<Received>, Error> {
-        if self.wallet.has_received(&handoff.coin().identifier) {
+        if self.wallet.has_received(&handoff.coin_id()) {
             return Ok(None);
         }
         match handoff {
@@ -4377,7 +4377,7 @@ impl WalletService {
             return Err(Error::PendingReceiptRejected);
         }
         self.check_payee(pending.coin.recipient, mailbox)?;
-        if self.wallet.has_received(&pending.coin.identifier) {
+        if self.wallet.has_received(&pending.coin_id()) {
             return Err(WalletError::Balance(BalanceError::AlreadyReceived).into());
         }
         self.check_prepared(&pending)?;
@@ -4954,8 +4954,8 @@ impl WalletService {
         if self.wallet.ratchet_pending() {
             return Err(WalletError::PublicationPending.into());
         }
-        self.check_payee(proof.coin.recipient, mailbox)?;
-        if self.wallet.has_received(&proof.coin.identifier) {
+        self.check_payee(proof.credited().recipient, mailbox)?;
+        if self.wallet.has_received(&proof.credited().coin_id) {
             return Err(WalletError::Balance(BalanceError::AlreadyReceived).into());
         }
         let hash = hash_bytes(&glass_core::wire::encode(&proof));
@@ -4968,7 +4968,7 @@ impl WalletService {
             return Err(WalletError::CoinProofRejected.into());
         }
         let tie = self.place_coin_time(&proof).await?;
-        let amount = proof.coin.amount;
+        let amount = proof.credited().amount;
         // Drops any pending coin kept for the same identifier.
         self.wallet.receive_proof(&proof, &tie)?;
         let now = self.now();
@@ -4998,7 +4998,7 @@ impl WalletService {
     /// must be the anchor or provably extend it, and the wallet advances
     /// onto that same root.
     async fn attest_anchor(&mut self, proof: &CoinProof) -> Result<LedgerStateAdvance, Error> {
-        let anchor = proof.anchor;
+        let anchor = proof.time();
         if self.wallet.ledger_state() == anchor {
             return Ok(LedgerStateAdvance::Unchanged);
         }
@@ -5244,10 +5244,9 @@ mod tests {
     /// prepared sigil proves iff `end` is the root the sigil is anchored at.
     fn pending(service: &WalletService, sigil: Sigil, end: StateRoot, id: u8) -> PendingCoin {
         let coin = Coin {
-            identifier: [id; 32],
+            tag: [id; 32],
             recipient: service.wallet.address_at(0),
             amount: Value(1),
-            anchor: StateRoot::empty(),
         };
         let mut mmr = MmrAccumulator::new();
         mmr.append(coin.outgoing_leaf());
