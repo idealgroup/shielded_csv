@@ -1059,8 +1059,9 @@ function BackupWords() {
 }
 
 // A queued payment's row button: a menu to send it again or remove it, so a
-// stray tap does neither.
-function QueuedButton({ onResend, onRemove }) {
+// stray tap does neither. While the last payment is landing the wallet
+// cannot sign another, so Send is greyed and says why.
+function QueuedButton({ landing, onResend, onRemove }) {
   const [open, setOpen] = useState(false);
   const choose = (action) => () => {
     setOpen(false);
@@ -1080,15 +1081,18 @@ function QueuedButton({ onResend, onRemove }) {
       }
     >
       <div className="flex gap-2">
-        <PressDepth onClick={choose(onResend)} className="whitespace-nowrap">
-          <Icon path={RESEND_ICON} className="size-[14px]" />
-          Send
-        </PressDepth>
+        <span className={`inline-flex ${landing ? "opacity-40" : ""}`}>
+          <PressDepth onClick={choose(onResend)} disabled={landing} className="whitespace-nowrap">
+            <Icon path={RESEND_ICON} className="size-[14px]" />
+            Send
+          </PressDepth>
+        </span>
         <PressDepth onClick={choose(onRemove)} className="whitespace-nowrap">
           <Icon path={DELETE_ICON} className="size-[14px]" />
           Remove
         </PressDepth>
       </div>
+      {landing && <p className="mt-2 w-0 min-w-full text-[12px] leading-snug">Send it once the last payment is on-chain.</p>}
     </Popover>
   );
 }
@@ -1103,6 +1107,7 @@ function History({ transfers, queued, price, onResend, onRemove }) {
     created: q.created,
     queued: q,
   }));
+  const landing = transfers.some((t) => t.direction === "OUTGOING" && t.status === "PENDING");
   return (
     <section>
       <ul>
@@ -1127,7 +1132,7 @@ function History({ transfers, queued, price, onResend, onRemove }) {
                 <div className="flex shrink-0 items-center gap-3">
                   {/* Only the payer hands a proof on. */}
                   {tx.queued ? (
-                    <QueuedButton onResend={() => onResend(tx.queued)} onRemove={() => onRemove(tx.queued)} />
+                    <QueuedButton landing={landing} onResend={() => onResend(tx.queued)} onRemove={() => onRemove(tx.queued)} />
                   ) : (
                     !incoming && <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} />
                   )}
