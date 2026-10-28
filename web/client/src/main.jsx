@@ -1218,9 +1218,16 @@ function RequestPanel({ request, link, requests, price, header, onCreate, onAski
               )}
             </Swap>
             <span>·</span>
-            <button type="button" onClick={() => setMode("courier")} className="underline underline-offset-2">
-              <Swap id={String(via(shown))}>{courierLabel(via(shown))}</Swap>
-            </button>
+            <CourierMenu
+              courier={courier}
+              label={courierLabel(via(shown))}
+              onPick={async (url) => {
+                await wallet.setCourier(url);
+                setCourierState(wallet.courier());
+                setShown(null);
+                onCourier();
+              }}
+            />
           </div>
           {/* The share sheet copies too, so Copy shows only where it is missing. */}
           <div className="flex gap-2">
@@ -1271,32 +1278,12 @@ function RequestPanel({ request, link, requests, price, header, onCreate, onAski
           </div>
         </motion.div>
       )}
-      {mode === "courier" && (
-        <motion.div key="courier" {...FADE} className="flex min-h-0 flex-1 flex-col">
-          <CourierPicker
-            courier={courier}
-            onBack={() => setMode("qr")}
-            onPick={async (url) => {
-              await wallet.setCourier(url);
-              setCourierState(wallet.courier());
-              setShown(null);
-              onCourier();
-              setMode("qr");
-            }}
-          />
-        </motion.div>
-      )}
     </AnimatePresence>
   );
 }
 
 function courierLabel(url) {
-  if (!url) return "no courier";
-  try {
-    return `via ${new URL(url).host}`;
-  } catch {
-    return `via ${url}`;
-  }
+  return url ? `via ${hostOf(url)}` : "no courier";
 }
 
 // Asking for an amount: Send's number pad below the tab bar, the note the
@@ -1355,11 +1342,14 @@ function AskAmount({ price, header, courier, onBack, onCreate }) {
   );
 }
 
-// Which courier this wallet's requests name: where payers' wallets post
-// the coin proofs and this one pulls them. None means each payer hands the
-// proof over as a file, for Import.
-function CourierPicker({ courier, onBack, onPick }) {
-  const [url, setUrl] = useState(courier.current && courier.current !== courier.standard ? courier.current : "");
+// Which courier this wallet's requests name, as a dropdown under the QR:
+// this network's, any other added here, or none, when each payer hands the
+// proof over as a file, for Import. Add a courier checks that it answers
+// before it is taken.
+function CourierMenu({ courier, label, onPick }) {
+  const [open, setOpen] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [url, setUrl] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const pick = async (choice) => {
@@ -1368,63 +1358,107 @@ function CourierPicker({ courier, onBack, onPick }) {
     try {
       if (choice) await wallet.checkCourier(choice);
       await onPick(choice);
+      setOpen(false);
+      setAdding(false);
+      setUrl("");
     } catch (e) {
       // A fetch that never got an answer is a TypeError.
       setError(e instanceof TypeError ? "That courier did not answer" : uiError(e, "That courier did not answer"));
-      setBusy(false);
     }
+    setBusy(false);
   };
+  const others = courier.known.filter((c) => c !== courier.standard);
   const Option = ({ value, title, detail }) => (
-    <PressDepth onClick={() => pick(value)} disabled={busy} className="h-auto! w-full justify-start! py-2.5! text-left">
+    <PressDepth onClick={() => pick(value)} disabled={busy} className="h-auto! w-full justify-start! py-2! text-left">
       <span className="flex w-full items-center justify-between gap-2">
-        <span className="flex flex-col">
-          <span className="text-[14px] font-medium">{title}</span>
-          <span className="text-[12px] font-normal">{detail}</span>
+        <span className="flex min-w-0 flex-col">
+          <span className="truncate text-[13.5px] font-medium">{title}</span>
+          {detail && <span className="text-[11.5px] font-normal">{detail}</span>}
         </span>
-        {courier.current === value && <Icon path={CHECK_ICON} className="size-[16px] shrink-0" />}
+        {courier.current === value && <Icon path={CHECK_ICON} className="size-[15px] shrink-0" />}
       </span>
     </PressDepth>
   );
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-2.5">
-      <div className="flex items-start justify-between gap-3">
-        <p className="text-[12.5px]">Payers' wallets post your coin proofs to the courier your requests name; this wallet pulls them from there.</p>
-        <PressDepth onClick={onBack} className="shrink-0">
-          Back
-        </PressDepth>
+    <Popover
+      label="Courier for your requests"
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (!next) {
+          setAdding(false);
+          setError("");
+        }
+      }}
+      side="bottom"
+      align="center"
+      className="w-[270px] p-2!"
+      trigger={
+        <button type="button" className="inline-flex items-center gap-1 underline underline-offset-2">
+          <Swap id={label}>{label}</Swap>
+          <svg viewBox="0 0 256 256" aria-hidden="true" className="size-[10px]" fill="none" stroke="currentColor" strokeWidth="24">
+            <polyline points="208 96 128 176 48 96" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </button>
+      }
+    >
+      <div className="flex flex-col gap-1.5">
+        <p className="px-0.5 text-[11.5px] leading-snug">Payers' wallets post your coin proofs to the courier your requests name.</p>
+        {courier.standard && <Option value={courier.standard} title={hostOf(courier.standard)} detail="This network's courier" />}
+        {others.map((c) => (
+          <Option key={c} value={c} title={hostOf(c)} detail="Added here" />
+        ))}
+        <Option value={null} title="No courier" detail="Payers send the proof as a file" />
+        <AnimatePresence initial={false} mode="popLayout">
+          {adding ? (
+            <motion.form
+              key="add"
+              {...FADE}
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (url.trim()) pick(url.trim());
+              }}
+              className="flex items-start gap-1.5"
+            >
+              <FloatingLabelInput
+                label="Courier URL (https://…)"
+                value={url}
+                onChange={(value) => {
+                  setUrl(value);
+                  setError("");
+                }}
+                type="url"
+                autoComplete="off"
+                hint={error}
+                invalid={!!error}
+                className="min-w-0 flex-1"
+              />
+              <div className="pt-[20px]">
+                <PressDepth type="submit" disabled={busy || !url.trim()}>
+                  Add
+                </PressDepth>
+              </div>
+            </motion.form>
+          ) : (
+            <motion.div key="more" {...FADE} className="grid">
+              <PressDepth onClick={() => setAdding(true)} className="w-full">
+                <Icon path={ADD_ICON} className="size-[14px]" />
+                Add a courier
+              </PressDepth>
+            </motion.div>
+          )}
+        </AnimatePresence>
       </div>
-      {courier.standard && (
-        <Option value={courier.standard} title="This network's courier" detail={new URL(courier.standard).host} />
-      )}
-      <Option value={null} title="No courier" detail="Each payer sends you the proof as a file, which you Import" />
-      <form
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (url.trim()) pick(url.trim());
-        }}
-        className="flex items-start gap-2"
-      >
-        <FloatingLabelInput
-          label="Another courier (https://…)"
-          value={url}
-          onChange={(value) => {
-            setUrl(value);
-            setError("");
-          }}
-          type="url"
-          autoComplete="off"
-          hint={error}
-          invalid={!!error}
-          className="min-w-0 flex-1"
-        />
-        <div className="pt-[20px]">
-          <PressDepth type="submit" disabled={busy || !url.trim()}>
-            Use
-          </PressDepth>
-        </div>
-      </form>
-    </div>
+    </Popover>
   );
+}
+
+function hostOf(url) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
 }
 
 // The requests asked with an amount, newest first; tapping one shows its QR.
