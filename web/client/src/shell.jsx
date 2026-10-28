@@ -128,7 +128,7 @@ export function BackupWordsButton({ onClick }) {
       duration={1000}
       resetAfter={600}
       confirmLabel="Backup"
-      className="h-7! border-transparent! bg-transparent! px-1.5! text-[12.5px]! dark:border-transparent! dark:bg-transparent!"
+      className="h-7! border-transparent! bg-transparent! px-1.5! text-[12.5px]! font-semibold! dark:border-transparent! dark:bg-transparent!"
     >
       <span className="flex items-center gap-2">
         <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">

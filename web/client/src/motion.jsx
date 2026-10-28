@@ -25,7 +25,7 @@ export function Swap({ id, className = "", children }) {
   return (
     <span className={`relative inline-flex ${className}`}>
       <AnimatePresence initial={false} mode="popLayout">
-        <motion.span key={id} {...FADE} className="inline-flex items-center gap-[inherit]">
+        <motion.span key={id} {...FADE} className="inline-flex min-w-0 max-w-full items-center gap-[inherit]">
           {children}
         </motion.span>
       </AnimatePresence>

@@ -352,8 +352,6 @@ const PERSON_ICON = "M480-480q-66 0-113-47t-47-113q0-66 47-113t113-47q66 0 113 4
 const ADD_ICON = "M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z";
 const LIST_ICON = "M280-600v-80h560v80H280Zm0 160v-80h560v80H280Zm0 160v-80h560v80H280ZM160-600q-17 0-28.5-11.5T120-640q0-17 11.5-28.5T160-680q17 0 28.5 11.5T200-640q0 17-11.5 28.5T160-600Zm0 160q-17 0-28.5-11.5T120-480q0-17 11.5-28.5T160-520q17 0 28.5 11.5T200-480q0 17-11.5 28.5T160-440Zm0 160q-17 0-28.5-11.5T120-320q0-17 11.5-28.5T160-360q17 0 28.5 11.5T200-320q0 17-11.5 28.5T160-280Z";
 const CLOSE_ICON = "m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z";
-const CHEVRON_RIGHT_ICON = "M504-480 320-664l56-56 240 240-240 240-56-56 184-184Z";
-const CHEVRON_LEFT_ICON = "M560-240 320-480l240-240 56 56-184 184 184 184-56 56Z";
 const BACKSPACE_ICON = "m456-320 104-104 104 104 56-56-104-104 104-104-56-56-104 104-104-104-56 56 104 104-104 104 56 56Zm-96 160q-19 0-36-8.5T296-192L80-480l216-288q11-15 28-23.5t36-8.5h440q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H360ZM180-480l180 240h440v-480H360L180-480Zm400 0Z";
 
 // Pieces
@@ -1214,7 +1212,8 @@ function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
         <div className="flex flex-col items-center gap-2.5">
           {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
           <QrCanvas text={current ? `scsv:${current}`.toUpperCase() : link} onClick={() => copy(uri)} label="Copy payment request" />
-          <div className="flex h-5 max-w-full items-center gap-1.5 text-[13px]">
+          {/* One line: the courier never wraps, and the message gives way first. */}
+          <div className="flex h-5 max-w-full items-center gap-1.5 whitespace-nowrap text-[13px]">
             <AmountPart value={shown?.amount ?? 0} price={price} onDone={(amount) => ask(amount, shown?.memo ?? "")} />
             <span>·</span>
             <MessagePart value={shown?.memo ?? ""} onDone={(memo) => ask(shown?.amount ?? null, memo)} />
@@ -1310,10 +1309,12 @@ function Pager({ page, onPage, labels, children }) {
           {...FADE}
           onClick={() => onPage(1 - page)}
           aria-label={labels[1 - page]}
-          className={`absolute top-[110px] flex flex-col items-center gap-0.5 px-1 text-[10.5px] font-semibold ${page === 0 ? "right-0" : "left-0"}`}
+          className={`absolute top-[86px] px-1 py-2 ${page === 0 ? "right-0" : "left-0"}`}
         >
-          <Icon path={page === 0 ? CHEVRON_RIGHT_ICON : CHEVRON_LEFT_ICON} className="size-6" />
-          {page === 0 ? "History" : "QR"}
+          {/* A tall chevron: as wide as an icon, twice as high. */}
+          <svg viewBox="0 0 24 48" aria-hidden="true" className="h-12 w-6" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+            <polyline points={page === 0 ? "8 6 17 24 8 42" : "16 6 7 24 16 42"} />
+          </svg>
         </motion.button>
       </AnimatePresence>
     </div>
@@ -1354,9 +1355,9 @@ function LinePart({ label, text, id, open, onOpen, onClose, className = "", chil
       triggerClassName={className}
       className="w-[300px] p-2.5!"
       trigger={
-        <button type="button" className="min-w-0">
-          <Swap id={id} className="min-w-0">
-            <span className="truncate font-semibold">{text}</span>
+        <button type="button" className="flex min-w-0 max-w-full">
+          <Swap id={id} className="min-w-0 max-w-full">
+            <span className="min-w-0 truncate font-semibold">{text}</span>
           </Swap>
         </button>
       }
@@ -1426,7 +1427,7 @@ function MessagePart({ value, onDone }) {
     <LinePart
       label="Message"
       id={value || "none"}
-      text={value ? `“${value}”` : "Add message"}
+      text={value ? `“${value}”` : "Message"}
       className="min-w-0"
       open={open}
       onOpen={() => {
@@ -1507,9 +1508,10 @@ function CourierMenu({ courier, label, onPick }) {
       }}
       side="bottom"
       align="center"
+      triggerClassName="shrink-0"
       className="w-[270px] p-2!"
       trigger={
-        <button type="button" className="inline-flex items-center gap-1 font-semibold">
+        <button type="button" className="inline-flex items-center gap-1 whitespace-nowrap font-semibold">
           <Swap id={label}>{label}</Swap>
           <svg viewBox="0 0 256 256" aria-hidden="true" className="size-[10px]" fill="none" stroke="currentColor" strokeWidth="24">
             <polyline points="208 96 128 176 48 96" strokeLinecap="round" strokeLinejoin="round" />
