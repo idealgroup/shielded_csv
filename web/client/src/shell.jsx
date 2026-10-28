@@ -21,10 +21,15 @@ export function formatDigits(amount) {
 }
 
 // The system's file picker, from within a tap: the input it needs is made
-// for the moment and removed once a file is chosen, or none is.
+// for the moment and removed once a file is chosen, or none is. A browser
+// without the cancel event leaves the last one behind until the next pick.
+let picking = null;
+
 export function pickFile(accept) {
+  picking?.remove();
   return new Promise((resolve) => {
     const input = document.createElement("input");
+    picking = input;
     input.type = "file";
     if (accept) input.accept = accept;
     input.hidden = true;
