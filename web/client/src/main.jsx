@@ -1307,7 +1307,9 @@ function courierLabel(url) {
   return url ? `via ${hostOf(url)}` : "no courier";
 }
 
-// The amount a request asks, on Send's number pad; 0 asks any amount.
+// The amount a request asks, on Send's number pad; 0 asks any amount. There
+// are no Done and Cancel: tapping beside the popup (or Escape) closes it and
+// takes the amount, if it changed.
 function AmountSheet({ open, initial, price, onClose, onDone }) {
   const amount = useAmount({ price, initial });
   const [busy, setBusy] = useState(false);
@@ -1317,6 +1319,8 @@ function AmountSheet({ open, initial, price, onClose, onDone }) {
     if (open) amount.set(initial);
   }, [open]);
   const done = async () => {
+    if (busy) return;
+    if ((amount.sats || 0) === (initial || 0)) return onClose();
     setBusy(true);
     try {
       await onDone(amount.sats);
@@ -1327,19 +1331,7 @@ function AmountSheet({ open, initial, price, onClose, onDone }) {
     setBusy(false);
   };
   return (
-    <Modal
-      open={open}
-      onClose={onClose}
-      title="Amount"
-      footer={
-        <>
-          <PressDepth onClick={onClose}>Cancel</PressDepth>
-          <PressDepth onClick={done} disabled={busy}>
-            Done
-          </PressDepth>
-        </>
-      }
-    >
+    <Modal open={open} onClose={done} title="Amount" showClose={false}>
       <div className="flex flex-col gap-2">
         <AmountLine
           amount={amount}
@@ -1357,7 +1349,8 @@ function AmountSheet({ open, initial, price, onClose, onDone }) {
   );
 }
 
-// The message the payer sees with the request.
+// The message the payer sees with the request; like the amount, it is taken
+// as the popup closes, by a tap beside it, Escape or Enter.
 function MessageSheet({ open, initial, onClose, onDone }) {
   const [memo, setMemo] = useState(initial);
   const [busy, setBusy] = useState(false);
@@ -1366,6 +1359,8 @@ function MessageSheet({ open, initial, onClose, onDone }) {
     if (open) setMemo(initial);
   }, [open]);
   const done = async () => {
+    if (busy) return;
+    if (memo.trim() === initial) return onClose();
     setBusy(true);
     try {
       await onDone(memo.trim());
@@ -1376,20 +1371,7 @@ function MessageSheet({ open, initial, onClose, onDone }) {
     setBusy(false);
   };
   return (
-    <Modal
-      open={open}
-      onClose={onClose}
-      title="Message"
-      description="The payer sees it with the request."
-      footer={
-        <>
-          <PressDepth onClick={onClose}>Cancel</PressDepth>
-          <PressDepth onClick={done} disabled={busy}>
-            Done
-          </PressDepth>
-        </>
-      }
-    >
+    <Modal open={open} onClose={done} title="Message" description="The payer sees it with the request." showClose={false}>
       <form
         onSubmit={(event) => {
           event.preventDefault();
