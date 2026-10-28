@@ -1348,9 +1348,21 @@ function AmountPart({ value, price, onDone }) {
 }
 
 // The message the payer sees with the request; Enter closes it too.
+// Opening it focuses the field, keyboard and all: iOS raises the keyboard
+// only for a focus within the tap, and the field is not there yet then, so
+// the tap focuses a stand-in input, and the field takes the focus (and the
+// keyboard with it) once it is, after the popover has focused its panel.
 function MessagePart({ value, onDone }) {
   const [open, setOpen] = useState(false);
   const [memo, setMemo] = useState(value);
+  const input = useRef(null);
+  const standIn = useRef(null);
+  useEffect(() => {
+    if (!open) return;
+    input.current?.focus({ preventScroll: true });
+    standIn.current?.remove();
+    standIn.current = null;
+  }, [open]);
   const close = () => {
     setOpen(false);
     if (memo.trim() !== value) onDone(memo.trim()).catch(() => {});
@@ -1363,6 +1375,14 @@ function MessagePart({ value, onDone }) {
       className="min-w-0"
       open={open}
       onOpen={() => {
+        const proxy = document.createElement("input");
+        proxy.setAttribute("aria-hidden", "true");
+        proxy.tabIndex = -1;
+        // 16px, or iOS zooms in on it.
+        proxy.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;font-size:16px;";
+        document.body.append(proxy);
+        proxy.focus({ preventScroll: true });
+        standIn.current = proxy;
         setMemo(value);
         setOpen(true);
       }}
@@ -1376,7 +1396,7 @@ function MessagePart({ value, onDone }) {
         className="flex flex-col gap-1.5"
       >
         <p className="px-0.5 text-[11.5px] leading-snug">The payer sees it with the request.</p>
-        <FloatingLabelInput label="Message" value={memo} onChange={setMemo} maxLength={60} autoComplete="off" />
+        <FloatingLabelInput label="Message" value={memo} onChange={setMemo} maxLength={60} autoComplete="off" inputRef={input} />
       </form>
     </LinePart>
   );
