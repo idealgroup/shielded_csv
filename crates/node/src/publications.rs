@@ -220,41 +220,57 @@ impl PublicationIndex {
     /// lands now, so one whose sigils a later block carried again (a
     /// re-land or a copy) is left out, and so is a block left with none.
     pub fn recent(&self, before: Option<u32>, limit: usize) -> Vec<PublishedBlock> {
-        let inner = self.0.lock().unwrap();
-        inner
-            .blocks
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, block)| before.is_none_or(|h| block.height < h))
-            .filter_map(|(b, block)| {
-                let txs: Vec<PublishedTx> = block
-                    .txs
-                    .iter()
-                    .enumerate()
-                    .filter(|(t, tx)| {
-                        tx.nullifiers
-                            .iter()
-                            .all(|n| inner.by_nullifier.get(n) == Some(&(b, *t)))
-                    })
-                    .map(|(_, tx)| tx.clone())
-                    .collect();
-                (!txs.is_empty()).then(|| PublishedBlock {
-                    txs,
-                    ..block.clone()
-                })
-            })
-            .take(limit)
+        self.recent_numbered(before, limit)
+            .into_iter()
+            .map(|(_, block)| block)
             .collect()
     }
 
-    /// The JSON routes over this index, to merge into a service's router.
+    /// [`recent`](Self::recent), each block with its number among all the
+    /// blocks it lists, 1 the oldest, counted under the same lock.
+    pub fn recent_numbered(
+        &self,
+        before: Option<u32>,
+        limit: usize,
+    ) -> Vec<(usize, PublishedBlock)> {
+        let inner = self.0.lock().unwrap();
+        let mut number = 0;
+        let mut listed = Vec::new();
+        for b in (0..inner.blocks.len()).filter(|&b| inner.lands(b)) {
+            number += 1;
+            if before.is_none_or(|h| inner.blocks[b].height < h) {
+                listed.push((number, b));
+            }
+        }
+        listed
+            .into_iter()
+            .rev()
+            .take(limit)
+            .map(|(number, b)| {
+                let block = &inner.blocks[b];
+                let txs = (0..block.txs.len())
+                    .filter(|&t| inner.lands_at(b, t))
+                    .map(|t| block.txs[t].clone())
+                    .collect();
+                (
+                    number,
+                    PublishedBlock {
+                        txs,
+                        ..block.clone()
+                    },
+                )
+            })
+            .collect()
+    }
+
     /// How many blocks [`recent`](Self::recent) lists in all: the blocks
     /// that carry a bundle landing there now.
     pub fn landed_blocks(&self) -> usize {
-        self.recent(None, usize::MAX).len()
+        let inner = self.0.lock().unwrap();
+        (0..inner.blocks.len()).filter(|&b| inner.lands(b)).count()
     }
 
+    /// The JSON routes over this index, to merge into a service's router.
     pub fn router(&self) -> Router {
         Router::new()
             .route("/publication/{nullifier}", get(publication))
@@ -264,6 +280,19 @@ impl PublicationIndex {
 }
 
 impl Inner {
+    /// Whether transaction `t` of block `b` is where its bundle lands now.
+    fn lands_at(&self, b: usize, t: usize) -> bool {
+        self.blocks[b].txs[t]
+            .nullifiers
+            .iter()
+            .all(|n| self.by_nullifier.get(n) == Some(&(b, t)))
+    }
+
+    /// Whether block `b` holds a bundle that lands there now.
+    fn lands(&self, b: usize) -> bool {
+        (0..self.blocks[b].txs.len()).any(|t| self.lands_at(b, t))
+    }
+
     fn insert(&mut self, block: PublishedBlock) {
         let b = self.blocks.len();
         self.blocks.push(block);

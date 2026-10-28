@@ -12,8 +12,9 @@
 //!   the publisher (and so serves its unconfirmed sigils).
 //! - `GET /blocks?before={height}&limit={n}` — the DA blocks that carried
 //!   accepted publications, newest first: below `before` when given, at
-//!   most `limit` (default 20, at most 100). `[{ height, block_hash, root,
-//!   txs: [{ txid, nullifiers }] }]`.
+//!   most `limit` (default 20, at most 100). `[{ number, height, block_hash,
+//!   root, txs: [{ txid, nullifiers }] }]`, `number` the block's place
+//!   among all the blocks listed, 1 the oldest.
 //! - `GET /pending` — `{ queued, in_flight }`: the nullifiers the publisher
 //!   accepted, each with a receipt, and has not bundled yet, and the bundle
 //!   it sent and no scanned block holds yet as `{ txids, nullifiers }`
@@ -194,7 +195,21 @@ async fn blocks(
     Query(q): Query<BlocksQuery>,
 ) -> impl IntoResponse {
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
-    Json(state.index.recent(q.before, limit))
+    Json(
+        state
+            .index
+            .recent_numbered(q.before, limit)
+            .into_iter()
+            .map(|(number, block)| NumberedBlock { number, block })
+            .collect::<Vec<_>>(),
+    )
+}
+
+#[derive(Serialize)]
+struct NumberedBlock {
+    number: usize,
+    #[serde(flatten)]
+    block: crate::publications::PublishedBlock,
 }
 
 /// The annex framing a bundle is published in (see `da::annex`).
