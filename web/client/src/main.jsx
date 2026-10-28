@@ -1096,15 +1096,12 @@ function Keypad({ onPress, onDone, compact }) {
 
 // An amount as it is typed: each character keeps its place, counted from
 // the left, so a digit added at the end pops in and one deleted fades out.
-// interior's streaming-text caret: what is being typed.
+// interior's streaming-text caret, its blink in CSS (`caret-blink`): what
+// is being typed.
 function TextCaret() {
   return (
-    <span aria-hidden className="relative ml-1 inline-block h-[0.9em] w-0">
-      <motion.span
-        className="absolute inset-y-0 left-px block w-[3px] rounded-full bg-current"
-        animate={{ opacity: [1, 1, 0, 0] }}
-        transition={{ duration: 1.06, times: [0, 0.45, 0.5, 0.95], repeat: Infinity, ease: "linear" }}
-      />
+    <span aria-hidden className="relative inline-block h-[0.9em] w-0 justify-self-start">
+      <span className="absolute inset-y-0 left-px block w-[3px] animate-[caret-blink_1.06s_linear_infinite] rounded-full bg-current" />
     </span>
   );
 }
@@ -1190,14 +1187,20 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
       return;
     }
     setEditing(false);
-    if ((amount.sats || 0) !== (shown?.amount || 0)) ask(amount.sats, shown?.memo ?? "").catch(() => {});
+    if ((amount.sats || 0) === (shown?.amount || 0)) return;
+    // Shown at once, while the wallet makes the request for it.
+    setTaking(amount.sats);
+    ask(amount.sats, shown?.memo ?? "")
+      .catch(() => {})
+      .finally(() => setTaking(null));
   };
-  const asked = editing ? amount.sats : (shown?.amount ?? 0);
+  const [taking, setTaking] = useState(null);
+  const asked = editing ? amount.sats : (taking ?? shown?.amount ?? 0);
   // The pad comes in from the right and the QR back from the left; with
   // reduced motion they only fade.
   const turn = useReducedMotion() ? 0 : editing ? 1 : -1;
-  // Being typed, the amount has a blinking caret after it; once taken, it
-  // flashes the way it moved.
+  // The figure rolls the way it moves (interior's ValueFlash) as it is typed
+  // and taken; being typed, it has a blinking caret after it.
   const top = (
     <div className="flex h-full items-center justify-center pb-4">
       <PressDepth
@@ -1208,16 +1211,25 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
         className="h-auto! flex-col! gap-1! border-0! px-3! py-1!"
       >
         <span ref={amount.scope} className="flex items-center text-[44px] font-semibold leading-none tracking-tight tabular-nums">
-          <Swap id={editing ? `pad-${amount.inUsd}` : "asked"}>
-            {editing ? (
+          <Swap id={editing && amount.inUsd ? "usd" : "btc"}>
+            {editing && amount.inUsd ? (
               <>
-                <Typed text={amount.inUsd ? formatCurrencyCentsInput(amount.amountStr) : formatBtc(amount.sats)} />
+                <Typed text={formatCurrencyCentsInput(amount.amountStr)} />
                 <TextCaret />
               </>
             ) : (
               <>
-                <span aria-hidden className="pr-[0.2em]">₿</span>
-                <ValueFlash value={asked} format={formatDigits} label="Requested in ₿" className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
+                {/* As wide as the arrow's slot on the right, as on Activity, so the digits are centred. */}
+                <span aria-hidden className="w-[calc(1em+0.375rem)] pr-[0.2em] text-right">
+                  ₿
+                </span>
+                <ValueFlash
+                  value={asked}
+                  format={formatDigits}
+                  label="Requested in ₿"
+                  trailing={editing ? <TextCaret /> : undefined}
+                  className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight"
+                />
               </>
             )}
           </Swap>

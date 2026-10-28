@@ -155,10 +155,10 @@ covers only the publisher and the sigil, not the coin, so anyone who has seen a
 receipt can reuse it under another coin code; the sigil commits to the payer's
 state through one blinded hash, so the coin is not in it either way. An
 announcement is therefore only a hint: the wallet lists at most one per sigil
-nullifier (a later one for the same nullifier is ignored), it is never counted
-in the balance, and every announcement for an address drops out once a coin
-proof for that address is received, so a replayed one under a made-up code
-lasts until then. With the demo
+nullifier, it is never counted in the balance, and once a coin's proof is
+received every announcement of that coin's sigil drops out, a replayed one
+under a made-up code included. A replay that names no coin of the sigil the
+payee ever receives lasts for the session. With the demo
 publisher key, whose secret is public, anyone can sign a receipt. A `409 in-ledger` means the sigil already landed after an
 attempt whose answer was lost, and `publish` proceeds without a receipt; a
 `409 conflict` (a different sigil under the key, e.g. from an old keyfile) is
