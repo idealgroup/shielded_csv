@@ -774,10 +774,13 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
   const [status, setStatus] = useState("");
   const [requested, setRequested] = useState(null);
   const [sent, setSent] = useState(false);
-  // Payees added before the one on the pad, all paid on one sigil with it:
-  // `[{ address, amount, label }]`.
-  const [batch, setBatch] = useState([]);
-  const batched = batch.reduce((sum, b) => sum + b.amount, 0);
+  // Every payment the slide makes, all on one sigil: `[{ address, amount }]`,
+  // the one at `at` on the pad, which holds its request and amount while
+  // it is on show (its entry here is updated when the pad moves on).
+  const [payments, setPayments] = useState([{ address: "", amount: 0 }]);
+  const [at, setAt] = useState(0);
+  const many = payments.length > 1;
+  const others = payments.reduce((sum, p, i) => (i === at ? sum : sum + p.amount), 0);
   const present = useIsPresent();
 
   // Activity follows a moment after the slide, unless this pane is already
@@ -788,7 +791,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
     return () => clearTimeout(timer);
   }, [sent, present]);
 
-  const exceeds = (value) => balance !== null && value + batched > balance;
+  const exceeds = (value) => balance !== null && value + others > balance;
   // A request that names its amount fixes the pad.
   const amount = useAmount({ price, initial: start.amount, limit: exceeds, fixed: requested !== null });
   const { sats, shake } = amount;
@@ -849,9 +852,9 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
   }, []);
 
   // Check the payee on the pad: false, with the reason shown, when it
-  // cannot be paid.
-  const ready = () => {
-    if (recipient?.link && batch.length) {
+  // cannot be paid (`together`: with others on one sigil).
+  const ready = (together = many) => {
+    if (recipient?.link && together) {
       setTouched(true);
       setRecipientError("A payment link is paid on its own");
       return false;
@@ -875,31 +878,59 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
     return true;
   };
 
-  // "+": the payee on the pad joins the batch, and the pad is free for the next.
-  const addAnother = () => {
-    if (!ready()) return;
-    const label = status.startsWith("To ") ? status.slice(3) : shortRequest(address);
-    setBatch((list) => [...list, { address, amount: sats, label }]);
+  // The payments with the pad's own taken in.
+  const withPad = () => payments.map((p, i) => (i === at ? { address, amount: sats } : p));
+
+  // Put payment `i` of `list` on the pad: its request read again (and its
+  // amount fixed if the request names one), its amount on the pad.
+  const show = (i, list) => {
+    setPayments(list);
+    setAt(i);
     reads.current += 1;
     pending.current = null;
-    setAddress("");
-    setRecipient(null);
-    setRecipientError("");
     setTouched(false);
+    setRecipientError("");
     setStatus("");
     setRequested(null);
-    amount.set(0);
+    setRecipient(null);
+    setAddress(list[i].address);
+    amount.set(list[i].amount);
+    if (list[i].address) resolve(list[i].address);
+  };
+
+  // "+": the payment on the pad is kept, and a new one comes on the pad.
+  const addAnother = () => {
+    if (!ready(true)) return;
+    const list = [...withPad(), { address: "", amount: 0 }];
+    show(list.length - 1, list);
+  };
+
+  // ‹ ›: step to another payment to check or change it.
+  const step = (by) => show(at + by, withPad());
+
+  // ×: drop the payment on the pad.
+  const drop = () => {
+    const list = payments.filter((_, i) => i !== at);
+    show(Math.min(at, list.length - 1), list);
   };
 
   const confirm = () => {
-    // With payees added, an empty pad sends just those.
-    const onlyBatch = batch.length > 0 && !address && !sats;
-    if (!onlyBatch && !ready()) return false;
-    if (batch.length) {
-      onSend({ batch: onlyBatch ? batch : [...batch, { address, amount: sats }] });
-    } else {
+    if (!many) {
+      if (!ready()) return false;
       onSend({ address: recipient.link ? pending.current : address, amount: sats, room, queued: start.queued });
+      setSent(true);
+      return true;
     }
+    // A payment begun on the pad must be complete; an empty one is left out.
+    if ((address || sats) && !ready()) return false;
+    const all = withPad();
+    const unfinished = all.findIndex((p, i) => i !== at && (p.address || p.amount) && !(p.address && p.amount));
+    if (unfinished >= 0) {
+      show(unfinished, all);
+      setStatus("Finish this payment");
+      return false;
+    }
+    onSend({ batch: all.filter((p) => p.address && p.amount) });
     setSent(true);
     return true;
   };
@@ -999,36 +1030,43 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
               amount={amount}
               price={price}
               side={
-                <PressDepth aria-label="Add another payee" onClick={addAnother} className="h-9! w-9! shrink-0 px-0!">
-                  <Icon path={ADD_ICON} className="size-[16px]" />
-                </PressDepth>
+                // Once the payment on the pad has a request and an amount.
+                <AnimatePresence initial={false}>
+                  {recipient && !recipient.link && sats > 0 && (
+                    <motion.span key="add" {...FADE} className="shrink-0">
+                      <PressDepth aria-label="Add another payee" onClick={addAnother} className="h-9! w-9! px-0!">
+                        <Icon path={ADD_ICON} className="size-[16px]" />
+                      </PressDepth>
+                    </motion.span>
+                  )}
+                </AnimatePresence>
               }
               sub={
                 <>
                   <span className="truncate">
                     {amount.inUsd ? formatBtc(sats) : formatUsd(sats, price) || "$0.00"}
                     {" · "}
-                    <Swap id={status || (batch.length ? `batch-${batch.length}` : "available")}>
-                      {status ||
-                        (batch.length
-                          ? `with ${batch.length} more · ${formatBtc(batched)}`
-                          : balance !== null
-                            ? `${formatBtc(balance)} available`
-                            : "")}
+                    <Swap id={status || (many ? "many" : "available")}>
+                      {status || (many ? `${formatBtc(sats + others)} in all` : balance !== null ? `${formatBtc(balance)} available` : "")}
                     </Swap>
                   </span>
-                  {batch.length > 0 && !status && (
-                    <button
-                      type="button"
-                      aria-label="Remove the added payees"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        setBatch([]);
-                      }}
-                      className="shrink-0"
-                    >
-                      <Icon path={CLOSE_ICON} className="size-[12px]" />
-                    </button>
+                  {many && (
+                    <span className="flex shrink-0 items-center gap-1 font-semibold" onClick={(event) => event.stopPropagation()}>
+                      <button type="button" aria-label="Previous payment" onClick={() => step(-1)} disabled={at === 0} className="px-0.5 disabled:opacity-30">
+                        ‹
+                      </button>
+                      <Swap id={`${at}/${payments.length}`}>
+                        <span className="tabular-nums">
+                          {at + 1} of {payments.length}
+                        </span>
+                      </Swap>
+                      <button type="button" aria-label="Next payment" onClick={() => step(1)} disabled={at === payments.length - 1} className="px-0.5 disabled:opacity-30">
+                        ›
+                      </button>
+                      <button type="button" aria-label="Remove this payment" onClick={drop} className="pl-0.5">
+                        <Icon path={CLOSE_ICON} className="size-[12px]" />
+                      </button>
+                    </span>
                   )}
                 </>
               }
@@ -1213,14 +1251,12 @@ function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
           {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
           <QrCanvas text={current ? `scsv:${current}`.toUpperCase() : link} onClick={() => copy(uri)} label="Copy payment request" />
           {/* One line: the courier never wraps, and the message gives way first. */}
-          <div className="flex h-5 max-w-full items-center gap-1.5 whitespace-nowrap text-[13px]">
+          <div className="flex max-w-full items-center gap-1.5 whitespace-nowrap text-[12.5px]">
             <AmountPart value={shown?.amount ?? 0} price={price} onDone={(amount) => ask(amount, shown?.memo ?? "")} />
-            <span>·</span>
             <MessagePart value={shown?.memo ?? ""} onDone={(memo) => ask(shown?.amount ?? null, memo)} />
-            <span>·</span>
             <CourierMenu
               courier={courier}
-              label={courierLabel(via(shown))}
+              label={via(shown) ? hostOf(via(shown)) : "No courier"}
               onPick={(url) => {
                 wallet.setCourier(url);
                 setCourierState(wallet.courier());
@@ -1241,7 +1277,7 @@ function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
             )}
           </div>
         </div>
-        <div className="flex min-h-0 flex-1 flex-col gap-3 pl-7">
+        <div className="flex min-h-0 flex-1 flex-col gap-3">
           <RequestList
             requests={requests}
             onPick={(entry) => {
@@ -1257,8 +1293,8 @@ function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
   );
 }
 
-// Two pages side by side: swiped between, or stepped with the chevron at
-// the edge toward the other one. A swipe past a quarter of the width, or a
+// Two pages side by side: swiped between, the second also a tap on the
+// chevron at the right edge of the first. A swipe past a quarter of the width, or a
 // flick, turns the page; vertical scrolling inside a page still works.
 function Pager({ page, onPage, labels, children }) {
   const frame = useRef(null);
@@ -1302,20 +1338,23 @@ function Pager({ page, onPage, labels, children }) {
           </div>
         ))}
       </motion.div>
+      {/* Only toward the second page: back is a swipe, as one would guess. */}
       <AnimatePresence initial={false}>
-        <motion.button
-          key={page}
-          type="button"
-          {...FADE}
-          onClick={() => onPage(1 - page)}
-          aria-label={labels[1 - page]}
-          className={`absolute top-[86px] px-1 py-2 ${page === 0 ? "right-0" : "left-0"}`}
-        >
-          {/* A tall chevron: as wide as an icon, twice as high. */}
-          <svg viewBox="0 0 24 48" aria-hidden="true" className="h-12 w-6" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-            <polyline points={page === 0 ? "8 6 17 24 8 42" : "16 6 7 24 16 42"} />
-          </svg>
-        </motion.button>
+        {page === 0 && (
+          <motion.button
+            key="next"
+            type="button"
+            {...FADE}
+            onClick={() => onPage(1)}
+            aria-label={labels[1]}
+            className="absolute right-0 top-[86px] px-1 py-2"
+          >
+            {/* A tall chevron: as wide as an icon, twice as high. */}
+            <svg viewBox="0 0 24 48" aria-hidden="true" className="h-12 w-6" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="8 6 17 24 8 42" />
+            </svg>
+          </motion.button>
+        )}
       </AnimatePresence>
     </div>
   );
@@ -1342,7 +1381,19 @@ function courierLabel(url) {
   return url ? `via ${hostOf(url)}` : "no courier";
 }
 
-// A part of the line under the request QR, in bold, that opens its popover: the same Popover as the courier dropdown. Closing it, by a tap
+// A part under the request QR is a small PressDepth with a caret, so it
+// reads as something to change.
+const PART = "h-7! max-w-full gap-1! px-2! text-[12.5px]! font-normal";
+
+function Caret() {
+  return (
+    <svg viewBox="0 0 256 256" aria-hidden="true" className="size-[9px] shrink-0" fill="none" stroke="currentColor" strokeWidth="26">
+      <polyline points="208 96 128 176 48 96" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+// A part under the request QR that opens its popover: the same Popover as the courier dropdown. Closing it, by a tap
 // beside it, the part again or Escape, takes what it holds (`onClose`).
 function LinePart({ label, text, id, open, onOpen, onClose, className = "", children }) {
   return (
@@ -1355,11 +1406,14 @@ function LinePart({ label, text, id, open, onOpen, onClose, className = "", chil
       triggerClassName={className}
       className="w-[300px] p-2.5!"
       trigger={
-        <button type="button" className="flex min-w-0 max-w-full">
-          <Swap id={id} className="min-w-0 max-w-full">
-            <span className="min-w-0 truncate font-semibold">{text}</span>
-          </Swap>
-        </button>
+        <PressDepth depth={2} aria-label={label} className={PART}>
+          <span className="flex min-w-0 items-center gap-1">
+            <Swap id={id} className="min-w-0 max-w-full">
+              <span className="min-w-0 truncate">{text}</span>
+            </Swap>
+            <Caret />
+          </span>
+        </PressDepth>
       }
     >
       {children}
@@ -1511,12 +1565,12 @@ function CourierMenu({ courier, label, onPick }) {
       triggerClassName="shrink-0"
       className="w-[270px] p-2!"
       trigger={
-        <button type="button" className="inline-flex items-center gap-1 whitespace-nowrap font-semibold">
-          <Swap id={label}>{label}</Swap>
-          <svg viewBox="0 0 256 256" aria-hidden="true" className="size-[10px]" fill="none" stroke="currentColor" strokeWidth="24">
-            <polyline points="208 96 128 176 48 96" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        </button>
+        <PressDepth depth={2} aria-label={`Courier: ${label}`} className={`${PART} whitespace-nowrap`}>
+          <span className="flex items-center gap-1">
+            <Swap id={label}>{label}</Swap>
+            <Caret />
+          </span>
+        </PressDepth>
       }
     >
       <div className="flex flex-col gap-1.5">
