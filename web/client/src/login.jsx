@@ -1,14 +1,14 @@
 // The first screen without a stored wallet. index.html carries it prerendered
 // (build.mjs), so a first visit shows it before any script has run.
 
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { Modal } from "./components/interior/modal";
 import { PressDepth } from "./components/interior/press-depth";
 import { MnemonicInput, WORD_COUNT, isMnemonicComplete } from "./mnemonic-input.jsx";
+import { pickFile } from "./shell.jsx";
 
 export function Login({ error: initialError = "", restoring: initialRestoring = false, onCreate, onRestore, onRestoreFile }) {
   const [restoring, setRestoring] = useState(initialRestoring);
-  const fileInput = useRef(null);
   const [words, setWords] = useState(() => Array(WORD_COUNT).fill(""));
   const [error, setError] = useState(initialError);
 
@@ -19,9 +19,8 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
       setError(e.message);
     }
   };
-  const restoreFile = async (event) => {
-    const file = event.target.files[0];
-    event.target.value = "";
+  const restoreFile = async () => {
+    const file = await pickFile();
     if (!file) return;
     try {
       await onRestoreFile(file);
@@ -46,8 +45,7 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
         title="Enter your 12 words"
         footer={
           <>
-            <input ref={fileInput} type="file" onChange={restoreFile} hidden />
-            <PressDepth onClick={() => fileInput.current.click()}>From file</PressDepth>
+            <PressDepth onClick={restoreFile}>From file</PressDepth>
             <PressDepth onClick={() => setRestoring(false)}>Cancel</PressDepth>
             <PressDepth onClick={restore} disabled={!isMnemonicComplete(words)}>
               Restore

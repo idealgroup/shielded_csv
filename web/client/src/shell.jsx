@@ -20,6 +20,25 @@ export function formatDigits(amount) {
   return Number(amount).toLocaleString("en-US").replace(/,/g, "\u2009");
 }
 
+// The system's file picker, from within a tap: the input it needs is made
+// for the moment and removed once a file is chosen, or none is.
+export function pickFile(accept) {
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    if (accept) input.accept = accept;
+    input.hidden = true;
+    const done = (file) => {
+      input.remove();
+      resolve(file);
+    };
+    input.onchange = () => done(input.files[0] ?? null);
+    input.oncancel = () => done(null);
+    document.body.append(input);
+    input.click();
+  });
+}
+
 export function formatBtc(amount) {
   return "₿ " + Number(amount).toLocaleString("en-US").replace(/,/g, " ");
 }
