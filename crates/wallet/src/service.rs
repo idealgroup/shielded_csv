@@ -613,12 +613,15 @@ pub struct WalletService {
 /// A payment its payer announced once the publisher accepted its sigil: the
 /// coin code of an [`Announcement`] found in one of this wallet's courier
 /// mailboxes, whose receipt the pinned publisher key verified. The receipt
-/// does not show the coin is in the sigil, so this is the payer's word,
-/// never credited, until the coin proof arrives and
-/// [`WalletService::receive`] credits the coin.
+/// does not show the coin is in the sigil, and covers only the publisher and
+/// the sigil, so one receipt can be replayed under any coin: this is the
+/// payer's word, listed at most once per sigil, never credited, until the coin
+/// proof arrives and [`WalletService::receive`] credits the coin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Incoming {
     pub code: CoinCode,
+    /// The nullifier of the sigil the announcement's receipt covers.
+    pub nullifier: Nullifier,
     /// When the courier took the announcement, in Unix seconds.
     pub posted_at: u64,
 }
@@ -1485,16 +1488,18 @@ impl WalletService {
                             sigil,
                             receipt,
                         } = *announcement;
+                        let nullifier = sigil.nullifier();
                         let receipted = self
                             .network
                             .publisher_key
                             .is_some_and(|key| verify_receipt(&PublicKey(key), &sigil, &receipt));
                         if receipted
                             && code.recipient == address.0
-                            && !self.incoming.iter().any(|i| i.code == code)
+                            && !self.incoming.iter().any(|i| i.nullifier == nullifier)
                         {
                             self.incoming.push(Incoming {
                                 code,
+                                nullifier,
                                 posted_at: entry.posted_at,
                             });
                         }

@@ -78,12 +78,20 @@ function emitWalletEvent(event) {
 // is just closing (a reload) gets a moment to go.
 const oneTab = new Promise((resolve, reject) => {
   if (!navigator.locks) return resolve();
-  const timer = setTimeout(() => reject(new Error("This wallet is open in another tab")), 1500);
-  navigator.locks.request("glass-wallet", () => {
-    clearTimeout(timer);
-    resolve();
-    return new Promise(() => {});
-  });
+  // Given up after the moment, the request is withdrawn too: left queued, this
+  // tab would take the lock unseen once the other closes.
+  const abort = new AbortController();
+  const timer = setTimeout(() => {
+    abort.abort();
+    reject(new Error("This wallet is open in another tab"));
+  }, 1500);
+  navigator.locks
+    .request("glass-wallet", { signal: abort.signal }, () => {
+      clearTimeout(timer);
+      resolve();
+      return new Promise(() => {});
+    })
+    .catch(() => {});
 });
 oneTab.catch(() => {});
 
@@ -194,7 +202,13 @@ async function cycle() {
       if (wallet !== w) throw new Error("Wallet was replaced");
       return fn();
     });
-  if (await step(() => w.ratchet_pending())) await step(() => w.ratchet());
+  if (await step(() => w.ratchet_pending())) {
+    // A payment whose publisher never confirmed taking it (its answer was
+    // lost): the same sigil is sent again, which a publisher that has it
+    // answers with its receipt.
+    if (!(await step(() => w.holds_receipt()))) await step(() => w.publish()).catch(() => {});
+    await step(() => w.ratchet());
+  }
   if (await step(() => w.ratchet_pending())) {
     // Tell the payees, once the publisher's receipt is in hand.
     await step(() => w.announce());
@@ -277,6 +291,9 @@ async function openStored() {
 }
 
 async function createFresh() {
+  // Clearing the keyfile would lose its balance: a stored wallet is replaced
+  // only by a saved file (`restoreKeyfile`).
+  if (hasStoredWallet()) throw new Error("This browser holds a wallet already");
   await ensureReady();
   await oneTab;
   return serialized(async () => {
@@ -536,6 +553,12 @@ async function payLightningInvoice({ invoice, amount_sats } = {}) {
   return { id, transfer_id: id, status: "PENDING" };
 }
 
+// Whether a payment is waiting on its sigil: after a failed send, that the
+// payment was made and only its publication is unconfirmed.
+async function paymentPending() {
+  return serialized(() => requireWallet().ratchet_pending());
+}
+
 // Pay several requests on one sigil: `[{ to, amount }]`. Returns the
 // payments' ids, in order.
 async function payMany(recipients) {
@@ -603,6 +626,7 @@ export {
   setCourier,
   withCourier,
   payMany,
+  paymentPending,
   createWallet,
   ensureReady,
   exportKeyfile,

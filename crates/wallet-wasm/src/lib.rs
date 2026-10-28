@@ -40,7 +40,9 @@
 //! it. A plain call (`balance`, `history`, …) made while an async call is in
 //! flight throws "the wallet is busy" rather than waiting, so schedule the
 //! next timer tick after the previous one resolves. Event listeners run as
-//! microtasks, after the call that raised the event has let go.
+//! microtasks, which can run while the call that raised the event is still in
+//! progress and holds the wallet, so a listener should defer, or use the async
+//! calls, rather than call a plain method straight away.
 //!
 //! `network` is
 //! `{ publisher, vrpc, archive?, courier?, chain, validator, validator_url, uniqueness_window,
@@ -627,9 +629,10 @@ impl GlassWallet {
     /// `balance_update`, `payment_confirmed` (with `transfer` and `proof`,
     /// the handoff for `transfer.counterparty`), `payment_delivered` (with
     /// `transfer`, once its proof reached the request's courier),
-    /// `coin_received`, `ledger_state_updated`. The listener runs after the
-    /// call that caused the event has let go of the wallet's state, as a
-    /// microtask, so it can call back in.
+    /// `coin_received`, `ledger_state_updated`. The listener runs as a
+    /// microtask, which can be while the call that caused the event is still
+    /// in progress and holds the wallet, so it should defer, or use the async
+    /// calls, rather than call a plain method straight away.
     pub fn subscribe(&self, listener: Function) -> Result<(), JsValue> {
         self.service_mut()?.subscribe(Box::new(move |event| {
             if let Ok(value) = to_js(&EventView::from(event)) {

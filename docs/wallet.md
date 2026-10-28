@@ -150,11 +150,14 @@ the CLI's `publish` after publishing, and a caller of `pay` with a zero timeout
 (the web wallet) calls it itself; each coin is announced once a session. A
 courier pull lists announcements (`WalletService::incoming`, kept for the
 session) whose receipt verifies under the pinned `publisher_key`, and ignores
-the rest. The receipt shows that an accepted sigil stands behind the
-announcement, which makes a fake one cost a real publication, but not that the
-coin is in it — the sigil commits to the payer's state through one blinded
-hash — so an announcement is still the payer's word: it never reaches the
-balance, and it drops out once the coin's proof is received. With the demo
+the rest. The receipt shows that the publisher accepted the sigil, but it
+covers only the publisher and the sigil, not the coin, so anyone who has seen a
+receipt can reuse it under another coin code; the sigil commits to the payer's
+state through one blinded hash, so the coin is not in it either way. An
+announcement is therefore only a hint: the wallet lists at most one per sigil
+nullifier (a later one for the same nullifier is ignored), it is never counted
+in the balance until the coin's proof arrives, and it drops out once that proof
+is received. With the demo
 publisher key, whose secret is public, anyone can sign a receipt. A `409 in-ledger` means the sigil already landed after an
 attempt whose answer was lost, and `publish` proceeds without a receipt; a
 `409 conflict` (a different sigil under the key, e.g. from an old keyfile) is

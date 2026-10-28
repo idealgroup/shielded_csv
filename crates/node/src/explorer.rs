@@ -22,8 +22,10 @@
 //!   publisher's carried, decoded: `{ annex: { prefix, tag }, publisher,
 //!   signature, groups: [{ anchor, count, sigils: [{ nullifier, commitment,
 //!   signature }] }], bytes }`, hex throughout, `bytes` the annex length.
-//!   From the co-located publisher's log, so `404` for a transaction it did
-//!   not send, or without a publisher.
+//!   `annex.prefix` and `tag` are the constant framing this node publishes
+//!   with, not read back from the transaction. From the co-located
+//!   publisher's log, so `404` for a transaction it did not send, or without
+//!   a publisher.
 //! - `GET /publication/{nullifier}`, `GET /publications/{root}` — the
 //!   publication index's lookups, as the vRPC and archive serve them.
 
@@ -107,11 +109,11 @@ where
     Arc::new(move |txid| {
         let publisher = publisher.clone();
         Box::pin(async move {
-            let txid = serde_json::Value::String(txid);
+            let txid = serde_json::Value::String(txid).to_string();
             publisher
                 .lock()
                 .await
-                .bundle_carried_by(|h| serde_json::to_value(h).is_ok_and(|v| v == txid))
+                .bundle_carried_by(|h| serde_json::to_string(h).is_ok_and(|h| h == txid))
         })
     })
 }
@@ -228,7 +230,9 @@ async fn bundle(State(state): State<ExplorerState>, Path(txid): Path<String>) ->
     let Some(bytes) = bundles(txid).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let bundle = decode_bundle(&bytes).expect("the log holds this publisher's bundles");
+    let Some(bundle) = decode_bundle(&bytes) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
     Json(BundleView {
         annex: AnnexView {
             prefix: ANNEX_PREFIX,
