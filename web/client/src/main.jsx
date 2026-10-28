@@ -1227,7 +1227,7 @@ function requestState(entry) {
 // a dropdown. Share (Copy where the device cannot share) and Requests, the
 // list of those asked, each open or paid, are text under it. Tapping the QR
 // copies, and the link says so.
-function RequestPanel({ page, onPage: setPage, request, link, requests, price, onCreate, onCourier }) {
+function RequestPanel({ page, onPage: setPage, request, link, requests, price, header, onCreate, onCourier }) {
   // The request asked on show, or null for the any-amount one.
   const [shown, setShown] = useState(null);
   const [courier, setCourierState] = useState(() => wallet.courier());
@@ -1250,14 +1250,83 @@ function RequestPanel({ page, onPage: setPage, request, link, requests, price, o
   const ask = async (amount, memo) => {
     setShown(amount || memo ? await onCreate(amount || null, memo, shown?.request) : null);
   };
+  // The amount asked, in the top section where the balance is elsewhere:
+  // tapping it swaps the QR for the number pad, and tapping it again takes
+  // the amount typed and shows the QR of the request for it.
+  const [editing, setEditing] = useState(false);
+  const amount = useAmount({ price, initial: shown?.amount ?? 0 });
+  const toggle = () => {
+    if (!editing) {
+      amount.set(shown?.amount ?? 0);
+      setPage(0);
+      setEditing(true);
+      return;
+    }
+    setEditing(false);
+    if ((amount.sats || 0) !== (shown?.amount || 0)) ask(amount.sats, shown?.memo ?? "").catch(() => {});
+  };
+  const asked = editing ? amount.sats : (shown?.amount ?? 0);
+  const top = (
+    <button
+      type="button"
+      onClick={toggle}
+      aria-label={editing ? "Show the request QR" : "Change the amount"}
+      className="flex h-full w-full flex-col items-center justify-center gap-1 pb-4"
+    >
+      <span
+        ref={amount.scope}
+        className={`flex items-center font-semibold leading-none tracking-tight tabular-nums ${editing || asked ? "text-[44px]" : "text-[34px]"}`}
+      >
+        <Swap id={editing ? `pad-${amount.inUsd}` : String(asked || "any")}>
+          {editing ? (
+            <Typed text={amount.inUsd ? formatCurrencyCentsInput(amount.amountStr) : formatBtc(amount.sats)} />
+          ) : asked ? (
+            formatBtc(asked)
+          ) : (
+            "Any amount"
+          )}
+        </Swap>
+      </span>
+      <span className="h-5 text-[14px]">
+        <Swap id={editing ? "editing" : asked ? "asked" : "any"}>
+          {editing
+            ? `${amount.inUsd ? formatBtc(amount.sats) : formatUsd(amount.sats, price) || "$0.00"} · tap when done`
+            : asked
+              ? `${formatUsd(asked, price) || "Requested"} · tap to change`
+              : "Tap to ask an amount"}
+        </Swap>
+      </span>
+    </button>
+  );
   return (
-    <Pager page={page} onPage={setPage} labels={["Request QR", "Requests"]}>
-        <div className="flex flex-col items-center gap-2.5">
+    <>
+    {header && createPortal(top, header)}
+    <Pager page={page} onPage={setPage} labels={["Request QR", "Requests"]} locked={editing}>
+      <AnimatePresence initial={false} mode="popLayout">
+        {editing ? (
+          <motion.div key="pad" {...FADE} className="flex flex-col gap-2">
+            {price ? (
+              <div className="flex justify-end">
+                <SegmentedControl
+                  label="Currency"
+                  options={[
+                    { value: "btc", label: "₿" },
+                    { value: "usd", label: "$" },
+                  ]}
+                  value={amount.inUsd ? "usd" : "btc"}
+                  onValueChange={(value) => amount.setCurrency(value === "usd")}
+                  className="w-24"
+                />
+              </div>
+            ) : null}
+            <Keypad onPress={amount.press} />
+          </motion.div>
+        ) : (
+        <motion.div key="qr" {...FADE} className="flex flex-col items-center gap-2.5">
           {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
           <QrCanvas text={current ? `scsv:${current}`.toUpperCase() : link} onClick={() => copy(uri)} label="Copy payment request" />
           {/* One line: the courier never wraps, and the message gives way first. */}
           <div className="flex max-w-full items-center gap-1.5 whitespace-nowrap text-[12.5px]">
-            <AmountPart value={shown?.amount ?? 0} price={price} onDone={(amount) => ask(amount, shown?.memo ?? "")} />
             <MessagePart value={shown?.memo ?? ""} onDone={(memo) => ask(shown?.amount ?? null, memo)} />
             <CourierMenu
               courier={courier}
@@ -1281,7 +1350,9 @@ function RequestPanel({ page, onPage: setPage, request, link, requests, price, o
               </TextAction>
             )}
           </div>
-        </div>
+        </motion.div>
+        )}
+      </AnimatePresence>
         <div className="flex min-h-0 flex-1 flex-col gap-3">
           <RequestList
             requests={requests}
@@ -1292,13 +1363,15 @@ function RequestPanel({ page, onPage: setPage, request, link, requests, price, o
           />
         </div>
     </Pager>
+    </>
   );
 }
 
 // Two pages side by side: swiped between, the second also a tap on the
 // chevron at the right edge of the first. A swipe past a quarter of the width, or a
 // flick, turns the page; vertical scrolling inside a page still works.
-function Pager({ page, onPage, labels, children }) {
+// `locked`: no swipe and no chevron, while the first page is busy.
+function Pager({ page, onPage, labels, locked, children }) {
   const frame = useRef(null);
   const [width, setWidth] = useState(0);
   const x = useMotionValue(0);
@@ -1325,7 +1398,7 @@ function Pager({ page, onPage, labels, children }) {
   return (
     <div ref={frame} className="relative flex min-h-0 flex-1 overflow-hidden">
       <motion.div
-        drag="x"
+        drag={locked ? false : "x"}
         dragDirectionLock
         dragConstraints={{ left: -width, right: 0 }}
         dragElastic={0.12}
@@ -1335,14 +1408,14 @@ function Pager({ page, onPage, labels, children }) {
         className="flex min-h-0 flex-1"
       >
         {children.map((child, i) => (
-          <div key={i} inert={i !== page} style={{ width }} className="flex min-h-0 shrink-0 flex-col">
+          <div key={i} inert={i !== page} style={{ width }} className="relative flex min-h-0 shrink-0 flex-col">
             {child}
           </div>
         ))}
       </motion.div>
       {/* Only toward the second page: back is a swipe, as one would guess. */}
       <AnimatePresence initial={false}>
-        {page === 0 && (
+        {page === 0 && !locked && (
           <motion.button
             key="next"
             type="button"
@@ -1420,42 +1493,6 @@ function LinePart({ label, text, id, open, onOpen, onClose, className = "", chil
     >
       {children}
     </Popover>
-  );
-}
-
-// The amount a request asks, on Send's number pad; 0 asks any amount.
-function AmountPart({ value, price, onDone }) {
-  const [open, setOpen] = useState(false);
-  const amount = useAmount({ price, initial: value });
-  return (
-    <LinePart
-      label="Amount"
-      id={String(value || "any")}
-      text={value ? formatBtc(value) : "Any amount"}
-      className="shrink-0"
-      open={open}
-      onOpen={() => {
-        amount.set(value);
-        setOpen(true);
-      }}
-      onClose={() => {
-        setOpen(false);
-        if ((amount.sats || 0) !== (value || 0)) onDone(amount.sats).catch(() => {});
-      }}
-    >
-      <div className="flex flex-col gap-2">
-        <AmountLine
-          amount={amount}
-          price={price}
-          sub={
-            <span className="truncate">
-              {amount.sats ? (amount.inUsd ? formatBtc(amount.sats) : formatUsd(amount.sats, price) || "$0.00") : "Any amount"}
-            </span>
-          }
-        />
-        <Keypad onPress={amount.press} compact />
-      </div>
-    </LinePart>
   );
 }
 
@@ -1981,6 +2018,8 @@ function App() {
   const [sendTop, setSendTop] = useState(null);
   // Request's page, the QR or the history: its foot steps between them too.
   const [requestPage, setRequestPage] = useState(0);
+  // Request's top section: the amount it asks, which Request puts there.
+  const [requestTop, setRequestTop] = useState(null);
   const [failure, setFailure] = useState(null);
   const [inviteNotice, setInviteNotice] = useInvite();
   const [contacts, updateContact] = useContacts();
@@ -2313,12 +2352,12 @@ function App() {
               top={
                 <AnimatePresence initial={false}>
                   <motion.div
-                    key={tab === "send" ? `send-${sendStart.key}` : "balance"}
-                    ref={tab === "send" ? (el) => el && setSendTop(el) : undefined}
+                    key={tab === "send" ? `send-${sendStart.key}` : tab === "request" ? "request" : "balance"}
+                    ref={tab === "send" ? (el) => el && setSendTop(el) : tab === "request" ? (el) => el && setRequestTop(el) : undefined}
                     {...FADE}
                     className="absolute inset-0"
                   >
-                    {tab !== "send" && <Balance key={balanceRead} balance={balance} usd={formatUsd(balance, price)} />}
+                    {tab === "activity" && <Balance key={balanceRead} balance={balance} usd={formatUsd(balance, price)} />}
                   </motion.div>
                 </AnimatePresence>
               }
@@ -2367,6 +2406,7 @@ function App() {
                         link={requestLink}
                         requests={requests}
                         price={price}
+                        header={requestTop}
                         onCreate={createRequest}
                         onCourier={() => setRequest((shown) => shown && wallet.withCourier(shown))}
                       />
