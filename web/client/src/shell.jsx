@@ -26,11 +26,11 @@ export function formatBtc(amount) {
 export function WalletFrame({ tab, onSelect, top, foot, children }) {
   // The page never scrolls: the wallet is a block as tall as a small phone's
   // screen allows, centred, so a taller screen pads it above and below rather
-  // than stretching it. Each tab's top section, its pane, the tab bar near
-  // the bottom, where the thumb is, and under it the tab's own two actions,
-  // left and right (`foot`: Activity's backup and explorer, Request's import
-  // and history). The foot keeps its height on every tab, so the bar never
-  // moves; a pane scrolls inside if it must.
+  // than stretching it. Each tab's top section, its pane, the tab's own two
+  // actions left and right (`foot`: Activity's backup and explorer, Request's
+  // import and history), and at the bottom, where the thumb is, the tab bar,
+  // with nothing under it. The foot keeps its height on every tab, so the bar
+  // never moves; a pane scrolls inside if it must.
   return (
     <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
       <div className="flex h-full max-h-[524px] min-h-0 flex-col">
@@ -39,10 +39,7 @@ export function WalletFrame({ tab, onSelect, top, foot, children }) {
         </div>
         <div className="h-2 shrink-0" />
         {children}
-        <div className="pt-3">
-          <SegmentedControl label="Wallet" options={TABS} value={tab} onValueChange={onSelect} className="w-full" />
-        </div>
-        <div className="relative h-9 shrink-0">
+        <div className="relative mt-1 h-9 shrink-0">
           <AnimatePresence initial={false}>
             {foot && (
               <motion.div key={tab} {...FADE} className="absolute inset-0 flex items-center justify-between text-[12.5px]">
@@ -50,6 +47,9 @@ export function WalletFrame({ tab, onSelect, top, foot, children }) {
               </motion.div>
             )}
           </AnimatePresence>
+        </div>
+        <div className="pt-1">
+          <SegmentedControl label="Wallet" options={TABS} value={tab} onValueChange={onSelect} className="w-full" />
         </div>
       </div>
     </main>
