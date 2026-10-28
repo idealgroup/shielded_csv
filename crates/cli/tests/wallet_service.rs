@@ -807,7 +807,7 @@ async fn a_preconfirmed_payment_is_announced_to_the_payee() {
     assert_eq!(bob.balance(), Value(0));
 
     // Once the sigil lands the proof follows; the coin is credited and the
-    // announcement for its address is gone, even a replayed one.
+    // announcements of its sigil are gone, the replayed one included.
     nodes.flush_and_scan().await;
     assert!(matches!(
         alice.ratchet().await,

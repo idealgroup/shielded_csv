@@ -100,6 +100,9 @@ export type ValueFlashProps = {
   hold?: number;
   announceAfter?: number;
   className?: string;
+  // Shown in the arrow's slot instead of the arrow, e.g. a caret while the
+  // value is being typed.
+  trailing?: React.ReactNode;
 };
 
 export function ValueFlash({
@@ -109,6 +112,7 @@ export function ValueFlash({
   hold = 900,
   announceAfter = 700,
   className = "",
+  trailing,
 }: ValueFlashProps) {
   const { direction, flashing, changeId } = useValueFlash(value, { hold });
   const reduced = useReducedMotion();
@@ -181,7 +185,7 @@ export function ValueFlash({
         </AnimatePresence>
       </span>
       <span aria-hidden className="relative grid size-[1em] place-items-center">
-        <AnimatePresence initial={false}>
+        {trailing ?? <AnimatePresence initial={false}>
           {flashing && direction ? (
             <motion.svg
               key={`${changeId}-${direction}`}
@@ -208,7 +212,7 @@ export function ValueFlash({
               {GLYPH[direction]}
             </motion.svg>
           ) : null}
-        </AnimatePresence>
+        </AnimatePresence>}
       </span>
       <span className="sr-only" aria-live="polite">
         {label ? `${label}: ${settled}` : settled}

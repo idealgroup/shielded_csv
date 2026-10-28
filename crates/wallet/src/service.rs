@@ -615,9 +615,9 @@ pub struct WalletService {
 /// mailboxes, whose receipt the pinned publisher key verified. The receipt
 /// does not show the coin is in the sigil, and covers only the publisher and
 /// the sigil, so one receipt can be replayed under any coin: this is the
-/// payer's word, listed at most once per sigil, never credited, until a coin
-/// proof for its address arrives and [`WalletService::receive`] credits the
-/// coin, which drops every announcement for that address.
+/// payer's word, listed at most once per sigil, never credited, until its
+/// coin proof arrives and [`WalletService::receive`] credits the coin, which
+/// drops every announcement of that sigil.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Incoming {
     pub code: CoinCode,
@@ -772,9 +772,17 @@ impl WalletService {
     /// oldest first: what the last courier pulls found, kept for the
     /// session, never credited (see [`Incoming`]).
     pub fn incoming(&self) -> impl Iterator<Item = &Incoming> {
+        let mut listed = Vec::new();
         self.incoming
             .iter()
             .filter(|i| !self.wallet.has_received(&i.code.identifier))
+            // One per sigil: a receipt replayed under other codes is still
+            // the one payment.
+            .filter(move |i| {
+                let first = !listed.contains(&i.nullifier);
+                listed.push(i.nullifier);
+                first
+            })
     }
 
     /// Whether the publisher's receipt for the pending sigil is held: every
@@ -1496,7 +1504,7 @@ impl WalletService {
                             .is_some_and(|key| verify_receipt(&PublicKey(key), &sigil, &receipt));
                         if receipted
                             && code.recipient == address.0
-                            && !self.incoming.iter().any(|i| i.nullifier == nullifier)
+                            && !self.incoming.iter().any(|i| i.code == code)
                         {
                             self.incoming.push(Incoming {
                                 code,
@@ -1753,11 +1761,16 @@ impl WalletService {
         let tie = self.place_coin_time(&proof).await?;
         let amount = proof.coin.amount;
         self.wallet.receive_proof(&proof, &tie)?;
-        // A coin arriving at an address settles the announcements for it: a
-        // receipt does not bind the coin, so one may have been replayed under
-        // a made-up code that no proof will ever clear.
-        self.incoming
-            .retain(|i| i.code.recipient != proof.coin.recipient.0);
+        // The coin settles every announcement of its sigil: a receipt does not
+        // bind the coin, so it may have been replayed under made-up codes that
+        // no proof will ever clear.
+        let settled: Vec<Nullifier> = self
+            .incoming
+            .iter()
+            .filter(|i| i.code.identifier == proof.coin.identifier)
+            .map(|i| i.nullifier)
+            .collect();
+        self.incoming.retain(|i| !settled.contains(&i.nullifier));
         let now = self.now();
         self.wallet.stamp_last_transfer(now);
         if let Some(txid) = self.locate_sender_publication(&proof.time()).await {
