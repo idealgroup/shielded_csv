@@ -312,7 +312,8 @@ export function Popover({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.stopPropagation();
-      anchorRef.current?.focus({ preventScroll: true });
+      // Back to the trigger's own button when it brings one.
+      (anchorRef.current?.querySelector<HTMLElement>("button") ?? anchorRef.current)?.focus({ preventScroll: true });
       setOpen(false);
     };
 

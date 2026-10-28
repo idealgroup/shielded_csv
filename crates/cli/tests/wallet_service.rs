@@ -775,7 +775,8 @@ async fn a_preconfirmed_payment_is_announced_to_the_payee() {
         .unwrap();
 
     // The receipt does not bind the coin: it replayed under another coin code
-    // is still one payment for that sigil.
+    // is still one payment for that sigil, whichever the courier hands over
+    // first.
     let replayed = Announcement {
         code: CoinCode {
             identifier: [8; 32],
@@ -802,11 +803,11 @@ async fn a_preconfirmed_payment_is_announced_to_the_payee() {
     assert_eq!(receipts.rejected, 0);
     let incoming: Vec<_> = bob.incoming().cloned().collect();
     assert_eq!(incoming.len(), 1);
-    assert_eq!(incoming[0].code, alice.history()[0].coin_code());
+    assert_eq!(incoming[0].nullifier, sigil.nullifier());
     assert_eq!(bob.balance(), Value(0));
 
     // Once the sigil lands the proof follows; the coin is credited and the
-    // announcement is gone.
+    // announcement for its address is gone, even a replayed one.
     nodes.flush_and_scan().await;
     assert!(matches!(
         alice.ratchet().await,

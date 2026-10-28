@@ -292,8 +292,9 @@ async function openStored() {
 
 async function createFresh() {
   // Clearing the keyfile would lose its balance: a stored wallet is replaced
-  // only by a saved file (`restoreKeyfile`).
-  if (hasStoredWallet()) throw new Error("This browser holds a wallet already");
+  // only by a saved file (`restoreKeyfile`), or by a new one when this app
+  // cannot read it.
+  if (hasStoredWallet() && !storedUnreadable) throw new Error("This browser holds a wallet already");
   await ensureReady();
   await oneTab;
   return serialized(async () => {
@@ -370,6 +371,14 @@ async function createWallet() {
   return { mnemonic: created.mnemonic };
 }
 
+// A stored keyfile in a format this app cannot read (an older one): it holds
+// nothing this app can spend, so a new wallet may replace it.
+let storedUnreadable = false;
+
+function storedIsUnreadable() {
+  return storedUnreadable;
+}
+
 async function unlockStored() {
   await ensureReady();
   if (!GlassWallet.exists()) return { unlocked: false };
@@ -377,7 +386,8 @@ async function unlockStored() {
     await openStored();
   } catch (err) {
     if (/keyfile is not a valid wallet/.test(String(err?.message || err))) {
-      throw new Error("This wallet was saved by an older version of the app and can't be opened. Create a new wallet.");
+      storedUnreadable = true;
+      throw new Error("This wallet was saved by an older version of the app and can't be opened");
     }
     throw err;
   }
@@ -636,6 +646,7 @@ export {
   getHistory,
   getSparkAddress,
   hasStoredWallet,
+  storedIsUnreadable,
   importProof,
   initialize,
   mint,

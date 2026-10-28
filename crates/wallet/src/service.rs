@@ -615,8 +615,9 @@ pub struct WalletService {
 /// mailboxes, whose receipt the pinned publisher key verified. The receipt
 /// does not show the coin is in the sigil, and covers only the publisher and
 /// the sigil, so one receipt can be replayed under any coin: this is the
-/// payer's word, listed at most once per sigil, never credited, until the coin
-/// proof arrives and [`WalletService::receive`] credits the coin.
+/// payer's word, listed at most once per sigil, never credited, until a coin
+/// proof for its address arrives and [`WalletService::receive`] credits the
+/// coin, which drops every announcement for that address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Incoming {
     pub code: CoinCode,
@@ -1752,6 +1753,11 @@ impl WalletService {
         let tie = self.place_coin_time(&proof).await?;
         let amount = proof.coin.amount;
         self.wallet.receive_proof(&proof, &tie)?;
+        // A coin arriving at an address settles the announcements for it: a
+        // receipt does not bind the coin, so one may have been replayed under
+        // a made-up code that no proof will ever clear.
+        self.incoming
+            .retain(|i| i.code.recipient != proof.coin.recipient.0);
         let now = self.now();
         self.wallet.stamp_last_transfer(now);
         if let Some(txid) = self.locate_sender_publication(&proof.time()).await {

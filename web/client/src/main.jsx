@@ -350,8 +350,10 @@ const BACKSPACE_ICON = "m456-320 104-104 104 104 56-56-104-104 104-104-56-56-104
 // Pieces
 
 // Copy as a PressDepth, like every other button; it says when it copied.
-function CopyPress({ value, label = "Copy", disabled }) {
-  const { copy, status } = useCopyToClipboard();
+// `copier`: a useCopyToClipboard shared with another way to copy the same.
+function CopyPress({ value, label = "Copy", disabled, copier }) {
+  const own = useCopyToClipboard();
+  const { copy, status } = copier ?? own;
   return (
     <PressDepth onClick={() => copy(value)} disabled={disabled} aria-label={label} className="min-w-[96px]">
       <Swap id={status} className="gap-2">
@@ -659,6 +661,7 @@ function ContactPicker({ contacts, onPick }) {
 // section above the tab bar (typed, pasted, scanned, or from a friend who
 // scans an invite), then hold to send.
 function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
+  const reduced = useReducedMotion();
   const [mode, setMode] = useState("pad");
   const [address, setAddress] = useState("");
   // The parsed request, or `{ link: true }` for a payment link; null while
@@ -826,22 +829,19 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
       return true;
     }
     // A payment begun on the pad must be complete; an empty one is left out.
+    // The others were checked as the pad moved on from them.
     if ((address || sats) && !ready()) return false;
-    const all = withPad();
-    const unfinished = all.findIndex((p, i) => i !== at && (p.address || p.amount) && !(p.address && p.amount));
-    if (unfinished >= 0) {
-      show(unfinished, all);
-      setStatus("Finish this payment");
-      return false;
-    }
-    onSend({ batch: all.filter((p) => p.address && p.amount) });
+    onSend({ batch: withPad().filter((p) => p.address && p.amount) });
     setSent(true);
     return true;
   };
 
+  // Scanning and inviting come in from the right, the pad back from the
+  // left; with reduced motion they only fade.
+  const side = reduced ? 0 : mode === "pad" ? -1 : 1;
   const top =
     mode === "pad" ? (
-      <Slide key="pad" dir={-1} className="absolute inset-0 flex items-start gap-2">
+      <Slide key="pad" dir={side} className="absolute inset-0 flex items-start gap-2">
         <FloatingLabelInput
           label="Payment request"
           value={address}
@@ -877,12 +877,10 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
         </div>
       </Slide>
     ) : (
-      <Slide key={mode} dir={1} className="absolute inset-0 grid place-items-center pb-4 text-[15px] font-semibold">
+      <Slide key={mode} dir={side} className="absolute inset-0 grid place-items-center pb-4 text-[15px] font-semibold">
         {mode === "scan" ? "Scan a payment QR" : "Your friend scans this"}
       </Slide>
     );
-  // Scanning and inviting come in from the right, the pad back from the left.
-  const side = mode === "pad" ? -1 : 1;
 
   return (
     <>
@@ -895,7 +893,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
         )}
       <AnimatePresence initial={false} mode="popLayout" custom={side}>
         {mode === "scan" && (
-          <Slide key="scan" dir={1}>
+          <Slide key="scan" dir={side}>
             <Scanner
               onBack={() => setMode("pad")}
               onResult={(value) => {
@@ -913,7 +911,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
           </Slide>
         )}
         {mode === "invite" && (
-          <Slide key="invite" dir={1}>
+          <Slide key="invite" dir={side}>
             <InviteQr
               onBack={() => setMode("pad")}
               onReceiverReady={(invoice, room) => {
@@ -925,7 +923,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
           </Slide>
         )}
         {mode === "pad" && (
-          <Slide key="pad" dir={-1} className="flex min-h-0 flex-1 flex-col">
+          <Slide key="pad" dir={side} className="flex min-h-0 flex-1 flex-col">
             <AmountLine
               amount={amount}
               price={price}
@@ -960,7 +958,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
                 // pad's other currency.
                 many ? (
                   <>
-                    <span className="flex shrink-0 items-center gap-1 font-semibold" onClick={(event) => event.stopPropagation()}>
+                    <span className="flex shrink-0 items-center gap-1 font-semibold">
                       <Swap id={`${at}/${payments.length}`}>
                         <span className="tabular-nums">
                           {at + 1} of {payments.length}
@@ -1037,12 +1035,12 @@ function useAmount({ price, initial = 0, limit = () => false, fixed = false }) {
   return { amountStr, inUsd, sats, scope, shake, press, setCurrency, set };
 }
 
-// The amount over the number pad: the figure, tapping it switches between ₿
-// and $, the line `sub` under it, and the currency toggle with `side` before it.
+// The amount over the number pad: the figure, the line `sub` under it, and
+// the currency toggle with `side` before it.
 function AmountLine({ amount, price, side, sub }) {
   return (
     <div className="flex items-center justify-between gap-3 pb-2">
-      <div ref={amount.scope} onClick={() => amount.setCurrency(!amount.inUsd)} className="min-w-0 cursor-pointer tabular-nums">
+      <div ref={amount.scope} className="min-w-0 tabular-nums">
         <div className="truncate text-[34px] font-semibold leading-tight tracking-tight">
           <Swap id={amount.inUsd ? "usd" : "btc"}>
             <Typed text={amount.inUsd ? formatCurrencyCentsInput(amount.amountStr) : formatBtc(amount.sats)} />
@@ -1195,6 +1193,9 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
     if ((amount.sats || 0) !== (shown?.amount || 0)) ask(amount.sats, shown?.memo ?? "").catch(() => {});
   };
   const asked = editing ? amount.sats : (shown?.amount ?? 0);
+  // The pad comes in from the right and the QR back from the left; with
+  // reduced motion they only fade.
+  const turn = useReducedMotion() ? 0 : editing ? 1 : -1;
   // Being typed, the amount has a blinking caret after it; once taken, it
   // flashes the way it moved.
   const top = (
@@ -1256,9 +1257,9 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
         foot,
       )}
     <Pager page={page} onPage={setPage} locked={editing}>
-      <AnimatePresence initial={false} mode="popLayout" custom={editing ? 1 : -1}>
+      <AnimatePresence initial={false} mode="popLayout" custom={turn}>
         {editing ? (
-          <Slide key="pad" dir={1} className="flex flex-col gap-2">
+          <Slide key="pad" dir={turn} className="flex flex-col gap-2">
             {price ? (
               <div className="flex justify-end">
                 <SegmentedControl
@@ -1276,7 +1277,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
             <Keypad onPress={amount.press} onDone={toggle} />
           </Slide>
         ) : (
-        <Slide key="qr" dir={-1} className="flex flex-col items-center gap-2.5">
+        <Slide key="qr" dir={turn} className="flex flex-col items-center gap-2.5">
           {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
           <QrCanvas text={current ? `scsv:${current}`.toUpperCase() : link} onClick={() => copy(uri)} label="Copy payment request" />
           {/* One line: the courier never wraps, and the message gives way first. */}
@@ -1607,7 +1608,7 @@ function RequestList({ requests, onPick }) {
 // The sender's side of onboarding: the QR carries a secret made here, so it
 // shows at once, and the friend's request comes back through the courier.
 function InviteQr({ onBack, onReceiverReady }) {
-  const copyButton = useRef(null);
+  const copier = useCopyToClipboard();
   const [link, setLink] = useState("");
   const [status, setStatus] = useState("");
   const ready = useRef(onReceiverReady);
@@ -1634,13 +1635,11 @@ function InviteQr({ onBack, onReceiverReady }) {
 
   return (
     <div className="flex flex-col items-center gap-3">
-      <QrCanvas text={link} onClick={() => copyButton.current?.querySelector("button")?.click()} label="Copy invite link" />
+      <QrCanvas text={link} onClick={() => copier.copy(link)} label="Copy invite link" />
       {status && <p className="text-center text-[12.5px] text-black dark:text-white">{status}</p>}
       <div className="flex gap-2">
         <PressDepth onClick={onBack}>Back</PressDepth>
-        <span ref={copyButton} className="contents">
-          <CopyPress value={link} label="Copy link" disabled={!link} />
-        </span>
+        <CopyPress value={link} label="Copy link" disabled={!link} copier={copier} />
         {link && <ShareButton data={{ url: link }} onError={setStatus} />}
       </div>
     </div>
@@ -2000,8 +1999,9 @@ function App() {
       (e) => {
         if (cancelled) return;
         // A wallet stored here stays on screen with the reason and Retry:
-        // the login's Create would replace it.
-        if (wallet.hasStoredWallet()) {
+        // the login's Create would replace it. One this app cannot read
+        // goes to the login, where a new wallet or a saved file replaces it.
+        if (wallet.hasStoredWallet() && !wallet.storedIsUnreadable()) {
           setFailure({
             key: Date.now(),
             title: "Could not open this wallet",

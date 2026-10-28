@@ -415,19 +415,16 @@ function Yours({ mine, blocks, pending, focus }) {
     return at;
   }, [blocks]);
   const where = (n) => loaded[n] ?? found[n];
+  // Each is asked once, so its answer is kept whenever it comes.
   useEffect(() => {
-    let cancelled = false;
     (async () => {
       for (const n of list) {
         if (where(n) || queued.has(n) || flying.has(n) || asked.current.has(n)) continue;
         asked.current.add(n);
         const location = await get(`/publication/${n}`).catch(() => null);
-        if (!cancelled && location) setFound((all) => ({ ...all, [n]: location }));
+        if (location) setFound((all) => ({ ...all, [n]: location }));
       }
     })();
-    return () => {
-      cancelled = true;
-    };
   }, [list.join(), loaded, pending]);
   if (!list.length) {
     return (
