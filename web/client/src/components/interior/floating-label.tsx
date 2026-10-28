@@ -137,6 +137,9 @@ export type FloatingLabelInputProps = {
   autoCapitalize?: string;
   autoCorrect?: string;
   spellCheck?: boolean;
+  // false: no row kept under the field for a hint or count, for a field
+  // that never shows one.
+  hintRow?: boolean;
 };
 
 export function FloatingLabelInput({
@@ -165,6 +168,7 @@ export function FloatingLabelInput({
   autoCapitalize,
   autoCorrect,
   spellCheck,
+  hintRow = true,
 }: FloatingLabelInputProps) {
   const auto = useId();
   const fieldId = id ?? `${auto}-field`;
@@ -265,6 +269,7 @@ export function FloatingLabelInput({
         </motion.label>
       </div>
 
+      {hintRow && (
       <div className="mt-1.5 flex h-[16px] items-start gap-3">
         <p
           aria-hidden
@@ -297,6 +302,7 @@ export function FloatingLabelInput({
           </span>
         ) : null}
       </div>
+      )}
     </div>
   );
 }
