@@ -26,8 +26,9 @@ use glass_node::da::{NullifierDa, NullifierScanner};
 use glass_node::publisher::{Publisher, PublisherConfig, SubmitError};
 use glass_wallet::{CoinCode, Wallet, WalletError};
 
-/// A configured consensus window must exceed the anchor window `A`.
-const WINDOW: u32 = glass_core::parameters::A + 1;
+/// The smallest consensus window a network may configure: the maximum anchor
+/// age `A`.
+const WINDOW: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
 
 /// One payment on its own sigil: `send` then `finalise`.
 fn pay(
@@ -76,14 +77,16 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
     // The vRPC and the publisher run the SAME consensus window B=A+1 (as every
     // node must); the vRPC additionally retains B'=2B blocks of history.
     let mut vrpc = Vrpc::new(VrpcConfig {
-        window_blocks: WINDOW,
-        retention_blocks: 2 * WINDOW,
+        uniqueness_window: WINDOW,
+        max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+        retention: 2 * WINDOW,
     });
     let mut publisher = Publisher::new(
         da.clone(),
         PublisherConfig {
             max_bundle_size: 4,
-            window_blocks: WINDOW,
+            uniqueness_window: WINDOW,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
         },
         PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
     );
@@ -158,7 +161,7 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
                     .unwrap(),
                 chain: chain.clone(),
             },
-            vrpc.window_blocks(),
+            vrpc.uniqueness_window(),
         )
         .unwrap();
     assert_eq!(finalised, vec![coin.anchored(landed.root)]);
@@ -188,14 +191,16 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
     let da = MemoryDa::default();
     // Retention well past B, so the vRPC alone can tile the whole range.
     let mut vrpc = Vrpc::new(VrpcConfig {
-        window_blocks: B,
-        retention_blocks: 64,
+        uniqueness_window: B,
+        max_anchor_age: B,
+        retention: 64,
     });
     let mut publisher = Publisher::new(
         da.clone(),
         PublisherConfig {
             max_bundle_size: 1,
-            window_blocks: B,
+            uniqueness_window: B,
+            max_anchor_age: B,
         },
         PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
     );
@@ -244,7 +249,7 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
                     .unwrap(),
                 chain: chain.proof.clone(),
             },
-            vrpc.window_blocks(),
+            vrpc.uniqueness_window(),
         )
         .unwrap();
 
@@ -319,20 +324,27 @@ async fn publish_pending(
 /// Bob can still verify the old coin before crediting it.
 #[tokio::test]
 async fn archive_proves_history_after_the_vrpc_window_moves_on() {
+    // A deliberately tiny consensus window B=2, with A = B, so history
+    // expires from the SMT quickly; the vRPC retains B'=4 and the archive
+    // keeps everything.
+    const B: u32 = 2;
     let da = MemoryDa::default();
 
-    // A deliberately tiny consensus window B=2 so history expires from the SMT
-    // quickly; the vRPC retains B'=4 and the archive keeps everything.
     let mut vrpc = Vrpc::new(VrpcConfig {
-        window_blocks: 2,
-        retention_blocks: 4,
+        uniqueness_window: B,
+        max_anchor_age: B,
+        retention: 4,
     });
-    let mut archive = Archive::new(2);
+    let mut archive = Archive::with_config(glass_core::ledger::LedgerConfig {
+        consensus: glass_core::parameters::Consensus::new(B, B),
+        ..glass_core::ledger::LedgerConfig::unbounded_retention(B)
+    });
     let mut publisher = Publisher::new(
         da.clone(),
         PublisherConfig {
             max_bundle_size: 4,
-            window_blocks: 2,
+            uniqueness_window: B,
+            max_anchor_age: B,
         },
         PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
     );
@@ -379,6 +391,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     for _ in 0..2 {
         let mut w = Wallet::generate(&mut rng);
         w.mint(Value(2)).unwrap();
+        anchor(&mut w, &vrpc, tip(&vrpc));
         let (_c, t) = pay(&mut w, Wallet::generate(&mut rng).address(), Value(1));
         assert!(publisher.submit(t.sigil).is_ok());
         publisher.flush().await.unwrap();
@@ -404,6 +417,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     for _ in 0..2 {
         let mut w = Wallet::generate(&mut rng);
         w.mint(Value(2)).unwrap();
+        anchor(&mut w, &vrpc, tip(&vrpc));
         let (_c, t) = pay(&mut w, Wallet::generate(&mut rng).address(), Value(1));
         assert!(publisher.submit(t.sigil).is_ok());
         publisher.flush().await.unwrap();
@@ -441,7 +455,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
                     .unwrap(),
                 chain: chain.proof.clone(),
             },
-            2,
+            B,
         )
         .unwrap();
     let proof = alice.coin_proof(&code).unwrap();
@@ -468,7 +482,8 @@ async fn publish_scan_ingest_attributes_the_configured_publisher() {
         da.clone(),
         PublisherConfig {
             max_bundle_size: 4,
-            window_blocks: WINDOW,
+            uniqueness_window: WINDOW,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
         },
         publisher_key,
     );

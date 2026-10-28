@@ -21,6 +21,8 @@ needs. Edit this file directly; `CLAUDE.md` and `GEMINI.md` are symlinks to it.
   wasm32. Shared payment orchestration belongs in `glass-wallet::WalletService`.
 - Verify changed behavior and update its local documentation. Report checks
   actually run and any gaps; a passing demo does not establish protocol security.
+- Mark any GitHub comment, review, or PR/issue text written by an AI agent as
+  AI-written (e.g. a "🤖 Generated with …" line); never post it as the user's own words.
 - Keep tracked explanations self-contained. Describe current behavior and its
   rationale; private conversations and ignored scratch notes are not references.
 

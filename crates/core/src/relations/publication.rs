@@ -14,7 +14,7 @@
 //! nullifier (nullifiers can legitimately recur once they age out of the
 //! uniqueness window `B`; see [`crate::ledger::sigil_log::SigilLog::find`]);
 //! that it landed strictly after the exclusion evidence's own range; and that
-//! the exclusion evidence is fewer than `B` blocks stale relative to
+//! the exclusion evidence ends at most `B` blocks before
 //! publication, `B` being the consensus window the verifier holds as a
 //! public input.
 //!
@@ -33,7 +33,9 @@ use crate::{claim::sigil::Sigil, ledger::StateRoot, vrpc::InclusionResponse};
 /// strictly after it (the sigil cannot have landed at or before a block its
 /// own exclusion evidence already covered).
 fn publication_gap(covered_through: u64, publication_ordinal: u64) -> Option<u64> {
-    publication_ordinal.checked_sub(covered_through + 1)
+    publication_ordinal
+        .checked_sub(covered_through)?
+        .checked_sub(1)
 }
 
 /// Check that `publication` proves `sigil` itself landed under `ledger_state`,
@@ -45,7 +47,8 @@ fn publication_gap(covered_through: u64, publication_ordinal: u64) -> Option<u64
 ///   [`InclusionResponse::verify_against_root`]), commitment, and signature
 ///   must all match `sigil`'s own.
 /// - `publication.block.ordinal` must be later than `covered_through`, and by
-///   fewer than `window_blocks` blocks — see `publication_gap`. The window
+///   at most `uniqueness_window` blocks: fewer than `B` intervening blocks —
+///   see `publication_gap`. The window
 ///   `B` is a public input: the consensus rule of the ledger this
 ///   publication is on, held by the verifier.
 pub fn check_publication(
@@ -53,7 +56,7 @@ pub fn check_publication(
     covered_through: u64,
     publication: &InclusionResponse,
     ledger_state: &StateRoot,
-    window_blocks: u32,
+    uniqueness_window: u32,
 ) -> Result<(), RelationError> {
     ensure(
         publication.verify_against_root(ledger_state, &sigil.nullifier()),
@@ -71,7 +74,7 @@ pub fn check_publication(
     let gap = publication_gap(covered_through, publication.block.ordinal).ok_or(
         RelationError::Violated("publication block is not later than the exclusion proof's range"),
     )?;
-    if gap >= u64::from(window_blocks) {
+    if gap >= u64::from(uniqueness_window) {
         return Err(RelationError::StaleExclusion);
     }
     Ok(())
@@ -102,7 +105,46 @@ mod tests {
         // The exclusion evidence covered the genesis block, ordinal 0; the
         // sigil lands at ordinal 1, right after it.
         let root = publication.root;
-        check_publication(&sigil, 0, &publication, &root, crate::parameters::B).unwrap();
+        check_publication(
+            &sigil,
+            0,
+            &publication,
+            &root,
+            crate::parameters::UNIQUENESS_WINDOW,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn equal_windows_allow_publication_at_the_last_fresh_anchor_block() {
+        for b in [1, 2, 3] {
+            let mut vrpc = crate::vrpc::FullVrpc::new(crate::vrpc::VrpcConfig {
+                uniqueness_window: b,
+                max_anchor_age: b,
+                retention: b,
+            });
+            for ordinal in 1..b {
+                let filler = crate::testing::sigil(100 + u128::from(ordinal));
+                assert_eq!(
+                    vrpc.ingest_block(ordinal, [crate::testing::bundle(&[filler])])
+                        .accepted,
+                    1
+                );
+            }
+            let sigil = crate::testing::sigil(1);
+            let outcome = vrpc.ingest_block(b, [crate::testing::bundle(&[sigil])]);
+            assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
+            let publication = vrpc.inclusion(sigil.nullifier()).unwrap();
+            assert_eq!(publication.block.ordinal, u64::from(b));
+            // Exclusion through genesis still composes at n - t = A = B.
+            check_publication(&sigil, 0, &publication, &publication.root, b).unwrap();
+
+            // One block later, a previously unseen nullifier with the same
+            // genesis anchor is rejected by freshness, not uniqueness.
+            let late = crate::testing::sigil(2);
+            let outcome = vrpc.ingest_block(b + 1, [crate::testing::bundle(&[late])]);
+            assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
+        }
     }
 
     #[test]
@@ -125,7 +167,14 @@ mod tests {
             .expect("sigil was ingested");
 
         let root = publication.root;
-        check_publication(&sigil, 0, &publication, &root, crate::parameters::B).unwrap();
+        check_publication(
+            &sigil,
+            0,
+            &publication,
+            &root,
+            crate::parameters::UNIQUENESS_WINDOW,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -141,7 +190,14 @@ mod tests {
         // The sigil landed at ordinal 1, but the exclusion evidence already
         // covers ordinal 1 — i.e. up to (or past) the sigil's own publication.
         let root = publication.root;
-        check_publication(&sigil, 1, &publication, &root, crate::parameters::B).unwrap();
+        check_publication(
+            &sigil,
+            1,
+            &publication,
+            &root,
+            crate::parameters::UNIQUENESS_WINDOW,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -150,6 +206,28 @@ mod tests {
         assert_eq!(publication_gap(4, 5), Some(0));
         assert_eq!(publication_gap(4, 8), Some(3));
         assert_eq!(publication_gap(4, 4), None);
+        assert_eq!(publication_gap(u64::MAX, 1), None);
+        assert_eq!(publication_gap(u64::MAX, u64::MAX), None);
+        assert_eq!(publication_gap(u64::MAX - 1, u64::MAX), Some(0));
+    }
+
+    #[test]
+    fn rejects_an_overflowing_exclusion_endpoint_with_a_real_publication() {
+        let sigil = crate::testing::sigil(1);
+        let mut vrpc = crate::vrpc::FullVrpc::new(crate::vrpc::VrpcConfig {
+            max_anchor_age: 2,
+            uniqueness_window: 2,
+            retention: 2,
+        });
+        vrpc.ingest_block(1, [crate::testing::bundle(&[sigil])]);
+        let publication = vrpc.inclusion(sigil.nullifier()).unwrap();
+        assert!(matches!(
+            check_publication(&sigil, u64::MAX, &publication, &publication.root, 2),
+            Err(RelationError::Violated(
+                "publication block is not later than the exclusion proof's range"
+            ))
+        ));
+        check_publication(&sigil, 0, &publication, &publication.root, 2).unwrap();
     }
 
     #[test]
@@ -159,7 +237,7 @@ mod tests {
         // no additional soundness coverage: `publication_gap` is the only
         // thing standing between the bound and a real ordinal, and it is pure
         // arithmetic.
-        let b = u64::from(crate::parameters::B);
+        let b = u64::from(crate::parameters::UNIQUENESS_WINDOW);
         assert!(publication_gap(0, b).unwrap() < b);
         assert!(publication_gap(0, b + 1).unwrap() >= b);
     }

@@ -10,10 +10,10 @@
 //!
 //! # Consensus window `B` vs. retention `B'`
 //!
-//! There is ONE consensus window `B` ([`VrpcConfig::window_blocks`]) — every
+//! There is ONE consensus window `B` ([`VrpcConfig::uniqueness_window`]) — every
 //! node expires nullifiers from the SMT after `B` nullifier-bearing blocks,
 //! so all nodes agree on the SMT root. What distinguishes a vRPC is
-//! *retention* `B'` ([`VrpcConfig::retention_blocks`]): it keeps exactly the
+//! *retention* `B'` ([`VrpcConfig::retention`]): it keeps exactly the
 //! last `B'` nullifier-bearing blocks. A proof is servable while its
 //! ingredient blocks remain — sigil inclusion over the whole deque, and
 //! lifetime-uniqueness range tiles for every grid window still fully
@@ -43,6 +43,7 @@ use crate::ledger::{
     Archival, BlockCommitment, BlockOutcome, Cursor, HistoricalNonInclusion, Ledger, LedgerConfig,
     Pruned, RangeNonInclusion, SharedLedger, SigilStore, StateRoot, share,
 };
+use crate::parameters::Consensus;
 use crate::resource::id::PublicKey;
 
 /// Configuration for a [`Vrpc`] service.
@@ -50,10 +51,15 @@ use crate::resource::id::PublicKey;
 pub struct VrpcConfig {
     /// The *consensus* uniqueness window `B`, in nullifier-bearing DA blocks
     /// — the same value every node runs.
-    pub window_blocks: u32,
-    /// Retention `B'` (`>= B`): how many nullifier-bearing blocks back the
-    /// vRPC can serve *historical* non-inclusion proofs for.
-    pub retention_blocks: u32,
+    pub uniqueness_window: u32,
+    /// The *consensus* maximum anchor age `A` — the same value every node
+    /// runs.
+    pub max_anchor_age: u32,
+    /// Retention `B'` (`>= B`): how many nullifier-bearing block entries to
+    /// retain, independently of consensus. Rebuilding a historical snapshot
+    /// needs its entire `B`-block window; `B' = B` is valid but, after pruning,
+    /// the retained entries alone can rebuild only the current window.
+    pub retention: u32,
 }
 
 /// A verifiable-RPC service, generic over its ledger shape: pruned
@@ -77,6 +83,16 @@ impl<S: SigilStore> VrpcService<S> {
     /// An in-memory vRPC (loses its window on exit).
     pub fn new(config: VrpcConfig) -> Self {
         Self::with_ledger(config, share(Ledger::new(Self::ledger_config(config))))
+    }
+
+    /// [`Self::new`] without the `A <= B` check on `config`. For tests only;
+    /// see [`Ledger::new_for_testing`].
+    #[cfg(any(test, feature = "testing"))]
+    pub fn new_for_testing(config: VrpcConfig) -> Self {
+        Self::with_ledger(
+            config,
+            share(Ledger::new_for_testing(Self::ledger_config(config))),
+        )
     }
 
     /// A vRPC whose window + scan cursor persist to (and reload from) `dir`, so
@@ -103,12 +119,15 @@ impl<S: SigilStore> VrpcService<S> {
 
     /// The ledger config a standalone vRPC runs.
     pub fn ledger_config(config: VrpcConfig) -> LedgerConfig {
-        // `retention_blocks` is the deque bound, taken literally: the vRPC
+        // `retention` is the deque bound, taken literally: the vRPC
         // keeps exactly the last B' nullifier-bearing blocks. A proof is
         // servable while its ingredient blocks remain — inclusion reaches the
         // whole deque; a range tile needs its full grid partition, so range
         // reach is B' - B + 1 in the worst grid alignment.
-        LedgerConfig::with_retention(config.window_blocks, config.retention_blocks)
+        LedgerConfig {
+            consensus: Consensus::new(config.max_anchor_age, config.uniqueness_window),
+            ..LedgerConfig::with_retention(config.uniqueness_window, config.retention)
+        }
     }
 
     /// The resume cursor (last ingested DA block), or `None` if it has ingested
@@ -141,8 +160,13 @@ impl<S: SigilStore> VrpcService<S> {
     }
 
     /// The consensus uniqueness window `B`.
-    pub fn window_blocks(&self) -> u32 {
-        self.config.window_blocks
+    pub fn uniqueness_window(&self) -> u32 {
+        self.config.uniqueness_window
+    }
+
+    /// The consensus maximum anchor age `A`.
+    pub fn max_anchor_age(&self) -> u32 {
+        self.config.max_anchor_age
     }
 
     /// The height of the last ingested DA block, or `None`.
@@ -280,6 +304,10 @@ impl ArchiveApi for FullVrpc {
     fn tip_height(&self) -> Option<u32> {
         FullVrpc::tip_height(self)
     }
+
+    fn ledger_config(&self) -> LedgerConfig {
+        *self.ledger.lock().unwrap().config()
+    }
 }
 
 /// A non-inclusion proof for a nullifier, bundled with the root it verifies
@@ -389,7 +417,7 @@ impl RangeNonInclusionResponse {
 
     /// Verify the range proves `expected_nullifier` absent from the caller's
     /// own anchor root `anchor` up to [`Self::root`], for the caller's own
-    /// consensus window `window_blocks` (see the soundness precondition on
+    /// consensus window `uniqueness_window` (see the soundness precondition on
     /// [`RangeNonInclusion::verify`]). Hash-only: that the root is one the
     /// ledger had is the caller's to establish. The response must answer the
     /// nullifier asked about, and the tiles must cover the range from the
@@ -399,9 +427,9 @@ impl RangeNonInclusionResponse {
         &self,
         expected_nullifier: &Nullifier,
         anchor: &StateRoot,
-        window_blocks: u32,
+        uniqueness_window: u32,
     ) -> bool {
-        self.verify_against_root(&self.root, expected_nullifier, anchor, window_blocks)
+        self.verify_against_root(&self.root, expected_nullifier, anchor, uniqueness_window)
     }
 
     /// [`Self::verify`] against a `root` the caller holds rather than the
@@ -411,13 +439,13 @@ impl RangeNonInclusionResponse {
         root: &StateRoot,
         expected_nullifier: &Nullifier,
         anchor: &StateRoot,
-        window_blocks: u32,
+        uniqueness_window: u32,
     ) -> bool {
         if &self.nullifier != expected_nullifier {
             return false;
         }
         self.range
-            .verify(&root.digest(), &self.nullifier, anchor, window_blocks)
+            .verify(&root.digest(), &self.nullifier, anchor, uniqueness_window)
     }
 }
 
@@ -507,10 +535,11 @@ mod tests {
     use super::*;
     use crate::testing::{bundle, sigil};
 
-    fn vrpc(window_blocks: u32, retention_blocks: u32) -> Vrpc {
-        Vrpc::new(VrpcConfig {
-            window_blocks,
-            retention_blocks,
+    fn vrpc(uniqueness_window: u32, retention: u32) -> Vrpc {
+        Vrpc::new_for_testing(VrpcConfig {
+            uniqueness_window,
+            max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
+            retention,
         })
     }
 
@@ -582,7 +611,7 @@ mod tests {
         // A vRPC (B = 2, retention B' = 4) and an archive ingest the same
         // blocks, so a client can use either.
         let mut vrpc = vrpc(2, 4);
-        let mut archive = Archive::new(2);
+        let mut archive = Archive::new_for_testing(2);
         for i in 1..=10u128 {
             vrpc.ingest_block(i as u32, [bundle(&[sigil(i)])]);
             archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
@@ -636,9 +665,10 @@ mod tests {
     fn full_vrpc_serves_window_and_history_from_one_ledger() {
         use crate::archive::ArchiveApi;
 
-        let mut vrpc: FullVrpc = FullVrpc::new(VrpcConfig {
-            window_blocks: 2,
-            retention_blocks: 4,
+        let mut vrpc: FullVrpc = FullVrpc::new_for_testing(VrpcConfig {
+            uniqueness_window: 2,
+            max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
+            retention: 4,
         });
         let nullifier = sigil(1).nullifier();
 

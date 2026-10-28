@@ -13,5 +13,5 @@ pub mod rpc;
 pub mod validator;
 pub mod vrpc;
 
-#[cfg(feature = "testing")]
+#[cfg(any(test, feature = "testing"))]
 pub mod testing;

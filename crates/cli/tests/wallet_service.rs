@@ -11,7 +11,9 @@ use tokio::sync::Mutex;
 use glass_core::archive::Archive;
 use glass_core::claim::sigil::{Nullifier, PublisherKey};
 use glass_core::ledger::StateRoot;
-use glass_core::parameters::WindowTooSmall;
+use glass_core::parameters::{
+    CONSENSUS_VERSION, Consensus, ConsensusMismatch, InvalidWindowBounds,
+};
 use glass_core::resource::value::Value;
 use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{Vrpc, VrpcConfig};
@@ -22,7 +24,9 @@ use glass_node::da::{NullifierDa, NullifierScanner};
 use glass_node::publications::{PublicationIndex, PublishedBlock};
 use glass_node::publisher::{Publisher, PublisherConfig};
 use glass_node::testing::spawn_router;
+use glass_node::validator::{Attestations, ValidatorLedger};
 use glass_wallet::courier::Announcement;
+use glass_wallet::publisher::PublisherStatus;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
     Binding, Delivered, Destination, Error, Event, Handoff, LedgerStateAdvance, Origin,
@@ -32,9 +36,12 @@ use glass_wallet::storage::{MemoryStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{CoinCode, Direction, Network, Status, WalletError, WalletService};
 
-/// The consensus window every node runs: a configured window must exceed the
-/// anchor window `A`.
-const B: u32 = glass_core::parameters::A + 1;
+/// The consensus window every node runs: the smallest window a
+/// network may configure, the maximum anchor age `A`.
+const B: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
+
+/// The consensus every node and wallet runs.
+const CONSENSUS: Consensus = Consensus::new(glass_core::parameters::MAX_ANCHOR_AGE, B);
 
 struct Nodes {
     da: MemoryDa,
@@ -62,21 +69,45 @@ impl Nodes {
             da.clone(),
             PublisherConfig {
                 max_bundle_size: 4,
-                window_blocks: B,
+                uniqueness_window: B,
+                max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
             },
             PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
         )));
         let vrpc = Arc::new(Mutex::new(Vrpc::new(VrpcConfig {
-            window_blocks: B,
-            retention_blocks: B,
+            uniqueness_window: B,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            retention: B,
         })));
         let archive = Arc::new(Mutex::new(Archive::new(B)));
         let index = PublicationIndex::default();
+        // The validator attests from the archive's ledger: the only key
+        // holder, and the one node with every root. The archive signs the
+        // roots of its own proofs in-process; the keyless vRPC relays the
+        // validator's signatures.
+        let validators_ledger = ValidatorLedger::Archive(archive.clone());
+        let validator_url = spawn_router(glass_node::validator::router(
+            validator.clone(),
+            validators_ledger.clone(),
+        ))
+        .await;
         let network = Network {
             publisher: spawn_router(glass_node::publisher::server::router(publisher.clone())).await,
-            vrpc: Some(spawn_router(glass_node::vrpc::router(vrpc.clone(), index.clone())).await),
+            vrpc: Some(
+                spawn_router(glass_node::vrpc::router(
+                    vrpc.clone(),
+                    index.clone(),
+                    Attestations::remote(&validator_url, CONSENSUS, ""),
+                ))
+                .await,
+            ),
             archive: Some(
-                spawn_router(glass_node::archive::router(archive.clone(), index.clone())).await,
+                spawn_router(glass_node::archive::router(
+                    archive.clone(),
+                    index.clone(),
+                    Attestations::local(validator, validators_ledger),
+                ))
+                .await,
             ),
             courier: None,
             chain: Chain::Local,
@@ -86,16 +117,8 @@ impl Nodes {
                     .public()
                     .0,
             ),
-            // The validator attests from the archive's ledger: the only key
-            // holder, and the one node with every root.
-            validator_url: Some(
-                spawn_router(glass_node::validator::router(
-                    validator,
-                    glass_node::validator::ValidatorLedger::Archive(archive.clone()),
-                ))
-                .await,
-            ),
-            window_blocks: B,
+            validator_url: Some(validator_url),
+            consensus: CONSENSUS,
             explorer: Some("https://explorer.test/".into()),
         };
         Self {
@@ -636,7 +659,7 @@ async fn a_stale_pending_sigil_is_proven_dead_and_signed_again() {
     let stale = *alice.wallet().pending_sigil().unwrap();
 
     // The ledger moves `A` blocks past the sigil's anchor.
-    for i in 0..=glass_core::parameters::A {
+    for i in 0..=glass_core::parameters::MAX_ANCHOR_AGE {
         let root = nodes
             .vrpc
             .lock()
@@ -892,15 +915,14 @@ async fn deliver_and_receive_move_proofs_through_the_courier() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A sigil may land up to `A - 1` blocks after its anchor, and the ratchet
-/// refuses a gap of `B` or more, so a window not above `A` would leave a
-/// late-landing sigil on the ledger that its wallet can never ratchet.
+/// With a maximum anchor age above the uniqueness window, a bundle scanned
+/// again after a DA reorganisation could be accepted twice, and a sigil could
+/// land too late to ratchet with the exclusion evidence its wallet stored.
 #[tokio::test]
-async fn a_network_window_not_above_the_anchor_window_is_refused() {
+async fn a_max_anchor_age_above_the_uniqueness_window_is_refused() {
     let nodes = Nodes::start().await;
-    let window_blocks = glass_core::parameters::A;
     let network = Network {
-        window_blocks,
+        consensus: Consensus::new(B + 1, B),
         ..nodes.network.clone()
     };
     assert!(matches!(
@@ -910,14 +932,15 @@ async fn a_network_window_not_above_the_anchor_window_is_refused() {
             Box::new(MemoryStorage::new())
         )
         .await,
-        Err(Error::Window(WindowTooSmall(w))) if w == window_blocks
+        Err(Error::WindowBounds(InvalidWindowBounds { max_anchor_age, uniqueness_window }))
+            if (max_anchor_age, uniqueness_window) == (B + 1, B)
     ));
     let (wallet, _) = nodes.wallet().await;
     let storage = MemoryStorage::new();
     storage.save(&wallet.wallet().to_keyfile()).await.unwrap();
     assert!(matches!(
         WalletService::open(network, ReqwestTransport::shared(), Box::new(storage)).await,
-        Err(Error::Window(_))
+        Err(Error::WindowBounds(_))
     ));
 }
 
@@ -931,8 +954,9 @@ async fn a_vrpc_on_a_history_the_validator_never_had_is_refused() {
     let (wallet, _) = nodes.wallet().await;
 
     let mut stranger = Vrpc::new(VrpcConfig {
-        window_blocks: B,
-        retention_blocks: B,
+        uniqueness_window: B,
+        max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+        retention: B,
     });
     let mut seed = [0u8; 32];
     (seed[0], seed[31]) = (7, 1);
@@ -949,6 +973,7 @@ async fn a_vrpc_on_a_history_the_validator_never_had_is_refused() {
     let url = spawn_router(glass_node::vrpc::router(
         Arc::new(Mutex::new(stranger)),
         PublicationIndex::default(),
+        Attestations::None,
     ))
     .await;
 
@@ -969,6 +994,51 @@ async fn a_vrpc_on_a_history_the_validator_never_had_is_refused() {
         Err(Error::Unattested)
     ));
     assert_eq!(wallet.wallet().ledger_state(), StateRoot::genesis());
+}
+
+/// The vRPC and archive relay the validator's signature with each proof, so
+/// a wallet that can reach only them pays, is paid, and confirms without a
+/// round trip to the validator: here none is possible, as nothing listens
+/// at its URL.
+#[tokio::test]
+async fn relayed_signatures_spare_the_wallet_the_validator_round_trip() {
+    let mut nodes = Nodes::start().await;
+    nodes.network.validator_url = Some("http://127.0.0.1:1".into());
+    let (mut alice, binding) = nodes.wallet().await;
+    assert_eq!(
+        binding,
+        Binding::Root {
+            root: StateRoot::genesis()
+        }
+    );
+    let (mut bob, _) = nodes.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, bob.new_address().await.unwrap());
+
+    let sent = alice.create_outgoing_coin(&to, Value(3)).await.unwrap();
+    let finalised = alice.publish().await.unwrap();
+    assert_eq!(finalised.checks.unwrap().via, Source::Vrpc);
+    nodes.flush_and_scan().await;
+    let RatchetOutcome::Landed(ratcheted) = alice.ratchet().await.unwrap() else {
+        panic!("the sigil landed");
+    };
+    assert_eq!(ratcheted.nullifier, sent.nullifier);
+    assert_eq!(alice.history()[0].status, Status::Confirmed);
+    let proven = alice.coin_proof(sent.code).await.unwrap();
+
+    // Bob's ledger state is still genesis: crediting checks the coin's
+    // anchor against the vRPC's root, attested as it was relayed.
+    let handoff: Handoff = proven.proof.to_string().parse().unwrap();
+    let receipts = bob.receive(Origin::Handoff(handoff)).await.unwrap();
+    assert_eq!(receipts.received[0].amount, Value(3));
+    assert!(matches!(
+        receipts.received[0].ledger_state,
+        LedgerStateAdvance::Advanced { .. }
+    ));
+    assert_eq!(
+        bob.update_ledger_state().await.unwrap(),
+        LedgerStateAdvance::Unchanged
+    );
 }
 
 /// The validator may be a block behind the vRPC that serves a publication.
@@ -1105,24 +1175,37 @@ async fn a_failed_delivery_is_marked_and_left_to_the_user() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A publisher that answers every `POST /tx` with `status` and `body`,
-/// counting the submissions.
+/// A publisher on `consensus` that answers every `POST /tx` with `status`
+/// and `body`, counting the submissions.
 async fn stub_publisher(
+    consensus: Consensus,
     status: axum::http::StatusCode,
     body: &'static str,
 ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = hits.clone();
-    let router = axum::Router::new().route(
-        "/tx",
-        axum::routing::post(move || {
-            let counted = counted.clone();
-            async move {
-                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                (status, body)
-            }
-        }),
-    );
+    let router = axum::Router::new()
+        .route(
+            "/status",
+            axum::routing::get(move || async move {
+                axum::Json(PublisherStatus {
+                    consensus_version: consensus.version,
+                    pending: 0,
+                    uniqueness_window: consensus.uniqueness_window,
+                    max_anchor_age: consensus.max_anchor_age,
+                })
+            }),
+        )
+        .route(
+            "/tx",
+            axum::routing::post(move || {
+                let counted = counted.clone();
+                async move {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (status, body)
+                }
+            }),
+        );
     (spawn_router(router).await, hits)
 }
 
@@ -1133,6 +1216,7 @@ async fn a_conflicting_sigil_at_the_publisher_is_an_error() {
     let nodes = Nodes::start().await;
     let (alice, _) = nodes.wallet().await;
     let (url, _) = stub_publisher(
+        CONSENSUS,
         axum::http::StatusCode::CONFLICT,
         "conflict: a different sigil under this nullifier is queued or in flight",
     )
@@ -1160,6 +1244,86 @@ async fn a_conflicting_sigil_at_the_publisher_is_an_error() {
     assert!(alice.wallet().pending_receipt().is_none());
 }
 
+/// A publisher on another consensus is refused before anything is
+/// submitted to it; the sigil stays signed and pending.
+#[tokio::test]
+async fn a_publisher_on_another_consensus_is_refused() {
+    let nodes = Nodes::start().await;
+    let (alice, _) = nodes.wallet().await;
+    let theirs = Consensus {
+        version: CONSENSUS_VERSION + 1,
+        ..CONSENSUS
+    };
+    let (url, hits) = stub_publisher(theirs, axum::http::StatusCode::OK, "").await;
+    let storage = MemoryStorage::new();
+    storage.save(&alice.wallet().to_keyfile()).await.unwrap();
+    let mut alice = WalletService::open(
+        Network {
+            publisher: url,
+            ..nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, alice.address());
+    alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
+    assert!(matches!(
+        alice.publish().await,
+        Err(Error::OtherConsensus(ConsensusMismatch { ours, theirs: served }))
+            if ours == CONSENSUS && served == theirs
+    ));
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(alice.ratchet_pending());
+}
+
+/// A wallet configured for another consensus than the nodes' is refused
+/// before it creates an account or signs anything: the vRPC serves its
+/// proofs under the nodes' consensus, and the validator signs under it.
+#[tokio::test]
+async fn a_validator_on_another_consensus_is_refused() {
+    let nodes = Nodes::start().await;
+    let (alice, _) = nodes.wallet().await;
+    let ours = Consensus::new(B - 1, B);
+    assert!(matches!(
+        WalletService::create(
+            Network {
+                consensus: ours,
+                ..nodes.network.clone()
+            },
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+        )
+        .await,
+        Err(Error::OtherConsensus(mismatch))
+            if mismatch == ConsensusMismatch { ours, theirs: CONSENSUS }
+    ));
+    let storage = MemoryStorage::new();
+    storage.save(&alice.wallet().to_keyfile()).await.unwrap();
+    let mut alice = WalletService::open(
+        Network {
+            consensus: ours,
+            ..nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, alice.address());
+    alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
+    assert!(matches!(
+        alice.publish().await,
+        Err(Error::OtherConsensus(mismatch))
+            if mismatch == ConsensusMismatch { ours, theirs: CONSENSUS }
+    ));
+    assert!(!alice.ratchet_pending());
+    assert_eq!(nodes.publisher.lock().await.pending(), 0);
+}
+
 /// `pay` resends a sigil the publisher answers `429 backlogged` until its
 /// timeout, then reports the backlog with the sigil still pending.
 #[tokio::test]
@@ -1167,6 +1331,7 @@ async fn pay_resends_a_backlogged_sigil_until_its_timeout() {
     let nodes = Nodes::start().await;
     let (alice, _) = nodes.wallet().await;
     let (url, hits) = stub_publisher(
+        CONSENSUS,
         axum::http::StatusCode::TOO_MANY_REQUESTS,
         "backlogged: the queue is too long for this anchor to stay admissible; resend later",
     )

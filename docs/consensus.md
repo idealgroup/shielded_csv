@@ -34,7 +34,7 @@ Three structures hang off that one root:
    `hash_bytes`/`hash_pair` tag separation rules out leaf/inner-node ambiguity.
    Answers "was this ever accepted?" → **finality**.
 2. **Non-inclusion SMT** — sorted, merklized set of the nullifiers in the last
-   `window_blocks` (**B**), its post-block root in that block's history leaf.
+   `uniqueness_window` (**B**), its post-block root in that block's history leaf.
    Answers "is this unspent right now?" → **uniqueness** within the window.
 3. **History MMR** itself — authenticates both of the above at a specific block
    **ordinal**, so old proofs check against the current root.
@@ -84,33 +84,66 @@ they outweigh the retained blocks; then the retained blocks are written to
 the next `blocks.<n+1>.log`, synced, the sidecar switched to it, and only
 then the old file removed. Open removes whichever of the two a crash left
 behind. An unbounded-retention archive never drops a block, so it never
-rewrites the log. This layout is sidecar format 9; a directory written in an
+rewrites the log. This layout is sidecar format 12; a directory written in an
 earlier format is refused like any other and re-synced, not migrated.
 
 ### System parameters and the two windows
 
-`A` and `B` are protocol constants in `crates/core/src/parameters.rs`, identical for every
-service and every wallet. A node refuses to start with a configured `B` not above `A`:
-a bundle scanned a second time after a DA reorganisation must change nothing, and
-that holds only while `A ≤ B` (its sigils are then either still in the window or
-anchored too far back). A wallet also cannot ratchet a sigil that lands `B` or more
-blocks after its anchor, while consensus admits one up to `A − 1` blocks after it;
-`B ≥ A` is sufficient and the strict `B > A` leaves a block of margin. Shipped
-networks run `window = 200`.
+**A** and **B** are consensus parameters: every service and wallet of a network
+runs the same pair, and changing either changes which sigils the ledger accepts.
+Each network configures its own (`max_anchor_age` and `uniqueness_window` in
+configs, `--max-anchor-age` and `--uniqueness-window` on the node and wallet);
+`MAX_ANCHOR_AGE` and `UNIQUENESS_WINDOW` in `crates/core/src/parameters.rs` are
+only the defaults. Shipped networks run `uniqueness_window = 200` and
+`max_anchor_age = 100`. The ledger sidecar records both, and `Ledger::open`
+refuses a data directory written under other values (exit 65, as above); see
+[Consensus version](#consensus-version).
 
-- **A** — anchor freshness. `Ledger::ingest_block` rejects a sigil whose
-  `anchor` is not one of the last A roots of its own history.
-- **B = `window_blocks`** — the uniqueness window. A nullifier is admitted
-  into nullifier-bearing block `n` only if it is in none of blocks
-  `(n − B, n]`, so one published in block `j` is spendable again in block
-  `j + B`: ingest checks a candidate block against the SMT minus the block
-  that would leave the window with it (`Ledger::nullifier_is_spent`, which
-  the publisher applies ahead of time), and expires that block before
-  applying the new one. A config `window` overrides `B` only to stand up a
-  separate network (tests, devnets), and never at or below `A`: nodes and
-  wallets refuse one at startup.
-- **B' = `retention_blocks` ≥ B** — how far back a server will *serve* historical
-  proofs. Retention does **not** change the root; it only bounds reach.
+- **A** (`max_anchor_age`) — anchor freshness. `Ledger::ingest_block` rejects a
+  sigil whose `anchor` is not one of the last A roots of its own history, and
+  the publisher refuses one whose anchor would age out before its bundle lands.
+- **B** (`uniqueness_window`) — the uniqueness window. A nullifier is admitted
+  into nullifier-bearing block `n` only if it is in none of blocks `(n − B, n]`, so one published in block `j` is spendable
+  again in block `j + B`: ingest checks a candidate block against the SMT minus
+  the block that would leave the window with it (`Ledger::nullifier_is_spent`,
+  which the publisher applies ahead of time), and expires that block before
+  applying the new one.
+- **B' = `retention` ≥ B** — how many recent nullifier-bearing blocks a node
+  keeps in full; the history MMR is always kept whole. What a server can *serve*
+  follows from this. Retention does **not** change the root, but it cannot fall
+  below `B`: expiry reads each block leaving the window back from the retained
+  blocks. `B' = B` is valid and is what a node without a vRPC or archive
+  runs; each block beyond `B` lets a vRPC rebuild a window one block further
+  back, and only the tip window is servable at `B' = B`. The node refuses a
+  `[vrpc] retention` below `B` at startup. This minimum is local to a node's
+  storage, not a rule peers must agree on.
+
+Nodes, `WalletService` and the CLI refuse at startup a pair outside
+`1 ≤ A ≤ B` (`Consensus::check_bounds`; `A = B` is allowed), and so do the
+ledger's own constructors, together with `retention ≥ B`
+(`LedgerConfig::check_bounds`): `Ledger::new` panics, and `Ledger::open`
+returns `InvalidInput` before reading the data directory. Only test fixtures
+skip the check, through `Ledger::new_for_testing` and its siblings (compiled
+for tests and the `testing` feature), to keep the default `A` with a small `B`
+or to isolate window expiry from anchor freshness. Lifetime
+uniqueness never depends on `A`, but two other rules need `A ≤ B`, both tight at
+`A = B` (tested at that boundary by
+`a_rescanned_bundle_never_lands_twice_at_a_equal_to_b` and
+`ratchets_a_sigil_landing_a_equal_to_b_blocks_after_its_range`):
+
+- **Reorg idempotence.** A bundle from block `n`, anchored at `a`, scanned again
+  at `n'` after a DA reorganisation (see below) is refused as spent while
+  `n' − n < B` and as stale once `n' − a > A`. With `n − a ≥ 1` the two cover
+  every `n'` exactly when `A ≤ B`.
+- **Ratchetability.** The wallet anchors its sigil at the root `t` its exclusion
+  evidence ends at. Ingest admits the sigil into block `n` while `n − t ≤ A`;
+  the ratchet relation composes evidence and publication only while
+  `n − t ≤ B`. With `A > B` a sigil could land too late to ratchet with the
+  evidence its wallet stored, though fresher evidence may still work.
+
+Both upper bounds are inclusive. The publication check rejects `gap ≥ B`, but
+the gap counts only the blocks in between (`gap = n − t − 1`), so `n − t = B`
+passes.
 
 The relations bound the gap between an exclusion range's end and the block a
 sigil lands in by `B`: within `B` blocks the window still covers the gap, so
@@ -119,13 +152,51 @@ that is not stuck in the relation — a prover can fetch a range reaching furthe
 ending at any root within `B` of the landing block and chained to the anchor the
 claim names (`/non-inclusion-range/{nullifier}/{anchor}/{end}`). The wallet,
 though, ratchets with the range it stored when it signed, which ends at the
-sigil's anchor, and consensus admits a landing up to `A − 1` blocks after that
-anchor. So a configured `B` must exceed `A` (`parameters::check_window`, applied
-to node and wallet config): with a smaller `B`, a late-landing sigil would be
-on the ledger yet could never be ratcheted. `B ≥ A` would suffice; the extra
-block is margin. There is no rangeless case:
-an account bound to the genesis root ranges from the genesis leaf, like any
-other account from its anchor's newest leaf.
+sigil's anchor, and consensus admits a landing up to `A` blocks after that
+anchor — the ratchetability bound above. There is no
+rangeless case: an account bound to the genesis root ranges from the genesis
+leaf, like any other account from its anchor's newest leaf.
+
+### Consensus version
+
+A network is identified by its `Consensus` (`crates/core/src/parameters.rs`):
+`CONSENSUS_VERSION`, which any change to a hash preimage, wire or persistence
+format, ingest rule or relation bumps, together with its `A` and `B`. Two parties
+agree on which sigils the ledger accepts, and so on every root, only if all
+three match. On chain, networks are already kept apart by the DA txid marker
+(`marker`): a node scans only transactions whose txid starts with it, so the
+ledger and its roots do not commit to the consensus. The marker is node-only
+DA identity: nodes scanning different markers see different transactions and
+diverge, so a node treats it like the consensus; wallets never see it.
+
+The consensus travels with every root a wallet relies on and every status:
+
+- The ledger sidecar records the consensus and the marker, and `Ledger::open`
+  refuses a data directory written under another version, `A`, `B` or marker.
+  `glass node` then exits 65 and the deploy moves the data directory aside and
+  re-syncs, so a version bump re-syncs every node.
+- The validator answers `GET /root/{root}` with a `RootAttestation`: the signed
+  root with its ledger's consensus and marker. `ValidatorClient::attest`
+  refuses one made under another consensus than the wallet's
+  (`Error::OtherConsensus`), so no root is accepted across a mismatch.
+- Every proof the vRPC and archive serve carries their ledger's consensus
+  (`AttestedResponse::consensus`), and the wallet's `VrpcClient` and
+  `ArchiveClient` refuse one served under another (`Error::OtherConsensus`)
+  before looking at it: the wallet checks every proof it receives, not only
+  what the publisher and validator say. A node that relays the signatures of
+  a validator at `[validator] url` compares the consensus and marker of each
+  `RootAttestation` with its own and relays nothing across a mismatch: the
+  proof goes out unsigned, nothing is cached, and the first refusal is logged.
+  A relayed signature thus never reaches a wallet from a validator on another
+  network, and a wallet on another consensus is refused by the proof itself.
+- The publisher, vRPC and archive report `consensus_version`, `max_anchor_age`,
+  `uniqueness_window` and `marker` in `/status`. `WalletService::publish`
+  compares the publisher's consensus with the wallet's once per process, after
+  signing and before its first submission, and refuses a mismatch
+  (`Error::OtherConsensus`).
+
+A wallet's version is always the build's `CONSENSUS_VERSION`; its `A` and `B`
+come from its configuration.
 
 ### DA reorganisations: the ledger never rolls back
 
@@ -249,7 +320,7 @@ loads authenticated against the history MMR), and last an O(B) deque rebuild.
 The disk store is **archive-only** (`LedgerConfig::persist_snapshots`, set by
 `unbounded_retention`, operator-tunable via `[archive] persist_snapshots` for
 disk-constrained archives) — it grows without bound, so a vRPC persists nothing
-and stays B′-bounded. The original implementation notes reported rebuilds of
+and stays B'-bounded. The original implementation notes reported rebuilds of
 roughly 0.2 ms/nullifier with SMT work dominating, but did not record the machine
 or revision. Measure with `crates/core/examples/snapshot_bench.rs` before making
 a performance claim; disk reloads avoid rebuilding the tree.

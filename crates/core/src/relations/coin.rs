@@ -225,9 +225,10 @@ mod tests {
     #[test]
     fn a_consistency_proof_is_served_by_root() {
         let key = validator_key(5);
-        let mut vrpc = crate::vrpc::FullVrpc::new(crate::vrpc::VrpcConfig {
-            window_blocks: 4,
-            retention_blocks: 8,
+        let mut vrpc = crate::vrpc::FullVrpc::new_for_testing(crate::vrpc::VrpcConfig {
+            uniqueness_window: 4,
+            max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
+            retention: 8,
         });
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
         vrpc.ingest_block(2, [bundle(&[sigil(2)])]);
@@ -269,9 +270,10 @@ mod tests {
     #[test]
     fn the_anchor_is_attested_by_a_signed_root_that_contains_it() {
         let key = validator_key(5);
-        let mut vrpc = crate::vrpc::FullVrpc::new(crate::vrpc::VrpcConfig {
-            window_blocks: 4,
-            retention_blocks: 8,
+        let mut vrpc = crate::vrpc::FullVrpc::new_for_testing(crate::vrpc::VrpcConfig {
+            uniqueness_window: 4,
+            max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
+            retention: 8,
         });
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
         let at_anchor = vrpc.non_inclusion(Nullifier::RESERVED);

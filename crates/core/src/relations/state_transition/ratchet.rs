@@ -24,7 +24,7 @@ impl RatchetProof {
 /// `check_advance`.
 ///
 /// `exclusion` and `publication` are the evidence about ξ_i, checked against
-/// the consensus window `window_blocks` (`B`, a public input);
+/// the consensus window `uniqueness_window` (`B`, a public input);
 /// `check_advance` is what checks them, and in which order.
 #[allow(clippy::too_many_arguments)]
 pub fn ratchet(
@@ -35,7 +35,7 @@ pub fn ratchet(
     exclusion: ExclusionEvidence,
     publication: InclusionResponse,
     ledger_consistency: impl Into<crate::ledger::mmr::MmrConsistencyProof>,
-    window_blocks: u32,
+    uniqueness_window: u32,
 ) -> Result<super::Account, RelationError> {
     ensure(
         finalised.verify(),
@@ -50,7 +50,7 @@ pub fn ratchet(
         &publication,
         blind,
         &ledger_consistency.into(),
-        window_blocks,
+        uniqueness_window,
         super::RelationProof::Ratchet(RatchetProof),
     )?;
     Ok(super::Account {
@@ -182,7 +182,7 @@ mod tests {
             exclusion,
             publication,
             consistency,
-            crate::parameters::B,
+            crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
 
@@ -250,7 +250,7 @@ mod tests {
             },
             publication,
             consistency,
-            crate::parameters::B,
+            crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
 
@@ -279,7 +279,7 @@ mod tests {
             exclusion,
             publication,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
-            crate::parameters::B,
+            crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
     }
@@ -294,12 +294,13 @@ mod tests {
     #[test]
     #[should_panic(expected = "exclusion proof does not verify under its own root")]
     fn a_second_genesis_state_of_one_identity_cannot_finalise() {
-        let window = 2;
-        let mut vrpc = crate::vrpc::FullVrpc::new(crate::vrpc::VrpcConfig {
-            window_blocks: window,
-            retention_blocks: 3,
+        let uniqueness_window = 2;
+        let mut vrpc = crate::vrpc::FullVrpc::new_for_testing(crate::vrpc::VrpcConfig {
+            uniqueness_window,
+            max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
+            retention: 3,
         });
-        let mut archive = crate::archive::Archive::new(window);
+        let mut archive = crate::archive::Archive::new_for_testing(uniqueness_window);
         let root_now = |v: &crate::vrpc::FullVrpc| v.non_inclusion(Nullifier::RESERVED).root;
 
         let seed = IDSeed([5u8; 32]);
@@ -350,7 +351,7 @@ mod tests {
             &signed_against,
             &twin_sigil.nullifier(),
             &root,
-            window,
+            uniqueness_window,
         ));
         let range = vrpc
             .range_non_inclusion_as_of(twin_sigil.nullifier(), &after_filler, &signed_against)
@@ -359,7 +360,7 @@ mod tests {
             &signed_against,
             &twin_sigil.nullifier(),
             &after_filler,
-            window,
+            uniqueness_window,
         ));
         let chain = vrpc
             .root_consistency_between(&signed_against, &published_at)
@@ -382,7 +383,7 @@ mod tests {
             ExclusionEvidence { range, chain },
             publication,
             consistency,
-            window,
+            uniqueness_window,
         )
         .unwrap();
     }
@@ -431,10 +432,89 @@ mod tests {
             evidence(&vrpc, exclusion, &publication_root),
             publication,
             ledger_consistency,
-            crate::parameters::B,
+            crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
         assert!(account.verify());
+        assert_eq!(account.state, claimed);
+    }
+
+    /// The latest landing consensus admits, at `A = B`, is still
+    /// ratchetable. The wallet anchors its sigil at the root `t` its stored
+    /// exclusion range ends at; ingest takes the sigil while `n − t <= A`,
+    /// and the publication rule composes the range with the landing while
+    /// `n − t <= B`. Landing at `n − t = A = B` ratchets; one block later
+    /// ingest has already refused the sigil as stale.
+    #[test]
+    fn ratchets_a_sigil_landing_a_equal_to_b_blocks_after_its_range() {
+        let b = 3;
+        let seed = IDSeed([5u8; 32]);
+        let (id, finalised) = crate::testing::genesis_account_at(seed, StateRoot::genesis());
+        let blind = 7u128;
+        // A vRPC at `A = B = b` with one filler block (ordinal 1), the range
+        // from the genesis anchor to it, and the sigil signed against the
+        // range's root, then `fillers` more blocks before the sigil's.
+        let land_after = |fillers: u32| {
+            let mut vrpc = crate::vrpc::FullVrpc::new(crate::vrpc::VrpcConfig {
+                uniqueness_window: b,
+                max_anchor_age: b,
+                retention: 4 * b,
+            });
+            vrpc.ingest_block(
+                1,
+                [crate::testing::bundle(&[crate::testing::sigil(1_000_000)])],
+            );
+            let exclusion = vrpc
+                .range_non_inclusion(
+                    Nullifier::from(finalised.state.pubkey),
+                    &StateRoot::genesis(),
+                )
+                .expect("a real range within retention");
+            let sigil = id
+                .genesis_privkey()
+                .sign_account_state(&finalised.state.commit(blind), exclusion.root.digest());
+            for k in 0..fillers {
+                let now = vrpc.non_inclusion(Nullifier::RESERVED).root;
+                let filler = crate::testing::sigil_anchored(1_000_001 + u128::from(k), now);
+                vrpc.ingest_block(2 + k, [crate::testing::bundle(&[filler])]);
+            }
+            let accepted = vrpc
+                .ingest_block(2 + fillers, [crate::testing::bundle(&[sigil])])
+                .accepted;
+            (vrpc, exclusion, sigil, accepted)
+        };
+
+        // `n − t = A + 1`: never lands, so there is nothing to ratchet.
+        assert_eq!(land_after(b).3, 0);
+
+        // `n − t = A = B`: lands, with a publication gap of `B − 1`.
+        let (vrpc, exclusion, sigil, accepted) = land_after(b - 1);
+        assert_eq!(accepted, 1);
+        let publication = vrpc
+            .inclusion(sigil.nullifier())
+            .expect("sigil was ingested");
+        let covered_through = exclusion.range.tip_ordinal().unwrap();
+        assert_eq!(publication.block.ordinal - covered_through, u64::from(b));
+        let publication_root = publication.root;
+        let claimed = crate::testing::advanced_account_state(
+            &finalised.state,
+            id.ephemeral_privkey(2).derive_pubkey(),
+            publication_root,
+        );
+        let ledger_consistency = vrpc
+            .root_consistency_between(&StateRoot::genesis(), &publication_root)
+            .expect("a proof from the genesis root");
+        let account = ratchet(
+            finalised.clone(),
+            claimed.clone(),
+            blind,
+            sigil,
+            evidence(&vrpc, exclusion, &publication_root),
+            publication,
+            ledger_consistency,
+            b,
+        )
+        .unwrap();
         assert_eq!(account.state, claimed);
     }
 
@@ -479,7 +559,7 @@ mod tests {
             evidence(&vrpc, exclusion, &publication_root),
             publication,
             ledger_consistency,
-            crate::parameters::B,
+            crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
 
@@ -542,7 +622,7 @@ mod tests {
             evidence(&vrpc, exclusion, &publication_root),
             publication,
             ledger_consistency,
-            crate::parameters::B,
+            crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
     }
@@ -587,7 +667,7 @@ mod tests {
             evidence(&vrpc, exclusion, &publication_root),
             publication,
             ledger_consistency,
-            crate::parameters::B,
+            crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
     }
@@ -632,7 +712,7 @@ mod tests {
             evidence(&vrpc, exclusion, &publication_root),
             publication,
             ledger_consistency,
-            crate::parameters::B,
+            crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
     }

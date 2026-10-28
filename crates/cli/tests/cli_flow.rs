@@ -23,9 +23,9 @@ use glass_node::publisher::{Publisher, PublisherConfig, server as publisher_serv
 use glass_wallet::Wallet;
 use tokio::sync::Mutex;
 
-/// The consensus window the nodes run: a configured window must exceed the
-/// anchor window `A`.
-const WINDOW: u32 = glass_core::parameters::A + 1;
+/// The consensus window the nodes run: the smallest window a
+/// network may configure, the maximum anchor age `A`.
+const WINDOW: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
 
 /// A publisher, a vRPC and a validator over one in-memory DA, each served on
 /// an ephemeral port. The handles let the test flush and scan between CLI calls.
@@ -46,8 +46,9 @@ impl Nodes {
         let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
         let validator_hex = hex::encode(validator.public().serialize());
         let vrpc = Arc::new(Mutex::new(FullVrpc::new(VrpcConfig {
-            window_blocks: WINDOW,
-            retention_blocks: 2 * WINDOW,
+            uniqueness_window: WINDOW,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            retention: 2 * WINDOW,
         })));
         let ledger = ValidatorLedger::Full(vrpc.lock().await.ledger().clone());
         let validator_url = serve(validator_server::router(validator, ledger)).await;
@@ -55,11 +56,17 @@ impl Nodes {
             da.clone(),
             PublisherConfig {
                 max_bundle_size: 4,
-                window_blocks: WINDOW,
+                uniqueness_window: WINDOW,
+                max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
             },
             PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
         )));
-        let vrpc_url = serve(vrpc_server::router(vrpc.clone(), Default::default())).await;
+        let vrpc_url = serve(vrpc_server::router(
+            vrpc.clone(),
+            Default::default(),
+            Default::default(),
+        ))
+        .await;
         let publisher_url = serve(publisher_server::router(publisher.clone())).await;
         Self {
             da,
@@ -129,7 +136,7 @@ impl Nodes {
                     .public()
                     .to_bytes(),
             ),
-            "--window".into(),
+            "--uniqueness-window".into(),
             WINDOW.to_string(),
         ]
     }

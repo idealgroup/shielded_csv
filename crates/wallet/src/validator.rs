@@ -1,23 +1,27 @@
 //! HTTP client for a validator's REST API (served by `glass_node::validator`).
 //!
 //! The one place a wallet handles a signed root. Proofs come hash-only from
-//! any vRPC or archive; the root one verifies under is brought here, and
-//! what comes back is an [`AttestedRoot`]: that root, signed by the
-//! validator this client pins.
+//! any vRPC or archive; the root one verifies under is brought here, with
+//! the signature the serving node relayed if it did, and what comes back is
+//! an [`AttestedRoot`]: that root, signed by the validator this client pins,
+//! which runs the wallet's consensus.
 
 use crate::rpc::HttpClient;
 use crate::transport::SharedTransport;
 use glass_core::ledger::StateRoot;
-use glass_core::validator::{AttestedRoot, SignedRoot};
+use glass_core::parameters::{Consensus, ConsensusMismatch};
+use glass_core::validator::{AttestedRoot, RootAttestation, SignedRoot};
 use secp256k1::XOnlyPublicKey;
 
 pub use crate::rpc::ClientError;
 
-/// A thin HTTP client for a validator endpoint, pinned to its key.
+/// A thin HTTP client for a validator endpoint, pinned to its key and the
+/// wallet's consensus.
 #[derive(Debug, Clone)]
 pub struct ValidatorClient {
     http: HttpClient,
     pubkey: XOnlyPublicKey,
+    consensus: Consensus,
 }
 
 /// Why a root came back unattested.
@@ -37,6 +41,9 @@ pub enum AttestError {
     WrongValidator {
         served: String,
     },
+    /// The validator runs another consensus than the wallet: its signature
+    /// is over another network's roots.
+    OtherConsensus(ConsensusMismatch),
 }
 
 impl std::fmt::Display for AttestError {
@@ -63,6 +70,11 @@ impl std::fmt::Display for AttestError {
                 f,
                 "the validator endpoint signs with key {served}, not the pinned validator key"
             ),
+            AttestError::OtherConsensus(e) => write!(
+                f,
+                "this wallet runs {e}; point the wallet at its own network's services, fix its \
+                 max_anchor_age and uniqueness_window, or upgrade the side on the older version"
+            ),
         }
     }
 }
@@ -71,11 +83,12 @@ impl std::error::Error for AttestError {}
 
 impl ValidatorClient {
     /// A client targeting `base_url`, e.g. `http://127.0.0.1:8120`, that
-    /// accepts only `pubkey`'s signatures.
-    pub fn new(base_url: impl Into<String>, pubkey: XOnlyPublicKey) -> Self {
+    /// accepts only `pubkey`'s signatures, made under `consensus`.
+    pub fn new(base_url: impl Into<String>, pubkey: XOnlyPublicKey, consensus: Consensus) -> Self {
         Self {
             http: HttpClient::new(base_url),
             pubkey,
+            consensus,
         }
     }
 
@@ -83,28 +96,53 @@ impl ValidatorClient {
     pub fn with_transport(
         base_url: impl Into<String>,
         pubkey: XOnlyPublicKey,
+        consensus: Consensus,
         transport: SharedTransport,
     ) -> Self {
         Self {
             http: HttpClient::with_transport(base_url, transport),
             pubkey,
+            consensus,
         }
     }
 
-    /// Have the validator attest exactly `root` (`GET /root/{hex}`).
+    /// Have the validator attest exactly `root` (`GET /root/{hex}`), under
+    /// the wallet's consensus.
     pub async fn attest(&self, root: &StateRoot) -> Result<AttestedRoot, AttestError> {
-        let signed: Option<SignedRoot> = self
+        let attestation: Option<RootAttestation> = self
             .http
             .get_optional(&format!("root/{}", hex::encode(root.digest())))
             .await
             .map_err(AttestError::Client)?;
-        let Some(signed) = signed else {
+        let Some(attestation) = attestation else {
             return Err(self.why_unknown().await);
         };
-        signed
+        self.consensus
+            .same_as(&attestation.consensus)
+            .map_err(AttestError::OtherConsensus)?;
+        attestation
+            .signed
             .attested(&self.pubkey)
             .filter(|attested| attested.root() == *root)
             .ok_or(AttestError::Untrusted)
+    }
+
+    /// `root` attested: by `relayed` when it is the pinned validator's
+    /// signature over exactly `root` — what a proof service serves beside
+    /// its proof (an [`AttestedResponse`](glass_core::validator::AttestedResponse)), sparing
+    /// the round trip — else by asking the validator ([`Self::attest`]).
+    pub async fn attest_relayed(
+        &self,
+        root: &StateRoot,
+        relayed: Option<&SignedRoot>,
+    ) -> Result<AttestedRoot, AttestError> {
+        if let Some(attested) = relayed
+            .and_then(|signed| signed.attested(&self.pubkey))
+            .filter(|attested| attested.root() == *root)
+        {
+            return Ok(attested);
+        }
+        self.attest(root).await
     }
 
     /// What a `404` for a root means, read off the endpoint's `/status`: a
@@ -139,7 +177,7 @@ mod tests {
     #[tokio::test]
     async fn attests_a_root_from_the_validators_history_under_the_pinned_key() {
         let key = validator_key(3);
-        let ledger = share(Ledger::<Pruned>::new(LedgerConfig::new(4)));
+        let ledger = share(Ledger::<Pruned>::new_for_testing(LedgerConfig::new(4)));
         ledger
             .lock()
             .unwrap()
@@ -153,7 +191,8 @@ mod tests {
         let base = spawn_router(router(key.clone(), ValidatorLedger::Pruned(ledger))).await;
 
         // The tip and an earlier root are both attested, each as itself.
-        let client = ValidatorClient::new(&base, key.public());
+        let consensus = LedgerConfig::new(4).consensus;
+        let client = ValidatorClient::new(&base, key.public(), consensus);
         assert_eq!(client.attest(&earlier).await.unwrap().root(), earlier);
         assert_eq!(client.attest(&tip).await.unwrap().root(), tip);
 
@@ -164,7 +203,7 @@ mod tests {
         ));
 
         // A genuine signature is worthless pinned to another key.
-        let stranger = ValidatorClient::new(&base, validator_key(4).public());
+        let stranger = ValidatorClient::new(&base, validator_key(4).public(), consensus);
         assert!(matches!(
             stranger.attest(&tip).await,
             Err(AttestError::Untrusted)
@@ -176,6 +215,98 @@ mod tests {
             Err(AttestError::WrongValidator { served })
                 if served == hex::encode(key.public().serialize())
         ));
+
+        // The pinned validator's signature is refused under another
+        // consensus.
+        let elsewhere = Consensus {
+            version: consensus.version + 1,
+            ..consensus
+        };
+        assert!(matches!(
+            ValidatorClient::new(&base, key.public(), elsewhere)
+                .attest(&tip)
+                .await,
+            Err(AttestError::OtherConsensus(ConsensusMismatch { ours, theirs }))
+                if ours == elsewhere && theirs == consensus
+        ));
+    }
+
+    /// A signature the serving node relayed spares the round trip: the
+    /// pinned key's over the proof's root is taken as is, and no validator
+    /// is contacted. Anything else is ignored and the validator asked.
+    #[tokio::test]
+    async fn a_relayed_signature_by_the_pinned_key_spares_the_validator() {
+        let key = validator_key(3);
+        let ledger = share(Ledger::<Pruned>::new_for_testing(LedgerConfig::new(4)));
+        ledger
+            .lock()
+            .unwrap()
+            .ingest_block(1, [bundle(&[sigil(1)])]);
+        let root = ledger.lock().unwrap().root();
+        let relayed = key.attest(&ledger.lock().unwrap(), &root).unwrap();
+        let strangers = validator_key(4)
+            .attest(&ledger.lock().unwrap(), &root)
+            .unwrap();
+        let consensus = LedgerConfig::new(4).consensus;
+
+        // Nothing listens here: the relayed signature is all the client has.
+        let unreachable = ValidatorClient::new("http://127.0.0.1:1", key.public(), consensus);
+        assert_eq!(
+            unreachable
+                .attest_relayed(&root, Some(&relayed))
+                .await
+                .unwrap()
+                .root(),
+            root
+        );
+        // Another key's signature, or the right key's over another root, is
+        // not it: the validator is asked, and here cannot be reached.
+        assert!(matches!(
+            unreachable.attest_relayed(&root, Some(&strangers)).await,
+            Err(AttestError::Client(_))
+        ));
+        assert!(matches!(
+            unreachable
+                .attest_relayed(&StateRoot::genesis(), Some(&relayed))
+                .await,
+            Err(AttestError::Client(_))
+        ));
+
+        // With a validator to ask, those fall back to it.
+        let base = spawn_router(router(key.clone(), ValidatorLedger::Pruned(ledger))).await;
+        let client = ValidatorClient::new(&base, key.public(), consensus);
+        assert_eq!(
+            client
+                .attest_relayed(&root, Some(&strangers))
+                .await
+                .unwrap()
+                .root(),
+            root
+        );
+        assert_eq!(
+            client
+                .attest_relayed(&StateRoot::genesis(), Some(&relayed))
+                .await
+                .unwrap()
+                .root(),
+            StateRoot::genesis()
+        );
+        assert_eq!(
+            client.attest_relayed(&root, None).await.unwrap().root(),
+            root
+        );
+
+        // Falling back keeps the validator's consensus check.
+        let elsewhere = Consensus {
+            version: consensus.version + 1,
+            ..consensus
+        };
+        assert!(matches!(
+            ValidatorClient::new(&base, key.public(), elsewhere)
+                .attest_relayed(&root, None)
+                .await,
+            Err(AttestError::OtherConsensus(_))
+        ));
     }
 
     /// A vRPC has no `/root/{root}` route, so pointing the validator
@@ -184,16 +315,22 @@ mod tests {
     async fn an_endpoint_that_is_not_a_validator_is_told_apart() {
         use glass_core::vrpc::{Vrpc, VrpcConfig};
 
-        let vrpc = Vrpc::new(VrpcConfig {
-            window_blocks: 4,
-            retention_blocks: 8,
+        let vrpc = Vrpc::new_for_testing(VrpcConfig {
+            uniqueness_window: 4,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            retention: 8,
         });
         let base = spawn_router(glass_node::vrpc::router(
             std::sync::Arc::new(tokio::sync::Mutex::new(vrpc)),
             Default::default(),
+            Default::default(),
         ))
         .await;
-        let client = ValidatorClient::new(&base, validator_key(3).public());
+        let client = ValidatorClient::new(
+            &base,
+            validator_key(3).public(),
+            glass_core::parameters::Consensus::DEFAULT,
+        );
         assert!(matches!(
             client.attest(&StateRoot::genesis()).await,
             Err(AttestError::NotAValidator)

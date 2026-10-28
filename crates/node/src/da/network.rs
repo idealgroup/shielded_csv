@@ -48,6 +48,10 @@ use super::annex::DaError;
 /// The hosted Mutinynet esplora endpoint.
 pub const MUTINYNET_ESPLORA_URL: &str = "https://mutinynet.com/api";
 
+/// Seconds an esplora request may take before it fails; without one a stalled
+/// endpoint holds the publish lock for as long as it likes.
+const ESPLORA_TIMEOUT_SECS: u64 = 30;
+
 /// Default name of the watch-only wallet maintained on RPC backends.
 pub const DEFAULT_WATCH_WALLET: &str = "glass-coins-watch";
 
@@ -131,7 +135,9 @@ impl BitcoinNetwork {
         if scheme.as_deref() != Some("https") {
             return Err(DaError::InsecureEsploraUrl);
         }
-        let client = EsploraBuilder::new(url).build_async()?;
+        let client = EsploraBuilder::new(url)
+            .timeout(ESPLORA_TIMEOUT_SECS)
+            .build_async()?;
         Ok(Self::MutinynetEsplora(EsploraBackend { client }))
     }
 

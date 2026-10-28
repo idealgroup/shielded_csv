@@ -10,9 +10,11 @@
 
 use serde::{Deserialize, de::DeserializeOwned};
 
-use crate::transport::{ReqwestTransport, SharedTransport, TransportError, UNBOUNDED};
+use crate::transport::{ReqwestTransport, SharedTransport, TransportError};
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::StateRoot;
+use glass_core::parameters::{Consensus, ConsensusMismatch};
+use glass_core::validator::AttestedResponse;
 
 /// Errors talking to a proof RPC (vRPC or archive).
 #[derive(Debug)]
@@ -23,6 +25,9 @@ pub enum ClientError {
     Status(u16),
     /// The response body was not a decodable RPC response.
     Malformed,
+    /// The RPC serves proofs under another consensus than the wallet's:
+    /// they are over another network's history.
+    OtherConsensus(ConsensusMismatch),
 }
 
 impl std::fmt::Display for ClientError {
@@ -31,6 +36,7 @@ impl std::fmt::Display for ClientError {
             ClientError::Http(e) => write!(f, "RPC request failed: {e}"),
             ClientError::Status(code) => write!(f, "RPC returned status {code}"),
             ClientError::Malformed => write!(f, "RPC returned a malformed response"),
+            ClientError::OtherConsensus(e) => write!(f, "this wallet runs {e}"),
         }
     }
 }
@@ -61,6 +67,10 @@ pub struct BlockPublications {
     /// The transactions carrying the block's bundles, display hex.
     pub txids: Vec<String>,
 }
+
+/// The most a proof service may answer with. Range proofs grow with the gap
+/// they cover, but no gap a wallet asks for comes near this.
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// A thin HTTP client for a proof RPC endpoint: the transport, the base URL,
 /// and the shared decode logic.
@@ -103,7 +113,10 @@ impl HttpClient {
     }
 
     async fn get_bytes(&self, path: &str) -> Result<Vec<u8>, ClientError> {
-        let res = self.transport.get(&self.url(path), UNBOUNDED).await?;
+        let res = self
+            .transport
+            .get(&self.url(path), MAX_RESPONSE_BYTES)
+            .await?;
         if !res.is_success() {
             return Err(ClientError::Status(res.status));
         }
@@ -130,6 +143,30 @@ impl HttpClient {
             Err(ClientError::Status(404)) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// `GET path` and decode a required proof response, refused if the RPC
+    /// serves it under another consensus than `consensus`.
+    pub async fn get_attested<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        consensus: &Consensus,
+    ) -> Result<AttestedResponse<T>, ClientError> {
+        same_consensus(consensus, self.get_one(path).await?)
+    }
+
+    /// `GET path` and decode an optional proof response, as
+    /// [`Self::get_optional`], refused if the RPC serves it under another
+    /// consensus than `consensus`.
+    pub async fn get_attested_optional<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        consensus: &Consensus,
+    ) -> Result<Option<AttestedResponse<T>>, ClientError> {
+        self.get_optional(path)
+            .await?
+            .map(|response| same_consensus(consensus, response))
+            .transpose()
     }
 
     /// `GET path` and decode an optional JSON response; `404` → `Ok(None)`.
@@ -167,4 +204,15 @@ impl HttpClient {
         self.get_json_optional(&format!("publications/{}", hex::encode(root.digest())))
             .await
     }
+}
+
+/// `response`, refused if its node serves it under another consensus than
+/// `ours`.
+fn same_consensus<T>(
+    ours: &Consensus,
+    response: AttestedResponse<T>,
+) -> Result<AttestedResponse<T>, ClientError> {
+    ours.same_as(&response.consensus)
+        .map_err(ClientError::OtherConsensus)?;
+    Ok(response)
 }

@@ -14,6 +14,7 @@ use secp256k1::{Keypair, Message, SECP256K1, SecretKey, XOnlyPublicKey, schnorr}
 use serde::{Deserialize, Serialize};
 
 use crate::ledger::{Ledger, SigilStore, StateRoot};
+use crate::parameters::Consensus;
 
 /// The BIP340 message a validator signs to attest `root`.
 fn signing_message(root: &StateRoot) -> Message {
@@ -101,6 +102,36 @@ impl SignedRoot {
     }
 }
 
+/// A validator's answer to a request for a root's signature: the
+/// [`SignedRoot`], with the consensus and DA marker its ledger runs. A
+/// signature is worth something only to a party on the validator's
+/// consensus, so a client compares `consensus` with its own before using it;
+/// a node relaying it compares `marker` too, which wallets ignore.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootAttestation {
+    pub signed: SignedRoot,
+    pub consensus: Consensus,
+    pub marker: String,
+}
+
+/// A proof service's response, with the consensus the serving node's ledger
+/// runs and the validator's signature over the root it verifies under when
+/// the service has it: a vRPC or archive serves hash-only proofs, but may
+/// relay the signature so a client is spared the round trip to the
+/// validator. A proof from a node on another consensus is over another
+/// network's history, so a client compares `consensus` with its own before
+/// anything else. The relay is a convenience, not evidence: a client checks
+/// the signature against the key it pins exactly as one it fetched itself,
+/// and fetches itself when none comes. This lives here, not with the proof
+/// types, so removing signatures removes the attested response and leaves
+/// the proofs unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestedResponse<T> {
+    pub response: T,
+    pub consensus: Consensus,
+    pub attestation: Option<SignedRoot>,
+}
+
 /// A [`StateRoot`] with a verified signature by the key its maker checked it
 /// against: what a client holds before relying on a proof that verifies
 /// under that root. Only [`SignedRoot::attested`] makes one, so code that
@@ -130,7 +161,7 @@ mod tests {
     #[test]
     fn attests_only_roots_the_ledger_has_had() {
         let key = validator_key(5);
-        let mut ledger = Ledger::<Pruned>::new(LedgerConfig::new(4));
+        let mut ledger = Ledger::<Pruned>::new_for_testing(LedgerConfig::new(4));
         ledger.ingest_block(1, [bundle(&[sigil(1)])]);
         let earlier = ledger.root();
         ledger.ingest_block(2, [bundle(&[sigil(2)])]);

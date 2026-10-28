@@ -151,7 +151,7 @@ mod tests {
 
     fn validator() -> Validator {
         Validator::new(
-            Ledger::new(LedgerConfig::new(8)),
+            Ledger::new_for_testing(LedgerConfig::new(8)),
             ValidatorKey::new(SecretKey::from_slice(&[7u8; 32]).unwrap()),
             crate::testing::test_publisher(),
         )

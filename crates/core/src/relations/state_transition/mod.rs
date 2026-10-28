@@ -203,7 +203,7 @@ impl Account {
 /// not move — a coin's leaf is fixed when it is sent — and the coins take the
 /// account's anchor as their time from the proof that hands them over.
 ///
-/// `window_blocks` is the consensus uniqueness window `B`, the one public
+/// `uniqueness_window` is the consensus uniqueness window `B`, the one public
 /// input the evidence checks need: the ledger's rule, held by the verifier,
 /// never read off a witness.
 ///
@@ -218,7 +218,7 @@ fn check_advance(
     publication: &InclusionResponse,
     blind: u128,
     ledger_consistency: &MmrConsistencyProof,
-    window_blocks: u32,
+    uniqueness_window: u32,
     relation: RelationProof,
 ) -> Result<AccountValidityProof, RelationError> {
     // Established first, so the evidence below is about this state's own key
@@ -237,14 +237,14 @@ fn check_advance(
         finalised.anchor,
         claimed.anchor,
         exclusion,
-        window_blocks,
+        uniqueness_window,
     )?;
     crate::relations::publication::check_publication(
         sigil,
         covered_through,
         publication,
         &claimed.anchor,
-        window_blocks,
+        uniqueness_window,
     )?;
 
     let mut expected = finalised.clone();
