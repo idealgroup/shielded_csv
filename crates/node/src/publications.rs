@@ -249,6 +249,12 @@ impl PublicationIndex {
     }
 
     /// The JSON routes over this index, to merge into a service's router.
+    /// How many blocks [`recent`](Self::recent) lists in all: the blocks
+    /// that carry a bundle landing there now.
+    pub fn landed_blocks(&self) -> usize {
+        self.recent(None, usize::MAX).len()
+    }
+
     pub fn router(&self) -> Router {
         Router::new()
             .route("/publication/{nullifier}", get(publication))

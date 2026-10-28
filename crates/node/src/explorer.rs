@@ -6,9 +6,10 @@
 //! publisher has accepted that no scanned block holds yet.
 //!
 //! Routes (JSON):
-//! - `GET /status` — `{ marker, scanned_height, publisher }`: the DA txid
-//!   marker publications carry, the last DA height this node scanned, and
-//!   whether it runs the publisher (and so serves its unconfirmed sigils).
+//! - `GET /status` — `{ marker, scanned_height, shielded_blocks, publisher }`:
+//!   the DA txid marker publications carry, the last DA height this node
+//!   scanned, how many blocks `/blocks` lists in all, and whether it runs
+//!   the publisher (and so serves its unconfirmed sigils).
 //! - `GET /blocks?before={height}&limit={n}` — the DA blocks that carried
 //!   accepted publications, newest first: below `before` when given, at
 //!   most `limit` (default 20, at most 100). `[{ height, block_hash, root,
@@ -169,6 +170,7 @@ pub async fn serve(router: Router, addr: &str) -> std::io::Result<()> {
 struct StatusResponse {
     marker: String,
     scanned_height: Option<u32>,
+    shielded_blocks: usize,
     publisher: bool,
 }
 
@@ -176,6 +178,7 @@ async fn status(State(state): State<ExplorerState>) -> impl IntoResponse {
     Json(StatusResponse {
         marker: state.marker.clone(),
         scanned_height: (state.scanned)().await,
+        shielded_blocks: state.index.landed_blocks(),
         publisher: state.pending.is_some(),
     })
 }

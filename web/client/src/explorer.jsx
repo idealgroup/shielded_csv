@@ -296,82 +296,27 @@ function Tx({ txid, nullifiers, mine }) {
   );
 }
 
-// Every DA block from the last one scanned down, newest first: a Shielded
-// CSV block (one whose transactions carried sigils) in full, and each run of
-// Mutinynet blocks without any as one quiet row, which opens to list them.
-function chain(blocks, scanned) {
-  const rows = [];
-  let above = scanned ?? blocks[0]?.height;
-  if (above === undefined) return rows;
-  above += 1;
-  for (const block of blocks) {
-    if (above - 1 > block.height) rows.push({ key: `gap-${block.height}`, from: above - 1, to: block.height + 1 });
-    rows.push({ key: `block-${block.height}`, block });
-    above = block.height;
-  }
-  return rows;
-}
-
-const GAP_LIST_MAX = 50;
-
-function Gap({ from, to }) {
-  const [open, setOpen] = useState(false);
-  const count = from - to + 1;
-  const heights = Array.from({ length: Math.min(count, GAP_LIST_MAX) }, (_, i) => from - i);
-  return (
-    <motion.li layout="position" {...FADE} transition={SPRING} className="border-b border-dashed border-black px-3.5 py-2 dark:border-white">
-      <PressDepth
-        depth={0}
-        tilt={2}
-        onClick={() => setOpen(!open)}
-        wrapperClassName="w-full"
-        className={`${GHOST} w-full justify-between! text-[12px]! font-normal!`}
-      >
-        <span className="tabular-nums">
-          {count === 1 ? `Block ${formatDigits(from)}` : `Blocks ${formatDigits(from)} – ${formatDigits(to)}`}
-        </span>
-        <span>{count === 1 ? "no sigils" : `${count} blocks, no sigils`}</span>
-      </PressDepth>
-      <AnimatePresence initial={false}>
-        {open && (
-          <Collapse key="heights">
-            <div className="flex flex-col pt-1 text-[12px] tabular-nums">
-              {heights.map((h) => (
-                <span key={h}>{formatDigits(h)}</span>
-              ))}
-              {count > GAP_LIST_MAX && <span>… {count - GAP_LIST_MAX} more</span>}
-            </div>
-          </Collapse>
-        )}
-      </AnimatePresence>
-    </motion.li>
-  );
-}
-
-function Landed({ blocks, scanned, mine, more, onMore }) {
-  if (!blocks.length && scanned === undefined) return <Frame><Empty>No sigils have landed yet</Empty></Frame>;
+// The Shielded CSV blocks (those whose transactions carried sigils), newest
+// first, numbered among themselves (`total` in all), each with its DA
+// height beside it.
+function Landed({ blocks, total, mine, more, onMore }) {
+  if (!blocks.length) return <Frame><Empty>No sigils have landed yet</Empty></Frame>;
   return (
     <Frame>
       <ul className="relative">
         <AnimatePresence initial={false} mode="popLayout">
-          {chain(blocks, scanned).map((row) =>
-            row.block ? (
-              <Row key={row.key}>
-                <div className="flex items-baseline justify-between">
-                  <span className="text-[15px] font-semibold tabular-nums">Block {formatDigits(row.block.height)}</span>
-                  <span className="text-[12px] font-medium">
-                    {sigils(row.block.txs.reduce((n, tx) => n + tx.nullifiers.length, 0))}
-                  </span>
-                </div>
-                <div className="text-[11.5px]">Shielded CSV block</div>
-                {row.block.txs.map((tx) => (
-                  <Tx key={tx.txid} txid={tx.txid} nullifiers={tx.nullifiers} mine={mine} />
-                ))}
-              </Row>
-            ) : (
-              <Gap key={row.key} from={row.from} to={row.to} />
-            ),
-          )}
+          {blocks.map((block, i) => (
+            <Row key={block.height}>
+              <div className="flex items-baseline justify-between">
+                <span className="text-[15px] font-semibold tabular-nums">Shielded CSV block {formatDigits(total - i)}</span>
+                <span className="text-[12px] font-medium">{sigils(block.txs.reduce((n, tx) => n + tx.nullifiers.length, 0))}</span>
+              </div>
+              <div className="text-[11.5px] tabular-nums">DA block {formatDigits(block.height)}</div>
+              {block.txs.map((tx) => (
+                <Tx key={tx.txid} txid={tx.txid} nullifiers={tx.nullifiers} mine={mine} />
+              ))}
+            </Row>
+          ))}
         </AnimatePresence>
       </ul>
       {more && (
@@ -511,12 +456,13 @@ function Explorer() {
       <div className="flex h-full max-h-[620px] min-h-0 flex-col">
         <section className="flex h-[92px] shrink-0 flex-col items-center justify-center gap-1 pb-4">
           <motion.div initial={false} animate={{ opacity: status ? 1 : 0 }} transition={IN} className="flex items-baseline text-[34px] leading-none">
-            <ValueFlash value={status?.scanned_height ?? blocks[0]?.height ?? 0} format={formatDigits} label="Last scanned block" className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
+            <ValueFlash value={status?.shielded_blocks ?? 0} format={formatDigits} label="Shielded CSV blocks" className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
           </motion.div>
-          <div className="h-5 text-[13px]">
+          {/* The Shielded CSV blocks first, then every DA block scanned (heights count from 0). */}
+          <div className="h-5 text-[13px] tabular-nums">
             <Swap id={error || "ok"}>
               {error ||
-                `Last block scanned${waiting ? ` · ${waiting} pending` : ""}`}
+                `Shielded CSV blocks${status?.scanned_height != null ? ` · ${formatDigits(status.scanned_height + 1)} DA blocks` : ""}${waiting ? ` · ${waiting} pending` : ""}`}
             </Swap>
           </div>
         </section>
@@ -527,7 +473,7 @@ function Explorer() {
           <AnimatePresence initial={false} mode="popLayout" custom={shift}>
             <Pane key={tab} dir={shift}>
               {tab === "landed" && (
-                <Landed blocks={blocks} scanned={status?.scanned_height ?? undefined} mine={mine} more={more && blocks.length >= PAGE} onMore={loadMore} />
+                <Landed blocks={blocks} total={status?.shielded_blocks ?? blocks.length} mine={mine} more={more && blocks.length >= PAGE} onMore={loadMore} />
               )}
               {tab === "pending" && <Pending pending={pending} mine={mine} />}
               {tab === "yours" && <Yours mine={mine} blocks={blocks} pending={pending} focus={focus} />}
