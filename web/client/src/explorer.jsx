@@ -99,7 +99,7 @@ function useExplorer() {
 function TxLink({ txid }) {
   const text = <span className="break-all font-mono">{txid}</span>;
   return DA_EXPLORER ? (
-    <a href={`${DA_EXPLORER}/tx/${txid}`} target="_blank" rel="noreferrer" className="underline-offset-2 hover:underline">
+    <a href={`${DA_EXPLORER}/tx/${txid}`} target="_blank" rel="noreferrer" className="font-medium">
       {text}
     </a>
   ) : (
@@ -191,7 +191,7 @@ function Annex({ txid, mine }) {
             type="button"
             onClick={() => setPicked(part.key === picked ? null : part.key)}
             className={`rounded-[5px] px-1 ${part.yours ? "bg-black text-white dark:bg-white dark:text-black" : ""} ${
-              part.key === picked ? "underline decoration-2 underline-offset-4" : ""
+              part.key === picked ? "font-bold" : ""
             }`}
           >
             {part.text}
@@ -469,7 +469,7 @@ function Explorer() {
           </AnimatePresence>
         </div>
         <div className="mt-3 flex justify-center">
-          <a href="/" className="text-[13px] underline-offset-2 hover:underline">
+          <a href="/" className="text-[13px] font-semibold">
             Back to the wallet
           </a>
         </div>
