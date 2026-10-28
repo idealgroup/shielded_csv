@@ -199,7 +199,7 @@ export function CollapsibleBanner({
           <div className="flex items-center gap-2.5 p-2.5">
             <span
               aria-hidden="true"
-              className="grid size-[26px] shrink-0 place-items-center rounded-[7px] bg-white text-black shadow-[inset_0_1px_2px_rgba(28,25,23,0.06)] dark:bg-black dark:text-white dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.4)]"
+              className="grid size-[26px] shrink-0 place-items-center rounded-[7px] text-black dark:text-white"
             >
               {icon ?? NOTICE_GLYPH}
             </span>

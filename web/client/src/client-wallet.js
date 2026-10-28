@@ -563,10 +563,11 @@ async function payLightningInvoice({ invoice, amount_sats } = {}) {
   return { id, transfer_id: id, status: "PENDING" };
 }
 
-// Whether a payment is waiting on its sigil: after a failed send, that the
-// payment was made and only its publication is unconfirmed.
-async function paymentPending() {
-  return serialized(() => requireWallet().ratchet_pending());
+// How many transfers the wallet has recorded: one more after a failed send
+// than before it means the payment was made and only its publication is
+// unconfirmed.
+async function transferCount() {
+  return serialized(() => requireWallet().history().length);
 }
 
 // Pay several requests on one sigil: `[{ to, amount }]`. Returns the
@@ -636,7 +637,7 @@ export {
   setCourier,
   withCourier,
   payMany,
-  paymentPending,
+  transferCount,
   createWallet,
   ensureReady,
   exportKeyfile,
