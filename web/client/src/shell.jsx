@@ -4,6 +4,7 @@
 // any script has run.
 
 import { motion } from "motion/react";
+import { PressDepth } from "./components/interior/press-depth";
 import { HoldToConfirm } from "./components/interior/hold-to-confirm";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { ValueFlash } from "./components/interior/value-flash";
@@ -23,21 +24,25 @@ export function formatBtc(amount) {
   return "₿ " + Number(amount).toLocaleString("en-US").replace(/,/g, " ");
 }
 
-export function WalletFrame({ tab, onSelect, top, children }) {
+export function WalletFrame({ tab, onSelect, top, foot, children }) {
   // The page never scrolls: the wallet is a block as tall as a small phone's
   // screen allows, centred, so a taller screen pads it above and below rather
-  // than stretching it. Every tab's top section has the same height, so the
-  // tab bar never moves; a pane scrolls inside if it must.
+  // than stretching it. Each tab's top section, then its pane, then the tab
+  // bar near the bottom, where the thumb is, and the foot with the backup
+  // and the explorer under it, the same on every tab, so the bar never moves;
+  // a pane scrolls inside if it must.
   return (
     <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
-      <div className="flex h-full max-h-[500px] min-h-0 flex-col">
+      <div className="flex h-full max-h-[524px] min-h-0 flex-col">
         <div className="relative h-[92px] shrink-0">
           {top}
         </div>
-        <div className="py-3">
+        <div className="h-2 shrink-0" />
+        {children}
+        <div className="pb-2 pt-3">
           <SegmentedControl label="Wallet" options={TABS} value={tab} onValueChange={onSelect} className="w-full" />
         </div>
-        {children}
+        <div className="flex h-11 shrink-0 items-center justify-center gap-2">{foot}</div>
       </div>
     </main>
   );
@@ -67,23 +72,32 @@ export function Balance({ balance, usd }) {
 }
 
 // The Activity pane's layout: notices on top, then the history in a closed
-// frame filling the space left, its rows scrolling inside (no scrollbar), and
-// the backup action at the bottom, below the frame. A notice brings its own
-// space below it, so it can open and close without a gap jumping.
-export function ActivityLayout({ top, history, foot }) {
+// frame filling the space left, its rows scrolling inside (no scrollbar). A
+// notice brings its own space below it, so it can open and close without a
+// gap jumping.
+export function ActivityLayout({ top, history }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {top}
       <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
         {history}
       </div>
-      {foot && <div className="mt-3 flex justify-center">{foot}</div>}
     </div>
   );
 }
 
 export function NoTransactions() {
   return <p className="py-10 text-center text-[13px] text-black dark:text-white">No transactions yet</p>;
+}
+
+// Under the tab bar on every tab: the backup, and the explorer.
+export function WalletFoot({ backup }) {
+  return (
+    <>
+      {backup}
+      <PressDepth onClick={() => location.assign("/explorer")}>Explorer</PressDepth>
+    </>
+  );
 }
 
 // At the foot, behind a hold: backing up is rare, and holding guards the
@@ -111,9 +125,10 @@ export function NewWalletShell({ balance }) {
       tab="activity"
       onSelect={() => {}}
       top={<Balance balance={balance} usd="" />}
+      foot={<WalletFoot backup={<BackupWordsButton onClick={() => {}} />} />}
     >
       <div className="flex min-h-0 flex-1 flex-col">
-        <ActivityLayout history={<NoTransactions />} foot={<BackupWordsButton onClick={() => {}} />} />
+        <ActivityLayout history={<NoTransactions />} />
       </div>
     </WalletFrame>
   );
