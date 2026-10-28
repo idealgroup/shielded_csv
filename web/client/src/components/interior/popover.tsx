@@ -248,6 +248,8 @@ export type PopoverProps = {
   boundary?: React.RefObject<HTMLElement | null>;
   triggerClassName?: string;
   className?: string;
+  // Focused when it opens instead of the panel, e.g. a field to type in.
+  initialFocus?: React.RefObject<HTMLElement | null>;
 };
 
 export function Popover({
@@ -265,6 +267,7 @@ export function Popover({
   boundary,
   triggerClassName = "",
   className = "",
+  initialFocus,
 }: PopoverProps) {
   const [uncontrolled, setUncontrolled] = useState(defaultOpen);
   const open = controlled ?? uncontrolled;
@@ -296,8 +299,8 @@ export function Popover({
 
   useEffect(() => {
     if (!open) return;
-    panelRef.current?.focus({ preventScroll: true });
-  }, [open, panelRef]);
+    (initialFocus?.current ?? panelRef.current)?.focus({ preventScroll: true });
+  }, [open, panelRef, initialFocus]);
 
   useEffect(() => {
     if (!open) return;
