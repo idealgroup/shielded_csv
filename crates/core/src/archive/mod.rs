@@ -203,6 +203,10 @@ pub trait ArchiveApi {
 
     /// The height of the last ingested DA block, or `None`.
     fn tip_height(&self) -> Option<u32>;
+
+    /// The config the ledger runs, whose consensus and DA marker the
+    /// archive reports.
+    fn ledger_config(&self) -> LedgerConfig;
 }
 
 impl ArchiveApi for Archive {
@@ -237,6 +241,10 @@ impl ArchiveApi for Archive {
 
     fn tip_height(&self) -> Option<u32> {
         Archive::tip_height(self)
+    }
+
+    fn ledger_config(&self) -> LedgerConfig {
+        *self.ledger.config()
     }
 }
 

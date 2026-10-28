@@ -25,9 +25,10 @@
 //! wallet status                                 # query the publisher
 //! ```
 //!
-//! Proofs come unsigned from `--vrpc` and `--archive`, which anyone can run.
-//! The root each one verifies under is attested at `--validator-url`, the
-//! one service holding the key `--validator` pins.
+//! Proofs come from `--vrpc` and `--archive`, which anyone can run. The root
+//! each one verifies under is attested by the key `--validator` pins: from
+//! the signature the serving node relays with the proof, else at
+//! `--validator-url`, the one service holding that key.
 //!
 //! The account state (seed, balance, coins, the pending sigil) is persisted
 //! to `--keyfile`, which a command holds locked while it runs.
@@ -42,7 +43,7 @@ use clap::{ArgAction, ArgMatches, Args, Subcommand};
 use secp256k1::XOnlyPublicKey;
 
 use glass_core::ledger::StateRoot;
-use glass_core::parameters::UNIQUENESS_WINDOW;
+use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE, UNIQUENESS_WINDOW};
 use glass_core::resource::value::Value;
 use glass_node::config::Config;
 use glass_wallet::request::{Chain, PaymentRequest};
@@ -85,6 +86,10 @@ pub struct WalletArgs {
     /// file. Only set this to talk to a network running a different `B`.
     #[arg(long)]
     uniqueness_window: Option<u32>,
+    /// The maximum anchor age `A`, overriding `max_anchor_age` in the config
+    /// file. Only set this to talk to a network running a different `A`.
+    #[arg(long)]
+    max_anchor_age: Option<u32>,
     /// Archive REST endpoint. Optional fallback for proofs the vRPC has
     /// pruned: the archive serves the full history.
     #[arg(long)]
@@ -235,6 +240,7 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
         validator_url,
         publisher_key,
         uniqueness_window,
+        max_anchor_age,
         archive,
         courier,
         keyfile,
@@ -264,9 +270,14 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
             .map(|key| parse_key("--publisher-key", &key))
             .transpose()?,
         validator_url: validator_url.or(file.wallet_validator()),
-        uniqueness_window: uniqueness_window
-            .or(file.uniqueness_window)
-            .unwrap_or(UNIQUENESS_WINDOW),
+        consensus: Consensus::new(
+            max_anchor_age
+                .or(file.max_anchor_age)
+                .unwrap_or(MAX_ANCHOR_AGE),
+            uniqueness_window
+                .or(file.uniqueness_window)
+                .unwrap_or(UNIQUENESS_WINDOW),
+        ),
         explorer: explorer.or(file.wallet.explorer),
     };
     let keyfile = keyfile
@@ -276,8 +287,10 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
     if let Commands::Status = command {
         let status = WalletService::publisher_status(&network, ReqwestTransport::shared()).await?;
         println!("publisher status");
+        println!("  consensus version: {}", status.consensus_version);
         println!("  pending:           {}", status.pending);
         println!("  uniqueness window: {}", status.uniqueness_window);
+        println!("  max anchor age:    {}", status.max_anchor_age);
         return Ok(());
     }
     let storage = Box::new(FileStorage::open(&keyfile)?);

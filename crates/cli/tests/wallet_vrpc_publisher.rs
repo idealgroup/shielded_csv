@@ -26,8 +26,9 @@ use glass_node::da::{NullifierDa, NullifierScanner};
 use glass_node::publisher::{Publisher, PublisherConfig, SubmitError};
 use glass_wallet::{CoinCode, Wallet, WalletError};
 
-/// A configured consensus window must exceed the maximum anchor age `A`.
-const WINDOW: u32 = glass_core::parameters::MAX_ANCHOR_AGE + 1;
+/// The smallest consensus window a network may configure: the maximum anchor
+/// age `A`.
+const WINDOW: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
 
 /// One payment on its own sigil: `send` then `finalise`.
 fn pay(
@@ -77,6 +78,7 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
     // node must); the vRPC additionally retains B'=2B blocks of history.
     let mut vrpc = Vrpc::new(VrpcConfig {
         uniqueness_window: WINDOW,
+        max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
         retention: 2 * WINDOW,
     });
     let mut publisher = Publisher::new(
@@ -84,6 +86,7 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
         PublisherConfig {
             max_bundle_size: 4,
             uniqueness_window: WINDOW,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
         },
         PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
     );
@@ -189,6 +192,7 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
     // Retention well past B, so the vRPC alone can tile the whole range.
     let mut vrpc = Vrpc::new(VrpcConfig {
         uniqueness_window: B,
+        max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
         retention: 64,
     });
     let mut publisher = Publisher::new(
@@ -196,6 +200,7 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
         PublisherConfig {
             max_bundle_size: 1,
             uniqueness_window: B,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
         },
         PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
     );
@@ -325,6 +330,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     // quickly; the vRPC retains B'=4 and the archive keeps everything.
     let mut vrpc = Vrpc::new(VrpcConfig {
         uniqueness_window: 2,
+        max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
         retention: 4,
     });
     let mut archive = Archive::new(2);
@@ -333,6 +339,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
         PublisherConfig {
             max_bundle_size: 4,
             uniqueness_window: 2,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
         },
         PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
     );
@@ -469,6 +476,7 @@ async fn publish_scan_ingest_attributes_the_configured_publisher() {
         PublisherConfig {
             max_bundle_size: 4,
             uniqueness_window: WINDOW,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
         },
         publisher_key,
     );

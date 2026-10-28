@@ -618,6 +618,7 @@ dependencies = [
  "esplora-client",
  "glass-core",
  "hex",
+ "reqwest",
  "secp256k1",
  "serde",
  "serde_json",

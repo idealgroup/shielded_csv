@@ -43,6 +43,7 @@ use crate::ledger::{
     Archival, BlockCommitment, BlockOutcome, Cursor, HistoricalNonInclusion, Ledger, LedgerConfig,
     Pruned, RangeNonInclusion, SharedLedger, SigilStore, StateRoot, share,
 };
+use crate::parameters::Consensus;
 use crate::resource::id::PublicKey;
 
 /// Configuration for a [`Vrpc`] service.
@@ -51,6 +52,9 @@ pub struct VrpcConfig {
     /// The *consensus* uniqueness window `B`, in nullifier-bearing DA blocks
     /// — the same value every node runs.
     pub uniqueness_window: u32,
+    /// The *consensus* maximum anchor age `A` — the same value every node
+    /// runs.
+    pub max_anchor_age: u32,
     /// Retention `B'` (`>= B`): how many nullifier-bearing blocks back the
     /// vRPC can serve *historical* non-inclusion proofs for.
     pub retention: u32,
@@ -108,7 +112,10 @@ impl<S: SigilStore> VrpcService<S> {
         // servable while its ingredient blocks remain — inclusion reaches the
         // whole deque; a range tile needs its full grid partition, so range
         // reach is B' - B + 1 in the worst grid alignment.
-        LedgerConfig::with_retention(config.uniqueness_window, config.retention)
+        LedgerConfig {
+            consensus: Consensus::new(config.max_anchor_age, config.uniqueness_window),
+            ..LedgerConfig::with_retention(config.uniqueness_window, config.retention)
+        }
     }
 
     /// The resume cursor (last ingested DA block), or `None` if it has ingested
@@ -143,6 +150,11 @@ impl<S: SigilStore> VrpcService<S> {
     /// The consensus uniqueness window `B`.
     pub fn uniqueness_window(&self) -> u32 {
         self.config.uniqueness_window
+    }
+
+    /// The consensus maximum anchor age `A`.
+    pub fn max_anchor_age(&self) -> u32 {
+        self.config.max_anchor_age
     }
 
     /// The height of the last ingested DA block, or `None`.
@@ -279,6 +291,10 @@ impl ArchiveApi for FullVrpc {
 
     fn tip_height(&self) -> Option<u32> {
         FullVrpc::tip_height(self)
+    }
+
+    fn ledger_config(&self) -> LedgerConfig {
+        *self.ledger.lock().unwrap().config()
     }
 }
 
@@ -510,6 +526,7 @@ mod tests {
     fn vrpc(uniqueness_window: u32, retention: u32) -> Vrpc {
         Vrpc::new(VrpcConfig {
             uniqueness_window,
+            max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
             retention,
         })
     }
@@ -638,6 +655,7 @@ mod tests {
 
         let mut vrpc: FullVrpc = FullVrpc::new(VrpcConfig {
             uniqueness_window: 2,
+            max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
             retention: 4,
         });
         let nullifier = sigil(1).nullifier();

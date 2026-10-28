@@ -18,8 +18,12 @@ flags or config, and the keyfile never stores them.
 
 A client fetches proofs from a vRPC, or an archive behind it, neither of which
 it trusts or which signs anything. Each proof names the root it verifies under,
-and the client asks the validator it pins to attest exactly that root
-(`ValidatorClient::attest`, `GET /root/{root}` on `validator_url`). The
+and the client has the validator it pins attest exactly that root
+(`ValidatorClient::attest_relayed`): from the signature the serving node
+relayed in the proof's `AttestedResponse`, if that is the pinned key's over that root,
+else by asking the validator (`GET /root/{root}` on `validator_url`). Before
+either, it refuses a proof served under another consensus than its own
+(`AttestedResponse::consensus`). The
 validator signs any root its ledger has had, so it need not be at the tip; one
 it has not had is refused, the wallet relies on nothing from that proof, and
 the operation is retried (`Error::Unattested`; `pay` keeps asking until its
@@ -109,14 +113,19 @@ consensus could not stop if they arrived more than `B` blocks apart, and
 which would leave the account unable to prove exclusion at its next spend —
 cannot arise from the wallet's own retries.
 
-The ratchet relation refuses a publication more than `B − 1` blocks after the
-end of the stored exclusion range, which is the sigil's anchor, while consensus
-admits a sigil up to `A − 1` blocks after its anchor. Recovery therefore
-depends on **`B > A`**: with a smaller window a late-landing sigil would be
-accepted but could never be ratcheted, `abandon_dead_finalisation` would refuse
-it (`ExclusionRejected`), and send, mint and receive would stay blocked on
-`PublicationPending`. `WalletService::create` and `open` and the CLI refuse a
-window not above `A`; `B ≥ A` would suffice, and the extra block is margin.
+The ratchet relation refuses a publication more than `B` blocks after the end
+of the stored exclusion range, which is the sigil's anchor, while consensus
+admits a sigil up to `A` blocks after its anchor. Recovery therefore depends on
+**`A ≤ B`**: otherwise a late-landing sigil would be accepted but could never be
+ratcheted, `abandon_dead_finalisation` would refuse it (`ExclusionRejected`),
+and send, mint and receive would stay blocked on `PublicationPending`.
+`WalletService::create` and `open` refuse a network whose `max_anchor_age`
+exceeds its `uniqueness_window` (`Consensus::check_bounds`).
+The wallet runs `Network::consensus`, this build's `CONSENSUS_VERSION` with
+the configured `A` and `B`, and refuses a validator attestation, a vRPC or
+archive proof, or a publisher status made under another
+(`Error::OtherConsensus`; see
+[Consensus version](consensus.md#consensus-version)).
 Wallet construction from a keyfile also refuses a pending sigil whose
 exclusion range has no tiles, since the ratchet reads the range's last tile.
 

@@ -2,34 +2,48 @@
 //!
 //! A thin wrapper over the shared [`HttpClient`]: the archive is untrusted
 //! and unsigned, so a response is a hash-only proof under the root it names
-//! — see [`InclusionResponse::verify`]. A caller has that root attested by
-//! the validator it pins ([`crate::validator::ValidatorClient`]).
+//! — see [`InclusionResponse::verify`]. It comes in an [`AttestedResponse`] with the
+//! consensus the archive runs, which the client refuses unless it is the
+//! wallet's, and the validator's signature over that root when the archive
+//! had it to relay; a caller has the root attested by the validator it pins
+//! either way ([`crate::validator::ValidatorClient::attest_relayed`]).
 
 use crate::rpc::{BlockPublications, ClientError, HttpClient, PublicationLocation};
 use crate::transport::SharedTransport;
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::StateRoot;
+use glass_core::parameters::Consensus;
+use glass_core::validator::AttestedResponse;
 use glass_core::vrpc::InclusionResponse;
 use glass_core::vrpc::{RangeNonInclusionResponse, RootConsistencyResponse};
 
-/// A thin HTTP client for an archive endpoint.
+/// A thin HTTP client for an archive endpoint, pinned to the wallet's
+/// consensus.
 #[derive(Debug, Clone)]
 pub struct ArchiveClient {
     http: HttpClient,
+    consensus: Consensus,
 }
 
 impl ArchiveClient {
-    /// A client targeting `base_url`, e.g. `http://127.0.0.1:8100`.
-    pub fn new(base_url: impl Into<String>) -> Self {
+    /// A client targeting `base_url`, e.g. `http://127.0.0.1:8100`, that
+    /// accepts only proofs served under `consensus`.
+    pub fn new(base_url: impl Into<String>, consensus: Consensus) -> Self {
         Self {
             http: HttpClient::new(base_url),
+            consensus,
         }
     }
 
     /// A client targeting `base_url` over `transport`.
-    pub fn with_transport(base_url: impl Into<String>, transport: SharedTransport) -> Self {
+    pub fn with_transport(
+        base_url: impl Into<String>,
+        consensus: Consensus,
+        transport: SharedTransport,
+    ) -> Self {
         Self {
             http: HttpClient::with_transport(base_url, transport),
+            consensus,
         }
     }
 
@@ -60,9 +74,12 @@ impl ArchiveClient {
     pub async fn inclusion(
         &self,
         nullifier: &Nullifier,
-    ) -> Result<Option<InclusionResponse>, ClientError> {
+    ) -> Result<Option<AttestedResponse<InclusionResponse>>, ClientError> {
         self.http
-            .get_optional(&format!("inclusion/{}", hex::encode(nullifier.0)))
+            .get_attested_optional(
+                &format!("inclusion/{}", hex::encode(nullifier.0)),
+                &self.consensus,
+            )
             .await
     }
 
@@ -71,13 +88,16 @@ impl ArchiveClient {
         &self,
         nullifier: &Nullifier,
         anchor: &StateRoot,
-    ) -> Result<Option<RangeNonInclusionResponse>, ClientError> {
+    ) -> Result<Option<AttestedResponse<RangeNonInclusionResponse>>, ClientError> {
         self.http
-            .get_optional(&format!(
-                "non-inclusion-range/{}/{}",
-                hex::encode(nullifier.0),
-                hex::encode(anchor.digest())
-            ))
+            .get_attested_optional(
+                &format!(
+                    "non-inclusion-range/{}/{}",
+                    hex::encode(nullifier.0),
+                    hex::encode(anchor.digest())
+                ),
+                &self.consensus,
+            )
             .await
     }
 
@@ -89,14 +109,17 @@ impl ArchiveClient {
         nullifier: &Nullifier,
         anchor: &StateRoot,
         end: &StateRoot,
-    ) -> Result<Option<RangeNonInclusionResponse>, ClientError> {
+    ) -> Result<Option<AttestedResponse<RangeNonInclusionResponse>>, ClientError> {
         self.http
-            .get_optional(&format!(
-                "non-inclusion-range/{}/{}/{}",
-                hex::encode(nullifier.0),
-                hex::encode(anchor.digest()),
-                hex::encode(end.digest())
-            ))
+            .get_attested_optional(
+                &format!(
+                    "non-inclusion-range/{}/{}/{}",
+                    hex::encode(nullifier.0),
+                    hex::encode(anchor.digest()),
+                    hex::encode(end.digest())
+                ),
+                &self.consensus,
+            )
             .await
     }
 
@@ -127,6 +150,7 @@ mod tests {
 
     use super::*;
     use glass_core::archive::Archive;
+    use glass_core::parameters::MAX_ANCHOR_AGE;
     use glass_core::testing::{bundle, sigil};
     use glass_node::archive as server;
     use glass_node::testing::spawn_router;
@@ -140,17 +164,18 @@ mod tests {
         spawn_router(server::router(
             Arc::new(Mutex::new(archive)),
             Default::default(),
+            Default::default(),
         ))
         .await
     }
 
     #[tokio::test]
     async fn round_trips_inclusion_over_http() {
-        let client = ArchiveClient::new(spawn_archive().await);
+        let client = ArchiveClient::new(spawn_archive().await, Consensus::new(MAX_ANCHOR_AGE, 4));
 
         // An archived nullifier proves inclusion; an unknown one 404s.
         let included = client.inclusion(&sigil(1).nullifier()).await.unwrap();
-        assert!(included.unwrap().verify(&sigil(1).nullifier()));
+        assert!(included.unwrap().response.verify(&sigil(1).nullifier()));
         assert!(
             client
                 .inclusion(&sigil(2).nullifier())
@@ -172,9 +197,10 @@ mod tests {
         let base = spawn_router(server::router(
             Arc::new(Mutex::new(archive)),
             Default::default(),
+            Default::default(),
         ))
         .await;
-        let client = ArchiveClient::new(base);
+        let client = ArchiveClient::new(base, Consensus::new(MAX_ANCHOR_AGE, 2));
 
         // The archive tiles the whole gap from the very first leaf to the tip
         // — the dormant-client (> B') path — and it verifies for B = 2.
@@ -182,7 +208,8 @@ mod tests {
             .range_non_inclusion(&fresh, &StateRoot::genesis())
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .response;
         assert!(response.verify(&fresh, &StateRoot::genesis(), 2));
     }
 }

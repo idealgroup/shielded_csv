@@ -46,20 +46,22 @@ use glass_core::account::BalanceError;
 use glass_core::claim::sigil::{Nullifier, verify_receipt};
 use glass_core::hash::Digest;
 use glass_core::ledger::{StateRoot, mmr::MmrConsistencyProof};
-use glass_core::parameters::{UniquenessWindowTooSmall, check_uniqueness_window};
+use glass_core::parameters::{Consensus, ConsensusMismatch, InvalidWindowBounds};
 use glass_core::relations::exclusion::ExclusionEvidence;
 use glass_core::resource::{
     id::{Address, PublicKey},
     value::Value,
 };
+use glass_core::validator::AttestedResponse;
 use glass_core::vrpc::{InclusionResponse, RangeNonInclusionResponse};
 
 /// The services a wallet talks to. `vrpc`, `validator` and `validator_url`
 /// go together: a proof is fetched from the vRPC, or the archive behind it,
-/// and the root it verifies under is attested at `validator_url` by the
-/// pinned `validator`. Without all three, `publish`, `ratchet`, `pay` and
-/// `update_ledger_state` refuse, and `receive` and `coin_proof` work only
-/// when no root has to be fetched.
+/// and the root it verifies under is attested by the pinned `validator`:
+/// from the signature the serving node relayed with the proof when it has
+/// one, else at `validator_url`. Without all three, `publish`, `ratchet`,
+/// `pay` and `update_ledger_state` refuse, and `receive` and `coin_proof`
+/// work only when no root has to be fetched.
 #[derive(Debug, Clone)]
 pub struct Network {
     /// Publisher REST endpoint.
@@ -83,8 +85,11 @@ pub struct Network {
     /// Validator REST endpoint: the only service that has to hold that
     /// validator's key.
     pub validator_url: Option<String>,
-    /// The consensus uniqueness window `B`.
-    pub uniqueness_window: u32,
+    /// The consensus the wallet runs: always this build's
+    /// [`CONSENSUS_VERSION`](glass_core::parameters::CONSENSUS_VERSION), with
+    /// the network's maximum anchor age `A` and uniqueness window `B`
+    /// ([`Consensus::new`]). The publisher and validator must run the same.
+    pub consensus: Consensus,
     /// The block explorer of the DA chain, e.g. [`MUTINYNET_EXPLORER`], for
     /// [`WalletService::explorer_url`]; `None` links nothing.
     pub explorer: Option<String>,
@@ -381,8 +386,9 @@ pub enum Error {
     Request(RequestError),
     Wallet(WalletError),
     Balance(BalanceError),
-    /// The network's uniqueness window is not above `A`.
-    UniquenessWindow(UniquenessWindowTooSmall),
+    /// The network's maximum anchor age and uniqueness window are not
+    /// `1 <= A <= B`.
+    WindowBounds(InvalidWindowBounds),
     /// No keyfile in storage.
     NoWallet(String),
     /// A keyfile is already in storage.
@@ -419,6 +425,9 @@ pub enum Error {
     PublisherBacklogged,
     /// The publisher holds a different sigil under this account's key.
     PublisherConflict,
+    /// The publisher, validator, vRPC or archive runs another consensus than
+    /// the [`Network`]'s.
+    OtherConsensus(ConsensusMismatch),
     /// The finalisation's sigil is not on the ledger (yet).
     NotOnLedger,
     /// No finalisation awaits its ratchet.
@@ -450,7 +459,7 @@ impl std::fmt::Display for Error {
             Error::Request(e) => e.fmt(f),
             Error::Wallet(e) => e.fmt(f),
             Error::Balance(e) => e.fmt(f),
-            Error::UniquenessWindow(e) => e.fmt(f),
+            Error::WindowBounds(e) => e.fmt(f),
             Error::NoWallet(at) => write!(f, "no wallet at {at} (run `init` first)"),
             Error::WalletExists(at) => write!(f, "a wallet already exists at {at}"),
             Error::AddressNotIssued { index, issued } => write!(
@@ -478,6 +487,7 @@ impl std::fmt::Display for Error {
                  signed by an older copy of this wallet; the account is stuck until the \
                  publisher's operator intervenes"
             ),
+            Error::OtherConsensus(e) => AttestError::OtherConsensus(*e).fmt(f),
             Error::PublisherBacklogged => write!(
                 f,
                 "the publisher is backlogged; the finalisation stays pending — publish again later"
@@ -525,7 +535,10 @@ impl From<StorageError> for Error {
 }
 impl From<rpc::ClientError> for Error {
     fn from(e: rpc::ClientError) -> Self {
-        Error::Rpc(e)
+        match e {
+            rpc::ClientError::OtherConsensus(e) => Error::OtherConsensus(e),
+            e => Error::Rpc(e),
+        }
     }
 }
 impl From<AttestError> for Error {
@@ -536,6 +549,7 @@ impl From<AttestError> for Error {
             AttestError::Untrusted => Error::UntrustedRoot,
             AttestError::NotAValidator => Error::NotAValidator,
             AttestError::WrongValidator { served } => Error::WrongValidator { served },
+            AttestError::OtherConsensus(e) => Error::OtherConsensus(e),
         }
     }
 }
@@ -564,9 +578,9 @@ impl From<BalanceError> for Error {
         Error::Balance(e)
     }
 }
-impl From<UniquenessWindowTooSmall> for Error {
-    fn from(e: UniquenessWindowTooSmall) -> Self {
-        Error::UniquenessWindow(e)
+impl From<InvalidWindowBounds> for Error {
+    fn from(e: InvalidWindowBounds) -> Self {
+        Error::WindowBounds(e)
     }
 }
 
@@ -587,6 +601,9 @@ pub struct WalletService {
     clock: Option<Clock>,
     listeners: Vec<Listener>,
     seen: HashSet<Digest>,
+    /// Whether the publisher's consensus has matched the [`Network`]'s,
+    /// which [`Self::publish`] checks once.
+    consensus_checked: bool,
 }
 
 /// How long [`WalletService::pay`] waits between asks for its sigil.
@@ -607,7 +624,7 @@ impl WalletService {
         transport: SharedTransport,
         storage: Box<dyn Storage>,
     ) -> Result<(Self, Created), Error> {
-        check_uniqueness_window(network.uniqueness_window)?;
+        network.consensus.check_bounds()?;
         if storage.load().await?.is_some() {
             return Err(Error::WalletExists(storage.describe()));
         }
@@ -617,16 +634,26 @@ impl WalletService {
                 // accumulator and genesis anchor, where every later lifetime
                 // range starts.
                 match proofs.vrpc.non_inclusion(&Nullifier::RESERVED).await {
-                    Ok(probe) => match proofs.validator.attest(&probe.root).await {
+                    Ok(probe) => match proofs
+                        .validator
+                        .attest_relayed(&probe.response.root, probe.attestation.as_ref())
+                        .await
+                    {
                         Ok(attested) => Ok(attested.root()),
                         Err(AttestError::Client(e)) => Err(Some(format!(
                             "could not reach the validator ({e}); creating the account offline"
                         ))),
+                        Err(AttestError::OtherConsensus(e)) => {
+                            return Err(Error::OtherConsensus(e));
+                        }
                         Err(_) => Err(Some(
                             "the pinned validator did not attest the vRPC's root; ignoring it"
                                 .to_string(),
                         )),
                     },
+                    Err(rpc::ClientError::OtherConsensus(e)) => {
+                        return Err(Error::OtherConsensus(e));
+                    }
                     Err(e) => Err(Some(format!(
                         "could not reach the vRPC ({e}); creating the account offline"
                     ))),
@@ -647,6 +674,7 @@ impl WalletService {
             clock: default_clock(),
             listeners: Vec::new(),
             seen: HashSet::new(),
+            consensus_checked: false,
         };
         service.persist().await?;
         let created = Created {
@@ -664,7 +692,7 @@ impl WalletService {
         transport: SharedTransport,
         storage: Box<dyn Storage>,
     ) -> Result<Self, Error> {
-        check_uniqueness_window(network.uniqueness_window)?;
+        network.consensus.check_bounds()?;
         let bytes = storage
             .load()
             .await?
@@ -678,6 +706,7 @@ impl WalletService {
             clock: default_clock(),
             listeners: Vec::new(),
             seen: HashSet::new(),
+            consensus_checked: false,
         })
     }
 
@@ -992,7 +1021,9 @@ impl WalletService {
     /// has gone stale — no block will ever accept it — does the wallet prove
     /// it dead against the validator's root, drop it, and sign afresh, once. A sigil is persisted before it is
     /// submitted, so whatever the publisher answers a retry resends that
-    /// same sigil; any other submit failure leaves it pending.
+    /// same sigil; any other submit failure leaves it pending. Before its
+    /// first submission the wallet checks the publisher runs its consensus:
+    /// the same version, `A` and `B`.
     ///
     /// A fresh signing first proves the next nullifier unspent over the
     /// key's lifetime and moves the wallet onto the root that range reaches,
@@ -1028,6 +1059,18 @@ impl WalletService {
                     tx
                 }
             };
+            if !self.consensus_checked {
+                let status = publisher.status().await?;
+                self.network
+                    .consensus
+                    .same_as(&Consensus {
+                        version: status.consensus_version,
+                        max_anchor_age: status.max_anchor_age,
+                        uniqueness_window: status.uniqueness_window,
+                    })
+                    .map_err(Error::OtherConsensus)?;
+                self.consensus_checked = true;
+            }
             match publisher.submit(&tx).await {
                 // The receipt: the publisher's promise that this sigil will
                 // be ingested.
@@ -1105,11 +1148,15 @@ impl WalletService {
                 (range, Source::Archive)
             }
         };
-        let attested = proofs.validator.attest(&range.root).await?;
+        let attested = proofs
+            .validator
+            .attest_relayed(&range.response.root, range.attestation.as_ref())
+            .await?;
+        let range = range.response;
         self.wallet.verify_lifetime_uniqueness(
             &range,
             &attested,
-            self.network.uniqueness_window,
+            self.network.consensus.uniqueness_window,
         )?;
         // The range ends at the root the validator attested; the sigil anchors there.
         let advance = self.advance_ledger_state(proofs, attested.root()).await?;
@@ -1148,9 +1195,16 @@ impl WalletService {
                     ))?
             }
         };
-        let attested = proofs.validator.attest(&range.root).await?;
-        self.wallet
-            .abandon_dead_finalisation(&attested, &range, self.network.uniqueness_window)?;
+        let attested = proofs
+            .validator
+            .attest_relayed(&range.response.root, range.attestation.as_ref())
+            .await?;
+        self.wallet.abandon_dead_finalisation(
+            &attested,
+            &range.response,
+            self.network.consensus.uniqueness_window,
+            self.network.consensus.max_anchor_age,
+        )?;
         Ok(())
     }
 
@@ -1179,9 +1233,14 @@ impl WalletService {
                     .and_then(|range| range.range.tip_ordinal())
                     .expect("a pending sigil keeps a verified range");
                 let tip = proofs.vrpc.non_inclusion(&Nullifier::RESERVED).await?;
-                let since_anchor = tip.proof.block.ordinal.saturating_sub(anchor_block);
+                let since_anchor = tip
+                    .response
+                    .proof
+                    .block
+                    .ordinal
+                    .saturating_sub(anchor_block);
                 Ok(RatchetOutcome::NotLanded {
-                    blocks_until_stale: u64::from(glass_core::parameters::MAX_ANCHOR_AGE)
+                    blocks_until_stale: u64::from(self.network.consensus.max_anchor_age)
                         .saturating_sub(since_anchor),
                 })
             }
@@ -1209,7 +1268,10 @@ impl WalletService {
         proofs: &Proofs,
     ) -> Result<LedgerStateAdvance, Error> {
         let probe = proofs.vrpc.non_inclusion(&Nullifier::RESERVED).await?;
-        let tip = proofs.validator.attest(&probe.root).await?;
+        let tip = proofs
+            .validator
+            .attest_relayed(&probe.response.root, probe.attestation.as_ref())
+            .await?;
         let advance = self.advance_ledger_state(proofs, tip.root()).await?;
         self.persist().await?;
         Ok(advance)
@@ -1224,7 +1286,10 @@ impl WalletService {
         // The wallet holds the root its sigil was signed against, which is
         // before the sigil's block, so the advance onto the block's root is a
         // real gap and its consistency proof is fetched.
-        let attested = proofs.validator.attest(&publication.root).await?;
+        let attested = proofs
+            .validator
+            .attest_relayed(&publication.response.root, publication.attestation.as_ref())
+            .await?;
         let published_at = attested.root();
         let consistency = self.consistency_to(proofs, published_at).await?;
         // The pending range ends at the ledger state held, so the proof that
@@ -1238,11 +1303,11 @@ impl WalletService {
             chain: consistency.clone(),
         };
         self.wallet.ratchet(
-            &publication,
+            &publication.response,
             &attested,
             &consistency,
             exclusion,
-            self.network.uniqueness_window,
+            self.network.consensus.uniqueness_window,
         )?;
         if let Some(txid) = Self::locate_publication(proofs, &nullifier).await {
             self.wallet.link_publication(&nullifier, &txid);
@@ -1424,17 +1489,17 @@ impl WalletService {
     async fn verified_inclusion(
         proofs: &Proofs,
         nullifier: &Nullifier,
-    ) -> Result<Option<(InclusionResponse, Publication)>, Error> {
+    ) -> Result<Option<(AttestedResponse<InclusionResponse>, Publication)>, Error> {
         if let Some(proof) = proofs.vrpc.inclusion(nullifier).await? {
-            if !proof.verify(nullifier) {
+            if !proof.response.verify(nullifier) {
                 return Err(Error::InvalidProof(
                     "vRPC returned an invalid inclusion proof",
                 ));
             }
             let publication = Publication {
                 via: Source::Vrpc,
-                height: proof.block.height,
-                tip_height: proof.tip_height,
+                height: proof.response.block.height,
+                tip_height: proof.response.tip_height,
             };
             return Ok(Some((proof, publication)));
         }
@@ -1444,15 +1509,15 @@ impl WalletService {
         let Some(proof) = archive.inclusion(nullifier).await? else {
             return Ok(None);
         };
-        if !proof.verify(nullifier) {
+        if !proof.response.verify(nullifier) {
             return Err(Error::InvalidProof(
                 "archive returned an invalid inclusion proof",
             ));
         }
         let publication = Publication {
             via: Source::Archive,
-            height: proof.block.height,
-            tip_height: proof.tip_height,
+            height: proof.response.block.height,
+            tip_height: proof.response.tip_height,
         };
         Ok(Some((proof, publication)))
     }
@@ -1606,7 +1671,10 @@ impl WalletService {
              trusts, so it has to be checked against a validator-signed root that extends it",
         ))?;
         let probe = proofs.vrpc.non_inclusion(&Nullifier::RESERVED).await?;
-        let tip = proofs.validator.attest(&probe.root).await?;
+        let tip = proofs
+            .validator
+            .attest_relayed(&probe.response.root, probe.attestation.as_ref())
+            .await?;
         let tip_root = tip.root();
         let consistency = if tip_root == anchor {
             MmrConsistencyProof::identity()
@@ -1673,14 +1741,14 @@ impl WalletService {
     fn proofs_for(network: &Network, transport: &SharedTransport) -> Result<Option<Proofs>, Error> {
         match (&network.vrpc, network.validator, &network.validator_url) {
             (Some(vrpc), Some(validator), Some(validator_url)) => Ok(Some(Proofs {
-                vrpc: VrpcClient::with_transport(vrpc, transport.clone()),
-                archive: network
-                    .archive
-                    .as_ref()
-                    .map(|url| ArchiveClient::with_transport(url, transport.clone())),
+                vrpc: VrpcClient::with_transport(vrpc, network.consensus, transport.clone()),
+                archive: network.archive.as_ref().map(|url| {
+                    ArchiveClient::with_transport(url, network.consensus, transport.clone())
+                }),
                 validator: ValidatorClient::with_transport(
                     validator_url,
                     validator,
+                    network.consensus,
                     transport.clone(),
                 ),
             })),

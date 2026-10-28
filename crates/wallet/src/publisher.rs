@@ -17,10 +17,14 @@ pub struct PublisherClient {
 /// Status reported by a publisher's `/status` endpoint.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PublisherStatus {
+    /// The publisher's consensus version.
+    pub consensus_version: u32,
     /// Transactions accepted but not yet published to the DA layer.
     pub pending: usize,
     /// The publisher's uniqueness window `B`, in nullifier-bearing blocks.
     pub uniqueness_window: u32,
+    /// The publisher's maximum anchor age `A`, in nullifier-bearing blocks.
+    pub max_anchor_age: u32,
 }
 
 /// Errors talking to a publisher.
