@@ -13,31 +13,24 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
-import {
-  AnimatePresence,
-  MotionConfig,
-  animate,
-  motion,
-  useAnimate,
-  useIsPresent,
-  useMotionValue,
-  useReducedMotion,
-  useTransform,
-} from "motion/react";
+import { AnimatePresence, MotionConfig, motion, useAnimate, useIsPresent, useReducedMotion } from "motion/react";
 import * as wallet from "./client-wallet.js";
 import * as rendezvous from "./rendezvous.js";
 import "./qr-encoder.js";
 import { useCopyToClipboard } from "./components/interior/copy-button";
 import { FloatingLabelInput } from "./components/interior/floating-label";
+import { HoldToConfirm } from "./components/interior/hold-to-confirm";
 import { CollapsibleBanner } from "./components/interior/collapsible-banner";
 import { Modal } from "./components/interior/modal";
 import { Popover } from "./components/interior/popover";
 import { PressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
+import { useSnapCarousel } from "./components/interior/snap-carousel";
+import { ValueFlash } from "./components/interior/value-flash";
 import { MnemonicInput } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
-import { Collapse, FADE, IN, OUT, Pane, SPRING, Swap } from "./motion.jsx";
-import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, WalletCorners, WalletFrame, formatBtc } from "./shell.jsx";
+import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
+import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, formatDigits } from "./shell.jsx";
 
 const CACHE_KEY = "glass_app_cache";
 const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
@@ -54,8 +47,6 @@ const WALLET_FALLBACK_POLL_MS = 60000;
 const PRICE_POLL_MS = 60000;
 const MAX_SATS_DIGITS = 10;
 const MAX_USD_CENTS_DIGITS = 9;
-const SLIDE_SEND_THRESHOLD = 0.82;
-const SLIDE_KNOB = 44;
 const QR_SIZE = 220;
 
 // Storage
@@ -415,14 +406,7 @@ function QrCanvas({ text, onClick, label }) {
     ctx.fill(shield);
   }, [text]);
   return (
-    <motion.button
-      type="button"
-      onClick={onClick}
-      aria-label={label}
-      whileTap={{ scale: 0.98 }}
-      transition={SPRING}
-      className="rounded-[18px] border border-black bg-white p-2 shadow-[0_1px_2px_rgba(28,25,23,0.08),0_16px_36px_-22px_rgba(28,25,23,0.45)] outline-none focus-visible:border-black dark:border-white"
-    >
+    <PressDepth depth={3} tilt={4} onClick={onClick} aria-label={label} className="h-auto! bg-white! p-2! dark:border-white!">
       <motion.canvas
         ref={ref}
         initial={false}
@@ -431,7 +415,7 @@ function QrCanvas({ text, onClick, label }) {
         style={{ width: QR_SIZE, height: QR_SIZE }}
         className="block"
       />
-    </motion.button>
+    </PressDepth>
   );
 }
 
@@ -548,86 +532,6 @@ function ImportProof({ asText }) {
         </PressDepth>
       )}
     </>
-  );
-}
-
-function SlideToSend({ onConfirm }) {
-  const track = useRef(null);
-  const reduced = useReducedMotion();
-  const x = useMotionValue(0);
-  const [max, setMax] = useState(0);
-  const travel = useMotionValue(0);
-  const [done, setDone] = useState(false);
-  // The fill is as wide as the track and slides in behind the knob, its
-  // right end just past it: a transform, where a width would lay out the
-  // track on every frame of the drag.
-  const fill = useTransform(() => x.get() - travel.get());
-  const hint = useTransform(() => 1 - Math.min(1, x.get() / Math.max(1, travel.get() * 0.6)));
-
-  useLayoutEffect(() => {
-    const measure = () => {
-      const next = Math.max(0, track.current.clientWidth - SLIDE_KNOB - 8);
-      setMax(next);
-      travel.set(next);
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(track.current);
-    return () => observer.disconnect();
-  }, []);
-
-  const settle = (to) => animate(x, to, reduced ? { duration: 0 } : SPRING);
-  const finish = () => {
-    if (done) return;
-    if (onConfirm()) {
-      setDone(true);
-      settle(max);
-    } else {
-      settle(0);
-    }
-  };
-
-  return (
-    <div
-      ref={track}
-      className="relative h-[52px] select-none overflow-hidden rounded-[14px] border border-black bg-white p-1 shadow-[inset_0_1px_2px_rgba(28,25,23,0.07)] dark:border-white dark:bg-black dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.45)]"
-    >
-      <motion.div
-        aria-hidden
-        style={{ x: fill }}
-        className="absolute inset-0 rounded-[13px] bg-black dark:bg-white"
-      />
-      <motion.span
-        aria-hidden
-        style={{ opacity: done ? 1 : hint }}
-        className={`pointer-events-none absolute inset-0 grid place-items-center text-[14px] font-medium ${
-          done ? "text-white dark:text-black" : "text-black dark:text-white"
-        }`}
-      >
-        <Swap id={done ? "sent" : "slide"}>{done ? "Sent" : "Slide to send"}</Swap>
-      </motion.span>
-      <motion.button
-        type="button"
-        aria-label="Slide to send"
-        drag={done ? false : "x"}
-        dragConstraints={{ left: 0, right: max }}
-        dragElastic={0}
-        dragMomentum={false}
-        onDragEnd={() => (x.get() >= max * SLIDE_SEND_THRESHOLD ? finish() : settle(0))}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" || event.key === " ") {
-            event.preventDefault();
-            finish();
-          }
-        }}
-        style={{ x, width: SLIDE_KNOB, touchAction: "none" }}
-        className="relative z-10 grid h-full cursor-grab place-items-center rounded-[10px] border-2 border-white bg-black text-white dark:border-black shadow-[inset_0_1px_0_rgba(255,255,255,0.15),0_1px_2px_rgba(28,25,23,0.3)] outline-none focus-visible:ring-2 focus-visible:ring-black active:cursor-grabbing dark:bg-white dark:text-black"
-      >
-        <Swap id={done ? "check" : "arrow"}>
-          <Icon path={done ? CHECK_ICON : ARROW_ICON} className="size-6" />
-        </Swap>
-      </motion.button>
-    </div>
   );
 }
 
@@ -751,22 +655,9 @@ function ContactPicker({ contacts, onPick }) {
 }
 
 // What to do next, as a numbered list for the top section above the tab bar.
-function Steps({ items }) {
-  return (
-    <ol className="flex h-full flex-col justify-center gap-2">
-      {items.map((item, i) => (
-        <li key={item} className="flex items-center gap-3 text-[13.5px]">
-          <span className="grid size-6 shrink-0 place-items-center rounded-[7px] border border-black text-[12px] font-semibold tabular-nums text-black dark:border-white dark:text-white">{i + 1}</span>
-          <span>{item}</span>
-        </li>
-      ))}
-    </ol>
-  );
-}
-
 // Send: the number pad straight away, with the request it pays in the top
 // section above the tab bar (typed, pasted, scanned, or from a friend who
-// scans an invite), then slide to send.
+// scans an invite), then hold to send.
 function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
   const [mode, setMode] = useState("pad");
   const [address, setAddress] = useState("");
@@ -950,7 +841,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
 
   const top =
     mode === "pad" ? (
-      <motion.div key="pad" {...FADE} className="flex h-full items-start gap-2">
+      <Slide key="pad" dir={-1} className="absolute inset-0 flex items-start gap-2">
         <FloatingLabelInput
           label="Payment request"
           value={address}
@@ -984,31 +875,27 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
             <Icon path={QR_ICON} className="size-[18px]" />
           </PressDepth>
         </div>
-      </motion.div>
+      </Slide>
     ) : (
-      <motion.div key={mode} {...FADE} className="h-full">
-        <Steps
-          items={
-            mode === "scan"
-              ? ["Point the camera at a payment QR", "Pick the amount and slide to send"]
-              : ["Your friend scans this code", "A wallet opens on their phone", "You pick the amount and send"]
-          }
-        />
-      </motion.div>
+      <Slide key={mode} dir={1} className="absolute inset-0 grid place-items-center pb-4 text-[15px] font-semibold">
+        {mode === "scan" ? "Scan a payment QR" : "Your friend scans this"}
+      </Slide>
     );
+  // Scanning and inviting come in from the right, the pad back from the left.
+  const side = mode === "pad" ? -1 : 1;
 
   return (
     <>
       {header &&
         createPortal(
-          <AnimatePresence initial={false} mode="popLayout">
+          <AnimatePresence initial={false} custom={side}>
             {top}
           </AnimatePresence>,
           header,
         )}
-      <AnimatePresence initial={false} mode="popLayout">
+      <AnimatePresence initial={false} mode="popLayout" custom={side}>
         {mode === "scan" && (
-          <motion.div key="scan" {...FADE}>
+          <Slide key="scan" dir={1}>
             <Scanner
               onBack={() => setMode("pad")}
               onResult={(value) => {
@@ -1023,10 +910,10 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
                 }
               }}
             />
-          </motion.div>
+          </Slide>
         )}
         {mode === "invite" && (
-          <motion.div key="invite" {...FADE}>
+          <Slide key="invite" dir={1}>
             <InviteQr
               onBack={() => setMode("pad")}
               onReceiverReady={(invoice, room) => {
@@ -1035,10 +922,10 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
                 resolve(invoice);
               }}
             />
-          </motion.div>
+          </Slide>
         )}
         {mode === "pad" && (
-          <motion.div key="pad" {...FADE} className="flex min-h-0 flex-1 flex-col">
+          <Slide key="pad" dir={-1} className="flex min-h-0 flex-1 flex-col">
             <AmountLine
               amount={amount}
               price={price}
@@ -1079,9 +966,9 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
                           {at + 1} of {payments.length}
                         </span>
                       </Swap>
-                      <button type="button" aria-label="Remove this payment" onClick={drop} className="pl-0.5">
+                      <PressDepth depth={0} aria-label="Remove this payment" onClick={drop} className="h-5! w-5! border-0! px-0!">
                         <Icon path={CLOSE_ICON} className="size-[12px]" />
-                      </button>
+                      </PressDepth>
                     </span>
                     <span className="truncate">
                       {" · "}
@@ -1099,9 +986,11 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
             />
             <Keypad onPress={amount.press} />
             <div className="mt-2">
-              <SlideToSend onConfirm={confirm} />
+              <HoldToConfirm onConfirm={confirm} duration={700} resetAfter={1200} confirmLabel="Sent" className="h-[52px]! w-full! text-[14px]!">
+                Hold to send
+              </HoldToConfirm>
             </div>
-          </motion.div>
+          </Slide>
         )}
       </AnimatePresence>
     </>
@@ -1209,6 +1098,19 @@ function Keypad({ onPress, onDone, compact }) {
 
 // An amount as it is typed: each character keeps its place, counted from
 // the left, so a digit added at the end pops in and one deleted fades out.
+// interior's streaming-text caret: what is being typed.
+function TextCaret() {
+  return (
+    <span aria-hidden className="relative ml-1 inline-block h-[0.9em] w-0">
+      <motion.span
+        className="absolute inset-y-0 left-px block w-[3px] rounded-full bg-current"
+        animate={{ opacity: [1, 1, 0, 0] }}
+        transition={{ duration: 1.06, times: [0, 0.45, 0.5, 0.95], repeat: Infinity, ease: "linear" }}
+      />
+    </span>
+  );
+}
+
 function Typed({ text }) {
   return (
     <span className="relative inline-flex whitespace-pre">
@@ -1293,31 +1195,45 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
     if ((amount.sats || 0) !== (shown?.amount || 0)) ask(amount.sats, shown?.memo ?? "").catch(() => {});
   };
   const asked = editing ? amount.sats : (shown?.amount ?? 0);
+  // Being typed, the amount has a blinking caret after it; once taken, it
+  // flashes the way it moved.
   const top = (
-    <button
-      type="button"
-      onClick={toggle}
-      aria-label={editing ? "Show the request QR" : "Change the amount"}
-      className="flex h-full w-full flex-col items-center justify-center gap-1 pb-4"
-    >
-      <span
-        ref={amount.scope}
-        className="flex items-center text-[44px] font-semibold leading-none tracking-tight tabular-nums"
+    <div className="flex h-full items-center justify-center pb-4">
+      <PressDepth
+        depth={0}
+        tilt={3}
+        onClick={toggle}
+        aria-label={editing ? "Take this amount" : "Change the amount"}
+        className="h-auto! flex-col! gap-1! border-0! px-3! py-1!"
       >
-        <Swap id={editing ? `pad-${amount.inUsd}` : String(asked)}>
-          {editing ? <Typed text={amount.inUsd ? formatCurrencyCentsInput(amount.amountStr) : formatBtc(amount.sats)} /> : formatBtc(asked)}
-        </Swap>
-      </span>
-      <span className="h-5 text-[14px]">
-        <Swap id={editing ? "editing" : asked ? "asked" : "any"}>
-          {editing
-            ? `${amount.inUsd ? formatBtc(amount.sats) : formatUsd(amount.sats, price) || "$0.00"} · tap when done`
-            : asked
-              ? `${formatUsd(asked, price) || "Requested"} · tap to change`
-              : "Any amount · tap to change"}
-        </Swap>
-      </span>
-    </button>
+        <span ref={amount.scope} className="flex items-center text-[44px] font-semibold leading-none tracking-tight tabular-nums">
+          <Swap id={editing ? `pad-${amount.inUsd}` : "asked"}>
+            {editing ? (
+              <>
+                <Typed text={amount.inUsd ? formatCurrencyCentsInput(amount.amountStr) : formatBtc(amount.sats)} />
+                <TextCaret />
+              </>
+            ) : (
+              <>
+                <span aria-hidden className="pr-[0.2em]">₿</span>
+                <ValueFlash value={asked} format={formatDigits} label="Requested in ₿" className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
+              </>
+            )}
+          </Swap>
+        </span>
+        <span className="h-5 text-[14px] font-normal">
+          <Swap id={editing ? "editing" : asked ? "asked" : "any"}>
+            {editing
+              ? amount.inUsd
+                ? formatBtc(amount.sats)
+                : formatUsd(amount.sats, price) || "$0.00"
+              : asked
+                ? formatUsd(asked, price) || ""
+                : "Any amount"}
+          </Swap>
+        </span>
+      </PressDepth>
+    </div>
   );
   return (
     <>
@@ -1339,10 +1255,10 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
         </>,
         foot,
       )}
-    <Pager page={page} onPage={setPage} labels={["Request QR", "Requests"]} locked={editing}>
-      <AnimatePresence initial={false} mode="popLayout">
+    <Pager page={page} onPage={setPage} locked={editing}>
+      <AnimatePresence initial={false} mode="popLayout" custom={editing ? 1 : -1}>
         {editing ? (
-          <motion.div key="pad" {...FADE} className="flex flex-col gap-2">
+          <Slide key="pad" dir={1} className="flex flex-col gap-2">
             {price ? (
               <div className="flex justify-end">
                 <SegmentedControl
@@ -1358,9 +1274,9 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
               </div>
             ) : null}
             <Keypad onPress={amount.press} onDone={toggle} />
-          </motion.div>
+          </Slide>
         ) : (
-        <motion.div key="qr" {...FADE} className="flex flex-col items-center gap-2.5">
+        <Slide key="qr" dir={-1} className="flex flex-col items-center gap-2.5">
           {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
           <QrCanvas text={current ? `scsv:${current}`.toUpperCase() : link} onClick={() => copy(uri)} label="Copy payment request" />
           {/* One line: the courier never wraps, and the message gives way first. */}
@@ -1388,7 +1304,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
               </TextAction>
             )}
           </div>
-        </motion.div>
+        </Slide>
         )}
       </AnimatePresence>
         <div className="flex min-h-0 flex-1 flex-col gap-3">
@@ -1405,88 +1321,33 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   );
 }
 
-// Two pages side by side: swiped between, the second also a tap on the
-// chevron at the right edge of the first. A swipe past a quarter of the width, or a
-// flick, turns the page; vertical scrolling inside a page still works.
-// `locked`: no swipe and no chevron, while the first page is busy.
-function Pager({ page, onPage, labels, locked, children }) {
-  const frame = useRef(null);
-  const [width, setWidth] = useState(0);
-  const x = useMotionValue(0);
-  const reduced = useReducedMotion();
-  useLayoutEffect(() => {
-    const measure = () => {
-      const next = frame.current.clientWidth;
-      setWidth(next);
-      x.set(-page * next);
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(frame.current);
-    return () => observer.disconnect();
-  }, []);
-  useEffect(() => {
-    animate(x, -page * width, reduced ? { duration: 0 } : SPRING);
-  }, [page, width]);
-  const settle = (_, { offset, velocity }) => {
-    const next = offset.x < -width / 4 || velocity.x < -400 ? 1 : offset.x > width / 4 || velocity.x > 400 ? 0 : page;
-    if (next === page) animate(x, -page * width, SPRING);
-    else onPage(next);
-  };
+// Two pages side by side on interior's snap carousel: swiped between, or
+// turned by `page`; vertical scrolling inside a page still works. `locked`:
+// no swipe while the first page is busy.
+function Pager({ page, onPage, locked, children }) {
+  const car = useSnapCarousel({ count: 2, index: page, onIndexChange: onPage, gap: 16, disabled: locked });
   return (
-    <div ref={frame} className="relative flex min-h-0 flex-1 overflow-hidden">
-      <motion.div
-        drag={locked ? false : "x"}
-        dragDirectionLock
-        dragConstraints={{ left: -width, right: 0 }}
-        dragElastic={0.12}
-        dragMomentum={false}
-        onDragEnd={settle}
-        style={{ x, width: width * 2, touchAction: "pan-y" }}
-        className="flex min-h-0 flex-1"
-      >
+    <div ref={car.viewportRef} {...car.viewportProps} aria-label="Request" className="relative flex min-h-0 flex-1 overflow-hidden outline-none">
+      <motion.div {...car.trackProps} className="flex min-h-0 w-full flex-1">
         {children.map((child, i) => (
-          <div key={i} inert={i !== page} style={{ width }} className="relative flex min-h-0 shrink-0 flex-col">
+          <div key={i} inert={i !== car.index} className="relative flex min-h-0 w-full shrink-0 flex-col">
             {child}
           </div>
         ))}
       </motion.div>
-      {/* Only toward the second page: back is a swipe, as one would guess. */}
-      <AnimatePresence initial={false}>
-        {page === 0 && !locked && (
-          <motion.button
-            key="next"
-            type="button"
-            {...FADE}
-            onClick={() => onPage(1)}
-            aria-label={labels[1]}
-            className="absolute right-0 top-[86px] px-1 py-2"
-          >
-            {/* A tall chevron: as wide as an icon, twice as high. */}
-            <svg viewBox="0 0 24 48" aria-hidden="true" className="h-12 w-6" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-              <polyline points="8 6 17 24 8 42" />
-            </svg>
-          </motion.button>
-        )}
-      </AnimatePresence>
     </div>
   );
 }
 
-// An action as text with its icon, not a button: under the request QR.
-function TextAction({ icon, onClick, disabled, children }) {
+// An action as text with its icon.
+function TextAction({ icon, onClick, disabled, children, label }) {
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
-      className="inline-flex items-center gap-1.5 font-semibold disabled:opacity-40"
-    >
+    <PressDepth depth={0} onClick={onClick} disabled={disabled} aria-label={label} className={TEXT_ACTION}>
       <Swap id={icon}>
         <Icon path={icon} className="size-[14px]" />
       </Swap>
       <Swap id={String(children)}>{children}</Swap>
-    </button>
+    </PressDepth>
   );
 }
 
@@ -1582,7 +1443,6 @@ function MessagePart({ value, onDone }) {
         }}
         className="flex flex-col gap-1.5"
       >
-        <p className="px-0.5 text-[11.5px] leading-snug">The payer sees it with the request.</p>
         <FloatingLabelInput label="Message" value={memo} onChange={setMemo} maxLength={60} autoComplete="off" inputRef={input} />
       </form>
     </LinePart>
@@ -1615,13 +1475,10 @@ function CourierMenu({ courier, label, onPick }) {
     setBusy(false);
   };
   const others = courier.known.filter((c) => c !== courier.standard);
-  const Option = ({ value, title, detail }) => (
-    <PressDepth onClick={() => pick(value)} disabled={busy} className="h-auto! w-full justify-start! py-2! text-left">
+  const Option = ({ value, title }) => (
+    <PressDepth onClick={() => pick(value)} disabled={busy} wrapperClassName="w-full" className="h-auto! w-full justify-start! py-2! text-left">
       <span className="flex w-full items-center justify-between gap-2">
-        <span className="flex min-w-0 flex-col">
-          <span className="truncate text-[13.5px] font-medium">{title}</span>
-          {detail && <span className="text-[11.5px] font-normal">{detail}</span>}
-        </span>
+        <span className="truncate text-[13.5px] font-medium">{title}</span>
         {courier.current === value && <Icon path={CHECK_ICON} className="size-[15px] shrink-0" />}
       </span>
     </PressDepth>
@@ -1651,12 +1508,11 @@ function CourierMenu({ courier, label, onPick }) {
       }
     >
       <div className="flex flex-col gap-1.5">
-        <p className="px-0.5 text-[11.5px] leading-snug">Payers' wallets post your coin proofs to the courier your requests name.</p>
-        {courier.standard && <Option value={courier.standard} title={hostOf(courier.standard)} detail="This network's courier" />}
+        {courier.standard && <Option value={courier.standard} title={hostOf(courier.standard)} />}
         {others.map((c) => (
-          <Option key={c} value={c} title={hostOf(c)} detail="Added here" />
+          <Option key={c} value={c} title={hostOf(c)} />
         ))}
-        <Option value={null} title="No courier" detail="Payers send the proof as a file" />
+        <Option value={null} title="No courier" />
         <AnimatePresence initial={false} mode="popLayout">
           {adding ? (
             <motion.form
@@ -1669,7 +1525,7 @@ function CourierMenu({ courier, label, onPick }) {
               className="flex items-start gap-1.5"
             >
               <FloatingLabelInput
-                label="Courier URL (https://…)"
+                label="Courier URL"
                 value={url}
                 onChange={(value) => {
                   setUrl(value);
@@ -1718,7 +1574,13 @@ function RequestList({ requests, onPick }) {
           <AnimatePresence initial={false} mode="popLayout">
             {requests.map((entry) => (
               <motion.li key={entry.request} layout="position" {...FADE} transition={SPRING} className="border-b border-black dark:border-white">
-                <button type="button" onClick={() => onPick(entry)} className="flex w-full items-start justify-between gap-3 px-3.5 py-3 text-left">
+                <PressDepth
+                  depth={0}
+                  tilt={2}
+                  onClick={() => onPick(entry)}
+                  wrapperClassName="w-full"
+                  className="h-auto! w-full items-start! justify-between! gap-3! rounded-none! border-0! px-3.5! py-3! text-left font-normal!"
+                >
                   <div className="min-w-0">
                     <div className="text-[14px] font-medium tabular-nums">{entry.amount ? formatBtc(entry.amount) : "Any amount"}</div>
                     {entry.memo && <div className="truncate text-[12px]">{entry.memo}</div>}
@@ -1730,7 +1592,7 @@ function RequestList({ requests, onPick }) {
                   <div className="shrink-0 text-[13px] font-medium">
                     <Swap id={requestState(entry)}>{requestState(entry)}</Swap>
                   </div>
-                </button>
+                </PressDepth>
               </motion.li>
             ))}
           </AnimatePresence>
@@ -1850,7 +1712,7 @@ function BackupWords() {
         open={open}
         onClose={() => setOpen(false)}
         title="Your 12 backup words"
-        description="Write them down in order and keep them offline. They restore the keys, not the balance: save the wallet file too, and keep it as safe. Anyone with either can spend this wallet."
+        description="Keep them offline, and save the wallet file too: the words alone do not restore the balance. Anyone with either can spend this wallet."
         footer={
           <>
             <PressDepth onClick={() => wallet.saveKeyfile().catch(() => {})}>Save wallet file</PressDepth>
@@ -1926,9 +1788,9 @@ function ContactLabel({ tx, contacts, onName, onPay }) {
       align="start"
       className="w-[248px] p-2.5!"
       trigger={
-        <button type="button" className="text-left outline-none focus-visible:font-semibold">
+        <PressDepth depth={0} className="h-auto! justify-start! border-0! px-0! text-[14px]!">
           <Swap id={label}>{label}</Swap>
-        </button>
+        </PressDepth>
       }
     >
       <form
@@ -2236,7 +2098,6 @@ function App() {
           landing: true,
           resending: true,
           title: `Sending ${formatBtc(amount)}`,
-          detail: "The publisher did not answer; the wallet sends it again.",
         });
         refresh();
         return;
@@ -2288,7 +2149,6 @@ function App() {
           landing: true,
           resending: true,
           title: `Sending ${formatBtc(total)} to ${batch.length} payees`,
-          detail: "The publisher did not answer; the wallet sends it again.",
         });
         refresh();
         return;
@@ -2415,6 +2275,7 @@ function App() {
           <motion.div key="wallet" {...FADE}>
             <WalletFrame
               tab={tab}
+              dir={shift}
               onSelect={selectTab}
               foot={
                 tab === "activity" ? (
@@ -2424,19 +2285,19 @@ function App() {
                 ) : null
               }
               top={
-                <AnimatePresence initial={false}>
-                  <motion.div
+                <AnimatePresence initial={false} custom={shift}>
+                  <Slide
                     key={tab === "send" ? `send-${sendStart.key}` : tab === "request" ? "request" : "balance"}
                     ref={tab === "send" ? (el) => el && setSendTop(el) : tab === "request" ? (el) => el && setRequestTop(el) : undefined}
-                    {...FADE}
+                    dir={shift}
                     className="absolute inset-0"
                   >
                     {tab === "activity" && <Balance key={balanceRead} balance={balance} usd={formatUsd(balance, price)} />}
-                  </motion.div>
+                  </Slide>
                 </AnimatePresence>
               }
             >
-              <div className="relative flex min-h-0 flex-1 flex-col">
+              <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
                 <AnimatePresence initial={false} mode="popLayout" custom={shift}>
                   <Pane key={tab === "send" ? `send-${sendStart.key}` : tab} dir={shift}>
                     {tab === "activity" && (

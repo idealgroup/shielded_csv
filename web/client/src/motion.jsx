@@ -5,6 +5,7 @@
 // turns the movement off for reduced motion, leaving the fades.
 
 import { AnimatePresence, motion, useIsPresent } from "motion/react";
+import { DISCLOSE, useAutoHeight } from "./components/interior/accordion";
 
 export const SPRING = { type: "spring", stiffness: 520, damping: 34, mass: 0.45 };
 export const IN = { duration: 0.18, ease: [0.23, 1, 0.32, 1] };
@@ -34,41 +35,57 @@ export function Swap({ id, className = "", children }) {
 }
 
 // A section that opens to its height as it appears and closes as it goes,
-// so what is below it moves rather than jumps.
+// so what is below it moves rather than jumps: interior's accordion panel,
+// its measured height and its spring.
 export function Collapse({ children }) {
+  const { ref, height, ready } = useAutoHeight();
   return (
     <motion.div
       initial={{ height: 0, opacity: 0 }}
-      animate={{ height: "auto", opacity: 1, transition: { height: SPRING, opacity: IN } }}
-      exit={{ height: 0, opacity: 0, transition: { height: SPRING, opacity: OUT } }}
+      animate={{ height: ready ? height : "auto", opacity: 1, transition: { height: DISCLOSE, opacity: IN } }}
+      exit={{ height: 0, opacity: 0, transition: { height: DISCLOSE, opacity: OUT } }}
       style={{ overflow: "hidden" }}
+    >
+      <div ref={ref}>{children}</div>
+    </motion.div>
+  );
+}
+
+// One view giving way to the next, as a swipe: the new one comes in from
+// the side of `dir` (1 from the right, -1 from the left) as the old one goes
+// out the other, on the snap carousel's spring, both fading a little. Its
+// AnimatePresence takes `custom={dir}` and mode="popLayout", so the old one
+// leaves with the newest direction and out of the layout. Only the part
+// that changes slides; its frame clips it. A leaving view takes no taps.
+const SLIDE = {
+  enter: (dir) => ({ opacity: 0, x: `${dir * 100}%` }),
+  shown: { opacity: 1, x: 0, transition: { x: SPRING, opacity: { duration: 0.22 } } },
+  gone: (dir) => ({ opacity: 0, x: `${dir * -100}%`, transition: { x: SPRING, opacity: { duration: 0.22 } } }),
+};
+
+export function Slide({ ref, dir, className = "", children }) {
+  const present = useIsPresent();
+  return (
+    <motion.div
+      ref={ref}
+      custom={dir}
+      variants={SLIDE}
+      initial="enter"
+      animate="shown"
+      exit="gone"
+      inert={!present}
+      className={className}
     >
       {children}
     </motion.div>
   );
 }
 
-// A tab's pane. A leaving pane takes no taps.
-const PANE = {
-  enter: (dir) => ({ opacity: 0, x: dir * 24 }),
-  shown: { opacity: 1, x: 0, transition: { x: SPRING, opacity: IN } },
-  gone: (dir) => ({ opacity: 0, x: dir * -12, transition: OUT }),
-};
-
+// A tab's pane.
 export function Pane({ ref, dir, children }) {
-  const present = useIsPresent();
   return (
-    <motion.div
-      ref={ref}
-      custom={dir}
-      variants={PANE}
-      initial="enter"
-      animate="shown"
-      exit="gone"
-      inert={!present}
-      className="relative flex min-h-0 flex-1 flex-col overflow-y-auto"
-    >
+    <Slide ref={ref} dir={dir} className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto">
       {children}
-    </motion.div>
+    </Slide>
   );
 }

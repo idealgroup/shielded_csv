@@ -16,7 +16,10 @@ import { PressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { ValueFlash } from "./components/interior/value-flash";
 import { Collapse, FADE, IN, Pane, SPRING, Swap } from "./motion.jsx";
-import { formatDigits } from "./shell.jsx";
+import { TEXT_ACTION, formatDigits } from "./shell.jsx";
+
+// A PressDepth that reads as text: no border, no depth.
+const GHOST = "h-auto! border-0! px-0! py-0.5!";
 
 const network = JSON.parse(document.getElementById("network").textContent);
 const API = network.explorer_api;
@@ -110,9 +113,16 @@ function useExplorer() {
 function TxLink({ txid }) {
   const text = <span className="break-all font-mono">{txid}</span>;
   return DA_EXPLORER ? (
-    <a href={`${DA_EXPLORER}/tx/${txid}`} target="_blank" rel="noreferrer" className="font-medium">
+    <PressDepth
+      depth={0}
+      tilt={2}
+      onClick={() => window.open(`${DA_EXPLORER}/tx/${txid}`, "_blank", "noreferrer")}
+      aria-label={`Transaction ${txid}`}
+      wrapperClassName="max-w-full"
+      className={`${GHOST} justify-start! text-left text-[12px]! font-medium!`}
+    >
       {text}
-    </a>
+    </PressDepth>
   ) : (
     text
   );
@@ -122,7 +132,7 @@ function Sigil({ nullifier, yours }) {
   return (
     <div className="flex items-center justify-between gap-2 font-mono text-[12.5px]">
       <span title={nullifier}>{short(nullifier)}</span>
-      {yours && <span className="rounded-[6px] border border-current px-1.5 font-sans text-[11px] font-medium">Yours</span>}
+      {yours && <span className="font-sans text-[12px] font-semibold">Yours</span>}
     </div>
   );
 }
@@ -189,24 +199,26 @@ function Annex({ txid, mine }) {
     get(`/bundle/${txid}`).then(setBundle, () => setBundle(null));
   }, [txid]);
   if (bundle === undefined) return <p className="text-[12px]">Reading the annex…</p>;
-  if (bundle === null) return <p className="text-[12px]">This node does not hold this transaction's annex.</p>;
+  if (bundle === null) return <p className="text-[12px]">Annex not held by this node</p>;
   const parts = annexParts(bundle, mine);
   const detail = parts.find((p) => p.key === picked);
   return (
     <div className="mt-1.5 flex flex-col gap-2">
-      <div className="text-[12px]">Taproot annex, {bundle.bytes} bytes. Tap a part.</div>
-      <div className="flex flex-wrap gap-x-1.5 gap-y-1 font-mono text-[12px]">
+      <div className="text-[12px]">Taproot annex · {bundle.bytes} bytes</div>
+      <div className="flex flex-wrap gap-x-1 gap-y-1 font-mono text-[12px]">
         {parts.map((part) => (
-          <button
+          <PressDepth
             key={part.key}
-            type="button"
+            depth={0}
+            tilt={3}
             onClick={() => setPicked(part.key === picked ? null : part.key)}
-            className={`rounded-[5px] px-1 ${part.yours ? "bg-black text-white dark:bg-white dark:text-black" : ""} ${
-              part.key === picked ? "font-bold" : ""
+            aria-label={part.title}
+            className={`${GHOST} px-1! font-mono! text-[12px]! ${part.yours ? "bg-black! text-white! dark:bg-white! dark:text-black!" : ""} ${
+              part.key === picked ? "font-bold!" : "font-normal!"
             }`}
           >
             {part.text}
-          </button>
+          </PressDepth>
         ))}
       </div>
       <AnimatePresence initial={false}>
@@ -279,12 +291,18 @@ function Gap({ from, to }) {
   const heights = Array.from({ length: Math.min(count, GAP_LIST_MAX) }, (_, i) => from - i);
   return (
     <motion.li layout="position" {...FADE} transition={SPRING} className="border-b border-dashed border-black px-3.5 py-2 dark:border-white">
-      <button type="button" onClick={() => setOpen(!open)} className="flex w-full items-baseline justify-between text-left text-[12px]">
+      <PressDepth
+        depth={0}
+        tilt={2}
+        onClick={() => setOpen(!open)}
+        wrapperClassName="w-full"
+        className={`${GHOST} w-full justify-between! text-[12px]! font-normal!`}
+      >
         <span className="tabular-nums">
           {count === 1 ? `Block ${formatDigits(from)}` : `Blocks ${formatDigits(from)} – ${formatDigits(to)}`}
         </span>
         <span>{count === 1 ? "no sigils" : `${count} blocks, no sigils`}</span>
-      </button>
+      </PressDepth>
       <AnimatePresence initial={false}>
         {open && (
           <Collapse key="heights">
@@ -339,7 +357,7 @@ function Landed({ blocks, scanned, mine, more, onMore }) {
 function Pending({ pending, mine }) {
   const { queued, in_flight } = pending;
   if (!queued.length && !in_flight) {
-    return <Frame><Empty>Nothing on its way: every sigil the publisher accepted has landed</Empty></Frame>;
+    return <Frame><Empty>Nothing pending</Empty></Frame>;
   }
   return (
     <Frame>
@@ -368,7 +386,6 @@ function Pending({ pending, mine }) {
                 <span className="text-[14px] font-medium">Preconfirmed</span>
                 <span className="text-[12px]">{sigils(queued.length)}</span>
               </div>
-              <p className="text-[12px]">Accepted with a receipt, waiting for the next bundle</p>
               <div className="mt-1.5 flex flex-col gap-0.5">
                 {queued.map((n) => (
                   <Sigil key={n} nullifier={n} yours={mine.has(n)} />
@@ -415,7 +432,7 @@ function Yours({ mine, blocks, pending, focus }) {
   if (!list.length) {
     return (
       <Frame>
-        <Empty>No sigils from this browser's wallet yet. Its sigils show here once it has sent a payment.</Empty>
+        <Empty>No sigils from this wallet yet</Empty>
       </Frame>
     );
   }
@@ -477,14 +494,14 @@ function Explorer() {
           <div className="h-5 text-[13px]">
             <Swap id={error || "ok"}>
               {error ||
-                `Last block scanned${status?.marker ? ` · marker ${status.marker}` : ""}${waiting ? ` · ${waiting} on the way` : ""}`}
+                `Last block scanned${waiting ? ` · ${waiting} pending` : ""}`}
             </Swap>
           </div>
         </section>
         <div className="py-3">
           <SegmentedControl label="Explorer" options={TABS} value={tab} onValueChange={select} className="w-full" />
         </div>
-        <div className="relative flex min-h-0 flex-1 flex-col">
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
           <AnimatePresence initial={false} mode="popLayout" custom={shift}>
             <Pane key={tab} dir={shift}>
               {tab === "landed" && (
@@ -496,9 +513,9 @@ function Explorer() {
           </AnimatePresence>
         </div>
         <div className="mt-3 flex justify-center">
-          <a href="/" className="text-[13px] font-semibold">
+          <PressDepth depth={0} onClick={() => location.assign("/")} className={TEXT_ACTION}>
             Back to the wallet
-          </a>
+          </PressDepth>
         </div>
       </div>
     </main>

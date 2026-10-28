@@ -5,9 +5,10 @@
 
 import { AnimatePresence, motion } from "motion/react";
 import { HoldToConfirm } from "./components/interior/hold-to-confirm";
+import { PressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { ValueFlash } from "./components/interior/value-flash";
-import { FADE, IN } from "./motion.jsx";
+import { IN, Slide } from "./motion.jsx";
 
 export const TABS = [
   { value: "activity", label: "Activity" },
@@ -23,7 +24,7 @@ export function formatBtc(amount) {
   return "₿ " + Number(amount).toLocaleString("en-US").replace(/,/g, " ");
 }
 
-export function WalletFrame({ tab, onSelect, top, foot, children }) {
+export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
   // The page never scrolls: the wallet is a block as tall as a small phone's
   // screen allows, centred, so a taller screen pads it above and below rather
   // than stretching it. Each tab's top section, its pane, the tab's own two
@@ -34,17 +35,17 @@ export function WalletFrame({ tab, onSelect, top, foot, children }) {
   return (
     <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
       <div className="flex h-full max-h-[524px] min-h-0 flex-col">
-        <div className="relative h-[92px] shrink-0">
+        <div className="relative h-[92px] shrink-0 overflow-hidden">
           {top}
         </div>
         <div className="h-2 shrink-0" />
         {children}
-        <div className="relative mt-1 h-9 shrink-0">
-          <AnimatePresence initial={false}>
+        <div className="relative mt-1 h-9 shrink-0 overflow-hidden">
+          <AnimatePresence initial={false} custom={dir}>
             {foot && (
-              <motion.div key={tab} {...FADE} className="absolute inset-0 flex items-center justify-between text-[12.5px]">
+              <Slide key={tab} dir={dir} className="absolute inset-0 flex items-center justify-between text-[12.5px]">
                 {foot}
-              </motion.div>
+              </Slide>
             )}
           </AnimatePresence>
         </div>
@@ -98,18 +99,21 @@ export function NoTransactions() {
   return <p className="py-10 text-center text-[13px] text-black dark:text-white">No transactions yet</p>;
 }
 
-// Activity's foot: the backup on the left, the explorer on the right, as
-// text rather than buttons.
+// A PressDepth without its border or depth, so an action reads as text and
+// still gives under the finger.
+export const TEXT_ACTION = "h-7! gap-1.5! border-0! px-1.5! text-[12.5px]! font-semibold!";
+
+// Activity's foot: the backup on the left, the explorer on the right.
 export function WalletCorners({ backup }) {
   return (
     <>
       {backup}
-      <a href="/explorer" className="inline-flex items-center gap-1.5 px-1.5 text-[12.5px] font-semibold">
+      <PressDepth depth={0} onClick={() => location.assign("/explorer")} className={TEXT_ACTION}>
         <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
           <path d={EXPLORE_ICON} />
         </svg>
         Explorer
-      </a>
+      </PressDepth>
     </>
   );
 }
@@ -126,7 +130,7 @@ export function BackupWordsButton({ onClick }) {
       duration={1000}
       resetAfter={600}
       confirmLabel="Backup"
-      className="h-7! border-transparent! bg-transparent! px-1.5! text-[12.5px]! font-semibold! dark:border-transparent! dark:bg-transparent!"
+      className="h-7! border-0! bg-transparent! px-1.5! text-[12.5px]! font-semibold! dark:bg-transparent!"
     >
       <span className="flex items-center gap-2">
         <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">

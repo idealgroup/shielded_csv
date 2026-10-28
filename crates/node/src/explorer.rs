@@ -87,7 +87,11 @@ where
                         .iter()
                         .filter_map(|h| serde_json::to_value(h).ok())
                         .collect(),
-                    nullifiers: bundle.nullifiers.iter().map(ToString::to_string).collect(),
+                    nullifiers: bundle
+                        .nullifiers()
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect(),
                 }),
             }
         })
