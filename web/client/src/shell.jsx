@@ -3,11 +3,11 @@
 // (build.mjs), so Create on a first visit shows the wallet at once, before
 // any script has run.
 
-import { motion } from "motion/react";
+import { AnimatePresence, motion } from "motion/react";
 import { HoldToConfirm } from "./components/interior/hold-to-confirm";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { ValueFlash } from "./components/interior/value-flash";
-import { IN } from "./motion.jsx";
+import { FADE, IN } from "./motion.jsx";
 
 export const TABS = [
   { value: "activity", label: "Activity" },
@@ -26,14 +26,25 @@ export function formatBtc(amount) {
 export function WalletFrame({ tab, onSelect, top, corners, children }) {
   // The page never scrolls: the wallet is a block as tall as a small phone's
   // screen allows, centred, so a taller screen pads it above and below rather
-  // than stretching it. The backup and the explorer in the top corners, each
+  // than stretching it. The backup and the explorer in the top corners (on
+  // Activity), each
   // tab's top section, its pane, and the tab bar at the bottom, where the
   // thumb is: the same on every tab, so the bar never moves; a pane scrolls
   // inside if it must.
   return (
     <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
       <div className="flex h-full max-h-[524px] min-h-0 flex-col">
-        <div className="flex h-8 shrink-0 items-center justify-between">{corners}</div>
+        {/* Activity's alone; the row keeps its height on every tab, so the
+            tab bar stays put. */}
+        <div className="relative h-8 shrink-0">
+          <AnimatePresence initial={false}>
+            {tab === "activity" && (
+              <motion.div key="corners" {...FADE} className="absolute inset-0 flex items-center justify-between">
+                {corners}
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
         <div className="relative h-[92px] shrink-0">
           {top}
         </div>
