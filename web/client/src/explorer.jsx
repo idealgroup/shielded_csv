@@ -158,32 +158,32 @@ function bytes(hex) {
   return `${hex.slice(0, 6)}…${hex.slice(-4)}`;
 }
 
-// The annex as its parts, in order: each a token to tap, with what it holds
-// and means. Other accounts' sigils fold into one "…" per run; this
+// The annex as its parts, in order: each a token to tap, with what it is.
+// Other accounts' sigils fold into one "…" per run; this
 // browser's own are shown field by field.
 function annexParts(bundle, mine) {
   const parts = [
-    { key: "prefix", text: bundle.annex.prefix, title: "Annex prefix", value: `0x${bundle.annex.prefix}`, meaning: "Marks the last witness item of the first input as a Taproot annex (BIP 341). Bitcoin nodes relay it but do not interpret it." },
-    { key: "tag", text: bundle.annex.tag, title: "Data tag", value: `0x${bundle.annex.tag}`, meaning: "Application data: no Bitcoin consensus rule reads what follows." },
-    { key: "publisher", text: bytes(bundle.publisher), title: "Publisher key", value: bundle.publisher, meaning: "The permissioned publisher that signed this bundle. Nodes accept bundles only from the publisher key they pin." },
-    { key: "signature", text: bytes(bundle.signature), title: "Bundle signature", value: bundle.signature, meaning: "The publisher's BIP340 signature over every sigil in the bundle, so none can be added, dropped or changed." },
+    { key: "prefix", text: bundle.annex.prefix, title: "Annex prefix", meaning: "Marks a Taproot annex (BIP 341)." },
+    { key: "tag", text: bundle.annex.tag, title: "Data tag", meaning: "Application data, which Bitcoin ignores." },
+    { key: "publisher", text: bytes(bundle.publisher), title: "Publisher key", meaning: "The publisher that signed this bundle." },
+    { key: "signature", text: bytes(bundle.signature), title: "Bundle signature", meaning: "The publisher's signature over the whole bundle." },
   ];
   bundle.groups.forEach((group, g) => {
-    parts.push({ key: `anchor-${g}`, text: bytes(group.anchor), title: "Anchor", value: group.anchor, meaning: `The ledger root the ${sigils(group.count)} after it were made against, written once for the group. Each is to prove its key unspent up to this root; in this demo the proofs are stubs.` });
-    parts.push({ key: `count-${g}`, text: group.count.toString(16).padStart(2, "0"), title: "Sigils with this anchor", value: String(group.count), meaning: "One byte: how many sigils follow under this anchor." });
+    parts.push({ key: `anchor-${g}`, text: bytes(group.anchor), title: "Anchor", meaning: "The ledger root these sigils were made against." });
+    parts.push({ key: `count-${g}`, text: group.count.toString(16).padStart(2, "0"), title: "Sigil count", meaning: "How many sigils share this anchor." });
     let hidden = 0;
     const fold = (i) => {
       if (!hidden) return;
-      parts.push({ key: `others-${g}-${i}`, text: "…", title: hidden === 1 ? "Another account's sigil" : `${hidden} other accounts' sigils`, value: `${hidden * 128} bytes`, meaning: "Left out here. Each is a nullifier, a commitment and a signature: public, but nothing in them says whose they are." });
+      parts.push({ key: `others-${g}-${i}`, text: "…", title: hidden === 1 ? "Another account's sigil" : `${hidden} other accounts' sigils`, meaning: "Left out: nothing in them says whose they are." });
       hidden = 0;
     };
     group.sigils.forEach((sigil, i) => {
       if (!mine.has(sigil.nullifier)) return void (hidden += 1);
       fold(i);
       parts.push(
-        { key: `n-${sigil.nullifier}`, text: bytes(sigil.nullifier), yours: true, title: "Your sigil's nullifier", value: sigil.nullifier, meaning: "The one-time key your account spent in this finalisation. It is revealed once, and the ledger refuses it ever after: that is what stops a double spend." },
-        { key: `c-${sigil.nullifier}`, text: bytes(sigil.commitment), yours: true, title: "Your state commitment", value: sigil.commitment, meaning: "A hiding commitment to your account's new state. Your balance, coins and payees stay behind it." },
-        { key: `s-${sigil.nullifier}`, text: bytes(sigil.signature), yours: true, title: "Your sigil's signature", value: sigil.signature, meaning: "Your account's signature, with the spent key, over the commitment and the anchor." },
+        { key: `n-${sigil.nullifier}`, text: bytes(sigil.nullifier), yours: true, title: "Your sigil's nullifier", meaning: "The key your account spent: it can never be spent again." },
+        { key: `c-${sigil.nullifier}`, text: bytes(sigil.commitment), yours: true, title: "Your state commitment", meaning: "Hides your account's new state." },
+        { key: `s-${sigil.nullifier}`, text: bytes(sigil.signature), yours: true, title: "Your sigil's signature", meaning: "Your account's signature with the spent key." },
       );
     });
     fold(group.sigils.length);
@@ -228,7 +228,6 @@ function Annex({ txid, mine }) {
               <Swap id={detail.key} className="flex-col">
                 <span className="flex flex-col gap-1">
                   <span className="text-[13px] font-medium">{detail.title}</span>
-                  <span className="break-all font-mono">{detail.value}</span>
                   <span>{detail.meaning}</span>
                 </span>
               </Swap>
