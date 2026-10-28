@@ -1215,7 +1215,9 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
             {editing && amount.inUsd ? (
               <>
                 <Typed text={formatCurrencyCentsInput(amount.amountStr)} />
-                <TextCaret />
+                <span className="ml-1 inline-flex">
+                  <TextCaret />
+                </span>
               </>
             ) : (
               <>
