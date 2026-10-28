@@ -442,6 +442,16 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         }
     }
 
+    /// The bytes of a bundle this publisher published, found by the DA
+    /// handle of a transaction sent carrying it.
+    pub fn bundle_carried_by(&self, carried: impl Fn(&D::Handle) -> bool) -> Option<Vec<u8>> {
+        self.published
+            .iter()
+            .rev()
+            .find(|p| p.handles.iter().any(&carried))
+            .map(|p| p.bytes.clone())
+    }
+
     /// The bundle published and not yet ingested, if any.
     fn in_flight(&self) -> Option<&Published<D::Handle>> {
         self.published.last().filter(|p| !p.ingested)
@@ -796,6 +806,10 @@ mod tests {
         let in_flight = unconfirmed.in_flight.unwrap();
         assert_eq!(in_flight.nullifiers, vec![sigil(1).nullifier()]);
         assert_eq!(in_flight.handles, sent);
+        // The explorer reads the annex a transaction carried from the log.
+        let bytes = publisher.bundle_carried_by(|h| *h == sent[0]).unwrap();
+        assert_eq!(decode_bundle(&bytes).unwrap().sigils, vec![sigil(1)]);
+        assert!(publisher.bundle_carried_by(|_| false).is_none());
 
         scan(&mut publisher, 0);
         assert_eq!(

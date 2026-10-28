@@ -18,6 +18,12 @@
 //!   it sent and no scanned block holds yet as `{ txids, nullifiers }`
 //!   (`txids` empty until it is broadcast), or `null`. Both empty without a
 //!   co-located publisher.
+//! - `GET /bundle/{txid}` — the Taproot annex a transaction of this
+//!   publisher's carried, decoded: `{ annex: { prefix, tag }, publisher,
+//!   signature, groups: [{ anchor, count, sigils: [{ nullifier, commitment,
+//!   signature }] }], bytes }`, hex throughout, `bytes` the annex length.
+//!   From the co-located publisher's log, so `404` for a transaction it did
+//!   not send, or without a publisher.
 //! - `GET /publication/{nullifier}`, `GET /publications/{root}` — the
 //!   publication index's lookups, as the vRPC and archive serve them.
 
@@ -27,8 +33,9 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{Query, State},
-    response::IntoResponse,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
     routing::get,
 };
 use serde::{Deserialize, Serialize};
@@ -36,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use crate::da::NullifierDa;
 use crate::publications::PublicationIndex;
 use crate::publisher::server::SharedPublisher;
+use glass_core::claim::sigil::{anchor_groups, decode_bundle};
 use glass_core::ledger::SigilStore;
 
 const DEFAULT_LIMIT: usize = 20;
@@ -84,12 +92,37 @@ where
     })
 }
 
+/// Where the explorer reads the bundle bytes a transaction carried.
+pub type BundleSource =
+    Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send>> + Send + Sync>;
+
+/// The bundles in the publisher's log, by the id of a transaction that
+/// carried one: a handle serialises to its transaction id on Mutinynet.
+pub fn bundles_from<D, S>(publisher: SharedPublisher<D, S>) -> BundleSource
+where
+    D: NullifierDa + Send + 'static,
+    D::Handle: Send,
+    S: SigilStore + Send + 'static,
+{
+    Arc::new(move |txid| {
+        let publisher = publisher.clone();
+        Box::pin(async move {
+            let txid = serde_json::Value::String(txid);
+            publisher
+                .lock()
+                .await
+                .bundle_carried_by(|h| serde_json::to_value(h).is_ok_and(|v| v == txid))
+        })
+    })
+}
+
 #[derive(Clone)]
 struct ExplorerState {
     index: PublicationIndex,
     marker: String,
     scanned: Source<Option<u32>>,
     pending: Option<Source<Pending>>,
+    bundles: Option<BundleSource>,
 }
 
 /// The explorer router over the node's publication index, its last scanned
@@ -100,6 +133,7 @@ pub fn router(
     marker: String,
     scanned: Source<Option<u32>>,
     pending: Option<Source<Pending>>,
+    bundles: Option<BundleSource>,
 ) -> Router {
     let lookups = index.router();
     Router::new()
@@ -107,11 +141,13 @@ pub fn router(
         .route("/status", get(status))
         .route("/blocks", get(blocks))
         .route("/pending", get(pending_sigils))
+        .route("/bundle/{txid}", get(bundle))
         .with_state(ExplorerState {
             index,
             marker,
             scanned,
             pending,
+            bundles,
         })
         .merge(lookups)
         .layer(crate::rpc::cors())
@@ -150,6 +186,73 @@ async fn blocks(
 ) -> impl IntoResponse {
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
     Json(state.index.recent(q.before, limit))
+}
+
+/// The annex framing a bundle is published in (see `da::annex`).
+const ANNEX_PREFIX: &str = "50";
+const ANNEX_DATA_TAG: &str = "00";
+
+#[derive(Serialize)]
+struct AnnexView {
+    prefix: &'static str,
+    tag: &'static str,
+}
+
+#[derive(Serialize)]
+struct SigilView {
+    nullifier: String,
+    commitment: String,
+    signature: String,
+}
+
+#[derive(Serialize)]
+struct GroupView {
+    anchor: String,
+    count: usize,
+    sigils: Vec<SigilView>,
+}
+
+#[derive(Serialize)]
+struct BundleView {
+    annex: AnnexView,
+    publisher: String,
+    signature: String,
+    groups: Vec<GroupView>,
+    bytes: usize,
+}
+
+async fn bundle(State(state): State<ExplorerState>, Path(txid): Path<String>) -> Response {
+    let Some(bundles) = &state.bundles else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(bytes) = bundles(txid).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let bundle = decode_bundle(&bytes).expect("the log holds this publisher's bundles");
+    Json(BundleView {
+        annex: AnnexView {
+            prefix: ANNEX_PREFIX,
+            tag: ANNEX_DATA_TAG,
+        },
+        publisher: hex::encode(bundle.publisher.to_bytes()),
+        signature: hex::encode(bundle.sig.0.serialize()),
+        groups: anchor_groups(&bundle.sigils)
+            .map(|group| GroupView {
+                anchor: hex::encode(group[0].anchor),
+                count: group.len(),
+                sigils: group
+                    .iter()
+                    .map(|s| SigilView {
+                        nullifier: s.nullifier().to_string(),
+                        commitment: hex::encode(s.msg.0),
+                        signature: hex::encode(s.sig.0.serialize()),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        bytes: 2 + bytes.len(),
+    })
+    .into_response()
 }
 
 async fn pending_sigils(State(state): State<ExplorerState>) -> impl IntoResponse {

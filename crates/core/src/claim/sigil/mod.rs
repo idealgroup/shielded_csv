@@ -279,6 +279,15 @@ const GROUP_MAX: usize = u8::MAX as usize;
 /// Bytes per sigil inside an anchor group: its canonical form minus the anchor.
 const ENTRY_BYTES: usize = 32 + 32 + 64;
 
+/// A bundle's sigils as its encoding groups them: runs sharing an anchor, in
+/// publication order, split into groups of at most 255 (a group's count is
+/// one byte). What [`encode_bundle`] writes one anchor per.
+pub fn anchor_groups(sigils: &[Sigil]) -> impl Iterator<Item = &[Sigil]> {
+    sigils
+        .chunk_by(|a, b| a.anchor == b.anchor)
+        .flat_map(|run| run.chunks(GROUP_MAX))
+}
+
 /// Serialise a bundle for publication on the DA layer, each anchor written
 /// once per group of sigils sharing it:
 ///
@@ -297,15 +306,13 @@ pub fn encode_bundle(bundle: &Bundle) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(96 + bundle.sigils.len() * (33 + ENTRY_BYTES));
     bytes.extend_from_slice(&bundle.publisher.to_bytes());
     bytes.extend_from_slice(&bundle.sig.0.serialize());
-    for run in bundle.sigils.chunk_by(|a, b| a.anchor == b.anchor) {
-        for group in run.chunks(GROUP_MAX) {
-            bytes.extend_from_slice(&group[0].anchor);
-            bytes.push(group.len() as u8);
-            for sigil in group {
-                bytes.extend_from_slice(&sigil.nullifier().0);
-                bytes.extend_from_slice(&sigil.msg.0);
-                bytes.extend_from_slice(&sigil.sig.0.serialize());
-            }
+    for group in anchor_groups(&bundle.sigils) {
+        bytes.extend_from_slice(&group[0].anchor);
+        bytes.push(group.len() as u8);
+        for sigil in group {
+            bytes.extend_from_slice(&sigil.nullifier().0);
+            bytes.extend_from_slice(&sigil.msg.0);
+            bytes.extend_from_slice(&sigil.sig.0.serialize());
         }
     }
     bytes

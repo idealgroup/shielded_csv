@@ -1075,11 +1075,19 @@ where
                 PubHandle::Pruned(p) => explorer::pending_from(p),
                 PubHandle::Full(p) => explorer::pending_from(p),
             });
+        let bundles = services
+            .publisher
+            .as_ref()
+            .map(|handle| match handle.clone() {
+                PubHandle::Pruned(p) => explorer::bundles_from(p),
+                PubHandle::Full(p) => explorer::bundles_from(p),
+            });
         let router = explorer::router(
             services.index.clone(),
             s.marker.to_string(),
             scanned,
             pending,
+            bundles,
         );
         let addr = addr.clone();
         println!("explorer listening on http://{addr}");
