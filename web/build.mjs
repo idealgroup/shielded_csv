@@ -1,6 +1,7 @@
 // Build the web app into dist/: one bundle of the app and the wasm wallet
 // glue, the wasm, and an index.html that preloads them and carries the
-// Tailwind stylesheet and client/network.json inline. Files under
+// Tailwind stylesheet and client/network.json inline; and the block explorer,
+// explorer.html over its own bundle, sharing chunks with the app. Files under
 // dist/assets/ are named by their content hash, so the server lets browsers
 // keep them for good; every text and wasm file also gets .br and .gz siblings
 // for the server to send instead.
@@ -13,12 +14,13 @@ import zlib from "node:zlib";
 const DIST = "dist";
 const ASSETS = path.join(DIST, "assets");
 const ENTRY = "client/src/main.jsx";
+const EXPLORER_ENTRY = "client/src/explorer.jsx";
 
 fs.rmSync(DIST, { recursive: true, force: true });
 fs.mkdirSync(ASSETS, { recursive: true });
 
 const { metafile } = await esbuild.build({
-  entryPoints: [ENTRY],
+  entryPoints: [ENTRY, EXPLORER_ENTRY],
   bundle: true,
   splitting: true,
   format: "esm",
@@ -39,11 +41,15 @@ const { metafile } = await esbuild.build({
 });
 const outputs = Object.entries(metafile.outputs);
 const url = (file) => "/" + path.relative(DIST, file).split(path.sep).join("/");
-const [entryFile, entry] = outputs.find(([, out]) => out.entryPoint === ENTRY);
-const js = url(entryFile);
-const modulepreload = [entryFile, ...entry.imports.filter((i) => i.kind === "import-statement").map((i) => i.path)]
-  .map((file) => `<link rel="modulepreload" href="${url(file)}">`)
-  .join("\n    ");
+// An entry's script, and the modulepreload links for it and its chunks.
+const entryOf = (entryPoint) => {
+  const [file, out] = outputs.find(([, o]) => o.entryPoint === entryPoint);
+  const preload = [file, ...out.imports.filter((i) => i.kind === "import-statement").map((i) => i.path)]
+    .map((f) => `<link rel="modulepreload" href="${url(f)}">`)
+    .join("\n    ");
+  return { js: url(file), preload };
+};
+const { js, preload: modulepreload } = entryOf(ENTRY);
 const wasm = url(outputs.find(([file]) => file.endsWith(".wasm"))[0]);
 
 const cssTmp = path.join(DIST, "app.css");
@@ -92,6 +98,17 @@ const html = fs
   .replace("{{prerendered}}", prerendered)
   .replace("{{walletShell}}", walletShell);
 fs.writeFileSync(path.join(DIST, "index.html"), html);
+
+const explorer = entryOf(EXPLORER_ENTRY);
+fs.writeFileSync(
+  path.join(DIST, "explorer.html"),
+  fs
+    .readFileSync("client/explorer.html", "utf8")
+    .replace("{{css}}", () => css)
+    .replaceAll("{{js}}", explorer.js)
+    .replace("{{modulepreload}}", explorer.preload)
+    .replace("{{network}}", network),
+);
 
 for (const file of ["manifest.json", "network.json"]) {
   fs.copyFileSync(path.join("client", file), path.join(DIST, file));

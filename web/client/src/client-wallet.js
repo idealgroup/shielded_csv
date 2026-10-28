@@ -279,6 +279,44 @@ async function initialize(mnemonic) {
   throw new Error("Restoring from words alone is not supported yet: the balance lives in the wallet's keyfile");
 }
 
+// Restore a wallet from its saved file (`saveKeyfile`), replacing the one in
+// this browser — on the login screen, the unused wallet made in the
+// background. The words alone cannot restore a balance; the file can.
+async function restoreKeyfile(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  await ensureReady();
+  await oneTab;
+  return serialized(async () => {
+    GlassWallet.import_keyfile(bytes);
+    localStorage.removeItem(NEXT_REQUEST_KEY);
+    attach(await GlassWallet.open(network));
+    await issueRequest(wallet);
+  });
+}
+
+// The wallet as a file to keep somewhere safe: the share sheet where the
+// device has one (Files, a password manager, …), else a download. Anyone
+// with the file can spend the wallet.
+async function saveKeyfile() {
+  const bytes = await serialized(() => requireWallet().export_keyfile());
+  const file = new File([bytes], `shielded-csv-wallet-${new Date().toISOString().slice(0, 10)}.wallet`, {
+    type: "application/octet-stream",
+  });
+  if (navigator.canShare?.({ files: [file] })) {
+    try {
+      return await navigator.share({ files: [file] });
+    } catch (e) {
+      if (e.name === "AbortError") return;
+    }
+  }
+  const url = URL.createObjectURL(file);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = file.name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 async function createWallet() {
   await ensureReady();
   const created = await createFresh();
@@ -330,6 +368,9 @@ async function getHistory(limit = 20) {
       status: ["confirmed", "delivered", "delivery_failed"].includes(t.status) ? "COMPLETED" : "PENDING",
       courier: t.courier ?? null,
       counterparty: t.counterparty,
+      // The key the sigil finalising a sent payment exposes: public, on
+      // chain, and how the explorer finds this wallet's own sigils.
+      nullifier: t.nullifier ?? null,
       type: "TRANSFER",
       created: t.timestamp ? new Date(Number(t.timestamp) * 1000).toISOString() : null,
       memo: t.status === "delivery_failed"
@@ -384,6 +425,12 @@ async function createLightningInvoice({ amount_sats = 0 } = {}) {
   };
 }
 
+// A payment request for `amount`, with an optional note the payer sees, on
+// a fresh address of its own: a payment to that address answers it.
+function createRequest(amount, memo) {
+  return serialized(() => requireWallet().new_request(BigInt(amount), memo || undefined));
+}
+
 // `{ address, courier, amount, memo }` of a request, or a bare address;
 // throws for anything else.
 // Tell the payees of the pending payment, once the publisher's receipt is
@@ -416,6 +463,19 @@ async function payLightningInvoice({ invoice, amount_sats } = {}) {
   );
   const id = String(payment.ids[0]);
   return { id, transfer_id: id, status: "PENDING" };
+}
+
+// Pay several requests on one sigil: `[{ to, amount }]`. Returns the
+// payments' ids, in order.
+async function payMany(recipients) {
+  const items = await Promise.all(
+    recipients.map(async ({ to, amount }) => {
+      const request = await parseRequest(to);
+      return { to: String(to).trim(), amount: Number(amount), download: !request.courier };
+    }),
+  );
+  const payment = await serialized(() => requireWallet().pay(items, 0));
+  return payment.ids.map(String);
 }
 
 async function getSparkAddress() {
@@ -466,9 +526,13 @@ export {
   DEMO_STARTING_BALANCE,
   coinProof,
   createLightningInvoice,
+  createRequest,
+  payMany,
   createWallet,
   ensureReady,
   exportKeyfile,
+  restoreKeyfile,
+  saveKeyfile,
   getBalance,
   getHistory,
   getSparkAddress,

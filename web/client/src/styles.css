@@ -1,6 +1,7 @@
 @import "tailwindcss";
 
 @source "../index.html";
+@source "../explorer.html";
 
 html {
     color-scheme: light dark;

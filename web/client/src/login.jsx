@@ -1,19 +1,30 @@
 // The first screen without a stored wallet. index.html carries it prerendered
 // (build.mjs), so a first visit shows it before any script has run.
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Modal } from "./components/interior/modal";
 import { PressDepth } from "./components/interior/press-depth";
 import { MnemonicInput, WORD_COUNT, isMnemonicComplete } from "./mnemonic-input.jsx";
 
-export function Login({ error: initialError = "", restoring: initialRestoring = false, onCreate, onRestore }) {
+export function Login({ error: initialError = "", restoring: initialRestoring = false, onCreate, onRestore, onRestoreFile }) {
   const [restoring, setRestoring] = useState(initialRestoring);
+  const fileInput = useRef(null);
   const [words, setWords] = useState(() => Array(WORD_COUNT).fill(""));
   const [error, setError] = useState(initialError);
 
   const restore = async () => {
     try {
       await onRestore(words.join(" "));
+    } catch (e) {
+      setError(e.message);
+    }
+  };
+  const restoreFile = async (event) => {
+    const file = event.target.files[0];
+    event.target.value = "";
+    if (!file) return;
+    try {
+      await onRestoreFile(file);
     } catch (e) {
       setError(e.message);
     }
@@ -33,9 +44,11 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
         open={restoring}
         onClose={() => setRestoring(false)}
         title="Enter your 12 words"
-        description="Paste them all at once, or type each word; matching words show up to tap."
+        description="Paste them all at once, or type each word; matching words show up to tap. Or open the wallet file you saved."
         footer={
           <>
+            <input ref={fileInput} type="file" onChange={restoreFile} hidden />
+            <PressDepth onClick={() => fileInput.current.click()}>From file</PressDepth>
             <PressDepth onClick={() => setRestoring(false)}>Cancel</PressDepth>
             <PressDepth onClick={restore} disabled={!isMnemonicComplete(words)}>
               Restore
