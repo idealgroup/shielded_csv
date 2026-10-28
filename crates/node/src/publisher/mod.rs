@@ -104,12 +104,25 @@ pub struct Unconfirmed<H> {
     pub in_flight: Option<InFlight<H>>,
 }
 
-/// The bundle a publisher signed and no ingested block holds yet.
+/// The bundle a publisher signed and no ingested block holds yet, as its
+/// bytes: decoded by [`InFlight::nullifiers`], so a caller holding the
+/// publisher's lock only copies them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InFlight<H> {
     /// Every transaction sent carrying it; none until it is broadcast.
     pub handles: Vec<H>,
-    pub nullifiers: Vec<Nullifier>,
+    bytes: Vec<u8>,
+}
+
+impl<H> InFlight<H> {
+    pub fn nullifiers(&self) -> Vec<Nullifier> {
+        decode_bundle(&self.bytes)
+            .expect("the log holds this publisher's bundles")
+            .sigils
+            .iter()
+            .map(Sigil::nullifier)
+            .collect()
+    }
 }
 
 /// A bundle this publisher published, as its log records it.
@@ -432,12 +445,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             queued: self.queue.iter().map(Sigil::nullifier).collect(),
             in_flight: self.in_flight().map(|p| InFlight {
                 handles: p.handles.clone(),
-                nullifiers: self
-                    .in_flight_sigils()
-                    .unwrap_or_default()
-                    .iter()
-                    .map(Sigil::nullifier)
-                    .collect(),
+                bytes: p.bytes.clone(),
             }),
         }
     }
@@ -804,7 +812,7 @@ mod tests {
         let unconfirmed = publisher.unconfirmed();
         assert!(unconfirmed.queued.is_empty());
         let in_flight = unconfirmed.in_flight.unwrap();
-        assert_eq!(in_flight.nullifiers, vec![sigil(1).nullifier()]);
+        assert_eq!(in_flight.nullifiers(), vec![sigil(1).nullifier()]);
         assert_eq!(in_flight.handles, sent);
         // The explorer reads the annex a transaction carried from the log.
         let bytes = publisher.bundle_carried_by(|h| *h == sent[0]).unwrap();

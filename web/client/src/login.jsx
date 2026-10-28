@@ -44,7 +44,6 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
         open={restoring}
         onClose={() => setRestoring(false)}
         title="Enter your 12 words"
-        description="Paste them all at once, or type each word; matching words show up to tap. Or open the wallet file you saved."
         footer={
           <>
             <input ref={fileInput} type="file" onChange={restoreFile} hidden />
