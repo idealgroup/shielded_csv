@@ -19,12 +19,12 @@ import * as rendezvous from "./rendezvous.js";
 import "./qr-encoder.js";
 import { useCopyToClipboard } from "./components/interior/copy-button";
 import { FloatingLabelInput } from "./components/interior/floating-label";
-import { HoldToConfirm } from "./components/interior/hold-to-confirm";
 import { CollapsibleBanner } from "./components/interior/collapsible-banner";
 import { Modal } from "./components/interior/modal";
 import { Popover } from "./components/interior/popover";
 import { PressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
+import { SlideToConfirm } from "./components/interior/slide-to-confirm";
 import { useSnapCarousel } from "./components/interior/snap-carousel";
 import { ValueFlash } from "./components/interior/value-flash";
 import { MnemonicInput } from "./mnemonic-input.jsx";
@@ -658,7 +658,7 @@ function ContactPicker({ contacts, onPick }) {
 // What to do next, as a numbered list for the top section above the tab bar.
 // Send: the number pad straight away, with the request it pays in the top
 // section above the tab bar (typed, pasted, scanned, or from a friend who
-// scans an invite), then hold to send.
+// scans an invite), then slide to send.
 function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
   const reduced = useReducedMotion();
   const [mode, setMode] = useState("pad");
@@ -745,7 +745,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
       setRecipientError("");
       setRecipient(request);
     } catch (e) {
-      if (read === reads.current) setRecipientError(uiError(e, "Not a payment request"));
+      if (read === reads.current) setRecipientError("Not a payment request");
     }
   };
 
@@ -842,7 +842,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
     mode === "pad" ? (
       <Slide key="pad" dir={side} className="absolute inset-0 flex items-start gap-2">
         <FloatingLabelInput
-          label="Payment request"
+          label={many ? `Payment ${at + 1} of ${payments.length}` : "Payment request"}
           value={address}
           inputRef={field}
           onChange={(value) => {
@@ -853,10 +853,26 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
           autoComplete="off"
           hint={touched ? recipientError : ""}
           invalid={touched && !!recipientError}
-          trailing={!address && navigator.clipboard?.readText && <PasteButton compact={hasContacts(contacts)} onPaste={(text) => {
-            setTouched(true);
-            resolve(text.trim());
-          }} />}
+          trailing={
+            (many || (!address && navigator.clipboard?.readText)) && (
+              <span className="flex items-center gap-1">
+                {!address && navigator.clipboard?.readText && (
+                  <PasteButton
+                    compact={hasContacts(contacts) || many}
+                    onPaste={(text) => {
+                      setTouched(true);
+                      resolve(text.trim());
+                    }}
+                  />
+                )}
+                {many && (
+                  <PressDepth depth={2} aria-label="Remove this payment" onClick={drop} className="h-6! w-6! px-0!">
+                    <Icon path={CLOSE_ICON} className="size-[12px]" />
+                  </PressDepth>
+                )}
+              </span>
+            )
+          }
           className="min-w-0 flex-1"
         />
         <div className="flex gap-1.5 pt-[20px]">
@@ -952,26 +968,13 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
                 </span>
               }
               sub={
-                // With several payments, beside the step buttons: which one
-                // is on the pad (× drops it) and the total, in place of the
-                // pad's other currency.
+                // With several payments, the total in place of the pad's
+                // other currency; which payment is on the pad is the field's
+                // label, and × beside it drops it.
                 many ? (
-                  <>
-                    <span className="flex shrink-0 items-center gap-1 font-semibold">
-                      <Swap id={`${at}/${payments.length}`}>
-                        <span className="tabular-nums">
-                          {at + 1} of {payments.length}
-                        </span>
-                      </Swap>
-                      <PressDepth depth={0} aria-label="Remove this payment" onClick={drop} className="h-5! w-5! border-0! px-0!">
-                        <Icon path={CLOSE_ICON} className="size-[12px]" />
-                      </PressDepth>
-                    </span>
-                    <span className="truncate">
-                      {" · "}
-                      <Swap id={status || "many"}>{status || `${formatBtc(sats + others)} in all`}</Swap>
-                    </span>
-                  </>
+                  <span className="truncate">
+                    <Swap id={status || "many"}>{status || `${formatBtc(sats + others)} total`}</Swap>
+                  </span>
                 ) : (
                   <span className="truncate">
                     {amount.inUsd ? formatBtc(sats) : formatUsd(sats, price) || "$0.00"}
@@ -983,9 +986,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
             />
             <Keypad onPress={amount.press} />
             <div className="mt-2">
-              <HoldToConfirm onConfirm={confirm} duration={700} resetAfter={1200} confirmLabel="Sent" className="h-[52px]! w-full! text-[14px]!">
-                Hold to send
-              </HoldToConfirm>
+              <SlideToConfirm onConfirm={confirm} label="Slide to send" confirmedLabel="Sent" />
             </div>
           </Slide>
         )}
@@ -1039,7 +1040,7 @@ function useAmount({ price, initial = 0, limit = () => false, fixed = false }) {
 function AmountLine({ amount, price, side, sub }) {
   return (
     <div className="flex items-center justify-between gap-3 pb-2">
-      <div ref={amount.scope} className="min-w-0 tabular-nums">
+      <div ref={amount.scope} className="min-w-0 flex-1 tabular-nums">
         <div className="truncate text-[34px] font-semibold leading-tight tracking-tight">
           <Swap id={amount.inUsd ? "usd" : "btc"}>
             <Typed text={amount.inUsd ? formatCurrencyCentsInput(amount.amountStr) : formatBtc(amount.sats)} />
