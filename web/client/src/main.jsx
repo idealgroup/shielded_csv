@@ -1176,16 +1176,17 @@ function requestState(entry) {
   return paid > 0 ? `${formatBtc(paid)} paid` : "Open";
 }
 
-// Request: the QR of a request to pay this wallet, and under it one line
-// saying what it asks — any amount by default — and which courier it names;
-// tapping that line opens the request sheet. Share (Copy where the device
-// cannot share) and Requests, the list of those asked, each open or paid,
-// are text under it. Tapping the QR copies, and the link says so.
+// Request: the QR of a request to pay this wallet, and under it one line of
+// what it asks, each part its own popup: the amount (any by default) on
+// Send's number pad, the message the payer sees, and the courier it names,
+// a dropdown. Share (Copy where the device cannot share) and Requests, the
+// list of those asked, each open or paid, are text under it. Tapping the QR
+// copies, and the link says so.
 function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
   const [mode, setMode] = useState("qr");
   // The request asked on show, or null for the any-amount one.
   const [shown, setShown] = useState(null);
-  const [asking, setAsking] = useState(false);
+  const [sheet, setSheet] = useState(null);
   const [courier, setCourierState] = useState(() => wallet.courier());
   const current = shown ? shown.request : request;
   const uri = current ? `web+scsv:${current}` : link;
@@ -1198,7 +1199,15 @@ function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
   // The courier the request on show names; one made before couriers could
   // be chosen named the current one.
   const via = (entry) => (entry && "courier" in entry ? entry.courier : courier.current);
-  const asked = shown ? `${shown.amount ? formatBtc(shown.amount) : "Any amount"}${shown.memo ? ` · ${shown.memo}` : ""}` : "Any amount";
+  // A new amount or message asks a new request with the other kept; with
+  // neither, the any-amount request shows again.
+  const ask = async (amount, memo) => {
+    setShown(amount || memo ? await onCreate(amount || null, memo, shown?.request) : null);
+    setSheet(null);
+  };
+  // Underlined on the text itself: decoration does not reach into Swap's
+  // inline-flex box.
+  const part = "underline underline-offset-2";
   return (
     <AnimatePresence initial={false} mode="popLayout">
       {mode === "qr" && (
@@ -1206,18 +1215,28 @@ function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
           {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
           <QrCanvas text={current ? `scsv:${current}`.toUpperCase() : link} onClick={() => copy(uri)} label="Copy payment request" />
           <div className="flex h-5 max-w-full items-center gap-1.5 text-[13px]">
-            <button type="button" onClick={() => setAsking(true)} className="inline-flex min-w-0 items-center gap-1 underline underline-offset-2">
-              <Swap id={`${asked}|${via(shown)}`} className="min-w-0">
-                <span className="truncate">
-                  {asked} · {courierLabel(via(shown))}
-                </span>
+            <button type="button" onClick={() => setSheet("amount")} className="shrink-0">
+              <Swap id={String(shown?.amount ?? "any")}>
+                <span className={part}>{shown?.amount ? formatBtc(shown.amount) : "Any amount"}</span>
               </Swap>
             </button>
-            {shown && (
-              <button type="button" onClick={() => setShown(null)} aria-label="Show the any-amount request" className="shrink-0">
-                <Icon path={CLOSE_ICON} className="size-[12px]" />
-              </button>
-            )}
+            <span>·</span>
+            <button type="button" onClick={() => setSheet("message")} className="min-w-0">
+              <Swap id={shown?.memo || "none"} className="min-w-0">
+                <span className={`truncate ${part}`}>{shown?.memo ? `“${shown.memo}”` : "Add message"}</span>
+              </Swap>
+            </button>
+            <span>·</span>
+            <CourierMenu
+              courier={courier}
+              label={courierLabel(via(shown))}
+              onPick={(url) => {
+                wallet.setCourier(url);
+                setCourierState(wallet.courier());
+                setShown(null);
+                onCourier();
+              }}
+            />
           </div>
           <div className="flex items-center gap-5 text-[13px]">
             {navigator.share && uri ? (
@@ -1233,21 +1252,18 @@ function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
               Requests
             </TextAction>
           </div>
-          <RequestSheet
-            open={asking}
-            onClose={() => setAsking(false)}
+          <AmountSheet
+            open={sheet === "amount"}
+            initial={shown?.amount ?? 0}
             price={price}
-            courier={courier}
-            onCourier={(url) => {
-              wallet.setCourier(url);
-              setCourierState(wallet.courier());
-              setShown(null);
-              onCourier();
-            }}
-            onCreate={async (amount, memo) => {
-              setShown(await onCreate(amount, memo));
-              setAsking(false);
-            }}
+            onClose={() => setSheet(null)}
+            onDone={(amount) => ask(amount, shown?.memo ?? "")}
+          />
+          <MessageSheet
+            open={sheet === "message"}
+            initial={shown?.memo ?? ""}
+            onClose={() => setSheet(null)}
+            onDone={(memo) => ask(shown?.amount ?? null, memo)}
           />
         </motion.div>
       )}
@@ -1291,23 +1307,19 @@ function courierLabel(url) {
   return url ? `via ${hostOf(url)}` : "no courier";
 }
 
-// The request sheet, opened from the line under the QR: Send's number pad
-// for the amount (none asks any amount), the message the payer sees, and
-// the courier the request names. With neither an amount nor a message it
-// only closes, on the any-amount request under the courier chosen.
-function RequestSheet({ open, onClose, price, courier, onCourier, onCreate }) {
-  const [memo, setMemo] = useState("");
-  const [error, setError] = useState("");
+// The amount a request asks, on Send's number pad; 0 asks any amount.
+function AmountSheet({ open, initial, price, onClose, onDone }) {
+  const amount = useAmount({ price, initial });
   const [busy, setBusy] = useState(false);
-  const amount = useAmount({ price });
-  const asking = amount.sats > 0 || memo.trim() !== "";
-  const create = async () => {
-    if (!asking) return onClose();
+  const [error, setError] = useState("");
+  // The pad opens on the amount on show.
+  useEffect(() => {
+    if (open) amount.set(initial);
+  }, [open]);
+  const done = async () => {
     setBusy(true);
     try {
-      await onCreate(amount.sats || null, memo.trim());
-      amount.set(0);
-      setMemo("");
+      await onDone(amount.sats);
       setError("");
     } catch (e) {
       setError(uiError(e, "Could not make the request"));
@@ -1318,13 +1330,12 @@ function RequestSheet({ open, onClose, price, courier, onCourier, onCreate }) {
     <Modal
       open={open}
       onClose={onClose}
-      title="Request"
-      maxHeight="calc(100dvh - 24px)"
+      title="Amount"
       footer={
         <>
           <PressDepth onClick={onClose}>Cancel</PressDepth>
-          <PressDepth onClick={create} disabled={busy}>
-            <Swap id={busy ? "busy" : asking ? "create" : "done"}>{busy ? "Making it…" : asking ? "Create request" : "Done"}</Swap>
+          <PressDepth onClick={done} disabled={busy}>
+            Done
           </PressDepth>
         </>
       }
@@ -1335,25 +1346,58 @@ function RequestSheet({ open, onClose, price, courier, onCourier, onCreate }) {
           price={price}
           sub={
             <span className="truncate">
-              {amount.sats ? (amount.inUsd ? formatBtc(amount.sats) : formatUsd(amount.sats, price) || "$0.00") : "Any amount"}
+              {error ||
+                (amount.sats ? (amount.inUsd ? formatBtc(amount.sats) : formatUsd(amount.sats, price) || "$0.00") : "Any amount")}
             </span>
           }
         />
-        <FloatingLabelInput
-          label="Message (optional)"
-          value={memo}
-          onChange={setMemo}
-          maxLength={60}
-          autoComplete="off"
-          hint={error}
-          invalid={!!error}
-        />
-        <div className="flex items-center justify-between pb-1 text-[13px]">
-          <span>Courier</span>
-          <CourierMenu courier={courier} label={courierLabel(courier.current)} onPick={onCourier} />
-        </div>
         <Keypad onPress={amount.press} compact />
       </div>
+    </Modal>
+  );
+}
+
+// The message the payer sees with the request.
+function MessageSheet({ open, initial, onClose, onDone }) {
+  const [memo, setMemo] = useState(initial);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (open) setMemo(initial);
+  }, [open]);
+  const done = async () => {
+    setBusy(true);
+    try {
+      await onDone(memo.trim());
+      setError("");
+    } catch (e) {
+      setError(uiError(e, "Could not make the request"));
+    }
+    setBusy(false);
+  };
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="Message"
+      description="The payer sees it with the request."
+      footer={
+        <>
+          <PressDepth onClick={onClose}>Cancel</PressDepth>
+          <PressDepth onClick={done} disabled={busy}>
+            Done
+          </PressDepth>
+        </>
+      }
+    >
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          done();
+        }}
+      >
+        <FloatingLabelInput label="Message" value={memo} onChange={setMemo} maxLength={60} autoComplete="off" hint={error} invalid={!!error} />
+      </form>
     </Modal>
   );
 }
@@ -1372,14 +1416,14 @@ function CourierMenu({ courier, label, onPick }) {
     setBusy(true);
     setError("");
     try {
-      if (choice) await wallet.checkCourier(choice);
+      if (choice && choice !== courier.standard) await wallet.checkCourier(choice);
       await onPick(choice);
       setOpen(false);
       setAdding(false);
       setUrl("");
     } catch (e) {
-      // A fetch that never got an answer is a TypeError.
-      setError(e instanceof TypeError ? "That courier did not answer" : uiError(e, "That courier did not answer"));
+      // A fetch that never got an answer is a TypeError, or timed out.
+      setError(e instanceof TypeError || e?.name === "TimeoutError" ? "That courier did not answer" : uiError(e, "That courier did not answer"));
     }
     setBusy(false);
   };
@@ -1840,12 +1884,14 @@ function App() {
       return paid.every((p, i) => p === (list[i].paid ?? 0)) ? list : list.map((entry, i) => ({ ...entry, paid: paid[i] }));
     });
   }, [transfers]);
-  const createRequest = async (amount, memo) => {
+  // `replaces`: the request on show it was asked from, which leaves the list
+  // unless it has been paid (a payment to it still arrives).
+  const createRequest = async (amount, memo, replaces) => {
     await opened;
     const request = await wallet.createRequest(amount, memo);
     const { address } = await wallet.parseRequest(request);
     const entry = { request, address, amount, memo, courier: wallet.courier().current, created: new Date().toISOString(), paid: 0 };
-    updateRequests((list) => [entry, ...list].slice(0, 50));
+    updateRequests((list) => [entry, ...list.filter((e) => e.request !== replaces || e.paid)].slice(0, 50));
     return entry;
   };
   const seen = useRef(null);
