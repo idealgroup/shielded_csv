@@ -308,7 +308,7 @@ function Landed({ blocks, total, mine, more, onMore }) {
           {blocks.map((block, i) => (
             <Row key={block.height}>
               <div className="flex items-baseline justify-between">
-                <span className="text-[15px] font-semibold tabular-nums">Shielded CSV block {formatDigits(total - i)}</span>
+                <span className="text-[15px] font-semibold tabular-nums">Block {formatDigits(total - i)}</span>
                 <span className="text-[12px] font-medium">{sigils(block.txs.reduce((n, tx) => n + tx.nullifiers.length, 0))}</span>
               </div>
               <div className="text-[11.5px] tabular-nums">DA block {formatDigits(block.height)}</div>
@@ -455,14 +455,22 @@ function Explorer() {
     <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
       <div className="flex h-full max-h-[620px] min-h-0 flex-col">
         <section className="flex h-[92px] shrink-0 flex-col items-center justify-center gap-1 pb-4">
+          {/* The Shielded CSV blocks, then every DA block scanned (heights count
+              from 0). "Blocks" stands where ValueFlash's arrow would, so the
+              number and the word are centred together. */}
           <motion.div initial={false} animate={{ opacity: status ? 1 : 0 }} transition={IN} className="flex items-baseline text-[34px] leading-none">
-            <ValueFlash value={status?.shielded_blocks ?? 0} format={formatDigits} label="Shielded CSV blocks" className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
+            <ValueFlash
+              value={status?.shielded_blocks ?? 0}
+              format={formatDigits}
+              label="Shielded CSV blocks"
+              trailing={<span className="text-[15px] font-medium">Blocks</span>}
+              trailingClassName="self-end pb-[0.12em]"
+              className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight"
+            />
           </motion.div>
-          {/* The Shielded CSV blocks first, then every DA block scanned (heights count from 0). */}
           <div className="h-5 text-[13px] tabular-nums">
             <Swap id={error || "ok"}>
-              {error ||
-                `Shielded CSV blocks${status?.scanned_height != null ? ` · ${formatDigits(status.scanned_height + 1)} DA blocks` : ""}${waiting ? ` · ${waiting} pending` : ""}`}
+              {error || `${status?.scanned_height != null ? `${formatDigits(status.scanned_height + 1)} DA blocks` : ""}${waiting ? ` · ${waiting} pending` : ""}`}
             </Swap>
           </div>
         </section>
