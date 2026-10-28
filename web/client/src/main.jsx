@@ -1116,7 +1116,8 @@ function AmountLine({ amount, price, side, sub }) {
 
 const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
 
-function Keypad({ onPress }) {
+// `compact` keys are a little shorter, for the request sheet.
+function Keypad({ onPress, compact }) {
   return (
     <div className="grid grid-cols-3 gap-2">
       {KEYS.map((key) =>
@@ -1125,7 +1126,7 @@ function Keypad({ onPress }) {
             key={key}
             aria-label={key === "del" ? "Delete" : key}
             onClick={() => onPress(key)}
-            className="h-10! w-full text-[21px]! font-normal"
+            className={`${compact ? "h-9!" : "h-10!"} w-full text-[21px]! font-normal`}
           >
             {key === "del" ? <Icon path={BACKSPACE_ICON} className="size-6" /> : key}
           </PressDepth>
@@ -1170,95 +1171,82 @@ function requestPaid(entry, transfers) {
 
 function requestState(entry) {
   const paid = entry.paid ?? 0;
+  if (!entry.amount) return paid > 0 ? "Paid" : "Open";
   if (paid >= entry.amount) return "Paid";
   return paid > 0 ? `${formatBtc(paid)} paid` : "Open";
 }
 
-// Request: the QR of a request to pay this wallet, any amount by default or
-// one asked with an amount; asking for an amount on Send's number pad, with
-// the note in the top section above the tab bar (`header`, where the
-// balance is otherwise); the list of those asked, each open or paid; and
-// the courier the requests name, or none for a hand-over by file.
-// The Copy button shows that it copied; tapping the QR presses it.
-function RequestPanel({ request, link, requests, price, header, onCreate, onAsking, onCourier }) {
+// Request: the QR of a request to pay this wallet, and under it one line
+// saying what it asks — any amount by default — and which courier it names;
+// tapping that line opens the request sheet. Share (Copy where the device
+// cannot share) and Requests, the list of those asked, each open or paid,
+// are text under it. Tapping the QR copies, and the link says so.
+function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
   const [mode, setMode] = useState("qr");
-  // The request with an amount on show, or null for the any-amount one.
+  // The request asked on show, or null for the any-amount one.
   const [shown, setShown] = useState(null);
+  const [asking, setAsking] = useState(false);
   const [courier, setCourierState] = useState(() => wallet.courier());
-  useEffect(() => onAsking(mode === "amount"), [mode]);
   const current = shown ? shown.request : request;
   const uri = current ? `web+scsv:${current}` : link;
-  const copyButton = useRef(null);
   const { copy, status } = useCopyToClipboard();
-  const share = navigator.share && uri;
+  const share = async () => {
+    try {
+      await navigator.share({ text: uri });
+    } catch {}
+  };
   // The courier the request on show names; one made before couriers could
   // be chosen named the current one.
   const via = (entry) => (entry && "courier" in entry ? entry.courier : courier.current);
+  const asked = shown ? `${shown.amount ? formatBtc(shown.amount) : "Any amount"}${shown.memo ? ` · ${shown.memo}` : ""}` : "Any amount";
   return (
     <AnimatePresence initial={false} mode="popLayout">
       {mode === "qr" && (
         <motion.div key="qr" {...FADE} className="flex flex-col items-center gap-2.5">
           {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
-          {/* Tapping the QR always copies; Share then says it copied. */}
-          <QrCanvas
-            text={current ? `scsv:${current}`.toUpperCase() : link}
-            onClick={() => (share ? copy(uri) : copyButton.current?.querySelector("button")?.click())}
-            label="Copy payment request"
-          />
-          <div className="flex h-5 items-center gap-1.5 text-[13px]">
-            <Swap id={shown?.request ?? "any"}>
-              {shown ? (
-                <button type="button" onClick={() => setShown(null)} aria-label="Show the any-amount request" className="inline-flex items-center gap-1.5">
-                  {formatBtc(shown.amount)}
-                  {shown.memo ? ` · ${shown.memo}` : ""}
-                  <Icon path={CLOSE_ICON} className="size-[12px]" />
-                </button>
-              ) : (
-                "Any amount"
-              )}
-            </Swap>
-            <span>·</span>
-            <CourierMenu
-              courier={courier}
-              label={courierLabel(via(shown))}
-              onPick={(url) => {
-                wallet.setCourier(url);
-                setCourierState(wallet.courier());
-                setShown(null);
-                onCourier();
-              }}
-            />
+          <QrCanvas text={current ? `scsv:${current}`.toUpperCase() : link} onClick={() => copy(uri)} label="Copy payment request" />
+          <div className="flex h-5 max-w-full items-center gap-1.5 text-[13px]">
+            <button type="button" onClick={() => setAsking(true)} className="inline-flex min-w-0 items-center gap-1 underline underline-offset-2">
+              <Swap id={`${asked}|${via(shown)}`} className="min-w-0">
+                <span className="truncate">
+                  {asked} · {courierLabel(via(shown))}
+                </span>
+              </Swap>
+            </button>
+            {shown && (
+              <button type="button" onClick={() => setShown(null)} aria-label="Show the any-amount request" className="shrink-0">
+                <Icon path={CLOSE_ICON} className="size-[12px]" />
+              </button>
+            )}
           </div>
-          {/* The share sheet copies too, so Copy shows only where it is missing. */}
-          <div className="flex gap-2">
-            <span ref={copyButton} className="contents">
-              {share ? (
-                <ShareButton data={{ text: uri }} onError={() => {}} label={status === "copied" ? "Copied" : "Share"} />
-              ) : (
-                <CopyPress value={uri} disabled={!uri} />
-              )}
-            </span>
-            <PressDepth onClick={() => setMode("amount")}>
-              <Icon path={ADD_ICON} className="size-[14px]" />
-              Amount
-            </PressDepth>
-            <PressDepth onClick={() => setMode("list")}>
-              <Icon path={LIST_ICON} className="size-[14px]" />
+          <div className="flex items-center gap-5 text-[13px]">
+            {navigator.share && uri ? (
+              <TextAction icon={status === "copied" ? CHECK_ICON : SHARE_ICON} onClick={share}>
+                {status === "copied" ? "Copied" : "Share"}
+              </TextAction>
+            ) : (
+              <TextAction icon={status === "copied" ? CHECK_ICON : COPY_ICON} onClick={() => copy(uri)} disabled={!uri}>
+                {status === "copied" ? "Copied" : "Copy"}
+              </TextAction>
+            )}
+            <TextAction icon={LIST_ICON} onClick={() => setMode("list")}>
               Requests
-            </PressDepth>
+            </TextAction>
           </div>
-        </motion.div>
-      )}
-      {mode === "amount" && (
-        <motion.div key="amount" {...FADE} className="flex min-h-0 flex-1 flex-col">
-          <AskAmount
+          <RequestSheet
+            open={asking}
+            onClose={() => setAsking(false)}
             price={price}
-            header={header}
-            courier={courier.current}
-            onBack={() => setMode("qr")}
+            courier={courier}
+            onCourier={(url) => {
+              wallet.setCourier(url);
+              setCourierState(wallet.courier());
+              setShown(null);
+              onCourier();
+            }}
             onCreate={async (amount, memo) => {
               setShown(await onCreate(amount, memo));
-              setMode("qr");
+              setAsking(false);
             }}
           />
         </motion.div>
@@ -1282,63 +1270,91 @@ function RequestPanel({ request, link, requests, price, header, onCreate, onAski
   );
 }
 
+// An action as text with its icon, not a button: under the request QR.
+function TextAction({ icon, onClick, disabled, children }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      className="inline-flex items-center gap-1.5 underline-offset-2 hover:underline disabled:opacity-40"
+    >
+      <Swap id={icon}>
+        <Icon path={icon} className="size-[14px]" />
+      </Swap>
+      <Swap id={String(children)}>{children}</Swap>
+    </button>
+  );
+}
+
 function courierLabel(url) {
   return url ? `via ${hostOf(url)}` : "no courier";
 }
 
-// Asking for an amount: Send's number pad below the tab bar, the note the
-// payer sees above it, and Create where Send slides.
-function AskAmount({ price, header, courier, onBack, onCreate }) {
+// The request sheet, opened from the line under the QR: Send's number pad
+// for the amount (none asks any amount), the message the payer sees, and
+// the courier the request names. With neither an amount nor a message it
+// only closes, on the any-amount request under the courier chosen.
+function RequestSheet({ open, onClose, price, courier, onCourier, onCreate }) {
   const [memo, setMemo] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const amount = useAmount({ price });
+  const asking = amount.sats > 0 || memo.trim() !== "";
   const create = async () => {
-    if (!amount.sats) return amount.shake();
+    if (!asking) return onClose();
     setBusy(true);
     try {
-      await onCreate(amount.sats, memo.trim());
+      await onCreate(amount.sats || null, memo.trim());
+      amount.set(0);
+      setMemo("");
+      setError("");
     } catch (e) {
       setError(uiError(e, "Could not make the request"));
-      setBusy(false);
     }
+    setBusy(false);
   };
-  const top = (
-    <motion.div key="ask" {...FADE} className="flex h-full items-start gap-2">
-      <FloatingLabelInput
-        label="Note (optional)"
-        value={memo}
-        onChange={setMemo}
-        maxLength={60}
-        autoComplete="off"
-        hint={error}
-        invalid={!!error}
-        className="min-w-0 flex-1"
-      />
-      <div className="pt-[20px]">
-        <PressDepth onClick={onBack}>Back</PressDepth>
-      </div>
-    </motion.div>
-  );
   return (
-    <>
-      {header && createPortal(top, header)}
-      <AmountLine
-        amount={amount}
-        price={price}
-        sub={
-          <span className="truncate">
-            {amount.inUsd ? formatBtc(amount.sats) : formatUsd(amount.sats, price) || "$0.00"} · {courier ? courierLabel(courier) : "proof by file"}
-          </span>
-        }
-      />
-      <Keypad onPress={amount.press} />
-      <div className="mt-2 grid">
-        <PressDepth onClick={create} disabled={busy} className="h-[60px]! w-full text-[15px]!">
-          <Swap id={busy ? "busy" : "idle"}>{busy ? "Making the request…" : "Create request"}</Swap>
-        </PressDepth>
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="Request"
+      maxHeight="calc(100dvh - 24px)"
+      footer={
+        <>
+          <PressDepth onClick={onClose}>Cancel</PressDepth>
+          <PressDepth onClick={create} disabled={busy}>
+            <Swap id={busy ? "busy" : asking ? "create" : "done"}>{busy ? "Making it…" : asking ? "Create request" : "Done"}</Swap>
+          </PressDepth>
+        </>
+      }
+    >
+      <div className="flex flex-col gap-2">
+        <AmountLine
+          amount={amount}
+          price={price}
+          sub={
+            <span className="truncate">
+              {amount.sats ? (amount.inUsd ? formatBtc(amount.sats) : formatUsd(amount.sats, price) || "$0.00") : "Any amount"}
+            </span>
+          }
+        />
+        <FloatingLabelInput
+          label="Message (optional)"
+          value={memo}
+          onChange={setMemo}
+          maxLength={60}
+          autoComplete="off"
+          hint={error}
+          invalid={!!error}
+        />
+        <div className="flex items-center justify-between pb-1 text-[13px]">
+          <span>Courier</span>
+          <CourierMenu courier={courier} label={courierLabel(courier.current)} onPick={onCourier} />
+        </div>
+        <Keypad onPress={amount.press} compact />
       </div>
-    </>
+    </Modal>
   );
 }
 
@@ -1472,7 +1488,7 @@ function RequestList({ requests, onPick }) {
               <motion.li key={entry.request} layout="position" {...FADE} transition={SPRING} className="border-b border-black dark:border-white">
                 <button type="button" onClick={() => onPick(entry)} className="flex w-full items-start justify-between gap-3 px-3.5 py-3 text-left">
                   <div className="min-w-0">
-                    <div className="text-[14px] font-medium tabular-nums">{formatBtc(entry.amount)}</div>
+                    <div className="text-[14px] font-medium tabular-nums">{entry.amount ? formatBtc(entry.amount) : "Any amount"}</div>
                     {entry.memo && <div className="truncate text-[12px]">{entry.memo}</div>}
                     <div className="text-[12px]">
                       {timeAgo(entry.created)}
@@ -1806,10 +1822,6 @@ function App() {
   const [requestLink, setRequestLink] = useState("");
   // The top section above the tab bar, where Send puts its payment request field.
   const [sendTop, setSendTop] = useState(null);
-  // Request asks for an amount in the top section too, where the balance is.
-  const [asking, setAsking] = useState(false);
-  const [askTop, setAskTop] = useState(null);
-  const askingHere = tab === "request" && asking;
   const [failure, setFailure] = useState(null);
   const [inviteNotice, setInviteNotice] = useInvite();
   const [contacts, updateContact] = useContacts();
@@ -2128,12 +2140,12 @@ function App() {
               top={
                 <AnimatePresence initial={false}>
                   <motion.div
-                    key={tab === "send" ? `send-${sendStart.key}` : askingHere ? "ask" : "balance"}
-                    ref={tab === "send" ? (el) => el && setSendTop(el) : askingHere ? (el) => el && setAskTop(el) : undefined}
+                    key={tab === "send" ? `send-${sendStart.key}` : "balance"}
+                    ref={tab === "send" ? (el) => el && setSendTop(el) : undefined}
                     {...FADE}
                     className="absolute inset-0"
                   >
-                    {tab !== "send" && !askingHere && <Balance key={balanceRead} balance={balance} usd={formatUsd(balance, price)} />}
+                    {tab !== "send" && <Balance key={balanceRead} balance={balance} usd={formatUsd(balance, price)} />}
                   </motion.div>
                 </AnimatePresence>
               }
@@ -2186,9 +2198,7 @@ function App() {
                         link={requestLink}
                         requests={requests}
                         price={price}
-                        header={askTop}
                         onCreate={createRequest}
-                        onAsking={setAsking}
                         onCourier={() => setRequest((shown) => shown && wallet.withCourier(shown))}
                       />
                     )}

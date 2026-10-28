@@ -494,10 +494,12 @@ function setCourier(url) {
   serialized(() => requireWallet().set_courier(chosen ?? undefined)).catch(() => {});
 }
 
-// A payment request for `amount`, with an optional note the payer sees, on
+// A payment request for `amount` (none: any amount), with an optional note the payer sees, on
 // a fresh address of its own: a payment to that address answers it.
 function createRequest(amount, memo) {
-  return serialized(async () => withCourier(await requireWallet().new_request(BigInt(amount), memo || undefined)));
+  return serialized(async () =>
+    withCourier(await requireWallet().new_request(amount ? BigInt(amount) : undefined, memo || undefined)),
+  );
 }
 
 // `{ address, courier, amount, memo }` of a request, or a bare address;
