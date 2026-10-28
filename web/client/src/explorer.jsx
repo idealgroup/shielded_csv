@@ -223,11 +223,18 @@ function annexParts(bundle, mine) {
 }
 
 // A transaction's Taproot annex, read from the node that published it.
-function Annex({ txid, mine }) {
+// `onSize`: told the annex's length once it is read.
+function Annex({ txid, mine, onSize }) {
   const [bundle, setBundle] = useState(undefined);
   const [picked, setPicked] = useState(null);
   useEffect(() => {
-    get(`/bundle/${txid}`).then(setBundle, () => setBundle(null));
+    get(`/bundle/${txid}`).then(
+      (read) => {
+        setBundle(read);
+        if (read) onSize(read.bytes);
+      },
+      () => setBundle(null),
+    );
   }, [txid]);
   if (bundle === undefined) return <p className="text-[12px]">Reading the annex…</p>;
   if (bundle === null) return <p className="text-[12px]">Annex not held by this node</p>;
@@ -235,7 +242,6 @@ function Annex({ txid, mine }) {
   const detail = parts.find((p) => p.key === picked);
   return (
     <div className="mt-1.5 flex flex-col gap-2">
-      <div className="text-[12px]">Taproot annex · {bundle.bytes} bytes</div>
       <div className="flex flex-wrap gap-x-1 gap-y-1 font-mono text-[12px]">
         {parts.map((part) => (
           <PressDepth
@@ -274,21 +280,31 @@ function Annex({ txid, mine }) {
 // One transaction: its id, its sigils, and its annex on demand.
 function Tx({ txid, nullifiers, mine }) {
   const [open, setOpen] = useState(false);
+  const [size, setSize] = useState(null);
   return (
     <div className="mt-1.5 flex flex-col gap-1">
       <div className="text-[12px]">
         <TxLink txid={txid} />
       </div>
       <div className="flex items-center justify-between">
-        <PressDepth onClick={() => setOpen(!open)} depth={2} className="h-7! px-2.5! text-[12px]!">
-          <Swap id={open ? "hide" : "show"}>{open ? "Hide annex" : "Show annex"}</Swap>
-        </PressDepth>
+        <span className="flex items-center gap-2">
+          <PressDepth onClick={() => setOpen(!open)} depth={2} className="h-7! px-2.5! text-[12px]!">
+            <Swap id={open ? "hide" : "show"}>{open ? "Hide annex" : "Show annex"}</Swap>
+          </PressDepth>
+          <AnimatePresence initial={false}>
+            {open && size && (
+              <motion.span key="size" {...FADE} className="text-[12px] tabular-nums">
+                {size} bytes
+              </motion.span>
+            )}
+          </AnimatePresence>
+        </span>
         <YoursMark nullifiers={nullifiers} mine={mine} />
       </div>
       <AnimatePresence initial={false}>
         {open && (
           <Collapse key="annex">
-            <Annex txid={txid} mine={mine} />
+            <Annex txid={txid} mine={mine} onSize={setSize} />
           </Collapse>
         )}
       </AnimatePresence>
