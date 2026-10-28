@@ -1221,8 +1221,8 @@ function RequestPanel({ request, link, requests, price, header, onCreate, onAski
             <CourierMenu
               courier={courier}
               label={courierLabel(via(shown))}
-              onPick={async (url) => {
-                await wallet.setCourier(url);
+              onPick={(url) => {
+                wallet.setCourier(url);
                 setCourierState(wallet.courier());
                 setShown(null);
                 onCourier();
@@ -2189,7 +2189,7 @@ function App() {
                         header={askTop}
                         onCreate={createRequest}
                         onAsking={setAsking}
-                        onCourier={openRequest}
+                        onCourier={() => setRequest((shown) => shown && wallet.withCourier(shown))}
                       />
                     )}
                     {tab === "send" && (

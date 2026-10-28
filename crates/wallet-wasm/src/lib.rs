@@ -777,6 +777,20 @@ impl GlassWallet {
         })
     }
 
+    /// `request` naming `courier` instead (`undefined` for none), the rest
+    /// kept: the same address, so a payment to either is this wallet's.
+    /// Static, so changing the courier never waits for the wallet's calls.
+    pub fn with_courier(
+        network: JsValue,
+        request: String,
+        courier: Option<String>,
+    ) -> Result<String, JsValue> {
+        let mut request =
+            PaymentRequest::parse(&request, parse_network(network)?.chain).map_err(error)?;
+        request.courier = courier;
+        request.encode().map_err(error)
+    }
+
     /// Credit the balance out of thin air (demo bootstrap). Returns the new balance.
     pub async fn mint(&self, amount: u64) -> Result<u64, JsValue> {
         let turn = self.turn.clone();
