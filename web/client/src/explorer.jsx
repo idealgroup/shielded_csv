@@ -12,7 +12,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from "motion/react";
+import { CopyButton } from "./components/interior/copy-button";
 import { PressDepth } from "./components/interior/press-depth";
+import { Tooltip, TooltipGroup } from "./components/interior/tooltip-group";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { ValueFlash } from "./components/interior/value-flash";
 import { Collapse, FADE, IN, Pane, SPRING, Swap } from "./motion.jsx";
@@ -44,9 +46,43 @@ function sigils(n) {
   return `${n} ${n === 1 ? "sigil" : "sigils"}`;
 }
 
-function short(hex) {
-  return `${hex.slice(0, 8)}…${hex.slice(-6)}`;
+// A long hex value as its two ends, the whole of it in a hint and for a
+// screen reader. Copying a selection that takes in any of it copies the
+// whole value (`copyWhole`).
+function Short({ hex, head = 8, tail = 6 }) {
+  return (
+    <Tooltip label={<span className="block max-w-[260px] whitespace-normal break-all font-mono">{hex}</span>} contentClassName="max-w-[280px]!">
+      <span data-full={hex} className="font-mono">
+        <span className="sr-only">{hex}</span>
+        <span aria-hidden>
+          {hex.slice(0, head)}…{hex.slice(-tail)}
+        </span>
+      </span>
+    </Tooltip>
+  );
 }
+
+// The copy of a selection, each shortened value in it written out whole.
+function copyWhole(event) {
+  const selection = getSelection();
+  if (!selection?.rangeCount) return;
+  const range = selection.getRangeAt(0);
+  const within = (range.commonAncestorContainer.nodeType === 1 ? range.commonAncestorContainer : range.commonAncestorContainer.parentElement)?.closest("[data-full]");
+  const copy = document.createElement("div");
+  copy.append(range.cloneContents());
+  const shorts = copy.querySelectorAll("[data-full]");
+  if (!within && !shorts.length) return;
+  for (const el of shorts) el.textContent = el.dataset.full;
+  copy.querySelectorAll("[role=tooltip]").forEach((el) => el.remove());
+  // Laid out off screen for a moment, so its text keeps its line breaks.
+  copy.style.cssText = "position:fixed;left:-9999px;top:0;width:480px";
+  document.body.append(copy);
+  const text = within ? within.dataset.full : copy.innerText;
+  copy.remove();
+  event.clipboardData.setData("text/plain", text);
+  event.preventDefault();
+}
+document.addEventListener("copy", copyWhole);
 
 // The nullifiers of the sigils this browser's wallet signed: one per
 // finalisation, shared by the payments it carried.
@@ -128,13 +164,11 @@ function TxLink({ txid }) {
   );
 }
 
-function Sigil({ nullifier, yours }) {
-  return (
-    <div className="flex items-center justify-between gap-2 font-mono text-[12.5px]">
-      <span title={nullifier}>{short(nullifier)}</span>
-      {yours && <span className="font-sans text-[12px] font-semibold">Yours</span>}
-    </div>
-  );
+// How many of `nullifiers` this wallet signed, if any.
+function YoursMark({ nullifiers, mine }) {
+  const count = nullifiers.filter((n) => mine.has(n)).length;
+  if (!count) return null;
+  return <span className="text-[12px] font-semibold">{nullifiers.length === 1 ? "Yours" : `${count} yours`}</span>;
 }
 
 // A framed list that scrolls inside, like the wallet's history.
@@ -154,9 +188,6 @@ function Row({ children }) {
   );
 }
 
-function bytes(hex) {
-  return `${hex.slice(0, 6)}…${hex.slice(-4)}`;
-}
 
 // The annex as its parts, in order: each a token to tap, with what it is.
 // Other accounts' sigils fold into one "…" per run; this
@@ -165,11 +196,11 @@ function annexParts(bundle, mine) {
   const parts = [
     { key: "prefix", text: bundle.annex.prefix, title: "Annex prefix", meaning: "Marks a Taproot annex (BIP 341)." },
     { key: "tag", text: bundle.annex.tag, title: "Data tag", meaning: "Application data, which Bitcoin ignores." },
-    { key: "publisher", text: bytes(bundle.publisher), title: "Publisher key", meaning: "The publisher that signed this bundle." },
-    { key: "signature", text: bytes(bundle.signature), title: "Bundle signature", meaning: "The publisher's signature over the whole bundle." },
+    { key: "publisher", hex: bundle.publisher, title: "Publisher key", meaning: "The publisher that signed this bundle." },
+    { key: "signature", hex: bundle.signature, title: "Bundle signature", meaning: "The publisher's signature over the whole bundle." },
   ];
   bundle.groups.forEach((group, g) => {
-    parts.push({ key: `anchor-${g}`, text: bytes(group.anchor), title: "Anchor", meaning: "The ledger root these sigils were made against." });
+    parts.push({ key: `anchor-${g}`, hex: group.anchor, title: "Anchor", meaning: "The ledger root these sigils were made against." });
     parts.push({ key: `count-${g}`, text: group.count.toString(16).padStart(2, "0"), title: "Sigil count", meaning: "How many sigils share this anchor." });
     let hidden = 0;
     const fold = (i) => {
@@ -181,9 +212,9 @@ function annexParts(bundle, mine) {
       if (!mine.has(sigil.nullifier)) return void (hidden += 1);
       fold(i);
       parts.push(
-        { key: `n-${sigil.nullifier}`, text: bytes(sigil.nullifier), yours: true, title: "Your sigil's nullifier", meaning: "The key your account spent: it can never be spent again." },
-        { key: `c-${sigil.nullifier}`, text: bytes(sigil.commitment), yours: true, title: "Your state commitment", meaning: "Hides your account's new state." },
-        { key: `s-${sigil.nullifier}`, text: bytes(sigil.signature), yours: true, title: "Your sigil's signature", meaning: "Your account's signature with the spent key." },
+        { key: `n-${sigil.nullifier}`, hex: sigil.nullifier, yours: true, title: "Your sigil's nullifier", meaning: "The key your account spent: it can never be spent again." },
+        { key: `c-${sigil.nullifier}`, hex: sigil.commitment, yours: true, title: "Your state commitment", meaning: "Hides your account's new state." },
+        { key: `s-${sigil.nullifier}`, hex: sigil.signature, yours: true, title: "Your sigil's signature", meaning: "Your account's signature with the spent key." },
       );
     });
     fold(group.sigils.length);
@@ -213,11 +244,11 @@ function Annex({ txid, mine }) {
             tilt={3}
             onClick={() => setPicked(part.key === picked ? null : part.key)}
             aria-label={part.title}
-            className={`${GHOST} px-1! font-mono! text-[12px]! ${part.yours ? "bg-black! text-white! dark:bg-white! dark:text-black!" : ""} ${
+            className={`${GHOST} select-text px-1! font-mono! text-[12px]! ${part.yours ? "bg-black! text-white! dark:bg-white! dark:text-black!" : ""} ${
               part.key === picked ? "font-bold!" : "font-normal!"
             }`}
           >
-            {part.text}
+            {part.hex ? <Short hex={part.hex} head={6} tail={4} /> : part.text}
           </PressDepth>
         ))}
       </div>
@@ -227,7 +258,10 @@ function Annex({ txid, mine }) {
             <div className="rounded-[9px] border border-black p-2.5 text-[12px] dark:border-white">
               <Swap id={detail.key} className="flex-col">
                 <span className="flex flex-col gap-1">
-                  <span className="text-[13px] font-medium">{detail.title}</span>
+                  <span className="flex items-center justify-between gap-2">
+                    <span className="text-[13px] font-medium">{detail.title}</span>
+                    {detail.hex && <CopyButton value={detail.hex} className="h-7! px-2! text-[12px]!" />}
+                  </span>
                   <span>{detail.meaning}</span>
                 </span>
               </Swap>
@@ -247,13 +281,11 @@ function Tx({ txid, nullifiers, mine }) {
       <div className="text-[12px]">
         <TxLink txid={txid} />
       </div>
-      {nullifiers.map((n) => (
-        <Sigil key={n} nullifier={n} yours={mine.has(n)} />
-      ))}
-      <div>
+      <div className="flex items-center justify-between">
         <PressDepth onClick={() => setOpen(!open)} depth={2} className="h-7! px-2.5! text-[12px]!">
           <Swap id={open ? "hide" : "show"}>{open ? "Hide annex" : "Show annex"}</Swap>
         </PressDepth>
+        <YoursMark nullifiers={nullifiers} mine={mine} />
       </div>
       <AnimatePresence initial={false}>
         {open && (
@@ -374,7 +406,7 @@ function Pending({ pending, mine }) {
                     <Tx key={txid} txid={txid} nullifiers={i === 0 ? in_flight.nullifiers : []} mine={mine} />
                   ))
                 ) : (
-                  in_flight.nullifiers.map((n) => <Sigil key={n} nullifier={n} yours={mine.has(n)} />)
+                  <YoursMark nullifiers={in_flight.nullifiers} mine={mine} />
                 )}
               </div>
             </Row>
@@ -385,11 +417,7 @@ function Pending({ pending, mine }) {
                 <span className="text-[14px] font-medium">Preconfirmed</span>
                 <span className="text-[12px]">{sigils(queued.length)}</span>
               </div>
-              <div className="mt-1.5 flex flex-col gap-0.5">
-                {queued.map((n) => (
-                  <Sigil key={n} nullifier={n} yours={mine.has(n)} />
-                ))}
-              </div>
+              <YoursMark nullifiers={queued} mine={mine} />
             </Row>
           )}
         </AnimatePresence>
@@ -441,8 +469,8 @@ function Yours({ mine, blocks, pending, focus }) {
           {list.map((n) => (
             <Row key={n}>
               <div className={`flex items-baseline justify-between ${n === focus ? "font-semibold" : ""}`}>
-                <span className="font-mono text-[12.5px]" title={n}>
-                  {short(n)}
+                <span className="text-[12.5px]">
+                  <Short hex={n} />
                 </span>
                 <span className="text-[13px] font-medium">
                   <Swap id={state(n)}>{state(n)}</Swap>
@@ -520,6 +548,8 @@ function Explorer() {
 
 createRoot(document.getElementById("root")).render(
   <MotionConfig reducedMotion="user">
-    <Explorer />
+    <TooltipGroup>
+      <Explorer />
+    </TooltipGroup>
   </MotionConfig>,
 );
