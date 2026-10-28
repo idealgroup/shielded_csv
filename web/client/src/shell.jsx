@@ -106,7 +106,7 @@ export function WalletCorners({ backup }) {
   return (
     <>
       {backup}
-      <a href="/explorer" className="inline-flex items-center gap-1.5 px-1.5 text-[12.5px] underline-offset-2 hover:underline">
+      <a href="/explorer" className="inline-flex items-center gap-1.5 px-1.5 text-[12.5px] font-semibold">
         <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
           <path d={EXPLORE_ICON} />
         </svg>
