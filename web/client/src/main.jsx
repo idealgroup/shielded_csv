@@ -1186,7 +1186,6 @@ function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
   const [mode, setMode] = useState("qr");
   // The request asked on show, or null for the any-amount one.
   const [shown, setShown] = useState(null);
-  const [sheet, setSheet] = useState(null);
   const [courier, setCourierState] = useState(() => wallet.courier());
   const current = shown ? shown.request : request;
   const uri = current ? `web+scsv:${current}` : link;
@@ -1196,6 +1195,9 @@ function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
       await navigator.share({ text: uri });
     } catch {}
   };
+  // The share sheet on phones and tablets; Copy on a desktop, whose share
+  // sheet is no shorter a way to hand a request over.
+  const canShare = !!navigator.share && matchMedia("(pointer: coarse)").matches;
   // The courier the request on show names; one made before couriers could
   // be chosen named the current one.
   const via = (entry) => (entry && "courier" in entry ? entry.courier : courier.current);
@@ -1203,11 +1205,7 @@ function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
   // neither, the any-amount request shows again.
   const ask = async (amount, memo) => {
     setShown(amount || memo ? await onCreate(amount || null, memo, shown?.request) : null);
-    setSheet(null);
   };
-  // Underlined on the text itself: decoration does not reach into Swap's
-  // inline-flex box.
-  const part = "underline underline-offset-2";
   return (
     <AnimatePresence initial={false} mode="popLayout">
       {mode === "qr" && (
@@ -1215,17 +1213,9 @@ function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
           {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
           <QrCanvas text={current ? `scsv:${current}`.toUpperCase() : link} onClick={() => copy(uri)} label="Copy payment request" />
           <div className="flex h-5 max-w-full items-center gap-1.5 text-[13px]">
-            <button type="button" onClick={() => setSheet("amount")} className="shrink-0">
-              <Swap id={String(shown?.amount ?? "any")}>
-                <span className={part}>{shown?.amount ? formatBtc(shown.amount) : "Any amount"}</span>
-              </Swap>
-            </button>
+            <AmountPart value={shown?.amount ?? 0} price={price} onDone={(amount) => ask(amount, shown?.memo ?? "")} />
             <span>·</span>
-            <button type="button" onClick={() => setSheet("message")} className="min-w-0">
-              <Swap id={shown?.memo || "none"} className="min-w-0">
-                <span className={`truncate ${part}`}>{shown?.memo ? `“${shown.memo}”` : "Add message"}</span>
-              </Swap>
-            </button>
+            <MessagePart value={shown?.memo ?? ""} onDone={(memo) => ask(shown?.amount ?? null, memo)} />
             <span>·</span>
             <CourierMenu
               courier={courier}
@@ -1239,7 +1229,7 @@ function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
             />
           </div>
           <div className="flex items-center gap-5 text-[13px]">
-            {navigator.share && uri ? (
+            {canShare && uri ? (
               <TextAction icon={status === "copied" ? CHECK_ICON : SHARE_ICON} onClick={share}>
                 {status === "copied" ? "Copied" : "Share"}
               </TextAction>
@@ -1252,19 +1242,6 @@ function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
               Requests
             </TextAction>
           </div>
-          <AmountSheet
-            open={sheet === "amount"}
-            initial={shown?.amount ?? 0}
-            price={price}
-            onClose={() => setSheet(null)}
-            onDone={(amount) => ask(amount, shown?.memo ?? "")}
-          />
-          <MessageSheet
-            open={sheet === "message"}
-            initial={shown?.memo ?? ""}
-            onClose={() => setSheet(null)}
-            onDone={(memo) => ask(shown?.amount ?? null, memo)}
-          />
         </motion.div>
       )}
       {mode === "list" && (
@@ -1307,80 +1284,101 @@ function courierLabel(url) {
   return url ? `via ${hostOf(url)}` : "no courier";
 }
 
-// The amount a request asks, on Send's number pad; 0 asks any amount. There
-// are no Done and Cancel: tapping beside the popup (or Escape) closes it and
-// takes the amount, if it changed.
-function AmountSheet({ open, initial, price, onClose, onDone }) {
-  const amount = useAmount({ price, initial });
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  // The pad opens on the amount on show.
-  useEffect(() => {
-    if (open) amount.set(initial);
-  }, [open]);
-  const done = async () => {
-    if (busy) return;
-    if ((amount.sats || 0) === (initial || 0)) return onClose();
-    setBusy(true);
-    try {
-      await onDone(amount.sats);
-      setError("");
-    } catch (e) {
-      setError(uiError(e, "Could not make the request"));
-    }
-    setBusy(false);
-  };
+// A part of the line under the request QR, underlined on the text itself
+// (decoration does not reach into Swap's inline-flex box), that opens its
+// popover: the same Popover as the courier dropdown. Closing it, by a tap
+// beside it, the part again or Escape, takes what it holds (`onClose`).
+function LinePart({ label, text, id, open, onOpen, onClose, className = "", children }) {
   return (
-    <Modal open={open} onClose={done} title="Amount" showClose={false}>
+    <Popover
+      label={label}
+      open={open}
+      onOpenChange={(next) => (next ? onOpen() : onClose())}
+      side="top"
+      align="center"
+      triggerClassName={className}
+      className="w-[300px] p-2.5!"
+      trigger={
+        <button type="button" className="min-w-0">
+          <Swap id={id} className="min-w-0">
+            <span className="truncate underline underline-offset-2">{text}</span>
+          </Swap>
+        </button>
+      }
+    >
+      {children}
+    </Popover>
+  );
+}
+
+// The amount a request asks, on Send's number pad; 0 asks any amount.
+function AmountPart({ value, price, onDone }) {
+  const [open, setOpen] = useState(false);
+  const amount = useAmount({ price, initial: value });
+  return (
+    <LinePart
+      label="Amount"
+      id={String(value || "any")}
+      text={value ? formatBtc(value) : "Any amount"}
+      className="shrink-0"
+      open={open}
+      onOpen={() => {
+        amount.set(value);
+        setOpen(true);
+      }}
+      onClose={() => {
+        setOpen(false);
+        if ((amount.sats || 0) !== (value || 0)) onDone(amount.sats).catch(() => {});
+      }}
+    >
       <div className="flex flex-col gap-2">
         <AmountLine
           amount={amount}
           price={price}
           sub={
             <span className="truncate">
-              {error ||
-                (amount.sats ? (amount.inUsd ? formatBtc(amount.sats) : formatUsd(amount.sats, price) || "$0.00") : "Any amount")}
+              {amount.sats ? (amount.inUsd ? formatBtc(amount.sats) : formatUsd(amount.sats, price) || "$0.00") : "Any amount"}
             </span>
           }
         />
         <Keypad onPress={amount.press} compact />
       </div>
-    </Modal>
+    </LinePart>
   );
 }
 
-// The message the payer sees with the request; like the amount, it is taken
-// as the popup closes, by a tap beside it, Escape or Enter.
-function MessageSheet({ open, initial, onClose, onDone }) {
-  const [memo, setMemo] = useState(initial);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  useEffect(() => {
-    if (open) setMemo(initial);
-  }, [open]);
-  const done = async () => {
-    if (busy) return;
-    if (memo.trim() === initial) return onClose();
-    setBusy(true);
-    try {
-      await onDone(memo.trim());
-      setError("");
-    } catch (e) {
-      setError(uiError(e, "Could not make the request"));
-    }
-    setBusy(false);
+// The message the payer sees with the request; Enter closes it too.
+function MessagePart({ value, onDone }) {
+  const [open, setOpen] = useState(false);
+  const [memo, setMemo] = useState(value);
+  const close = () => {
+    setOpen(false);
+    if (memo.trim() !== value) onDone(memo.trim()).catch(() => {});
   };
   return (
-    <Modal open={open} onClose={done} title="Message" description="The payer sees it with the request." showClose={false}>
+    <LinePart
+      label="Message"
+      id={value || "none"}
+      text={value ? `“${value}”` : "Add message"}
+      className="min-w-0"
+      open={open}
+      onOpen={() => {
+        setMemo(value);
+        setOpen(true);
+      }}
+      onClose={close}
+    >
       <form
         onSubmit={(event) => {
           event.preventDefault();
-          done();
+          close();
         }}
+        className="flex flex-col gap-1.5"
       >
-        <FloatingLabelInput label="Message" value={memo} onChange={setMemo} maxLength={60} autoComplete="off" hint={error} invalid={!!error} />
+        <p className="px-0.5 text-[11.5px] leading-snug">The payer sees it with the request.</p>
+        <FloatingLabelInput label="Message" value={memo} onChange={setMemo} maxLength={60} autoComplete="off" />
       </form>
-    </Modal>
+    </LinePart>
   );
 }
 
