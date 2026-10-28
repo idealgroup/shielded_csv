@@ -1255,14 +1255,15 @@ function RequestPanel({ page, onPage: setPage, request, link, requests, price, h
   const ask = async (amount, memo) => {
     setShown(amount || memo ? await onCreate(amount || null, memo, shown?.request) : null);
   };
-  // The amount asked, in the top section where the balance is elsewhere:
-  // tapping it swaps the QR for the number pad, and tapping it again takes
-  // the amount typed and shows the QR of the request for it.
+  // The amount asked, in the top section where the balance is elsewhere,
+  // ₿ 0 for any amount: tapping it swaps the QR for the number pad, from 0,
+  // and tapping it again takes the amount typed and shows the QR of the
+  // request for it.
   const [editing, setEditing] = useState(false);
   const amount = useAmount({ price, initial: shown?.amount ?? 0 });
   const toggle = () => {
     if (!editing) {
-      amount.set(shown?.amount ?? 0);
+      amount.set(0);
       setPage(0);
       setEditing(true);
       return;
@@ -1280,16 +1281,10 @@ function RequestPanel({ page, onPage: setPage, request, link, requests, price, h
     >
       <span
         ref={amount.scope}
-        className={`flex items-center font-semibold leading-none tracking-tight tabular-nums ${editing || asked ? "text-[44px]" : "text-[34px]"}`}
+        className="flex items-center text-[44px] font-semibold leading-none tracking-tight tabular-nums"
       >
-        <Swap id={editing ? `pad-${amount.inUsd}` : String(asked || "any")}>
-          {editing ? (
-            <Typed text={amount.inUsd ? formatCurrencyCentsInput(amount.amountStr) : formatBtc(amount.sats)} />
-          ) : asked ? (
-            formatBtc(asked)
-          ) : (
-            "Any amount"
-          )}
+        <Swap id={editing ? `pad-${amount.inUsd}` : String(asked)}>
+          {editing ? <Typed text={amount.inUsd ? formatCurrencyCentsInput(amount.amountStr) : formatBtc(amount.sats)} /> : formatBtc(asked)}
         </Swap>
       </span>
       <span className="h-5 text-[14px]">
@@ -1298,7 +1293,7 @@ function RequestPanel({ page, onPage: setPage, request, link, requests, price, h
             ? `${amount.inUsd ? formatBtc(amount.sats) : formatUsd(amount.sats, price) || "$0.00"} · tap when done`
             : asked
               ? `${formatUsd(asked, price) || "Requested"} · tap to change`
-              : "Tap to ask an amount"}
+              : "Any amount · tap to change"}
         </Swap>
       </span>
     </button>
