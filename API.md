@@ -91,7 +91,7 @@ runs beside `[publisher]`, `[vrpc]` or `[archive]` (`[explorer] enable`,
 | Route | Returns |
 |---|---|
 | `GET /health` | `OK` |
-| `GET /status` | `{ marker, scanned_height, publisher }`: the DA txid marker publications carry, the last DA height scanned (`null` on the memory DA), and whether `/pending` has a publisher behind it. |
+| `GET /status` | `{ marker, scanned_height, shielded_blocks, publisher }`: the DA txid marker publications carry, the last DA height scanned (`null` on the memory DA), how many blocks `/blocks` lists in all, and whether `/pending` has a publisher behind it. |
 | `GET /blocks?before={height}&limit={n}` | The DA blocks that carried accepted publications, newest first, below `before` when given, at most `limit` (default 20, at most 100): `[{ height, block_hash, root, txs: [{ txid, nullifiers }] }]`. A bundle a later block carried again (a reorganisation re-landing it, or a copy) is listed only there. |
 | `GET /pending` | `{ queued, in_flight }`: the nullifiers the publisher accepted, each with a receipt, and has not bundled yet; and the bundle it sent that no scanned block holds yet, `{ txids, nullifiers }` (`txids` empty until broadcast), or `null`. |
 | `GET /bundle/{txid}` | The Taproot annex a transaction of the co-located publisher's carried, decoded: `{ annex: { prefix, tag }, publisher, signature, groups: [{ anchor, count, sigils: [{ nullifier, commitment, signature }] }], bytes }`, hex throughout, `bytes` the annex's length; `annex.prefix` and `tag` are the constant framing this node publishes with, not read back from the transaction. Read from the publisher's log, so `404` for a transaction it did not send, or without a publisher. |
