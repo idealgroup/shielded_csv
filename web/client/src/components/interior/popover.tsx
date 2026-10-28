@@ -221,12 +221,17 @@ export function usePopover<A extends HTMLElement = HTMLElement>({
     if (contentRef.current) observer.observe(contentRef.current);
     window.addEventListener("scroll", schedule, true);
     window.addEventListener("resize", schedule);
+    // A phone's keyboard moves the visual viewport, not the window.
+    window.visualViewport?.addEventListener("resize", schedule);
+    window.visualViewport?.addEventListener("scroll", schedule);
 
     return () => {
       cancelAnimationFrame(frame);
       observer.disconnect();
       window.removeEventListener("scroll", schedule, true);
       window.removeEventListener("resize", schedule);
+      window.visualViewport?.removeEventListener("resize", schedule);
+      window.visualViewport?.removeEventListener("scroll", schedule);
     };
   }, [open, update]);
 
