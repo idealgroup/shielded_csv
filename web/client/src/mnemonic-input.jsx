@@ -63,13 +63,14 @@ export function MnemonicInput({ words, onChange, readOnly = false }) {
 
   return (
     <div className="flex flex-col gap-2">
-      <div className="grid grid-cols-3 gap-x-1.5">
+      <div className="grid grid-cols-3 gap-x-1.5 gap-y-1">
         {words.map((word, i) => {
           const invalid = !readOnly && word !== "" && focused !== i && !WORDS.has(word);
           return (
             <FloatingLabelInput
               key={i}
               label={`Word ${i + 1}`}
+              hintRow={false}
               value={word}
               readOnly={readOnly}
               invalid={invalid}
