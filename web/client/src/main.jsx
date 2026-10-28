@@ -37,7 +37,7 @@ import { SegmentedControl } from "./components/interior/segmented-control";
 import { MnemonicInput } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
 import { Collapse, FADE, IN, OUT, Pane, SPRING, Swap } from "./motion.jsx";
-import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, WalletFrame, formatBtc } from "./shell.jsx";
+import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, WalletFoot, WalletFrame, formatBtc } from "./shell.jsx";
 
 const CACHE_KEY = "glass_app_cache";
 const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
@@ -55,7 +55,7 @@ const PRICE_POLL_MS = 60000;
 const MAX_SATS_DIGITS = 10;
 const MAX_USD_CENTS_DIGITS = 9;
 const SLIDE_SEND_THRESHOLD = 0.82;
-const SLIDE_KNOB = 52;
+const SLIDE_KNOB = 44;
 const QR_SIZE = 220;
 
 // Storage
@@ -581,7 +581,7 @@ function SlideToSend({ onConfirm }) {
   return (
     <div
       ref={track}
-      className="relative h-[60px] select-none overflow-hidden rounded-[14px] border border-black bg-white p-1 shadow-[inset_0_1px_2px_rgba(28,25,23,0.07)] dark:border-white dark:bg-black dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.45)]"
+      className="relative h-[52px] select-none overflow-hidden rounded-[14px] border border-black bg-white p-1 shadow-[inset_0_1px_2px_rgba(28,25,23,0.07)] dark:border-white dark:bg-black dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.45)]"
     >
       <motion.div
         aria-hidden
@@ -1125,7 +1125,7 @@ function Keypad({ onPress }) {
             key={key}
             aria-label={key === "del" ? "Delete" : key}
             onClick={() => onPress(key)}
-            className="h-10! w-full text-[21px]! font-normal"
+            className="h-9! w-full text-[20px]! font-normal"
           >
             {key === "del" ? <Icon path={BACKSPACE_ICON} className="size-6" /> : key}
           </PressDepth>
@@ -1334,7 +1334,7 @@ function AskAmount({ price, header, courier, onBack, onCreate }) {
       />
       <Keypad onPress={amount.press} />
       <div className="mt-2 grid">
-        <PressDepth onClick={create} disabled={busy} className="h-[60px]! w-full text-[15px]!">
+        <PressDepth onClick={create} disabled={busy} className="h-[52px]! w-full text-[15px]!">
           <Swap id={busy ? "busy" : "idle"}>{busy ? "Making the request…" : "Create request"}</Swap>
         </PressDepth>
       </div>
@@ -2125,6 +2125,7 @@ function App() {
             <WalletFrame
               tab={tab}
               onSelect={selectTab}
+              foot={<WalletFoot backup={<BackupWords />} />}
               top={
                 <AnimatePresence initial={false}>
                   <motion.div
@@ -2171,12 +2172,6 @@ function App() {
                               )}
                             </motion.div>
                           </AnimatePresence>
-                        }
-                        foot={
-                          <div className="flex items-center gap-2">
-                            <BackupWords />
-                            <PressDepth onClick={() => location.assign("/explorer")}>Explorer</PressDepth>
-                          </div>
                         }
                       />
                     )}
