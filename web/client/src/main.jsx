@@ -30,7 +30,7 @@ import { ValueFlash } from "./components/interior/value-flash";
 import { MnemonicInput } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
 import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
-import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, formatDigits } from "./shell.jsx";
+import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, formatDigits, pickFile } from "./shell.jsx";
 
 const CACHE_KEY = "glass_app_cache";
 const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
@@ -497,7 +497,6 @@ function ProofNotReady() {
 // how it went.
 // `asText`: as a text action, for the foot under the tab bar.
 function ImportProof({ asText }) {
-  const input = useRef(null);
   const [status, setStatus] = useState("");
   const timer = useRef(null);
   useEffect(() => () => clearTimeout(timer.current), []);
@@ -506,9 +505,8 @@ function ImportProof({ asText }) {
     clearTimeout(timer.current);
     timer.current = setTimeout(() => setStatus(""), 2000);
   };
-  const pick = async (event) => {
-    const file = event.target.files[0];
-    event.target.value = "";
+  const pick = async () => {
+    const file = await pickFile(".txt,text/plain");
     if (!file) return;
     try {
       const result = await wallet.importProof(file);
@@ -519,13 +517,12 @@ function ImportProof({ asText }) {
   };
   return (
     <>
-      <input ref={input} type="file" accept=".txt,text/plain" onChange={pick} hidden />
       {asText ? (
-        <TextAction icon={status === "Imported" ? CHECK_ICON : UPLOAD_ICON} onClick={() => input.current.click()}>
+        <TextAction icon={status === "Imported" ? CHECK_ICON : UPLOAD_ICON} onClick={pick}>
           {status || "Import"}
         </TextAction>
       ) : (
-        <PressDepth onClick={() => input.current.click()} aria-label="Import proof" className="min-w-[96px]">
+        <PressDepth onClick={pick} aria-label="Import proof" className="min-w-[96px]">
           <Swap id={status} className="gap-2">
             <Icon path={status === "Imported" ? CHECK_ICON : UPLOAD_ICON} className="size-[14px]" />
             {status || "Import"}
