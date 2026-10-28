@@ -352,6 +352,8 @@ const PERSON_ICON = "M480-480q-66 0-113-47t-47-113q0-66 47-113t113-47q66 0 113 4
 const ADD_ICON = "M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z";
 const LIST_ICON = "M280-600v-80h560v80H280Zm0 160v-80h560v80H280Zm0 160v-80h560v80H280ZM160-600q-17 0-28.5-11.5T120-640q0-17 11.5-28.5T160-680q17 0 28.5 11.5T200-640q0 17-11.5 28.5T160-600Zm0 160q-17 0-28.5-11.5T120-480q0-17 11.5-28.5T160-520q17 0 28.5 11.5T200-480q0 17-11.5 28.5T160-440Zm0 160q-17 0-28.5-11.5T120-320q0-17 11.5-28.5T160-360q17 0 28.5 11.5T200-320q0 17-11.5 28.5T160-280Z";
 const CLOSE_ICON = "m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z";
+const CHEVRON_RIGHT_ICON = "M504-480 320-664l56-56 240 240-240 240-56-56 184-184Z";
+const CHEVRON_LEFT_ICON = "M560-240 320-480l240-240 56 56-184 184 184 184-56 56Z";
 const BACKSPACE_ICON = "m456-320 104-104 104 104 56-56-104-104 104-104-56-56-104 104-104-104-56 56 104 104-104 104 56 56Zm-96 160q-19 0-36-8.5T296-192L80-480l216-288q11-15 28-23.5t36-8.5h440q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H360ZM180-480l180 240h440v-480H360L180-480Zm400 0Z";
 
 // Pieces
@@ -1183,7 +1185,8 @@ function requestState(entry) {
 // list of those asked, each open or paid, are text under it. Tapping the QR
 // copies, and the link says so.
 function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
-  const [mode, setMode] = useState("qr");
+  // 0 the QR, 1 the requests asked, a swipe apart.
+  const [page, setPage] = useState(0);
   // The request asked on show, or null for the any-amount one.
   const [shown, setShown] = useState(null);
   const [courier, setCourierState] = useState(() => wallet.courier());
@@ -1207,9 +1210,8 @@ function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
     setShown(amount || memo ? await onCreate(amount || null, memo, shown?.request) : null);
   };
   return (
-    <AnimatePresence initial={false} mode="popLayout">
-      {mode === "qr" && (
-        <motion.div key="qr" {...FADE} className="flex flex-col items-center gap-2.5">
+    <Pager page={page} onPage={setPage} labels={["Request QR", "Requests"]}>
+        <div className="flex flex-col items-center gap-2.5">
           {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
           <QrCanvas text={current ? `scsv:${current}`.toUpperCase() : link} onClick={() => copy(uri)} label="Copy payment request" />
           <div className="flex h-5 max-w-full items-center gap-1.5 text-[13px]">
@@ -1238,28 +1240,83 @@ function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
                 {status === "copied" ? "Copied" : "Copy"}
               </TextAction>
             )}
-            <TextAction icon={LIST_ICON} onClick={() => setMode("list")}>
-              Requests
-            </TextAction>
           </div>
-        </motion.div>
-      )}
-      {mode === "list" && (
-        <motion.div key="list" {...FADE} className="flex min-h-0 flex-1 flex-col gap-3">
+        </div>
+        <div className="flex min-h-0 flex-1 flex-col gap-3 pl-7">
           <RequestList
             requests={requests}
             onPick={(entry) => {
               setShown(entry);
-              setMode("qr");
+              setPage(0);
             }}
           />
-          <div className="flex justify-center gap-2">
-            <PressDepth onClick={() => setMode("qr")}>Back</PressDepth>
+          <div className="flex justify-center">
             <ImportProof />
           </div>
-        </motion.div>
-      )}
-    </AnimatePresence>
+        </div>
+    </Pager>
+  );
+}
+
+// Two pages side by side: swiped between, or stepped with the chevron at
+// the edge toward the other one. A swipe past a quarter of the width, or a
+// flick, turns the page; vertical scrolling inside a page still works.
+function Pager({ page, onPage, labels, children }) {
+  const frame = useRef(null);
+  const [width, setWidth] = useState(0);
+  const x = useMotionValue(0);
+  const reduced = useReducedMotion();
+  useLayoutEffect(() => {
+    const measure = () => {
+      const next = frame.current.clientWidth;
+      setWidth(next);
+      x.set(-page * next);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(frame.current);
+    return () => observer.disconnect();
+  }, []);
+  useEffect(() => {
+    animate(x, -page * width, reduced ? { duration: 0 } : SPRING);
+  }, [page, width]);
+  const settle = (_, { offset, velocity }) => {
+    const next = offset.x < -width / 4 || velocity.x < -400 ? 1 : offset.x > width / 4 || velocity.x > 400 ? 0 : page;
+    if (next === page) animate(x, -page * width, SPRING);
+    else onPage(next);
+  };
+  return (
+    <div ref={frame} className="relative flex min-h-0 flex-1 overflow-hidden">
+      <motion.div
+        drag="x"
+        dragDirectionLock
+        dragConstraints={{ left: -width, right: 0 }}
+        dragElastic={0.12}
+        dragMomentum={false}
+        onDragEnd={settle}
+        style={{ x, width: width * 2, touchAction: "pan-y" }}
+        className="flex min-h-0 flex-1"
+      >
+        {children.map((child, i) => (
+          <div key={i} inert={i !== page} style={{ width }} className="flex min-h-0 shrink-0 flex-col">
+            {child}
+          </div>
+        ))}
+      </motion.div>
+      <AnimatePresence initial={false}>
+        <motion.button
+          key={page}
+          type="button"
+          {...FADE}
+          onClick={() => onPage(1 - page)}
+          aria-label={labels[1 - page]}
+          className={`absolute top-[110px] flex flex-col items-center gap-0.5 px-1 text-[10.5px] font-semibold ${page === 0 ? "right-0" : "left-0"}`}
+        >
+          <Icon path={page === 0 ? CHEVRON_RIGHT_ICON : CHEVRON_LEFT_ICON} className="size-6" />
+          {page === 0 ? "History" : "QR"}
+        </motion.button>
+      </AnimatePresence>
+    </div>
   );
 }
 
@@ -1270,7 +1327,7 @@ function TextAction({ icon, onClick, disabled, children }) {
       type="button"
       onClick={onClick}
       disabled={disabled}
-      className="inline-flex items-center gap-1.5 underline-offset-2 hover:underline disabled:opacity-40"
+      className="inline-flex items-center gap-1.5 font-semibold disabled:opacity-40"
     >
       <Swap id={icon}>
         <Icon path={icon} className="size-[14px]" />
@@ -1284,9 +1341,7 @@ function courierLabel(url) {
   return url ? `via ${hostOf(url)}` : "no courier";
 }
 
-// A part of the line under the request QR, underlined on the text itself
-// (decoration does not reach into Swap's inline-flex box), that opens its
-// popover: the same Popover as the courier dropdown. Closing it, by a tap
+// A part of the line under the request QR, in bold, that opens its popover: the same Popover as the courier dropdown. Closing it, by a tap
 // beside it, the part again or Escape, takes what it holds (`onClose`).
 function LinePart({ label, text, id, open, onOpen, onClose, className = "", children }) {
   return (
@@ -1301,7 +1356,7 @@ function LinePart({ label, text, id, open, onOpen, onClose, className = "", chil
       trigger={
         <button type="button" className="min-w-0">
           <Swap id={id} className="min-w-0">
-            <span className="truncate underline underline-offset-2">{text}</span>
+            <span className="truncate font-semibold">{text}</span>
           </Swap>
         </button>
       }
@@ -1454,7 +1509,7 @@ function CourierMenu({ courier, label, onPick }) {
       align="center"
       className="w-[270px] p-2!"
       trigger={
-        <button type="button" className="inline-flex items-center gap-1 underline underline-offset-2">
+        <button type="button" className="inline-flex items-center gap-1 font-semibold">
           <Swap id={label}>{label}</Swap>
           <svg viewBox="0 0 256 256" aria-hidden="true" className="size-[10px]" fill="none" stroke="currentColor" strokeWidth="24">
             <polyline points="208 96 128 176 48 96" strokeLinecap="round" strokeLinejoin="round" />
@@ -1738,7 +1793,7 @@ function ContactLabel({ tx, contacts, onName, onPay }) {
       align="start"
       className="w-[248px] p-2.5!"
       trigger={
-        <button type="button" className="text-left outline-none focus-visible:underline">
+        <button type="button" className="text-left outline-none focus-visible:font-semibold">
           <Swap id={label}>{label}</Swap>
         </button>
       }
