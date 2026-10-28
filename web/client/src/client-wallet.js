@@ -429,7 +429,8 @@ function issuedRequest() {
 }
 
 async function issueRequest(w) {
-  const request = await w.new_request(undefined, undefined);
+  // Under the courier set now, should it have changed while this waited.
+  const request = withCourier(await w.new_request(undefined, undefined));
   localStorage.setItem(
     NEXT_REQUEST_KEY,
     JSON.stringify({ request, courier: network.courier, chain: network.chain }),
@@ -467,25 +468,36 @@ async function checkCourier(url) {
   if (!res.ok || !Array.isArray((await res.json()).entries)) throw new Error("That address does not answer as a courier");
 }
 
+// `request` naming the current courier (or none), on the same address.
+// Static, so it never waits behind the wallet's calls.
+function withCourier(request) {
+  return GlassWallet.with_courier(network, request, network.courier ?? undefined);
+}
+
 // Name `url` as the courier new requests name, or none (`null`), and
-// remember it; the request issued ahead is issued again under it.
-async function setCourier(url) {
+// remember it. The request issued ahead is rewritten to name it at once,
+// on the same address; the wallet itself takes it up in its queue, behind
+// whatever the background cycle is doing.
+function setCourier(url) {
   const chosen = url ? url.replace(/\/+$/, "") : null;
-  await serialized(async () => {
-    const w = requireWallet();
-    w.set_courier(chosen ?? undefined);
-    network.courier = chosen;
-    localStorage.setItem(COURIER_KEY, JSON.stringify({ courier: chosen }));
-    if (chosen) localStorage.setItem(COURIERS_KEY, JSON.stringify(couriersUsed()));
+  network.courier = chosen;
+  localStorage.setItem(COURIER_KEY, JSON.stringify({ courier: chosen }));
+  if (chosen) localStorage.setItem(COURIERS_KEY, JSON.stringify(couriersUsed()));
+  try {
+    const ahead = JSON.parse(localStorage.getItem(NEXT_REQUEST_KEY));
+    if (ahead?.request) {
+      localStorage.setItem(NEXT_REQUEST_KEY, JSON.stringify({ ...ahead, request: withCourier(ahead.request), courier: chosen }));
+    }
+  } catch {
     localStorage.removeItem(NEXT_REQUEST_KEY);
-    await issueRequest(w);
-  });
+  }
+  serialized(() => requireWallet().set_courier(chosen ?? undefined)).catch(() => {});
 }
 
 // A payment request for `amount`, with an optional note the payer sees, on
 // a fresh address of its own: a payment to that address answers it.
 function createRequest(amount, memo) {
-  return serialized(() => requireWallet().new_request(BigInt(amount), memo || undefined));
+  return serialized(async () => withCourier(await requireWallet().new_request(BigInt(amount), memo || undefined)));
 }
 
 // `{ address, courier, amount, memo }` of a request, or a bare address;
@@ -587,6 +599,7 @@ export {
   courier,
   checkCourier,
   setCourier,
+  withCourier,
   payMany,
   createWallet,
   ensureReady,
