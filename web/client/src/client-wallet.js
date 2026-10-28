@@ -202,6 +202,12 @@ async function cycle() {
       if (wallet !== w) throw new Error("Wallet was replaced");
       return fn();
     });
+  // Coins a payment made whose publishing failed before it signed a sigil
+  // (the vRPC or the publisher out of reach): publish them now, as that
+  // payment meant to.
+  if (!(await step(() => w.ratchet_pending())) && (await step(() => w.history())).some((t) => t.direction === "sent" && t.status === "pending")) {
+    await step(() => w.publish()).catch(() => {});
+  }
   if (await step(() => w.ratchet_pending())) {
     // A payment whose publisher never confirmed taking it (its answer was
     // lost): the same sigil is sent again, which a publisher that has it
