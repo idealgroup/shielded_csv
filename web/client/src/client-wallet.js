@@ -563,11 +563,11 @@ async function payLightningInvoice({ invoice, amount_sats } = {}) {
   return { id, transfer_id: id, status: "PENDING" };
 }
 
-// How many transfers the wallet has recorded: one more after a failed send
-// than before it means the payment was made and only its publication is
-// unconfirmed.
+// How many payments the wallet has sent: more after a failed send than
+// before it means the payment was made and only its publication is
+// unconfirmed (a coin received meanwhile does not count).
 async function transferCount() {
-  return serialized(() => requireWallet().history().length);
+  return serialized(() => requireWallet().history().filter((t) => t.direction === "sent").length);
 }
 
 // Pay several requests on one sigil: `[{ to, amount }]`. Returns the
