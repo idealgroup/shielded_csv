@@ -46,7 +46,7 @@ pub struct ExclusionEvidence {
 /// absent from `finalised_anchor`'s newest block through the newest block of
 /// the range's own root, and that root an ancestor of `claimed_anchor`.
 ///
-/// `window_blocks` is the consensus uniqueness window `B` the tiles were
+/// `uniqueness_window` is the consensus uniqueness window `B` the tiles were
 /// cut to — a public input, held by the verifier as a consensus rule of the
 /// ledger this history belongs to rather than read off any witness (see the
 /// soundness precondition on
@@ -59,7 +59,7 @@ pub fn check_exclusion(
     finalised_anchor: StateRoot,
     claimed_anchor: StateRoot,
     exclusion: &ExclusionEvidence,
-    window_blocks: u32,
+    uniqueness_window: u32,
 ) -> Result<u64, RelationError> {
     let ExclusionEvidence { range, chain } = exclusion;
     let end = range.root;
@@ -68,7 +68,7 @@ pub fn check_exclusion(
             &end,
             &Nullifier::from(nullifier),
             &finalised_anchor,
-            window_blocks,
+            uniqueness_window,
         ),
         "exclusion proof does not verify under its own root",
     )?;
@@ -122,7 +122,7 @@ mod tests {
             finalised_anchor,
             claimed_anchor,
             &exclusion,
-            crate::parameters::B,
+            crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
         // The range ends at its root's newest leaf: block 2, ordinal 2.
@@ -161,7 +161,7 @@ mod tests {
             finalised_anchor,
             claimed_anchor,
             &exclusion,
-            crate::parameters::B,
+            crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
         assert_eq!(covered_through, 5);
@@ -190,7 +190,7 @@ mod tests {
             StateRoot::genesis(),
             claimed_anchor,
             &exclusion,
-            crate::parameters::B,
+            crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
         assert_eq!(covered_through, 1);
@@ -221,7 +221,7 @@ mod tests {
             StateRoot::genesis(),
             claimed_anchor,
             &exclusion,
-            crate::parameters::B,
+            crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
     }
@@ -251,7 +251,7 @@ mod tests {
             anchor,
             later,
             &exclusion,
-            crate::parameters::B,
+            crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
     }
@@ -278,7 +278,7 @@ mod tests {
             StateRoot::genesis(),
             StateRoot([9u8; 32]),
             &exclusion,
-            crate::parameters::B,
+            crate::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
     }

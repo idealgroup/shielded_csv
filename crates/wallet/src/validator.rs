@@ -185,8 +185,8 @@ mod tests {
         use glass_core::vrpc::{Vrpc, VrpcConfig};
 
         let vrpc = Vrpc::new(VrpcConfig {
-            window_blocks: 4,
-            retention_blocks: 8,
+            uniqueness_window: 4,
+            retention: 8,
         });
         let base = spawn_router(glass_node::vrpc::router(
             std::sync::Arc::new(tokio::sync::Mutex::new(vrpc)),

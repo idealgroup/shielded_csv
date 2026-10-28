@@ -47,7 +47,7 @@ use glass_core::vrpc::VrpcService;
 #[derive(Serialize)]
 struct StatusResponse {
     /// The consensus uniqueness window `B`, in nullifier-bearing blocks.
-    window_blocks: u32,
+    uniqueness_window: u32,
     /// Last ingested DA height, or `null` before the first block.
     tip_height: Option<u32>,
 }
@@ -103,7 +103,7 @@ where
 {
     let vrpc = vrpc.lock().await;
     Json(StatusResponse {
-        window_blocks: vrpc.window_blocks(),
+        uniqueness_window: vrpc.uniqueness_window(),
         tip_height: vrpc.tip_height(),
     })
 }

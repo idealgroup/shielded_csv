@@ -155,8 +155,8 @@ mod tests {
     /// URL.
     async fn spawn_vrpc() -> String {
         let mut vrpc = Vrpc::new(VrpcConfig {
-            window_blocks: 4,
-            retention_blocks: 8,
+            uniqueness_window: 4,
+            retention: 8,
         });
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
 
@@ -193,8 +193,8 @@ mod tests {
     async fn range_non_inclusion_round_trips_over_http() {
         // A vRPC at several nullifier-bearing blocks (B = 4, ample retention).
         let mut vrpc = Vrpc::new(VrpcConfig {
-            window_blocks: 4,
-            retention_blocks: 64,
+            uniqueness_window: 4,
+            retention: 64,
         });
         for i in 1..=6u128 {
             vrpc.ingest_block(i as u32, [bundle(&[sigil(i)])]);
@@ -234,8 +234,8 @@ mod tests {
         // A vRPC at 3 nullifier-bearing blocks, and a wallet anchored to the
         // root as of block 1.
         let mut vrpc = Vrpc::new(VrpcConfig {
-            window_blocks: 2,
-            retention_blocks: 8,
+            uniqueness_window: 2,
+            retention: 8,
         });
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
         let root_at_1 = vrpc.non_inclusion(sigil(99).nullifier()).root;

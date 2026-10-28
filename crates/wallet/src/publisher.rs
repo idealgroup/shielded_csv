@@ -20,7 +20,7 @@ pub struct PublisherStatus {
     /// Transactions accepted but not yet published to the DA layer.
     pub pending: usize,
     /// The publisher's uniqueness window `B`, in nullifier-bearing blocks.
-    pub window_blocks: u32,
+    pub uniqueness_window: u32,
 }
 
 /// Errors talking to a publisher.

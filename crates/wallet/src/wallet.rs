@@ -853,14 +853,14 @@ impl Wallet {
         &mut self,
         attested: &AttestedRoot,
         exclusion: &RangeNonInclusionResponse,
-        window_blocks: u32,
+        uniqueness_window: u32,
     ) -> Result<(), WalletError> {
         let Some(sigil) = self.pending_sigil().copied() else {
             return Err(WalletError::NothingToRatchet);
         };
         let anchor = StateRoot(sigil.anchor);
         if exclusion.root != attested.root()
-            || !exclusion.verify(&sigil.nullifier(), &anchor, window_blocks)
+            || !exclusion.verify(&sigil.nullifier(), &anchor, uniqueness_window)
         {
             return Err(WalletError::ExclusionRejected);
         }
@@ -872,7 +872,7 @@ impl Wallet {
             .tip_ordinal()
             .expect("a verified range has tiles");
         let since_anchor = tip - exclusion.range.anchor_block.ordinal;
-        if since_anchor < u64::from(glass_core::parameters::A) {
+        if since_anchor < u64::from(glass_core::parameters::MAX_ANCHOR_AGE) {
             return Err(WalletError::FinalisationLive);
         }
         self.pending = None;
@@ -997,7 +997,7 @@ impl Wallet {
         attested: &AttestedRoot,
         consistency: &MmrConsistencyProof,
         exclusion: ExclusionEvidence,
-        window_blocks: u32,
+        uniqueness_window: u32,
     ) -> Result<Vec<Coin>, WalletError> {
         // A sigil ratchets the account exactly once. Ratcheting again on the
         // same publication would rotate the keys a second time and re-time
@@ -1059,7 +1059,7 @@ impl Wallet {
                 exclusion,
                 publication.clone(),
                 consistency.clone(),
-                window_blocks,
+                uniqueness_window,
             )
         });
         if let Err(e) = checked {
@@ -1157,10 +1157,14 @@ impl Wallet {
         &self,
         response: &RangeNonInclusionResponse,
         attested: &AttestedRoot,
-        window_blocks: u32,
+        uniqueness_window: u32,
     ) -> Result<(), WalletError> {
         (response.root == attested.root()
-            && response.verify(&self.next_nullifier(), &self.state.anchor, window_blocks))
+            && response.verify(
+                &self.next_nullifier(),
+                &self.state.anchor,
+                uniqueness_window,
+            ))
         .then_some(())
         .ok_or(WalletError::NotLifetimeUnique)
     }
@@ -1435,7 +1439,7 @@ mod tests {
                 .expect("the sigil's anchor is in the vRPC's history")
         }
         fn window(&self) -> u32 {
-            self.window_blocks()
+            self.uniqueness_window()
         }
     }
 
@@ -1702,11 +1706,11 @@ mod tests {
     /// different state.
     #[test]
     fn a_dead_finalisation_is_abandoned() {
-        use glass_core::parameters::A;
+        use glass_core::parameters::MAX_ANCHOR_AGE;
         use glass_core::testing::{bundle, sigil};
 
         let mut vrpc = glass_core::testing::range_vrpc();
-        let window = glass_core::parameters::B;
+        let window = glass_core::parameters::UNIQUENESS_WINDOW;
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
         let root1 = vrpc.non_inclusion(Nullifier::RESERVED).root;
         let mut rng: StdRng = rand::make_rng();
@@ -1734,7 +1738,7 @@ mod tests {
         assert!(w.ratchet_pending());
 
         // `A` blocks past the anchor: dead.
-        for i in 3..=u128::from(A) + 1 {
+        for i in 3..=u128::from(MAX_ANCHOR_AGE) + 1 {
             anchor = vrpc.non_inclusion(Nullifier::RESERVED).root;
             vrpc.ingest_block(i as u32, [bundle(&[filler(i, anchor)])]);
         }
@@ -1772,8 +1776,8 @@ mod tests {
 
         // A sigil that did land is never abandoned: its nullifier is in the
         // range, so the exclusion does not verify.
-        vrpc.ingest_block(A + 2, [bundle(&[fresh.sigil])]);
-        for i in u128::from(A) + 3..=2 * u128::from(A) + 2 {
+        vrpc.ingest_block(MAX_ANCHOR_AGE + 2, [bundle(&[fresh.sigil])]);
+        for i in u128::from(MAX_ANCHOR_AGE) + 3..=2 * u128::from(MAX_ANCHOR_AGE) + 2 {
             anchor = vrpc.non_inclusion(Nullifier::RESERVED).root;
             vrpc.ingest_block(i as u32, [bundle(&[filler(i, anchor)])]);
         }
@@ -1945,7 +1949,7 @@ mod tests {
             },
             first_publication,
             first_consistency,
-            glass_core::parameters::B,
+            glass_core::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
         assert_eq!(account.state, w.state);
@@ -2008,7 +2012,7 @@ mod tests {
             },
             second_publication,
             second_consistency,
-            glass_core::parameters::B,
+            glass_core::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
 
@@ -2121,7 +2125,7 @@ mod tests {
             },
             publication,
             advance,
-            glass_core::parameters::B,
+            glass_core::parameters::UNIQUENESS_WINDOW,
         )
         .unwrap();
         assert_eq!(accepted.state, w.state);

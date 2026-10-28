@@ -6,7 +6,7 @@
 # paths the app's network.json names.
 
 da = "mutinynet"
-window = 200
+uniqueness_window = 200
 marker = "5c05"
 
 [publisher]

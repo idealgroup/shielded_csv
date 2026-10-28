@@ -16,11 +16,11 @@ coin, outgoing coin); `exclusion`, `publication` and `coin` hold the
 evidence checks they share.
 
 **The consensus window `B` is a public input to the relations.** `ratchet`
-takes `window_blocks`, which `check_exclusion` and
+takes `uniqueness_window`, which `check_exclusion` and
 `check_publication` check the evidence against: the verifier holds it as the
 rule of the ledger the account lives on, the same value the ledger, publisher
 and wallet are configured with, and never reads it off a witness. Nothing in
-`crates/core/src/relations` consults `parameters::B` directly.
+`crates/core/src/relations` consults `parameters::UNIQUENESS_WINDOW` directly.
 
 **No relation verifies a validator signature.** This design keeps BIP340 root
 authentication outside the hash-only relation checks. Every root checked by a

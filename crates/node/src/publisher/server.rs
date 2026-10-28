@@ -51,7 +51,7 @@ impl<D: NullifierDa, S: SigilStore> Clone for AppState<D, S> {
 #[derive(Serialize)]
 struct StatusResponse {
     pending: usize,
-    window_blocks: u32,
+    uniqueness_window: u32,
 }
 
 /// Build the publisher API router over a shared [`Publisher`].
@@ -96,7 +96,7 @@ where
     let publisher = state.publisher.lock().await;
     Json(StatusResponse {
         pending: publisher.pending(),
-        window_blocks: publisher.config().window_blocks,
+        uniqueness_window: publisher.config().uniqueness_window,
     })
 }
 

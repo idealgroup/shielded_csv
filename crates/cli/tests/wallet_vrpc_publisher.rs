@@ -26,8 +26,8 @@ use glass_node::da::{NullifierDa, NullifierScanner};
 use glass_node::publisher::{Publisher, PublisherConfig, SubmitError};
 use glass_wallet::{CoinCode, Wallet, WalletError};
 
-/// A configured consensus window must exceed the anchor window `A`.
-const WINDOW: u32 = glass_core::parameters::A + 1;
+/// A configured consensus window must exceed the maximum anchor age `A`.
+const WINDOW: u32 = glass_core::parameters::MAX_ANCHOR_AGE + 1;
 
 /// One payment on its own sigil: `send` then `finalise`.
 fn pay(
@@ -76,14 +76,14 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
     // The vRPC and the publisher run the SAME consensus window B=A+1 (as every
     // node must); the vRPC additionally retains B'=2B blocks of history.
     let mut vrpc = Vrpc::new(VrpcConfig {
-        window_blocks: WINDOW,
-        retention_blocks: 2 * WINDOW,
+        uniqueness_window: WINDOW,
+        retention: 2 * WINDOW,
     });
     let mut publisher = Publisher::new(
         da.clone(),
         PublisherConfig {
             max_bundle_size: 4,
-            window_blocks: WINDOW,
+            uniqueness_window: WINDOW,
         },
         PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
     );
@@ -158,7 +158,7 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
                     .unwrap(),
                 chain: chain.clone(),
             },
-            vrpc.window_blocks(),
+            vrpc.uniqueness_window(),
         )
         .unwrap();
     assert_eq!(finalised, vec![coin.anchored(landed.root)]);
@@ -188,14 +188,14 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
     let da = MemoryDa::default();
     // Retention well past B, so the vRPC alone can tile the whole range.
     let mut vrpc = Vrpc::new(VrpcConfig {
-        window_blocks: B,
-        retention_blocks: 64,
+        uniqueness_window: B,
+        retention: 64,
     });
     let mut publisher = Publisher::new(
         da.clone(),
         PublisherConfig {
             max_bundle_size: 1,
-            window_blocks: B,
+            uniqueness_window: B,
         },
         PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
     );
@@ -244,7 +244,7 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
                     .unwrap(),
                 chain: chain.proof.clone(),
             },
-            vrpc.window_blocks(),
+            vrpc.uniqueness_window(),
         )
         .unwrap();
 
@@ -324,15 +324,15 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     // A deliberately tiny consensus window B=2 so history expires from the SMT
     // quickly; the vRPC retains B'=4 and the archive keeps everything.
     let mut vrpc = Vrpc::new(VrpcConfig {
-        window_blocks: 2,
-        retention_blocks: 4,
+        uniqueness_window: 2,
+        retention: 4,
     });
     let mut archive = Archive::new(2);
     let mut publisher = Publisher::new(
         da.clone(),
         PublisherConfig {
             max_bundle_size: 4,
-            window_blocks: 2,
+            uniqueness_window: 2,
         },
         PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
     );
@@ -468,7 +468,7 @@ async fn publish_scan_ingest_attributes_the_configured_publisher() {
         da.clone(),
         PublisherConfig {
             max_bundle_size: 4,
-            window_blocks: WINDOW,
+            uniqueness_window: WINDOW,
         },
         publisher_key,
     );

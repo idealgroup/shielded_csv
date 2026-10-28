@@ -46,7 +46,7 @@ use glass_core::account::BalanceError;
 use glass_core::claim::sigil::{Nullifier, verify_receipt};
 use glass_core::hash::Digest;
 use glass_core::ledger::{StateRoot, mmr::MmrConsistencyProof};
-use glass_core::parameters::{WindowTooSmall, check_window};
+use glass_core::parameters::{UniquenessWindowTooSmall, check_uniqueness_window};
 use glass_core::relations::exclusion::ExclusionEvidence;
 use glass_core::resource::{
     id::{Address, PublicKey},
@@ -84,7 +84,7 @@ pub struct Network {
     /// validator's key.
     pub validator_url: Option<String>,
     /// The consensus uniqueness window `B`.
-    pub window_blocks: u32,
+    pub uniqueness_window: u32,
     /// The block explorer of the DA chain, e.g. [`MUTINYNET_EXPLORER`], for
     /// [`WalletService::explorer_url`]; `None` links nothing.
     pub explorer: Option<String>,
@@ -381,8 +381,8 @@ pub enum Error {
     Request(RequestError),
     Wallet(WalletError),
     Balance(BalanceError),
-    /// The network's consensus window is not above `A`.
-    Window(WindowTooSmall),
+    /// The network's uniqueness window is not above `A`.
+    UniquenessWindow(UniquenessWindowTooSmall),
     /// No keyfile in storage.
     NoWallet(String),
     /// A keyfile is already in storage.
@@ -450,7 +450,7 @@ impl std::fmt::Display for Error {
             Error::Request(e) => e.fmt(f),
             Error::Wallet(e) => e.fmt(f),
             Error::Balance(e) => e.fmt(f),
-            Error::Window(e) => e.fmt(f),
+            Error::UniquenessWindow(e) => e.fmt(f),
             Error::NoWallet(at) => write!(f, "no wallet at {at} (run `init` first)"),
             Error::WalletExists(at) => write!(f, "a wallet already exists at {at}"),
             Error::AddressNotIssued { index, issued } => write!(
@@ -564,9 +564,9 @@ impl From<BalanceError> for Error {
         Error::Balance(e)
     }
 }
-impl From<WindowTooSmall> for Error {
-    fn from(e: WindowTooSmall) -> Self {
-        Error::Window(e)
+impl From<UniquenessWindowTooSmall> for Error {
+    fn from(e: UniquenessWindowTooSmall) -> Self {
+        Error::UniquenessWindow(e)
     }
 }
 
@@ -607,7 +607,7 @@ impl WalletService {
         transport: SharedTransport,
         storage: Box<dyn Storage>,
     ) -> Result<(Self, Created), Error> {
-        check_window(network.window_blocks)?;
+        check_uniqueness_window(network.uniqueness_window)?;
         if storage.load().await?.is_some() {
             return Err(Error::WalletExists(storage.describe()));
         }
@@ -664,7 +664,7 @@ impl WalletService {
         transport: SharedTransport,
         storage: Box<dyn Storage>,
     ) -> Result<Self, Error> {
-        check_window(network.window_blocks)?;
+        check_uniqueness_window(network.uniqueness_window)?;
         let bytes = storage
             .load()
             .await?
@@ -1106,8 +1106,11 @@ impl WalletService {
             }
         };
         let attested = proofs.validator.attest(&range.root).await?;
-        self.wallet
-            .verify_lifetime_uniqueness(&range, &attested, self.network.window_blocks)?;
+        self.wallet.verify_lifetime_uniqueness(
+            &range,
+            &attested,
+            self.network.uniqueness_window,
+        )?;
         // The range ends at the root the validator attested; the sigil anchors there.
         let advance = self.advance_ledger_state(proofs, attested.root()).await?;
         let checks = Checks {
@@ -1147,7 +1150,7 @@ impl WalletService {
         };
         let attested = proofs.validator.attest(&range.root).await?;
         self.wallet
-            .abandon_dead_finalisation(&attested, &range, self.network.window_blocks)?;
+            .abandon_dead_finalisation(&attested, &range, self.network.uniqueness_window)?;
         Ok(())
     }
 
@@ -1178,7 +1181,7 @@ impl WalletService {
                 let tip = proofs.vrpc.non_inclusion(&Nullifier::RESERVED).await?;
                 let since_anchor = tip.proof.block.ordinal.saturating_sub(anchor_block);
                 Ok(RatchetOutcome::NotLanded {
-                    blocks_until_stale: u64::from(glass_core::parameters::A)
+                    blocks_until_stale: u64::from(glass_core::parameters::MAX_ANCHOR_AGE)
                         .saturating_sub(since_anchor),
                 })
             }
@@ -1239,7 +1242,7 @@ impl WalletService {
             &attested,
             &consistency,
             exclusion,
-            self.network.window_blocks,
+            self.network.uniqueness_window,
         )?;
         if let Some(txid) = Self::locate_publication(proofs, &nullifier).await {
             self.wallet.link_publication(&nullifier, &txid);

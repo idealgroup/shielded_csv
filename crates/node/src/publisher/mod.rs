@@ -42,7 +42,7 @@ use glass_core::hash::{Digest, hash_bytes};
 use glass_core::ledger::{
     BlockOutcome, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, SigilStore, share,
 };
-use glass_core::parameters::A;
+use glass_core::parameters::MAX_ANCHOR_AGE;
 use glass_core::resource::id::PublicKey;
 
 pub mod server;
@@ -65,7 +65,7 @@ pub struct PublisherConfig {
     /// `min(queue length, max_bundle_size)` from the front of the queue.
     pub max_bundle_size: usize,
     /// Uniqueness window `B` of the internal validator view.
-    pub window_blocks: u32,
+    pub uniqueness_window: u32,
 }
 
 /// Why a submission was rejected.
@@ -174,14 +174,14 @@ impl<D: NullifierDa> Publisher<D, Pruned> {
     }
 
     fn validator_config(config: PublisherConfig) -> LedgerConfig {
-        LedgerConfig::new(config.window_blocks)
+        LedgerConfig::new(config.uniqueness_window)
     }
 }
 
 impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// A publisher over an externally owned (shared) ledger — how the node
     /// runs one ledger under several services. The caller is responsible for
-    /// the ledger's window matching `config.window_blocks`.
+    /// the ledger's window matching `config.uniqueness_window`.
     pub fn with_ledger(
         da: D,
         config: PublisherConfig,
@@ -463,7 +463,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         let ahead = u64::from(self.in_flight().is_some())
             + (self.queue.len() / self.config.max_bundle_size) as u64;
         let age = validator.history_leaf_count() - anchor;
-        if ahead + age > u64::from(A) - 1 {
+        if ahead + age > u64::from(MAX_ANCHOR_AGE) - 1 {
             return Err(SubmitError::Backlogged);
         }
         drop(validator);
@@ -641,7 +641,7 @@ mod tests {
     fn config(max_bundle_size: usize) -> PublisherConfig {
         PublisherConfig {
             max_bundle_size,
-            window_blocks: 200,
+            uniqueness_window: 200,
         }
     }
 
@@ -699,7 +699,7 @@ mod tests {
     fn submit_rejects_a_stale_anchor() {
         let mut publisher = publisher(8);
         let mut anchor = StateRoot::genesis();
-        for i in 1..=u128::from(A) {
+        for i in 1..=u128::from(MAX_ANCHOR_AGE) {
             let filler = glass_core::testing::sigil_anchored(1_000 + i, anchor);
             publisher.ingest_block(i as u32, [bundle(&[filler])]);
             anchor = root(&publisher);
@@ -743,7 +743,7 @@ mod tests {
         // The anchor is the genesis root, age 0: at most `A − 1` bundles may
         // land before this sigil's own, so with one sigil per bundle the
         // queue holds `A` of them.
-        for i in 0..u128::from(A) {
+        for i in 0..u128::from(MAX_ANCHOR_AGE) {
             assert!(publisher.submit(sigil(i)).is_ok());
         }
         assert_eq!(publisher.submit(sigil(500)), Err(SubmitError::Backlogged));
@@ -857,10 +857,10 @@ mod tests {
     #[tokio::test]
     async fn every_sigil_the_bound_accepts_lands() {
         let mut publisher = publisher(1);
-        for i in 0..u128::from(A) {
+        for i in 0..u128::from(MAX_ANCHOR_AGE) {
             publisher.submit(sigil(i)).unwrap();
         }
-        for height in 0..A {
+        for height in 0..MAX_ANCHOR_AGE {
             assert_eq!(publisher.flush().await.unwrap().len(), 1);
             let outcome = scan(&mut publisher, height);
             assert_eq!(
@@ -1099,7 +1099,7 @@ mod tests {
                     da,
                     PublisherConfig {
                         max_bundle_size: 3,
-                        window_blocks: 8,
+                        uniqueness_window: 8,
                     },
                     glass_core::testing::test_publisher(),
                 );
