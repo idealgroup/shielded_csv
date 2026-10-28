@@ -219,7 +219,7 @@ export function FloatingLabelInput({
           readOnly={readOnly}
           aria-required={required || undefined}
           aria-invalid={invalid || undefined}
-          aria-describedby={hint ? hintId : undefined}
+          aria-describedby={hint && hintRow ? hintId : undefined}
           onKeyDown={onKeyDown}
           onPaste={onPaste}
           autoCapitalize={autoCapitalize}
