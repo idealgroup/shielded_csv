@@ -25,9 +25,9 @@ use glass_core::vrpc::{FullVrpc, VrpcConfig};
 use glass_wallet::{CoinCode, Wallet};
 use tokio::sync::Mutex;
 
-/// The consensus window the nodes run: a configured window must exceed the
-/// anchor window `A`.
-const WINDOW: u32 = glass_core::parameters::A + 1;
+/// The consensus window the nodes run: the smallest window a
+/// network may configure, the maximum anchor age `A`.
+const WINDOW: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
 
 /// A filler sigil distinct per `i`, from a throwaway key.
 fn filler(i: u8) -> Sigil {
@@ -76,11 +76,17 @@ async fn spawn_vrpc() -> (
     let validator = validator_key();
     let validator_hex = hex::encode(validator.public().serialize());
     let vrpc = Arc::new(Mutex::new(FullVrpc::new(VrpcConfig {
-        window_blocks: WINDOW,
-        retention_blocks: 2 * WINDOW,
+        uniqueness_window: WINDOW,
+        max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+        retention: 2 * WINDOW,
     })));
     let index = PublicationIndex::default();
-    let url = serve(server::router(vrpc.clone(), index.clone())).await;
+    let url = serve(server::router(
+        vrpc.clone(),
+        index.clone(),
+        Default::default(),
+    ))
+    .await;
     let ledger = ValidatorLedger::Full(vrpc.lock().await.ledger().clone());
     let validator_url = serve(validator_server::router(validator, ledger)).await;
     (vrpc, index, url, validator_hex, validator_url)
@@ -107,6 +113,7 @@ async fn glass(dir: &Path, keyfile: &Path, args: &[&str]) -> (bool, String, Stri
             .arg("wallet")
             .arg("--keyfile")
             .arg(&keyfile)
+            .args(["--uniqueness-window", &WINDOW.to_string()])
             .args(&args)
             .output()
             .expect("the glass binary runs");
@@ -188,7 +195,7 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
                         .unwrap(),
                     chain: chain.proof.clone(),
                 },
-                v.window_blocks(),
+                v.uniqueness_window(),
             )
             .unwrap();
         publication.root
@@ -229,7 +236,7 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
                         .unwrap(),
                     chain: chain.proof.clone(),
                 },
-                v.window_blocks(),
+                v.uniqueness_window(),
             )
             .unwrap();
         publication.root
@@ -362,7 +369,7 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
                         .unwrap(),
                     chain: chain.proof.clone(),
                 },
-                v.window_blocks(),
+                v.uniqueness_window(),
             )
             .unwrap();
     }
@@ -442,7 +449,7 @@ async fn a_bare_coin_code_is_refused() {
                         .unwrap(),
                     chain: chain.proof.clone(),
                 },
-                v.window_blocks(),
+                v.uniqueness_window(),
             )
             .unwrap();
     }

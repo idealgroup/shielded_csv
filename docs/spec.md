@@ -208,11 +208,14 @@ Historical exclusion, rather than the signing policy, prevents a later publicati
 A Shielded CSV block corresponds to a DA block containing at least one sigil accepted under the Shielded CSV consensus rules. A DA block with at least one deposit output always qualifies, since consensus inserts its deposit sigil. DA blocks containing no accepted sigil do not advance Shielded CSV height.
 
 * $\mathsf{BRIDGE\_SCRIPT}$: The L1 output script that receives deposits. Consensus turns every deposit output paying it into a deposit coin, as described under deposit coins.
-* **$A\ge1$**: The sigil-anchor window, in Shielded CSV blocks. A sigil published in block $n$, with anchor at height $a$, is admissible only if its anchor is a ledger prefix and:
+* **$A\ge1$ (`MAX_ANCHOR_AGE`)**: The maximum anchor age, in Shielded CSV blocks. A sigil published in block $n$, with anchor at height $a$, is admissible only if its anchor is a ledger prefix and:
   $$
   1\le n-a\le A.
   $$
-* **$B\ge1$**: The nullifier uniqueness window, in Shielded CSV blocks.
+* **$B\ge1$ (`UNIQUENESS_WINDOW`)**: The nullifier uniqueness window, in Shielded CSV blocks: a nullifier accepted in block $j$ is refused in blocks $(j, j+B)$ and admissible again from block $j+B$.
+* **$A\le B$**: Lifetime uniqueness does not depend on $A$, but two other properties require $A\le B$, and both hold at $A=B$:
+  * A sigil accepted in block $n$ with anchor height $a$ and included again in a later block $n'$, as after a DA reorganisation, is refused as spent while $n'-n<B$ and as stale once $n'-a>A$. Since $n-a\ge1$, every $n'>n$ is covered if and only if $A\le B$.
+  * A sigil anchored at the root $t$ its exclusion evidence ends at is admissible while $n-t\le A$, and its publication composes with that evidence only while $n-t\le B$. With $A>B$ an admitted sigil could not be ratcheted.
 * $\mathsf{MAX\_MONEY}$: The maximum amount in satoshis that an account's balance can contain.
 * **Amounts**: Unsigned 64-bit integers, additionally constrained to $[0,\mathsf{MAX\_MONEY}]$.
 * **Accumulator lengths and indices**: Unsigned 64-bit integers. Appends must not overflow the length.
@@ -317,7 +320,7 @@ $$
 as the first accepted sigil of block $h$. It carries no signature: consensus produces it from the L1 block instead of accepting it from a publisher, and every full node recomputes it. Its anchor is the root at height $h-1$, so it satisfies the anchor-age rule, and its nullifier is specific to $\ell$, so it never collides within the uniqueness window. Consensus accepts no other sigil with a deposit key as nullifier, and none can exist, since no signature can be produced for it.
 
 #### Ledger
-The ledger is an append-only sequence of Shielded CSV blocks. Each block contains the accepted sigils of one DA block, led by its deposit sigil if the block has deposit outputs, and enforces nullifier uniqueness over the window defined below.
+The ledger is an append-only sequence of Shielded CSV blocks. Each block contains the accepted sigils of one DA block, led by its deposit sigil if the block has deposit outputs, and enforces nullifier uniqueness over the $B$-block window defined below.
 
 #### Sigil bundle
 A sigil bundle contains sigils annotated with the address of the publisher that submitted them to the DA layer.
@@ -327,7 +330,7 @@ A sigil $\xi$ commits to an account state $\Sigma$ and contains:
 
 * **$\mathsf{nullifier}$**: The publication key $\Sigma.\mathsf{pubkey}$.
 * **$\mathsf{cm}$**: The hiding, binding commitment $\mathsf{cm}(\Sigma)$.
-* **$\mathsf{anchor}$**: A recent ledger root satisfying the consensus anchor-age rule.
+* **$\mathsf{anchor}$**: A recent ledger root satisfying the anchor-age rule ($A$, see System parameters).
 * **$\mathsf{sig}$**: A Schnorr signature by the $\mathsf{nullifier}$ key over the account commitment and sigil anchor.
 
 The publication key was stored as $\mathsf{nullifier}$ in the previous finalised state. The first publication instead uses the genesis key bound by the account ID. A deposit sigil uses the deposit key bound by the deposit account’s ID and carries no signature.

@@ -8,7 +8,7 @@
 //!
 //! Routes:
 //! - `GET  /health` — liveness probe.
-//! - `GET  /status` — pending count and the uniqueness window.
+//! - `GET  /status` — pending count, the consensus and the DA marker.
 //! - `POST /tx`     — submit a bincode-encoded [`Transaction`]; answers its
 //!   64-byte receipt.
 
@@ -50,8 +50,11 @@ impl<D: NullifierDa, S: SigilStore> Clone for AppState<D, S> {
 
 #[derive(Serialize)]
 struct StatusResponse {
+    consensus_version: u32,
     pending: usize,
-    window_blocks: u32,
+    uniqueness_window: u32,
+    max_anchor_age: u32,
+    marker: &'static str,
 }
 
 /// Build the publisher API router over a shared [`Publisher`].
@@ -94,9 +97,13 @@ where
     S: SigilStore,
 {
     let publisher = state.publisher.lock().await;
+    let config = *publisher.validator().lock().unwrap().config();
     Json(StatusResponse {
+        consensus_version: config.consensus.version,
         pending: publisher.pending(),
-        window_blocks: publisher.config().window_blocks,
+        uniqueness_window: config.consensus.uniqueness_window,
+        max_anchor_age: config.consensus.max_anchor_age,
+        marker: config.marker,
     })
 }
 

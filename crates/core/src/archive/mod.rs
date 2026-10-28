@@ -34,11 +34,11 @@ pub struct Archive {
 }
 
 impl Archive {
-    /// An in-memory archive (loses its history on exit). `window_blocks` is
+    /// An in-memory archive (loses its history on exit). `uniqueness_window` is
     /// the consensus window `B` — the archive runs the same `B` as every node
     /// (so its SMT root and replay behaviour match), but retains all history.
-    pub fn new(window_blocks: u32) -> Self {
-        Self::with_config(LedgerConfig::unbounded_retention(window_blocks))
+    pub fn new(uniqueness_window: u32) -> Self {
+        Self::with_config(LedgerConfig::unbounded_retention(uniqueness_window))
     }
 
     /// An in-memory archive over `config`, which should retain all history
@@ -203,6 +203,10 @@ pub trait ArchiveApi {
 
     /// The height of the last ingested DA block, or `None`.
     fn tip_height(&self) -> Option<u32>;
+
+    /// The config the ledger runs, whose consensus and DA marker the
+    /// archive reports.
+    fn ledger_config(&self) -> LedgerConfig;
 }
 
 impl ArchiveApi for Archive {
@@ -237,6 +241,10 @@ impl ArchiveApi for Archive {
 
     fn tip_height(&self) -> Option<u32> {
         Archive::tip_height(self)
+    }
+
+    fn ledger_config(&self) -> LedgerConfig {
+        *self.ledger.config()
     }
 }
 

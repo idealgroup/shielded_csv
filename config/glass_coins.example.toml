@@ -4,19 +4,23 @@
 # DA backend: memory | mutinynet
 da = "memory"
 
-# Consensus uniqueness window B, in nullifier-bearing blocks (a protocol
-# parameter — identical on every node and every wallet). Nodes refuse a
-# window that is not above the anchor window A = 100: a bundle re-landed after
-# a DA reorganisation must change nothing, and a wallet cannot ratchet a sigil
-# that lands B or more blocks after its anchor.
-window = 200
+# Consensus uniqueness window B and maximum anchor age A, in nullifier-bearing
+# blocks (protocol parameters — identical on every node and every wallet).
+# Nodes and wallets refuse A above B: a bundle re-landed after a DA
+# reorganisation must change nothing, and a wallet cannot ratchet a sigil that
+# lands more than B blocks after its anchor. With the build's consensus version
+# they identify the network: a node refuses a data directory written under
+# another (exit 65), and a wallet refuses a validator or publisher on another.
+uniqueness_window = 200
+max_anchor_age = 100
 
 # txid marker prefix (hex); empty disables marker mining. This is the protocol
 # version marker: a breaking DA-format change picks a new prefix, so old and new
 # scanners never see each other's publications. "5c05" = sigil-bundle v5
 # (each anchor written once per group of sigils sharing it); v4 carried an
 # anchor per sigil, v3 a stored Schnorr challenge, v2 hashed with SHA-256, v1
-# bundles were bare sigil lists.
+# bundles were bare sigil lists. A node records it with its ledger and refuses a
+# data directory written under another (exit 65); wallets ignore it.
 marker = "5c05"
 
 # Funded secret key (hex, 32 bytes); required for da = "mutinynet". Testnet keys only!
@@ -53,8 +57,8 @@ interval = 2
 enable = true
 # REST API bind address
 addr = "127.0.0.1:8090"
-# Retention B': how many nullifier-bearing blocks back historical
-# non-inclusion proofs are served; at least B, typically 2 * B
+# Retention B': how many recent nullifier-bearing blocks the vRPC keeps in full,
+# which bounds how far back it can serve proofs; at least B, typically 2 * B
 retention = 400
 # State directory; leave unset with da = "memory" (see [publisher])
 #data_dir = ".data/vrpc"
@@ -85,6 +89,12 @@ addr = "127.0.0.1:8120"
 pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 # Root-signing key (hex, 32 bytes); unset uses the demo key (pubkey above)
 #secret = "1111111111111111111111111111111111111111111111111111111111111111"
+# For a node that does NOT run the validator (enable = false): the validator
+# whose signatures its vRPC and archive fetch and serve beside their proofs,
+# sparing wallets a round trip. It relays none from a validator on another
+# consensus or marker than its own. A node that runs the validator signs
+# in-process; unset, proofs go out unsigned and wallets ask the validator.
+#url = "http://127.0.0.1:8120"
 
 [courier]
 # Run this service: true | false

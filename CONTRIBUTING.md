@@ -93,7 +93,9 @@ missing toolchain as an unrun check. A build alone is not a browser runtime test
    regression test for a behavior change; update format vectors deliberately.
 4. In the PR, explain the problem, resulting behavior, checks run, and remaining
    limitations. For protocol changes, include the local spec section, affected
-   encodings/versions and compatibility impact. Keep private discussion out.
+   encodings/versions and compatibility impact. Any change to a hash preimage,
+   wire or persistence format, ingest rule or relation bumps `CONSENSUS_VERSION`
+   in `crates/core/src/parameters.rs`. Keep private discussion out.
 
 Use memory DA for development (the default in
 [the example config](config/glass_coins.example.toml)).

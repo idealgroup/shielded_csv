@@ -2,37 +2,51 @@
 //!
 //! A thin wrapper over the shared [`HttpClient`]: the vRPC is untrusted and
 //! unsigned, so a response is a hash-only proof under the root it names —
-//! see [`NonInclusionResponse::verify`]. A caller has that root attested by
-//! the validator it pins ([`crate::validator::ValidatorClient`]).
+//! see [`NonInclusionResponse::verify`]. It comes in an [`AttestedResponse`] with the
+//! consensus the vRPC runs, which the client refuses unless it is the
+//! wallet's, and the validator's signature over that root when the vRPC had
+//! it to relay; a caller has the root attested by the validator it pins
+//! either way ([`crate::validator::ValidatorClient::attest_relayed`]).
 
 use crate::rpc::{BlockPublications, HttpClient, PublicationLocation};
 use crate::transport::SharedTransport;
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::StateRoot;
+use glass_core::parameters::Consensus;
+use glass_core::validator::AttestedResponse;
 use glass_core::vrpc::{
     InclusionResponse, NonInclusionResponse, RangeNonInclusionResponse, RootConsistencyResponse,
 };
 
 pub use crate::rpc::ClientError;
 
-/// A thin HTTP client for a vRPC endpoint.
+/// A thin HTTP client for a vRPC endpoint, pinned to the wallet's
+/// consensus.
 #[derive(Debug, Clone)]
 pub struct VrpcClient {
     http: HttpClient,
+    consensus: Consensus,
 }
 
 impl VrpcClient {
-    /// A client targeting `base_url`, e.g. `http://127.0.0.1:8090`.
-    pub fn new(base_url: impl Into<String>) -> Self {
+    /// A client targeting `base_url`, e.g. `http://127.0.0.1:8090`, that
+    /// accepts only proofs served under `consensus`.
+    pub fn new(base_url: impl Into<String>, consensus: Consensus) -> Self {
         Self {
             http: HttpClient::new(base_url),
+            consensus,
         }
     }
 
     /// A client targeting `base_url` over `transport`.
-    pub fn with_transport(base_url: impl Into<String>, transport: SharedTransport) -> Self {
+    pub fn with_transport(
+        base_url: impl Into<String>,
+        consensus: Consensus,
+        transport: SharedTransport,
+    ) -> Self {
         Self {
             http: HttpClient::with_transport(base_url, transport),
+            consensus,
         }
     }
 
@@ -62,9 +76,12 @@ impl VrpcClient {
     pub async fn non_inclusion(
         &self,
         nullifier: &Nullifier,
-    ) -> Result<NonInclusionResponse, ClientError> {
+    ) -> Result<AttestedResponse<NonInclusionResponse>, ClientError> {
         self.http
-            .get_one(&format!("non-inclusion/{}", hex::encode(nullifier.0)))
+            .get_attested(
+                &format!("non-inclusion/{}", hex::encode(nullifier.0)),
+                &self.consensus,
+            )
             .await
     }
 
@@ -79,13 +96,16 @@ impl VrpcClient {
         &self,
         nullifier: &Nullifier,
         anchor: &StateRoot,
-    ) -> Result<Option<RangeNonInclusionResponse>, ClientError> {
+    ) -> Result<Option<AttestedResponse<RangeNonInclusionResponse>>, ClientError> {
         self.http
-            .get_optional(&format!(
-                "non-inclusion-range/{}/{}",
-                hex::encode(nullifier.0),
-                hex::encode(anchor.digest())
-            ))
+            .get_attested_optional(
+                &format!(
+                    "non-inclusion-range/{}/{}",
+                    hex::encode(nullifier.0),
+                    hex::encode(anchor.digest())
+                ),
+                &self.consensus,
+            )
             .await
     }
 
@@ -98,14 +118,17 @@ impl VrpcClient {
         nullifier: &Nullifier,
         anchor: &StateRoot,
         end: &StateRoot,
-    ) -> Result<Option<RangeNonInclusionResponse>, ClientError> {
+    ) -> Result<Option<AttestedResponse<RangeNonInclusionResponse>>, ClientError> {
         self.http
-            .get_optional(&format!(
-                "non-inclusion-range/{}/{}/{}",
-                hex::encode(nullifier.0),
-                hex::encode(anchor.digest()),
-                hex::encode(end.digest())
-            ))
+            .get_attested_optional(
+                &format!(
+                    "non-inclusion-range/{}/{}/{}",
+                    hex::encode(nullifier.0),
+                    hex::encode(anchor.digest()),
+                    hex::encode(end.digest())
+                ),
+                &self.consensus,
+            )
             .await
     }
 
@@ -117,9 +140,12 @@ impl VrpcClient {
     pub async fn inclusion(
         &self,
         nullifier: &Nullifier,
-    ) -> Result<Option<InclusionResponse>, ClientError> {
+    ) -> Result<Option<AttestedResponse<InclusionResponse>>, ClientError> {
         self.http
-            .get_optional(&format!("inclusion/{}", hex::encode(nullifier.0)))
+            .get_attested_optional(
+                &format!("inclusion/{}", hex::encode(nullifier.0)),
+                &self.consensus,
+            )
             .await
     }
 
@@ -144,6 +170,7 @@ impl VrpcClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glass_core::parameters::{ConsensusMismatch, MAX_ANCHOR_AGE};
     use glass_core::testing::{bundle, sigil};
     use glass_core::vrpc::{Vrpc, VrpcConfig};
     use glass_node::testing::spawn_router;
@@ -155,13 +182,15 @@ mod tests {
     /// URL.
     async fn spawn_vrpc() -> String {
         let mut vrpc = Vrpc::new(VrpcConfig {
-            window_blocks: 4,
-            retention_blocks: 8,
+            uniqueness_window: 4,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            retention: 8,
         });
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
 
         spawn_router(server::router(
             Arc::new(Mutex::new(vrpc)),
+            Default::default(),
             Default::default(),
         ))
         .await
@@ -169,17 +198,21 @@ mod tests {
 
     #[tokio::test]
     async fn round_trips_non_inclusion_and_inclusion_over_http() {
-        let client = VrpcClient::new(spawn_vrpc().await);
+        let base = spawn_vrpc().await;
+        let consensus = Consensus::new(MAX_ANCHOR_AGE, 4);
+        let client = VrpcClient::new(&base, consensus);
 
-        // An unseen nullifier verifies; a spent one does not.
+        // An unseen nullifier verifies; a spent one does not. A vRPC with no
+        // validator to relay serves its proofs unsigned.
         let unseen = client.non_inclusion(&sigil(2).nullifier()).await.unwrap();
-        assert!(unseen.verify(&sigil(2).nullifier()));
+        assert!(unseen.response.verify(&sigil(2).nullifier()));
+        assert!(unseen.attestation.is_none());
         let spent = client.non_inclusion(&sigil(1).nullifier()).await.unwrap();
-        assert!(!spent.verify(&sigil(1).nullifier()));
+        assert!(!spent.response.verify(&sigil(1).nullifier()));
 
         // Inclusion: the spent nullifier proves acceptance; an unseen one 404s.
         let included = client.inclusion(&sigil(1).nullifier()).await.unwrap();
-        assert!(included.unwrap().verify(&sigil(1).nullifier()));
+        assert!(included.unwrap().response.verify(&sigil(1).nullifier()));
         assert!(
             client
                 .inclusion(&sigil(2).nullifier())
@@ -187,14 +220,32 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+
+        // A client on another consensus refuses every proof the vRPC serves
+        // under its own, before looking at it.
+        let elsewhere = Consensus {
+            version: consensus.version + 1,
+            ..consensus
+        };
+        let stranger = VrpcClient::new(&base, elsewhere);
+        assert!(matches!(
+            stranger.non_inclusion(&sigil(2).nullifier()).await,
+            Err(ClientError::OtherConsensus(ConsensusMismatch { ours, theirs }))
+                if ours == elsewhere && theirs == consensus
+        ));
+        assert!(matches!(
+            stranger.inclusion(&sigil(1).nullifier()).await,
+            Err(ClientError::OtherConsensus(_))
+        ));
     }
 
     #[tokio::test]
     async fn range_non_inclusion_round_trips_over_http() {
         // A vRPC at several nullifier-bearing blocks (B = 4, ample retention).
         let mut vrpc = Vrpc::new(VrpcConfig {
-            window_blocks: 4,
-            retention_blocks: 64,
+            uniqueness_window: 4,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            retention: 64,
         });
         for i in 1..=6u128 {
             vrpc.ingest_block(i as u32, [bundle(&[sigil(i)])]);
@@ -205,9 +256,10 @@ mod tests {
         let base = spawn_router(server::router(
             Arc::new(Mutex::new(vrpc)),
             Default::default(),
+            Default::default(),
         ))
         .await;
-        let client = VrpcClient::new(base);
+        let client = VrpcClient::new(base, Consensus::new(MAX_ANCHOR_AGE, 4));
 
         // The range from the start of history to the tip round-trips and
         // verifies for the caller's known window B = 4.
@@ -215,7 +267,8 @@ mod tests {
             .range_non_inclusion(&fresh, &empty)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .response;
         assert!(response.verify(&fresh, &empty, 4));
         // An anchor the ledger never had is out of range → 404 (None).
         assert!(
@@ -234,8 +287,9 @@ mod tests {
         // A vRPC at 3 nullifier-bearing blocks, and a wallet anchored to the
         // root as of block 1.
         let mut vrpc = Vrpc::new(VrpcConfig {
-            window_blocks: 2,
-            retention_blocks: 8,
+            uniqueness_window: 2,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            retention: 8,
         });
         vrpc.ingest_block(1, [bundle(&[sigil(1)])]);
         let root_at_1 = vrpc.non_inclusion(sigil(99).nullifier()).root;
@@ -255,9 +309,10 @@ mod tests {
         let base = spawn_router(server::router(
             Arc::new(Mutex::new(vrpc)),
             Default::default(),
+            Default::default(),
         ))
         .await;
-        let client = VrpcClient::new(base);
+        let client = VrpcClient::new(base, Consensus::new(MAX_ANCHOR_AGE, 2));
 
         // Fetch the consistency proof over HTTP and advance the wallet's anchor
         // to the block-3 root — a genuine append-only successor.

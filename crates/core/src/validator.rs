@@ -14,6 +14,7 @@ use secp256k1::{Keypair, Message, SECP256K1, SecretKey, XOnlyPublicKey, schnorr}
 use serde::{Deserialize, Serialize};
 
 use crate::ledger::{Ledger, SigilStore, StateRoot};
+use crate::parameters::Consensus;
 
 /// The BIP340 message a validator signs to attest `root`.
 fn signing_message(root: &StateRoot) -> Message {
@@ -99,6 +100,36 @@ impl SignedRoot {
     pub fn attested(&self, expected_validator: &XOnlyPublicKey) -> Option<AttestedRoot> {
         self.checked_root(expected_validator).map(AttestedRoot)
     }
+}
+
+/// A validator's answer to a request for a root's signature: the
+/// [`SignedRoot`], with the consensus and DA marker its ledger runs. A
+/// signature is worth something only to a party on the validator's
+/// consensus, so a client compares `consensus` with its own before using it;
+/// a node relaying it compares `marker` too, which wallets ignore.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootAttestation {
+    pub signed: SignedRoot,
+    pub consensus: Consensus,
+    pub marker: String,
+}
+
+/// A proof service's response, with the consensus the serving node's ledger
+/// runs and the validator's signature over the root it verifies under when
+/// the service has it: a vRPC or archive serves hash-only proofs, but may
+/// relay the signature so a client is spared the round trip to the
+/// validator. A proof from a node on another consensus is over another
+/// network's history, so a client compares `consensus` with its own before
+/// anything else. The relay is a convenience, not evidence: a client checks
+/// the signature against the key it pins exactly as one it fetched itself,
+/// and fetches itself when none comes. This lives here, not with the proof
+/// types, so removing signatures removes the attested response and leaves
+/// the proofs unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestedResponse<T> {
+    pub response: T,
+    pub consensus: Consensus,
+    pub attestation: Option<SignedRoot>,
 }
 
 /// A [`StateRoot`] with a verified signature by the key its maker checked it
