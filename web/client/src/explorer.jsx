@@ -49,13 +49,14 @@ function sigils(n) {
 // A long hex value as its two ends, the whole of it in a hint and for a
 // screen reader. Copying a selection that takes in any of it copies the
 // whole value (`copyWhole`).
-function Short({ hex, head = 8, tail = 6 }) {
+// `focusable`: false inside a button, which takes the focus itself.
+function Short({ hex, head = 8, tail = 6, focusable = true }) {
   return (
     <Tooltip label={<span className="block max-w-[260px] whitespace-normal break-all font-mono">{hex}</span>} contentClassName="max-w-[280px]!">
-      <span data-full={hex} className="font-mono">
+      <span data-full={hex} tabIndex={focusable ? 0 : undefined} className="rounded-[4px] font-mono outline-none focus-visible:ring-2 focus-visible:ring-black dark:focus-visible:ring-white">
         <span className="sr-only">{hex}</span>
         <span aria-hidden>
-          {hex.slice(0, head)}…{hex.slice(-tail)}
+          {hex.slice(0, head)}…{tail ? hex.slice(-tail) : ""}
         </span>
       </span>
     </Tooltip>
@@ -145,7 +146,8 @@ function useExplorer() {
   return { status, blocks, pending, error, more, loadMore };
 }
 
-// The whole transaction id, which wraps: it is what a reader compares.
+// The whole transaction id, which wraps: it is what a reader compares. As a
+// link to the DA chain's explorer it ends in a small arrow.
 function TxLink({ txid }) {
   const text = <span className="break-all font-mono">{txid}</span>;
   return DA_EXPLORER ? (
@@ -153,11 +155,16 @@ function TxLink({ txid }) {
       depth={0}
       tilt={2}
       onClick={() => window.open(`${DA_EXPLORER}/tx/${txid}`, "_blank", "noreferrer")}
-      aria-label={`Transaction ${txid}`}
+      aria-label={`Transaction ${txid}, on the DA chain's explorer`}
       wrapperClassName="max-w-full"
       className={`${GHOST} justify-start! text-left text-[12px]! font-medium!`}
     >
-      {text}
+      <span className="break-all font-mono">
+        {txid}
+        <svg viewBox="0 0 12 12" aria-hidden="true" className="ml-1 inline-block size-[10px] align-baseline" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M3.5 8.5 8.5 3.5M4.5 3.5h4v4" />
+        </svg>
+      </span>
     </PressDepth>
   ) : (
     text
@@ -190,8 +197,8 @@ function Row({ children }) {
 
 
 // The annex as its parts, in order: each a token to tap, with what it is.
-// Other accounts' sigils fold into one "…" per run; this
-// browser's own are shown field by field.
+// Another account's sigil shows its first bytes; this browser's own are
+// shown field by field.
 function annexParts(bundle, mine) {
   const parts = [
     { key: "prefix", text: bundle.annex.prefix, title: "Annex prefix", meaning: "Marks a Taproot annex (BIP 341)." },
@@ -202,22 +209,17 @@ function annexParts(bundle, mine) {
   bundle.groups.forEach((group, g) => {
     parts.push({ key: `anchor-${g}`, hex: group.anchor, title: "Anchor", meaning: "The ledger root these sigils were made against." });
     parts.push({ key: `count-${g}`, text: group.count.toString(16).padStart(2, "0"), title: "Sigil count", meaning: "How many sigils share this anchor." });
-    let hidden = 0;
-    const fold = (i) => {
-      if (!hidden) return;
-      parts.push({ key: `others-${g}-${i}`, text: "…", title: hidden === 1 ? "Another account's sigil" : `${hidden} other accounts' sigils`, meaning: "Left out: nothing in them says whose they are." });
-      hidden = 0;
-    };
-    group.sigils.forEach((sigil, i) => {
-      if (!mine.has(sigil.nullifier)) return void (hidden += 1);
-      fold(i);
+    group.sigils.forEach((sigil) => {
+      if (!mine.has(sigil.nullifier)) {
+        parts.push({ key: `o-${sigil.nullifier}`, hex: sigil.nullifier + sigil.commitment + sigil.signature, head: 6, tail: 0, title: "Another account's sigil", meaning: "Its key, state commitment and signature: nothing in them says whose it is." });
+        return;
+      }
       parts.push(
         { key: `n-${sigil.nullifier}`, hex: sigil.nullifier, yours: true, title: "Your sigil's nullifier", meaning: "The key your account spent: it can never be spent again." },
         { key: `c-${sigil.nullifier}`, hex: sigil.commitment, yours: true, title: "Your state commitment", meaning: "Hides your account's new state." },
         { key: `s-${sigil.nullifier}`, hex: sigil.signature, yours: true, title: "Your sigil's signature", meaning: "Your account's signature with the spent key." },
       );
     });
-    fold(group.sigils.length);
   });
   return parts;
 }
@@ -254,7 +256,7 @@ function Annex({ txid, mine, onSize }) {
               part.key === picked ? "font-bold!" : "font-normal!"
             }`}
           >
-            {part.hex ? <Short hex={part.hex} head={6} tail={4} /> : part.text}
+            {part.hex ? <Short hex={part.hex} head={part.head ?? 6} tail={part.tail ?? 4} focusable={false} /> : part.text}
           </PressDepth>
         ))}
       </div>
@@ -313,18 +315,17 @@ function Tx({ txid, nullifiers, mine }) {
 }
 
 // The Shielded CSV blocks (those whose transactions carried sigils), newest
-// first, numbered among themselves (`total` in all), each with its DA
-// height beside it.
-function Landed({ blocks, total, mine, more, onMore }) {
+// first, numbered among themselves, each with its DA height beside it.
+function Landed({ blocks, mine, more, onMore }) {
   if (!blocks.length) return <Frame><Empty>No sigils have landed yet</Empty></Frame>;
   return (
     <Frame>
       <ul className="relative">
         <AnimatePresence initial={false} mode="popLayout">
-          {blocks.map((block, i) => (
+          {blocks.map((block) => (
             <Row key={block.height}>
               <div className="flex items-baseline justify-between">
-                <span className="text-[15px] font-semibold tabular-nums">Block {formatDigits(total - i)}</span>
+                <span className="text-[15px] font-semibold tabular-nums">Block {formatDigits(block.number)}</span>
                 <span className="text-[12px] font-medium">{sigils(block.txs.reduce((n, tx) => n + tx.nullifiers.length, 0))}</span>
               </div>
               <div className="text-[11.5px] tabular-nums">DA block {formatDigits(block.height)}</div>
@@ -486,7 +487,7 @@ function Explorer() {
           </motion.div>
           <div className="h-5 text-[13px] tabular-nums">
             <Swap id={error || "ok"}>
-              {error || `${status?.scanned_height != null ? `${formatDigits(status.scanned_height + 1)} DA blocks` : ""}${waiting ? ` · ${waiting} pending` : ""}`}
+              {error || [status?.scanned_height != null && `${formatDigits(status.scanned_height + 1)} DA blocks`, waiting && `${waiting} pending`].filter(Boolean).join(" · ")}
             </Swap>
           </div>
         </section>
@@ -497,7 +498,7 @@ function Explorer() {
           <AnimatePresence initial={false} mode="popLayout" custom={shift}>
             <Pane key={tab} dir={shift}>
               {tab === "landed" && (
-                <Landed blocks={blocks} total={status?.shielded_blocks ?? blocks.length} mine={mine} more={more && blocks.length >= PAGE} onMore={loadMore} />
+                <Landed blocks={blocks} mine={mine} more={more && blocks.length >= PAGE} onMore={loadMore} />
               )}
               {tab === "pending" && <Pending pending={pending} mine={mine} />}
               {tab === "yours" && <Yours mine={mine} blocks={blocks} pending={pending} focus={focus} />}
