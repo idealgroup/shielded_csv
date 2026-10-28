@@ -256,15 +256,13 @@ function Annex({ txid, mine }) {
         {detail && (
           <Collapse key="detail">
             <div className="rounded-[9px] border border-black p-2.5 text-[12px] dark:border-white">
-              <Swap id={detail.key} className="flex-col">
-                <span className="flex flex-col gap-1">
-                  <span className="flex items-center justify-between gap-2">
-                    <span className="text-[13px] font-medium">{detail.title}</span>
-                    {detail.hex && <CopyButton value={detail.hex} className="h-7! px-2! text-[12px]!" />}
-                  </span>
-                  <span>{detail.meaning}</span>
-                </span>
-              </Swap>
+              <div className="flex flex-col gap-1">
+                <div className="flex min-h-7 items-center justify-between gap-2">
+                  <span className="text-[13px] font-medium">{detail.title}</span>
+                  {detail.hex && <CopyButton key={detail.key} value={detail.hex} className="h-7! px-2! text-[12px]!" />}
+                </div>
+                <span>{detail.meaning}</span>
+              </div>
             </div>
           </Collapse>
         )}

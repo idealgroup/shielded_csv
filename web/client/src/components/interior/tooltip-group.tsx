@@ -6,9 +6,12 @@ import {
   useContext,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
+  useState,
   useSyncExternalStore,
 } from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 
 const LEAVE = [0.4, 0, 1, 1] as const;
@@ -450,17 +453,29 @@ export function Tooltip({
 
   const lift = side === "top" ? 7 : -7;
 
+  // On the page's body at the trigger's place, so no scrolling or clipped
+  // ancestor cuts it off; kept clear of the viewport's sides.
+  const anchor = useRef<HTMLSpanElement>(null);
+  const [at, setAt] = useState<{ x: number; top: number; bottom: number } | null>(null);
+  useLayoutEffect(() => {
+    if (!open || !anchor.current) return;
+    const rect = anchor.current.getBoundingClientRect();
+    const x = Math.min(Math.max(rect.left + rect.width / 2, 148), window.innerWidth - 148);
+    setAt({ x, top: rect.top, bottom: rect.bottom });
+  }, [open]);
+
   return (
-    <span className={`relative inline-flex ${className}`}>
+    <span ref={anchor} className={`relative inline-flex ${className}`}>
       {trigger}
 
+      {createPortal(
       <span
         aria-hidden={!open}
-        className="pointer-events-none absolute left-1/2 z-50 flex w-0 justify-center"
+        className="pointer-events-none fixed z-50 flex w-0 justify-center"
         style={
           side === "top"
-            ? { bottom: "calc(100% + 7px)" }
-            : { top: "calc(100% + 7px)" }
+            ? { left: at?.x ?? 0, top: at?.top ?? 0, transform: "translateY(calc(-100% - 7px))" }
+            : { left: at?.x ?? 0, top: (at?.bottom ?? 0) + 7 }
         }
       >
         <AnimatePresence>
@@ -520,7 +535,9 @@ export function Tooltip({
             </motion.span>
           )}
         </AnimatePresence>
-      </span>
+      </span>,
+      document.body,
+      )}
     </span>
   );
 }
