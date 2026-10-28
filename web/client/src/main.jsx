@@ -508,7 +508,8 @@ function ProofNotReady() {
 
 // A payer's proof file, picked from the device; like Copy, the button says
 // how it went.
-function ImportProof() {
+// `asText`: as a text action, for the foot under the tab bar.
+function ImportProof({ asText }) {
   const input = useRef(null);
   const [status, setStatus] = useState("");
   const timer = useRef(null);
@@ -532,12 +533,18 @@ function ImportProof() {
   return (
     <>
       <input ref={input} type="file" accept=".txt,text/plain" onChange={pick} hidden />
-      <PressDepth onClick={() => input.current.click()} aria-label="Import proof" className="min-w-[96px]">
-        <Swap id={status} className="gap-2">
-          <Icon path={status === "Imported" ? CHECK_ICON : UPLOAD_ICON} className="size-[14px]" />
+      {asText ? (
+        <TextAction icon={status === "Imported" ? CHECK_ICON : UPLOAD_ICON} onClick={() => input.current.click()}>
           {status || "Import"}
-        </Swap>
-      </PressDepth>
+        </TextAction>
+      ) : (
+        <PressDepth onClick={() => input.current.click()} aria-label="Import proof" className="min-w-[96px]">
+          <Swap id={status} className="gap-2">
+            <Icon path={status === "Imported" ? CHECK_ICON : UPLOAD_ICON} className="size-[14px]" />
+            {status || "Import"}
+          </Swap>
+        </PressDepth>
+      )}
     </>
   );
 }
@@ -1220,9 +1227,7 @@ function requestState(entry) {
 // a dropdown. Share (Copy where the device cannot share) and Requests, the
 // list of those asked, each open or paid, are text under it. Tapping the QR
 // copies, and the link says so.
-function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
-  // 0 the QR, 1 the requests asked, a swipe apart.
-  const [page, setPage] = useState(0);
+function RequestPanel({ page, onPage: setPage, request, link, requests, price, onCreate, onCourier }) {
   // The request asked on show, or null for the any-amount one.
   const [shown, setShown] = useState(null);
   const [courier, setCourierState] = useState(() => wallet.courier());
@@ -1285,9 +1290,6 @@ function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
               setPage(0);
             }}
           />
-          <div className="flex justify-center">
-            <ImportProof />
-          </div>
         </div>
     </Pager>
   );
@@ -1977,6 +1979,8 @@ function App() {
   const [requestLink, setRequestLink] = useState("");
   // The top section above the tab bar, where Send puts its payment request field.
   const [sendTop, setSendTop] = useState(null);
+  // Request's page, the QR or the history: its foot steps between them too.
+  const [requestPage, setRequestPage] = useState(0);
   const [failure, setFailure] = useState(null);
   const [inviteNotice, setInviteNotice] = useInvite();
   const [contacts, updateContact] = useContacts();
@@ -2294,7 +2298,18 @@ function App() {
             <WalletFrame
               tab={tab}
               onSelect={selectTab}
-              corners={<WalletCorners backup={<BackupWords />} />}
+              foot={
+                tab === "activity" ? (
+                  <WalletCorners backup={<BackupWords />} />
+                ) : tab === "request" ? (
+                  <>
+                    <ImportProof asText />
+                    <TextAction icon={requestPage ? QR_ICON : LIST_ICON} onClick={() => setRequestPage(1 - requestPage)}>
+                      {requestPage ? "QR" : "History"}
+                    </TextAction>
+                  </>
+                ) : null
+              }
               top={
                 <AnimatePresence initial={false}>
                   <motion.div
@@ -2346,6 +2361,8 @@ function App() {
                     )}
                     {tab === "request" && (
                       <RequestPanel
+                        page={requestPage}
+                        onPage={setRequestPage}
                         request={request}
                         link={requestLink}
                         requests={requests}

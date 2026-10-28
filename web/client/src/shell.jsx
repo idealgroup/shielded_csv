@@ -23,28 +23,17 @@ export function formatBtc(amount) {
   return "₿ " + Number(amount).toLocaleString("en-US").replace(/,/g, " ");
 }
 
-export function WalletFrame({ tab, onSelect, top, corners, children }) {
+export function WalletFrame({ tab, onSelect, top, foot, children }) {
   // The page never scrolls: the wallet is a block as tall as a small phone's
   // screen allows, centred, so a taller screen pads it above and below rather
-  // than stretching it. The backup and the explorer in the top corners (on
-  // Activity), each
-  // tab's top section, its pane, and the tab bar at the bottom, where the
-  // thumb is: the same on every tab, so the bar never moves; a pane scrolls
-  // inside if it must.
+  // than stretching it. Each tab's top section, its pane, the tab bar near
+  // the bottom, where the thumb is, and under it the tab's own two actions,
+  // left and right (`foot`: Activity's backup and explorer, Request's import
+  // and history). The foot keeps its height on every tab, so the bar never
+  // moves; a pane scrolls inside if it must.
   return (
     <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
       <div className="flex h-full max-h-[524px] min-h-0 flex-col">
-        {/* Activity's alone; the row keeps its height on every tab, so the
-            tab bar stays put. */}
-        <div className="relative h-8 shrink-0">
-          <AnimatePresence initial={false}>
-            {tab === "activity" && (
-              <motion.div key="corners" {...FADE} className="absolute inset-0 flex items-center justify-between">
-                {corners}
-              </motion.div>
-            )}
-          </AnimatePresence>
-        </div>
         <div className="relative h-[92px] shrink-0">
           {top}
         </div>
@@ -52,6 +41,15 @@ export function WalletFrame({ tab, onSelect, top, corners, children }) {
         {children}
         <div className="pt-3">
           <SegmentedControl label="Wallet" options={TABS} value={tab} onValueChange={onSelect} className="w-full" />
+        </div>
+        <div className="relative h-9 shrink-0">
+          <AnimatePresence initial={false}>
+            {foot && (
+              <motion.div key={tab} {...FADE} className="absolute inset-0 flex items-center justify-between text-[12.5px]">
+                {foot}
+              </motion.div>
+            )}
+          </AnimatePresence>
         </div>
       </div>
     </main>
@@ -100,8 +98,8 @@ export function NoTransactions() {
   return <p className="py-10 text-center text-[13px] text-black dark:text-white">No transactions yet</p>;
 }
 
-// The top corners on every tab: the backup on the left, the explorer on the
-// right, as text rather than buttons.
+// Activity's foot: the backup on the left, the explorer on the right, as
+// text rather than buttons.
 export function WalletCorners({ backup }) {
   return (
     <>
@@ -150,7 +148,7 @@ export function NewWalletShell({ balance }) {
       tab="activity"
       onSelect={() => {}}
       top={<Balance balance={balance} usd="" />}
-      corners={<WalletCorners backup={<BackupWordsButton onClick={() => {}} />} />}
+      foot={<WalletCorners backup={<BackupWordsButton onClick={() => {}} />} />}
     >
       <div className="flex min-h-0 flex-1 flex-col">
         <ActivityLayout history={<NoTransactions />} />
