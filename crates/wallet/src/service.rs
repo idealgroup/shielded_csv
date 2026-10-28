@@ -847,6 +847,15 @@ impl WalletService {
         })
     }
 
+    /// Name another courier as this wallet's, or none: new payment requests
+    /// name it, and [`Self::receive`] from [`Origin::Courier`] pulls from it.
+    /// A request issued before keeps the courier it named, so a payment to
+    /// it is delivered there. With none, a request names no courier and its
+    /// payer hands the proof over itself.
+    pub fn set_courier(&mut self, courier: Option<String>) {
+        self.network.courier = courier;
+    }
+
     /// Read what a payer was given to pay: a request for this wallet's
     /// network, or a bare address.
     pub fn parse_request(&self, s: &str) -> Result<PaymentRequest, Error> {
