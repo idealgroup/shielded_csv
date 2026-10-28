@@ -355,7 +355,7 @@ export function SnapCarousel({
   });
 
   const button =
-    "grid size-7 place-items-center rounded-[6px] border border-black bg-white text-black shadow-[inset_0_1.5px_0_rgba(255,255,255,0.95),inset_0_-1px_0_rgba(28,25,23,0.06),0_1px_2px_rgba(28,25,23,0.08)] outline-none transition-[background-color,border-color,box-shadow,transform] duration-150 hover:bg-stone-50 active:translate-y-px active:shadow-[inset_0_1px_2px_rgba(28,25,23,0.06)] focus-visible:border-[#4568FF] focus-visible:shadow-[0_1px_2px_rgba(28,25,23,0.08),0_10px_20px_-14px_rgba(69,104,255,0.6)] dark:border-white dark:bg-black dark:text-white dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.07),0_1px_2px_rgba(0,0,0,0.4)] dark:hover:bg-[#2A2A27] dark:focus-visible:border-[#93B0FF] dark:focus-visible:shadow-[0_10px_20px_-14px_rgba(147,176,255,0.5)]";
+    "grid size-7 place-items-center rounded-[6px] border border-black bg-white text-black shadow-[inset_0_1.5px_0_rgba(255,255,255,0.95),inset_0_-1px_0_rgba(28,25,23,0.06),0_1px_2px_rgba(28,25,23,0.08)] outline-none transition-[background-color,border-color,box-shadow,transform] duration-150 hover:bg-stone-50 active:translate-y-px active:shadow-[inset_0_1px_2px_rgba(28,25,23,0.06)] focus-visible:border-[#000000] focus-visible:shadow-[0_1px_2px_rgba(28,25,23,0.08),0_10px_20px_-14px_rgba(0,0,0,0.35)] dark:border-white dark:bg-black dark:text-white dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.07),0_1px_2px_rgba(0,0,0,0.4)] dark:hover:bg-[#2A2A27] dark:focus-visible:border-[#ffffff] dark:focus-visible:shadow-[0_10px_20px_-14px_rgba(255,255,255,0.35)]";
 
   return (
     <div className={`w-full ${className}`}>
@@ -373,7 +373,7 @@ export function SnapCarousel({
               }
             : {}),
         }}
-        className="relative overflow-hidden rounded-[14px] py-1.5 outline-none focus-visible:bg-[#4568FF]/[0.06] focus-visible:shadow-[inset_0_0_0_1px_#4568FF] dark:focus-visible:bg-[#93B0FF]/[0.1] dark:focus-visible:shadow-[inset_0_0_0_1px_#93B0FF]"
+        className="relative overflow-hidden rounded-[14px] py-1.5 outline-none focus-visible:bg-[#000000]/[0.06] focus-visible:shadow-[inset_0_0_0_1px_#000000] dark:focus-visible:bg-[#ffffff]/[0.1] dark:focus-visible:shadow-[inset_0_0_0_1px_#ffffff]"
         {...car.viewportProps}
       >
         <motion.div
@@ -412,7 +412,7 @@ export function SnapCarousel({
               onClick={() => car.goTo(i)}
               aria-label={`Go to slide ${i + 1}`}
               aria-current={i === car.index ? "true" : undefined}
-              className="grid h-[18px] w-[16px] place-items-center rounded-[5px] outline-none focus-visible:bg-[#4568FF]/[0.06] focus-visible:shadow-[inset_0_0_0_1px_#4568FF] dark:focus-visible:bg-[#93B0FF]/[0.1] dark:focus-visible:shadow-[inset_0_0_0_1px_#93B0FF]"
+              className="grid h-[18px] w-[16px] place-items-center rounded-[5px] outline-none focus-visible:bg-[#000000]/[0.06] focus-visible:shadow-[inset_0_0_0_1px_#000000] dark:focus-visible:bg-[#ffffff]/[0.1] dark:focus-visible:shadow-[inset_0_0_0_1px_#ffffff]"
             >
               <motion.span
                 initial={false}
