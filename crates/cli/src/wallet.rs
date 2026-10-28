@@ -424,6 +424,9 @@ fn history(wallet: &WalletService) {
         if let Some(link) = wallet.explorer_url(t).or_else(|| t.txid.clone()) {
             println!("{:>3}  {link}", "");
         }
+        if let Some(courier) = t.courier.as_ref().or(t.request_courier.as_ref()) {
+            println!("{:>3}  courier {courier}", "");
+        }
     }
 }
 
@@ -625,7 +628,7 @@ async fn ratchet(wallet: &mut WalletService) -> anyhow::Result<()> {
                     t.id,
                     t.amount.0,
                     hex::encode(t.counterparty.to_bytes()),
-                    match &t.courier {
+                    match t.courier.as_ref().or(t.request_courier.as_ref()) {
                         Some(_) => format!(" — `deliver {}` sends its proof", t.id),
                         None => format!(" — `deliver {} <file>` for a manual handoff", t.id),
                     }
@@ -670,9 +673,15 @@ async fn deliver(
             Destination::Courier(url.to_string())
         }
         Some(path) => Destination::File(path.into()),
-        None => Destination::Courier(transfer.courier.clone().context(
-            "the payee names no courier: give a courier URL, a file, or `-` for stdout",
-        )?),
+        None => Destination::Courier(
+            transfer
+                .request_courier
+                .clone()
+                .or(transfer.courier.clone())
+                .context(
+                    "the payee names no courier: give a courier URL, a file, or `-` for stdout",
+                )?,
+        ),
     };
     let delivered = wallet.deliver(transfer.id, destination).await?;
     print_delivered(transfer.id, &delivered);

@@ -854,7 +854,7 @@ impl WalletService {
         to: &PaymentRequest,
         amount: Value,
     ) -> Result<Sent, Error> {
-        let code = self.create_coin(to.address, amount, to.courier.clone())?;
+        let code = self.create_coin(to.address, amount, to.courier.clone(), to.courier.clone())?;
         self.persist().await?;
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
         Ok(Sent {
@@ -864,17 +864,19 @@ impl WalletService {
         })
     }
 
-    /// The coin, in memory only, its proof routed to `courier`.
+    /// The coin, in memory only, its proof routed to `courier`; `requested`
+    /// is the courier its payment request named.
     fn create_coin(
         &mut self,
         to: Address,
         amount: Value,
         courier: Option<String>,
+        requested: Option<String>,
     ) -> Result<CoinCode, Error> {
         let coin = self.wallet.send(to, amount)?;
         let now = self.now();
         self.wallet.stamp_last_transfer(now);
-        self.wallet.route_last_transfer(courier);
+        self.wallet.route_last_transfer(courier, requested);
         Ok(CoinCode::new(&coin))
     }
 
@@ -948,7 +950,12 @@ impl WalletService {
                 Destination::Courier(url) => Some(url.clone()),
                 _ => None,
             };
-            if let Err(e) = self.create_coin(recipient.to.address, *amount, courier) {
+            if let Err(e) = self.create_coin(
+                recipient.to.address,
+                *amount,
+                courier,
+                recipient.to.courier.clone(),
+            ) {
                 self.wallet = snapshot;
                 return Err(e);
             }

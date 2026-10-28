@@ -1022,6 +1022,30 @@ async fn pay_waits_for_a_validator_that_is_behind() {
     assert_eq!(alice.history()[0].status, Status::Delivered);
 }
 
+/// A payer who chooses a file over the request's courier keeps that
+/// courier on the payment as the default for a later `deliver`, while
+/// nothing delivers there on its own.
+#[tokio::test]
+async fn a_file_chosen_payment_keeps_the_requests_courier() {
+    let nodes = Nodes::start().await;
+    let (mut alice, _) = nodes.wallet().await;
+    let (bob, _) = nodes.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    let mut to = PaymentRequest::new(Chain::Local, bob.address());
+    to.courier = Some("http://127.0.0.1:9/".into());
+    alice
+        .pay(
+            vec![recipient(&to, Some(3), Some(Destination::FileDownload))],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    let sent = &alice.history()[0];
+    assert_eq!(sent.courier, None);
+    assert_eq!(sent.request_courier, to.courier);
+}
+
 /// A courier that does not take a proof marks the payment
 /// `DeliveryFailed`; nothing retries it on its own, and it holds up no other
 /// payment's delivery.

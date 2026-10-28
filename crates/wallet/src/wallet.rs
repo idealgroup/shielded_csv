@@ -174,7 +174,7 @@ pub struct Wallet {
 
 /// The keyfile format [`Persisted`] is written in. [`Wallet::from_keyfile`]
 /// refuses any other.
-const KEYFILE_FORMAT: u32 = 8;
+const KEYFILE_FORMAT: u32 = 9;
 
 /// A finalisation awaiting its ratchet: the sigil [`Wallet::finalise`]
 /// signed, and the exclusion range it was signed on — the next nullifier
@@ -619,6 +619,7 @@ impl Wallet {
             timestamp: None,
             txid: None,
             courier: None,
+            request_courier: None,
         });
         Ok(())
     }
@@ -692,10 +693,12 @@ impl Wallet {
     }
 
     /// Name the courier the most recent transfer's coin proof is delivered
-    /// to: the one its payment request named.
-    pub fn route_last_transfer(&mut self, courier: Option<String>) {
+    /// to, and the one its payment request named (the same unless the payer
+    /// chose another destination).
+    pub fn route_last_transfer(&mut self, courier: Option<String>, requested: Option<String>) {
         if let Some(last) = self.history.last_mut() {
             last.courier = courier;
+            last.request_courier = requested;
         }
     }
 
@@ -921,6 +924,7 @@ impl Wallet {
             timestamp: None,
             txid: None,
             courier: None,
+            request_courier: None,
         });
         Ok(coin)
     }

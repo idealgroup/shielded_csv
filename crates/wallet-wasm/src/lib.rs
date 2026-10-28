@@ -36,8 +36,11 @@
 //! the account while a finalisation awaits its ratchet; `publish` retries a
 //! finalisation the publisher did not take.
 //!
-//! Calls must not overlap, including other wallet actions: schedule the next
-//! timer tick only after the previous call resolves.
+//! Async calls take turns: one made while another is in flight waits for
+//! it. A plain call (`balance`, `history`, …) made while an async call is in
+//! flight throws "the wallet is busy" rather than waiting, so schedule the
+//! next timer tick after the previous one resolves. Event listeners run as
+//! microtasks, after the call that raised the event has let go.
 //!
 //! `network` is
 //! `{ publisher, vrpc, archive?, courier?, chain, validator, validator_url, window_blocks }`,
@@ -48,11 +51,12 @@
 // builds stay green.
 #![cfg(target_arch = "wasm32")]
 
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell, RefMut};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::Poll;
 
+use futures_util::lock::Mutex;
 use js_sys::{Function, Promise, Uint8Array};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -289,6 +293,9 @@ struct TransferView {
     /// For a sent payment, the courier its request named; `null` when the
     /// proof is the sender's to hand over.
     courier: Option<String>,
+    /// For a sent payment, the courier its request named, even when the
+    /// payer chose to hand the proof over itself.
+    request_courier: Option<String>,
 }
 
 impl From<&Transfer> for TransferView {
@@ -313,6 +320,7 @@ impl From<&Transfer> for TransferView {
             timestamp: t.timestamp,
             txid: t.txid.clone(),
             courier: t.courier.clone(),
+            request_courier: t.request_courier.clone(),
         }
     }
 }
@@ -473,11 +481,41 @@ impl From<&Event> for EventView {
 }
 
 /// A wallet in the browser.
+///
+/// Calls take turns: an async call holds the wallet across its awaits, so
+/// another async call waits for its `turn`, and a plain call made meanwhile
+/// (from a timer, or from an event listener) is refused with an error rather
+/// than aborting the module.
 #[wasm_bindgen]
 pub struct GlassWallet {
     service: Rc<RefCell<WalletService>>,
+    turn: Rc<Mutex<()>>,
 }
 
+impl GlassWallet {
+    fn new(service: WalletService) -> Self {
+        GlassWallet {
+            service: Rc::new(RefCell::new(service)),
+            turn: Rc::default(),
+        }
+    }
+
+    fn service(&self) -> Result<Ref<'_, WalletService>, JsValue> {
+        self.service.try_borrow().map_err(|_| busy())
+    }
+
+    fn service_mut(&self) -> Result<RefMut<'_, WalletService>, JsValue> {
+        self.service.try_borrow_mut().map_err(|_| busy())
+    }
+}
+
+fn busy() -> JsValue {
+    error("the wallet is busy with another call")
+}
+
+// An async call borrows the wallet across its awaits; its turn keeps other
+// async calls out meanwhile, and plain calls only try to borrow.
+#[allow(clippy::await_holding_refcell_ref)]
 #[wasm_bindgen]
 impl GlassWallet {
     /// Create a new wallet in the page's storage, which must hold none
@@ -492,9 +530,7 @@ impl GlassWallet {
         )
         .await
         .map_err(error)?;
-        let wallet = GlassWallet {
-            service: Rc::new(RefCell::new(service)),
-        };
+        let wallet = GlassWallet::new(service);
         let result = js_sys::Object::new();
         js_sys::Reflect::set(&result, &"wallet".into(), &wallet.into())?;
         js_sys::Reflect::set(
@@ -537,9 +573,7 @@ impl GlassWallet {
         )
         .await
         .map_err(error)?;
-        Ok(GlassWallet {
-            service: Rc::new(RefCell::new(service)),
-        })
+        Ok(GlassWallet::new(service))
     }
 
     /// Whether the page's storage holds a wallet.
@@ -573,62 +607,65 @@ impl GlassWallet {
     }
 
     /// Timestamps for the history come from this clock (unix seconds).
-    pub fn set_clock(&self, clock: Function) {
-        self.service.borrow_mut().set_clock(Box::new(move || {
+    pub fn set_clock(&self, clock: Function) -> Result<(), JsValue> {
+        self.service_mut()?.set_clock(Box::new(move || {
             clock
                 .call0(&JsValue::NULL)
                 .ok()
                 .and_then(|v| v.as_f64())
                 .map_or(0, |v| v as u64)
         }));
+        Ok(())
     }
 
     /// Call `listener(event)` on every change; `event.type` is one of
     /// `balance_update`, `payment_confirmed` (with `transfer` and `proof`,
     /// the handoff for `transfer.counterparty`), `payment_delivered` (with
     /// `transfer`, once its proof reached the request's courier),
-    /// `coin_received`, `ledger_state_updated`.
-    pub fn subscribe(&self, listener: Function) {
-        self.service.borrow_mut().subscribe(Box::new(move |event| {
+    /// `coin_received`, `ledger_state_updated`. The listener runs after the
+    /// call that caused the event has let go of the wallet's state, as a
+    /// microtask, so it can call back in.
+    pub fn subscribe(&self, listener: Function) -> Result<(), JsValue> {
+        self.service_mut()?.subscribe(Box::new(move |event| {
             if let Ok(value) = to_js(&EventView::from(event)) {
-                let _ = listener.call1(&JsValue::NULL, &value);
+                let listener = listener.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let _ = listener.call1(&JsValue::NULL, &value);
+                });
             }
         }));
+        Ok(())
     }
 
-    pub fn address(&self) -> String {
-        hex::encode(self.service.borrow().address().to_bytes())
+    pub fn address(&self) -> Result<String, JsValue> {
+        Ok(hex::encode(self.service()?.address().to_bytes()))
     }
 
     /// Every address this wallet has issued (hex), first one first: what
     /// to watch for incoming coins.
-    pub fn addresses(&self) -> Vec<String> {
-        let service = self.service.borrow();
+    pub fn addresses(&self) -> Result<Vec<String>, JsValue> {
+        let service = self.service()?;
         let wallet = service.wallet();
-        (0..wallet.addresses_issued())
+        Ok((0..wallet.addresses_issued())
             .map(|i| hex::encode(wallet.address_at(i).to_bytes()))
-            .collect()
+            .collect())
     }
 
-    pub fn identity(&self) -> String {
-        hex::encode(self.service.borrow().wallet().identity())
+    pub fn identity(&self) -> Result<String, JsValue> {
+        Ok(hex::encode(self.service()?.wallet().identity()))
     }
 
-    pub fn mnemonic(&self) -> Option<String> {
-        self.service
-            .borrow()
-            .wallet()
-            .mnemonic()
-            .map(|m| m.to_string())
+    pub fn mnemonic(&self) -> Result<Option<String>, JsValue> {
+        Ok(self.service()?.wallet().mnemonic().map(|m| m.to_string()))
     }
 
-    pub fn balance(&self) -> u64 {
-        self.service.borrow().balance().0
+    pub fn balance(&self) -> Result<u64, JsValue> {
+        Ok(self.service()?.balance().0)
     }
 
     /// The transfer history, newest first.
     pub fn history(&self) -> Result<JsValue, JsValue> {
-        let service = self.service.borrow();
+        let service = self.service()?;
         let views: Vec<TransferView> = service.history().iter().rev().map(Into::into).collect();
         to_js(&views)
     }
@@ -646,7 +683,7 @@ impl GlassWallet {
             amount: u64,
             timestamp: u64,
         }
-        let service = self.service.borrow();
+        let service = self.service()?;
         let views: Vec<View> = service
             .incoming()
             .map(|i| View {
@@ -660,26 +697,30 @@ impl GlassWallet {
 
     /// Whether the publisher's receipt for the pending sigil is held, which
     /// makes a `published` transfer preconfirmed.
-    pub fn holds_receipt(&self) -> bool {
-        self.service.borrow().holds_receipt()
+    pub fn holds_receipt(&self) -> Result<bool, JsValue> {
+        Ok(self.service()?.holds_receipt())
     }
 
     /// The block-explorer page of the DA transaction carrying transfer
     /// `id`'s sigil, or `undefined` until a node has located it or without
     /// an `explorer` in the network config.
-    pub fn explorer_url(&self, id: u64) -> Option<String> {
-        let service = self.service.borrow();
-        let transfer = service.history().iter().find(|t| t.id == id)?;
-        service.explorer_url(transfer)
+    pub fn explorer_url(&self, id: u64) -> Result<Option<String>, JsValue> {
+        let service = self.service()?;
+        let transfer = service.history().iter().find(|t| t.id == id);
+        Ok(transfer.and_then(|t| service.explorer_url(t)))
     }
 
     /// The keyfile, for backup.
-    pub fn export_keyfile(&self) -> Uint8Array {
-        Uint8Array::from(self.service.borrow().wallet().to_keyfile().as_slice())
+    pub fn export_keyfile(&self) -> Result<Uint8Array, JsValue> {
+        Ok(Uint8Array::from(
+            self.service()?.wallet().to_keyfile().as_slice(),
+        ))
     }
 
     /// Issue a fresh diversified address.
     pub async fn new_address(&self) -> Result<String, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
         let service = self.service.clone();
         let address = service.borrow_mut().new_address().await.map_err(error)?;
         Ok(hex::encode(address.to_bytes()))
@@ -692,6 +733,8 @@ impl GlassWallet {
         amount: Option<u64>,
         memo: Option<String>,
     ) -> Result<String, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
         let service = self.service.clone();
         let request = service
             .borrow_mut()
@@ -724,6 +767,8 @@ impl GlassWallet {
 
     /// Credit the balance out of thin air (demo bootstrap). Returns the new balance.
     pub async fn mint(&self, amount: u64) -> Result<u64, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
         let service = self.service.clone();
         let balance = service
             .borrow_mut()
@@ -735,8 +780,8 @@ impl GlassWallet {
 
     /// Whether a finalisation awaits its ratchet: until `ratchet` takes up
     /// its publication, nothing else can move the account.
-    pub fn ratchet_pending(&self) -> bool {
-        self.service.borrow().ratchet_pending()
+    pub fn ratchet_pending(&self) -> Result<bool, JsValue> {
+        Ok(self.service()?.ratchet_pending())
     }
 
     /// Pay every recipient on one sigil. `recipients` is an array of
@@ -758,6 +803,8 @@ impl GlassWallet {
         }
         let inputs: Vec<RecipientInput> =
             serde_wasm_bindgen::from_value(recipients).map_err(error)?;
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
         let service = self.service.clone();
         let recipients = inputs
             .into_iter()
@@ -808,6 +855,8 @@ impl GlassWallet {
     /// several payments can share one sigil (`publish`). Returns
     /// `{ code, nullifier, balance }`.
     pub async fn create_outgoing_coin(&self, to: String, amount: u64) -> Result<JsValue, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
         let service = self.service.clone();
         let to = service.borrow().parse_request(&to).map_err(error)?;
         let sent = service
@@ -834,6 +883,8 @@ impl GlassWallet {
     /// anchor went stale). Returns `{ nullifier, balance, resubmitted,
     /// already_published, resigned, checks }`.
     pub async fn publish(&self) -> Result<JsValue, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
         let service = self.service.clone();
         let finalised = service.borrow_mut().publish().await.map_err(error)?;
         #[derive(Serialize)]
@@ -860,6 +911,8 @@ impl GlassWallet {
     /// confirmed } }`, or `{ landed: false, blocks_until_stale }` while the
     /// sigil has not landed.
     pub async fn ratchet(&self) -> Result<JsValue, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
         let service = self.service.clone();
         let outcome = service.borrow_mut().ratchet().await.map_err(error)?;
         #[derive(Serialize)]
@@ -885,6 +938,8 @@ impl GlassWallet {
     /// Bring the trusted ledger state up to the vRPC's current root, attested
     /// by the validator. Returns `{ advanced, root, via }`.
     pub async fn update_ledger_state(&self) -> Result<JsValue, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
         let service = self.service.clone();
         let advance = service
             .borrow_mut()
@@ -892,6 +947,17 @@ impl GlassWallet {
             .await
             .map_err(error)?;
         to_js(&LedgerStateView::from(advance))
+    }
+
+    /// Sent payment `payment`'s coin proof as text, without marking it
+    /// delivered: the app hands it on, then `deliver(payment, "download")`
+    /// marks it.
+    pub async fn coin_proof(&self, payment: u64) -> Result<String, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let proven = service.borrow().coin_proof_for(payment).await;
+        Ok(proven.map_err(error)?.proof.to_string())
     }
 
     /// Hand sent payment `payment`'s coin proof over, once its
@@ -913,6 +979,8 @@ impl GlassWallet {
                 return Err(error("destination is { courier } or \"download\""));
             }
         };
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
         let service = self.service.clone();
         let delivered = service.borrow_mut().deliver(payment, destination).await;
         to_js(&DeliveredView::new(payment, Ok(delivered.map_err(error)?)))
@@ -922,6 +990,8 @@ impl GlassWallet {
     /// with the publisher's receipt, once it is held; best effort, each coin
     /// once a session. `pay` with a zero timeout leaves this to the caller.
     pub async fn announce(&self) {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
         let service = self.service.clone();
         service.borrow_mut().announce().await;
     }
@@ -939,6 +1009,8 @@ impl GlassWallet {
             ),
             None => Origin::Courier,
         };
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
         let service = self.service.clone();
         let receipts = service.borrow_mut().receive(origin).await.map_err(error)?;
         #[derive(Serialize)]
@@ -972,6 +1044,8 @@ impl GlassWallet {
 
     /// The publisher's status: `{ pending, window_blocks }`.
     pub async fn status(&self) -> Result<JsValue, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
         let service = self.service.clone();
         let status = service.borrow().status().await.map_err(error)?;
         to_js(&status)
