@@ -368,7 +368,7 @@ export function useTooltip({
     },
     onFocus: (event) => {
       if (disabled) return;
-      if (!isKeyboardFocus(event.currentTarget)) return;
+      if (!isKeyboardFocus(event.target as HTMLElement)) return;
       store.open(tooltipId, true);
     },
     onBlur: () => {

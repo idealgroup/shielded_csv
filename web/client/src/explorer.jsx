@@ -47,7 +47,7 @@ function sigils(n) {
 }
 
 // A long hex value as its two ends, the whole of it in a hint and for a
-// screen reader; tapping it copies it, and copying a selection that takes in
+// screen reader; tapping it copies it (Copied shows in its place), and copying a selection that takes in
 // any of it copies the whole value (`copyWhole`). `inButton`: shown inside a
 // button, which takes the tap itself.
 function Short({ hex, head = 8, tail = 6, inButton = false }) {
@@ -61,16 +61,13 @@ function Short({ hex, head = 8, tail = 6, inButton = false }) {
     </span>
   );
   return (
-    <Tooltip
-      label={<span className="block max-w-[260px] whitespace-normal break-all font-mono">{status === "copied" ? "Copied" : hex}</span>}
-      contentClassName="max-w-[280px]!"
-    >
+    <Tooltip label={<span className="block max-w-[260px] whitespace-normal break-all font-mono">{hex}</span>} contentClassName="max-w-[280px]!">
       {inButton ? (
         text
       ) : (
         <span className="inline-flex">
           <PressDepth depth={0} tilt={2} onClick={() => copy(hex)} aria-label={`Copy ${hex}`} className={`${GHOST} font-mono! text-[1em]! font-normal!`}>
-            {text}
+            <Swap id={status === "copied" ? "copied" : "value"}>{status === "copied" ? <span className="font-sans font-semibold">Copied</span> : text}</Swap>
           </PressDepth>
         </span>
       )}
