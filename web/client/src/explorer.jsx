@@ -12,7 +12,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from "motion/react";
-import { CopyButton } from "./components/interior/copy-button";
+import { CopyButton, useCopyToClipboard } from "./components/interior/copy-button";
 import { PressDepth } from "./components/interior/press-depth";
 import { Tooltip, TooltipGroup } from "./components/interior/tooltip-group";
 import { SegmentedControl } from "./components/interior/segmented-control";
@@ -47,18 +47,33 @@ function sigils(n) {
 }
 
 // A long hex value as its two ends, the whole of it in a hint and for a
-// screen reader. Copying a selection that takes in any of it copies the
-// whole value (`copyWhole`).
-// `focusable`: false inside a button, which takes the focus itself.
-function Short({ hex, head = 8, tail = 6, focusable = true }) {
-  return (
-    <Tooltip label={<span className="block max-w-[260px] whitespace-normal break-all font-mono">{hex}</span>} contentClassName="max-w-[280px]!">
-      <span data-full={hex} tabIndex={focusable ? 0 : undefined} className="rounded-[4px] font-mono outline-none focus-visible:ring-2 focus-visible:ring-black dark:focus-visible:ring-white">
-        <span className="sr-only">{hex}</span>
-        <span aria-hidden>
-          {hex.slice(0, head)}…{tail ? hex.slice(-tail) : ""}
-        </span>
+// screen reader; tapping it copies it, and copying a selection that takes in
+// any of it copies the whole value (`copyWhole`). `inButton`: shown inside a
+// button, which takes the tap itself.
+function Short({ hex, head = 8, tail = 6, inButton = false }) {
+  const { copy, status } = useCopyToClipboard();
+  const text = (
+    <span data-full={hex} className="font-mono">
+      <span className="sr-only">{hex}</span>
+      <span aria-hidden>
+        {hex.slice(0, head)}…{tail ? hex.slice(-tail) : ""}
       </span>
+    </span>
+  );
+  return (
+    <Tooltip
+      label={<span className="block max-w-[260px] whitespace-normal break-all font-mono">{status === "copied" ? "Copied" : hex}</span>}
+      contentClassName="max-w-[280px]!"
+    >
+      {inButton ? (
+        text
+      ) : (
+        <span className="inline-flex">
+          <PressDepth depth={0} tilt={2} onClick={() => copy(hex)} aria-label={`Copy ${hex}`} className={`${GHOST} font-mono! text-[1em]! font-normal!`}>
+            {text}
+          </PressDepth>
+        </span>
+      )}
     </Tooltip>
   );
 }
@@ -260,7 +275,7 @@ function Annex({ txid, mine, onSize }) {
               part.key === picked ? "font-bold!" : "font-normal!"
             }`}
           >
-            {part.hex ? <Short hex={part.hex} head={part.head ?? 6} tail={part.tail ?? 4} focusable={false} /> : part.text}
+            {part.hex ? <Short hex={part.hex} head={part.head ?? 6} tail={part.tail ?? 4} inButton /> : part.text}
           </PressDepth>
         ))}
       </div>
