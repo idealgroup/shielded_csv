@@ -2065,9 +2065,11 @@ function App() {
     setFailure(null);
     if (batch) return sendBatch(batch);
     let address = typeof to === "string" ? to : "";
+    let before = null;
     try {
       address = await to;
       await opened;
+      before = await wallet.transferCount();
       await wallet.payLightningInvoice({
         invoice: address,
         max_fee_sats: LIGHTNING_MAX_FEE_SATS,
@@ -2086,7 +2088,7 @@ function App() {
       const landing = /not in the ledger yet/.test(e?.message);
       // Made but not confirmed published (the publisher's answer was lost):
       // the background cycle sends it again, and Retry would pay twice.
-      if (!landing && (await wallet.paymentPending().catch(() => false))) {
+      if (!landing && before !== null && (await wallet.transferCount().catch(() => before)) > before) {
         if (resent) updateQueued((list) => list.filter((q) => q.id !== resent));
         remember(address);
         setFailure({
@@ -2125,8 +2127,10 @@ function App() {
   // any other failure only says what went wrong.
   const sendBatch = async (batch) => {
     const total = batch.reduce((sum, b) => sum + b.amount, 0);
+    let before = null;
     try {
       await opened;
+      before = await wallet.transferCount();
       await wallet.payMany(batch.map((b) => ({ to: b.address, amount: b.amount })));
       batch.forEach((b) => remember(b.address));
       refresh().then(() => wallet.announce());
@@ -2134,7 +2138,7 @@ function App() {
     } catch (e) {
       const landing = /not in the ledger yet/.test(e?.message);
       // As for one payment: made but not confirmed published, it is sent again.
-      if (!landing && (await wallet.paymentPending().catch(() => false))) {
+      if (!landing && before !== null && (await wallet.transferCount().catch(() => before)) > before) {
         batch.forEach((b) => remember(b.address));
         setFailure({
           key: Date.now(),
