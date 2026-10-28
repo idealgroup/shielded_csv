@@ -1092,6 +1092,19 @@ async fn pay_waits_for_a_validator_that_is_behind() {
     assert_eq!(alice.history()[0].status, Status::Delivered);
 }
 
+/// The courier a wallet names can change, or go: new requests name the one
+/// set, or none for a hand-over.
+#[tokio::test]
+async fn requests_name_the_courier_set() {
+    let nodes = Nodes::start().await;
+    let (mut alice, _) = nodes.wallet().await;
+    alice.set_courier(Some("http://127.0.0.1:9/".into()));
+    let request = alice.new_request(None, None).await.unwrap();
+    assert_eq!(request.courier.as_deref(), Some("http://127.0.0.1:9/"));
+    alice.set_courier(None);
+    assert_eq!(alice.new_request(None, None).await.unwrap().courier, None);
+}
+
 /// A payer who chooses a file over the request's courier keeps that
 /// courier on the payment as the default for a later `deliver`, while
 /// nothing delivers there on its own.

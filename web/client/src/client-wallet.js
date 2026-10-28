@@ -25,6 +25,25 @@ import wasmUrl from "../pkg/glass_wallet_bg.wasm";
 import { DEMO_STARTING_BALANCE } from "./demo.js";
 
 const network = JSON.parse(document.getElementById("network").textContent);
+// The courier this wallet's requests name: the network's by default, one
+// the user set, or none (`null`), when payers hand proofs over by file.
+// Kept as `{ courier }`; every courier set is kept too, since a payment to
+// a request issued earlier is delivered to the courier that request named.
+const COURIER_KEY = "glass_courier";
+const COURIERS_KEY = "glass_couriers";
+const DEFAULT_COURIER = network.courier ?? null;
+try {
+  const chosen = JSON.parse(localStorage.getItem(COURIER_KEY));
+  if (chosen && "courier" in chosen) network.courier = chosen.courier;
+} catch {}
+
+function couriersUsed() {
+  let used = [];
+  try {
+    used = JSON.parse(localStorage.getItem(COURIERS_KEY)) ?? [];
+  } catch {}
+  return [...new Set([network.courier, DEFAULT_COURIER, ...used].filter(Boolean))];
+}
 const BACKGROUND_MS = 4000;
 // Where the wasm wallet keeps its keyfile (`KEYFILE_KEY` in crates/wallet-wasm).
 const KEYFILE_KEY = "glass_wallet_keyfile";
@@ -193,9 +212,20 @@ async function cycle() {
       emitWalletEvent({ type: "delivery_failed", transfer_id: String(t.id) });
     }
   }
-  if (network.courier) {
+  const couriers = couriersUsed();
+  if (couriers.length) {
     const announced = await step(() => w.incoming().length);
-    await step(() => w.receive());
+    // One step, so no request is issued while another courier is set.
+    await step(async () => {
+      try {
+        for (const courier of couriers) {
+          w.set_courier(courier);
+          await w.receive().catch(() => {});
+        }
+      } finally {
+        w.set_courier(network.courier ?? undefined);
+      }
+    });
     if ((await step(() => w.incoming().length)) !== announced) emitWalletEvent({ type: "incoming_announced" });
   }
 }
@@ -425,6 +455,32 @@ async function createLightningInvoice({ amount_sats = 0 } = {}) {
   };
 }
 
+// The courier new requests name (`null`: none), and the network's own.
+function courier() {
+  return { current: network.courier ?? null, standard: DEFAULT_COURIER };
+}
+
+// Whether `url` answers as a courier: it lists an empty mailbox.
+async function checkCourier(url) {
+  const res = await fetch(`${url.replace(/\/+$/, "")}/${"0".repeat(64)}`);
+  if (!res.ok || !Array.isArray((await res.json()).entries)) throw new Error("That address does not answer as a courier");
+}
+
+// Name `url` as the courier new requests name, or none (`null`), and
+// remember it; the request issued ahead is issued again under it.
+async function setCourier(url) {
+  const chosen = url ? url.replace(/\/+$/, "") : null;
+  await serialized(async () => {
+    const w = requireWallet();
+    w.set_courier(chosen ?? undefined);
+    network.courier = chosen;
+    localStorage.setItem(COURIER_KEY, JSON.stringify({ courier: chosen }));
+    if (chosen) localStorage.setItem(COURIERS_KEY, JSON.stringify(couriersUsed()));
+    localStorage.removeItem(NEXT_REQUEST_KEY);
+    await issueRequest(w);
+  });
+}
+
 // A payment request for `amount`, with an optional note the payer sees, on
 // a fresh address of its own: a payment to that address answers it.
 function createRequest(amount, memo) {
@@ -527,6 +583,9 @@ export {
   coinProof,
   createLightningInvoice,
   createRequest,
+  courier,
+  checkCourier,
+  setCourier,
   payMany,
   createWallet,
   ensureReady,

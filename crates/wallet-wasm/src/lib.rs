@@ -731,6 +731,13 @@ impl GlassWallet {
         Ok(hex::encode(address.to_bytes()))
     }
 
+    /// Name another courier as this wallet's (`undefined` for none): the
+    /// courier new requests name and `receive` pulls from.
+    pub fn set_courier(&self, courier: Option<String>) -> Result<(), JsValue> {
+        self.service_mut()?.set_courier(courier);
+        Ok(())
+    }
+
     /// A payment request (`tscsv1…`) on a fresh address, naming this
     /// wallet's courier and, if given, an amount and a memo.
     pub async fn new_request(
