@@ -11,7 +11,7 @@
 // that need it wait on `opened`.
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useAnimate, useIsPresent, useReducedMotion } from "motion/react";
 import * as wallet from "./client-wallet.js";
@@ -1377,9 +1377,10 @@ function Caret() {
 
 // A part under the request QR that opens its popover: the same Popover as the courier dropdown. Closing it, by a tap
 // beside it, the part again or Escape, takes what it holds (`onClose`).
-function LinePart({ label, text, id, open, onOpen, onClose, className = "", children }) {
+function LinePart({ label, text, id, open, onOpen, onClose, className = "", initialFocus, children }) {
   return (
     <Popover
+      initialFocus={initialFocus}
       label={label}
       open={open}
       onOpenChange={(next) => (next ? onOpen() : onClose())}
@@ -1405,20 +1406,13 @@ function LinePart({ label, text, id, open, onOpen, onClose, className = "", chil
 
 // The message the payer sees with the request; Enter closes it too.
 // Opening it focuses the field, keyboard and all: iOS raises the keyboard
-// only for a focus within the tap, and the field is not there yet then, so
-// the tap focuses a stand-in input, and the field takes the focus (and the
-// keyboard with it) once it is, after the popover has focused its panel.
+// only for a focus within the tap, so the popover is rendered at once
+// (flushSync) and its field focused in the same tap, the field the popover
+// then keeps the focus on (`initialFocus`).
 function MessagePart({ value, onDone }) {
   const [open, setOpen] = useState(false);
   const [memo, setMemo] = useState(value);
   const input = useRef(null);
-  const standIn = useRef(null);
-  useEffect(() => {
-    if (!open) return;
-    input.current?.focus({ preventScroll: true });
-    standIn.current?.remove();
-    standIn.current = null;
-  }, [open]);
   const close = () => {
     setOpen(false);
     if (memo.trim() !== value) onDone(memo.trim()).catch(() => {});
@@ -1429,18 +1423,14 @@ function MessagePart({ value, onDone }) {
       id={value || "none"}
       text={value ? `“${value}”` : "Message"}
       className="min-w-0"
+      initialFocus={input}
       open={open}
       onOpen={() => {
-        const proxy = document.createElement("input");
-        proxy.setAttribute("aria-hidden", "true");
-        proxy.tabIndex = -1;
-        // 16px, or iOS zooms in on it.
-        proxy.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;font-size:16px;";
-        document.body.append(proxy);
-        proxy.focus({ preventScroll: true });
-        standIn.current = proxy;
-        setMemo(value);
-        setOpen(true);
+        flushSync(() => {
+          setMemo(value);
+          setOpen(true);
+        });
+        input.current?.focus({ preventScroll: true });
       }}
       onClose={close}
     >
