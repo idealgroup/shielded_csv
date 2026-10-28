@@ -1232,7 +1232,9 @@ function requestState(entry) {
 // a dropdown. Share (Copy where the device cannot share) and Requests, the
 // list of those asked, each open or paid, are text under it. Tapping the QR
 // copies, and the link says so.
-function RequestPanel({ page, onPage: setPage, request, link, requests, price, header, onCreate, onCourier }) {
+function RequestPanel({ request, link, requests, price, header, foot, onCreate, onCourier }) {
+  // The QR or the requests asked.
+  const [page, setPage] = useState(0);
   // The request asked on show, or null for the any-amount one.
   const [shown, setShown] = useState(null);
   const [courier, setCourierState] = useState(() => wallet.courier());
@@ -1301,6 +1303,23 @@ function RequestPanel({ page, onPage: setPage, request, link, requests, price, h
   return (
     <>
     {header && createPortal(top, header)}
+    {/* No history while the pad is open: the amount is taken or left first. */}
+    {foot &&
+      createPortal(
+        <>
+          <ImportProof asText />
+          <AnimatePresence initial={false}>
+            {!editing && (
+              <motion.span key="pages" {...FADE} className="inline-flex">
+                <TextAction icon={page ? QR_ICON : LIST_ICON} onClick={() => setPage(1 - page)}>
+                  {page ? "QR" : "History"}
+                </TextAction>
+              </motion.span>
+            )}
+          </AnimatePresence>
+        </>,
+        foot,
+      )}
     <Pager page={page} onPage={setPage} labels={["Request QR", "Requests"]} locked={editing}>
       <AnimatePresence initial={false} mode="popLayout">
         {editing ? (
@@ -2016,10 +2035,10 @@ function App() {
   const [requestLink, setRequestLink] = useState("");
   // The top section above the tab bar, where Send puts its payment request field.
   const [sendTop, setSendTop] = useState(null);
-  // Request's page, the QR or the history: its foot steps between them too.
-  const [requestPage, setRequestPage] = useState(0);
   // Request's top section: the amount it asks, which Request puts there.
   const [requestTop, setRequestTop] = useState(null);
+  // Request's foot above the tab bar: its import and history, which Request puts there.
+  const [requestFoot, setRequestFoot] = useState(null);
   const [failure, setFailure] = useState(null);
   const [inviteNotice, setInviteNotice] = useInvite();
   const [contacts, updateContact] = useContacts();
@@ -2341,12 +2360,7 @@ function App() {
                 tab === "activity" ? (
                   <WalletCorners backup={<BackupWords />} />
                 ) : tab === "request" ? (
-                  <>
-                    <ImportProof asText />
-                    <TextAction icon={requestPage ? QR_ICON : LIST_ICON} onClick={() => setRequestPage(1 - requestPage)}>
-                      {requestPage ? "QR" : "History"}
-                    </TextAction>
-                  </>
+                  <div ref={(el) => el && setRequestFoot(el)} className="contents" />
                 ) : null
               }
               top={
@@ -2400,13 +2414,12 @@ function App() {
                     )}
                     {tab === "request" && (
                       <RequestPanel
-                        page={requestPage}
-                        onPage={setRequestPage}
                         request={request}
                         link={requestLink}
                         requests={requests}
                         price={price}
                         header={requestTop}
+                        foot={requestFoot}
                         onCreate={createRequest}
                         onCourier={() => setRequest((shown) => shown && wallet.withCourier(shown))}
                       />
