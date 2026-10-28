@@ -34,12 +34,17 @@ pub struct Config {
     pub da: Option<String>,
     /// The consensus uniqueness window `B`, in nullifier-bearing blocks — a
     /// protocol parameter, identical for every service and every wallet.
-    /// Unset means the protocol's [`B`](glass_core::parameters::B).
-    pub window: Option<u32>,
+    /// Unset means the protocol's [`B`](glass_core::parameters::UNIQUENESS_WINDOW).
+    pub uniqueness_window: Option<u32>,
+    /// The consensus maximum anchor age `A`, in nullifier-bearing blocks — a
+    /// protocol parameter like `B`, at most `B`. Unset means the protocol's
+    /// [`A`](glass_core::parameters::MAX_ANCHOR_AGE).
+    pub max_anchor_age: Option<u32>,
     /// Funded secret key (hex) for the DA layer (publishing and scanner
     /// construction).
     pub secret: Option<String>,
-    /// txid marker prefix (hex); empty disables it.
+    /// txid marker prefix (hex); empty disables it. Nodes record it with
+    /// their ledger and refuse a data directory written under another.
     pub marker: Option<String>,
     #[serde(default)]
     pub publisher: PublisherSection,
@@ -89,8 +94,8 @@ pub struct VrpcSection {
     pub enable: Option<bool>,
     /// Address the vRPC binds its REST API on.
     pub addr: Option<String>,
-    /// Retention `B'`: how many nullifier-bearing blocks back historical
-    /// non-inclusion proofs are served.
+    /// Retention `B'`: how many recent nullifier-bearing blocks the vRPC keeps
+    /// in full (at least `B`), which bounds how far back it can serve proofs.
     pub retention: Option<u32>,
     /// Directory to persist the window + scan cursor in.
     pub data_dir: Option<PathBuf>,
@@ -127,6 +132,11 @@ pub struct ValidatorSection {
     /// The validator's *signing* key (hex) — what the service attests roots
     /// with. Unset means the fixed demo key.
     pub secret: Option<String>,
+    /// A validator elsewhere (e.g. `http://127.0.0.1:8120`) whose signatures
+    /// this node's vRPC and archive fetch and serve beside their proofs.
+    /// Only for a node that does not run the validator: one that does signs
+    /// in-process.
+    pub url: Option<String>,
 }
 
 /// The block explorer's API ([`crate::explorer`]): it serves from the
@@ -286,7 +296,8 @@ mod tests {
             Some("http://127.0.0.1:8120")
         );
         // Consensus + services.
-        assert_eq!(config.window, Some(200));
+        assert_eq!(config.uniqueness_window, Some(200));
+        assert_eq!(config.max_anchor_age, Some(100));
         assert_eq!(config.vrpc.retention, Some(400));
         assert!(config.archive.data_dir.is_some());
         assert_eq!(config.courier.enable, Some(true));
@@ -355,7 +366,8 @@ mod tests {
         assert_eq!(shipped.validator.enable, Some(true));
         assert_eq!(shipped.validator.addr.as_deref(), Some("127.0.0.1:8120"));
         assert_eq!(shipped.publisher.addr.as_deref(), Some("127.0.0.1:8080"));
-        assert_eq!(shipped.window, Some(200));
+        assert_eq!(shipped.uniqueness_window, Some(200));
+        assert_eq!(shipped.max_anchor_age, Some(100));
         assert_eq!(shipped.publisher.bundle, None);
         assert_eq!(shipped.publisher.interval, Some(2));
         // A memory-DA ledger is not persisted: its chain is gone on restart.
@@ -385,7 +397,8 @@ mod tests {
             .join("\n");
         let full: Config = toml::from_str(&uncommented).expect("example options all parse");
         assert!(full.da.is_some());
-        assert!(full.window.is_some());
+        assert!(full.uniqueness_window.is_some());
+        assert!(full.max_anchor_age.is_some());
         assert!(full.secret.is_some());
         assert!(full.marker.is_some());
         assert!(full.validator.pubkey.is_some());

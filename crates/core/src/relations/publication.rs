@@ -45,7 +45,7 @@ fn publication_gap(covered_through: u64, publication_ordinal: u64) -> Option<u64
 ///   [`InclusionResponse::verify_against_root`]), commitment, and signature
 ///   must all match `sigil`'s own.
 /// - `publication.block.ordinal` must be later than `covered_through`, and by
-///   fewer than `window_blocks` blocks — see `publication_gap`. The window
+///   fewer than `uniqueness_window` blocks — see `publication_gap`. The window
 ///   `B` is a public input: the consensus rule of the ledger this
 ///   publication is on, held by the verifier.
 pub fn check_publication(
@@ -53,7 +53,7 @@ pub fn check_publication(
     covered_through: u64,
     publication: &InclusionResponse,
     ledger_state: &StateRoot,
-    window_blocks: u32,
+    uniqueness_window: u32,
 ) -> Result<(), RelationError> {
     ensure(
         publication.verify_against_root(ledger_state, &sigil.nullifier()),
@@ -71,7 +71,7 @@ pub fn check_publication(
     let gap = publication_gap(covered_through, publication.block.ordinal).ok_or(
         RelationError::Violated("publication block is not later than the exclusion proof's range"),
     )?;
-    if gap >= u64::from(window_blocks) {
+    if gap >= u64::from(uniqueness_window) {
         return Err(RelationError::StaleExclusion);
     }
     Ok(())
@@ -102,7 +102,14 @@ mod tests {
         // The exclusion evidence covered the genesis block, ordinal 0; the
         // sigil lands at ordinal 1, right after it.
         let root = publication.root;
-        check_publication(&sigil, 0, &publication, &root, crate::parameters::B).unwrap();
+        check_publication(
+            &sigil,
+            0,
+            &publication,
+            &root,
+            crate::parameters::UNIQUENESS_WINDOW,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -125,7 +132,14 @@ mod tests {
             .expect("sigil was ingested");
 
         let root = publication.root;
-        check_publication(&sigil, 0, &publication, &root, crate::parameters::B).unwrap();
+        check_publication(
+            &sigil,
+            0,
+            &publication,
+            &root,
+            crate::parameters::UNIQUENESS_WINDOW,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -141,7 +155,14 @@ mod tests {
         // The sigil landed at ordinal 1, but the exclusion evidence already
         // covers ordinal 1 — i.e. up to (or past) the sigil's own publication.
         let root = publication.root;
-        check_publication(&sigil, 1, &publication, &root, crate::parameters::B).unwrap();
+        check_publication(
+            &sigil,
+            1,
+            &publication,
+            &root,
+            crate::parameters::UNIQUENESS_WINDOW,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -159,7 +180,7 @@ mod tests {
         // no additional soundness coverage: `publication_gap` is the only
         // thing standing between the bound and a real ordinal, and it is pure
         // arithmetic.
-        let b = u64::from(crate::parameters::B);
+        let b = u64::from(crate::parameters::UNIQUENESS_WINDOW);
         assert!(publication_gap(0, b).unwrap() < b);
         assert!(publication_gap(0, b + 1).unwrap() >= b);
     }

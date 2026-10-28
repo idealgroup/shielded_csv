@@ -48,7 +48,7 @@ use crate::publications::{PublicationIndex, PublishedBlock};
 use crate::publisher::MAX_BUNDLE_SIGILS;
 use crate::publisher::server as publisher_server;
 use crate::publisher::{Publisher, PublisherConfig, server::SharedPublisher};
-use crate::validator::{self as validator_server, ValidatorLedger};
+use crate::validator::{self as validator_server, Attestations, ValidatorLedger};
 use crate::vrpc as vrpc_server;
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::ledger::sigil_log::SigilRecord;
@@ -56,6 +56,7 @@ use glass_core::ledger::{
     Archival, Cursor, Ledger, LedgerConfig, Pruned, SCAN_TRAIL_LEN, SharedLedger, SigilStore,
     StateRoot, share,
 };
+use glass_core::parameters::Consensus;
 use glass_core::resource::id::PublicKey;
 use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{FullVrpc, Vrpc, VrpcConfig};
@@ -71,10 +72,15 @@ pub struct NodeArgs {
     #[arg(long)]
     da: Option<String>,
     /// Consensus uniqueness window `B`, in nullifier-bearing blocks
-    /// [default: `B` = 10000]; must be above the anchor window `A` = 100. A
+    /// [default: `B` = 10000]; at least the maximum anchor age `A`. A
     /// protocol parameter — identical on every node.
     #[arg(long)]
-    window: Option<u32>,
+    uniqueness_window: Option<u32>,
+    /// Consensus maximum anchor age `A`, in nullifier-bearing blocks
+    /// [default: `A` = 100]; at most `B`. A protocol parameter — identical on
+    /// every node.
+    #[arg(long)]
+    max_anchor_age: Option<u32>,
     /// Funded secret key (hex) — required for `--da mutinynet`.
     #[arg(long)]
     secret: Option<String>,
@@ -90,17 +96,21 @@ pub struct NodeArgs {
 /// Everything resolved from CLI + config + defaults.
 struct Settings {
     da: String,
-    /// Consensus window `B`, shared by every service.
-    window: u32,
+    /// The consensus every service runs, persisted with the ledger.
+    consensus: Consensus,
     /// The one publisher whose bundles the ledger accepts.
     publisher_key: PublicKey,
     secret: Option<String>,
-    marker: String,
+    /// The DA txid marker (hex), persisted with the ledger.
+    marker: &'static str,
     publisher: Option<PublisherSettings>,
     vrpc: Option<VrpcSettings>,
     archive: Option<ArchiveSettings>,
     courier: Option<CourierSettings>,
     validator: Option<ValidatorSettings>,
+    /// A validator elsewhere whose signatures the proof services relay, when
+    /// this node does not run one.
+    validator_url: Option<String>,
     /// The explorer API's address, when it runs.
     explorer: Option<String>,
 }
@@ -116,7 +126,8 @@ struct PublisherSettings {
 
 struct VrpcSettings {
     addr: String,
-    /// Retention `B'`: how far back historical proofs are served.
+    /// Retention `B'`: how many recent nullifier-bearing blocks the vRPC keeps
+    /// in full, which bounds how far back it can serve proofs.
     retention: u32,
     data_dir: Option<std::path::PathBuf>,
 }
@@ -156,6 +167,12 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         }
         None => SecretKey::from_slice(&[0x11; 32]).expect("fixed demo key is valid"),
     };
+    if file.validator.url.is_some() && file.validator.enable.unwrap_or(false) {
+        anyhow::bail!(
+            "[validator] url names a validator elsewhere, but this node runs the validator \
+             itself and signs its proofs' roots in-process — remove one of the two"
+        );
+    }
 
     // The publisher's protocol identity: what it signs bundles with, and what
     // ingest attributes accepted sigils to. Separate from both the DA funding
@@ -229,23 +246,23 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         None
     };
 
-    let window = opts
-        .window
-        .or(file.window)
-        .unwrap_or(glass_core::parameters::B);
-    // A bundle scanned again after a DA reorganisation must change nothing:
-    // its sigils are either still in the window or anchored too far back,
-    // which holds only while the window is at least the anchor window. A
-    // wallet also cannot ratchet a sigil that lands `B` or more blocks after
-    // its anchor, so the window has to leave a block of margin: above A.
-    glass_core::parameters::check_window(window)?;
+    let uniqueness_window = opts
+        .uniqueness_window
+        .or(file.uniqueness_window)
+        .unwrap_or(glass_core::parameters::UNIQUENESS_WINDOW);
+    let max_anchor_age = opts
+        .max_anchor_age
+        .or(file.max_anchor_age)
+        .unwrap_or(glass_core::parameters::MAX_ANCHOR_AGE);
+    let consensus = Consensus::new(max_anchor_age, uniqueness_window);
+    consensus.check_bounds()?;
 
     let settings = Settings {
         da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
-        window,
+        consensus,
         publisher_key,
         secret: opts.secret.or(file.secret),
-        marker: opts.marker.or(file.marker).unwrap_or_default(),
+        marker: opts.marker.or(file.marker).unwrap_or_default().leak(),
         publisher: file
             .publisher
             .enable
@@ -262,7 +279,10 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             }),
         vrpc: file.vrpc.enable.unwrap_or(false).then(|| VrpcSettings {
             addr: file.vrpc.addr.unwrap_or_else(|| "127.0.0.1:8090".into()),
-            retention: file.vrpc.retention.unwrap_or(window.saturating_mul(2)),
+            retention: file
+                .vrpc
+                .retention
+                .unwrap_or(uniqueness_window.saturating_mul(2)),
             data_dir: file.vrpc.data_dir,
         }),
         archive: file
@@ -285,6 +305,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                     .unwrap_or_else(|| "127.0.0.1:8120".into()),
                 key: ValidatorKey::new(validator_secret),
             }),
+        validator_url: file.validator.url,
         courier,
         explorer: file.explorer.enable.unwrap_or(false).then(|| {
             file.explorer
@@ -547,12 +568,14 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     // then the shared ledger retains everything (the archive "stores
     // everything"), and the vRPC served from it can prove over any gap too.
     let vrpc_config = VrpcConfig {
-        window_blocks: settings.window,
-        retention_blocks: v_cfg.map_or(settings.window, |v| v.retention),
+        uniqueness_window: settings.consensus.uniqueness_window,
+        max_anchor_age: settings.consensus.max_anchor_age,
+        retention: v_cfg.map_or(settings.consensus.uniqueness_window, |v| v.retention),
     };
     let ledger_config = match a_cfg {
         Some(a) => archive_config(settings, a),
         None => LedgerConfig {
+            marker: settings.marker,
             publisher: Some(settings.publisher_key),
             ..Vrpc::ledger_config(vrpc_config)
         },
@@ -564,16 +587,17 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     let index = open_index(data_dir.as_deref())?;
     let publisher_config = |p: &PublisherSettings| PublisherConfig {
         max_bundle_size: p.bundle,
-        window_blocks: settings.window,
+        uniqueness_window: settings.consensus.uniqueness_window,
+        max_anchor_age: settings.consensus.max_anchor_age,
     };
     println!(
-        "services [{label}] share one {} ledger (B={}, retention {})",
+        "services [{label}] share one {} ledger under consensus {} (retention {})",
         if a_cfg.is_some() { "full" } else { "pruned" },
-        settings.window,
+        settings.consensus,
         if a_cfg.is_some() {
             "unbounded".to_string()
         } else {
-            format!("B'={}", vrpc_config.retention_blocks)
+            format!("B'={}", vrpc_config.retention)
         },
     );
 
@@ -659,8 +683,10 @@ fn open_publisher<D: NullifierDa, S: SigilStore>(
 fn archive_config(settings: &Settings, archive: &ArchiveSettings) -> LedgerConfig {
     LedgerConfig {
         persist_snapshots: archive.persist_snapshots,
+        consensus: settings.consensus,
+        marker: settings.marker,
         publisher: Some(settings.publisher_key),
-        ..LedgerConfig::unbounded_retention(settings.window)
+        ..LedgerConfig::unbounded_retention(settings.consensus.uniqueness_window)
     }
 }
 
@@ -910,7 +936,7 @@ async fn commit_all<D: NullifierDa>(
 }
 
 /// Exit status (sysexits' `EX_DATAERR`) for a data directory this binary
-/// cannot resume: an older on-disk format, a changed consensus window, a
+/// cannot resume: an older on-disk format, a changed consensus or DA marker, a
 /// switch between archival and pruned, a corrupt file, or a DA reorganisation
 /// deeper than the scan trail. Every such error says the remedy is a re-sync
 /// into a fresh directory, so a supervisor can act on this status without
@@ -958,16 +984,30 @@ where
             }
         }
     }
+    // The proofs the vRPC and archive serve carry the validator's signature
+    // over their root: this node's own when it runs the validator, else the
+    // one at `[validator] url`, if any.
+    let attestations = match (&services.validator, &s.validator) {
+        (Some(ledger), Some(cfg)) => Attestations::local(cfg.key.clone(), ledger.clone()),
+        _ => match &s.validator_url {
+            Some(url) => {
+                println!("proofs relay the signatures of the validator at {url}");
+                Attestations::remote(url, s.consensus, s.marker)
+            }
+            None => Attestations::None,
+        },
+    };
     if let (Some(handle), Some(cfg)) = (&services.vrpc, &s.vrpc) {
         let addr = cfg.addr.clone();
         let index = services.index.clone();
+        let attestations = attestations.clone();
         println!("vRPC listening on http://{addr}");
         match handle.clone() {
             WindowHandle::Pruned(v) => {
-                set.spawn(async move { vrpc_server::serve(v, index, &addr).await });
+                set.spawn(async move { vrpc_server::serve(v, index, attestations, &addr).await });
             }
             WindowHandle::Full(v) => {
-                set.spawn(async move { vrpc_server::serve(v, index, &addr).await });
+                set.spawn(async move { vrpc_server::serve(v, index, attestations, &addr).await });
             }
         }
     }
@@ -977,10 +1017,14 @@ where
         println!("archive listening on http://{addr}");
         match handle.clone() {
             HistoryHandle::Own(a) => {
-                set.spawn(async move { archive_server::serve(a, index, &addr).await });
+                set.spawn(
+                    async move { archive_server::serve(a, index, attestations, &addr).await },
+                );
             }
             HistoryHandle::Shared(v) => {
-                set.spawn(async move { archive_server::serve(v, index, &addr).await });
+                set.spawn(
+                    async move { archive_server::serve(v, index, attestations, &addr).await },
+                );
             }
         }
     }
@@ -1005,7 +1049,12 @@ where
                 PubHandle::Pruned(p) => explorer::pending_from(p),
                 PubHandle::Full(p) => explorer::pending_from(p),
             });
-        let router = explorer::router(services.index.clone(), s.marker.clone(), scanned, pending);
+        let router = explorer::router(
+            services.index.clone(),
+            s.marker.to_string(),
+            scanned,
+            pending,
+        );
         let addr = addr.clone();
         println!("explorer listening on http://{addr}");
         set.spawn(async move { explorer::serve(router, &addr).await });
@@ -1122,7 +1171,7 @@ async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
     let da: &'static AnnexDa = Box::leak(Box::new(AnnexDa::new(
         secret_key,
         backend,
-        &settings.marker,
+        settings.marker,
     )?));
 
     let services = build_services(&settings, da)?;
@@ -1153,10 +1202,10 @@ mod tests {
     async fn scanning_node(da: &MemoryDa) -> Services<MemoryDa> {
         let settings = Settings {
             da: "memory".into(),
-            window: 200,
+            consensus: Consensus::new(100, 200),
             publisher_key: test_publisher().public(),
             secret: None,
-            marker: String::new(),
+            marker: "",
             publisher: None,
             vrpc: Some(VrpcSettings {
                 addr: String::new(),
@@ -1166,6 +1215,7 @@ mod tests {
             archive: None,
             courier: None,
             validator: None,
+            validator_url: None,
             explorer: None,
         };
         let services = build_services(&settings, da.clone()).unwrap();
