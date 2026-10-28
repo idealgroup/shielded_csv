@@ -464,7 +464,7 @@ function courier() {
 
 // Whether `url` answers as a courier: it lists an empty mailbox.
 async function checkCourier(url) {
-  const res = await fetch(`${url.replace(/\/+$/, "")}/${"0".repeat(64)}`);
+  const res = await fetch(`${url.replace(/\/+$/, "")}/${"0".repeat(64)}`, { signal: AbortSignal.timeout(5000) });
   if (!res.ok || !Array.isArray((await res.json()).entries)) throw new Error("That address does not answer as a courier");
 }
 
