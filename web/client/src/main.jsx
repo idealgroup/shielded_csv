@@ -1161,8 +1161,9 @@ function AmountLine({ amount, price, side, sub }) {
 
 const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
 
-// `compact` keys are a little shorter, for the request sheet.
-function Keypad({ onPress, compact }) {
+// `compact` keys are a little shorter. `onDone` puts a check key in the
+// empty corner beside 0, styled like delete: Request's way back to its QR.
+function Keypad({ onPress, onDone, compact }) {
   return (
     <div className="grid grid-cols-3 gap-2">
       {KEYS.map((key) =>
@@ -1174,6 +1175,10 @@ function Keypad({ onPress, compact }) {
             className="h-9! w-full text-[20px]! font-normal"
           >
             {key === "del" ? <Icon path={BACKSPACE_ICON} className="size-6" /> : key}
+          </PressDepth>
+        ) : onDone ? (
+          <PressDepth key="done" aria-label="Done" onClick={onDone} className={`${compact ? "h-9!" : "h-10!"} w-full`}>
+            <Icon path={CHECK_ICON} className="size-6" />
           </PressDepth>
         ) : (
           <span key="blank" />
@@ -1319,7 +1324,7 @@ function RequestPanel({ page, onPage: setPage, request, link, requests, price, h
                 />
               </div>
             ) : null}
-            <Keypad onPress={amount.press} />
+            <Keypad onPress={amount.press} onDone={toggle} />
           </motion.div>
         ) : (
         <motion.div key="qr" {...FADE} className="flex flex-col items-center gap-2.5">
