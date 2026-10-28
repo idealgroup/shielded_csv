@@ -435,7 +435,7 @@ export function Modal({
                   type="button"
                   onClick={onClose}
                   aria-label={closeLabel}
-                  className="-mr-1 -mt-1 grid size-7 shrink-0 place-items-center rounded-[7px] text-black outline-none transition-colors duration-150 hover:bg-transparent hover:text-black focus-visible:bg-transparent focus-visible:text-black focus-visible:shadow-[inset_0_0_0_1px_#4568FF] dark:text-white dark:hover:bg-transparent dark:hover:text-white dark:focus-visible:bg-transparent dark:focus-visible:text-white dark:focus-visible:shadow-[inset_0_0_0_1px_#93B0FF]"
+                  className="-mr-1 -mt-1 grid size-7 shrink-0 place-items-center rounded-[7px] text-black outline-none transition-colors duration-150 hover:bg-transparent hover:text-black focus-visible:bg-transparent focus-visible:text-black focus-visible:shadow-[inset_0_0_0_1px_#000000] dark:text-white dark:hover:bg-transparent dark:hover:text-white dark:focus-visible:bg-transparent dark:focus-visible:text-white dark:focus-visible:shadow-[inset_0_0_0_1px_#ffffff]"
                 >
                   {CLOSE_ICON}
                 </button>

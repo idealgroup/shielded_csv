@@ -130,6 +130,13 @@ export type FloatingLabelInputProps = {
   inputRef?: React.Ref<HTMLInputElement>;
   trailing?: React.ReactNode;
   className?: string;
+  // Passed to the field as they are, e.g. for a grid of fields that moves
+  // between them.
+  onKeyDown?: React.KeyboardEventHandler<HTMLInputElement>;
+  onPaste?: React.ClipboardEventHandler<HTMLInputElement>;
+  autoCapitalize?: string;
+  autoCorrect?: string;
+  spellCheck?: boolean;
 };
 
 export function FloatingLabelInput({
@@ -153,6 +160,11 @@ export function FloatingLabelInput({
   inputRef,
   trailing,
   className = "",
+  onKeyDown,
+  onPaste,
+  autoCapitalize,
+  autoCorrect,
+  spellCheck,
 }: FloatingLabelInputProps) {
   const auto = useId();
   const fieldId = id ?? `${auto}-field`;
@@ -204,6 +216,11 @@ export function FloatingLabelInput({
           aria-required={required || undefined}
           aria-invalid={invalid || undefined}
           aria-describedby={hint ? hintId : undefined}
+          onKeyDown={onKeyDown}
+          onPaste={onPaste}
+          autoCapitalize={autoCapitalize}
+          autoCorrect={autoCorrect}
+          spellCheck={spellCheck}
           onFocus={() => {
             fieldProps.onFocus();
             onFocus?.();

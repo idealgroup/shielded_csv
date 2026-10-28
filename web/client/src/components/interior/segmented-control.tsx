@@ -185,7 +185,7 @@ export function SegmentedControl({
               onClick={() => !option.disabled && select(option.value)}
               onKeyDown={(e) => onKeyDown(e, i)}
               onPointerEnter={() => !option.disabled && setHovered(i)}
-              className="cursor-default rounded-[6px] outline-none focus-visible:bg-transparent focus-visible:shadow-[inset_0_0_0_1px_#4568FF] dark:focus-visible:bg-transparent dark:focus-visible:shadow-[inset_0_0_0_1px_#93B0FF]"
+              className="cursor-default rounded-[6px] outline-none focus-visible:bg-transparent focus-visible:shadow-[inset_0_0_0_1px_#000000] dark:focus-visible:bg-transparent dark:focus-visible:shadow-[inset_0_0_0_1px_#ffffff]"
             >
               <span className="sr-only">{option.label}</span>
             </button>
