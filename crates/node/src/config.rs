@@ -53,6 +53,8 @@ pub struct Config {
     pub wallet: WalletSection,
     #[serde(default)]
     pub courier: CourierSection,
+    #[serde(default)]
+    pub explorer: ExplorerSection,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -125,6 +127,18 @@ pub struct ValidatorSection {
     /// The validator's *signing* key (hex) — what the service attests roots
     /// with. Unset means the fixed demo key.
     pub secret: Option<String>,
+}
+
+/// The block explorer's API ([`crate::explorer`]): it serves from the
+/// publication index of a ledger this node keeps, so it runs beside a
+/// publisher, vRPC or archive.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExplorerSection {
+    /// Whether the node runs this service.
+    pub enable: Option<bool>,
+    /// Address the explorer binds its REST API on.
+    pub addr: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]

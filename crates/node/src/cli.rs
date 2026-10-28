@@ -43,6 +43,7 @@ use crate::config::Config;
 use crate::courier::{self, CourierLimits, CourierStore};
 use crate::da::memory::MemoryDa;
 use crate::da::{NullifierDa, NullifierScanner, ScannedBlock};
+use crate::explorer;
 use crate::publications::{PublicationIndex, PublishedBlock};
 use crate::publisher::MAX_BUNDLE_SIGILS;
 use crate::publisher::server as publisher_server;
@@ -100,6 +101,8 @@ struct Settings {
     archive: Option<ArchiveSettings>,
     courier: Option<CourierSettings>,
     validator: Option<ValidatorSettings>,
+    /// The explorer API's address, when it runs.
+    explorer: Option<String>,
 }
 
 struct PublisherSettings {
@@ -283,9 +286,20 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                 key: ValidatorKey::new(validator_secret),
             }),
         courier,
+        explorer: file.explorer.enable.unwrap_or(false).then(|| {
+            file.explorer
+                .addr
+                .unwrap_or_else(|| "127.0.0.1:8130".into())
+        }),
     };
 
     if settings.publisher.is_none() && settings.vrpc.is_none() && settings.archive.is_none() {
+        if settings.explorer.is_some() {
+            anyhow::bail!(
+                "[explorer] serves the publications a ledger in this node indexed — enable \
+                 [publisher], [vrpc], or [archive] with it"
+            );
+        }
         if settings.validator.is_some() {
             anyhow::bail!(
                 "[validator] signs only roots a ledger in this node has had — enable [publisher], \
@@ -978,6 +992,24 @@ where
     if let Some(cfg) = &s.courier {
         spawn_courier(set, cfg)?;
     }
+    if let Some(addr) = &s.explorer {
+        let committer = services.committer.clone();
+        let scanned: explorer::Source<Option<u32>> = Arc::new(move || {
+            let committer = committer.clone();
+            Box::pin(async move { committer.cursor().await.map(|c| c.height) })
+        });
+        let pending = services
+            .publisher
+            .as_ref()
+            .map(|handle| match handle.clone() {
+                PubHandle::Pruned(p) => explorer::pending_from(p),
+                PubHandle::Full(p) => explorer::pending_from(p),
+            });
+        let router = explorer::router(services.index.clone(), s.marker.clone(), scanned, pending);
+        let addr = addr.clone();
+        println!("explorer listening on http://{addr}");
+        set.spawn(async move { explorer::serve(router, &addr).await });
+    }
     Ok(())
 }
 
@@ -1134,6 +1166,7 @@ mod tests {
             archive: None,
             courier: None,
             validator: None,
+            explorer: None,
         };
         let services = build_services(&settings, da.clone()).unwrap();
         start_scan(&services, da).await.unwrap();

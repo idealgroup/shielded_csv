@@ -1,0 +1,160 @@
+//! The explorer API: what a block explorer for this network shows, and all
+//! of it public. A sigil is an ephemeral key (its nullifier), a hiding
+//! commitment to an account state, an anchor root and a signature, so no
+//! amount, address, payee or account is ever served — only which sigils
+//! landed in which DA block and transaction, and which the co-located
+//! publisher has accepted that no scanned block holds yet.
+//!
+//! Routes (JSON):
+//! - `GET /status` — `{ marker, scanned_height, publisher }`: the DA txid
+//!   marker publications carry, the last DA height this node scanned, and
+//!   whether it runs the publisher (and so serves its unconfirmed sigils).
+//! - `GET /blocks?before={height}&limit={n}` — the DA blocks that carried
+//!   accepted publications, newest first: below `before` when given, at
+//!   most `limit` (default 20, at most 100). `[{ height, block_hash, root,
+//!   txs: [{ txid, nullifiers }] }]`.
+//! - `GET /pending` — `{ queued, in_flight }`: the nullifiers the publisher
+//!   accepted, each with a receipt, and has not bundled yet, and the bundle
+//!   it sent and no scanned block holds yet as `{ txids, nullifiers }`
+//!   (`txids` empty until it is broadcast), or `null`. Both empty without a
+//!   co-located publisher.
+//! - `GET /publication/{nullifier}`, `GET /publications/{root}` — the
+//!   publication index's lookups, as the vRPC and archive serve them.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    extract::{Query, State},
+    response::IntoResponse,
+    routing::get,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::da::NullifierDa;
+use crate::publications::PublicationIndex;
+use crate::publisher::server::SharedPublisher;
+use glass_core::ledger::SigilStore;
+
+const DEFAULT_LIMIT: usize = 20;
+const MAX_LIMIT: usize = 100;
+
+/// An async read of node state the explorer serves.
+pub type Source<T> = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = T> + Send>> + Send + Sync>;
+
+/// What `GET /pending` answers.
+#[derive(Debug, Default, Serialize)]
+pub struct Pending {
+    queued: Vec<String>,
+    in_flight: Option<InFlightView>,
+}
+
+#[derive(Debug, Serialize)]
+struct InFlightView {
+    /// The DA backend's handles, serialised: transaction ids on Mutinynet.
+    txids: Vec<serde_json::Value>,
+    nullifiers: Vec<String>,
+}
+
+/// Where the explorer reads the publisher's unconfirmed sigils.
+pub fn pending_from<D, S>(publisher: SharedPublisher<D, S>) -> Source<Pending>
+where
+    D: NullifierDa + Send + 'static,
+    D::Handle: Send,
+    S: SigilStore + Send + 'static,
+{
+    Arc::new(move || {
+        let publisher = publisher.clone();
+        Box::pin(async move {
+            let unconfirmed = publisher.lock().await.unconfirmed();
+            Pending {
+                queued: unconfirmed.queued.iter().map(ToString::to_string).collect(),
+                in_flight: unconfirmed.in_flight.map(|bundle| InFlightView {
+                    txids: bundle
+                        .handles
+                        .iter()
+                        .filter_map(|h| serde_json::to_value(h).ok())
+                        .collect(),
+                    nullifiers: bundle.nullifiers.iter().map(ToString::to_string).collect(),
+                }),
+            }
+        })
+    })
+}
+
+#[derive(Clone)]
+struct ExplorerState {
+    index: PublicationIndex,
+    marker: String,
+    scanned: Source<Option<u32>>,
+    pending: Option<Source<Pending>>,
+}
+
+/// The explorer router over the node's publication index, its last scanned
+/// height (`scanned`) and, when the node runs the publisher, its
+/// unconfirmed sigils (`pending`).
+pub fn router(
+    index: PublicationIndex,
+    marker: String,
+    scanned: Source<Option<u32>>,
+    pending: Option<Source<Pending>>,
+) -> Router {
+    let lookups = index.router();
+    Router::new()
+        .route("/health", get(|| async { "OK" }))
+        .route("/status", get(status))
+        .route("/blocks", get(blocks))
+        .route("/pending", get(pending_sigils))
+        .with_state(ExplorerState {
+            index,
+            marker,
+            scanned,
+            pending,
+        })
+        .merge(lookups)
+        .layer(crate::rpc::cors())
+}
+
+/// Bind `addr` and serve `router` until the process exits.
+pub async fn serve(router: Router, addr: &str) -> std::io::Result<()> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, router).await
+}
+
+#[derive(Serialize)]
+struct StatusResponse {
+    marker: String,
+    scanned_height: Option<u32>,
+    publisher: bool,
+}
+
+async fn status(State(state): State<ExplorerState>) -> impl IntoResponse {
+    Json(StatusResponse {
+        marker: state.marker.clone(),
+        scanned_height: (state.scanned)().await,
+        publisher: state.pending.is_some(),
+    })
+}
+
+#[derive(Deserialize)]
+struct BlocksQuery {
+    before: Option<u32>,
+    limit: Option<usize>,
+}
+
+async fn blocks(
+    State(state): State<ExplorerState>,
+    Query(q): Query<BlocksQuery>,
+) -> impl IntoResponse {
+    let limit = q.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
+    Json(state.index.recent(q.before, limit))
+}
+
+async fn pending_sigils(State(state): State<ExplorerState>) -> impl IntoResponse {
+    match &state.pending {
+        Some(pending) => Json(pending().await),
+        None => Json(Pending::default()),
+    }
+}
