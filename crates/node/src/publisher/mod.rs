@@ -115,13 +115,11 @@ pub struct InFlight<H> {
 }
 
 impl<H> InFlight<H> {
+    /// The nullifiers it carries; none should its bytes not decode.
     pub fn nullifiers(&self) -> Vec<Nullifier> {
         decode_bundle(&self.bytes)
-            .expect("the log holds this publisher's bundles")
-            .sigils
-            .iter()
-            .map(Sigil::nullifier)
-            .collect()
+            .map(|bundle| bundle.sigils.iter().map(Sigil::nullifier).collect())
+            .unwrap_or_default()
     }
 }
 

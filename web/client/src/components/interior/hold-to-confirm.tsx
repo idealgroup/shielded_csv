@@ -68,16 +68,18 @@ export function useHoldToConfirm({
   const commit = useCallback(() => {
     cancelAnimationFrame(raf.current);
     raf.current = 0;
+    down.current = false;
+    origin.current = null;
+    // Out of "holding" before onConfirm runs: one that moves the focus
+    // releases the hold, which must not commit again.
+    move("committed");
     // An onConfirm that answers false did not go through: back to idle.
     if (confirm.current() === false) {
       reset();
       return;
     }
     elapsed.current = duration;
-    down.current = false;
-    origin.current = null;
     setStep(steps);
-    move("committed");
     if (haptic) navigator.vibrate?.(14);
   }, [duration, steps, haptic, move, reset]);
 
