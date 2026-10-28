@@ -37,7 +37,7 @@ import { SegmentedControl } from "./components/interior/segmented-control";
 import { MnemonicInput } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
 import { Collapse, FADE, IN, OUT, Pane, SPRING, Swap } from "./motion.jsx";
-import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, WalletFoot, WalletFrame, formatBtc } from "./shell.jsx";
+import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, WalletCorners, WalletFrame, formatBtc } from "./shell.jsx";
 
 const CACHE_KEY = "glass_app_cache";
 const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
@@ -2183,7 +2183,7 @@ function App() {
             <WalletFrame
               tab={tab}
               onSelect={selectTab}
-              foot={<WalletFoot backup={<BackupWords />} />}
+              corners={<WalletCorners backup={<BackupWords />} />}
               top={
                 <AnimatePresence initial={false}>
                   <motion.div
