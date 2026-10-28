@@ -159,11 +159,15 @@ function TxLink({ txid }) {
       wrapperClassName="max-w-full"
       className={`${GHOST} justify-start! text-left text-[12px]! font-medium!`}
     >
+      {/* The arrow keeps to the id's last characters, never alone on a line. */}
       <span className="break-all font-mono">
-        {txid}
-        <svg viewBox="0 0 12 12" aria-hidden="true" className="ml-1 inline-block size-[10px] align-baseline" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M3.5 8.5 8.5 3.5M4.5 3.5h4v4" />
-        </svg>
+        {txid.slice(0, -4)}
+        <span className="whitespace-nowrap">
+          {txid.slice(-4)}
+          <svg viewBox="0 0 12 12" aria-hidden="true" className="ml-1 inline-block size-[10px] align-baseline" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M3.5 8.5 8.5 3.5M4.5 3.5h4v4" />
+          </svg>
+        </span>
       </span>
     </PressDepth>
   ) : (
