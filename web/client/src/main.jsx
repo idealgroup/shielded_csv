@@ -182,7 +182,6 @@ function registerProtocolHandler() {
 // History
 
 function historyDescription(tx) {
-  if (tx.status === "QUEUED") return "Send it once the last one lands";
   if (tx.type === "ONCHAIN_DEPOSIT" && tx.status === "PENDING") return "Usually ready in 10-30 min";
   if (tx.memo && !isCrypticPaymentString(tx.memo)) return tx.memo;
   return "";
@@ -1366,10 +1365,6 @@ function TextAction({ icon, onClick, disabled, children, label }) {
   );
 }
 
-function courierLabel(url) {
-  return url ? `via ${hostOf(url)}` : "no courier";
-}
-
 // A part under the request QR is a small PressDepth with a caret, so it
 // reads as something to change.
 const PART = "h-7! max-w-full gap-1! px-2! text-[12.5px]! font-normal";
@@ -1601,7 +1596,6 @@ function RequestList({ requests, onPick }) {
                     {entry.memo && <div className="truncate text-[12px]">{entry.memo}</div>}
                     <div className="text-[12px]">
                       {timeAgo(entry.created)}
-                      {"courier" in entry ? ` · ${entry.courier ? courierLabel(entry.courier) : "proof by file"}` : ""}
                     </div>
                   </div>
                   <div className="shrink-0 text-[13px] font-medium">
@@ -1694,7 +1688,7 @@ function useInvite() {
           stop.abort();
           // Sent, not yet credited: the coin lands once the payment confirms
           // and this wallet next pulls its courier.
-          setNotice({ title: "Payment sent", description: "It lands in your balance in a moment." });
+          setNotice({ title: "Payment sent" });
         },
         stop.signal,
       );
@@ -1773,7 +1767,7 @@ function QueuedButton({ landing, onResend, onRemove }) {
           Remove
         </PressDepth>
       </div>
-      {landing && <p className="mt-2 w-0 min-w-full text-[12px] leading-snug">Send it once the last payment is on-chain.</p>}
+      {landing && <p className="mt-2 w-0 min-w-full text-[12px] leading-snug">The last payment is still landing</p>}
     </Popover>
   );
 }
@@ -2131,11 +2125,7 @@ function App() {
         key: Date.now(),
         landing,
         title: landing ? "Last payment still landing" : `Sending ${formatBtc(amount)} failed`,
-        detail: queueable
-          ? `Queue ${formatBtc(amount)} to send it later.`
-          : landing
-            ? `Send ${formatBtc(amount)} again once it is on-chain.`
-            : uiError(e, "Could not send payment"),
+        detail: landing ? "" : uiError(e, "Could not send payment"),
         actionLabel: queueable ? "Queue" : "Retry",
         action: queueable ? queue : retry,
       });
@@ -2173,7 +2163,7 @@ function App() {
         key: Date.now(),
         landing,
         title: landing ? "Last payment still landing" : `Sending ${formatBtc(total)} to ${batch.length} payees failed`,
-        detail: landing ? `Queue the ${batch.length} payments to send them later.` : uiError(e, "Could not send payment"),
+        detail: landing ? "" : uiError(e, "Could not send payment"),
         actionLabel: "Queue",
         action: () => {
           setFailure(null);

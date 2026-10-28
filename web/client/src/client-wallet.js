@@ -431,11 +431,11 @@ async function getHistory(limit = 20) {
       type: "TRANSFER",
       created: t.timestamp ? new Date(Number(t.timestamp) * 1000).toISOString() : null,
       memo: t.status === "delivery_failed"
-        ? "Couldn't reach the recipient's courier"
+        ? "Not delivered"
         : t.status === "confirmed" && !t.courier && !incoming
-          ? "Share the proof with the payee"
+          ? "Share the proof"
           : t.status === "published" && receipt
-            ? "Preconfirmed: the publisher will include it"
+            ? "Preconfirmed"
             : null,
       recipient: null,
     };
