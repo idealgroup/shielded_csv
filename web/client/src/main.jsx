@@ -1213,14 +1213,12 @@ function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
           {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
           <QrCanvas text={current ? `scsv:${current}`.toUpperCase() : link} onClick={() => copy(uri)} label="Copy payment request" />
           {/* One line: the courier never wraps, and the message gives way first. */}
-          <div className="flex h-5 max-w-full items-center gap-1.5 whitespace-nowrap text-[13px]">
+          <div className="flex max-w-full items-center gap-1.5 whitespace-nowrap text-[12.5px]">
             <AmountPart value={shown?.amount ?? 0} price={price} onDone={(amount) => ask(amount, shown?.memo ?? "")} />
-            <span>·</span>
             <MessagePart value={shown?.memo ?? ""} onDone={(memo) => ask(shown?.amount ?? null, memo)} />
-            <span>·</span>
             <CourierMenu
               courier={courier}
-              label={courierLabel(via(shown))}
+              label={via(shown) ? hostOf(via(shown)) : "No courier"}
               onPick={(url) => {
                 wallet.setCourier(url);
                 setCourierState(wallet.courier());
@@ -1241,7 +1239,7 @@ function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
             )}
           </div>
         </div>
-        <div className="flex min-h-0 flex-1 flex-col gap-3 pl-7">
+        <div className="flex min-h-0 flex-1 flex-col gap-3">
           <RequestList
             requests={requests}
             onPick={(entry) => {
@@ -1257,8 +1255,8 @@ function RequestPanel({ request, link, requests, price, onCreate, onCourier }) {
   );
 }
 
-// Two pages side by side: swiped between, or stepped with the chevron at
-// the edge toward the other one. A swipe past a quarter of the width, or a
+// Two pages side by side: swiped between, the second also a tap on the
+// chevron at the right edge of the first. A swipe past a quarter of the width, or a
 // flick, turns the page; vertical scrolling inside a page still works.
 function Pager({ page, onPage, labels, children }) {
   const frame = useRef(null);
@@ -1302,20 +1300,23 @@ function Pager({ page, onPage, labels, children }) {
           </div>
         ))}
       </motion.div>
+      {/* Only toward the second page: back is a swipe, as one would guess. */}
       <AnimatePresence initial={false}>
-        <motion.button
-          key={page}
-          type="button"
-          {...FADE}
-          onClick={() => onPage(1 - page)}
-          aria-label={labels[1 - page]}
-          className={`absolute top-[86px] px-1 py-2 ${page === 0 ? "right-0" : "left-0"}`}
-        >
-          {/* A tall chevron: as wide as an icon, twice as high. */}
-          <svg viewBox="0 0 24 48" aria-hidden="true" className="h-12 w-6" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-            <polyline points={page === 0 ? "8 6 17 24 8 42" : "16 6 7 24 16 42"} />
-          </svg>
-        </motion.button>
+        {page === 0 && (
+          <motion.button
+            key="next"
+            type="button"
+            {...FADE}
+            onClick={() => onPage(1)}
+            aria-label={labels[1]}
+            className="absolute right-0 top-[86px] px-1 py-2"
+          >
+            {/* A tall chevron: as wide as an icon, twice as high. */}
+            <svg viewBox="0 0 24 48" aria-hidden="true" className="h-12 w-6" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="8 6 17 24 8 42" />
+            </svg>
+          </motion.button>
+        )}
       </AnimatePresence>
     </div>
   );
@@ -1342,7 +1343,19 @@ function courierLabel(url) {
   return url ? `via ${hostOf(url)}` : "no courier";
 }
 
-// A part of the line under the request QR, in bold, that opens its popover: the same Popover as the courier dropdown. Closing it, by a tap
+// A part under the request QR is a small PressDepth with a caret, so it
+// reads as something to change.
+const PART = "h-7! max-w-full gap-1! px-2! text-[12.5px]! font-normal";
+
+function Caret() {
+  return (
+    <svg viewBox="0 0 256 256" aria-hidden="true" className="size-[9px] shrink-0" fill="none" stroke="currentColor" strokeWidth="26">
+      <polyline points="208 96 128 176 48 96" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+// A part under the request QR that opens its popover: the same Popover as the courier dropdown. Closing it, by a tap
 // beside it, the part again or Escape, takes what it holds (`onClose`).
 function LinePart({ label, text, id, open, onOpen, onClose, className = "", children }) {
   return (
@@ -1355,11 +1368,14 @@ function LinePart({ label, text, id, open, onOpen, onClose, className = "", chil
       triggerClassName={className}
       className="w-[300px] p-2.5!"
       trigger={
-        <button type="button" className="flex min-w-0 max-w-full">
-          <Swap id={id} className="min-w-0 max-w-full">
-            <span className="min-w-0 truncate font-semibold">{text}</span>
-          </Swap>
-        </button>
+        <PressDepth depth={2} aria-label={label} className={PART}>
+          <span className="flex min-w-0 items-center gap-1">
+            <Swap id={id} className="min-w-0 max-w-full">
+              <span className="min-w-0 truncate">{text}</span>
+            </Swap>
+            <Caret />
+          </span>
+        </PressDepth>
       }
     >
       {children}
@@ -1511,12 +1527,12 @@ function CourierMenu({ courier, label, onPick }) {
       triggerClassName="shrink-0"
       className="w-[270px] p-2!"
       trigger={
-        <button type="button" className="inline-flex items-center gap-1 whitespace-nowrap font-semibold">
-          <Swap id={label}>{label}</Swap>
-          <svg viewBox="0 0 256 256" aria-hidden="true" className="size-[10px]" fill="none" stroke="currentColor" strokeWidth="24">
-            <polyline points="208 96 128 176 48 96" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        </button>
+        <PressDepth depth={2} aria-label={`Courier: ${label}`} className={`${PART} whitespace-nowrap`}>
+          <span className="flex items-center gap-1">
+            <Swap id={label}>{label}</Swap>
+            <Caret />
+          </span>
+        </PressDepth>
       }
     >
       <div className="flex flex-col gap-1.5">
