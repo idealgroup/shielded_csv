@@ -351,6 +351,8 @@ const CHECK_ICON = "M382-240 154-468l57-57 171 171 367-367 57 57-424 424Z";
 const PERSON_ICON = "M480-480q-66 0-113-47t-47-113q0-66 47-113t113-47q66 0 113 47t47 113q0 66-47 113t-113 47ZM160-160v-112q0-34 17.5-62.5T224-378q62-31 126-46.5T480-440q66 0 130 15.5T736-378q29 15 46.5 43.5T800-272v112H160Zm80-80h480v-32q0-11-5.5-20T700-306q-54-27-109-40.5T480-360q-56 0-111 13.5T260-306q-9 5-14.5 14t-5.5 20v32Zm240-320q33 0 56.5-23.5T560-640q0-33-23.5-56.5T480-720q-33 0-56.5 23.5T400-640q0 33 23.5 56.5T480-560Zm0-80Zm0 400Z";
 const ADD_ICON = "M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z";
 const LIST_ICON = "M280-600v-80h560v80H280Zm0 160v-80h560v80H280Zm0 160v-80h560v80H280ZM160-600q-17 0-28.5-11.5T120-640q0-17 11.5-28.5T160-680q17 0 28.5 11.5T200-640q0 17-11.5 28.5T160-600Zm0 160q-17 0-28.5-11.5T120-480q0-17 11.5-28.5T160-520q17 0 28.5 11.5T200-480q0 17-11.5 28.5T160-440Zm0 160q-17 0-28.5-11.5T120-320q0-17 11.5-28.5T160-360q17 0 28.5 11.5T200-320q0 17-11.5 28.5T160-280Z";
+const CHEVRON_LEFT_ICON = "M560-240 320-480l240-240 56 56-184 184 184 184-56 56Z";
+const CHEVRON_RIGHT_ICON = "M504-480 320-664l56-56 240 240-240 240-56-56 184-184Z";
 const CLOSE_ICON = "m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z";
 const BACKSPACE_ICON = "m456-320 104-104 104 104 56-56-104-104 104-104-56-56-104 104-104-104-56 56 104 104-104 104 56 56Zm-96 160q-19 0-36-8.5T296-192L80-480l216-288q11-15 28-23.5t36-8.5h440q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H360ZM180-480l180 240h440v-480H360L180-480Zm400 0Z";
 
@@ -912,8 +914,12 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
     show(list.length - 1, list);
   };
 
-  // ‹ ›: step to another payment to check or change it.
-  const step = (by) => show(at + by, withPad());
+  // ‹ ›: step to another payment to check or change it, once the one on the
+  // pad can be paid (or is still empty), so every payment kept can be.
+  const step = (by) => {
+    if ((address || sats) && !ready(true)) return;
+    show(at + by, withPad());
+  };
 
   // ×: drop the payment on the pad.
   const drop = () => {
@@ -1037,45 +1043,58 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
               amount={amount}
               price={price}
               side={
-                // Once the payment on the pad has a request and an amount.
-                <AnimatePresence initial={false}>
-                  {recipient && !recipient.link && sats > 0 && (
-                    <motion.span key="add" {...FADE} className="shrink-0">
-                      <PressDepth aria-label="Add another payee" onClick={addAnother} className="h-9! w-9! px-0!">
-                        <Icon path={ADD_ICON} className="size-[16px]" />
-                      </PressDepth>
-                    </motion.span>
-                  )}
-                </AnimatePresence>
+                // ‹ › once there are several payments; + once the payment on
+                // the pad has a request and an amount.
+                <span className="flex shrink-0 items-center gap-1.5">
+                  <AnimatePresence initial={false}>
+                    {many && (
+                      <motion.span key="steps" {...FADE} className="flex gap-1.5">
+                        <PressDepth aria-label="Previous payment" onClick={() => step(-1)} disabled={at === 0} className="h-9! w-8! px-0! disabled:opacity-30">
+                          <Icon path={CHEVRON_LEFT_ICON} className="size-[18px]" />
+                        </PressDepth>
+                        <PressDepth aria-label="Next payment" onClick={() => step(1)} disabled={at === payments.length - 1} className="h-9! w-8! px-0! disabled:opacity-30">
+                          <Icon path={CHEVRON_RIGHT_ICON} className="size-[18px]" />
+                        </PressDepth>
+                      </motion.span>
+                    )}
+                    {recipient && !recipient.link && sats > 0 && (
+                      <motion.span key="add" {...FADE} className="flex">
+                        <PressDepth aria-label="Add another payee" onClick={addAnother} className="h-9! w-9! px-0!">
+                          <Icon path={ADD_ICON} className="size-[16px]" />
+                        </PressDepth>
+                      </motion.span>
+                    )}
+                  </AnimatePresence>
+                </span>
               }
               sub={
-                <>
-                  <span className="truncate">
-                    {amount.inUsd ? formatBtc(sats) : formatUsd(sats, price) || "$0.00"}
-                    {" · "}
-                    <Swap id={status || (many ? "many" : "available")}>
-                      {status || (many ? `${formatBtc(sats + others)} in all` : balance !== null ? `${formatBtc(balance)} available` : "")}
-                    </Swap>
-                  </span>
-                  {many && (
+                // With several payments, beside the step buttons: which one
+                // is on the pad (× drops it) and the total, in place of the
+                // pad's other currency.
+                many ? (
+                  <>
                     <span className="flex shrink-0 items-center gap-1 font-semibold" onClick={(event) => event.stopPropagation()}>
-                      <button type="button" aria-label="Previous payment" onClick={() => step(-1)} disabled={at === 0} className="px-0.5 disabled:opacity-30">
-                        ‹
-                      </button>
                       <Swap id={`${at}/${payments.length}`}>
                         <span className="tabular-nums">
                           {at + 1} of {payments.length}
                         </span>
                       </Swap>
-                      <button type="button" aria-label="Next payment" onClick={() => step(1)} disabled={at === payments.length - 1} className="px-0.5 disabled:opacity-30">
-                        ›
-                      </button>
                       <button type="button" aria-label="Remove this payment" onClick={drop} className="pl-0.5">
                         <Icon path={CLOSE_ICON} className="size-[12px]" />
                       </button>
                     </span>
-                  )}
-                </>
+                    <span className="truncate">
+                      {" · "}
+                      <Swap id={status || "many"}>{status || `${formatBtc(sats + others)} in all`}</Swap>
+                    </span>
+                  </>
+                ) : (
+                  <span className="truncate">
+                    {amount.inUsd ? formatBtc(sats) : formatUsd(sats, price) || "$0.00"}
+                    {" · "}
+                    <Swap id={status || "available"}>{status || (balance !== null ? `${formatBtc(balance)} available` : "")}</Swap>
+                  </span>
+                )
               }
             />
             <Keypad onPress={amount.press} />
@@ -2101,6 +2120,8 @@ function App() {
       // Unchanged history keeps its array, so the rows do not render again.
       setTransfers((prev) => (JSON.stringify(prev) === JSON.stringify(history) ? prev : history));
       writeCache({ balance: available, transfers: history });
+      // A payment being sent again has gone once nothing sent is pending.
+      if (!history.some((t) => t.direction === "OUTGOING" && t.status === "PENDING")) setFailure((f) => (f?.resending ? null : f));
       // A payment to the request on screen: show it arriving in Activity.
       const fresh = trackReceivedTransfers(history, seen);
       if (fresh) setInviteNotice(null);
@@ -2116,6 +2137,18 @@ function App() {
       () => !cancelled && refresh(),
       (e) => {
         if (cancelled) return;
+        // A wallet stored here stays on screen with the reason and Retry:
+        // the login's Create would replace it.
+        if (wallet.hasStoredWallet()) {
+          setFailure({
+            key: Date.now(),
+            title: "Could not open this wallet",
+            detail: uiError(e, "Could not unlock wallet"),
+            actionLabel: "Retry",
+            action: () => location.reload(),
+          });
+          return;
+        }
         setLoginError(uiError(e, "Could not unlock wallet"));
         setScreen("login");
       },
@@ -2193,6 +2226,21 @@ function App() {
       // The wallet's own wording (glass-wallet's PublicationPending) is for
       // the CLI; here it is a wait, not a fault.
       const landing = /not in the ledger yet/.test(e?.message);
+      // Made but not confirmed published (the publisher's answer was lost):
+      // the background cycle sends it again, and Retry would pay twice.
+      if (!landing && (await wallet.paymentPending().catch(() => false))) {
+        if (resent) updateQueued((list) => list.filter((q) => q.id !== resent));
+        remember(address);
+        setFailure({
+          key: Date.now(),
+          landing: true,
+          resending: true,
+          title: `Sending ${formatBtc(amount)}`,
+          detail: "The publisher did not answer; the wallet sends it again.",
+        });
+        refresh();
+        return;
+      }
       // A payment link's payee waits on this payment, so it is retried
       // rather than queued; a queued payment stays queued.
       const queueable = landing && !room && !resent;
@@ -2232,22 +2280,34 @@ function App() {
       return;
     } catch (e) {
       const landing = /not in the ledger yet/.test(e?.message);
+      // As for one payment: made but not confirmed published, it is sent again.
+      if (!landing && (await wallet.paymentPending().catch(() => false))) {
+        batch.forEach((b) => remember(b.address));
+        setFailure({
+          key: Date.now(),
+          landing: true,
+          resending: true,
+          title: `Sending ${formatBtc(total)} to ${batch.length} payees`,
+          detail: "The publisher did not answer; the wallet sends it again.",
+        });
+        refresh();
+        return;
+      }
       const created = new Date().toISOString();
+      // Either way the payees are kept: queued, each to send on its own later.
       setFailure({
         key: Date.now(),
         landing,
         title: landing ? "Last payment still landing" : `Sending ${formatBtc(total)} to ${batch.length} payees failed`,
         detail: landing ? `Queue the ${batch.length} payments to send them later.` : uiError(e, "Could not send payment"),
-        actionLabel: landing ? "Queue" : null,
-        action: landing
-          ? () => {
-              setFailure(null);
-              updateQueued((list) => [
-                ...list,
-                ...batch.map((b) => ({ id: randomToken(8), address: b.address, amount: b.amount, created })),
-              ]);
-            }
-          : null,
+        actionLabel: "Queue",
+        action: () => {
+          setFailure(null);
+          updateQueued((list) => [
+            ...list,
+            ...batch.map((b) => ({ id: randomToken(8), address: b.address, amount: b.amount, created })),
+          ]);
+        },
       });
     }
     refresh();

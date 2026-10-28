@@ -9,7 +9,7 @@
 // the wallet keeps its sent payments' nullifiers with its cached history,
 // on this device only.
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from "motion/react";
 import { PressDepth } from "./components/interior/press-depth";
@@ -67,7 +67,8 @@ function useExplorer() {
     try {
       const [s, b, p] = await Promise.all([get("/status"), get(`/blocks?limit=${PAGE}`), get("/pending")]);
       setStatus(s);
-      setPending(p);
+      // Without a publisher here, nothing is pending.
+      setPending(p ?? { queued: [], in_flight: null });
       // New blocks come in on top; pages already loaded below stay.
       setBlocks((loaded) => {
         const newest = b.length ? b[b.length - 1].height : Infinity;
@@ -85,11 +86,21 @@ function useExplorer() {
     return () => clearInterval(timer);
   }, [poll]);
 
+  // One page at a time.
+  const loading = useRef(false);
   const loadMore = async () => {
-    const before = blocks[blocks.length - 1]?.height;
-    const page = await get(`/blocks?limit=${PAGE}${before ? `&before=${before}` : ""}`);
-    setBlocks((loaded) => [...loaded, ...page.filter((b) => !loaded.some((l) => l.height === b.height))]);
-    if (page.length < PAGE) setMore(false);
+    if (loading.current) return;
+    loading.current = true;
+    try {
+      const before = blocks[blocks.length - 1]?.height;
+      const page = await get(`/blocks?limit=${PAGE}${before ? `&before=${before}` : ""}`);
+      setBlocks((loaded) => [...loaded, ...page.filter((b) => !loaded.some((l) => l.height === b.height))]);
+      if (page.length < PAGE) setMore(false);
+    } catch (e) {
+      setError(`The explorer service did not answer (${e.message})`);
+    } finally {
+      loading.current = false;
+    }
   };
 
   return { status, blocks, pending, error, more, loadMore };
@@ -148,7 +159,7 @@ function annexParts(bundle, mine) {
     { key: "signature", text: bytes(bundle.signature), title: "Bundle signature", value: bundle.signature, meaning: "The publisher's BIP340 signature over every sigil in the bundle, so none can be added, dropped or changed." },
   ];
   bundle.groups.forEach((group, g) => {
-    parts.push({ key: `anchor-${g}`, text: bytes(group.anchor), title: "Anchor", value: group.anchor, meaning: `The ledger root the ${sigils(group.count)} after it were made against, written once for the group. Each proves its key unspent up to this root.` });
+    parts.push({ key: `anchor-${g}`, text: bytes(group.anchor), title: "Anchor", value: group.anchor, meaning: `The ledger root the ${sigils(group.count)} after it were made against, written once for the group. Each is to prove its key unspent up to this root; in this demo the proofs are stubs.` });
     parts.push({ key: `count-${g}`, text: group.count.toString(16).padStart(2, "0"), title: "Sigils with this anchor", value: String(group.count), meaning: "One byte: how many sigils follow under this anchor." });
     let hidden = 0;
     const fold = (i) => {
@@ -272,7 +283,7 @@ function Gap({ from, to }) {
         <span className="tabular-nums">
           {count === 1 ? `Block ${formatDigits(from)}` : `Blocks ${formatDigits(from)} – ${formatDigits(to)}`}
         </span>
-        <span>{count === 1 ? "no sigils" : `${count} Mutinynet blocks, no sigils`}</span>
+        <span>{count === 1 ? "no sigils" : `${count} blocks, no sigils`}</span>
       </button>
       <AnimatePresence initial={false}>
         {open && (
@@ -372,17 +383,27 @@ function Pending({ pending, mine }) {
 }
 
 // Where each of this wallet's sigils stands: in the publisher's queue or
-// mempool, else wherever the publication index found it.
-function Yours({ mine, pending, focus }) {
+// mempool, or in a block this page loaded, all of which every viewer gets
+// alike. Only a sigil in none of them is looked up, once, in the
+// publication index, and that lookup does tell the service the nullifier.
+function Yours({ mine, blocks, pending, focus }) {
   const [found, setFound] = useState({});
+  const asked = useRef(new Set());
   const queued = new Set(pending.queued);
   const flying = new Set(pending.in_flight?.nullifiers ?? []);
   const list = [...mine];
+  const loaded = useMemo(() => {
+    const at = {};
+    for (const block of blocks) for (const tx of block.txs) for (const n of tx.nullifiers) at[n] = { height: block.height, txid: tx.txid };
+    return at;
+  }, [blocks]);
+  const where = (n) => loaded[n] ?? found[n];
   useEffect(() => {
     let cancelled = false;
     (async () => {
       for (const n of list) {
-        if (found[n]) continue;
+        if (where(n) || queued.has(n) || flying.has(n) || asked.current.has(n)) continue;
+        asked.current.add(n);
         const location = await get(`/publication/${n}`).catch(() => null);
         if (!cancelled && location) setFound((all) => ({ ...all, [n]: location }));
       }
@@ -390,7 +411,7 @@ function Yours({ mine, pending, focus }) {
     return () => {
       cancelled = true;
     };
-  }, [list.join(), pending]);
+  }, [list.join(), loaded, pending]);
   if (!list.length) {
     return (
       <Frame>
@@ -399,7 +420,7 @@ function Yours({ mine, pending, focus }) {
     );
   }
   const state = (n) =>
-    found[n] ? `Block ${formatDigits(found[n].height)}` : flying.has(n) ? "In the mempool" : queued.has(n) ? "Preconfirmed" : "Not landed yet";
+    where(n) ? `Block ${formatDigits(where(n).height)}` : flying.has(n) ? "In the mempool" : queued.has(n) ? "Preconfirmed" : "Not landed yet";
   return (
     <Frame>
       <ul className="relative">
@@ -414,9 +435,9 @@ function Yours({ mine, pending, focus }) {
                   <Swap id={state(n)}>{state(n)}</Swap>
                 </span>
               </div>
-              {found[n] && (
+              {where(n) && (
                 <div className="text-[12px]">
-                  <TxLink txid={found[n].txid} />
+                  <TxLink txid={where(n).txid} />
                 </div>
               )}
             </Row>
@@ -431,7 +452,13 @@ function Explorer() {
   const { status, blocks, pending, error, more, loadMore } = useExplorer();
   const mine = useMemo(() => new Set(ownNullifiers()), [blocks, pending]);
   // A wallet links here as /explorer#<nullifier>: open on its sigil.
-  const focus = decodeURIComponent(location.hash.slice(1));
+  const focus = useMemo(() => {
+    try {
+      return decodeURIComponent(location.hash.slice(1));
+    } catch {
+      return "";
+    }
+  }, []);
   const [{ tab, dir }, setView] = useState({ tab: focus ? "yours" : "landed", dir: 1 });
   const shift = useReducedMotion() ? 0 : dir;
   const select = (next) => {
@@ -464,7 +491,7 @@ function Explorer() {
                 <Landed blocks={blocks} scanned={status?.scanned_height ?? undefined} mine={mine} more={more && blocks.length >= PAGE} onMore={loadMore} />
               )}
               {tab === "pending" && <Pending pending={pending} mine={mine} />}
-              {tab === "yours" && <Yours mine={mine} pending={pending} focus={focus} />}
+              {tab === "yours" && <Yours mine={mine} blocks={blocks} pending={pending} focus={focus} />}
             </Pane>
           </AnimatePresence>
         </div>

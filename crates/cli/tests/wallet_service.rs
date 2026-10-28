@@ -774,6 +774,28 @@ async fn a_preconfirmed_payment_is_announced_to_the_payee() {
         )
         .unwrap();
 
+    // The receipt does not bind the coin: it replayed under another coin code
+    // is still one payment for that sigil.
+    let replayed = Announcement {
+        code: CoinCode {
+            identifier: [8; 32],
+            recipient: request.address.0,
+            amount: 77,
+        },
+        sigil,
+        receipt: *alice.wallet().pending_receipt().unwrap(),
+    };
+    courier
+        .post(
+            &request.address,
+            &wire::encode(&replayed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+
     // A pull lists the payment as announced, credited with nothing.
     let receipts = bob.receive(Origin::Courier).await.unwrap();
     assert!(receipts.received.is_empty());
