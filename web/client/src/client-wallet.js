@@ -455,9 +455,10 @@ async function createLightningInvoice({ amount_sats = 0 } = {}) {
   };
 }
 
-// The courier new requests name (`null`: none), and the network's own.
+// The courier new requests name (`null`: none), the network's own, and
+// every courier chosen in this browser.
 function courier() {
-  return { current: network.courier ?? null, standard: DEFAULT_COURIER };
+  return { current: network.courier ?? null, standard: DEFAULT_COURIER, known: couriersUsed() };
 }
 
 // Whether `url` answers as a courier: it lists an empty mailbox.
