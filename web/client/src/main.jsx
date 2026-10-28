@@ -15,9 +15,11 @@ import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import {
   AnimatePresence,
+  MotionConfig,
   animate,
   motion,
   useAnimate,
+  useIsPresent,
   useMotionValue,
   useReducedMotion,
   useTransform,
@@ -33,11 +35,13 @@ import { PressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { MnemonicInput } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
+import { Collapse, FADE, IN, OUT, SPRING, Swap } from "./motion.jsx";
 import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, WalletFrame, formatBtc } from "./shell.jsx";
 
 const CACHE_KEY = "glass_app_cache";
 const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
-const RECIPIENTS_KEY = "recipients";
+// Names for addresses: `{ [address hex]: { name?, request? } }`.
+const CONTACTS_KEY = "glass_contacts";
 // Payments to send again later: `[{ id, address, amount, created }]`.
 const QUEUED_KEY = "glass_queued";
 const LIGHTNING_MAX_FEE_SATS = 100;
@@ -48,7 +52,6 @@ const MAX_SATS_DIGITS = 10;
 const MAX_USD_CENTS_DIGITS = 9;
 const SLIDE_SEND_THRESHOLD = 0.82;
 const SLIDE_KNOB = 52;
-const SPRING = { type: "spring", stiffness: 520, damping: 34, mass: 0.45 };
 const QR_SIZE = 240;
 
 // Storage
@@ -115,28 +118,28 @@ function shortRequest(value) {
   return value.length > 24 ? `${value.slice(0, 12)}…${value.slice(-8)}` : value;
 }
 
-// Recipients
-
 function isCrypticPaymentString(value) {
   const text = String(value || "").trim().toLowerCase();
   return text.length > 80 || text.startsWith("lnbc") || text.startsWith("lntb") || text.startsWith("lno1") || text.startsWith("spark");
 }
 
-function isReadableSavedRecipient(value) {
-  const text = String(value || "").trim();
-  return !!text && text.length <= 120 && !isCrypticPaymentString(text);
-}
-
-function getRecipients() {
-  const raw = readJson(RECIPIENTS_KEY, []);
-  const readable = raw.filter(isReadableSavedRecipient);
-  if (readable.length !== raw.length) writeJson(RECIPIENTS_KEY, readable.slice(0, 10));
-  return readable;
-}
-
-function saveRecipient(addr) {
-  if (!isReadableSavedRecipient(addr)) return;
-  writeJson(RECIPIENTS_KEY, [addr, ...getRecipients().filter((r) => r !== addr)].slice(0, 10));
+// Contacts: names for the addresses this wallet pays and is paid on, kept in
+// this browser only. Counterparties keep sharing one long-lived address, so
+// an address stands for a person. A payee's request is remembered when it is
+// paid, so a named payee can be paid again; naming one of this wallet's own
+// addresses names whoever it was given to.
+function useContacts() {
+  const [contacts, setContacts] = useState(() => readJson(CONTACTS_KEY, {}));
+  const update = useCallback(
+    (address, patch) =>
+      setContacts((all) => {
+        const next = { ...all, [address]: { ...all[address], ...patch } };
+        writeJson(CONTACTS_KEY, next);
+        return next;
+      }),
+    [],
+  );
+  return [contacts, update];
 }
 
 // Payment links
@@ -190,12 +193,14 @@ function historyDescription(tx) {
   return "";
 }
 
-function historyLabel(tx) {
+function historyLabel(tx, contacts) {
   if (tx.type === "ONCHAIN_DEPOSIT" && tx.status === "PENDING") return "Pending deposit";
   if (tx.status === "QUEUED") return "Queued";
   if (tx.status === "PRECONFIRMED") return "Incoming";
   if (tx.status === "PENDING") return "Pending";
-  const recipient = tx.recipient && !isCrypticPaymentString(tx.recipient) ? String(tx.recipient).trim() : "";
+  const recipient =
+    contacts?.[tx.counterparty]?.name ||
+    (tx.recipient && !isCrypticPaymentString(tx.recipient) ? String(tx.recipient).trim() : "");
   if (recipient) return tx.direction === "INCOMING" ? `Received from ${recipient}` : `Paid ${recipient}`;
   return tx.direction === "INCOMING" ? "Received" : "Sent";
 }
@@ -311,17 +316,26 @@ function awaitPaymentLink({ roomId, secret }) {
 registerProtocolHandler();
 const invite = getOnboardInvite();
 let pendingProtocolPayment = protocolPayload();
-const initialScreen = invite || wallet.hasStoredWallet() ? "wallet" : "login";
-// An invite makes a new wallet, whose balance is known before it exists.
-const cache = invite ? { balance: wallet.DEMO_STARTING_BALANCE, transfers: [] } : readJson(CACHE_KEY, {});
-
 const earlyTap = globalThis.__earlyTap ?? null;
+// Create tapped on the prerendered login: its wallet is on screen already.
+const earlyCreate = earlyTap === "Create new wallet";
+// An invite makes a new wallet here, unless there is one already: then the
+// payment comes to that wallet rather than replacing it.
+const freshInvite = invite && !wallet.hasStoredWallet();
+const initialScreen = invite || earlyCreate || wallet.hasStoredWallet() ? "wallet" : "login";
+// A new wallet's balance is known before it exists.
+const cache = freshInvite || earlyCreate ? { balance: wallet.DEMO_STARTING_BALANCE, transfers: [] } : readJson(CACHE_KEY, {});
+if (earlyCreate) {
+  writeJson(CACHE_KEY, cache);
+  writeJson(QUEUED_KEY, []);
+}
 
 // The opened wallet; every call into it waits on this.
 let opened = null;
 let invited = null;
-if (invite) opened = new Promise((resolve, reject) => (invited = { resolve, reject }));
-else if (initialScreen === "wallet") opened = wallet.unlockStored();
+if (freshInvite) opened = new Promise((resolve, reject) => (invited = { resolve, reject }));
+else if (earlyCreate) opened = wallet.createWallet();
+else if (wallet.hasStoredWallet()) opened = wallet.unlockStored();
 // No wallet here yet: one is made in the background as soon as the wasm is
 // in, so Create shows it at once, funded and with a request issued.
 let prepared = initialScreen === "login" ? wallet.createWallet() : null;
@@ -349,6 +363,7 @@ const PASTE_ICON = "M200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840
 const SHIELD_ICON = "M480-80q-139-35-229.5-159.5T160-516v-244l320-120 320 120v244q0 152-90.5 276.5T480-80Z";
 const UPLOAD_ICON = "M440-320v-326L336-542l-56-58 200-200 200 200-56 58-104-104v326h-80ZM240-160q-33 0-56.5-23.5T160-240v-120h80v120h480v-120h80v120q0 33-23.5 56.5T720-160H240Z";
 const CHECK_ICON = "M382-240 154-468l57-57 171 171 367-367 57 57-424 424Z";
+const PERSON_ICON = "M480-480q-66 0-113-47t-47-113q0-66 47-113t113-47q66 0 113 47t47 113q0 66-47 113t-113 47ZM160-160v-112q0-34 17.5-62.5T224-378q62-31 126-46.5T480-440q66 0 130 15.5T736-378q29 15 46.5 43.5T800-272v112H160Zm80-80h480v-32q0-11-5.5-20T700-306q-54-27-109-40.5T480-360q-56 0-111 13.5T260-306q-9 5-14.5 14t-5.5 20v32Zm240-320q33 0 56.5-23.5T560-640q0-33-23.5-56.5T480-720q-33 0-56.5 23.5T400-640q0 33 23.5 56.5T480-560Zm0-80Zm0 400Z";
 const BACKSPACE_ICON = "m456-320 104-104 104 104 56-56-104-104 104-104-56-56-104 104-104-104-56 56 104 104-104 104 56 56Zm-96 160q-19 0-36-8.5T296-192L80-480l216-288q11-15 28-23.5t36-8.5h440q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H360ZM180-480l180 240h440v-480H360L180-480Zm400 0Z";
 
 // Pieces
@@ -357,15 +372,18 @@ const BACKSPACE_ICON = "m456-320 104-104 104 104 56-56-104-104 104-104-56-56-104
 function CopyPress({ value, label = "Copy", disabled }) {
   const { copy, status } = useCopyToClipboard();
   return (
-    <PressDepth onClick={() => copy(value)} disabled={disabled} aria-label={label}>
-      <Icon path={status === "copied" ? CHECK_ICON : COPY_ICON} className="size-[14px]" />
-      {status === "copied" ? "Copied" : status === "error" ? "Failed" : label}
+    <PressDepth onClick={() => copy(value)} disabled={disabled} aria-label={label} className="min-w-[96px]">
+      <Swap id={status} className="gap-2">
+        <Icon path={status === "copied" ? CHECK_ICON : COPY_ICON} className="size-[14px]" />
+        {status === "copied" ? "Copied" : status === "error" ? "Failed" : label}
+      </Swap>
     </PressDepth>
   );
 }
 
-// Small, inside the empty request field: one tap pastes the clipboard.
-function PasteButton({ onPaste }) {
+// Small, inside the empty request field: one tap pastes the clipboard. Just
+// the icon where the field is narrowed by the contacts button.
+function PasteButton({ onPaste, compact }) {
   const paste = async () => {
     try {
       onPaste(await navigator.clipboard.readText());
@@ -374,7 +392,7 @@ function PasteButton({ onPaste }) {
   return (
     <PressDepth onClick={paste} depth={2} aria-label="Paste payment request" className="h-6! gap-1! px-2! text-[11px]!">
       <Icon path={PASTE_ICON} className="size-[12px]" />
-      Paste
+      {!compact && "Paste"}
     </PressDepth>
   );
 }
@@ -415,7 +433,14 @@ function QrCanvas({ text, onClick, label }) {
       transition={SPRING}
       className="rounded-[18px] border border-black bg-white p-2 shadow-[0_1px_2px_rgba(28,25,23,0.08),0_16px_36px_-22px_rgba(28,25,23,0.45)] outline-none focus-visible:border-black dark:border-white"
     >
-      <canvas ref={ref} style={{ width: QR_SIZE, height: QR_SIZE }} className="block" />
+      <motion.canvas
+        ref={ref}
+        initial={false}
+        animate={{ opacity: text ? 1 : 0 }}
+        transition={IN}
+        style={{ width: QR_SIZE, height: QR_SIZE }}
+        className="block"
+      />
     </motion.button>
   );
 }
@@ -430,26 +455,42 @@ function ShareButton({ data, onError, label = "Share" }) {
     }
   };
   return (
-    <PressDepth onClick={share}>
-      <Icon path={SHARE_ICON} className="size-[14px]" />
-      {label}
+    <PressDepth onClick={share} className="min-w-[96px]">
+      <Swap id={label} className="gap-2">
+        <Icon path={SHARE_ICON} className="size-[14px]" />
+        {label}
+      </Swap>
     </PressDepth>
   );
 }
 
 // Small, one per sent transfer: each has its own proof, which exists only
 // once the transfer's sigil is on-chain. Until then the button is greyed and
-// a tap or hover says why.
-function ProofButton({ id, ready }) {
+// a tap or hover says why. A payment with no courier (paid to a bare address)
+// reaches its payee only through this button, so its real proof is fetched
+// ahead: sharing must start within the tap.
+function ProofButton({ id, ready, handOver }) {
+  const [proof, setProof] = useState(null);
+  useEffect(() => {
+    if (ready && handOver) wallet.coinProof(id).then(setProof, () => {});
+  }, [ready, handOver, id]);
+  const shareable = ready && (!handOver || proof);
+  return (
+    <Swap id={shareable ? "ready" : "waiting"}>
+      {shareable ? (
+        <PressDepth onClick={() => wallet.shareProof(id, proof)} aria-label="Share proof" className="h-8! w-8! px-0!">
+          <Icon path={SHARE_ICON} className="size-[14px]" />
+        </PressDepth>
+      ) : (
+        <ProofNotReady />
+      )}
+    </Swap>
+  );
+}
+
+function ProofNotReady() {
   const [open, setOpen] = useState(false);
   const hovered = useRef(false);
-  if (ready) {
-    return (
-      <PressDepth onClick={() => wallet.shareProof(id)} aria-label="Share proof" className="h-8! w-8! px-0!">
-        <Icon path={SHARE_ICON} className="size-[14px]" />
-      </PressDepth>
-    );
-  }
   const hover = (over) => (event) => {
     if (event.pointerType !== "mouse") return;
     hovered.current = over;
@@ -482,9 +523,12 @@ function ProofButton({ id, ready }) {
 function ImportProof() {
   const input = useRef(null);
   const [status, setStatus] = useState("");
+  const timer = useRef(null);
+  useEffect(() => () => clearTimeout(timer.current), []);
   const show = (next) => {
     setStatus(next);
-    setTimeout(() => setStatus(""), 2000);
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => setStatus(""), 2000);
   };
   const pick = async (event) => {
     const file = event.target.files[0];
@@ -500,9 +544,11 @@ function ImportProof() {
   return (
     <>
       <input ref={input} type="file" accept=".txt,text/plain" onChange={pick} hidden />
-      <PressDepth onClick={() => input.current.click()} aria-label="Import proof">
-        <Icon path={status === "Imported" ? CHECK_ICON : UPLOAD_ICON} className="size-[14px]" />
-        {status || "Import"}
+      <PressDepth onClick={() => input.current.click()} aria-label="Import proof" className="min-w-[96px]">
+        <Swap id={status} className="gap-2">
+          <Icon path={status === "Imported" ? CHECK_ICON : UPLOAD_ICON} className="size-[14px]" />
+          {status || "Import"}
+        </Swap>
       </PressDepth>
     </>
   );
@@ -513,12 +559,20 @@ function SlideToSend({ onConfirm }) {
   const reduced = useReducedMotion();
   const x = useMotionValue(0);
   const [max, setMax] = useState(0);
+  const travel = useMotionValue(0);
   const [done, setDone] = useState(false);
-  const fill = useTransform(x, (v) => v + SLIDE_KNOB + 8);
-  const hint = useTransform(x, (v) => 1 - Math.min(1, v / Math.max(1, max * 0.6)));
+  // The fill is as wide as the track and slides in behind the knob, its
+  // right end just past it: a transform, where a width would lay out the
+  // track on every frame of the drag.
+  const fill = useTransform(() => x.get() - travel.get());
+  const hint = useTransform(() => 1 - Math.min(1, x.get() / Math.max(1, travel.get() * 0.6)));
 
   useLayoutEffect(() => {
-    const measure = () => setMax(Math.max(0, track.current.clientWidth - SLIDE_KNOB - 8));
+    const measure = () => {
+      const next = Math.max(0, track.current.clientWidth - SLIDE_KNOB - 8);
+      setMax(next);
+      travel.set(next);
+    };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(track.current);
@@ -543,8 +597,8 @@ function SlideToSend({ onConfirm }) {
     >
       <motion.div
         aria-hidden
-        style={{ width: fill }}
-        className="absolute inset-y-0 left-0 rounded-[13px] bg-black dark:bg-white"
+        style={{ x: fill }}
+        className="absolute inset-0 rounded-[13px] bg-black dark:bg-white"
       />
       <motion.span
         aria-hidden
@@ -553,7 +607,7 @@ function SlideToSend({ onConfirm }) {
           done ? "text-white dark:text-black" : "text-black dark:text-white"
         }`}
       >
-        {done ? "Sent" : "Slide to send"}
+        <Swap id={done ? "sent" : "slide"}>{done ? "Sent" : "Slide to send"}</Swap>
       </motion.span>
       <motion.button
         type="button"
@@ -572,7 +626,9 @@ function SlideToSend({ onConfirm }) {
         style={{ x, width: SLIDE_KNOB, touchAction: "none" }}
         className="relative z-10 grid h-full cursor-grab place-items-center rounded-[10px] border-2 border-white bg-black text-white dark:border-black shadow-[inset_0_1px_0_rgba(255,255,255,0.15),0_1px_2px_rgba(28,25,23,0.3)] outline-none focus-visible:ring-2 focus-visible:ring-black active:cursor-grabbing dark:bg-white dark:text-black"
       >
-        <Icon path={done ? CHECK_ICON : ARROW_ICON} className="size-6" />
+        <Swap id={done ? "check" : "arrow"}>
+          <Icon path={done ? CHECK_ICON : ARROW_ICON} className="size-6" />
+        </Swap>
       </motion.button>
     </div>
   );
@@ -649,6 +705,54 @@ function Scanner({ onBack, onResult, onCancel }) {
   );
 }
 
+// The named payees whose requests are remembered, by name.
+function payableContacts(contacts) {
+  return Object.values(contacts)
+    .filter((c) => c.name && c.request)
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function hasContacts(contacts) {
+  return payableContacts(contacts).length > 0;
+}
+
+// Send's address book. It shows only once there is a named payee.
+function ContactPicker({ contacts, onPick }) {
+  const [open, setOpen] = useState(false);
+  const named = payableContacts(contacts);
+  if (!named.length) return null;
+  return (
+    <Popover
+      label="Contacts"
+      open={open}
+      onOpenChange={setOpen}
+      side="bottom"
+      align="end"
+      className="max-h-[240px] w-[200px] overflow-y-auto p-2!"
+      trigger={
+        <PressDepth aria-label="Contacts">
+          <Icon path={PERSON_ICON} className="size-[18px]" />
+        </PressDepth>
+      }
+    >
+      <div className="flex flex-col gap-1.5">
+        {named.map((c) => (
+          <PressDepth
+            key={c.request}
+            onClick={() => {
+              setOpen(false);
+              onPick(c.request);
+            }}
+            className="w-full justify-start!"
+          >
+            {c.name}
+          </PressDepth>
+        ))}
+      </div>
+    </Popover>
+  );
+}
+
 // What to do next, as a numbered list for the top section above the tab bar.
 function Steps({ items }) {
   return (
@@ -666,7 +770,7 @@ function Steps({ items }) {
 // Send: the number pad straight away, with the request it pays in the top
 // section above the tab bar (typed, pasted, scanned, or from a friend who
 // scans an invite), then slide to send.
-function SendFlow({ start, balance, price, header, onSend, onDone }) {
+function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
   const [mode, setMode] = useState("pad");
   const [address, setAddress] = useState("");
   // The parsed request, or `{ link: true }` for a payment link; null while
@@ -685,6 +789,16 @@ function SendFlow({ start, balance, price, header, onSend, onDone }) {
   const [sats, setSats] = useState(start.amount || 0);
   const [requested, setRequested] = useState(null);
   const [amountScope, animateAmount] = useAnimate();
+  const [sent, setSent] = useState(false);
+  const present = useIsPresent();
+
+  // Activity follows a moment after the slide, unless this pane is already
+  // leaving for a tab chosen meanwhile.
+  useEffect(() => {
+    if (!sent || !present) return;
+    const timer = setTimeout(onDone, 450);
+    return () => clearTimeout(timer);
+  }, [sent, present]);
 
   const shake = () => animateAmount(amountScope.current, { x: [0, -10, 10, -6, 6, 0] }, { duration: 0.36 });
   const satsFrom = (value, usd) => (usd ? (price ? Math.round(((parseInt(value) || 0) / 100 / price) * 1e8) : 0) : parseInt(value) || 0);
@@ -734,7 +848,8 @@ function SendFlow({ start, balance, price, header, onSend, onDone }) {
         setInUsd(false);
         setSats(fixed);
       }
-      setStatus(request.memo || "");
+      const named = contacts[request.address]?.name;
+      setStatus(named ? `To ${named}` : request.memo || "");
       setRecipientError("");
       setRecipient(request);
     } catch (e) {
@@ -787,13 +902,13 @@ function SendFlow({ start, balance, price, header, onSend, onDone }) {
       return false;
     }
     onSend({ address: recipient.link ? pending.current : address, amount: sats, roomId, queued: start.queued });
-    setTimeout(onDone, 450);
+    setSent(true);
     return true;
   };
 
   const top =
     mode === "pad" ? (
-      <div className="flex items-start gap-2">
+      <motion.div key="pad" {...FADE} className="flex h-full items-start gap-2">
         <FloatingLabelInput
           label="Payment request"
           value={address}
@@ -806,13 +921,20 @@ function SendFlow({ start, balance, price, header, onSend, onDone }) {
           autoComplete="off"
           hint={touched ? recipientError : ""}
           invalid={touched && !!recipientError}
-          trailing={!address && navigator.clipboard?.readText && <PasteButton onPaste={(text) => {
+          trailing={!address && navigator.clipboard?.readText && <PasteButton compact={hasContacts(contacts)} onPaste={(text) => {
             setTouched(true);
             resolve(text.trim());
           }} />}
           className="min-w-0 flex-1"
         />
         <div className="flex gap-1.5 pt-[20px]">
+          <ContactPicker
+            contacts={contacts}
+            onPick={(request) => {
+              setTouched(true);
+              resolve(request);
+            }}
+          />
           <PressDepth aria-label="Scan QR code" onClick={() => setMode("scan")}>
             <Icon path={SCAN_ICON} className="size-[18px]" />
           </PressDepth>
@@ -820,95 +942,134 @@ function SendFlow({ start, balance, price, header, onSend, onDone }) {
             <Icon path={QR_ICON} className="size-[18px]" />
           </PressDepth>
         </div>
-      </div>
+      </motion.div>
     ) : (
-      <Steps
-        items={
-          mode === "scan"
-            ? ["Point the camera at a payment QR", "Pick the amount and slide to send"]
-            : ["Your friend scans this code", "A wallet opens on their phone", "You pick the amount and send"]
-        }
-      />
+      <motion.div key={mode} {...FADE} className="h-full">
+        <Steps
+          items={
+            mode === "scan"
+              ? ["Point the camera at a payment QR", "Pick the amount and slide to send"]
+              : ["Your friend scans this code", "A wallet opens on their phone", "You pick the amount and send"]
+          }
+        />
+      </motion.div>
     );
 
   const keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
   return (
     <>
-      {header && createPortal(top, header)}
-      {mode === "scan" && (
-        <Scanner
-          onBack={() => setMode("pad")}
-          onResult={(value) => {
-            setMode("pad");
-            resolve(value);
-          }}
-          onCancel={(message) => {
-            setMode("pad");
-            if (message) {
-              setTouched(true);
-              setRecipientError(message);
-            }
-          }}
-        />
-      )}
-      {mode === "invite" && (
-        <InviteQr
-          onBack={() => setMode("pad")}
-          onReceiverReady={(invoice, room) => {
-            setRoomId(room);
-            setMode("pad");
-            resolve(invoice);
-          }}
-        />
-      )}
-      {mode === "pad" && (
-        <div className="flex min-h-0 flex-1 flex-col">
-          <div className="flex items-center justify-between gap-3 pb-2">
-            <div ref={amountScope} onClick={() => setCurrency(!inUsd)} className="min-w-0 cursor-pointer tabular-nums">
-              <div className="truncate text-[34px] font-semibold leading-tight tracking-tight">
-                {inUsd ? formatCurrencyCentsInput(amountStr) : formatBtc(sats)}
+      {header &&
+        createPortal(
+          <AnimatePresence initial={false} mode="popLayout">
+            {top}
+          </AnimatePresence>,
+          header,
+        )}
+      <AnimatePresence initial={false} mode="popLayout">
+        {mode === "scan" && (
+          <motion.div key="scan" {...FADE}>
+            <Scanner
+              onBack={() => setMode("pad")}
+              onResult={(value) => {
+                setMode("pad");
+                resolve(value);
+              }}
+              onCancel={(message) => {
+                setMode("pad");
+                if (message) {
+                  setTouched(true);
+                  setRecipientError(message);
+                }
+              }}
+            />
+          </motion.div>
+        )}
+        {mode === "invite" && (
+          <motion.div key="invite" {...FADE}>
+            <InviteQr
+              onBack={() => setMode("pad")}
+              onReceiverReady={(invoice, room) => {
+                setRoomId(room);
+                setMode("pad");
+                resolve(invoice);
+              }}
+            />
+          </motion.div>
+        )}
+        {mode === "pad" && (
+          <motion.div key="pad" {...FADE} className="flex min-h-0 flex-1 flex-col">
+            <div className="flex items-center justify-between gap-3 pb-2">
+              <div ref={amountScope} onClick={() => setCurrency(!inUsd)} className="min-w-0 cursor-pointer tabular-nums">
+                <div className="truncate text-[34px] font-semibold leading-tight tracking-tight">
+                  <Swap id={inUsd ? "usd" : "btc"}>
+                    <Typed text={inUsd ? formatCurrencyCentsInput(amountStr) : formatBtc(sats)} />
+                  </Swap>
+                </div>
+                <div className="truncate text-[12.5px] text-black dark:text-white">
+                  {inUsd ? formatBtc(sats) : formatUsd(sats, price) || "$0.00"}
+                  {" · "}
+                  {status || (balance !== null ? `${formatBtc(balance)} available` : "")}
+                </div>
               </div>
-              <div className="truncate text-[12.5px] text-black dark:text-white">
-                {inUsd ? formatBtc(sats) : formatUsd(sats, price) || "$0.00"}
-                {" · "}
-                {status || (balance !== null ? `${formatBtc(balance)} available` : "")}
-              </div>
+              {price ? (
+                <SegmentedControl
+                  label="Currency"
+                  options={[
+                    { value: "btc", label: "₿" },
+                    { value: "usd", label: "$" },
+                  ]}
+                  value={inUsd ? "usd" : "btc"}
+                  onValueChange={(value) => setCurrency(value === "usd")}
+                  className="w-24 shrink-0"
+                />
+              ) : null}
             </div>
-            {price ? (
-              <SegmentedControl
-                label="Currency"
-                options={[
-                  { value: "btc", label: "₿" },
-                  { value: "usd", label: "$" },
-                ]}
-                value={inUsd ? "usd" : "btc"}
-                onValueChange={(value) => setCurrency(value === "usd")}
-                className="w-24 shrink-0"
-              />
-            ) : null}
-          </div>
-          <div className="grid grid-cols-3 gap-2">
-            {keys.map((key) =>
-              key ? (
-                <PressDepth
-                  key={key}
-                  aria-label={key === "del" ? "Delete" : key}
-                  onClick={() => press(key)}
-                  className="h-10! w-full text-[21px]! font-normal"
-                >
-                  {key === "del" ? <Icon path={BACKSPACE_ICON} className="size-6" /> : key}
-                </PressDepth>
-              ) : (
-                <span key="blank" />
-              ),
-            )}
-          </div>
-          <div className="mt-2">
-            <SlideToSend onConfirm={confirm} />
-          </div>
-        </div>
-      )}
+            <div className="grid grid-cols-3 gap-2">
+              {keys.map((key) =>
+                key ? (
+                  <PressDepth
+                    key={key}
+                    aria-label={key === "del" ? "Delete" : key}
+                    onClick={() => press(key)}
+                    className="h-10! w-full text-[21px]! font-normal"
+                  >
+                    {key === "del" ? <Icon path={BACKSPACE_ICON} className="size-6" /> : key}
+                  </PressDepth>
+                ) : (
+                  <span key="blank" />
+                ),
+              )}
+            </div>
+            <div className="mt-2">
+              <SlideToSend onConfirm={confirm} />
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </>
+  );
+}
+
+// An amount as it is typed: each character keeps its place, counted from
+// the left, so a digit added at the end pops in and one deleted fades out.
+function Typed({ text }) {
+  return (
+    <span className="relative inline-flex whitespace-pre">
+      <span className="sr-only">{text}</span>
+      <AnimatePresence initial={false} mode="popLayout">
+        {[...text].map((char, i) => (
+          <motion.span
+            key={i}
+            aria-hidden
+            initial={{ opacity: 0, y: "0.3em" }}
+            animate={{ opacity: 1, y: 0, transition: SPRING }}
+            exit={{ opacity: 0, transition: OUT }}
+          >
+            {char}
+          </motion.span>
+        ))}
+      </AnimatePresence>
+    </span>
   );
 }
 
@@ -1009,9 +1170,13 @@ function useInvite() {
     const ws = connectOnboardingWs("receiver", invite.roomId, invite.secret, async (data) => {
       if (data.type === "joined") {
         try {
-          const making = wallet.createWallet();
-          making.then(invited.resolve, invited.reject);
-          await making;
+          if (freshInvite) {
+            const making = wallet.createWallet();
+            making.then(invited.resolve, invited.reject);
+            await making;
+          } else {
+            await opened;
+          }
           created = true;
           const invoice = wallet.takeIssuedRequest() ?? (await wallet.createLightningInvoice()).encoded_invoice;
           ws.send(JSON.stringify({ type: "receiver_ready", room_id: invite.roomId, invoice }));
@@ -1025,7 +1190,7 @@ function useInvite() {
         ws.close();
       } else if (data.type === "error") {
         // Before the wallet exists there is nothing to show but the error.
-        if (!created) invited.reject(new Error(uiError(data.error, "Onboarding failed")));
+        if (!created && invited) invited.reject(new Error(uiError(data.error, "Onboarding failed")));
         else setNotice({ title: "Onboarding failed", description: uiError(data.error, "Onboarding failed") });
       }
     });
@@ -1036,21 +1201,25 @@ function useInvite() {
 }
 
 // The wallet's 12 words, read from its keyfile, in the same grid.
+// The words stay in the grid while the modal closes, so it does not
+// collapse as it fades.
 function BackupWords() {
   const [words, setWords] = useState(null);
+  const [open, setOpen] = useState(false);
   const show = async () => {
     await opened;
     setWords((await wallet.storedMnemonic()).split(" "));
+    setOpen(true);
   };
   return (
     <>
       <BackupWordsButton onClick={show} />
       <Modal
-        open={words !== null}
-        onClose={() => setWords(null)}
+        open={open}
+        onClose={() => setOpen(false)}
         title="Your 12 backup words"
         description="Write them down in order and keep them offline. Anyone with them can spend this wallet."
-        footer={<PressDepth onClick={() => setWords(null)}>Done</PressDepth>}
+        footer={<PressDepth onClick={() => setOpen(false)}>Done</PressDepth>}
       >
         {words && <MnemonicInput words={words} onChange={() => {}} readOnly />}
       </Modal>
@@ -1097,8 +1266,69 @@ function QueuedButton({ landing, onResend, onRemove }) {
   );
 }
 
+// A row's label, which names its counterparty: tapping it gives the address
+// a name, and a payee whose request is remembered can be paid again from here.
+function ContactLabel({ tx, contacts, onName, onPay }) {
+  const contact = contacts[tx.counterparty] ?? {};
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState("");
+  const label = historyLabel(tx, contacts);
+  const save = () => {
+    onName(tx.counterparty, { name: name.trim() || undefined });
+    setOpen(false);
+  };
+  return (
+    <Popover
+      label={tx.direction === "INCOMING" ? "Name who you gave this address" : "Name this payee"}
+      open={open}
+      onOpenChange={(next) => {
+        if (next) setName(contact.name ?? "");
+        setOpen(next);
+      }}
+      side="bottom"
+      align="start"
+      className="w-[248px] p-2.5!"
+      trigger={
+        <button type="button" className="text-left outline-none focus-visible:underline">
+          <Swap id={label}>{label}</Swap>
+        </button>
+      }
+    >
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          save();
+        }}
+        className="flex flex-col gap-2"
+      >
+        <FloatingLabelInput
+          label={tx.direction === "INCOMING" ? "Who you gave this address" : "Name"}
+          value={name}
+          onChange={setName}
+          maxLength={40}
+          autoComplete="off"
+        />
+        <div className="flex gap-2">
+          <PressDepth type="submit">Save</PressDepth>
+          {tx.direction === "OUTGOING" && contact.request && (
+            <PressDepth
+              onClick={() => {
+                setOpen(false);
+                onPay(contact.request);
+              }}
+              className="whitespace-nowrap"
+            >
+              Pay again
+            </PressDepth>
+          )}
+        </div>
+      </form>
+    </Popover>
+  );
+}
+
 // Queued payments first, newest first, then the wallet's history.
-function History({ transfers, queued, price, onResend, onRemove }) {
+function History({ transfers, queued, price, contacts, onName, onPay, onResend, onRemove }) {
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -1110,22 +1340,29 @@ function History({ transfers, queued, price, onResend, onRemove }) {
   const landing = transfers.some((t) => t.direction === "OUTGOING" && t.status === "PENDING");
   return (
     <section>
-      <ul>
-        <AnimatePresence initial={false}>
+      <ul className="relative">
+        <AnimatePresence initial={false} mode="popLayout">
           {[...waiting, ...transfers].map((tx) => {
             const incoming = tx.direction === "INCOMING";
             const desc = historyDescription(tx);
             return (
               <motion.li
                 key={tx.id}
-                layout
+                layout="position"
                 initial={{ opacity: 0, y: -6 }}
-                animate={{ opacity: 1, y: 0 }}
+                animate={{ opacity: 1, y: 0, transition: IN }}
+                exit={FADE.exit}
                 transition={SPRING}
                 className="flex items-start justify-between gap-3 border-b border-black px-3.5 py-3 dark:border-white"
               >
                 <div className="min-w-0">
-                  <div className="text-[14px] font-medium">{historyLabel(tx)}</div>
+                  <div className="text-[14px] font-medium">
+                    {tx.counterparty ? (
+                      <ContactLabel tx={tx} contacts={contacts} onName={onName} onPay={onPay} />
+                    ) : (
+                      <Swap id={historyLabel(tx)}>{historyLabel(tx)}</Swap>
+                    )}
+                  </div>
                   {desc && <div className="truncate text-[12px] text-black dark:text-white">{desc}</div>}
                   <div className="text-[12px] text-black dark:text-white">{tx.created ? timeAgo(tx.created) : ""}</div>
                 </div>
@@ -1134,7 +1371,7 @@ function History({ transfers, queued, price, onResend, onRemove }) {
                   {tx.queued ? (
                     <QueuedButton landing={landing} onResend={() => onResend(tx.queued)} onRemove={() => onRemove(tx.queued)} />
                   ) : (
-                    !incoming && <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} />
+                    !incoming && <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} handOver={tx.courier === null} />
                   )}
                   <div className="text-right tabular-nums">
                     <div className={`text-[14px] font-medium ${incoming ? "text-black dark:text-white" : ""}`}>
@@ -1159,9 +1396,10 @@ function App() {
   const [balance, setBalance] = useState(cache.balance ?? null);
   const [transfers, setTransfers] = useState(cache.transfers ?? []);
   const [price, setPrice] = useState(cache.price ?? 0);
-  const [tab, setTab] = useState("activity");
-  // 0 until a tab is chosen: the first pane replaces prerendered markup, so it does not slide in.
-  const direction = useRef(0);
+  // `dir` is the side the pane comes in from: 1 from the right, -1 from the left.
+  const [{ tab, dir }, setView] = useState({ tab: "activity", dir: 1 });
+  // Reduced motion: panes only fade.
+  const shift = useReducedMotion() ? 0 : dir;
   const [sendStart, setSendStart] = useState({ address: "", roomId: null, key: 0 });
   const [queued, setQueued] = useState(() => readJson(QUEUED_KEY, []));
   const updateQueued = (change) =>
@@ -1176,7 +1414,12 @@ function App() {
   const [sendTop, setSendTop] = useState(null);
   const [failure, setFailure] = useState(null);
   const [inviteNotice, setInviteNotice] = useInvite();
+  const [contacts, updateContact] = useContacts();
   const seen = useRef(null);
+  // The balance shown from the cache is replaced by the wallet's first
+  // reading without rolling to it: a change while the page was closed is
+  // not news. Later changes roll.
+  const [balanceRead, setBalanceRead] = useState(false);
   const live = useRef({});
   live.current = { tab };
 
@@ -1202,7 +1445,9 @@ function App() {
       const { available } = await wallet.getBalance();
       const history = (await wallet.getHistory(20)).transfers;
       setBalance(available);
-      setTransfers(history);
+      setBalanceRead(true);
+      // Unchanged history keeps its array, so the rows do not render again.
+      setTransfers((prev) => (JSON.stringify(prev) === JSON.stringify(history) ? prev : history));
       writeCache({ balance: available, transfers: history });
       // A payment to the request on screen: show it arriving in Activity.
       const fresh = trackReceivedTransfers(history, seen);
@@ -1241,11 +1486,8 @@ function App() {
 
   // Panes slide in from the side of the tab they belong to.
   const showTab = useCallback((next) => {
-    setTab((prev) => {
-      const order = (value) => TABS.findIndex((t) => t.value === value);
-      direction.current = order(next) < order(prev) ? -1 : 1;
-      return next;
-    });
+    const order = (value) => TABS.findIndex((t) => t.value === value);
+    setView((prev) => ({ tab: next, dir: order(next) < order(prev.tab) ? -1 : 1 }));
   }, []);
 
   // `amount` and `queued` (its id) when a queued payment is sent again.
@@ -1291,7 +1533,8 @@ function App() {
         }).catch(() => {});
       }
       if (resent) updateQueued((list) => list.filter((q) => q.id !== resent));
-      saveRecipient(address);
+      // Remembered so the payee, once named, can be paid again.
+      wallet.parseRequest(address).then((parsed) => updateContact(parsed.address, { request: address }), () => {});
       // The payee hears of it once the pending row is on screen.
       refresh().then(() => wallet.announce());
       return;
@@ -1328,7 +1571,6 @@ function App() {
 
   // Taps on the prerendered screens before the app took over (index.html).
   useEffect(() => {
-    if (earlyTap === "Create new wallet") create();
     const early = TABS.find((t) => t.label === globalThis.__earlyTab);
     if (early) selectTab(early.value);
   }, []);
@@ -1350,113 +1592,169 @@ function App() {
     else showTab(next);
   };
 
-  return (
-    <>
-      {screen === "login" && (
-        <Login
-          error={loginError}
-          restoring={earlyTap === "I already have a wallet"}
-          onCreate={create}
-          onRestore={async (words) => {
-            try {
-              opened = wallet.initialize(words);
-              await opened;
-              setScreen("wallet");
-            } catch (e) {
-              throw new Error(uiError(e, "Could not unlock wallet"));
-            }
-          }}
-        />
-      )}
+  const banners = [
+    inviteNotice && (
+      <CollapsibleBanner
+        key="invite"
+        title={inviteNotice.title}
+        description={inviteNotice.description}
+        icon={<Icon path={QR_ICON} className="size-[14px]" />}
+        onDismiss={() => setInviteNotice(null)}
+        dismissLabel="Dismiss"
+      />
+    ),
+    failure && (
+      <CollapsibleBanner
+        key={failure.key}
+        title={failure.title}
+        description={failure.detail}
+        icon={
+          failure.landing ? (
+            <Icon path={HOURGLASS_ICON} className="size-[14px]" />
+          ) : (
+            <span className="text-[13px] font-semibold text-red-600 dark:text-red-400">!</span>
+          )
+        }
+        action={
+          <PressDepth onClick={failure.action} className="h-8!">
+            {failure.actionLabel}
+          </PressDepth>
+        }
+        onDismiss={() => setFailure(null)}
+        dismissLabel="Dismiss"
+      />
+    ),
+  ].filter(Boolean);
 
-      {screen === "wallet" && (
-        <WalletFrame
-          tab={tab}
-          onSelect={selectTab}
-          top={
-            tab === "send" ? null : (
-              <Balance balance={balance} usd={formatUsd(balance, price)} />
-            )
-          }
-          topRef={setSendTop}
-        >
-          {/* A pane slides in from its tab's side; the one it replaces goes at
-              once, so quick switching never leaves two panes mounted. */}
-          <motion.div
-              key={tab === "send" ? `send-${sendStart.key}` : tab}
-              initial={direction.current ? { opacity: 0, x: direction.current * 24 } : false}
-              animate={{ opacity: 1, x: 0 }}
-              transition={SPRING}
-              className="flex min-h-0 flex-1 flex-col overflow-y-auto"
+  // The login and the wallet cross-fade, as do the top sections; a pane
+  // slides in from its tab's side while the one it replaces fades out toward
+  // the other (popLayout takes the leaving one out of the layout at once).
+  return (
+    <div className="relative">
+      <AnimatePresence initial={false} mode="popLayout">
+        {screen === "login" ? (
+          <motion.div key="login" {...FADE}>
+            <Login
+              error={loginError}
+              restoring={earlyTap === "I already have a wallet"}
+              onCreate={create}
+              onRestore={async (words) => {
+                try {
+                  opened = wallet.initialize(words);
+                  await opened;
+                  setScreen("wallet");
+                } catch (e) {
+                  throw new Error(uiError(e, "Could not unlock wallet"));
+                }
+              }}
+            />
+          </motion.div>
+        ) : (
+          <motion.div key="wallet" {...FADE}>
+            <WalletFrame
+              tab={tab}
+              onSelect={selectTab}
+              top={
+                <AnimatePresence initial={false}>
+                  <motion.div
+                    key={tab === "send" ? `send-${sendStart.key}` : "balance"}
+                    ref={tab === "send" ? (el) => el && setSendTop(el) : undefined}
+                    {...FADE}
+                    className="absolute inset-0"
+                  >
+                    {tab !== "send" && <Balance key={balanceRead} balance={balance} usd={formatUsd(balance, price)} />}
+                  </motion.div>
+                </AnimatePresence>
+              }
             >
-              {tab === "activity" && (
-                <ActivityLayout
-                  top={
-                    <>
-                      {inviteNotice && (
-                        <CollapsibleBanner
-                          title={inviteNotice.title}
-                          description={inviteNotice.description}
-                          icon={<Icon path={QR_ICON} className="size-[14px]" />}
-                          onDismiss={() => setInviteNotice(null)}
-                          dismissLabel="Dismiss"
-                        />
-                      )}
-                      {failure && (
-                        <CollapsibleBanner
-                          key={failure.key}
-                          title={failure.title}
-                          description={failure.detail}
-                          icon={
-                            failure.landing ? (
-                              <Icon path={HOURGLASS_ICON} className="size-[14px]" />
-                            ) : (
-                              <span className="text-[13px] font-semibold text-red-600 dark:text-red-400">!</span>
-                            )
-                          }
-                          action={
-                            <PressDepth onClick={failure.action} className="h-8!">
-                              {failure.actionLabel}
-                            </PressDepth>
-                          }
-                          onDismiss={() => setFailure(null)}
-                          dismissLabel="Dismiss"
-                        />
-                      )}
-                    </>
-                  }
-                  history={
-                    transfers.length || queued.length ? (
-                      <History
-                        transfers={transfers}
-                        queued={queued}
-                        price={price}
-                        onResend={(q) => openSend(q.address, null, q.amount, q.id)}
-                        onRemove={(q) => updateQueued((list) => list.filter((item) => item.id !== q.id))}
+              <div className="relative flex min-h-0 flex-1 flex-col">
+                <AnimatePresence initial={false} mode="popLayout" custom={shift}>
+                  <Pane key={tab === "send" ? `send-${sendStart.key}` : tab} dir={shift}>
+                    {tab === "activity" && (
+                      <ActivityLayout
+                        top={
+                          <AnimatePresence initial={false}>
+                            {banners.map((banner) => (
+                              <Collapse key={banner.key}>
+                                <div className="pb-3">{banner}</div>
+                              </Collapse>
+                            ))}
+                          </AnimatePresence>
+                        }
+                        history={
+                          <AnimatePresence initial={false} mode="wait">
+                            <motion.div key={transfers.length || queued.length ? "history" : "empty"} {...FADE}>
+                              {transfers.length || queued.length ? (
+                                <History
+                                  transfers={transfers}
+                                  queued={queued}
+                                  price={price}
+                                  contacts={contacts}
+                                  onName={updateContact}
+                                  onPay={(request) => openSend(request)}
+                                  onResend={(q) => openSend(q.address, null, q.amount, q.id)}
+                                  onRemove={(q) => updateQueued((list) => list.filter((item) => item.id !== q.id))}
+                                />
+                              ) : (
+                                <NoTransactions />
+                              )}
+                            </motion.div>
+                          </AnimatePresence>
+                        }
+                        foot={<BackupWords />}
                       />
-                    ) : (
-                      <NoTransactions />
-                    )
-                  }
-                  foot={<BackupWords />}
-                />
-              )}
-              {tab === "request" && <RequestPanel request={request} link={requestLink} />}
-              {tab === "send" && (
-                <SendFlow
-                  start={sendStart}
-                  header={sendTop}
-                  balance={balance}
-                  price={price}
-                  onSend={send}
-                  onDone={() => showTab("activity")}
-                />
-              )}
-            </motion.div>
-        </WalletFrame>
-      )}
-    </>
+                    )}
+                    {tab === "request" && <RequestPanel request={request} link={requestLink} />}
+                    {tab === "send" && (
+                      <SendFlow
+                        start={sendStart}
+                        header={sendTop}
+                        contacts={contacts}
+                        balance={balance}
+                        price={price}
+                        onSend={send}
+                        onDone={() => showTab("activity")}
+                      />
+                    )}
+                  </Pane>
+                </AnimatePresence>
+              </div>
+            </WalletFrame>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
   );
 }
 
-createRoot(document.getElementById("root")).render(<App />);
+// A tab's pane. A leaving pane takes no taps.
+const PANE = {
+  enter: (dir) => ({ opacity: 0, x: dir * 24 }),
+  shown: { opacity: 1, x: 0, transition: { x: SPRING, opacity: IN } },
+  gone: (dir) => ({ opacity: 0, x: dir * -12, transition: OUT }),
+};
+
+function Pane({ ref, dir, children }) {
+  const present = useIsPresent();
+  return (
+    <motion.div
+      ref={ref}
+      custom={dir}
+      variants={PANE}
+      initial="enter"
+      animate="shown"
+      exit="gone"
+      inert={!present}
+      className="relative flex min-h-0 flex-1 flex-col overflow-y-auto"
+    >
+      {children}
+    </motion.div>
+  );
+}
+
+// Reduced motion keeps the fades and drops the movement.
+createRoot(document.getElementById("root")).render(
+  <MotionConfig reducedMotion="user">
+    <App />
+  </MotionConfig>,
+);

@@ -11,6 +11,11 @@ html {
     scrollbar-gutter: stable;
 }
 
+/* A pane sliding in starts a little outside the column; it must not make the page scroll sideways. */
+body {
+    overflow-x: clip;
+}
+
 /* A list that scrolls inside its frame without showing a scrollbar. */
 @utility no-scrollbar {
     scrollbar-width: none;

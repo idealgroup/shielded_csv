@@ -3,9 +3,11 @@
 // (build.mjs), so Create on a first visit shows the wallet at once, before
 // any script has run.
 
+import { motion } from "motion/react";
 import { HoldToConfirm } from "./components/interior/hold-to-confirm";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { ValueFlash } from "./components/interior/value-flash";
+import { IN } from "./motion.jsx";
 
 export const TABS = [
   { value: "activity", label: "Activity" },
@@ -21,7 +23,7 @@ export function formatBtc(amount) {
   return "₿ " + Number(amount).toLocaleString("en-US").replace(/,/g, " ");
 }
 
-export function WalletFrame({ tab, onSelect, top, topRef, children }) {
+export function WalletFrame({ tab, onSelect, top, children }) {
   // The page never scrolls: the wallet is a block as tall as a small phone's
   // screen allows, centred, so a taller screen pads it above and below rather
   // than stretching it. Every tab's top section has the same height, so the
@@ -29,7 +31,7 @@ export function WalletFrame({ tab, onSelect, top, topRef, children }) {
   return (
     <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
       <div className="flex h-full max-h-[500px] min-h-0 flex-col">
-        <div ref={topRef} className="h-[92px] shrink-0">
+        <div className="relative h-[92px] shrink-0">
           {top}
         </div>
         <div className="py-3">
@@ -47,12 +49,18 @@ export function Balance({ balance, usd }) {
       {/* Hidden only until a wallet without a cached balance first opens. */}
       {/* The ₿ sits in a slot as wide as ValueFlash's arrow slot on the
           right, so the digits themselves are centred over the fiat value. */}
-      <div className={`flex items-center text-[44px] leading-none ${balance === null ? "invisible" : ""}`}>
+      <motion.div
+        initial={false}
+        animate={{ opacity: balance === null ? 0 : 1 }}
+        transition={IN}
+        aria-hidden={balance === null}
+        className="flex items-center text-[44px] leading-none"
+      >
         <span aria-hidden className="w-[calc(1em+0.375rem)] pr-[0.2em] text-right font-semibold tracking-tight">
           ₿
         </span>
         <ValueFlash value={balance ?? 0} format={formatDigits} label="Balance in ₿" className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
-      </div>
+      </motion.div>
       <div className="h-5 text-[14px] text-black dark:text-white">{usd}</div>
     </section>
   );
@@ -60,15 +68,16 @@ export function Balance({ balance, usd }) {
 
 // The Activity pane's layout: notices on top, then the history in a closed
 // frame filling the space left, its rows scrolling inside (no scrollbar), and
-// the backup action at the bottom, below the frame.
+// the backup action at the bottom, below the frame. A notice brings its own
+// space below it, so it can open and close without a gap jumping.
 export function ActivityLayout({ top, history, foot }) {
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-3">
+    <div className="flex min-h-0 flex-1 flex-col">
       {top}
       <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
         {history}
       </div>
-      {foot && <div className="flex justify-center">{foot}</div>}
+      {foot && <div className="mt-3 flex justify-center">{foot}</div>}
     </div>
   );
 }
