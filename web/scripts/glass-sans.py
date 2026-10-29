@@ -20,8 +20,24 @@ src, out = sys.argv[1], sys.argv[2]
 FAMILY = "Glass Sans"
 for weight, style in ((400, "Regular"), (500, "Medium"), (600, "SemiBold"), (700, "Bold")):
     font = instancer.instantiateVariableFont(TTFont(src), {"wght": weight})
-    gs = font.getGlyphSet()
     cmap = font.getBestCmap()
+    # Tabular figures by default: every digit as wide as the widest, its
+    # outline centred in it, so amounts keep their width as they change.
+    glyf, hmtx = font["glyf"], font["hmtx"]
+    digits = [cmap[ord(c)] for c in "0123456789"]
+    widest = max(hmtx[d][0] for d in digits)
+    for d in digits:
+        advance, lsb = hmtx[d]
+        shift = (widest - advance) // 2
+        glyph = glyf[d]
+        if glyph.isComposite():
+            for component in glyph.components:
+                component.x += shift
+        elif glyph.numberOfContours:
+            glyph.coordinates.translate((shift, 0))
+        glyph.recalcBounds(glyf)
+        hmtx[d] = (widest, lsb + shift)
+    gs = font.getGlyphSet()
     B, I = cmap[ord("B")], cmap[ord("I")]
     bounds = BoundsPen(gs); gs[I].draw(bounds); stem = bounds.bounds[2] - bounds.bounds[0]
     bounds = BoundsPen(gs); gs[B].draw(bounds); x0, y0, x1, y1 = bounds.bounds
