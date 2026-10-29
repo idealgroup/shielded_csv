@@ -1167,8 +1167,19 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   const via = (entry) => (entry && "courier" in entry ? entry.courier : courier.current);
   // A new amount or message asks a new request with the other kept; with
   // neither, the any-amount request shows again.
-  const ask = async (amount, memo) => {
-    setShown(amount || memo ? await onCreate(amount || null, memo, shown?.request) : null);
+  // One at a time, each replacing the request the one before made, so
+  // edits made in quick succession leave one request, not one each.
+  const made = useRef(undefined);
+  const asking = useRef(Promise.resolve());
+  const ask = (amount, memo) => {
+    const replaces = made.current === undefined ? shown?.request : made.current;
+    const run = asking.current.then(async () => {
+      const entry = amount || memo ? await onCreate(amount || null, memo, made.current === undefined ? replaces : made.current) : null;
+      made.current = entry?.request ?? null;
+      setShown(entry);
+    });
+    asking.current = run.catch(() => {});
+    return run;
   };
   // The amount asked, in the top section where the balance is elsewhere,
   // ₿ 0 for any amount: tapping it swaps the QR for the number pad, from 0,
@@ -1309,6 +1320,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
               onPick={(url) => {
                 wallet.setCourier(url);
                 setCourierState(wallet.courier());
+                made.current = undefined;
                 setShown(null);
                 onCourier();
               }}
@@ -1332,6 +1344,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
           <RequestList
             requests={requests}
             onPick={(entry) => {
+              made.current = undefined;
               setShown(entry);
               setPage(0);
             }}
