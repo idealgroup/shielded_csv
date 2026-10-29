@@ -194,7 +194,11 @@ are created mode 0600, in directories created 0700), and there is no integrity
 check beyond the format version. Anyone who can read the file owns the account,
 so back it up to media with the same protection. The browser wallet stores the
 same bytes as hex in the page's `localStorage`, readable by any script on the
-origin. A mnemonic alone is not full wallet recovery. `Wallet::build` reconstructs identity and
+origin. A browser wallet holds a Web Lock for each call into it, and a tab first
+opens the wallet again from a keyfile another tab saved since (kept in IndexedDB
+as well, which every tab reads alike), so tabs share one wallet and none saves
+over another's state, as the lock file ensures for processes. A mnemonic alone
+is not full wallet recovery. `Wallet::build` reconstructs identity and
 keys, checks coin roots and the finalised watermark, and refuses a pending sigil
 whose pubkey, commitment, or anchor differs from the stored state. This field
 check does not itself verify the pending signature. `ratchet` later matches the
