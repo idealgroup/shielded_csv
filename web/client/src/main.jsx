@@ -19,7 +19,6 @@ import * as rendezvous from "./rendezvous.js";
 import "./qr-encoder.js";
 import { useCopyToClipboard } from "./components/interior/copy-button";
 import { FloatingLabelInput } from "./components/interior/floating-label";
-import { BlurUpImage } from "./components/interior/blur-up-image";
 import { CollapsibleBanner } from "./components/interior/collapsible-banner";
 import { Modal } from "./components/interior/modal";
 import { Popover } from "./components/interior/popover";
@@ -379,87 +378,130 @@ function PasteButton({ onPaste, compact }) {
   );
 }
 
-// A QR drawn into an image, a shield in its centre with no module within
-// about one module of it (level H corrects for the ones left out).
-function drawQr(text, side) {
-  const size = side * Math.ceil(window.devicePixelRatio || 1);
-  const canvas = document.createElement("canvas");
+function qrShield(size) {
   const scale = (size * 0.2) / 960;
   const shield = new Path2D();
   shield.addPath(new Path2D(SHIELD_ICON), new DOMMatrix([scale, 0, 0, scale, size * 0.4, size * 0.6]));
+  return shield;
+}
+
+// A QR drawn off screen, a shield in its centre with no module within about
+// one module of it (level H corrects for the ones left out). `count`: its
+// modules a side, the quiet zone included.
+function drawQr(text, size) {
+  const canvas = document.createElement("canvas");
+  const shield = qrShield(size);
   const probe = document.createElement("canvas").getContext("2d");
-  const clear = (row, col, count) => {
-    const unit = size / count;
+  let count = 0;
+  const clear = (row, col, n) => {
+    count = n;
+    const unit = size / n;
     const [x, y] = [(col + 0.5) * unit, (row + 0.5) * unit];
     if (Math.abs(x - size / 2) > size * 0.15 || Math.abs(y - size / 2) > size * 0.15) return false;
     probe.lineWidth = 2.8 * unit;
     return probe.isPointInPath(shield, x, y) || probe.isPointInStroke(shield, x, y);
   };
-  globalThis.QrCode.render({ text, radius: 0.5, ecLevel: "H", fill: "#000", background: "#fff", quiet: 2, size, clear }, canvas);
+  globalThis.QrCode.render({ text, radius: 0.5, ecLevel: "H", fill: "#000", background: "#fff", quiet: QR_QUIET, size, clear }, canvas);
   const ctx = canvas.getContext("2d");
   ctx.fillStyle = "#000";
   ctx.fill(shield);
-  return canvas.toDataURL("image/png");
+  return { canvas, count };
 }
 
-// A QR-like pattern of 29 modules a side, finder squares in three corners:
-// what stands in, blurred, before any QR has been drawn. Cheap, no encoding.
-let patternQr = null;
-function qrPattern() {
-  if (patternQr) return patternQr;
-  const n = 29;
-  const canvas = document.createElement("canvas");
-  canvas.width = canvas.height = n;
-  const ctx = canvas.getContext("2d");
-  ctx.fillStyle = "#fff";
-  ctx.fillRect(0, 0, n, n);
-  ctx.fillStyle = "#000";
-  let seed = 7;
-  for (let y = 0; y < n; y++)
-    for (let x = 0; x < n; x++) {
-      seed = (seed * 1103515245 + 12345) % 2147483648;
-      if (seed % 7 < 3) ctx.fillRect(x, y, 1, 1);
-    }
-  for (const [x, y] of [[0, 0], [n - 7, 0], [0, n - 7]]) {
-    ctx.fillStyle = "#000"; ctx.fillRect(x, y, 7, 7);
-    ctx.fillStyle = "#fff"; ctx.fillRect(x + 1, y + 1, 5, 5);
-    ctx.fillStyle = "#000"; ctx.fillRect(x + 2, y + 2, 3, 3);
+const QR_QUIET = 2;
+const easeOut = (p) => 1 - (1 - Math.min(1, Math.max(0, p))) ** 3;
+
+// One frame of a QR being drawn, `t` ms in: the finder squares are traced
+// and every row is drawn left to right, top first, each stroke painting the
+// finished QR (a pattern) so the last frame is the QR itself. False once done.
+function traceQr(ctx, qr, pattern, t) {
+  const size = qr.canvas.width;
+  const n = qr.count;
+  const u = size / n;
+  const q = QR_QUIET;
+  const finders = [[q, q], [n - q - 7, q], [q, n - q - 7]];
+  ctx.strokeStyle = pattern;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  const square = (x, y, side, width, p) => {
+    if (p <= 0) return;
+    ctx.lineWidth = width;
+    ctx.setLineDash([p * 4 * side, 4 * side + 1]);
+    ctx.strokeRect(x, y, side, side);
+  };
+  for (const [x, y] of finders) {
+    square((x + 0.5) * u, (y + 0.5) * u, 6 * u, 1.6 * u, easeOut(t / 320));
+    square((x + 2.5) * u, (y + 2.5) * u, 2 * u, 2.2 * u, easeOut((t - 160) / 220));
   }
-  return (patternQr = canvas.toDataURL("image/png"));
+  ctx.setLineDash([]);
+  ctx.save();
+  const outside = new Path2D();
+  outside.rect(0, 0, size, size);
+  for (const [x, y] of finders) outside.rect(x * u, y * u, 7 * u, 7 * u);
+  ctx.clip(outside, "evenodd");
+  ctx.lineWidth = u + 1;
+  const rows = n - 2 * q;
+  for (let r = 0; r < rows; r++) {
+    const p = easeOut((t - 80 - (r * 300) / rows) / 240);
+    if (p <= 0) break;
+    const y = (q + r + 0.5) * u;
+    ctx.beginPath();
+    ctx.moveTo(q * u, y);
+    ctx.lineTo((q + p * (n - 2 * q)) * u, y);
+    ctx.stroke();
+  }
+  ctx.restore();
+  if (t < 640) return true;
+  ctx.drawImage(qr.canvas, 0, 0);
+  return false;
 }
 
-// The QRs drawn so far (a few), and the last one, which stands in blurred
-// while the next is drawn.
+// The QRs drawn so far (a few): one drawn before shows at once.
 const drawnQrs = new Map();
-let lastQr = null;
 let fittedQr = QR_SIZE;
 const QR_DRAW_DELAY = 340;
 
 // `size`: its side in CSS pixels. Drawing a QR takes a moment, so it is
 // drawn once the view that shows it has slid in, not in the same frame:
-// until then the last QR stands in, blurred, and the new one resolves into
-// it (interior's BlurUpImage). One drawn before shows at once.
+// until then the card is white with the shield, and the QR is then drawn
+// into it.
 function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
-  const key = `${side}:${text}`;
-  // read in render, so a new request never shows the previous one's QR sharp
-  const src = text ? drawnQrs.get(key) : undefined;
-  const [, setDrawn] = useState(0);
-  useEffect(() => {
-    if (!text || drawnQrs.has(key)) return;
+  const ref = useRef(null);
+  const reduced = useReducedMotion();
+  useLayoutEffect(() => {
+    const canvas = ref.current;
+    const size = side * Math.ceil(window.devicePixelRatio || 1);
+    canvas.width = canvas.height = size;
+    const ctx = canvas.getContext("2d");
+    const key = `${size}:${text}`;
+    if (text && drawnQrs.has(key)) return void ctx.drawImage(drawnQrs.get(key).canvas, 0, 0);
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, size, size);
+    ctx.fillStyle = "#000";
+    ctx.fill(qrShield(size));
+    if (!text) return;
+    let frame;
     const timer = setTimeout(() => {
-      const url = drawQr(text, side);
-      drawnQrs.set(key, url);
-      if (drawnQrs.size > 12) drawnQrs.delete(drawnQrs.keys().next().value);
-      lastQr = url;
-      setDrawn((n) => n + 1);
+      const qr = drawQr(text, size);
+      drawnQrs.set(key, qr);
+      if (drawnQrs.size > 4) drawnQrs.delete(drawnQrs.keys().next().value);
+      if (reduced) return void ctx.drawImage(qr.canvas, 0, 0);
+      const pattern = ctx.createPattern(qr.canvas, "no-repeat");
+      let start;
+      const step = (now) => {
+        start ??= now;
+        if (traceQr(ctx, qr, pattern, now - start)) frame = requestAnimationFrame(step);
+      };
+      frame = requestAnimationFrame(step);
     }, QR_DRAW_DELAY);
-    return () => clearTimeout(timer);
-  }, [key]);
+    return () => {
+      clearTimeout(timer);
+      cancelAnimationFrame(frame);
+    };
+  }, [text, side, reduced]);
   return (
     <PressDepth depth={3} tilt={4} onClick={onClick} aria-label={label} className="h-auto! bg-white! p-2! dark:border-white!">
-      <span className="block" style={{ width: side, height: side }}>
-        <BlurUpImage src={src} placeholder={lastQr ?? qrPattern()} alt="" width={side} height={side} radius={5} loading="eager" />
-      </span>
+      <canvas ref={ref} className="block rounded-[5px]" style={{ width: side, height: side }} />
     </PressDepth>
   );
 }
