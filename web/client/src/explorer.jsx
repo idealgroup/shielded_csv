@@ -303,7 +303,7 @@ function sigilParts(nullifier, bundle) {
       { key: "anchor", hex: group.anchor, title: "Anchor", meaning: "The ledger root your sigil was made against." },
       key,
       { key: "commitment", hex: sigil.commitment, yours: true, title: "Your state commitment", meaning: "Hides your account's new state." },
-      { key: "nonce", hex: sigil.signature.slice(0, 64), yours: true, title: "Signature nonce (R)", meaning: "The first half of the signature: the public point of its one-time nonce." },
+      { key: "nonce", hex: sigil.signature.slice(0, 64), yours: true, title: "Signature nonce (R)", meaning: "The first half of the signature: the x-coordinate of its one-time nonce's public point." },
       { key: "s", hex: sigil.signature.slice(64), yours: true, title: "Signature (s)", meaning: "The second half, which only the spent key could make for this nonce." },
     ];
   }
@@ -482,8 +482,13 @@ function Yours({ mine, blocks, pending, focus }) {
     if (!txid || txid in bundles) return;
     get(`/bundle/${txid}`).then((read) => setBundles((all) => ({ ...all, [txid]: read })), () => {});
   }, [txid]);
-  // Landed, it opens once its annex is read; on its way, at once with its key.
-  const ready = (n) => !where(n) || where(n).txid in bundles;
+  // Landed, it opens once its annex is read; on its way, at once with its
+  // key, and stays open as it lands, its parts filling in.
+  const shownBare = useRef(new Set());
+  const ready = (n) => {
+    if (!where(n)) shownBare.current.add(n);
+    return shownBare.current.has(n) || where(n).txid in bundles;
+  };
   return (
     <Frame>
       <ul className="relative">

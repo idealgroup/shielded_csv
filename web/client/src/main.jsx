@@ -25,7 +25,6 @@ import { Popover } from "./components/interior/popover";
 import { PressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { SlideToConfirm } from "./components/interior/slide-to-confirm";
-import { useSnapCarousel } from "./components/interior/snap-carousel";
 import { ValueFlash } from "./components/interior/value-flash";
 import { MnemonicInput } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
@@ -1222,17 +1221,19 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   const qrPage = useRef(null);
   const [qrSize, setQrSize] = useState(QR_SIZE);
   useLayoutEffect(() => {
-    const page = qrPage.current;
+    // Measured again whenever the QR page comes back.
+    const el = qrPage.current;
+    if (!el) return;
     const fit = () => {
-      const { width, height } = page.getBoundingClientRect();
+      const { width, height } = el.getBoundingClientRect();
       // In steps of 8: an animated resize redraws it a few times, not each frame.
       setQrSize(Math.max(QR_SIZE * 0.75, Math.floor(Math.min(width - 22, height - 66, 340) / 8) * 8));
     };
     fit();
     const observer = new ResizeObserver(fit);
-    observer.observe(page);
+    observer.observe(el);
     return () => observer.disconnect();
-  }, []);
+  }, [page]);
   // The pad comes in from the right and the QR back from the left; with
   // reduced motion they only fade.
   const turn = useReducedMotion() ? 0 : editing ? 1 : -1;
@@ -1307,7 +1308,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
         </>,
         foot,
       )}
-    <Pager page={page} onPage={setPage} locked={editing}>
+    <Pager page={page}>
       <div ref={qrPage} className="flex min-h-0 flex-1 flex-col">
       <AnimatePresence initial={false} mode="popLayout" custom={turn}>
         {editing ? (
@@ -1382,20 +1383,17 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   );
 }
 
-// Two pages side by side on interior's snap carousel: swiped between, or
-// turned by `page`; vertical scrolling inside a page still works. `locked`:
-// no swipe while the first page is busy.
-function Pager({ page, onPage, locked, children }) {
-  const car = useSnapCarousel({ count: 2, index: page, onIndexChange: onPage, gap: 16, disabled: locked });
+// Two pages, one on show: the second slides in from the right and the first
+// back from the left; with reduced motion they only fade.
+function Pager({ page, children }) {
+  const dir = useReducedMotion() ? 0 : page ? 1 : -1;
   return (
-    <div ref={car.viewportRef} {...car.viewportProps} aria-label="Request" className="relative flex min-h-0 flex-1 overflow-hidden outline-none">
-      <motion.div {...car.trackProps} className="flex min-h-0 w-full flex-1">
-        {children.map((child, i) => (
-          <div key={i} inert={i !== car.index} className="relative flex min-h-0 w-full shrink-0 flex-col">
-            {child}
-          </div>
-        ))}
-      </motion.div>
+    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+      <AnimatePresence initial={false} mode="popLayout" custom={dir}>
+        <Slide key={page} dir={dir} className="relative flex min-h-0 flex-1 flex-col">
+          {children[page]}
+        </Slide>
+      </AnimatePresence>
     </div>
   );
 }
