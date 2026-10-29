@@ -13,6 +13,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from "motion/react";
 import { CopyButton, useCopyToClipboard } from "./components/interior/copy-button";
+import { Popover } from "./components/interior/popover";
 import { PressDepth } from "./components/interior/press-depth";
 import { Tooltip, TooltipGroup } from "./components/interior/tooltip-group";
 import { SegmentedControl } from "./components/interior/segmented-control";
@@ -257,40 +258,41 @@ function Annex({ txid, mine, onSize }) {
   if (bundle === undefined) return <p className="text-[12px]">Reading the annex…</p>;
   if (bundle === null) return <p className="text-[12px]">Annex not held by this node</p>;
   const parts = annexParts(bundle, mine);
-  const detail = parts.find((p) => p.key === picked);
+  // A part's detail is the wallet's popover, anchored at it: it opens at
+  // once and moves nothing around it.
   return (
-    <div className="mt-1.5 flex flex-col gap-2">
-      <div className="flex flex-wrap gap-x-1 gap-y-1 font-mono text-[12px]">
-        {parts.map((part) => (
-          <PressDepth
-            key={part.key}
-            depth={0}
-            tilt={3}
-            onClick={() => setPicked(part.key === picked ? null : part.key)}
-            aria-label={part.title}
-            className={`${GHOST} select-text px-1! font-mono! text-[12px]! ${part.yours ? "bg-black! text-white! dark:bg-white! dark:text-black!" : ""} ${
-              part.key === picked ? "font-bold!" : "font-normal!"
-            }`}
-          >
-            {part.hex ? <Short hex={part.hex} head={part.head ?? 6} tail={part.tail ?? 4} inButton /> : part.text}
-          </PressDepth>
-        ))}
-      </div>
-      <AnimatePresence initial={false}>
-        {detail && (
-          <Collapse key="detail">
-            <div className="rounded-[9px] border border-black p-2.5 text-[12px] dark:border-white">
-              <div className="flex flex-col gap-1">
-                <div className="flex min-h-7 items-center justify-between gap-2">
-                  <span className="text-[13px] font-medium">{detail.title}</span>
-                  {detail.hex && <CopyButton key={detail.key} value={detail.hex} className="h-7! px-2! text-[12px]!" />}
-                </div>
-                <span>{detail.meaning}</span>
-              </div>
+    <div className="mt-1.5 flex flex-wrap gap-x-1 gap-y-1 font-mono text-[12px]">
+      {parts.map((part) => (
+        <Popover
+          key={part.key}
+          label={part.title}
+          open={picked === part.key}
+          onOpenChange={(next) => setPicked(next ? part.key : null)}
+          side="bottom"
+          align="center"
+          className="w-[250px] p-2.5! font-sans"
+          trigger={
+            <PressDepth
+              depth={0}
+              tilt={3}
+              aria-label={part.title}
+              className={`${GHOST} select-text px-1! font-mono! text-[12px]! ${part.yours ? "bg-black! text-white! dark:bg-white! dark:text-black!" : ""} ${
+                part.key === picked ? "font-bold!" : "font-normal!"
+              }`}
+            >
+              {part.hex ? <Short hex={part.hex} head={part.head ?? 6} tail={part.tail ?? 4} inButton /> : part.text}
+            </PressDepth>
+          }
+        >
+          <div className="flex flex-col gap-1 text-[12px]">
+            <div className="flex min-h-7 items-center justify-between gap-2">
+              <span className="text-[13px] font-medium">{part.title}</span>
+              {part.hex && <CopyButton value={part.hex} className="h-7! px-2! text-[12px]!" />}
             </div>
-          </Collapse>
-        )}
-      </AnimatePresence>
+            <span>{part.meaning}</span>
+          </div>
+        </Popover>
+      ))}
     </div>
   );
 }
@@ -496,14 +498,14 @@ function Explorer() {
               value={status?.shielded_blocks ?? 0}
               format={formatDigits}
               label="Shielded CSV blocks"
-              trailing={<span className="text-[15px] font-medium">Blocks</span>}
+              trailing={<span className="text-[15px] font-medium">{status?.shielded_blocks === 1 ? "Block" : "Blocks"}</span>}
               trailingClassName="self-end pb-[0.12em]"
               className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight"
             />
           </motion.div>
           <div className="h-5 text-[13px] tabular-nums">
             <Swap id={error || "ok"}>
-              {error || [status?.scanned_height != null && `${formatDigits(status.scanned_height + 1)} DA blocks`, waiting && `${waiting} pending`].filter(Boolean).join(" · ")}
+              {error || [status?.scanned_height != null && `${formatDigits(status.scanned_height + 1)} DA ${status.scanned_height === 0 ? "block" : "blocks"}`, waiting && `${waiting} pending`].filter(Boolean).join(" · ")}
             </Swap>
           </div>
         </section>
