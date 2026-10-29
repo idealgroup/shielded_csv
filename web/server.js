@@ -38,6 +38,7 @@ function serveStatic(req, res, filePath) {
     ".png": "image/png",
     ".ico": "image/x-icon",
     ".wasm": "application/wasm",
+    ".woff2": "font/woff2",
   };
   const stat = fs.statSync(filePath);
   const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;

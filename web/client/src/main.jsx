@@ -1216,7 +1216,8 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
     const page = qrPage.current;
     const fit = () => {
       const { width, height } = page.getBoundingClientRect();
-      setQrSize(Math.max(QR_SIZE * 0.75, Math.floor(Math.min(width - 22, height - 66, 340))));
+      // In steps of 8: an animated resize redraws it a few times, not each frame.
+      setQrSize(Math.max(QR_SIZE * 0.75, Math.floor(Math.min(width - 22, height - 66, 340) / 8) * 8));
     };
     fit();
     const observer = new ResizeObserver(fit);
@@ -1393,7 +1394,7 @@ function Pager({ page, onPage, locked, children }) {
 // An action as text with its icon.
 function TextAction({ icon, onClick, disabled, children, label }) {
   return (
-    <PressDepth depth={0} onClick={onClick} disabled={disabled} aria-label={label} className={TEXT_ACTION}>
+    <PressDepth depth={0} onClick={onClick} disabled={disabled} aria-label={label} wrapperClassName="shrink-0" className={TEXT_ACTION}>
       <Swap id={icon}>
         <Icon path={icon} className="size-[14px]" />
       </Swap>
@@ -1545,12 +1546,15 @@ function CourierMenu({ courier, label, onPick }) {
       }}
       side="bottom"
       align="center"
-      triggerClassName="shrink-0"
+      triggerClassName="min-w-0 max-w-[55%]"
       className="w-[270px] p-2!"
       trigger={
-        <PressDepth depth={2} aria-label={`Courier: ${label}`} className={`${PART} whitespace-nowrap`}>
-          <span className="flex items-center gap-1">
-            <Swap id={label}>{label}</Swap>
+        // A long host gives way too, after the message, so Copy stays in view.
+        <PressDepth depth={2} aria-label={`Courier: ${label}`} wrapperClassName="min-w-0 max-w-full" className={`${PART} whitespace-nowrap`}>
+          <span className="flex min-w-0 items-center gap-1">
+            <Swap id={label} className="min-w-0 max-w-full">
+              <span className="min-w-0 truncate">{label}</span>
+            </Swap>
             <Caret />
           </span>
         </PressDepth>

@@ -3,9 +3,37 @@
 @source "../index.html";
 @source "../explorer.html";
 
+/* Glass Sans: Quicksand (SIL OFL 1.1, client/fonts/OFL.txt) cut into the
+   weights the app uses, with a ₿ drawn from its own B; renamed, as the OFL
+   reserves the name Quicksand for unmodified copies. */
+@font-face {
+    font-family: "Glass Sans";
+    font-weight: 400;
+    font-display: swap;
+    src: url("/fonts/glass-sans-400.woff2") format("woff2");
+}
+@font-face {
+    font-family: "Glass Sans";
+    font-weight: 500;
+    font-display: swap;
+    src: url("/fonts/glass-sans-500.woff2") format("woff2");
+}
+@font-face {
+    font-family: "Glass Sans";
+    font-weight: 600;
+    font-display: swap;
+    src: url("/fonts/glass-sans-600.woff2") format("woff2");
+}
+@font-face {
+    font-family: "Glass Sans";
+    font-weight: 700;
+    font-display: swap;
+    src: url("/fonts/glass-sans-700.woff2") format("woff2");
+}
+
 html {
     color-scheme: light dark;
-    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    font-family: "Glass Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
     -webkit-tap-highlight-color: transparent;
     overscroll-behavior: none;
     /* Panes differ in height; a scrollbar coming and going would shift the column. */
