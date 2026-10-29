@@ -114,6 +114,7 @@ for (const file of ["manifest.json", "network.json"]) {
   fs.copyFileSync(path.join("client", file), path.join(DIST, file));
 }
 fs.cpSync("client/images", path.join(DIST, "images"), { recursive: true });
+fs.cpSync("client/fonts", path.join(DIST, "fonts"), { recursive: true });
 
 for (const file of fs.readdirSync(DIST, { recursive: true })) {
   const full = path.join(DIST, file);
