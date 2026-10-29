@@ -379,7 +379,8 @@ function PasteButton({ onPaste, compact }) {
   );
 }
 
-function QrCanvas({ text, onClick, label }) {
+// `size`: its side in CSS pixels.
+function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
   const ref = useRef(null);
   useLayoutEffect(() => {
     const canvas = ref.current;
@@ -387,7 +388,7 @@ function QrCanvas({ text, onClick, label }) {
       canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
       return;
     }
-    const size = QR_SIZE * Math.ceil(window.devicePixelRatio || 1);
+    const size = side * Math.ceil(window.devicePixelRatio || 1);
     // A shield in the centre, with no module within about one module of it
     // (level H corrects for the ones left out).
     const scale = (size * 0.2) / 960;
@@ -405,7 +406,7 @@ function QrCanvas({ text, onClick, label }) {
     const ctx = canvas.getContext("2d");
     ctx.fillStyle = "#000";
     ctx.fill(shield);
-  }, [text]);
+  }, [text, side]);
   return (
     <PressDepth depth={3} tilt={4} onClick={onClick} aria-label={label} className="h-auto! bg-white! p-2! dark:border-white!">
       <motion.canvas
@@ -413,7 +414,7 @@ function QrCanvas({ text, onClick, label }) {
         initial={false}
         animate={{ opacity: text ? 1 : 0 }}
         transition={IN}
-        style={{ width: QR_SIZE, height: QR_SIZE }}
+        style={{ width: side, height: side }}
         className="block"
       />
     </PressDepth>
@@ -1207,6 +1208,21 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   // the wallet's queue behind the background cycle, seconds on a phone.
   const [saying, setSaying] = useState(null);
   const asked = editing ? amount.sats : (taking ?? shown?.amount ?? 0);
+  // The QR as large as the page leaves room for: its width, less the card's
+  // frame, and its height, less the line under it.
+  const qrPage = useRef(null);
+  const [qrSize, setQrSize] = useState(QR_SIZE);
+  useLayoutEffect(() => {
+    const page = qrPage.current;
+    const fit = () => {
+      const { width, height } = page.getBoundingClientRect();
+      setQrSize(Math.max(QR_SIZE * 0.75, Math.floor(Math.min(width - 22, height - 66, 340))));
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(page);
+    return () => observer.disconnect();
+  }, []);
   // The pad comes in from the right and the QR back from the left; with
   // reduced motion they only fade.
   const turn = useReducedMotion() ? 0 : editing ? 1 : -1;
@@ -1282,6 +1298,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
         foot,
       )}
     <Pager page={page} onPage={setPage} locked={editing}>
+      <div ref={qrPage} className="flex min-h-0 flex-1 flex-col">
       <AnimatePresence initial={false} mode="popLayout" custom={turn}>
         {editing ? (
           <Slide key="pad" dir={turn} className="mt-auto flex flex-col gap-2">
@@ -1304,8 +1321,9 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
         ) : (
         <Slide key="qr" dir={turn} className="flex flex-col items-center gap-2.5">
           {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
-          <QrCanvas text={current ? `scsv:${current}`.toUpperCase() : link} onClick={() => copy(uri)} label="Copy payment request" />
-          {/* One line: the courier never wraps, and the message gives way first. */}
+          <QrCanvas text={current ? `scsv:${current}`.toUpperCase() : link} onClick={() => copy(uri)} label="Copy payment request" size={qrSize} />
+          {/* One line, with Copy or Share at its end: the courier never wraps,
+              and the message gives way first. */}
           <div className="flex max-w-full items-center gap-1.5 whitespace-nowrap text-[12.5px]">
             <MessagePart
               value={saying ?? shown?.memo ?? ""}
@@ -1325,8 +1343,6 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
                 onCourier();
               }}
             />
-          </div>
-          <div className="flex items-center gap-5 text-[13px]">
             {canShare && uri ? (
               <TextAction icon={status === "copied" ? CHECK_ICON : SHARE_ICON} onClick={share}>
                 {status === "copied" ? "Copied" : "Share"}
@@ -1340,6 +1356,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
         </Slide>
         )}
       </AnimatePresence>
+      </div>
         <div className="flex min-h-0 flex-1 flex-col gap-3">
           <RequestList
             requests={requests}
