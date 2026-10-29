@@ -135,7 +135,18 @@ function useContacts() {
       }),
     [],
   );
+  useStoredBy(CONTACTS_KEY, setContacts, {});
   return [contacts, update];
+}
+
+// Keep state kept in `localStorage` under `key` up to date with what the
+// wallet's other tabs write there.
+function useStoredBy(key, set, fallback) {
+  useEffect(() => {
+    const sync = (event) => event.key === key && set(readJson(key, fallback));
+    addEventListener("storage", sync);
+    return () => removeEventListener("storage", sync);
+  }, []);
 }
 
 // Payment links
@@ -581,7 +592,7 @@ function ProofNotReady() {
           </span>
         }
       >
-        Proof will be available once the sigil is on-chain.
+        Proof comes once the sigil is on-chain.
       </Popover>
     </span>
   );
@@ -1866,7 +1877,7 @@ function BackupWords() {
         open={open}
         onClose={() => setOpen(false)}
         title="Your 12 backup words"
-        description="Keep them offline, and save the wallet file too: the words alone do not restore the balance. Anyone with either can spend this wallet."
+        description="Save the wallet file too: the words alone don't restore the balance. Anyone with either can spend it."
         footer={
           <>
             <PressDepth onClick={() => wallet.saveKeyfile().catch(() => {})}>Save wallet file</PressDepth>
@@ -2078,6 +2089,8 @@ function App() {
   const [inviteNotice, setInviteNotice] = useInvite();
   const [contacts, updateContact] = useContacts();
   const [requests, setRequests] = useState(() => readJson(REQUESTS_KEY, []));
+  useStoredBy(REQUESTS_KEY, setRequests, []);
+  useStoredBy(QUEUED_KEY, setQueued, []);
   const updateRequests = (change) =>
     setRequests((list) => {
       const next = change(list);

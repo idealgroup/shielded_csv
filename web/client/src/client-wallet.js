@@ -15,7 +15,9 @@
 //   wallet itself, in localStorage.
 //
 // Calls into the wasm wallet are serialised: it is single-threaded and a
-// second call while one is in flight would fail.
+// second call while one is in flight would fail. Across tabs, each call
+// holds a Web Lock and starts from the keyfile the last call in any tab
+// saved, so tabs share one wallet and none saves over another's payment.
 //
 // Importing this module starts loading the wasm, so it compiles while the
 // page renders.
@@ -73,27 +75,86 @@ function emitWalletEvent(event) {
   }
 }
 
-// One tab at a time: two tabs on one keyfile could each sign a sigil with the
-// same key. The lock is held while the page is open; one held by a page that
-// is just closing (a reload) gets a moment to go.
-const oneTab = new Promise((resolve, reject) => {
-  if (!navigator.locks) return resolve();
-  // Given up after the moment, the request is withdrawn too: left queued, this
-  // tab would take the lock unseen once the other closes.
-  const abort = new AbortController();
-  const timer = setTimeout(() => {
-    abort.abort();
-    reject(new Error("This wallet is open in another tab"));
-  }, 1500);
-  navigator.locks
-    .request("glass-wallet", { signal: abort.signal }, () => {
-      clearTimeout(timer);
-      resolve();
-      return new Promise(() => {});
-    })
-    .catch(() => {});
+// The keyfile the last wallet call in any tab saved, kept in IndexedDB
+// with a count of saves (`seq`): a tab can read another's localStorage
+// write late, but an IndexedDB read sees every transaction committed
+// before it. The count is in localStorage too (`SEQ_KEY`), so a keyfile the
+// wasm saved there in a call that never finished (its tab closed) is told
+// from one another tab has moved on from.
+const SEQ_KEY = "glass_keyfile_seq";
+const shared = new Promise((resolve, reject) => {
+  const open = indexedDB.open("glass-wallet", 1);
+  open.onupgradeneeded = () => open.result.createObjectStore("keyfile");
+  open.onsuccess = () => resolve(open.result);
+  open.onerror = () => reject(open.error);
 });
-oneTab.catch(() => {});
+shared.catch(() => {});
+
+function sharedKeyfile(write) {
+  return shared.then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        const tx = db.transaction("keyfile", write ? "readwrite" : "readonly");
+        const store = tx.objectStore("keyfile");
+        const req = write ? store.put(write, "latest") : store.get("latest");
+        tx.oncomplete = () => resolve(req.result);
+        tx.onerror = () => reject(tx.error);
+      }),
+  );
+}
+
+// The keyfile this tab's wallet was opened from or last saved.
+let loaded = null;
+
+// Run `fn` holding the wallet's lock, on the latest keyfile: when another
+// tab has saved since, the wallet is opened again from what it saved first.
+function locked(fn) {
+  const body = async () => {
+    const latest = await sharedKeyfile().catch(() => undefined);
+    let seq = Number(localStorage.getItem(SEQ_KEY)) || 0;
+    if (latest && latest.hex !== localStorage.getItem(KEYFILE_KEY)) {
+      if (latest.seq > seq) {
+        // Another tab saved since this one's localStorage last heard.
+        localStorage.setItem(KEYFILE_KEY, latest.hex);
+        localStorage.setItem(SEQ_KEY, String((seq = latest.seq)));
+      } else {
+        // Saved here by a call that did not get to share it: still the newest.
+        seq = Math.max(seq, latest.seq) + 1;
+        localStorage.setItem(SEQ_KEY, String(seq));
+        const hex = localStorage.getItem(KEYFILE_KEY);
+        if (hex !== null) await sharedKeyfile({ hex, seq }).catch(() => {});
+      }
+    }
+    const before = localStorage.getItem(KEYFILE_KEY);
+    if (wallet && before !== loaded) {
+      const previous = wallet;
+      load(await GlassWallet.open(network));
+      previous.free();
+      emitWalletEvent({ type: "wallet_reloaded" });
+    }
+    loaded = before;
+    try {
+      return await fn();
+    } finally {
+      const now = localStorage.getItem(KEYFILE_KEY);
+      loaded = now;
+      // A wallet cleared and not made again is not shared: it would leave
+      // the other tabs nothing to open.
+      if (now !== null && (now !== before || !latest)) {
+        // Counted in localStorage first: should the share fail, the next
+        // call finds this keyfile the newer one and shares it then.
+        if (now !== before) localStorage.setItem(SEQ_KEY, String((seq += 1)));
+        await sharedKeyfile({ hex: now, seq }).catch(() => {});
+      }
+    }
+  };
+  return navigator.locks ? navigator.locks.request("glass-wallet", body) : body();
+}
+
+// Another tab saved the wallet: show what it did.
+addEventListener("storage", (event) => {
+  if (event.key === KEYFILE_KEY && wallet) emitWalletEvent({ type: "wallet_changed" });
+});
 
 async function ensureReady() {
   if (!ready) {
@@ -105,9 +166,10 @@ async function ensureReady() {
   await ready;
 }
 
-// Run `fn` after every earlier wallet call has finished.
+// Run `fn` after every earlier wallet call has finished, holding the lock.
 function serialized(fn) {
-  const run = queue.then(fn, fn);
+  const call = () => locked(fn);
+  const run = queue.then(call, call);
   queue = run.catch(() => {});
   return run;
 }
@@ -134,12 +196,16 @@ async function storedMnemonic() {
   return GlassWallet.stored_mnemonic() || "";
 }
 
-function attach(instance) {
+function load(instance) {
   wallet = instance;
   wallet.set_clock(() => Math.floor(Date.now() / 1000));
   // Listeners fire inside a wallet call; defer so subscribers can call back
   // into the wallet.
   wallet.subscribe((event) => setTimeout(() => forwardEvent(event), 0));
+}
+
+function attach(instance) {
+  load(instance);
   startBackground();
 }
 
@@ -164,6 +230,14 @@ function forwardEvent(event) {
   }
 }
 
+// One tab cycles: the one holding the "glass-wallet-cycle" lock, which a
+// tab takes over when it is shown, and waits for otherwise, so a hidden
+// tab's slowed timers do not hold the shown one's payments up. The others
+// follow its saves through the keyfile.
+let cycling = false;
+let releaseCycle = null;
+let takeCycle = null;
+
 function startBackground() {
   stopBackground();
   const run = backgroundRun;
@@ -172,14 +246,48 @@ function startBackground() {
   // queue ahead of the user's own.
   const tick = async () => {
     await cycle().catch(() => {});
-    if (run === backgroundRun) backgroundTimer = setTimeout(tick, BACKGROUND_MS);
+    if (run === backgroundRun && cycling) backgroundTimer = setTimeout(tick, BACKGROUND_MS);
   };
-  tick();
+  if (!navigator.locks) {
+    cycling = true;
+    tick();
+  } else {
+    // This tab's one request for the lock while it waits for it.
+    let waiting = null;
+    const hold = (steal) => {
+      const abort = (waiting = new AbortController());
+      navigator.locks
+        .request("glass-wallet-cycle", steal ? { steal } : { signal: abort.signal }, () => {
+          if (run !== backgroundRun) return;
+          cycling = true;
+          tick();
+          return new Promise((release) => (releaseCycle = release));
+        })
+        // Taken over by a tab just shown: wait for it again.
+        .catch(() => {
+          if (run !== backgroundRun || abort.signal.aborted) return;
+          cycling = false;
+          clearTimeout(backgroundTimer);
+          hold(false);
+        });
+    };
+    takeCycle = () => {
+      if (cycling) return;
+      waiting?.abort();
+      hold(true);
+    };
+    hold(document.visibilityState === "visible");
+  }
   emitWalletEvent({ type: "stream_connected" });
 }
 
+document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && takeCycle?.());
+
 function stopBackground() {
   backgroundRun += 1;
+  cycling = false;
+  releaseCycle?.();
+  releaseCycle = takeCycle = null;
   if (backgroundTimer) clearTimeout(backgroundTimer);
   backgroundTimer = null;
 }
@@ -289,7 +397,6 @@ async function shareProof(id, proof = null) {
 
 async function openStored() {
   await ensureReady();
-  await oneTab;
   return serialized(async () => {
     attach(await GlassWallet.open(network));
     if (!issuedRequest()) await issueRequest(wallet);
@@ -302,8 +409,9 @@ async function createFresh() {
   // cannot read it.
   if (hasStoredWallet() && !storedUnreadable) throw new Error("This browser holds a wallet already");
   await ensureReady();
-  await oneTab;
   return serialized(async () => {
+    // Again under the lock, which may have brought another tab's wallet in.
+    if (hasStoredWallet() && !storedUnreadable) throw new Error("This browser holds a wallet already");
     // Cleared inside the queue: an old wallet's step still in flight cannot
     // save its keyfile back after the clear.
     GlassWallet.clear_keyfile();
@@ -339,7 +447,6 @@ async function initialize(mnemonic) {
 async function restoreKeyfile(file) {
   const bytes = new Uint8Array(await file.arrayBuffer());
   await ensureReady();
-  await oneTab;
   return serialized(async () => {
     GlassWallet.import_keyfile(bytes);
     localStorage.removeItem(NEXT_REQUEST_KEY);
@@ -419,7 +526,7 @@ async function getHistory(limit = 20) {
     status: "PRECONFIRMED",
     type: "TRANSFER",
     created: new Date(Number(i.timestamp) * 1000).toISOString(),
-    memo: "Preconfirmed, not yet in balance",
+    memo: "Preconfirmed",
     recipient: null,
   }));
   const transfers = history.map((t) => {

@@ -194,8 +194,11 @@ browser it is hex in the page's `localStorage`, readable by any script running
 on the app's origin, so one cross-site scripting flaw there would expose the
 seed, and `GlassWallet.stored_mnemonic` reads the words without opening the
 wallet. There is no passphrase encryption yet, which is one reason the wallet
-is for test funds only. A browser wallet holds a Web Lock while its page is
-open, so a second tab refuses to open it, as the lock file does for processes. A mnemonic
+is for test funds only. A browser wallet holds a Web Lock for each call into it,
+and a tab first opens the wallet again from a keyfile another tab saved since
+(kept in IndexedDB as well, which every tab reads alike), so tabs share one
+wallet and none saves over another's state, as the lock file ensures for
+processes. A mnemonic
 alone is not full wallet recovery. `Wallet::build` reconstructs identity and
 keys, checks coin roots and the finalised watermark, and refuses a pending sigil
 whose pubkey, commitment, or anchor differs from the stored state. This field

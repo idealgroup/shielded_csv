@@ -2,7 +2,8 @@
 // a paste anywhere fills the cells from there, space or Enter moves on (taking
 // the completion when the letters typed name one word), Backspace in an empty
 // cell steps back, and a cell left with a word outside the BIP39 list is
-// marked. Each cell is interior's FloatingLabelInput; `readOnly` shows the words.
+// marked. Each cell is interior's FloatingLabelInput; `readOnly` shows the
+// words as a numbered list instead.
 
 import { useRef, useState } from "react";
 import { FloatingLabelInput } from "./components/interior/floating-label";
@@ -61,18 +62,30 @@ export function MnemonicInput({ words, onChange, readOnly = false }) {
     focusAt(index + 1);
   };
 
+  // Shown, not entered: numbered words, compact enough for a small phone.
+  if (readOnly)
+    return (
+      <ol className="grid grid-cols-3 gap-x-3 gap-y-2.5 py-1">
+        {words.map((word, i) => (
+          <li key={i} className="flex items-baseline gap-1.5 text-[15px]">
+            <span className="w-5 shrink-0 text-right text-[12px] tabular-nums">{i + 1}</span>
+            <span className="font-medium">{word}</span>
+          </li>
+        ))}
+      </ol>
+    );
+
   return (
     <div className="flex flex-col gap-2">
       <div className="grid grid-cols-3 gap-x-1.5 gap-y-1">
         {words.map((word, i) => {
-          const invalid = !readOnly && word !== "" && focused !== i && !WORDS.has(word);
+          const invalid = word !== "" && focused !== i && !WORDS.has(word);
           return (
             <FloatingLabelInput
               key={i}
               label={`Word ${i + 1}`}
               hintRow={false}
               value={word}
-              readOnly={readOnly}
               invalid={invalid}
               inputRef={(el) => (cells.current[i] = el)}
               inputMode="text"
@@ -117,24 +130,22 @@ export function MnemonicInput({ words, onChange, readOnly = false }) {
           );
         })}
       </div>
-      {!readOnly && (
-        <div className="flex h-8 gap-1.5" aria-live="polite">
-          {options.map((option) => (
-            <PressDepth
-              key={option}
-              onClick={() => {
-                const next = [...words];
-                next[active] = option;
-                onChange(next);
-                focusAt(active + 1);
-              }}
-              className="h-8!"
-            >
-              {option}
-            </PressDepth>
-          ))}
-        </div>
-      )}
+      <div className="flex h-8 gap-1.5" aria-live="polite">
+        {options.map((option) => (
+          <PressDepth
+            key={option}
+            onClick={() => {
+              const next = [...words];
+              next[active] = option;
+              onChange(next);
+              focusAt(active + 1);
+            }}
+            className="h-8!"
+          >
+            {option}
+          </PressDepth>
+        ))}
+      </div>
     </div>
   );
 }
