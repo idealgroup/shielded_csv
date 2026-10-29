@@ -1441,14 +1441,15 @@ function MessagePart({ value, onDone }) {
       }}
       onClose={close}
     >
-      {/* The keyboard's Done (iOS's check) takes the focus away to nothing: that closes it too. */}
+      {/* The keyboard's Done (iOS's check) takes the focus away to nothing: that closes it too,
+          unlike leaving the page (another app, a call), which takes the page's focus with it. */}
       <form
         onSubmit={(event) => {
           event.preventDefault();
           close();
         }}
         onBlur={(event) => {
-          if (!event.relatedTarget) close();
+          if (!event.relatedTarget && document.hasFocus()) close();
         }}
         className="flex flex-col gap-1.5"
       >
