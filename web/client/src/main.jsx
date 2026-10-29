@@ -388,10 +388,9 @@ function qrShield(size) {
 // A QR drawn off screen, a shield in its centre with no module within about
 // one module of it (level H corrects for the ones left out). `count`: its
 // modules a side, the quiet zone included.
-function drawQr(text, size) {
-  const canvas = document.createElement("canvas");
+const probe = document.createElement("canvas").getContext("2d");
+function drawQr(text, size, canvas = document.createElement("canvas")) {
   const shield = qrShield(size);
-  const probe = document.createElement("canvas").getContext("2d");
   let count = 0;
   const clear = (row, col, n) => {
     count = n;
@@ -409,49 +408,42 @@ function drawQr(text, size) {
 }
 
 const QR_QUIET = 2;
+const QR_WAVE = 520;
+const QR_POP = 160;
 const easeOut = (p) => 1 - (1 - Math.min(1, Math.max(0, p))) ** 3;
 
-// One frame of a QR being drawn, `t` ms in: the finder squares are traced
-// and every row is drawn left to right, top first, each stroke painting the
-// finished QR (a pattern) so the last frame is the QR itself. False once done.
-function traceQr(ctx, qr, pattern, t) {
-  const size = qr.canvas.width;
-  const n = qr.count;
-  const u = size / n;
+// The QR's modules in the order they appear: from each corner towards the
+// middle, a module's time growing with its distance to the nearest corner
+// (eased, so the wave slows as it closes in).
+function qrCells(n) {
   const q = QR_QUIET;
-  const finders = [[q, q], [n - q - 7, q], [q, n - q - 7]];
-  ctx.strokeStyle = pattern;
-  ctx.lineCap = "round";
-  ctx.lineJoin = "round";
-  const square = (x, y, side, width, p) => {
-    if (p <= 0) return;
-    ctx.lineWidth = width;
-    ctx.setLineDash([p * 4 * side, 4 * side + 1]);
-    ctx.strokeRect(x, y, side, side);
-  };
-  for (const [x, y] of finders) {
-    square((x + 0.5) * u, (y + 0.5) * u, 6 * u, 1.6 * u, easeOut(t / 320));
-    square((x + 2.5) * u, (y + 2.5) * u, 2 * u, 2.2 * u, easeOut((t - 160) / 220));
+  const corners = [[q, q], [n - q, q], [q, n - q], [n - q, n - q]];
+  const far = Math.hypot(n / 2 - q, n / 2 - q);
+  const cells = [];
+  for (let r = q; r < n - q; r++)
+    for (let c = q; c < n - q; c++) {
+      const d = Math.min(...corners.map(([x, y]) => Math.hypot(c + 0.5 - x, r + 0.5 - y)));
+      cells.push([c, r, QR_WAVE * (1 - Math.sqrt(1 - Math.min(1, d / far)))]);
+    }
+  return cells.sort((a, b) => a[2] - b[2]);
+}
+
+// One frame of a QR being drawn in, `t` ms in: each module whose time has
+// come grows from its centre, showing the finished QR through it, so the
+// last frame is the QR itself. False once done.
+function revealQr(ctx, qr, cells, t) {
+  const u = qr.canvas.width / qr.count;
+  const shown = new Path2D();
+  for (const [c, r, at] of cells) {
+    if (at > t) break;
+    const side = (u + 1) * easeOut((t - at) / QR_POP);
+    shown.rect((c + 0.5) * u - side / 2, (r + 0.5) * u - side / 2, side, side);
   }
-  ctx.setLineDash([]);
   ctx.save();
-  const outside = new Path2D();
-  outside.rect(0, 0, size, size);
-  for (const [x, y] of finders) outside.rect(x * u, y * u, 7 * u, 7 * u);
-  ctx.clip(outside, "evenodd");
-  ctx.lineWidth = u + 1;
-  const rows = n - 2 * q;
-  for (let r = 0; r < rows; r++) {
-    const p = easeOut((t - 80 - (r * 300) / rows) / 240);
-    if (p <= 0) break;
-    const y = (q + r + 0.5) * u;
-    ctx.beginPath();
-    ctx.moveTo(q * u, y);
-    ctx.lineTo((q + p * (n - 2 * q)) * u, y);
-    ctx.stroke();
-  }
+  ctx.clip(shown);
+  ctx.drawImage(qr.canvas, 0, 0);
   ctx.restore();
-  if (t < 640) return true;
+  if (t < QR_WAVE + QR_POP) return true;
   ctx.drawImage(qr.canvas, 0, 0);
   return false;
 }
@@ -464,10 +456,16 @@ const QR_DRAW_DELAY = 340;
 // `size`: its side in CSS pixels. Drawing a QR takes a moment, so it is
 // drawn once the view that shows it has slid in, not in the same frame:
 // until then the card is white with the shield, and the QR is then drawn
-// into it.
+// into it. Safari caps the memory all canvases take and frees one late, so
+// a canvas let go of is emptied at once; where the cap leaves an off-screen
+// QR blank, it is drawn straight into the card.
 function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
   const ref = useRef(null);
   const reduced = useReducedMotion();
+  useEffect(() => {
+    const canvas = ref.current;
+    return () => void (canvas.width = canvas.height = 0);
+  }, []);
   useLayoutEffect(() => {
     const canvas = ref.current;
     const size = side * Math.ceil(window.devicePixelRatio || 1);
@@ -483,14 +481,22 @@ function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
     let frame;
     const timer = setTimeout(() => {
       const qr = drawQr(text, size);
+      if (!qr.canvas.getContext("2d").getImageData(0, 0, 1, 1).data[3]) {
+        qr.canvas.width = qr.canvas.height = 0;
+        return void drawQr(text, size, canvas);
+      }
       drawnQrs.set(key, qr);
-      if (drawnQrs.size > 4) drawnQrs.delete(drawnQrs.keys().next().value);
+      if (drawnQrs.size > 3) {
+        const [oldest, { canvas: old }] = drawnQrs.entries().next().value;
+        drawnQrs.delete(oldest);
+        old.width = old.height = 0;
+      }
       if (reduced) return void ctx.drawImage(qr.canvas, 0, 0);
-      const pattern = ctx.createPattern(qr.canvas, "no-repeat");
+      const cells = qrCells(qr.count);
       let start;
       const step = (now) => {
         start ??= now;
-        if (traceQr(ctx, qr, pattern, now - start)) frame = requestAnimationFrame(step);
+        if (revealQr(ctx, qr, cells, now - start)) frame = requestAnimationFrame(step);
       };
       frame = requestAnimationFrame(step);
     }, QR_DRAW_DELAY);
