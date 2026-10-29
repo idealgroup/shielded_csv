@@ -241,22 +241,11 @@ function annexParts(bundle, mine) {
   return parts;
 }
 
-// A transaction's Taproot annex, read from the node that published it.
-// `onSize`: told the annex's length once it is read.
-function Annex({ txid, mine, onSize }) {
-  const [bundle, setBundle] = useState(undefined);
+// A transaction's Taproot annex as the node that published it holds it,
+// or null when it does not.
+function Annex({ bundle, mine }) {
   const [picked, setPicked] = useState(null);
-  useEffect(() => {
-    get(`/bundle/${txid}`).then(
-      (read) => {
-        setBundle(read);
-        if (read) onSize(read.bytes);
-      },
-      () => setBundle(null),
-    );
-  }, [txid]);
-  if (bundle === undefined) return <p className="text-[12px]">Reading the annex…</p>;
-  if (bundle === null) return <p className="text-[12px]">Annex not held by this node</p>;
+  if (bundle === null) return <p className="mt-1.5 text-[12px]">Annex not held by this node</p>;
   const parts = annexParts(bundle, mine);
   // A part's detail is the wallet's popover, anchored at it: it opens at
   // once and moves nothing around it.
@@ -297,34 +286,34 @@ function Annex({ txid, mine, onSize }) {
   );
 }
 
-// One transaction: its id, its sigils, and its annex on demand.
-function Tx({ txid, nullifiers, mine }) {
-  const [open, setOpen] = useState(false);
-  const [size, setSize] = useState(null);
+// One transaction: its id, whether it carries one of this wallet's sigils,
+// and, while `open`, its annex, read when first opened so it opens once,
+// whole.
+function Tx({ txid, nullifiers, mine, open }) {
+  const [bundle, setBundle] = useState(undefined);
+  useEffect(() => {
+    if (!open || bundle !== undefined) return;
+    get(`/bundle/${txid}`).then(setBundle, () => setBundle(null));
+  }, [open]);
   return (
     <div className="mt-1.5 flex flex-col gap-1">
-      <div className="text-[12px]">
+      <div className="flex items-start justify-between gap-3 text-[12px]">
         <TxLink txid={txid} />
-      </div>
-      <div className="flex items-center justify-between">
-        <span className="flex items-center gap-2">
-          <PressDepth onClick={() => setOpen(!open)} depth={2} className="h-7! px-2.5! text-[12px]!">
-            <Swap id={open ? "hide" : "show"}>{open ? "Hide annex" : "Show annex"}</Swap>
-          </PressDepth>
+        <span className="flex shrink-0 flex-col items-end">
+          <YoursMark nullifiers={nullifiers} mine={mine} />
           <AnimatePresence initial={false}>
-            {open && size && (
-              <motion.span key="size" {...FADE} className="text-[12px] tabular-nums">
-                {size} bytes
+            {open && bundle && (
+              <motion.span key="size" {...FADE} className="tabular-nums">
+                {bundle.bytes} bytes
               </motion.span>
             )}
           </AnimatePresence>
         </span>
-        <YoursMark nullifiers={nullifiers} mine={mine} />
       </div>
       <AnimatePresence initial={false}>
-        {open && (
+        {open && bundle !== undefined && (
           <Collapse key="annex">
-            <Annex txid={txid} mine={mine} onSize={setSize} />
+            <Annex bundle={bundle} mine={mine} />
           </Collapse>
         )}
       </AnimatePresence>
@@ -332,9 +321,24 @@ function Tx({ txid, nullifiers, mine }) {
   );
 }
 
+// A row's head that opens its transactions' annexes, with interior's
+// accordion chevron turning to say so.
+function Opener({ open, onToggle, label, children }) {
+  return (
+    <PressDepth depth={0} tilt={2} onClick={onToggle} aria-expanded={open} aria-label={label} wrapperClassName="w-full" className={`${GHOST} w-full items-start! justify-between! gap-3! text-left font-normal!`}>
+      <span className="min-w-0 flex-1">{children}</span>
+      <motion.svg width="13" height="13" viewBox="0 0 256 256" fill="none" aria-hidden="true" className="mt-1 shrink-0" initial={false} animate={{ rotate: open ? 180 : 0 }} transition={SPRING}>
+        <path d="M208 96l-80 80-80-80" stroke="currentColor" strokeWidth="16" strokeLinecap="round" strokeLinejoin="round" />
+      </motion.svg>
+    </PressDepth>
+  );
+}
+
 // The Shielded CSV blocks (those whose transactions carried sigils), newest
 // first, numbered among themselves, each with its DA height beside it.
+// Tapping a block opens its annex and closes the one open before.
 function Landed({ blocks, mine, more, onMore }) {
+  const [open, setOpen] = useState(null);
   if (!blocks.length) return <Frame><Empty>No sigils have landed yet</Empty></Frame>;
   return (
     <Frame>
@@ -342,13 +346,15 @@ function Landed({ blocks, mine, more, onMore }) {
         <AnimatePresence initial={false} mode="popLayout">
           {blocks.map((block) => (
             <Row key={block.height}>
-              <div className="flex items-baseline justify-between">
-                <span className="text-[15px] font-semibold tabular-nums">Block {formatDigits(block.number)}</span>
-                <span className="text-[12px] font-medium">{sigils(block.txs.reduce((n, tx) => n + tx.nullifiers.length, 0))}</span>
-              </div>
-              <div className="text-[11.5px] tabular-nums">DA block {formatDigits(block.height)}</div>
+              <Opener open={open === block.height} onToggle={() => setOpen(open === block.height ? null : block.height)} label={`Block ${block.number}`}>
+                <span className="flex items-baseline justify-between gap-2">
+                  <span className="text-[15px] font-semibold tabular-nums">Block {formatDigits(block.number)}</span>
+                  <span className="text-[12px] font-medium">{sigils(block.txs.reduce((n, tx) => n + tx.nullifiers.length, 0))}</span>
+                </span>
+                <span className="block text-[11.5px] tabular-nums">DA block {formatDigits(block.height)}</span>
+              </Opener>
               {block.txs.map((tx) => (
-                <Tx key={tx.txid} txid={tx.txid} nullifiers={tx.nullifiers} mine={mine} />
+                <Tx key={tx.txid} txid={tx.txid} nullifiers={tx.nullifiers} mine={mine} open={open === block.height} />
               ))}
             </Row>
           ))}
@@ -365,6 +371,7 @@ function Landed({ blocks, mine, more, onMore }) {
 
 function Pending({ pending, mine }) {
   const { queued, in_flight } = pending;
+  const [open, setOpen] = useState(false);
   if (!queued.length && !in_flight) {
     return <Frame><Empty>Nothing pending</Empty></Frame>;
   }
@@ -374,14 +381,23 @@ function Pending({ pending, mine }) {
         <AnimatePresence initial={false} mode="popLayout">
           {in_flight && (
             <Row key={`mempool-${in_flight.nullifiers.join()}`}>
-              <div className="flex items-baseline justify-between">
-                <span className="text-[14px] font-medium">{in_flight.txids.length ? "In the mempool" : "Being sent"}</span>
-                <span className="text-[12px]">{sigils(in_flight.nullifiers.length)}</span>
-              </div>
+              {in_flight.txids.length ? (
+                <Opener open={open} onToggle={() => setOpen(!open)} label="In the mempool">
+                  <span className="flex items-baseline justify-between gap-2">
+                    <span className="text-[14px] font-medium">In the mempool</span>
+                    <span className="text-[12px]">{sigils(in_flight.nullifiers.length)}</span>
+                  </span>
+                </Opener>
+              ) : (
+                <div className="flex items-baseline justify-between">
+                  <span className="text-[14px] font-medium">Being sent</span>
+                  <span className="text-[12px]">{sigils(in_flight.nullifiers.length)}</span>
+                </div>
+              )}
               <div className="mt-1.5 flex flex-col gap-0.5">
                 {in_flight.txids.length ? (
                   in_flight.txids.map((txid, i) => (
-                    <Tx key={txid} txid={txid} nullifiers={i === 0 ? in_flight.nullifiers : []} mine={mine} />
+                    <Tx key={txid} txid={txid} nullifiers={i === 0 ? in_flight.nullifiers : []} mine={mine} open={open} />
                   ))
                 ) : (
                   <YoursMark nullifiers={in_flight.nullifiers} mine={mine} />

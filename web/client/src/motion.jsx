@@ -5,7 +5,6 @@
 // turns the movement off for reduced motion, leaving the fades.
 
 import { AnimatePresence, motion, useIsPresent } from "motion/react";
-import { useAutoHeight } from "./components/interior/accordion";
 
 export const SPRING = { type: "spring", stiffness: 520, damping: 34, mass: 0.45 };
 export const IN = { duration: 0.18, ease: [0.23, 1, 0.32, 1] };
@@ -35,21 +34,17 @@ export function Swap({ id, className = "", children }) {
 }
 
 // A section that opens to its height as it appears and closes as it goes,
-// so what is below it moves rather than jumps: interior's accordion panel
-// and its measured height, on the interior components' quick spring.
+// so what is below it moves rather than jumps; Motion measures the height.
 export function Collapse({ children }) {
-  const { ref, height, ready } = useAutoHeight();
   return (
     <motion.div
       initial={{ height: 0, opacity: 0 }}
-      animate={{ height: ready ? height : "auto", opacity: 1, transition: { height: SPRING, opacity: IN } }}
+      animate={{ height: "auto", opacity: 1, transition: { height: SPRING, opacity: IN } }}
       exit={{ height: 0, opacity: 0, transition: { height: SPRING, opacity: OUT } }}
       style={{ overflow: "hidden" }}
     >
-      {/* flow-root: a child's margin counts in the height measured, not past it. */}
-      <div ref={ref} className="flow-root">
-        {children}
-      </div>
+      {/* flow-root: a child's margin counts in the height, not past it. */}
+      <div className="flow-root">{children}</div>
     </motion.div>
   );
 }

@@ -148,6 +148,7 @@ export type PressDepthProps = {
   // On the button itself, so it can take a width (`w-full`).
   wrapperClassName?: string;
   "aria-label"?: string;
+  "aria-expanded"?: boolean;
 };
 
 export function PressDepth({
@@ -160,6 +161,7 @@ export function PressDepth({
   className = "",
   wrapperClassName = "",
   "aria-label": ariaLabel,
+  "aria-expanded": ariaExpanded,
 }: PressDepthProps) {
   const reduced = useReducedMotion();
   const { pressed, origin, ref, bind } = usePressDepth({ disabled });
@@ -172,6 +174,7 @@ export function PressDepth({
       type={type}
       disabled={disabled}
       aria-label={ariaLabel}
+      aria-expanded={ariaExpanded}
       data-pressed={pressed ? "" : undefined}
       onClick={onClick}
       style={{

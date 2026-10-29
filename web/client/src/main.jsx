@@ -1192,6 +1192,9 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
       .finally(() => setTaking(null));
   };
   const [taking, setTaking] = useState(null);
+  // The message given, likewise shown at once: the request for it waits in
+  // the wallet's queue behind the background cycle, seconds on a phone.
+  const [saying, setSaying] = useState(null);
   const asked = editing ? amount.sats : (taking ?? shown?.amount ?? 0);
   // The pad comes in from the right and the QR back from the left; with
   // reduced motion they only fade.
@@ -1293,7 +1296,13 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
           <QrCanvas text={current ? `scsv:${current}`.toUpperCase() : link} onClick={() => copy(uri)} label="Copy payment request" />
           {/* One line: the courier never wraps, and the message gives way first. */}
           <div className="flex max-w-full items-center gap-1.5 whitespace-nowrap text-[12.5px]">
-            <MessagePart value={shown?.memo ?? ""} onDone={(memo) => ask(shown?.amount ?? null, memo)} />
+            <MessagePart
+              value={saying ?? shown?.memo ?? ""}
+              onDone={(memo) => {
+                setSaying(memo);
+                return ask(shown?.amount ?? null, memo).finally(() => setSaying(null));
+              }}
+            />
             <CourierMenu
               courier={courier}
               label={via(shown) ? hostOf(via(shown)) : "No courier"}
