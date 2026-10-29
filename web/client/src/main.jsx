@@ -441,24 +441,24 @@ const QR_DRAW_DELAY = 340;
 // it (interior's BlurUpImage). One drawn before shows at once.
 function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
   const key = `${side}:${text}`;
-  const [src, setSrc] = useState(() => (text ? drawnQrs.get(key) : undefined));
+  // read in render, so a new request never shows the previous one's QR sharp
+  const src = text ? drawnQrs.get(key) : undefined;
+  const [, setDrawn] = useState(0);
   useEffect(() => {
-    if (!text) return setSrc(undefined);
-    if (drawnQrs.has(key)) return setSrc(drawnQrs.get(key));
-    setSrc(undefined);
+    if (!text || drawnQrs.has(key)) return;
     const timer = setTimeout(() => {
       const url = drawQr(text, side);
       drawnQrs.set(key, url);
       if (drawnQrs.size > 12) drawnQrs.delete(drawnQrs.keys().next().value);
       lastQr = url;
-      setSrc(url);
+      setDrawn((n) => n + 1);
     }, QR_DRAW_DELAY);
     return () => clearTimeout(timer);
   }, [key]);
   return (
     <PressDepth depth={3} tilt={4} onClick={onClick} aria-label={label} className="h-auto! bg-white! p-2! dark:border-white!">
       <span className="block" style={{ width: side, height: side }}>
-        <BlurUpImage src={src} placeholder={src ? undefined : (lastQr ?? qrPattern())} alt="" width={side} height={side} radius={5} loading="eager" />
+        <BlurUpImage src={src} placeholder={lastQr ?? qrPattern()} alt="" width={side} height={side} radius={5} loading="eager" />
       </span>
     </PressDepth>
   );
