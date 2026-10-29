@@ -941,26 +941,35 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
               amount={amount}
               price={price}
               side={
-                // ‹ › once there are several payments; + once the payment on
-                // the pad has a request and an amount.
+                // Two buttons: ‹ back to the payment before, once there is
+                // one; and + for another payee once the one on the pad has a
+                // request and an amount, which is › to the next one while
+                // the pad is not on the last.
                 <span className="flex shrink-0 items-center gap-1.5">
-                  <AnimatePresence initial={false}>
-                    {many && (
-                      <motion.span key="steps" {...FADE} className="flex gap-1.5">
-                        <PressDepth aria-label="Previous payment" onClick={() => step(-1)} disabled={at === 0} className="h-9! w-8! px-0! disabled:opacity-30">
+                  <AnimatePresence initial={false} mode="popLayout">
+                    {at > 0 && (
+                      <motion.span key="back" {...FADE} className="flex">
+                        <PressDepth aria-label="Previous payment" onClick={() => step(-1)} className="h-9! w-9! px-0!">
                           <Icon path={CHEVRON_LEFT_ICON} className="size-[18px]" />
-                        </PressDepth>
-                        <PressDepth aria-label="Next payment" onClick={() => step(1)} disabled={at === payments.length - 1} className="h-9! w-8! px-0! disabled:opacity-30">
-                          <Icon path={CHEVRON_RIGHT_ICON} className="size-[18px]" />
                         </PressDepth>
                       </motion.span>
                     )}
-                    {recipient && !recipient.link && sats > 0 && (
-                      <motion.span key="add" {...FADE} className="flex">
-                        <PressDepth aria-label="Add another payee" onClick={addAnother} className="h-9! w-9! px-0!">
-                          <Icon path={ADD_ICON} className="size-[16px]" />
+                    {at < payments.length - 1 ? (
+                      <motion.span key="next" {...FADE} className="flex">
+                        <PressDepth aria-label="Next payment" onClick={() => step(1)} className="h-9! w-9! px-0!">
+                          <Icon path={CHEVRON_RIGHT_ICON} className="size-[18px]" />
                         </PressDepth>
                       </motion.span>
+                    ) : (
+                      recipient &&
+                      !recipient.link &&
+                      sats > 0 && (
+                        <motion.span key="add" {...FADE} className="flex">
+                          <PressDepth aria-label="Add another payee" onClick={addAnother} className="h-9! w-9! px-0!">
+                            <Icon path={ADD_ICON} className="size-[16px]" />
+                          </PressDepth>
+                        </motion.span>
+                      )
                     )}
                   </AnimatePresence>
                 </span>
