@@ -1413,9 +1413,15 @@ function MessagePart({ value, onDone }) {
   const [open, setOpen] = useState(false);
   const [memo, setMemo] = useState(value);
   const input = useRef(null);
+  const shut = useRef(false);
+  // Once per opening, whichever way it closes; the field's own text, which
+  // holds a word iOS was still predicting when its keyboard closed.
   const close = () => {
+    if (shut.current) return;
+    shut.current = true;
     setOpen(false);
-    if (memo.trim() !== value) onDone(memo.trim()).catch(() => {});
+    const text = (input.current?.value ?? memo).trim();
+    if (text !== value) onDone(text).catch(() => {});
   };
   return (
     <LinePart
@@ -1426,6 +1432,7 @@ function MessagePart({ value, onDone }) {
       initialFocus={input}
       open={open}
       onOpen={() => {
+        shut.current = false;
         flushSync(() => {
           setMemo(value);
           setOpen(true);
@@ -1434,10 +1441,14 @@ function MessagePart({ value, onDone }) {
       }}
       onClose={close}
     >
+      {/* The keyboard's Done (iOS's check) takes the focus away to nothing: that closes it too. */}
       <form
         onSubmit={(event) => {
           event.preventDefault();
           close();
+        }}
+        onBlur={(event) => {
+          if (!event.relatedTarget) close();
         }}
         className="flex flex-col gap-1.5"
       >
