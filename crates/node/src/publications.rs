@@ -122,6 +122,9 @@ pub struct PublicationLocation {
     pub txid: String,
     pub height: u32,
     pub block_hash: String,
+    /// The block's place among the blocks [`recent`](PublicationIndex::recent)
+    /// lists, 1 the oldest.
+    pub number: usize,
 }
 
 /// `GET /publications/{root}`: the publications of the block a root came
@@ -197,6 +200,7 @@ impl PublicationIndex {
             txid: block.txs[t].txid.clone(),
             height: block.height,
             block_hash: block.block_hash.clone(),
+            number: (0..=b).filter(|&b| inner.lands(b)).count(),
         })
     }
 
@@ -406,6 +410,7 @@ mod tests {
                 txid: format!("{:064x}", 1),
                 height: 1,
                 block_hash: hex::encode([1u8; 32]),
+                number: 1,
             })
         );
         assert_eq!(

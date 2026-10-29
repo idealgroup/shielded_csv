@@ -244,11 +244,14 @@ function annexParts(bundle, mine) {
 // A transaction's Taproot annex as the node that published it holds it,
 // or null when it does not.
 function Annex({ bundle, mine }) {
-  const [picked, setPicked] = useState(null);
   if (bundle === null) return <p className="mt-2.5 text-[12px]">Annex not held by this node</p>;
-  const parts = annexParts(bundle, mine);
-  // A part's detail is the wallet's popover, anchored at it: it opens at
-  // once and moves nothing around it.
+  return <Parts parts={annexParts(bundle, mine)} trailing={`${bundle.bytes} bytes`} />;
+}
+
+// Parts of public data as tappable tokens, each detail the wallet's popover,
+// anchored at it: it opens at once and moves nothing around it.
+function Parts({ parts, trailing }) {
+  const [picked, setPicked] = useState(null);
   return (
     <div className="mt-2.5 flex flex-wrap gap-x-1 gap-y-1 font-mono text-[12px]">
       {parts.map((part) => (
@@ -282,9 +285,29 @@ function Annex({ bundle, mine }) {
           </div>
         </Popover>
       ))}
-      <span className="self-center pl-1 font-sans text-[11.5px] tabular-nums">{bundle.bytes} bytes</span>
+      {trailing && <span className="self-center pl-1 font-sans text-[11.5px] tabular-nums">{trailing}</span>}
     </div>
   );
+}
+
+// One of this wallet's sigils as its parts: the key it spends, alone until
+// it lands, then, from the annex that carried it, the anchor it was made
+// against, its state commitment and its signature's two halves.
+function sigilParts(nullifier, bundle) {
+  const key = { key: "key", hex: nullifier, yours: true, title: "Your spent key", meaning: "The one-time key your account spent (the nullifier): it can never be spent again." };
+  if (!bundle) return [key];
+  for (const group of bundle.groups) {
+    const sigil = group.sigils.find((s) => s.nullifier === nullifier);
+    if (!sigil) continue;
+    return [
+      { key: "anchor", hex: group.anchor, title: "Anchor", meaning: "The ledger root your sigil was made against." },
+      key,
+      { key: "commitment", hex: sigil.commitment, yours: true, title: "Your state commitment", meaning: "Hides your account's new state." },
+      { key: "nonce", hex: sigil.signature.slice(0, 64), yours: true, title: "Signature nonce (R)", meaning: "The first half of the signature: the public point of its one-time nonce." },
+      { key: "s", hex: sigil.signature.slice(64), yours: true, title: "Signature (s)", meaning: "The second half, which only the spent key could make for this nonce." },
+    ];
+  }
+  return [key];
 }
 
 // One transaction: its id, whether it carries one of this wallet's sigils,
@@ -420,13 +443,17 @@ function Pending({ pending, mine }) {
 // publication index, and that lookup does tell the service the nullifier.
 function Yours({ mine, blocks, pending, focus }) {
   const [found, setFound] = useState({});
+  // The row open (the one the wallet linked to, at first), and the annexes
+  // read for them, by transaction.
+  const [open, setOpen] = useState(focus || null);
+  const [bundles, setBundles] = useState({});
   const asked = useRef(new Set());
   const queued = new Set(pending.queued);
   const flying = new Set(pending.in_flight?.nullifiers ?? []);
   const list = [...mine];
   const loaded = useMemo(() => {
     const at = {};
-    for (const block of blocks) for (const tx of block.txs) for (const n of tx.nullifiers) at[n] = { height: block.height, txid: tx.txid };
+    for (const block of blocks) for (const tx of block.txs) for (const n of tx.nullifiers) at[n] = { height: block.height, number: block.number, txid: tx.txid };
     return at;
   }, [blocks]);
   const where = (n) => loaded[n] ?? found[n];
@@ -449,26 +476,42 @@ function Yours({ mine, blocks, pending, focus }) {
     );
   }
   const state = (n) =>
-    where(n) ? `Block ${formatDigits(where(n).height)}` : flying.has(n) ? "In the mempool" : queued.has(n) ? "Preconfirmed" : "Not landed yet";
+    where(n) ? (where(n).number ? `Block ${formatDigits(where(n).number)}` : `DA block ${formatDigits(where(n).height)}`) : flying.has(n) ? "In the mempool" : queued.has(n) ? "Preconfirmed" : "Not landed yet";
+  const txid = open ? where(open)?.txid : undefined;
+  useEffect(() => {
+    if (!txid || txid in bundles) return;
+    get(`/bundle/${txid}`).then((read) => setBundles((all) => ({ ...all, [txid]: read })), () => {});
+  }, [txid]);
+  // Landed, it opens once its annex is read; on its way, at once with its key.
+  const ready = (n) => !where(n) || where(n).txid in bundles;
   return (
     <Frame>
       <ul className="relative">
         <AnimatePresence initial={false} mode="popLayout">
           {list.map((n) => (
             <Row key={n}>
-              <div className={`flex items-baseline justify-between ${n === focus ? "font-semibold" : ""}`}>
-                <span className="text-[12.5px]">
-                  <Short hex={n} />
+              <Opener open={open === n} onToggle={() => setOpen(open === n ? null : n)}>
+                <span className={`flex items-baseline justify-between gap-2 ${n === focus ? "font-semibold" : ""}`}>
+                  <span className="text-[12.5px]">
+                    <Short hex={n} inButton />
+                  </span>
+                  <span className="text-[13px] font-medium">
+                    <Swap id={state(n)}>{state(n)}</Swap>
+                  </span>
                 </span>
-                <span className="text-[13px] font-medium">
-                  <Swap id={state(n)}>{state(n)}</Swap>
-                </span>
-              </div>
+              </Opener>
               {where(n) && (
-                <div className="text-[12px]">
+                <div className="mt-1 text-[12px]">
                   <TxLink txid={where(n).txid} />
                 </div>
               )}
+              <AnimatePresence initial={false}>
+                {open === n && ready(n) && (
+                  <Collapse key="sigil">
+                    <Parts parts={sigilParts(n, where(n) && bundles[where(n).txid])} />
+                  </Collapse>
+                )}
+              </AnimatePresence>
             </Row>
           ))}
         </AnimatePresence>
