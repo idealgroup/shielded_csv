@@ -294,7 +294,8 @@ function Tx({ txid, nullifiers, mine, open }) {
   const [bundle, setBundle] = useState(undefined);
   useEffect(() => {
     if (!open || bundle !== undefined) return;
-    get(`/bundle/${txid}`).then(setBundle, () => setBundle(null));
+    // Not held is null; a failed read stays unread, so opening again retries.
+    get(`/bundle/${txid}`).then(setBundle, () => {});
   }, [open]);
   return (
     <div className="mt-1.5 flex flex-col gap-1">
@@ -315,9 +316,9 @@ function Tx({ txid, nullifiers, mine, open }) {
 
 // A row's head that opens its transactions' annexes, with interior's
 // accordion chevron turning to say so.
-function Opener({ open, onToggle, label, children }) {
+function Opener({ open, onToggle, children }) {
   return (
-    <PressDepth depth={0} tilt={2} onClick={onToggle} aria-expanded={open} aria-label={label} wrapperClassName="w-full" className={`${GHOST} w-full items-start! justify-between! gap-3! text-left font-normal!`}>
+    <PressDepth depth={0} tilt={2} onClick={onToggle} aria-expanded={open} wrapperClassName="w-full" className={`${GHOST} w-full items-start! justify-between! gap-3! text-left font-normal!`}>
       <span className="min-w-0 flex-1">{children}</span>
       <motion.svg width="13" height="13" viewBox="0 0 256 256" fill="none" aria-hidden="true" className="mt-1 shrink-0" initial={false} animate={{ rotate: open ? 180 : 0 }} transition={SPRING}>
         <path d="M208 96l-80 80-80-80" stroke="currentColor" strokeWidth="16" strokeLinecap="round" strokeLinejoin="round" />
@@ -338,7 +339,7 @@ function Landed({ blocks, mine, more, onMore }) {
         <AnimatePresence initial={false} mode="popLayout">
           {blocks.map((block) => (
             <Row key={block.height}>
-              <Opener open={open === block.height} onToggle={() => setOpen(open === block.height ? null : block.height)} label={`Block ${block.number}`}>
+              <Opener open={open === block.height} onToggle={() => setOpen(open === block.height ? null : block.height)}>
                 <span className="flex items-baseline justify-between gap-2">
                   <span className="text-[15px] font-semibold tabular-nums">Block {formatDigits(block.number)}</span>
                   <span className="text-[12px] font-medium">{sigils(block.txs.reduce((n, tx) => n + tx.nullifiers.length, 0))}</span>
@@ -374,7 +375,7 @@ function Pending({ pending, mine }) {
           {in_flight && (
             <Row key={`mempool-${in_flight.nullifiers.join()}`}>
               {in_flight.txids.length ? (
-                <Opener open={open} onToggle={() => setOpen(!open)} label="In the mempool">
+                <Opener open={open} onToggle={() => setOpen(!open)}>
                   <span className="flex items-baseline justify-between gap-2">
                     <span className="text-[14px] font-medium">In the mempool</span>
                     <span className="text-[12px]">{sigils(in_flight.nullifiers.length)}</span>

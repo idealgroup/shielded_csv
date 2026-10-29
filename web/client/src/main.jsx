@@ -1187,7 +1187,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
     if ((amount.sats || 0) === (shown?.amount || 0)) return;
     // Shown at once, while the wallet makes the request for it.
     setTaking(amount.sats);
-    ask(amount.sats, shown?.memo ?? "")
+    ask(amount.sats, saying ?? shown?.memo ?? "")
       .catch(() => {})
       .finally(() => setTaking(null));
   };
@@ -1300,7 +1300,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
               value={saying ?? shown?.memo ?? ""}
               onDone={(memo) => {
                 setSaying(memo);
-                return ask(shown?.amount ?? null, memo).finally(() => setSaying(null));
+                return ask(taking ?? shown?.amount ?? null, memo).finally(() => setSaying(null));
               }}
             />
             <CourierMenu
