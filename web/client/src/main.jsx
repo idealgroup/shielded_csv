@@ -36,6 +36,8 @@ const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
 // Requests made with an amount, newest first:
 // `[{ request, address, amount, memo, created, paid }]`.
 const REQUESTS_KEY = "glass_requests";
+// The request Request shows, kept across tabs and reloads (its `request`).
+const SHOWN_REQUEST_KEY = "glass_shown_request";
 // Names for addresses: `{ [address hex]: { name?, request? } }`.
 const CONTACTS_KEY = "glass_contacts";
 // Payments to send again later: `[{ id, address, amount, created }]`.
@@ -1250,7 +1252,8 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   // The QR or the requests asked.
   const [page, setPage] = useState(0);
   // The request asked on show, or null for the any-amount one.
-  const [shown, setShown] = useState(null);
+  const [shown, setShown] = useState(() => requests.find((entry) => entry.request === readJson(SHOWN_REQUEST_KEY, null)) ?? null);
+  useEffect(() => writeJson(SHOWN_REQUEST_KEY, shown?.request ?? null), [shown]);
   const [courier, setCourierState] = useState(() => wallet.courier());
   const current = shown ? shown.request : request;
   const uri = current ? `web+scsv:${current}` : link;
@@ -2029,7 +2032,7 @@ function History({ transfers, queued, price, contacts, onName, onPay, onResend, 
                     !incoming && <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} handOver={tx.courier === null} />
                   )}
                   <div className="text-right tabular-nums">
-                    <div className={`text-[14px] font-medium ${incoming ? "text-black dark:text-white" : ""}`}>
+                    <div className={`text-[14px] font-medium ${tx.queued ? "" : incoming ? "text-green-700 dark:text-[#4caf50]" : "text-red-600 dark:text-[#f44336]"}`}>
                       {incoming ? "+" : "-"}
                       {formatBtc(tx.amount)}
                     </div>
