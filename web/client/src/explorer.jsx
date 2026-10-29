@@ -282,6 +282,7 @@ function Annex({ bundle, mine }) {
           </div>
         </Popover>
       ))}
+      <span className="self-center pl-1 font-sans text-[11.5px] tabular-nums">{bundle.bytes} bytes</span>
     </div>
   );
 }
@@ -299,16 +300,7 @@ function Tx({ txid, nullifiers, mine, open }) {
     <div className="mt-1.5 flex flex-col gap-1">
       <div className="flex items-start justify-between gap-3 text-[12px]">
         <TxLink txid={txid} />
-        <span className="flex shrink-0 flex-col items-end">
-          <YoursMark nullifiers={nullifiers} mine={mine} />
-          <AnimatePresence initial={false}>
-            {open && bundle && (
-              <motion.span key="size" {...FADE} className="tabular-nums">
-                {bundle.bytes} bytes
-              </motion.span>
-            )}
-          </AnimatePresence>
-        </span>
+        <YoursMark nullifiers={nullifiers} mine={mine} />
       </div>
       <AnimatePresence initial={false}>
         {open && bundle !== undefined && (
