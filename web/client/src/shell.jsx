@@ -8,7 +8,7 @@ import { HoldToConfirm } from "./components/interior/hold-to-confirm";
 import { PressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { ValueFlash } from "./components/interior/value-flash";
-import { IN, Slide } from "./motion.jsx";
+import { IN, SPRING, Slide } from "./motion.jsx";
 
 export const TABS = [
   { value: "activity", label: "Activity" },
@@ -54,8 +54,8 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
   // than stretching it. Each tab's top section, its pane, the tab's own two
   // actions left and right (`foot`: Activity's backup and explorer, Request's
   // import and history), and at the bottom, where the thumb is, the tab bar,
-  // with nothing under it. The foot keeps its height on every tab, so the bar
-  // never moves; a pane scrolls inside if it must.
+  // with nothing under it. The frame's fixed height keeps the bar in place
+  // whatever the foot takes; a pane scrolls inside if it must.
   return (
     <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
       <div className="flex h-full max-h-[524px] min-h-0 flex-col">
@@ -64,7 +64,9 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
         </div>
         <div className="h-2 shrink-0" />
         {children}
-        <div className="relative mt-1 h-9 shrink-0 overflow-hidden">
+        {/* A tab without links (Send) gives their row to its pane; the frame's
+            height keeps the tab bar where it is either way. */}
+        <motion.div initial={false} animate={{ height: foot ? 36 : 8 }} transition={SPRING} className="relative mt-1 shrink-0 overflow-hidden">
           <AnimatePresence initial={false} custom={dir}>
             {foot && (
               <Slide key={tab} dir={dir} className="absolute inset-0 flex items-center justify-between text-[12.5px]">
@@ -72,7 +74,7 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
               </Slide>
             )}
           </AnimatePresence>
-        </div>
+        </motion.div>
         <div className="pt-1">
           <SegmentedControl label="Wallet" options={TABS} value={tab} onValueChange={onSelect} className="w-full" />
         </div>

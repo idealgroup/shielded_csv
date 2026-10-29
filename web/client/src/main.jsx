@@ -935,7 +935,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
           </Slide>
         )}
         {mode === "pad" && (
-          <Slide key="pad" dir={side} className="flex min-h-0 flex-1 flex-col">
+          <Slide key="pad" dir={side} className="flex min-h-0 flex-1 flex-col justify-end">
             <AmountLine
               amount={amount}
               price={price}
@@ -1284,7 +1284,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
     <Pager page={page} onPage={setPage} locked={editing}>
       <AnimatePresence initial={false} mode="popLayout" custom={turn}>
         {editing ? (
-          <Slide key="pad" dir={turn} className="flex flex-col gap-2">
+          <Slide key="pad" dir={turn} className="mt-auto flex flex-col gap-2">
             {price ? (
               <div className="flex justify-end">
                 <SegmentedControl
