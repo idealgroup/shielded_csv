@@ -245,12 +245,12 @@ function annexParts(bundle, mine) {
 // or null when it does not.
 function Annex({ bundle, mine }) {
   const [picked, setPicked] = useState(null);
-  if (bundle === null) return <p className="mt-1.5 text-[12px]">Annex not held by this node</p>;
+  if (bundle === null) return <p className="mt-2.5 text-[12px]">Annex not held by this node</p>;
   const parts = annexParts(bundle, mine);
   // A part's detail is the wallet's popover, anchored at it: it opens at
   // once and moves nothing around it.
   return (
-    <div className="mt-1.5 flex flex-wrap gap-x-1 gap-y-1 font-mono text-[12px]">
+    <div className="mt-2.5 flex flex-wrap gap-x-1 gap-y-1 font-mono text-[12px]">
       {parts.map((part) => (
         <Popover
           key={part.key}
@@ -289,7 +289,8 @@ function Annex({ bundle, mine }) {
 
 // One transaction: its id, whether it carries one of this wallet's sigils,
 // and, while `open`, its annex, read when first opened so it opens once,
-// whole.
+// whole. The space above the annex is its own margin, inside the section
+// that opens and closes, so closing ends without a jump.
 function Tx({ txid, nullifiers, mine, open }) {
   const [bundle, setBundle] = useState(undefined);
   useEffect(() => {
@@ -298,7 +299,7 @@ function Tx({ txid, nullifiers, mine, open }) {
     get(`/bundle/${txid}`).then(setBundle, () => {});
   }, [open]);
   return (
-    <div className="mt-1.5 flex flex-col gap-1">
+    <div className="mt-1.5 flex flex-col">
       <div className="flex items-start justify-between gap-3 text-[12px]">
         <TxLink txid={txid} />
         <YoursMark nullifiers={nullifiers} mine={mine} />
