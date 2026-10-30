@@ -49,7 +49,10 @@ function couriersUsed() {
 const BACKGROUND_MS = 4000;
 // Where the wasm wallet keeps its keyfile (`KEYFILE_KEY` in crates/wallet-wasm).
 const KEYFILE_KEY = "glass_wallet_keyfile";
+// Per tab (sessionStorage): two tabs taking from one shared list could hand
+// out one address twice. The list an older version kept for all tabs goes.
 const NEXT_REQUEST_KEY = "glass_next_request";
+localStorage.removeItem(NEXT_REQUEST_KEY);
 
 let wallet = null;
 let ready = null;
@@ -384,7 +387,7 @@ async function createFresh() {
     // Cleared inside the queue: an old wallet's step still in flight cannot
     // save its keyfile back after the clear.
     GlassWallet.clear_keyfile();
-    localStorage.removeItem(NEXT_REQUEST_KEY);
+    sessionStorage.removeItem(NEXT_REQUEST_KEY);
     const created = await GlassWallet.create(network);
     attach(created.wallet);
     // Demo bootstrap: there is no bridge yet, so a new wallet starts funded.
@@ -418,7 +421,7 @@ async function restoreKeyfile(file) {
   await ensureReady();
   return serialized(async () => {
     GlassWallet.import_keyfile(bytes);
-    localStorage.removeItem(NEXT_REQUEST_KEY);
+    sessionStorage.removeItem(NEXT_REQUEST_KEY);
     attach(await GlassWallet.open(network));
     await issueAhead(wallet);
   });
@@ -525,8 +528,8 @@ async function getHistory(limit = 20) {
   return { transfers: [...announced, ...transfers].slice(0, limit) };
 }
 
-// Payment requests issued ahead, for this network: a few are kept in
-// storage, so the Request screen shows one at once, even before the wasm has
+// Payment requests issued ahead, for this network: a few are kept in this
+// tab's storage, so the Request screen shows one at once, even before the wasm has
 // loaded, and a new amount or message takes another at once even while the
 // wallet's queue is busy. Their addresses are issued and saved in the keyfile
 // like any other, so payments to them are received.
@@ -534,15 +537,15 @@ const AHEAD = 3;
 
 function issued() {
   try {
-    const { request, requests = [request], courier, chain } = JSON.parse(localStorage.getItem(NEXT_REQUEST_KEY));
+    const { request, requests = [request], courier, chain } = JSON.parse(sessionStorage.getItem(NEXT_REQUEST_KEY));
     if (courier === network.courier && chain === network.chain) return requests.filter(Boolean);
   } catch {}
   return [];
 }
 
 function keepIssued(requests) {
-  if (!requests.length) return localStorage.removeItem(NEXT_REQUEST_KEY);
-  localStorage.setItem(NEXT_REQUEST_KEY, JSON.stringify({ requests, courier: network.courier, chain: network.chain }));
+  if (!requests.length) return sessionStorage.removeItem(NEXT_REQUEST_KEY);
+  sessionStorage.setItem(NEXT_REQUEST_KEY, JSON.stringify({ requests, courier: network.courier, chain: network.chain }));
 }
 
 function issuedRequest() {
@@ -615,10 +618,10 @@ function setCourier(url) {
   localStorage.setItem(COURIER_KEY, JSON.stringify({ courier: chosen }));
   if (chosen) localStorage.setItem(COURIERS_KEY, JSON.stringify(couriersUsed()));
   try {
-    const { request, requests = [request], chain } = JSON.parse(localStorage.getItem(NEXT_REQUEST_KEY));
+    const { request, requests = [request], chain } = JSON.parse(sessionStorage.getItem(NEXT_REQUEST_KEY));
     if (chain === network.chain) keepIssued(requests.filter(Boolean).map(withCourier));
   } catch {
-    localStorage.removeItem(NEXT_REQUEST_KEY);
+    sessionStorage.removeItem(NEXT_REQUEST_KEY);
   }
   serialized(() => requireWallet().set_courier(chosen ?? undefined)).catch(() => {});
 }
