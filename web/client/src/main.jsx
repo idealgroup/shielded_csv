@@ -10,7 +10,7 @@
 // pending row in Activity while the screen moves on. The wasm loads underneath; calls
 // that need it wait on `opened`.
 
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useAnimate, useIsPresent, useReducedMotion } from "motion/react";
@@ -1138,23 +1138,16 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
   );
 }
 
-// What the payment request on Send's pad is: the address it pays (its start
-// and end), the courier the proof goes to, and the payee's message.
+// What the payment request on Send's pad is, in two lines for the band above
+// the amount: the address it pays (its start and end), then the courier its
+// proof goes to and the payee's message.
 function RequestDetails({ request }) {
-  const rows = [
-    ["Address", `${request.address.slice(0, 10)}…${request.address.slice(-10)}`],
-    ["Courier", request.courier ? hostOf(request.courier) : "None"],
-    request.memo && ["Message", request.memo],
-  ].filter(Boolean);
+  const via = request.courier ? hostOf(request.courier) : "No courier";
   return (
-    <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-[13px]">
-      {rows.map(([term, value]) => (
-        <Fragment key={term}>
-          <dt>{term}</dt>
-          <dd className="truncate font-medium tabular-nums">{value}</dd>
-        </Fragment>
-      ))}
-    </dl>
+    <div className="flex max-w-full flex-col items-center gap-0.5 text-center text-[13px]">
+      <span className="font-medium tabular-nums">{`${request.address.slice(0, 10)}…${request.address.slice(-10)}`}</span>
+      <span className="max-w-full truncate">{request.memo ? `${via} · “${request.memo}”` : via}</span>
+    </div>
   );
 }
 

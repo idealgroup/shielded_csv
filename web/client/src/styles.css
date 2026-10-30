@@ -45,6 +45,31 @@ body {
     overflow-x: clip;
 }
 
+/* A phone on its side: the wallet is laid out upright, and a page cannot
+   lock the orientation outside fullscreen, so it asks for upright instead. */
+@media (orientation: landscape) and (pointer: coarse) and (max-height: 520px) {
+    body > * {
+        display: none !important;
+    }
+    body::before {
+        content: "Turn your phone upright";
+        position: fixed;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        font-size: 15px;
+        font-weight: 500;
+        background: #fff;
+        color: #000;
+    }
+}
+@media (orientation: landscape) and (pointer: coarse) and (max-height: 520px) and (prefers-color-scheme: dark) {
+    body::before {
+        background: #000;
+        color: #fff;
+    }
+}
+
 /* A list that scrolls inside its frame without showing a scrollbar. */
 @utility no-scrollbar {
     scrollbar-width: none;
