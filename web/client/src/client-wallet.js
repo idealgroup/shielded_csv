@@ -407,7 +407,7 @@ async function initialize(mnemonic) {
     await openStored();
     return { mnemonic: words };
   }
-  throw new Error("Restoring from words alone is not supported yet: the balance lives in the wallet's keyfile");
+  throw new Error("Words alone can't restore a balance yet: use the wallet file");
 }
 
 // Restore a wallet from its saved file (`saveKeyfile`), replacing the one in

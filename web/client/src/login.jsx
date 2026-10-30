@@ -53,6 +53,8 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
           </>
         }
       >
+        {/* Above the words, where a small phone shows it without scrolling. */}
+        {error && <p className="mb-2 text-[12.5px] text-red-600 dark:text-red-400">{error}</p>}
         <MnemonicInput
           words={words}
           onChange={(next) => {
@@ -60,7 +62,6 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
             setError("");
           }}
         />
-        {error && <p className="mt-1 text-[12.5px] text-red-600 dark:text-red-400">{error}</p>}
       </Modal>
     </main>
   );
