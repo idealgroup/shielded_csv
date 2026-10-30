@@ -431,17 +431,13 @@ function revealQr(ctx, qr, cells, t) {
 }
 
 // The QRs drawn so far (a few), by size and text, `{ image, count }`: one
-// drawn before shows at once.
+// drawn before shows at once. One let go of is left to the garbage
+// collector, not closed: a card may still be drawing it in.
 const drawnQrs = new Map();
 
 function keepQr(key, qr) {
   drawnQrs.set(key, qr);
-  if (drawnQrs.size > 3) {
-    const [oldest, { image }] = drawnQrs.entries().next().value;
-    drawnQrs.delete(oldest);
-    if (image.close) image.close();
-    else image.width = image.height = 0;
-  }
+  if (drawnQrs.size > 3) drawnQrs.delete(drawnQrs.keys().next().value);
 }
 
 // QRs are drawn in a worker (qr-worker.js, on an OffscreenCanvas), so the
