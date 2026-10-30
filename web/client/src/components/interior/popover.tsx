@@ -217,13 +217,19 @@ export function usePopover<A extends HTMLElement = HTMLElement>({
       });
     };
 
-    // Opened while what is around its anchor still moves (a section opening
-    // above it, say): follow the anchor for a moment.
-    const until = performance.now() + 700;
+    // What is around the anchor can move without a scroll or a resize (a
+    // section opening above it, a row added to its list): follow the anchor
+    // each frame, placing the panel again only when the anchor has moved.
     let following = 0;
+    let at = "";
     const follow = () => {
-      update();
-      if (performance.now() < until) following = requestAnimationFrame(follow);
+      const r = anchorRef.current?.getBoundingClientRect();
+      const now = r ? `${r.left},${r.top},${r.width},${r.height}` : "";
+      if (now !== at) {
+        at = now;
+        update();
+      }
+      following = requestAnimationFrame(follow);
     };
     following = requestAnimationFrame(follow);
 
@@ -339,9 +345,15 @@ export function Popover({
 
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("keydown", onKeyDown, true);
+    // Its anchor scrolled or pushed out of sight: nothing to point at.
+    const seen = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) setOpen(false);
+    });
+    if (anchorRef.current) seen.observe(anchorRef.current);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown, true);
+      seen.disconnect();
     };
   }, [open, setOpen, anchorRef, panelRef]);
 
