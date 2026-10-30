@@ -4,6 +4,7 @@
   "description": "A private wallet for Shielded CSV coins",
   "start_url": "/",
   "display": "standalone",
+  "orientation": "portrait",
   "theme_color": "#424242",
   "background_color": "#424242",
   "icons": [
