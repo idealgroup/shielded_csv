@@ -230,13 +230,12 @@ function forwardEvent(event) {
   }
 }
 
-// One tab cycles: the one holding the "glass-wallet-cycle" lock, which a
-// tab takes over when it is shown, and waits for otherwise, so a hidden
-// tab's slowed timers do not hold the shown one's payments up. The others
-// follow its saves through the keyfile.
-let cycling = false;
-let releaseCycle = null;
-let takeCycle = null;
+// The tabs shown cycle; a hidden one only when no tab has for a while
+// (`CYCLED_KEY`, when one last did), so the others follow its saves through
+// the keyfile and a hidden tab's slowed timers do not hold payments up.
+// (A lock held for as long as a tab is open would do it too, but WebKit
+// then never finishes reloading that tab.)
+const CYCLED_KEY = "glass_cycled_at";
 
 function startBackground() {
   stopBackground();
@@ -245,49 +244,19 @@ function startBackground() {
   // a slow courier then delays the cycle instead of piling calls up in the
   // queue ahead of the user's own.
   const tick = async () => {
-    await cycle().catch(() => {});
-    if (run === backgroundRun && cycling) backgroundTimer = setTimeout(tick, BACKGROUND_MS);
+    const last = Number(localStorage.getItem(CYCLED_KEY)) || 0;
+    if (document.visibilityState === "visible" || Date.now() - last > 3 * BACKGROUND_MS) {
+      await cycle().catch(() => {});
+      localStorage.setItem(CYCLED_KEY, String(Date.now()));
+    }
+    if (run === backgroundRun) backgroundTimer = setTimeout(tick, BACKGROUND_MS);
   };
-  if (!navigator.locks) {
-    cycling = true;
-    tick();
-  } else {
-    // This tab's one request for the lock while it waits for it.
-    let waiting = null;
-    const hold = (steal) => {
-      const abort = (waiting = new AbortController());
-      navigator.locks
-        .request("glass-wallet-cycle", steal ? { steal } : { signal: abort.signal }, () => {
-          if (run !== backgroundRun) return;
-          cycling = true;
-          tick();
-          return new Promise((release) => (releaseCycle = release));
-        })
-        // Taken over by a tab just shown: wait for it again.
-        .catch(() => {
-          if (run !== backgroundRun || abort.signal.aborted) return;
-          cycling = false;
-          clearTimeout(backgroundTimer);
-          hold(false);
-        });
-    };
-    takeCycle = () => {
-      if (cycling) return;
-      waiting?.abort();
-      hold(true);
-    };
-    hold(document.visibilityState === "visible");
-  }
+  tick();
   emitWalletEvent({ type: "stream_connected" });
 }
 
-document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && takeCycle?.());
-
 function stopBackground() {
   backgroundRun += 1;
-  cycling = false;
-  releaseCycle?.();
-  releaseCycle = takeCycle = null;
   if (backgroundTimer) clearTimeout(backgroundTimer);
   backgroundTimer = null;
 }
