@@ -16,7 +16,7 @@ import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useAnimate, useIsPresent, useReducedMotion } from "motion/react";
 import * as wallet from "./client-wallet.js";
 import * as rendezvous from "./rendezvous.js";
-import "./qr-encoder.js";
+import { QR_QUIET, drawQr, drawn, qrShield } from "./qr-draw.js";
 import { useCopyToClipboard } from "./components/interior/copy-button";
 import { FloatingLabelInput } from "./components/interior/floating-label";
 import { CollapsibleBanner } from "./components/interior/collapsible-banner";
@@ -347,7 +347,6 @@ const RESEND_ICON = "M480-160q-134 0-227-93t-93-227q0-134 93-227t227-93q69 0 132
 const DELETE_ICON = "M280-120q-33 0-56.5-23.5T200-200v-520h-40v-80h200v-40h240v40h200v80h-40v520q0 33-23.5 56.5T680-120H280Zm400-600H280v520h400v-520ZM360-280h80v-360h-80v360Zm160 0h80v-360h-80v360ZM280-720v520-520Z";
 const HOURGLASS_ICON = "M320-160h320v-120q0-66-47-113t-113-47q-66 0-113 47t-47 113v120Zm160-360q66 0 113-47t47-113v-120H320v120q0 66 47 113t113 47ZM160-80v-80h80v-120q0-61 28.5-114.5T348-480q-51-32-79.5-85.5T240-680v-120h-80v-80h640v80h-80v120q0 61-28.5 114.5T612-480q51 32 79.5 85.5T720-280v120h80v80H160Z";
 const PASTE_ICON = "M200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h167q11-35 43-57.5t70-22.5q40 0 71.5 22.5T594-840h166q33 0 56.5 23.5T840-760v560q0 33-23.5 56.5T760-120H200Zm0-80h560v-560h-80v120H280v-120h-80v560Zm280-560q17 0 28.5-11.5T520-800q0-17-11.5-28.5T480-840q-17 0-28.5 11.5T440-800q0 17 11.5 28.5T480-760Z";
-const SHIELD_ICON = "M480-80q-139-35-229.5-159.5T160-516v-244l320-120 320 120v244q0 152-90.5 276.5T480-80Z";
 const UPLOAD_ICON = "M440-320v-326L336-542l-56-58 200-200 200 200-56 58-104-104v326h-80ZM240-160q-33 0-56.5-23.5T160-240v-120h80v120h480v-120h80v120q0 33-23.5 56.5T720-160H240Z";
 const CHECK_ICON = "M382-240 154-468l57-57 171 171 367-367 57 57-424 424Z";
 const PERSON_ICON = "M480-480q-66 0-113-47t-47-113q0-66 47-113t113-47q66 0 113 47t47 113q0 66-47 113t-113 47ZM160-160v-112q0-34 17.5-62.5T224-378q62-31 126-46.5T480-440q66 0 130 15.5T736-378q29 15 46.5 43.5T800-272v112H160Zm80-80h480v-32q0-11-5.5-20T700-306q-54-27-109-40.5T480-360q-56 0-111 13.5T260-306q-9 5-14.5 14t-5.5 20v32Zm240-320q33 0 56.5-23.5T560-640q0-33-23.5-56.5T480-720q-33 0-56.5 23.5T400-640q0 33 23.5 56.5T480-560Zm0-80Zm0 400Z";
@@ -391,36 +390,6 @@ function PasteButton({ onPaste, compact }) {
   );
 }
 
-function qrShield(size) {
-  const scale = (size * 0.2) / 960;
-  const shield = new Path2D();
-  shield.addPath(new Path2D(SHIELD_ICON), new DOMMatrix([scale, 0, 0, scale, size * 0.4, size * 0.6]));
-  return shield;
-}
-
-// A QR drawn off screen, a shield in its centre with no module within about
-// one module of it (level H corrects for the ones left out). `count`: its
-// modules a side, the quiet zone included.
-const probe = document.createElement("canvas").getContext("2d");
-function drawQr(text, size, canvas = document.createElement("canvas")) {
-  const shield = qrShield(size);
-  let count = 0;
-  const clear = (row, col, n) => {
-    count = n;
-    const unit = size / n;
-    const [x, y] = [(col + 0.5) * unit, (row + 0.5) * unit];
-    if (Math.abs(x - size / 2) > size * 0.15 || Math.abs(y - size / 2) > size * 0.15) return false;
-    probe.lineWidth = 2.8 * unit;
-    return probe.isPointInPath(shield, x, y) || probe.isPointInStroke(shield, x, y);
-  };
-  globalThis.QrCode.render({ text, radius: 0.5, ecLevel: "H", fill: "#000", background: "#fff", quiet: QR_QUIET, size, clear }, canvas);
-  const ctx = canvas.getContext("2d");
-  ctx.fillStyle = "#000";
-  ctx.fill(shield);
-  return { canvas, count };
-}
-
-const QR_QUIET = 2;
 const QR_WAVE = 520;
 const QR_POP = 160;
 const easeOut = (p) => 1 - (1 - Math.min(1, Math.max(0, p))) ** 3;
@@ -445,7 +414,7 @@ function qrCells(n) {
 // come grows from its centre, showing the finished QR through it, so the
 // last frame is the QR itself. False once done.
 function revealQr(ctx, qr, cells, t) {
-  const u = qr.canvas.width / qr.count;
+  const u = qr.image.width / qr.count;
   const shown = new Path2D();
   for (const [c, r, at] of cells) {
     if (at > t) break;
@@ -454,63 +423,79 @@ function revealQr(ctx, qr, cells, t) {
   }
   ctx.save();
   ctx.clip(shown);
-  ctx.drawImage(qr.canvas, 0, 0);
+  ctx.drawImage(qr.image, 0, 0);
   ctx.restore();
   if (t < QR_WAVE + QR_POP) return true;
-  ctx.drawImage(qr.canvas, 0, 0);
+  ctx.drawImage(qr.image, 0, 0);
   return false;
 }
 
-// The QRs drawn so far (a few): one drawn before shows at once.
+// The QRs drawn so far (a few), by size and text, `{ image, count }`: one
+// drawn before shows at once.
 const drawnQrs = new Map();
 
-// Keep `qr` as drawn for `key`, emptying the oldest kept beyond three.
 function keepQr(key, qr) {
   drawnQrs.set(key, qr);
   if (drawnQrs.size > 3) {
-    const [oldest, { canvas: old }] = drawnQrs.entries().next().value;
+    const [oldest, { image }] = drawnQrs.entries().next().value;
     drawnQrs.delete(oldest);
-    old.width = old.height = 0;
+    if (image.close) image.close();
+    else image.width = image.height = 0;
   }
 }
 
-// Draw the QR for `text` ahead, while nothing moves, at the size Request
-// last fitted by then: the next any-amount request, so opening Request has
-// only to reveal it.
-function prepareQr(text) {
-  if (!text) return;
-  setTimeout(() => {
-    const size = fittedQr * Math.ceil(window.devicePixelRatio || 1);
-    const key = `${size}:${text}`;
-    if (drawnQrs.has(key)) return;
-    const qr = drawQr(text, size);
-    if (qr.canvas.getContext("2d").getImageData(0, 0, 1, 1).data[3]) keepQr(key, qr);
-    else qr.canvas.width = qr.canvas.height = 0;
-  }, 1200);
-}
-let fittedQr = QR_SIZE;
-const QR_DRAW_DELAY = 340;
+// QRs are drawn in a worker (qr-worker.js, on an OffscreenCanvas), so the
+// page never waits for one; where there is no OffscreenCanvas, or the worker
+// could not draw (Safari caps canvas memory), on the page after the frame.
+let qrWorker;
+const asked = new Map();
+let asks = 0;
+const drawing = new Map();
 
-// `size`: its side in CSS pixels. Drawing a QR takes a moment, so it is
-// drawn once the view that shows it has slid in, not in the same frame:
-// until then the card is white with the shield, and the QR is then drawn
-// into it. Safari caps the memory all canvases take and frees one late, so
-// a canvas let go of is emptied at once; where the cap leaves an off-screen
-// QR blank, it is drawn straight into the card. A QR that changes on screen
-// (a new amount, message or courier) is drawn at once, in place, and so is
-// any QR with `instant` (one that is not the first its view shows); one that
-// only changes size keeps showing, scaled, until it is drawn again after the
-// view has slid in. `onShown`: called once the card shows a QR.
-function QrCanvas({ text, onClick, label, size: side = QR_SIZE, instant = false, onShown }) {
+function drawOnPage(text, size) {
+  const { canvas, count } = drawQr(text, size, document.createElement("canvas"));
+  if (drawn(canvas)) return { image: canvas, count };
+  canvas.width = canvas.height = 0;
+  return null;
+}
+
+// The QR for `text`, `size` pixels a side: `{ image, count }`, or null when no
+// canvas could be drawn.
+function renderQr(text, size) {
+  const key = `${size}:${text}`;
+  if (drawnQrs.has(key)) return Promise.resolve(drawnQrs.get(key));
+  if (drawing.has(key)) return drawing.get(key);
+  if (qrWorker === undefined) {
+    qrWorker = typeof OffscreenCanvas === "function" && typeof Worker === "function" ? new Worker(QR_WORKER_URL) : null;
+    if (qrWorker) qrWorker.onmessage = ({ data }) => asked.get(data.id)?.(data);
+  }
+  const done = new Promise((resolve) => {
+    if (!qrWorker) return void setTimeout(() => resolve(drawOnPage(text, size)), 0);
+    const id = ++asks;
+    asked.set(id, ({ image, count }) => {
+      asked.delete(id);
+      resolve(image ? { image, count } : drawOnPage(text, size));
+    });
+    qrWorker.postMessage({ id, text, size });
+  }).then((qr) => {
+    drawing.delete(key);
+    if (qr) keepQr(key, qr);
+    return qr;
+  });
+  drawing.set(key, done);
+  return done;
+}
+
+let fittedQr = QR_SIZE;
+
+// `size`: its side in CSS pixels. A QR drawn before shows at once. Any other
+// shows the placeholder, white with the shield, in the same frame (never the
+// QR it replaces), while it is drawn off the page's thread, and then comes in
+// from each corner. A canvas let go of is emptied at once: Safari counts it
+// against its canvas memory until then.
+function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
   const ref = useRef(null);
   const reduced = useReducedMotion();
-  // Whether this card has shown a QR yet, and the text it was last asked for.
-  const shown = useRef(false);
-  const asked = useRef(null);
-  const show = () => {
-    shown.current = true;
-    onShown?.();
-  };
   useEffect(() => {
     const canvas = ref.current;
     return () => void (canvas.width = canvas.height = 0);
@@ -518,60 +503,31 @@ function QrCanvas({ text, onClick, label, size: side = QR_SIZE, instant = false,
   useLayoutEffect(() => {
     const canvas = ref.current;
     const size = side * Math.ceil(window.devicePixelRatio || 1);
-    const resized = shown.current && asked.current === text && canvas.width > 0;
-    asked.current = text;
-    let kept = null;
-    if (resized) {
-      kept = document.createElement("canvas");
-      kept.width = kept.height = canvas.width;
-      kept.getContext("2d").drawImage(canvas, 0, 0);
-    }
     canvas.width = canvas.height = size;
     const ctx = canvas.getContext("2d");
-    const key = `${size}:${text}`;
-    if (kept) {
-      ctx.drawImage(kept, 0, 0, size, size);
-      kept.width = kept.height = 0;
-    }
-    // Drawn before: at once, unless it is this card's first, which comes in.
-    if (text && drawnQrs.has(key) && (shown.current || instant || resized || reduced)) {
-      show();
-      return void ctx.drawImage(drawnQrs.get(key).canvas, 0, 0);
-    }
-    if (text && !resized && (shown.current || instant)) {
-      show();
-      return void drawQr(text, size, canvas);
-    }
-    if (!resized) {
-      ctx.fillStyle = "#fff";
-      ctx.fillRect(0, 0, size, size);
-      ctx.fillStyle = "#000";
-      ctx.fill(qrShield(size));
-    }
+    const ready = text && drawnQrs.get(`${size}:${text}`);
+    if (ready) return void ctx.drawImage(ready.image, 0, 0);
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, size, size);
+    ctx.fillStyle = "#000";
+    ctx.fill(qrShield(size));
     if (!text) return;
+    let live = true;
     let frame;
-    const timer = setTimeout(() => {
-      show();
-      let qr = drawnQrs.get(key);
-      if (!qr) {
-        qr = drawQr(text, size);
-        if (!qr.canvas.getContext("2d").getImageData(0, 0, 1, 1).data[3]) {
-          qr.canvas.width = qr.canvas.height = 0;
-          return void drawQr(text, size, canvas);
-        }
-        keepQr(key, qr);
-      }
-      if (reduced || resized) return void ctx.drawImage(qr.canvas, 0, 0);
+    renderQr(text, size).then((qr) => {
+      if (!live) return;
+      if (!qr) return void drawQr(text, size, canvas);
+      if (reduced) return void ctx.drawImage(qr.image, 0, 0);
       const cells = qrCells(qr.count);
       let start;
       const step = (now) => {
         start ??= now;
-        if (revealQr(ctx, qr, cells, now - start)) frame = requestAnimationFrame(step);
+        if (live && revealQr(ctx, qr, cells, now - start)) frame = requestAnimationFrame(step);
       };
       frame = requestAnimationFrame(step);
-    }, QR_DRAW_DELAY);
+    });
     return () => {
-      clearTimeout(timer);
+      live = false;
       cancelAnimationFrame(frame);
     };
   }, [text, side, reduced]);
@@ -1391,9 +1347,6 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   // and tapping it again takes the amount typed and shows the QR of the
   // request for it.
   const [editing, setEditing] = useState(false);
-  // Once Request has shown a QR, the next ones (after the pad, a message or
-  // the requests) draw at once rather than in again.
-  const qrShown = useRef(false);
   const amount = useAmount({ price, initial: shown?.amount ?? 0 });
   const toggle = () => {
     if (!editing) {
@@ -1533,7 +1486,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
         ) : (
         <Slide key="qr" dir={turn} className="flex flex-col items-center gap-2.5">
           {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
-          <QrCanvas text={current ? `scsv:${current}`.toUpperCase() : link} onClick={() => copy(uri)} label="Copy payment request" size={qrSize} instant={qrShown.current} onShown={() => (qrShown.current = true)} />
+          <QrCanvas text={current ? `scsv:${current}`.toUpperCase() : link} onClick={() => copy(uri)} label="Copy payment request" size={qrSize} />
           {/* One line, with Copy or Share at its end: the courier never wraps,
               and the message gives way first. */}
           <div className="flex max-w-full items-center gap-1.5 whitespace-nowrap text-[12.5px]">
@@ -2323,9 +2276,6 @@ function App() {
     // The request issued ahead shows in the first frame; without one (the
     // wallet cannot issue one yet) a payment link shows instead.
     const issued = wallet.takeIssuedRequest();
-    // The one after it, drawn ahead for the next visit.
-    const next = wallet.nextIssuedRequest();
-    if (next) prepareQr(`scsv:${next}`.toUpperCase());
     setRequest(issued || "");
     setRequestLink(issued ? "" : offerPaymentLink());
     showTab("request");

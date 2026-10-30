@@ -768,6 +768,5 @@ export {
   storedMnemonic,
   subscribeEvents,
   takeIssuedRequest,
-  issuedRequest as nextIssuedRequest,
   unlockStored,
 };
