@@ -156,7 +156,13 @@ export function ValueFlash({
         />
       ) : null}
 
-      <span aria-hidden className="relative inline-grid overflow-x-visible overflow-y-clip">
+      {/* Room above and below for the roll (given back by the margins), faded
+          out at its edges rather than cut: a tight line box sliced the
+          rolling digits. */}
+      <span
+        aria-hidden
+        className="relative -my-[0.35em] inline-grid overflow-x-visible overflow-y-clip py-[0.35em] [mask-image:linear-gradient(to_bottom,transparent,black_0.3em,black_calc(100%-0.3em),transparent)]"
+      >
         <AnimatePresence initial={false} mode="popLayout">
           <motion.span
             key={changeId}
