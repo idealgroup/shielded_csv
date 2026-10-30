@@ -351,6 +351,8 @@ const UPLOAD_ICON = "M440-320v-326L336-542l-56-58 200-200 200 200-56 58-104-104v
 const CHECK_ICON = "M382-240 154-468l57-57 171 171 367-367 57 57-424 424Z";
 const PERSON_ICON = "M480-480q-66 0-113-47t-47-113q0-66 47-113t113-47q66 0 113 47t47 113q0 66-47 113t-113 47ZM160-160v-112q0-34 17.5-62.5T224-378q62-31 126-46.5T480-440q66 0 130 15.5T736-378q29 15 46.5 43.5T800-272v112H160Zm80-80h480v-32q0-11-5.5-20T700-306q-54-27-109-40.5T480-360q-56 0-111 13.5T260-306q-9 5-14.5 14t-5.5 20v32Zm240-320q33 0 56.5-23.5T560-640q0-33-23.5-56.5T480-720q-33 0-56.5 23.5T400-640q0 33 23.5 56.5T480-560Zm0-80Zm0 400Z";
 const ADD_ICON = "M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z";
+const MESSAGE_ICON = "M80-80v-720q0-33 23.5-56.5T160-880h640q33 0 56.5 23.5T880-800v480q0 33-23.5 56.5T800-240H240L80-80Zm126-240h594v-480H160v525l46-45Zm-46 0v-480 480Z";
+const COURIER_ICON = "M240-160q-50 0-85-35t-35-85H40v-440q0-33 23.5-56.5T120-800h560v160h120l120 160v200h-80q0 50-35 85t-85 35q-50 0-85-35t-35-85H360q0 50-35 85t-85 35Zm0-80q17 0 28.5-11.5T280-280q0-17-11.5-28.5T240-320q-17 0-28.5 11.5T200-280q0 17 11.5 28.5T240-240ZM120-360h32q17-18 39-29t49-11q27 0 49 11t39 29h272v-360H120v360Zm600 120q17 0 28.5-11.5T760-280q0-17-11.5-28.5T720-320q-17 0-28.5 11.5T680-280q0 17 11.5 28.5T720-240Zm-40-200h170l-90-120h-80v120ZM360-540Z";
 const LIST_ICON = "M280-600v-80h560v80H280Zm0 160v-80h560v80H280Zm0 160v-80h560v80H280ZM160-600q-17 0-28.5-11.5T120-640q0-17 11.5-28.5T160-680q17 0 28.5 11.5T200-640q0 17-11.5 28.5T160-600Zm0 160q-17 0-28.5-11.5T120-480q0-17 11.5-28.5T160-520q17 0 28.5 11.5T200-480q0 17-11.5 28.5T160-440Zm0 160q-17 0-28.5-11.5T120-320q0-17 11.5-28.5T160-360q17 0 28.5 11.5T200-320q0 17-11.5 28.5T160-280Z";
 const CHEVRON_LEFT_ICON = "M560-240 320-480l240-240 56 56-184 184 184 184-56 56Z";
 const CHEVRON_RIGHT_ICON = "M504-480 320-664l56-56 240 240-240 240-56-56 184-184Z";
@@ -1446,21 +1448,45 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   return (
     <>
     {header && createPortal(top, header)}
-    {/* No history while the pad is open: the amount is taken or left first. */}
+    {/* Above the tab bar: with the QR, its message, its courier and the
+        requests; with the requests, Import and the QR. Nothing while the pad
+        is open: the amount is taken or left first. */}
     {foot &&
       createPortal(
-        <>
-          <ImportProof asText />
-          <AnimatePresence initial={false}>
-            {!editing && (
-              <motion.span key="pages" {...FADE} className="inline-flex">
-                <TextAction icon={page ? QR_ICON : LIST_ICON} onClick={() => setPage(1 - page)}>
-                  {page ? "QR" : "History"}
-                </TextAction>
-              </motion.span>
-            )}
-          </AnimatePresence>
-        </>,
+        <AnimatePresence initial={false} mode="popLayout">
+          {editing ? null : page ? (
+            <motion.span key="requests" {...FADE} className="flex w-full items-center justify-between">
+              <ImportProof asText />
+              <TextAction icon={QR_ICON} onClick={() => setPage(0)}>
+                QR
+              </TextAction>
+            </motion.span>
+          ) : (
+            <motion.span key="qr" {...FADE} className="flex w-full min-w-0 items-center justify-between gap-1">
+              <MessagePart
+                value={saying ?? shown?.memo ?? ""}
+                onDone={(memo) => {
+                  setSaying(memo);
+                  return ask(taking ?? shown?.amount ?? null, memo).finally(() => setSaying(null));
+                }}
+              />
+              <CourierMenu
+                courier={courier}
+                label={via(shown) ? hostOf(via(shown)) : "No courier"}
+                onPick={(url) => {
+                  wallet.setCourier(url);
+                  setCourierState(wallet.courier());
+                  made.current = undefined;
+                  setShown(null);
+                  onCourier();
+                }}
+              />
+              <TextAction icon={LIST_ICON} onClick={() => setPage(1)}>
+                History
+              </TextAction>
+            </motion.span>
+          )}
+        </AnimatePresence>,
         foot,
       )}
     <Pager page={page}>
@@ -1488,27 +1514,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
         <Slide key="qr" dir={turn} className="flex flex-col items-center gap-2.5">
           {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
           <QrCanvas text={current ? `scsv:${current}`.toUpperCase() : link} onClick={() => copy(uri)} label="Copy payment request" size={qrSize} />
-          {/* One line, with Copy or Share at its end: the courier never wraps,
-              and the message gives way first. */}
-          <div className="flex max-w-full items-center gap-1.5 whitespace-nowrap text-[12.5px]">
-            <MessagePart
-              value={saying ?? shown?.memo ?? ""}
-              onDone={(memo) => {
-                setSaying(memo);
-                return ask(taking ?? shown?.amount ?? null, memo).finally(() => setSaying(null));
-              }}
-            />
-            <CourierMenu
-              courier={courier}
-              label={via(shown) ? hostOf(via(shown)) : "No courier"}
-              onPick={(url) => {
-                wallet.setCourier(url);
-                setCourierState(wallet.courier());
-                made.current = undefined;
-                setShown(null);
-                onCourier();
-              }}
-            />
+          <div className="flex items-center whitespace-nowrap text-[12.5px]">
             {canShare && uri ? (
               <TextAction icon={status === "copied" ? CHECK_ICON : SHARE_ICON} onClick={share}>
                 {status === "copied" ? "Copied" : "Share"}
@@ -1567,19 +1573,23 @@ function TextAction({ icon, onClick, disabled, children, label }) {
 
 // A part under the request QR is a small PressDepth with a caret, so it
 // reads as something to change.
-const PART = "h-7! max-w-full gap-1! px-2! text-[12.5px]! font-normal";
-
-function Caret() {
+// A part's trigger: a text action with its icon, its text giving way first.
+function PartAction({ icon, label, id, text }) {
   return (
-    <svg viewBox="0 0 256 256" aria-hidden="true" className="size-[9px] shrink-0" fill="none" stroke="currentColor" strokeWidth="26">
-      <polyline points="208 96 128 176 48 96" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
+    <PressDepth depth={0} aria-label={label} wrapperClassName="min-w-0 max-w-full" className={`${TEXT_ACTION} min-w-0 max-w-full`}>
+      <Icon path={icon} className="size-[14px] shrink-0" />
+      <Swap id={id} className="min-w-0 max-w-full">
+        <span className="min-w-0 truncate">{text}</span>
+      </Swap>
+    </PressDepth>
   );
 }
 
-// A part under the request QR that opens its popover: the same Popover as the courier dropdown. Closing it, by a tap
-// beside it, the part again or Escape, takes what it holds (`onClose`).
-function LinePart({ label, text, id, open, onOpen, onClose, className = "", initialFocus, children }) {
+// A part of the request above the tab bar, a text action with its icon,
+// that opens its popover upward: the same Popover as the courier's. Closing
+// it, by a tap beside it, the part again or Escape, takes what it holds
+// (`onClose`).
+function LinePart({ label, icon, text, id, open, onOpen, onClose, className = "", initialFocus, children }) {
   return (
     <Popover
       initialFocus={initialFocus}
@@ -1587,19 +1597,10 @@ function LinePart({ label, text, id, open, onOpen, onClose, className = "", init
       open={open}
       onOpenChange={(next) => (next ? onOpen() : onClose())}
       side="top"
-      align="center"
+      align="start"
       triggerClassName={className}
       className="w-[300px] p-2.5!"
-      trigger={
-        <PressDepth depth={2} aria-label={label} className={PART}>
-          <span className="flex min-w-0 items-center gap-1">
-            <Swap id={id} className="min-w-0 max-w-full">
-              <span className="min-w-0 truncate">{text}</span>
-            </Swap>
-            <Caret />
-          </span>
-        </PressDepth>
-      }
+      trigger={<PartAction icon={icon} label={label} id={id} text={text} />}
     >
       {children}
     </Popover>
@@ -1628,9 +1629,10 @@ function MessagePart({ value, onDone }) {
   return (
     <LinePart
       label="Message"
+      icon={MESSAGE_ICON}
       id={value || "none"}
       text={value ? `“${value}”` : "Message"}
-      className="min-w-0"
+      className="min-w-0 max-w-[40%]"
       initialFocus={input}
       open={open}
       onOpen={() => {
@@ -1706,20 +1708,13 @@ function CourierMenu({ courier, label, onPick }) {
           setError("");
         }
       }}
-      side="bottom"
+      side="top"
       align="center"
-      triggerClassName="min-w-0 max-w-[55%]"
+      triggerClassName="min-w-0 max-w-[40%]"
       className="w-[270px] p-2!"
       trigger={
-        // A long host gives way too, after the message, so Copy stays in view.
-        <PressDepth depth={2} aria-label={`Courier: ${label}`} wrapperClassName="min-w-0 max-w-full" className={`${PART} whitespace-nowrap`}>
-          <span className="flex min-w-0 items-center gap-1">
-            <Swap id={label} className="min-w-0 max-w-full">
-              <span className="min-w-0 truncate">{label}</span>
-            </Swap>
-            <Caret />
-          </span>
-        </PressDepth>
+        // A long host gives way, so History stays in view.
+        <PartAction icon={COURIER_ICON} label={`Courier: ${label}`} id={label} text={label} />
       }
     >
       <div className="flex flex-col gap-1.5">
