@@ -604,8 +604,11 @@ function setCourier(url) {
 }
 
 // A payment request for `amount` (none: any amount), with an optional note the payer sees, on
-// a fresh address of its own: a payment to that address answers it.
+// a fresh address of its own: a payment to that address answers it. The
+// request issued ahead takes them at once when there is one.
 function createRequest(amount, memo) {
+  const ahead = takeIssuedRequest();
+  if (ahead) return Promise.resolve(GlassWallet.with_terms(network, ahead, amount ? BigInt(amount) : undefined, memo || undefined));
   return serialized(async () =>
     withCourier(await requireWallet().new_request(amount ? BigInt(amount) : undefined, memo || undefined)),
   );

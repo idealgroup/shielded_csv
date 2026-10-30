@@ -780,6 +780,22 @@ impl GlassWallet {
         })
     }
 
+    /// `request` asking `amount` (`undefined`: any amount) with `memo`
+    /// instead, the rest kept: the same address and courier. Static, so a
+    /// request issued ahead takes an amount or a message at once.
+    pub fn with_terms(
+        network: JsValue,
+        request: String,
+        amount: Option<u64>,
+        memo: Option<String>,
+    ) -> Result<String, JsValue> {
+        let mut request =
+            PaymentRequest::parse(&request, parse_network(network)?.chain).map_err(error)?;
+        request.amount = amount.map(Value);
+        request.memo = memo;
+        request.encode().map_err(error)
+    }
+
     /// `request` naming `courier` instead (`undefined` for none), the rest
     /// kept: the same address, so a payment to either is this wallet's.
     /// Static, so changing the courier never waits for the wallet's calls.
