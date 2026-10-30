@@ -1053,14 +1053,14 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
                   <AnimatePresence initial={false} mode="popLayout">
                     {at > 0 && (
                       <motion.span key="back" {...FADE} className="flex">
-                        <PressDepth aria-label="Previous payment" onClick={() => step(-1)} className="h-9! w-9! px-0!">
+                        <PressDepth aria-label="Previous payment" onClick={() => step(-1)} className="h-10! w-10! px-0!">
                           <Icon path={CHEVRON_LEFT_ICON} className="size-[18px]" />
                         </PressDepth>
                       </motion.span>
                     )}
                     {at < payments.length - 1 ? (
                       <motion.span key="next" {...FADE} className="flex">
-                        <PressDepth aria-label="Next payment" onClick={() => step(1)} className="h-9! w-9! px-0!">
+                        <PressDepth aria-label="Next payment" onClick={() => step(1)} className="h-10! w-10! px-0!">
                           <Icon path={CHEVRON_RIGHT_ICON} className="size-[18px]" />
                         </PressDepth>
                       </motion.span>
@@ -1069,7 +1069,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
                       !recipient.link &&
                       sats > 0 && (
                         <motion.span key="add" {...FADE} className="flex">
-                          <PressDepth aria-label="Add another payee" onClick={addAnother} className="h-9! w-9! px-0!">
+                          <PressDepth aria-label="Add another payee" onClick={addAnother} className="h-10! w-10! px-0!">
                             <Icon path={ADD_ICON} className="size-[16px]" />
                           </PressDepth>
                         </motion.span>
@@ -1865,6 +1865,8 @@ function useInvite() {
 function BackupWords() {
   const [words, setWords] = useState(null);
   const [open, setOpen] = useState(false);
+  // Focus starts on the words, not on × with a ring around it.
+  const shown = useRef(null);
   const show = async () => {
     await opened;
     setWords((await wallet.storedMnemonic()).split(" "));
@@ -1876,6 +1878,7 @@ function BackupWords() {
       <Modal
         open={open}
         onClose={() => setOpen(false)}
+        initialFocusRef={shown}
         title="Your 12 backup words"
         description="Save the wallet file too: the words alone don't restore the balance. Anyone with either can spend it."
         footer={
@@ -1885,7 +1888,9 @@ function BackupWords() {
           </>
         }
       >
-        {words && <MnemonicInput words={words} onChange={() => {}} readOnly />}
+        <div ref={shown} tabIndex={-1} className="outline-none">
+          {words && <MnemonicInput words={words} onChange={() => {}} readOnly />}
+        </div>
       </Modal>
     </>
   );
