@@ -1067,7 +1067,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
         {mode === "pad" && (
           <Slide key="pad" dir={side} className="flex min-h-0 flex-1 flex-col justify-end">
             <div className="grid min-h-0 flex-1 place-items-center overflow-hidden">
-              {recipient && !recipient.link && (
+              {recipient?.address && (
                 <Swap id={`${recipient.address}:${recipient.courier}:${recipient.memo}`} className="max-w-full">
                   <RequestDetails request={recipient} />
                 </Swap>
