@@ -9,6 +9,7 @@ import {
   useState,
 } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { createPortal } from "react-dom";
 
 const EASE = [0.23, 1, 0.32, 1] as const;
 const CROSSFADE = { type: "spring", stiffness: 260, damping: 34, mass: 0.8 } as const;
@@ -356,6 +357,9 @@ export function Popover({
       >
         {trigger}
       </span>
+      {/* In the body: under a moved or scrolled ancestor, "fixed" would be
+          that ancestor's, not the viewport's. */}
+      {createPortal(
       <AnimatePresence>
         {open ? (
           <div
@@ -408,7 +412,9 @@ export function Popover({
             </motion.div>
           </div>
         ) : null}
-      </AnimatePresence>
+      </AnimatePresence>,
+      document.body,
+      )}
     </>
   );
 }
