@@ -465,7 +465,14 @@ function renderQr(text, size) {
   if (drawing.has(key)) return drawing.get(key);
   if (qrWorker === undefined) {
     qrWorker = typeof OffscreenCanvas === "function" && typeof Worker === "function" ? new Worker(QR_WORKER_URL) : null;
-    if (qrWorker) qrWorker.onmessage = ({ data }) => asked.get(data.id)?.(data);
+    if (qrWorker) {
+      qrWorker.onmessage = ({ data }) => asked.get(data.id)?.(data);
+      // A worker that cannot start answers nothing: draw on the page instead.
+      qrWorker.onerror = () => {
+        qrWorker = null;
+        for (const answer of [...asked.values()]) answer({ image: null });
+      };
+    }
   }
   const done = new Promise((resolve) => {
     if (!qrWorker) return void setTimeout(() => resolve(drawOnPage(text, size)), 0);
@@ -1333,7 +1340,6 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   useEffect(() => writeJson(SHOWN_REQUEST_KEY, shown?.request ?? null), [shown]);
   const [courier, setCourierState] = useState(() => wallet.courier());
   const current = shown ? shown.request : request;
-  const uri = current ? `web+scsv:${current}` : link;
   const { copy, status } = useCopyToClipboard();
   const share = async () => {
     try {
@@ -1387,6 +1393,10 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   // The message given, likewise shown at once: the request for it waits in
   // the wallet's queue behind the background cycle, seconds on a phone.
   const [saying, setSaying] = useState(null);
+  // None while a new amount or message waits for its request: the one on
+  // show no longer asks what the page does, so Copy and Share wait too
+  // (dimmed only when there is no request at all, not for that moment).
+  const uri = taking !== null || saying !== null ? "" : current ? `web+scsv:${current}` : link;
   const asked = editing ? amount.sats : (taking ?? shown?.amount ?? 0);
   // The QR as large as the page leaves room for: its width, less the card's
   // frame, and its height, less the line under it.
@@ -1538,17 +1548,17 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
               never the request it replaces. */}
           <QrCanvas
             text={taking !== null || saying !== null ? "" : current ? `scsv:${current}`.toUpperCase() : link}
-            onClick={() => copy(uri)}
+            onClick={() => uri && copy(uri)}
             label="Copy payment request"
             size={qrSize}
           />
           <div className="flex items-center whitespace-nowrap text-[12.5px]">
-            {canShare && uri ? (
-              <TextAction icon={status === "copied" ? CHECK_ICON : SHARE_ICON} onClick={share}>
+            {canShare && (current || link) ? (
+              <TextAction icon={status === "copied" ? CHECK_ICON : SHARE_ICON} onClick={() => uri && share()}>
                 {status === "copied" ? "Copied" : "Share"}
               </TextAction>
             ) : (
-              <TextAction icon={status === "copied" ? CHECK_ICON : COPY_ICON} onClick={() => copy(uri)} disabled={!uri}>
+              <TextAction icon={status === "copied" ? CHECK_ICON : COPY_ICON} onClick={() => uri && copy(uri)} disabled={!current && !link}>
                 {status === "copied" ? "Copied" : "Copy"}
               </TextAction>
             )}
@@ -2155,6 +2165,8 @@ function App() {
       return next;
     });
   const [request, setRequest] = useState("");
+  // A payment came in since the request was taken: it may have paid it.
+  const requestUsed = useRef(false);
   const [requestLink, setRequestLink] = useState("");
   // The top section above the tab bar, where Send puts its payment request field.
   const [sendTop, setSendTop] = useState(null);
@@ -2230,7 +2242,10 @@ function App() {
       if (!history.some((t) => t.direction === "OUTGOING" && t.status === "PENDING")) setFailure((f) => (f?.resending ? null : f));
       // A payment to the request on screen: show it arriving in Activity.
       const fresh = trackReceivedTransfers(history, seen);
-      if (fresh) setInviteNotice(null);
+      if (fresh) {
+        setInviteNotice(null);
+        requestUsed.current = true;
+      }
       if (fresh && live.current.tab === "request") showTab("activity");
     } catch {}
   }, []);
@@ -2297,6 +2312,10 @@ function App() {
   }, [screen, openSend]);
 
   const openRequest = () => {
+    // The request shown last time stays until a payment comes in: each
+    // address issued is one more for every sync to look up.
+    if (request && !requestUsed.current) return showTab("request");
+    requestUsed.current = false;
     // The request issued ahead shows in the first frame; without one (the
     // wallet cannot issue one yet) a payment link shows instead.
     const issued = wallet.takeIssuedRequest();
@@ -2433,6 +2452,7 @@ function App() {
     writeCache({ balance: wallet.DEMO_STARTING_BALANCE, transfers: [] });
     updateQueued(() => []);
     updateRequests(() => []);
+    setRequest("");
     setScreen("wallet");
   };
 
@@ -2500,6 +2520,7 @@ function App() {
               setTransfers([]);
               updateQueued(() => []);
               updateRequests(() => []);
+              setRequest("");
               setScreen("wallet");
             } catch (e) {
               throw new Error(uiError(e, "This file is not a wallet"));
@@ -2509,6 +2530,7 @@ function App() {
                 try {
                   opened = wallet.initialize(words);
                   await opened;
+                  setRequest("");
                   setScreen("wallet");
                 } catch (e) {
                   throw new Error(uiError(e, "Could not unlock wallet"));
