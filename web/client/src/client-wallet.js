@@ -368,7 +368,7 @@ async function openStored() {
   await ensureReady();
   return serialized(async () => {
     attach(await GlassWallet.open(network));
-    if (!issuedRequest()) await issueRequest(wallet);
+    await issueAhead(wallet);
   });
 }
 
@@ -389,7 +389,7 @@ async function createFresh() {
     attach(created.wallet);
     // Demo bootstrap: there is no bridge yet, so a new wallet starts funded.
     if (DEMO_STARTING_BALANCE > 0) await wallet.mint(BigInt(DEMO_STARTING_BALANCE));
-    await issueRequest(wallet);
+    await issueAhead(wallet);
     return created;
   });
 }
@@ -420,7 +420,7 @@ async function restoreKeyfile(file) {
     GlassWallet.import_keyfile(bytes);
     localStorage.removeItem(NEXT_REQUEST_KEY);
     attach(await GlassWallet.open(network));
-    await issueRequest(wallet);
+    await issueAhead(wallet);
   });
 }
 
@@ -525,33 +525,55 @@ async function getHistory(limit = 20) {
   return { transfers: [...announced, ...transfers].slice(0, limit) };
 }
 
-// The payment request issued ahead, for this network: one is always kept
-// in storage so the Request screen shows it at once, even before the wasm
-// has loaded. Its address is issued and saved in the keyfile like any
-// other, so payments to it are received.
-function issuedRequest() {
+// Payment requests issued ahead, for this network: a few are kept in
+// storage, so the Request screen shows one at once, even before the wasm has
+// loaded, and a new amount or message takes another at once even while the
+// wallet's queue is busy. Their addresses are issued and saved in the keyfile
+// like any other, so payments to them are received.
+const AHEAD = 3;
+
+function issued() {
   try {
-    const { request, courier, chain } = JSON.parse(localStorage.getItem(NEXT_REQUEST_KEY));
-    if (courier === network.courier && chain === network.chain) return request;
+    const { request, requests = [request], courier, chain } = JSON.parse(localStorage.getItem(NEXT_REQUEST_KEY));
+    if (courier === network.courier && chain === network.chain) return requests.filter(Boolean);
   } catch {}
-  return null;
+  return [];
+}
+
+function keepIssued(requests) {
+  if (!requests.length) return localStorage.removeItem(NEXT_REQUEST_KEY);
+  localStorage.setItem(NEXT_REQUEST_KEY, JSON.stringify({ requests, courier: network.courier, chain: network.chain }));
+}
+
+function issuedRequest() {
+  return issued()[0] ?? null;
 }
 
 async function issueRequest(w) {
   // Under the courier set now, should it have changed while this waited.
   const request = withCourier(await w.new_request(undefined, undefined));
-  localStorage.setItem(
-    NEXT_REQUEST_KEY,
-    JSON.stringify({ request, courier: network.courier, chain: network.chain }),
-  );
+  keepIssued([...issued(), request]);
 }
 
-// The request issued ahead, handed out once; the next is issued behind it.
+// Issue requests ahead until there are `AHEAD`, inside a wallet call (as the
+// wallet opens, before the background cycle's calls queue up).
+async function issueAhead(w) {
+  for (let n = issued().length; n < AHEAD; n++) await issueRequest(w);
+}
+
+// Issue requests ahead, in the wallet's queue, until there are `AHEAD`.
+function topUpIssued() {
+  for (let n = issued().length; n < AHEAD; n++) {
+    serialized(() => (issued().length < AHEAD ? issueRequest(requireWallet()) : undefined)).catch(() => {});
+  }
+}
+
+// A request issued ahead, handed out once; another is issued behind it.
 // `null` when none is stored yet: `createLightningInvoice` makes one then.
 function takeIssuedRequest() {
-  const request = issuedRequest();
-  localStorage.removeItem(NEXT_REQUEST_KEY);
-  serialized(() => issueRequest(requireWallet())).catch(() => {});
+  const [request = null, ...rest] = issued();
+  keepIssued(rest);
+  topUpIssued();
   return request;
 }
 
@@ -593,10 +615,8 @@ function setCourier(url) {
   localStorage.setItem(COURIER_KEY, JSON.stringify({ courier: chosen }));
   if (chosen) localStorage.setItem(COURIERS_KEY, JSON.stringify(couriersUsed()));
   try {
-    const ahead = JSON.parse(localStorage.getItem(NEXT_REQUEST_KEY));
-    if (ahead?.request) {
-      localStorage.setItem(NEXT_REQUEST_KEY, JSON.stringify({ ...ahead, request: withCourier(ahead.request), courier: chosen }));
-    }
+    const { request, requests = [request], chain } = JSON.parse(localStorage.getItem(NEXT_REQUEST_KEY));
+    if (chain === network.chain) keepIssued(requests.filter(Boolean).map(withCourier));
   } catch {
     localStorage.removeItem(NEXT_REQUEST_KEY);
   }
