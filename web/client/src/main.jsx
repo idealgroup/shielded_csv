@@ -489,11 +489,14 @@ let fittedQr = QR_SIZE;
 // `size`: its side in CSS pixels. A QR drawn before shows at once. Any other
 // shows the placeholder, white with the shield, in the same frame (never the
 // QR it replaces), while it is drawn off the page's thread, and then comes in
-// from each corner. A canvas let go of is emptied at once: Safari counts it
-// against its canvas memory until then.
+// from each corner. One that only changes size keeps showing, scaled, until
+// it is drawn at the new size. A canvas let go of is emptied at once: Safari
+// counts it against its canvas memory until then.
 function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
   const ref = useRef(null);
   const reduced = useReducedMotion();
+  // The text of the QR the card shows (drawn or coming in), or null.
+  const showing = useRef(null);
   useEffect(() => {
     const canvas = ref.current;
     return () => void (canvas.width = canvas.height = 0);
@@ -501,21 +504,39 @@ function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
   useLayoutEffect(() => {
     const canvas = ref.current;
     const size = side * Math.ceil(window.devicePixelRatio || 1);
+    const resized = !!text && showing.current === text && canvas.width > 0;
+    let kept = null;
+    if (resized) {
+      kept = document.createElement("canvas");
+      kept.width = kept.height = canvas.width;
+      kept.getContext("2d").drawImage(canvas, 0, 0);
+    }
     canvas.width = canvas.height = size;
     const ctx = canvas.getContext("2d");
     const ready = text && drawnQrs.get(`${size}:${text}`);
-    if (ready) return void ctx.drawImage(ready.image, 0, 0);
-    ctx.fillStyle = "#fff";
-    ctx.fillRect(0, 0, size, size);
-    ctx.fillStyle = "#000";
-    ctx.fill(qrShield(size));
+    if (kept) {
+      ctx.drawImage(kept, 0, 0, size, size);
+      kept.width = kept.height = 0;
+    }
+    if (ready) {
+      showing.current = text;
+      return void ctx.drawImage(ready.image, 0, 0);
+    }
+    if (!resized) {
+      showing.current = null;
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, size, size);
+      ctx.fillStyle = "#000";
+      ctx.fill(qrShield(size));
+    }
     if (!text) return;
     let live = true;
     let frame;
     renderQr(text, size).then((qr) => {
       if (!live) return;
+      showing.current = text;
       if (!qr) return void drawQr(text, size, canvas);
-      if (reduced) return void ctx.drawImage(qr.image, 0, 0);
+      if (reduced || resized) return void ctx.drawImage(qr.image, 0, 0);
       const cells = qrCells(qr.count);
       let start;
       const step = (now) => {
@@ -1431,7 +1452,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
             </Swap>
           </span>
         </span>
-        <span className="h-5 text-[14px] font-normal">
+        <span className="h-5 whitespace-nowrap text-[14px] font-normal">
           <Swap id={editing ? "editing" : asked ? "asked" : "any"}>
             {editing
               ? amount.inUsd
@@ -1513,7 +1534,14 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
         ) : (
         <Slide key="qr" dir={turn} className="flex flex-col items-center gap-2.5">
           {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
-          <QrCanvas text={current ? `scsv:${current}`.toUpperCase() : link} onClick={() => copy(uri)} label="Copy payment request" size={qrSize} />
+          {/* While a new amount or message becomes a request, the placeholder,
+              never the request it replaces. */}
+          <QrCanvas
+            text={taking !== null || saying !== null ? "" : current ? `scsv:${current}`.toUpperCase() : link}
+            onClick={() => copy(uri)}
+            label="Copy payment request"
+            size={qrSize}
+          />
           <div className="flex items-center whitespace-nowrap text-[12.5px]">
             {canShare && uri ? (
               <TextAction icon={status === "copied" ? CHECK_ICON : SHARE_ICON} onClick={share}>
