@@ -471,10 +471,13 @@ const QR_DRAW_DELAY = 340;
 // until then the card is white with the shield, and the QR is then drawn
 // into it. Safari caps the memory all canvases take and frees one late, so
 // a canvas let go of is emptied at once; where the cap leaves an off-screen
-// QR blank, it is drawn straight into the card.
+// QR blank, it is drawn straight into the card. A QR that changes on screen
+// (a new amount, message or courier) is drawn at once, in place.
 function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
   const ref = useRef(null);
   const reduced = useReducedMotion();
+  // Whether this card has shown a QR yet.
+  const shown = useRef(false);
   useEffect(() => {
     const canvas = ref.current;
     return () => void (canvas.width = canvas.height = 0);
@@ -485,7 +488,11 @@ function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
     canvas.width = canvas.height = size;
     const ctx = canvas.getContext("2d");
     const key = `${size}:${text}`;
-    if (text && drawnQrs.has(key)) return void ctx.drawImage(drawnQrs.get(key).canvas, 0, 0);
+    if (text && drawnQrs.has(key)) {
+      shown.current = true;
+      return void ctx.drawImage(drawnQrs.get(key).canvas, 0, 0);
+    }
+    if (text && shown.current) return void drawQr(text, size, canvas);
     ctx.fillStyle = "#fff";
     ctx.fillRect(0, 0, size, size);
     ctx.fillStyle = "#000";
@@ -493,6 +500,7 @@ function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
     if (!text) return;
     let frame;
     const timer = setTimeout(() => {
+      shown.current = true;
       const qr = drawQr(text, size);
       if (!qr.canvas.getContext("2d").getImageData(0, 0, 1, 1).data[3]) {
         qr.canvas.width = qr.canvas.height = 0;
@@ -720,44 +728,51 @@ function hasContacts(contacts) {
   return payableContacts(contacts).length > 0;
 }
 
-// Send's address book. It shows only once there is a named payee.
+// Send's address book, in a modal like the backup words. It shows only once
+// there is a named payee.
 function ContactPicker({ contacts, onPick }) {
   const [open, setOpen] = useState(false);
   const named = payableContacts(contacts);
   if (!named.length) return null;
   return (
-    <Popover
-      label="Contacts"
-      open={open}
-      onOpenChange={setOpen}
-      side="bottom"
-      align="end"
-      className="max-h-[240px] w-[200px] overflow-y-auto p-2!"
-      trigger={
-        <PressDepth aria-label="Contacts">
-          <Icon path={PERSON_ICON} className="size-[18px]" />
-        </PressDepth>
-      }
-    >
-      <div className="flex flex-col gap-1.5">
-        {named.map((c) => (
-          <PressDepth
-            key={c.request}
-            onClick={() => {
-              setOpen(false);
-              onPick(c.request);
-            }}
-            className="w-full justify-start!"
-          >
-            {c.name}
-          </PressDepth>
-        ))}
-      </div>
-    </Popover>
+    <>
+      <PressDepth aria-label="Contacts" onClick={() => setOpen(true)}>
+        <Icon path={PERSON_ICON} className="size-[18px]" />
+      </PressDepth>
+      <Modal open={open} onClose={() => setOpen(false)} title="Contacts">
+        <div className="flex flex-col gap-2">
+          {named.map((c) => (
+            <PressDepth
+              key={c.request}
+              onClick={() => {
+                setOpen(false);
+                onPick(c.request);
+              }}
+              className="w-full justify-start!"
+            >
+              {c.name}
+            </PressDepth>
+          ))}
+        </div>
+      </Modal>
+    </>
   );
 }
 
 // What to do next, as a numbered list for the top section above the tab bar.
+function Steps({ items }) {
+  return (
+    <ol className="flex flex-col gap-2">
+      {items.map((item, i) => (
+        <li key={item} className="flex items-center gap-3 text-[13.5px]">
+          <span className="grid size-6 shrink-0 place-items-center rounded-[7px] border border-black text-[12px] font-semibold tabular-nums dark:border-white">{i + 1}</span>
+          <span>{item}</span>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
 // Send: the number pad straight away, with the request it pays in the top
 // section above the tab bar (typed, pasted, scanned, or from a friend who
 // scans an invite), then slide to send.
@@ -994,8 +1009,14 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
         </div>
       </Slide>
     ) : (
-      <Slide key={mode} dir={side} className="absolute inset-0 grid place-items-center pb-4 text-[15px] font-semibold">
-        {mode === "scan" ? "Scan a payment QR" : "Your friend scans this"}
+      <Slide key={mode} dir={side} className="absolute inset-0 grid place-items-center pb-4">
+        <Steps
+          items={
+            mode === "scan"
+              ? ["Point the camera at a payment QR", "Pick the amount and slide to send"]
+              : ["Your friend scans this code", "A wallet opens on their phone", "You pick the amount and send"]
+          }
+        />
       </Slide>
     );
 
