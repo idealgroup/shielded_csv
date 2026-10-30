@@ -1801,7 +1801,7 @@ function InviteQr({ onBack, onReceiverReady }) {
 
   return (
     <div className="flex flex-col items-center gap-3">
-      <QrCanvas text={link} onClick={() => copier.copy(link)} label="Copy invite link" />
+      <QrCanvas text={link} onClick={() => copier.copy(link)} label="Copy invite link" size={fittedQr} />
       {status && <p className="text-center text-[12.5px] text-black dark:text-white">{status}</p>}
       <div className="flex gap-2">
         <PressDepth onClick={onBack}>Back</PressDepth>
@@ -1951,6 +1951,8 @@ function ContactLabel({ tx, contacts, onName, onPay }) {
       }}
       side="bottom"
       align="start"
+      // Below the row's other lines (its description and time), not over them.
+      offset={8 + 18 * (historyDescription(tx) ? 2 : 1)}
       className="w-[248px] p-2.5!"
       trigger={
         <PressDepth depth={0} className="h-auto! justify-start! border-0! px-0! text-[14px]!">
