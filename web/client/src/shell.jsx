@@ -60,7 +60,9 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
   return (
     <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
       <div className="flex h-full max-h-[524px] min-h-0 flex-col">
-        <div className="relative h-[92px] shrink-0 overflow-hidden">
+        {/* Clipped at the sides only, where the top sections slide in and out:
+            a digit rolling above or below the line must not be cut. */}
+        <div className="relative h-[92px] shrink-0 overflow-x-clip">
           {top}
         </div>
         <div className="h-2 shrink-0" />
