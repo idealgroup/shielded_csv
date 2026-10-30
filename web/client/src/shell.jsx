@@ -3,7 +3,7 @@
 // (build.mjs), so Create on a first visit shows the wallet at once, before
 // any script has run.
 
-import { useLayoutEffect, useRef } from "react";
+import { useCallback, useRef } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { HoldToConfirm } from "./components/interior/hold-to-confirm";
 import { PressDepth } from "./components/interior/press-depth";
@@ -84,15 +84,17 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
   );
 }
 
-// Keep the element `ref` names, an inline box on one line, at `max` pixels or
-// smaller, as wide as `bound` (its parent by default) allows, less `inset`
-// pixels: a large amount shrinks rather than wrapping or being cut off. It
-// fits again when its content or the space for it changes size.
-export function useFit(ref, max, bound, inset = 0) {
-  useLayoutEffect(() => {
-    const el = ref.current;
-    const box = bound?.current ?? el?.parentElement;
-    if (!el || !box) return;
+// A ref for an inline box on one line that keeps it at `max` pixels or
+// smaller, as wide as `bound(el)` (its parent by default) allows, less
+// `inset` pixels: a large amount shrinks rather than wrapping or being cut
+// off. It fits again when its content or the space for it changes size.
+export function useFit(max, bound = (el) => el.parentElement, inset = 0) {
+  const stop = useRef(null);
+  return useCallback((el) => {
+    stop.current?.();
+    stop.current = null;
+    if (!el) return;
+    const box = bound(el);
     const fit = () => {
       el.style.fontSize = `${max}px`;
       const { paddingLeft, paddingRight } = getComputedStyle(box);
@@ -103,13 +105,12 @@ export function useFit(ref, max, bound, inset = 0) {
     const watch = new ResizeObserver(fit);
     watch.observe(el);
     watch.observe(box);
-    return () => watch.disconnect();
+    stop.current = () => watch.disconnect();
   }, [max]);
 }
 
 export function Balance({ balance, usd }) {
-  const figure = useRef(null);
-  useFit(figure, 44);
+  const figure = useFit(44);
   return (
     <section className="flex h-full flex-col items-center justify-center gap-1 pb-4">
       {/* Hidden only until a wallet without a cached balance first opens. */}

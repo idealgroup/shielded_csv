@@ -1191,8 +1191,7 @@ function useAmount({ price, initial = 0, limit = () => false, fixed = false }) {
 // The amount over the number pad: the figure, the line `sub` under it, and
 // the currency toggle with `side` before it.
 function AmountLine({ amount, price, side, sub }) {
-  const figure = useRef(null);
-  useFit(figure, 34);
+  const figure = useFit(34);
   return (
     <div className="flex items-center justify-between gap-3 pb-2">
       <div ref={amount.scope} className="min-w-0 flex-1 tabular-nums">
@@ -1392,11 +1391,9 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   // The figure rolls the way it moves (interior's ValueFlash) as it is typed
   // and taken; being typed, it has a blinking caret after it. A large one
   // shrinks to the width of the top section (less the button's padding).
-  const topBox = useRef(null);
-  const figure = useRef(null);
-  useFit(figure, 44, topBox, 24);
+  const figure = useFit(44, (el) => el.closest("button").parentElement, 24);
   const top = (
-    <div ref={topBox} className="flex h-full items-center justify-center pb-4">
+    <div className="flex h-full items-center justify-center pb-4">
       <PressDepth
         depth={0}
         tilt={3}
