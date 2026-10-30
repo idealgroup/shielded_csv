@@ -474,13 +474,14 @@ function keepQr(key, qr) {
   }
 }
 
-// Draw the QR for `text` at `side` ahead, while nothing moves: the next
-// any-amount request, so opening Request has only to reveal it.
-function prepareQr(text, side) {
-  const size = side * Math.ceil(window.devicePixelRatio || 1);
-  const key = `${size}:${text}`;
-  if (!text || drawnQrs.has(key)) return;
+// Draw the QR for `text` ahead, while nothing moves, at the size Request
+// last fitted by then: the next any-amount request, so opening Request has
+// only to reveal it.
+function prepareQr(text) {
+  if (!text) return;
   setTimeout(() => {
+    const size = fittedQr * Math.ceil(window.devicePixelRatio || 1);
+    const key = `${size}:${text}`;
     if (drawnQrs.has(key)) return;
     const qr = drawQr(text, size);
     if (qr.canvas.getContext("2d").getImageData(0, 0, 1, 1).data[3]) keepQr(key, qr);
@@ -2324,7 +2325,7 @@ function App() {
     const issued = wallet.takeIssuedRequest();
     // The one after it, drawn ahead for the next visit.
     const next = wallet.nextIssuedRequest();
-    if (next) prepareQr(`scsv:${next}`.toUpperCase(), fittedQr);
+    if (next) prepareQr(`scsv:${next}`.toUpperCase());
     setRequest(issued || "");
     setRequestLink(issued ? "" : offerPaymentLink());
     showTab("request");
