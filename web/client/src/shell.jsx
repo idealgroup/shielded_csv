@@ -95,17 +95,29 @@ export function useFit(max, bound = (el) => el.parentElement, inset = 0) {
     stop.current = null;
     if (!el) return;
     const box = bound(el);
+    let frame = 0;
+    // Its width scales with its size, so the width at `max` follows from the
+    // width now; the size is written only when it changes.
     const fit = () => {
-      el.style.fontSize = `${max}px`;
       const { paddingLeft, paddingRight } = getComputedStyle(box);
       const room = box.clientWidth - parseFloat(paddingLeft) - parseFloat(paddingRight) - inset;
-      if (room > 0 && el.scrollWidth > room) el.style.fontSize = `${Math.floor((max * room * 10) / el.scrollWidth) / 10}px`;
+      const size = parseFloat(getComputedStyle(el).fontSize);
+      const natural = (el.scrollWidth * max) / size;
+      const next = room > 0 && natural > room ? Math.floor((max * room * 10) / natural) / 10 : max;
+      if (Math.abs(next - size) > 0.05) el.style.fontSize = `${next}px`;
     };
     fit();
-    const watch = new ResizeObserver(fit);
+    // On the next frame: a size written inside the observer would resize what it watches.
+    const watch = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(fit);
+    });
     watch.observe(el);
     watch.observe(box);
-    stop.current = () => watch.disconnect();
+    stop.current = () => {
+      cancelAnimationFrame(frame);
+      watch.disconnect();
+    };
   }, [max]);
 }
 
