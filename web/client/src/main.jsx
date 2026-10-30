@@ -29,7 +29,7 @@ import { ValueFlash } from "./components/interior/value-flash";
 import { MnemonicInput } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
 import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
-import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, formatDigits, pickFile } from "./shell.jsx";
+import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, formatDigits, pickFile, useFit } from "./shell.jsx";
 
 const CACHE_KEY = "glass_app_cache";
 const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
@@ -1191,10 +1191,12 @@ function useAmount({ price, initial = 0, limit = () => false, fixed = false }) {
 // The amount over the number pad: the figure, the line `sub` under it, and
 // the currency toggle with `side` before it.
 function AmountLine({ amount, price, side, sub }) {
+  const figure = useRef(null);
+  useFit(figure, 34);
   return (
     <div className="flex items-center justify-between gap-3 pb-2">
       <div ref={amount.scope} className="min-w-0 flex-1 tabular-nums">
-        <div className="truncate text-[34px] font-semibold leading-tight tracking-tight">
+        <div ref={figure} className="inline-flex whitespace-nowrap text-[34px] font-semibold leading-tight tracking-tight">
           <Swap id={amount.inUsd ? "usd" : "btc"}>
             <Typed text={amount.inUsd ? formatCurrencyCentsInput(amount.amountStr) : formatBtc(amount.sats)} />
           </Swap>
@@ -1388,9 +1390,13 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   // reduced motion they only fade.
   const turn = useReducedMotion() ? 0 : editing ? 1 : -1;
   // The figure rolls the way it moves (interior's ValueFlash) as it is typed
-  // and taken; being typed, it has a blinking caret after it.
+  // and taken; being typed, it has a blinking caret after it. A large one
+  // shrinks to the width of the top section (less the button's padding).
+  const topBox = useRef(null);
+  const figure = useRef(null);
+  useFit(figure, 44, topBox, 24);
   const top = (
-    <div className="flex h-full items-center justify-center pb-4">
+    <div ref={topBox} className="flex h-full items-center justify-center pb-4">
       <PressDepth
         depth={0}
         tilt={3}
@@ -1398,31 +1404,33 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
         aria-label={editing ? "Take this amount" : "Change the amount"}
         className="h-auto! flex-col! gap-1! border-0! px-3! py-1!"
       >
-        <span ref={amount.scope} className="flex items-center text-[44px] font-semibold leading-none tracking-tight tabular-nums">
-          <Swap id={editing && amount.inUsd ? "usd" : "btc"}>
-            {editing && amount.inUsd ? (
-              <>
-                <Typed text={formatCurrencyCentsInput(amount.amountStr)} />
-                <span className="ml-1 inline-flex">
-                  <TextCaret />
-                </span>
-              </>
-            ) : (
-              <>
-                {/* As wide as the arrow's slot on the right, as on Activity, so the digits are centred. */}
-                <span aria-hidden className="w-[calc(1em+0.375rem)] pr-[0.2em] text-right">
-                  ₿
-                </span>
-                <ValueFlash
-                  value={asked}
-                  format={formatDigits}
-                  label="Requested in ₿"
-                  trailing={editing ? <TextCaret /> : undefined}
-                  className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight"
-                />
-              </>
-            )}
-          </Swap>
+        <span ref={figure} className="inline-flex whitespace-nowrap text-[44px]">
+          <span ref={amount.scope} className="flex items-center text-[1em] font-semibold leading-none tracking-tight tabular-nums">
+            <Swap id={editing && amount.inUsd ? "usd" : "btc"}>
+              {editing && amount.inUsd ? (
+                <>
+                  <Typed text={formatCurrencyCentsInput(amount.amountStr)} />
+                  <span className="ml-1 inline-flex">
+                    <TextCaret />
+                  </span>
+                </>
+              ) : (
+                <>
+                  {/* As wide as the arrow's slot on the right, as on Activity, so the digits are centred. */}
+                  <span aria-hidden className="w-[calc(1em+0.375rem)] pr-[0.2em] text-right">
+                    ₿
+                  </span>
+                  <ValueFlash
+                    value={asked}
+                    format={formatDigits}
+                    label="Requested in ₿"
+                    trailing={editing ? <TextCaret /> : undefined}
+                    className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight"
+                  />
+                </>
+              )}
+            </Swap>
+          </span>
         </span>
         <span className="h-5 text-[14px] font-normal">
           <Swap id={editing ? "editing" : asked ? "asked" : "any"}>

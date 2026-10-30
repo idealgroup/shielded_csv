@@ -3,6 +3,7 @@
 // (build.mjs), so Create on a first visit shows the wallet at once, before
 // any script has run.
 
+import { useLayoutEffect, useRef } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { HoldToConfirm } from "./components/interior/hold-to-confirm";
 import { PressDepth } from "./components/interior/press-depth";
@@ -83,7 +84,32 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
   );
 }
 
+// Keep the element `ref` names, an inline box on one line, at `max` pixels or
+// smaller, as wide as `bound` (its parent by default) allows, less `inset`
+// pixels: a large amount shrinks rather than wrapping or being cut off. It
+// fits again when its content or the space for it changes size.
+export function useFit(ref, max, bound, inset = 0) {
+  useLayoutEffect(() => {
+    const el = ref.current;
+    const box = bound?.current ?? el?.parentElement;
+    if (!el || !box) return;
+    const fit = () => {
+      el.style.fontSize = `${max}px`;
+      const { paddingLeft, paddingRight } = getComputedStyle(box);
+      const room = box.clientWidth - parseFloat(paddingLeft) - parseFloat(paddingRight) - inset;
+      if (room > 0 && el.scrollWidth > room) el.style.fontSize = `${Math.floor((max * room * 10) / el.scrollWidth) / 10}px`;
+    };
+    fit();
+    const watch = new ResizeObserver(fit);
+    watch.observe(el);
+    watch.observe(box);
+    return () => watch.disconnect();
+  }, [max]);
+}
+
 export function Balance({ balance, usd }) {
+  const figure = useRef(null);
+  useFit(figure, 44);
   return (
     <section className="flex h-full flex-col items-center justify-center gap-1 pb-4">
       {/* Hidden only until a wallet without a cached balance first opens. */}
@@ -94,7 +120,8 @@ export function Balance({ balance, usd }) {
         animate={{ opacity: balance === null ? 0 : 1 }}
         transition={IN}
         aria-hidden={balance === null}
-        className="flex items-center text-[44px] leading-none"
+        ref={figure}
+        className="inline-flex items-center whitespace-nowrap text-[44px] leading-none"
       >
         <span aria-hidden className="w-[calc(1em+0.375rem)] pr-[0.2em] text-right font-semibold tracking-tight">
           ₿
