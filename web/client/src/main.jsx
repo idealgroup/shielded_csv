@@ -10,7 +10,7 @@
 // pending row in Activity while the screen moves on. The wasm loads underneath; calls
 // that need it wait on `opened`.
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useAnimate, useIsPresent, useReducedMotion } from "motion/react";
@@ -862,7 +862,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
         amount.set(fixed);
       }
       const named = contacts[request.address]?.name;
-      setStatus(named ? `To ${named}` : request.memo || "");
+      setStatus(named ? `To ${named}` : "");
       setRecipientError("");
       setRecipient(request);
     } catch (e) {
@@ -1066,6 +1066,13 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
         )}
         {mode === "pad" && (
           <Slide key="pad" dir={side} className="flex min-h-0 flex-1 flex-col justify-end">
+            <div className="grid min-h-0 flex-1 place-items-center overflow-hidden">
+              {recipient && !recipient.link && (
+                <Swap id={`${recipient.address}:${recipient.courier}:${recipient.memo}`} className="max-w-full">
+                  <RequestDetails request={recipient} />
+                </Swap>
+              )}
+            </div>
             <AmountLine
               amount={amount}
               price={price}
@@ -1128,6 +1135,26 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
         )}
       </AnimatePresence>
     </>
+  );
+}
+
+// What the payment request on Send's pad is: the address it pays (its start
+// and end), the courier the proof goes to, and the payee's message.
+function RequestDetails({ request }) {
+  const rows = [
+    ["Address", `${request.address.slice(0, 10)}…${request.address.slice(-10)}`],
+    ["Courier", request.courier ? hostOf(request.courier) : "None"],
+    request.memo && ["Message", request.memo],
+  ].filter(Boolean);
+  return (
+    <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-[13px]">
+      {rows.map(([term, value]) => (
+        <Fragment key={term}>
+          <dt>{term}</dt>
+          <dd className="truncate font-medium tabular-nums">{value}</dd>
+        </Fragment>
+      ))}
+    </dl>
   );
 }
 
