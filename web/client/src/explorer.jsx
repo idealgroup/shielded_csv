@@ -468,13 +468,6 @@ function Yours({ mine, blocks, pending, focus }) {
       }
     })();
   }, [list.join(), loaded, pending]);
-  if (!list.length) {
-    return (
-      <Frame>
-        <Empty>No sigils from this wallet yet</Empty>
-      </Frame>
-    );
-  }
   const state = (n) =>
     where(n) ? (where(n).number ? `Block ${formatDigits(where(n).number)}` : `DA block ${formatDigits(where(n).height)}`) : flying.has(n) ? "In the mempool" : queued.has(n) ? "Preconfirmed" : "Not landed yet";
   const txid = open ? where(open)?.txid : undefined;
@@ -489,6 +482,13 @@ function Yours({ mine, blocks, pending, focus }) {
     if (!where(n)) shownBare.current.add(n);
     return shownBare.current.has(n) || where(n).txid in bundles;
   };
+  if (!list.length) {
+    return (
+      <Frame>
+        <Empty>No sigils from this wallet yet</Empty>
+      </Frame>
+    );
+  }
   return (
     <Frame>
       <ul className="relative">
