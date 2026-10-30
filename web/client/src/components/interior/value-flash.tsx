@@ -161,7 +161,7 @@ export function ValueFlash({
           rolling digits. */}
       <span
         aria-hidden
-        className="relative -my-[0.35em] inline-grid overflow-x-visible overflow-y-clip py-[0.35em] [mask-image:linear-gradient(to_bottom,transparent,black_0.3em,black_calc(100%-0.3em),transparent)]"
+        className="relative -my-[0.22em] inline-grid overflow-x-visible overflow-y-clip py-[0.22em] [mask-image:linear-gradient(to_bottom,transparent,black_0.2em,black_calc(100%-0.2em),transparent)]"
       >
         <AnimatePresence initial={false} mode="popLayout">
           <motion.span
