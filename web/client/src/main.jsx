@@ -463,6 +463,30 @@ function revealQr(ctx, qr, cells, t) {
 
 // The QRs drawn so far (a few): one drawn before shows at once.
 const drawnQrs = new Map();
+
+// Keep `qr` as drawn for `key`, emptying the oldest kept beyond three.
+function keepQr(key, qr) {
+  drawnQrs.set(key, qr);
+  if (drawnQrs.size > 3) {
+    const [oldest, { canvas: old }] = drawnQrs.entries().next().value;
+    drawnQrs.delete(oldest);
+    old.width = old.height = 0;
+  }
+}
+
+// Draw the QR for `text` at `side` ahead, while nothing moves: the next
+// any-amount request, so opening Request has only to reveal it.
+function prepareQr(text, side) {
+  const size = side * Math.ceil(window.devicePixelRatio || 1);
+  const key = `${size}:${text}`;
+  if (!text || drawnQrs.has(key)) return;
+  setTimeout(() => {
+    if (drawnQrs.has(key)) return;
+    const qr = drawQr(text, size);
+    if (qr.canvas.getContext("2d").getImageData(0, 0, 1, 1).data[3]) keepQr(key, qr);
+    else qr.canvas.width = qr.canvas.height = 0;
+  }, 1200);
+}
 let fittedQr = QR_SIZE;
 const QR_DRAW_DELAY = 340;
 
@@ -508,7 +532,8 @@ function QrCanvas({ text, onClick, label, size: side = QR_SIZE, instant = false,
       ctx.drawImage(kept, 0, 0, size, size);
       kept.width = kept.height = 0;
     }
-    if (text && drawnQrs.has(key)) {
+    // Drawn before: at once, unless it is this card's first, which comes in.
+    if (text && drawnQrs.has(key) && (shown.current || instant || resized || reduced)) {
       show();
       return void ctx.drawImage(drawnQrs.get(key).canvas, 0, 0);
     }
@@ -526,16 +551,14 @@ function QrCanvas({ text, onClick, label, size: side = QR_SIZE, instant = false,
     let frame;
     const timer = setTimeout(() => {
       show();
-      const qr = drawQr(text, size);
-      if (!qr.canvas.getContext("2d").getImageData(0, 0, 1, 1).data[3]) {
-        qr.canvas.width = qr.canvas.height = 0;
-        return void drawQr(text, size, canvas);
-      }
-      drawnQrs.set(key, qr);
-      if (drawnQrs.size > 3) {
-        const [oldest, { canvas: old }] = drawnQrs.entries().next().value;
-        drawnQrs.delete(oldest);
-        old.width = old.height = 0;
+      let qr = drawnQrs.get(key);
+      if (!qr) {
+        qr = drawQr(text, size);
+        if (!qr.canvas.getContext("2d").getImageData(0, 0, 1, 1).data[3]) {
+          qr.canvas.width = qr.canvas.height = 0;
+          return void drawQr(text, size, canvas);
+        }
+        keepQr(key, qr);
       }
       if (reduced || resized) return void ctx.drawImage(qr.canvas, 0, 0);
       const cells = qrCells(qr.count);
@@ -1087,7 +1110,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
         )}
         {mode === "pad" && (
           <Slide key="pad" dir={side} className="flex min-h-0 flex-1 flex-col justify-end">
-            <div className="grid min-h-0 flex-1 place-items-center overflow-hidden">
+            <div className="flex min-h-0 flex-1 flex-col justify-center overflow-hidden">
               {recipient?.address && (
                 <Swap id={`${recipient.address}:${recipient.courier}:${recipient.memo}`} className="max-w-full">
                   <RequestDetails request={recipient} />
@@ -1165,7 +1188,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
 function RequestDetails({ request }) {
   const via = request.courier ? hostOf(request.courier) : "No courier";
   return (
-    <div className="flex max-w-full flex-col items-center gap-0.5 text-center text-[13px]">
+    <div className="flex max-w-full flex-col items-start gap-0.5 text-[13px]">
       <span className="font-medium tabular-nums">{`${request.address.slice(0, 10)}…${request.address.slice(-10)}`}</span>
       <span className="max-w-full truncate">{request.memo ? `${via} · “${request.memo}”` : via}</span>
     </div>
@@ -2299,6 +2322,9 @@ function App() {
     // The request issued ahead shows in the first frame; without one (the
     // wallet cannot issue one yet) a payment link shows instead.
     const issued = wallet.takeIssuedRequest();
+    // The one after it, drawn ahead for the next visit.
+    const next = wallet.nextIssuedRequest();
+    if (next) prepareQr(`scsv:${next}`.toUpperCase(), fittedQr);
     setRequest(issued || "");
     setRequestLink(issued ? "" : offerPaymentLink());
     showTab("request");
