@@ -472,8 +472,9 @@ const QR_DRAW_DELAY = 340;
 // into it. Safari caps the memory all canvases take and frees one late, so
 // a canvas let go of is emptied at once; where the cap leaves an off-screen
 // QR blank, it is drawn straight into the card. A QR that changes on screen
-// (a new amount, message or courier) is drawn at once, in place.
-function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
+// (a new amount, message or courier) is drawn at once, in place, and so is
+// any QR with `instant` (one that is not the first its view shows).
+function QrCanvas({ text, onClick, label, size: side = QR_SIZE, instant = false }) {
   const ref = useRef(null);
   const reduced = useReducedMotion();
   // Whether this card has shown a QR yet.
@@ -492,7 +493,10 @@ function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
       shown.current = true;
       return void ctx.drawImage(drawnQrs.get(key).canvas, 0, 0);
     }
-    if (text && shown.current) return void drawQr(text, size, canvas);
+    if (text && (shown.current || instant)) {
+      shown.current = true;
+      return void drawQr(text, size, canvas);
+    }
     ctx.fillStyle = "#fff";
     ctx.fillRect(0, 0, size, size);
     ctx.fillStyle = "#000";
@@ -1322,6 +1326,12 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   // and tapping it again takes the amount typed and shows the QR of the
   // request for it.
   const [editing, setEditing] = useState(false);
+  // Once Request has shown a QR, the next ones (after the pad, a message or
+  // the requests) draw at once rather than in again.
+  const qrShown = useRef(false);
+  useEffect(() => {
+    if (!editing && page === 0) qrShown.current = true;
+  });
   const amount = useAmount({ price, initial: shown?.amount ?? 0 });
   const toggle = () => {
     if (!editing) {
@@ -1461,7 +1471,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
         ) : (
         <Slide key="qr" dir={turn} className="flex flex-col items-center gap-2.5">
           {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
-          <QrCanvas text={current ? `scsv:${current}`.toUpperCase() : link} onClick={() => copy(uri)} label="Copy payment request" size={qrSize} />
+          <QrCanvas text={current ? `scsv:${current}`.toUpperCase() : link} onClick={() => copy(uri)} label="Copy payment request" size={qrSize} instant={qrShown.current} />
           {/* One line, with Copy or Share at its end: the courier never wraps,
               and the message gives way first. */}
           <div className="flex max-w-full items-center gap-1.5 whitespace-nowrap text-[12.5px]">
