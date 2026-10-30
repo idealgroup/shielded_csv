@@ -452,8 +452,15 @@ async function saveKeyfile() {
 
 async function createWallet() {
   await ensureReady();
-  const created = await createFresh();
-  return { mnemonic: created.mnemonic };
+  try {
+    const created = await createFresh();
+    return { mnemonic: created.mnemonic };
+  } catch (e) {
+    // Another tab made this browser's wallet first: this one opens it.
+    if (!hasStoredWallet() || storedUnreadable) throw e;
+    await openStored();
+    return { mnemonic: await storedMnemonic() };
+  }
 }
 
 // A stored keyfile in a format this app cannot read (an older one): it holds
