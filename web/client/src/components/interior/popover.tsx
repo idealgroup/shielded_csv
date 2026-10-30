@@ -118,10 +118,14 @@ export function usePopover<A extends HTMLElement = HTMLElement>({
     const a = anchor.getBoundingClientRect();
     const b = boundary?.current?.getBoundingClientRect() ?? null;
     const vw = document.documentElement.clientWidth;
-    const vh = document.documentElement.clientHeight;
+    // The part of the page in view: a phone's keyboard covers the bottom of
+    // the layout viewport, which only the visual viewport leaves out.
+    const view = window.visualViewport;
+    const viewTop = view ? view.offsetTop : 0;
+    const vh = view ? view.offsetTop + view.height : document.documentElement.clientHeight;
 
     const left = b ? Math.max(padding, b.left + padding) : padding;
-    const top = b ? Math.max(padding, b.top + padding) : padding;
+    const top = b ? Math.max(viewTop + padding, b.top + padding) : viewTop + padding;
     const right = b ? Math.min(vw - padding, b.right - padding) : vw - padding;
     const bottom = b ? Math.min(vh - padding, b.bottom - padding) : vh - padding;
 
