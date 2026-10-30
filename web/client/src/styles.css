@@ -31,9 +31,14 @@
     src: url("/fonts/glass-sans-700.woff2") format("woff2");
 }
 
+/* Tailwind's font-sans is the app's face too. */
+@theme {
+    --font-sans: "Glass Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
 html {
     color-scheme: light dark;
-    font-family: "Glass Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+    font-family: var(--font-sans);
     -webkit-tap-highlight-color: transparent;
     overscroll-behavior: none;
     /* Panes differ in height; a scrollbar coming and going would shift the column. */

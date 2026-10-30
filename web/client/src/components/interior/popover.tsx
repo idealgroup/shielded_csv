@@ -216,6 +216,16 @@ export function usePopover<A extends HTMLElement = HTMLElement>({
       });
     };
 
+    // Opened while what is around its anchor still moves (a section opening
+    // above it, say): follow the anchor for a moment.
+    const until = performance.now() + 700;
+    let following = 0;
+    const follow = () => {
+      update();
+      if (performance.now() < until) following = requestAnimationFrame(follow);
+    };
+    following = requestAnimationFrame(follow);
+
     const observer = new ResizeObserver(schedule);
     if (anchorRef.current) observer.observe(anchorRef.current);
     if (contentRef.current) observer.observe(contentRef.current);
@@ -227,6 +237,7 @@ export function usePopover<A extends HTMLElement = HTMLElement>({
 
     return () => {
       cancelAnimationFrame(frame);
+      cancelAnimationFrame(following);
       observer.disconnect();
       window.removeEventListener("scroll", schedule, true);
       window.removeEventListener("resize", schedule);
