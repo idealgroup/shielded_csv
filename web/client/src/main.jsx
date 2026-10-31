@@ -2251,7 +2251,9 @@ function useInvite() {
 // the file), and this browser's storage can be cleared.
 // The words stay in the grid while the modal closes, so it does not
 // collapse as it fades.
-function BackupWords() {
+// `intro`: a wallet just made shows its words unasked, once, to be copied
+// and kept somewhere safe before anything else; `onIntroDone` when closed.
+function BackupWords({ intro = false, onIntroDone }) {
   const [words, setWords] = useState(null);
   const [open, setOpen] = useState(false);
   // Focus starts on the words, not on × with a ring around it.
@@ -2260,6 +2262,13 @@ function BackupWords() {
     await opened;
     setWords((await wallet.storedMnemonic()).split(" "));
     setOpen(true);
+  };
+  useEffect(() => {
+    if (intro) show().catch(() => onIntroDone?.());
+  }, [intro]);
+  const close = () => {
+    setOpen(false);
+    if (intro) onIntroDone?.();
   };
   // Bridge variant: the backup is a file encrypted under the words that
   // Delta Chat sends (best to Saved Messages), and Restore picks one and
@@ -2276,25 +2285,32 @@ function BackupWords() {
       <BackupWordsButton onClick={show} />
       <Modal
         open={open}
-        onClose={() => setOpen(false)}
+        onClose={close}
         initialFocusRef={shown}
-        title="Your 12 backup words"
+        title={intro ? "Save your 12 words" : "Your 12 backup words"}
         description={
-          BRIDGE
-            ? "Save backup keeps the wallet, encrypted under these words, in this chat, where Restore finds it with the words. The words alone don't restore the balance. Anyone with the file and the words can spend it."
-            : "Save the wallet file too: the words alone don't restore the balance. Anyone with either can spend it."
+          intro
+            ? "They are the only way back into this wallet. Copy them now and keep them somewhere safe, outside this chat. Anyone with them can spend from it. Backup shows them again any time."
+            : BRIDGE
+              ? "Save backup keeps the wallet, encrypted under these words, in this chat, where Restore finds it with the words. The words alone don't restore the balance. Anyone with the file and the words can spend it."
+              : "Save the wallet file too: the words alone don't restore the balance. Anyone with either can spend it."
         }
         footer={
-          BRIDGE ? (
+          intro ? (
+            <>
+              <CopyPress value={words?.join(" ") ?? ""} label="Copy words" disabled={!words} />
+              <PressDepth onClick={close}>I saved them</PressDepth>
+            </>
+          ) : BRIDGE ? (
             <>
               <PressDepth onClick={() => say(wallet.saveBackup(), "Backup saved in this chat")}>Save backup</PressDepth>
               <PressDepth onClick={() => setRestoring(true)}>Restore</PressDepth>
-              <PressDepth onClick={() => setOpen(false)}>Done</PressDepth>
+              <PressDepth onClick={close}>Done</PressDepth>
             </>
           ) : (
             <>
               <PressDepth onClick={() => wallet.saveKeyfile().catch(() => {})}>Save wallet file</PressDepth>
-              <PressDepth onClick={() => setOpen(false)}>Done</PressDepth>
+              <PressDepth onClick={close}>Done</PressDepth>
             </>
           )
         }
@@ -2531,6 +2547,9 @@ function History({ transfers, queued, price, contacts, onName, onPay, onResend, 
 
 function App() {
   const [screen, setScreen] = useState(initialScreen);
+  // A wallet made just now shows its 12 words first (a tap on the
+  // prerendered Create too).
+  const [firstWords, setFirstWords] = useState(earlyCreate);
   const [loginError, setLoginError] = useState("");
   const [balance, setBalance] = useState(cache.balance ?? null);
   const [transfers, setTransfers] = useState(cache.transfers ?? []);
@@ -2866,6 +2885,7 @@ function App() {
     updateQueued(() => []);
     updateRequests(() => []);
     setRequest("");
+    setFirstWords(true);
     setScreen("wallet");
   };
 
@@ -3003,7 +3023,7 @@ function App() {
                   <AddContactAction onBack={() => setContactsOpen(false)} />
                 ) : tab === "activity" ? (
                   <WalletCorners
-                    backup={<BackupWords />}
+                    backup={<BackupWords intro={firstWords} onIntroDone={() => setFirstWords(false)} />}
                     contacts={
                       <TextAction icon={PERSON_ICON} onClick={() => setContactsOpen(true)}>
                         Contacts

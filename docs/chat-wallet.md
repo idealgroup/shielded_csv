@@ -511,7 +511,9 @@ and Create makes a wallet inside the app.
   one there (`backup_latest`) and opens it with the words; a fresh app's
   first screen does the same from the words alone, and takes a file by hand
   (From file) when the chat holds none. The bridge holds only ciphertext
-  under the words.
+  under the words. A wallet just made shows its 12 words before anything
+  else, with Copy words, to be kept somewhere outside the chat; Backup shows
+  them again.
 - **A contact is paid while their wallet is closed.** Every card carries a
   standing any-amount request of its issuer (`pay=` on the text card,
   `request` in the sealed one), signed by their key. Pay takes that spare
