@@ -69,6 +69,8 @@ await esbuild.build({
   entryPoints: ["client/src/qr-worker.js"],
   format: "iife",
   outfile: path.join(ASSETS, "qr-worker.js"),
+  // The shield's fill (qr-draw.js) is the chat wallet's here too.
+  define: { XDC: "true" },
 });
 
 await esbuild.build({
