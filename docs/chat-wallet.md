@@ -33,9 +33,11 @@ courier needs to run.
 
 What exists (the desktop demo):
 
-- One owner, one bot, one wallet keyfile. The bot is `glass-bot`
-  (`crates/chat-bot`), a Rust binary linking `glass-wallet` and the
-  `deltachat` core crate.
+- One owner, one bot, one wallet keyfile. The bot is the library in
+  `crates/chat-bot` (Rust, linking `glass-wallet` and the `deltachat` core
+  crate), run either by the **Shielded Wallet** desktop app (`desktop/`, a
+  menu bar item that starts at login) or by the `glass-bot` command for
+  development.
 - The owner's interface is the **wallet mini-app** ("Shielded Wallet"): the
   web wallet's UI, packaged as a webxdc app the bot sends into the owner's
   chat. No language model anywhere; every action is a tap the owner makes in
@@ -226,9 +228,12 @@ spending keys and listens to a chat.
 
 ### Only the owner can spend, and only deliberately
 
-- **One principal.** On first run the bot joins the owner's invite link
-  (`--owner-invite`) and pins the contact behind it as the principal and
-  that 1:1 chat as the owner chat. Re-pairing means deleting the bot state.
+- **One principal.** The first contact through the bot's invite (opened on
+  the owner's machine during setup), or the contact behind `--owner-invite`,
+  is pinned as the principal and its 1:1 chat as the owner chat. An unpaired
+  bot's invite is printed and opened only on the owner's machine, so the
+  race to join it is the owner's to lose. Re-pairing means deleting the bot
+  state.
 - **One app instance.** The bot reads status updates on the app message it
   sent last (`--resend-app` replaces it after a rebuild). A 1:1 chat has two
   parties, so every `req` there is the owner's or the bot's own (told apart by
@@ -277,12 +282,21 @@ id), so a resent proof is harmless.
 
 ### Pairing with the owner
 
-1. First run: `glass-bot --owner-invite <link> …`. The bot creates its
-   account on the chatmail relay (`--chatmail`, a `dcaccount:` URL), joins the
-   owner's invite, pins the principal, fixes its own invite link, sends the
-   mini-app, and creates the wallet with the demo issuance (`--mint`, 100 by
-   default, as the web app does on creation).
-2. The owner opens the mini-app in the chat: balance and an empty history.
+Two ways, both ending with the owner pinned as the principal and the
+mini-app in their chat:
+
+- **The owner joins the bot** (the app's way). The bot starts unpaired,
+  fixes its invite link, and waits; the app opens that link in Delta Chat
+  Desktop as `openpgp4fpr:` and the owner confirms the new chat. The first
+  contact to arrive through the invite becomes the owner (`chat.rs`, the
+  inviter arm); later arrivals are peers.
+- **The bot joins the owner** (`glass-bot --owner-invite <link>`). The bot
+  joins the owner's invite and pins the contact behind it.
+
+Either way the first run creates the account on the chatmail relay
+(`--chatmail`, a `dcaccount:` URL) and the wallet with the demo issuance
+(`--mint`, 100 by default, as the web app does on creation). The owner then
+opens the mini-app in the chat: balance and an empty history.
 
 ### Asking a contact
 
@@ -355,7 +369,28 @@ And the app's status updates and the owner's log travel the same path as
 messages: they carry balances, history and counterparties' names, encrypted
 to the owner's account only.
 
-## Running the demo
+## Setting up your wallet
+
+The bot ships as a desktop app, **Shielded Wallet** (`desktop/`, Tauri; see
+its [README](../desktop/README.md)), for people who should never see a
+terminal:
+
+1. Download and open the app. It creates the bot's chatmail account and the
+   wallet, and shows one button: **Connect to Delta Chat**.
+2. Click it. Delta Chat Desktop comes to the front asking to start a chat
+   with "<Name>'s wallet". Say yes. The first contact to join the bot's invite
+   becomes its owner, and the mini-app lands in that chat. (If Desktop does
+   not open, the window shows the invite to paste into Desktop's QR dialog.)
+3. From then on the app is a menu bar / tray item that starts at login, so
+   the wallet is up before Delta Chat is. Its menu has the status, Open Delta
+   Chat, Backup words (the 12 words, shown only there), Node settings and
+   Quit. Everything about money happens in the mini-app.
+
+The app runs the same bot through the library in `crates/chat-bot`, with the
+mini-app embedded (`embed-xdc`), the node from `config/mutinynet-wallet.toml`
+by default, and its files in the app data directory.
+
+## Running the demo from the command line
 
 Three owners (Alice, Bob, Charlie) in Delta Chat Desktop, a bot each on the
 same machine, one local node.
