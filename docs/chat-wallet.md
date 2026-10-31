@@ -439,6 +439,48 @@ matter, the rest is in the bot state. Deleting the keyfile and its
 The same `.xdc` runs in Delta Chat Android: the owner profile on the phone,
 the bot wherever it is.
 
+## Bridge variant
+
+The other way to run the wallet: **nothing installed**, the wallet inside the
+mini-app, and a **stateless bridge** bot (`crates/bridge-bot`, `glass-bridge`)
+that anyone can host. A person taps the bridge's invite, Delta Chat opens a
+chat with it, the bridge sends the bridge build of the mini-app
+(`web/dist-xdc-bridge`), and Create makes a wallet inside the app.
+
+- **The wallet lives in the app**, in its browser storage on that device,
+  never written into the chat. The bridge stores nothing: it holds no keys,
+  no wallet, no ciphertext and no bookkeeping file. Which calls it has
+  answered, which chats it is in and who is behind an address it reads from
+  its own Delta Chat account.
+- **Network by proxy.** The sandbox has no network, so the app's `fetch`
+  calls to the node (publisher, vRPC, archive, validator) go to the bridge as
+  status updates (`{"req", "call": "http", "method", "url", "body"}`) and the
+  bridge makes them, against an allowlist from its `glass_coins.toml`, and
+  answers `{"res", "ok": {"status", "body"}}`. The wasm wallet is unchanged.
+- **Relay by address.** Requests carry record 11 `chat`, the payee's Delta
+  Chat address. A request, proof, contact card or ask goes
+  `{"call": "relay", "to": <address>, "payload"}` to the bridge, which finds
+  its chat with that person and pushes the payload into their app, with a
+  clickable line in the chat ("Alice asks for 10", "Alice paid you 10").
+- **Contacts** are cards the bridge mints (it knows each owner's address, the
+  app only sees a hashed id): Add contact shares the card into a human chat,
+  the other owner forwards it to their Shielded Wallet chat, the bridge pushes
+  it into their app.
+- **Backup is a file.** Received coins live only in the wallet state, so the
+  12 words alone do not restore a balance. Save backup encrypts the keyfile
+  under a key derived from the words and hands it to Delta Chat to send,
+  best to Saved Messages; Restore picks it and asks for the words.
+
+What a person notices against the desktop app: payments complete only while
+the app is open (the app holds the keys; each network call is a round trip
+through the relay, a few seconds, or sub-second over a webxdc realtime
+channel once added); a received coin is credited when the app is next
+opened, though "incoming, preconfirmed" shows at once; one device per wallet
+unless restored from the backup file; the bridge sees requests and proofs in
+transit, as the courier does for the web wallet; and if the bridge is down,
+so is every wallet on it. Devices need only internet to the chatmail relay,
+never a route to the node.
+
 ## Open questions
 
 - **Group chats.** Requests in a room are the obvious use (splitting a bill).

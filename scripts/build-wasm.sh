@@ -9,6 +9,12 @@
 # CFLAGS_wasm32_unknown_unknown yourself. wasm-bindgen-cli must match the
 # wasm-bindgen version in Cargo.lock exactly, so the script installs that
 # version with `cargo install` when the one in Cargo's bin directory differs.
+#
+# Without Nix, Homebrew's llvm and wasi-libc do: the wasip1 headers insist on
+# `__wasi__`, which the unknown-unknown target does not define, so:
+#   GLASS_WASM_ENV=1 CC_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/clang \
+#   CFLAGS_wasm32_unknown_unknown="-isystem /opt/homebrew/opt/wasi-libc/share/wasi-sysroot/include/wasm32-wasip1 -D__wasi__=1" \
+#   scripts/build-wasm.sh web/client/pkg
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=${1:-target/pkg}
