@@ -80,6 +80,9 @@ struct Bridge {
     /// This bridge's own invite link: in every owner's first push, so their
     /// requests can say which bridge reaches them.
     invite: String,
+    /// This bridge's own address: the card is a `mailto:` to it, so its
+    /// reader's click opens a chat with the bridge, the card as the draft.
+    addr: String,
     /// Base URLs the proxy may call.
     allow: Vec<String>,
     http: reqwest::Client,
@@ -153,6 +156,7 @@ async fn main() -> anyhow::Result<()> {
         ctx,
         xdc: args.xdc,
         invite,
+        addr,
         allow,
         http: reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
@@ -396,13 +400,14 @@ impl Bridge {
                 if key.len() != 64 || !key.chars().all(|c| c.is_ascii_hexdigit()) {
                     return Err("`key` is not a 32-byte hex public key".into());
                 }
-                Ok(Value::from(card(
+                let text = card(
                     peer.get_display_name(),
                     peer.get_addr(),
                     key,
                     &self.invite,
                     to,
-                )))
+                );
+                Ok(Value::from(mailto(&self.addr, &text)))
             }
             "relay" => {
                 let to = a["to"].as_str().ok_or("relay needs `to`")?.to_owned();
@@ -662,6 +667,23 @@ fn card(name: &str, addr: &str, key: &str, bridge: &str, to: Option<&str>) -> St
     )
 }
 
+/// The card as a `mailto:` link to the bridge with the card as the body:
+/// shared into a chat, its reader clicks it, Delta Chat opens their chat
+/// with the bridge with the card drafted, and one tap sends it. Nothing to
+/// forward, nothing to copy.
+fn mailto(bridge_addr: &str, body: &str) -> String {
+    let mut out = String::with_capacity(body.len() * 3);
+    for b in body.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    format!("mailto:{bridge_addr}?body={out}")
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Card {
     name: String,
@@ -770,6 +792,16 @@ mod tests {
         );
         assert_eq!(parse_card("hello"), None);
         assert_eq!(parse_card("Shielded Wallet contact: <x>"), None);
+    }
+
+    #[test]
+    fn mailto_cards_carry_the_card() {
+        let link = mailto(
+            "bridge@x.org",
+            "Hi, please forward.\nShielded Wallet contact: A <a@x.org> key=k bridge=https://i.delta.chat/#X&v=3",
+        );
+        assert!(link.starts_with("mailto:bridge@x.org?body=Hi%2C%20please%20forward.%0AShielded%20Wallet%20contact%3A%20A%20%3Ca%40x.org%3E"));
+        assert!(!link.contains('&') && !link.contains('#'));
     }
 
     #[test]
