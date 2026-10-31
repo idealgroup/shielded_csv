@@ -213,6 +213,7 @@ async function storedMnemonic() {
 
 function load(instance) {
   wallet = instance;
+  if (BRIDGE) drainPushes();
   wallet.set_clock(() => Math.floor(Date.now() / 1000));
   // Listeners fire inside a wallet call; defer so subscribers can call back
   // into the wallet.
@@ -1068,9 +1069,23 @@ async function answerAsk(addr, contact, { amount, memo }) {
 
 // What the bridge pushes: a contact card the owner forwarded, a request
 // (forwarded, or relayed sealed by another wallet), a proof, an ask.
+// Pushes that came before the wallet was open (the host replays every
+// update as the app starts, before the stored wallet is loaded): kept, and
+// handled once it is. A push counts as seen only once handled, so one that
+// fails is tried again on the next open.
+const queuedPushes = [];
+function drainPushes() {
+  const queued = queuedPushes.splice(0);
+  for (const [push, serial] of queued) void onBridgePush(push, serial);
+}
+
 async function onBridgePush(push, serial) {
   const seen = Number(localStorage.getItem(PUSH_SEEN_KEY)) || 0;
   if (serial && serial <= seen) return;
+  if (!wallet) {
+    queuedPushes.push([push, serial]);
+    return;
+  }
   if (serial) localStorage.setItem(PUSH_SEEN_KEY, String(serial));
   try {
     if (push.contact?.addr) {
