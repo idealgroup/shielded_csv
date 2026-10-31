@@ -457,15 +457,35 @@ chat with it, the bridge sends the bridge build of the mini-app
   status updates (`{"req", "call": "http", "method", "url", "body"}`) and the
   bridge makes them, against an allowlist from its `glass_coins.toml`, and
   answers `{"res", "ok": {"status", "body"}}`. The wasm wallet is unchanged.
-- **Relay by address.** Requests carry record 11 `chat`, the payee's Delta
-  Chat address. A request, proof, contact card or ask goes
-  `{"call": "relay", "to": <address>, "payload"}` to the bridge, which finds
-  its chat with that person and pushes the payload into their app, with a
-  clickable line in the chat ("Alice asks for 10", "Alice paid you 10").
-- **Contacts** are cards the bridge mints (it knows each owner's address, the
-  app only sees a hashed id): Add contact shares the card into a human chat,
-  the other owner forwards it to their Shielded Wallet chat, the bridge pushes
-  it into their app.
+- **Relay by address, sealed.** Requests carry record 11 `chat`, the
+  payee's Delta Chat address, and record 9 `reply`, the invite link of the
+  **bridge** that reaches them. A request, proof, contact card or ask goes
+  `{"call": "relay", "to": <address>, "via": <bridge invite>, "payload":
+  {"kind", "from_key", "box"}}`. Only `kind` is in clear (`request`, `proof`,
+  `ask`, `card`); `box` is the payload encrypted by the app to the recipient's
+  messaging key. The bridge finds its chat with that person and pushes the
+  payload into their app, with a clickable line that names only the kind
+  ("Alice sent you a payment request", "Alice paid you"). When the recipient
+  is on another bridge, this one joins `via` (SecureJoin, like the bot
+  variant's `reply`) and hands the sealed payload over as a text message
+  `glass-bridge/1 {to, from, name, payload}`; the other bridge pushes it on.
+- **A messaging key per wallet.** The seed derives one more secp256k1 key
+  (tag `0x08`, see the wallet lifecycle) that never spends: it signs
+  requests (records 13 `key` and 15 `sig`, BIP340 over the other records) and
+  agrees ECDH secrets for the relay boxes (HKDF-SHA256, AES-GCM, in the app).
+  The payer's app refuses a request whose signature fails or whose key is not
+  the one on file for that contact; a card for a new contact is trusted on
+  first use, through the humans' own encrypted chat.
+- **Contacts** are cards the bridge mints (it knows each owner's address) from
+  the key the app gives it: `Shielded Wallet contact: Alice <addr> key=<hex>
+  bridge=<invite>`. Add contact shares the card into a human chat, the other
+  owner forwards it to their Shielded Wallet chat, the bridge pushes it into
+  their app.
+- **Several bridges, one wallet.** The owner can put two or more bridges in a
+  group with themself. Every bridge sees the app's calls and every other
+  bridge's answers in the same update stream, so a call is answered by the
+  first bridge to see it and skipped by the rest; one bridge going down costs
+  nothing. A bridge accepts a group only when exactly one member is a person.
 - **Backup is a file.** Received coins live only in the wallet state, so the
   12 words alone do not restore a balance. Save backup encrypts the keyfile
   under a key derived from the words and hands it to Delta Chat to send,
@@ -476,15 +496,38 @@ the app is open (the app holds the keys; each network call is a round trip
 through the relay, a few seconds, or sub-second over a webxdc realtime
 channel once added); a received coin is credited when the app is next
 opened, though "incoming, preconfirmed" shows at once; one device per wallet
-unless restored from the backup file; the bridge sees requests and proofs in
-transit, as the courier does for the web wallet; and if the bridge is down,
-so is every wallet on it. Devices need only internet to the chatmail relay,
-never a route to the node.
+unless restored from the backup file; and devices need only internet to the
+chatmail relay, never a route to the node.
+
+### What a bridge can and cannot do
+
+A bridge is honest-but-curious at worst and the design assumes no more of it.
+It **cannot** spend (no keys), forge a request or a card (both carry the
+issuer's signature or key, checked in the payer's app), read a relayed
+request, proof, ask or card (sealed to the recipient's messaging key), or
+alter one (AES-GCM authenticates). It **can** see which address talks to the
+node and when, which sigils and proofs each app submits through its proxy,
+who relays what kind of payload to whom, and it can drop or delay anything;
+a second bridge in the group removes the last point. Hiding which user
+submitted which sigil from the proxy would need mixing, out of scope.
+
+### What a chatmail relay could take over
+
+The bridge is a network proxy with a relay bolted on. The relay half exists
+only because a webxdc app cannot message another chat without a human's
+click: a sealed payload is an ordinary end-to-end encrypted message, queued
+by chatmail while the recipient is offline, and would need no bot, and no
+cross-bridge hop, if the app could address a counterparty's wallet instance
+directly (a shared app instance in the two humans' chat already exchanges
+status updates through chatmail alone, at the cost of one wallet state per
+counterparty). The proxy half cannot move to a mail relay: something with a
+network must fetch from the node. Cards could be built in the app from
+`webxdc.selfAddr` and `selfName`; the clickable lines need a chat member.
 
 ## Open questions
 
-- **Group chats.** Requests in a room are the obvious use (splitting a bill).
-  Proofs must still go 1:1. Deferred.
+- **Group chats between people.** Requests in a room are the obvious use
+  (splitting a bill). Proofs must still go 1:1. Deferred.
 - **Rate limits, mutes and blocking** for peers that spam requests or send
   proofs that fail to verify.
 - **Latency.** A status update is a message through the relay; a round trip

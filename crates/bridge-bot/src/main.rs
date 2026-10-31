@@ -6,12 +6,15 @@
 //! - **Proxy.** A wallet mini-app has no network. Its HTTP calls to the node
 //!   (publisher, vRPC, archive, validator) arrive as webxdc status updates
 //!   and are made here, against an allowlist from `glass_coins.toml`.
-//! - **Relay.** Requests, proofs and contact cards go from one owner's app to
-//!   another's by Delta Chat address, with a clickable line in the chat.
+//! - **Relay.** Encrypted payloads go from one owner's app to another's by
+//!   Delta Chat address, here or through the recipient's own bridge, with a
+//!   clickable line in the chat that names only the kind of payload.
 //!
 //! Everything it needs it reads from its own Delta Chat account: which chats
-//! it is in, which calls it already answered (its replies sit next to the
-//! requests), who is behind an address. No keys, no wallet state, no file.
+//! it is in, which calls were already answered (any bridge's replies sit next
+//! to the requests), who is behind an address. No keys, no wallet state, no
+//! file. Several bridges can share one group with an owner: the first to
+//! answer a call wins, the others skip it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -36,6 +39,8 @@ use serde_json::{Value, json};
 const SETUP_TIMEOUT: Duration = Duration::from_secs(180);
 /// What a contact card looks like; parsed back when an owner forwards one.
 const CARD_PREFIX: &str = "Shielded Wallet contact:";
+/// A payload handed from one bridge to another, as a text message.
+const ENVELOPE_PREFIX: &str = "glass-bridge/1 ";
 const WELCOME: &str = "This is your Shielded Wallet. Open the app above to create your wallet; \
     it stays on this device, and the bridge only carries its messages.";
 
@@ -63,17 +68,29 @@ struct Args {
     xdc: PathBuf,
 }
 
+/// A payload for an owner on another bridge, waiting for that bridge's
+/// handshake.
+struct Handoff {
+    envelope: String,
+}
+
 struct Bridge {
     ctx: Context,
     xdc: PathBuf,
+    /// This bridge's own invite link: in every owner's first push, so their
+    /// requests can say which bridge reaches them.
+    invite: String,
     /// Base URLs the proxy may call.
     allow: Vec<String>,
     http: reqwest::Client,
-    /// Per app message: the status update serials already seen, so a call is
-    /// answered once. Rebuilt from the chat after a restart.
+    /// Per app message: the last serial read and the calls already answered
+    /// (by anyone). Rebuilt from the chat after a restart.
     seen: HashMap<u32, (u32, HashSet<String>)>,
     /// Per chat: the app message in it (derivable, cached).
     apps: HashMap<u32, MsgId>,
+    /// Other bridges whose invites were joined this run and whose handshake
+    /// has not finished, by the chat the join created, with what waits.
+    joining: HashMap<ChatId, (String, Vec<Handoff>)>,
 }
 
 #[tokio::main]
@@ -135,12 +152,14 @@ async fn main() -> anyhow::Result<()> {
     let mut bridge = Bridge {
         ctx,
         xdc: args.xdc,
+        invite,
         allow,
         http: reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
             .build()?,
         seen: HashMap::new(),
         apps: HashMap::new(),
+        joining: HashMap::new(),
     };
     while let Some(event) = emitter.recv().await {
         bridge.on_event(event.typ).await;
@@ -171,23 +190,51 @@ impl Bridge {
                     eprintln!("bridge: sending the app: {e}");
                 }
             }
+            // Another bridge's invite we joined is through: send what waited.
+            EventType::SecurejoinJoinerProgress {
+                contact_id,
+                progress: 1000,
+            } => {
+                if let Ok(Some(chat_id)) = ChatId::lookup_by_contact(&self.ctx, contact_id).await
+                    && let Some((_, waiting)) = self.joining.remove(&chat_id)
+                {
+                    for handoff in waiting {
+                        if let Err(e) =
+                            chat::send_text_msg(&self.ctx, chat_id, handoff.envelope).await
+                        {
+                            eprintln!("bridge: handing a payload to another bridge: {e}");
+                        }
+                    }
+                }
+            }
             EventType::Error(e) => eprintln!("bridge: core error: {e}"),
             _ => {}
         }
     }
 
-    /// The owner of a 1:1 chat with the bridge.
+    /// The person in a chat with the bridge: the one member who is not a bot.
+    /// A group is accepted when it has exactly one such member, so several
+    /// bridges can serve one owner together.
     async fn peer_of(&self, chat_id: ChatId) -> anyhow::Result<Contact> {
-        let id = chat::get_chat_contacts(&self.ctx, chat_id)
-            .await?
-            .into_iter()
-            .find(|c| *c != ContactId::SELF)
-            .context("the chat has no contact")?;
-        Contact::get_by_id(&self.ctx, id).await
+        let mut people = Vec::new();
+        for id in chat::get_chat_contacts(&self.ctx, chat_id).await? {
+            if id == ContactId::SELF {
+                continue;
+            }
+            let contact = Contact::get_by_id(&self.ctx, id).await?;
+            if !contact.is_bot() {
+                people.push(contact);
+            }
+        }
+        match people.len() {
+            1 => Ok(people.pop().expect("one")),
+            0 => bail!("the chat has no person in it"),
+            n => bail!("the chat has {n} people; a wallet chat has one owner"),
+        }
     }
 
-    /// The app message in a chat, sent now if there is none: the one webxdc
-    /// message from the bridge itself.
+    /// The app message in a chat, sent now if there is none: a webxdc from
+    /// any bot (another bridge's counts, in a shared group).
     async fn ensure_app(&mut self, chat_id: ChatId) -> anyhow::Result<MsgId> {
         if let Some(id) = self.apps.get(&chat_id.to_u32()) {
             return Ok(*id);
@@ -196,7 +243,7 @@ impl Bridge {
             if let ChatItem::Message { msg_id } = item
                 && let Ok(msg) = Message::load_from_db(&self.ctx, msg_id).await
                 && msg.get_viewtype() == Viewtype::Webxdc
-                && msg.get_from_id() == ContactId::SELF
+                && self.sent_by_a_bot(&msg).await
             {
                 self.apps.insert(chat_id.to_u32(), msg_id);
                 return Ok(msg_id);
@@ -208,16 +255,31 @@ impl Bridge {
         msg.set_text(WELCOME.to_owned());
         let msg_id = chat::send_msg(&self.ctx, chat_id, &mut msg).await?;
         self.apps.insert(chat_id.to_u32(), msg_id);
-        // The app needs to know its owner's address: it stamps requests with it.
+        // The app needs its owner's address (it stamps requests with it) and
+        // this bridge's invite (so others can reach the owner through it).
         let peer = self.peer_of(chat_id).await?;
         self.push(
             msg_id,
-            json!({ "me": peer.get_addr(), "name": peer.get_display_name() }),
+            json!({
+                "me": peer.get_addr(),
+                "name": peer.get_display_name(),
+                "bridge": self.invite,
+            }),
             None,
         )
         .await;
         eprintln!("bridge: app sent to {}", peer.get_addr());
         Ok(msg_id)
+    }
+
+    async fn sent_by_a_bot(&self, msg: &Message) -> bool {
+        let from = msg.get_from_id();
+        if from == ContactId::SELF {
+            return true;
+        }
+        Contact::get_by_id(&self.ctx, from)
+            .await
+            .is_ok_and(|c| c.is_bot())
     }
 
     /// A status update into an app: `payload` under `push`, with an optional
@@ -250,15 +312,15 @@ impl Bridge {
         }
     }
 
-    /// Answer every call in an app instance that has no answer of ours yet.
+    /// Answer every call in an app instance that nobody has answered yet.
     async fn on_updates(&mut self, app: MsgId) -> anyhow::Result<()> {
         let msg = Message::load_from_db(&self.ctx, app).await?;
-        if msg.get_viewtype() != Viewtype::Webxdc || msg.get_from_id() != ContactId::SELF {
+        if msg.get_viewtype() != Viewtype::Webxdc || !self.sent_by_a_bot(&msg).await {
             return Ok(());
         }
         let chat_id = msg.get_chat_id();
         let chat = Chat::load_from_db(&self.ctx, chat_id).await?;
-        if chat.typ != Chattype::Single {
+        if !matches!(chat.typ, Chattype::Single | Chattype::Group) {
             return Ok(());
         }
         self.apps.insert(chat_id.to_u32(), app);
@@ -267,7 +329,6 @@ impl Bridge {
             serial: u32,
             payload: Value,
         }
-        // Cold cache: read everything and note which calls we answered.
         let (from, mut answered) = self.seen.remove(&app.to_u32()).unwrap_or_default();
         let updates = self
             .ctx
@@ -275,11 +336,10 @@ impl Bridge {
             .await?;
         let items: Vec<Item> = serde_json::from_str(&updates)?;
         let mut last = from;
-        if from == 0 {
-            for item in &items {
-                if let Some(res) = item.payload.get("res") {
-                    answered.insert(res.to_string());
-                }
+        // Replies from any bridge in the chat count as answered.
+        for item in &items {
+            if let Some(res) = item.payload.get("res") {
+                answered.insert(res.to_string());
             }
         }
         let peer = self.peer_of(chat_id).await?;
@@ -293,7 +353,7 @@ impl Bridge {
             }
             let call = item.payload["call"].as_str().unwrap_or_default().to_owned();
             let args = item.payload["args"].as_array().cloned().unwrap_or_default();
-            let result = self.dispatch(&call, &args, &peer, app).await;
+            let result = self.dispatch(&call, &args, &peer).await;
             eprintln!(
                 "bridge: {} {call} → {}",
                 peer.get_addr(),
@@ -313,23 +373,35 @@ impl Bridge {
         call: &str,
         args: &[Value],
         peer: &Contact,
-        app: MsgId,
     ) -> Result<Value, String> {
+        let a = args.first().cloned().unwrap_or(Value::Null);
         match call {
-            "http" => self.proxy(args.first().unwrap_or(&Value::Null)).await,
-            "me" => Ok(json!({ "addr": peer.get_addr(), "name": peer.get_display_name() })),
-            "card" => Ok(Value::from(card(peer.get_display_name(), peer.get_addr()))),
+            "http" => self.proxy(&a).await,
+            "me" => Ok(json!({
+                "addr": peer.get_addr(),
+                "name": peer.get_display_name(),
+                "bridge": self.invite,
+            })),
+            "card" => {
+                let key = a["key"].as_str().ok_or("card needs the wallet's `key`")?;
+                if key.len() != 64 || !key.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err("`key` is not a 32-byte hex public key".into());
+                }
+                Ok(Value::from(card(
+                    peer.get_display_name(),
+                    peer.get_addr(),
+                    key,
+                    &self.invite,
+                )))
+            }
             "relay" => {
-                let a = args.first().unwrap_or(&Value::Null);
                 let to = a["to"].as_str().ok_or("relay needs `to`")?.to_owned();
+                let via = a["via"].as_str().map(str::to_owned);
                 let payload = a.get("payload").cloned().ok_or("relay needs `payload`")?;
-                self.relay(peer, &to, payload).await?;
+                self.relay(peer, &to, via.as_deref(), payload).await?;
                 Ok(Value::Bool(true))
             }
-            "ping" => {
-                let _ = app;
-                Ok(Value::Bool(true))
-            }
+            "ping" => Ok(Value::Bool(true)),
             other => Err(format!("unknown call {other}")),
         }
     }
@@ -386,52 +458,108 @@ impl Bridge {
         Ok(out)
     }
 
-    /// Deliver a payload from one owner's app to another's, by address.
-    async fn relay(&mut self, from: &Contact, to: &str, payload: Value) -> Result<(), String> {
-        let contact = Contact::lookup_id_by_addr(&self.ctx, to, Origin::Unknown)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or("that person has no wallet on this bridge")?;
-        let chat_id = ChatId::lookup_by_contact(&self.ctx, contact)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or("that person has no wallet on this bridge")?;
-        let app = self.ensure_app(chat_id).await.map_err(|e| e.to_string())?;
+    /// The line the recipient sees in their chat: the kind of payload and who
+    /// sent it, never its contents (the box is encrypted to them).
+    fn info_line(name: &str, payload: &Value) -> Option<String> {
+        match payload["kind"].as_str() {
+            Some("request") => Some(format!("{name} sent you a payment request")),
+            Some("proof") => Some(format!("{name} paid you")),
+            Some("ask") => Some(format!("{name} wants to pay you")),
+            Some("card") => Some(format!("{name} shared a contact")),
+            _ => None,
+        }
+    }
+
+    /// Deliver a payload from one owner's app to another's, by address: into
+    /// their app when they are on this bridge, else handed to their bridge
+    /// (`via`, its invite link) as a text envelope.
+    async fn relay(
+        &mut self,
+        from: &Contact,
+        to: &str,
+        via: Option<&str>,
+        payload: Value,
+    ) -> Result<(), String> {
         let name = from.get_display_name().to_owned();
-        let amount = payload["amount"]
-            .as_u64()
-            .map_or("any amount".to_owned(), |a| a.to_string());
-        let info = if payload.get("request").is_some() {
-            Some(format!("{name} asks for {amount}"))
-        } else if payload.get("proof").is_some() {
-            Some(format!("{name} paid you {amount}"))
-        } else if payload.get("contact").is_some() {
-            Some(format!("{name} added you as a contact"))
-        } else {
-            None
+        let local = match Contact::lookup_id_by_addr(&self.ctx, to, Origin::Unknown).await {
+            Ok(Some(contact)) => ChatId::lookup_by_contact(&self.ctx, contact)
+                .await
+                .ok()
+                .flatten(),
+            _ => None,
         };
-        let mut pushed = payload;
-        pushed["from"] = Value::String(from.get_addr().to_owned());
-        pushed["name"] = Value::String(name);
-        self.push(app, pushed, info).await;
+        if let Some(chat_id) = local
+            && let Ok(chat) = Chat::load_from_db(&self.ctx, chat_id).await
+            && matches!(chat.typ, Chattype::Single | Chattype::Group)
+            && self.peer_of(chat_id).await.is_ok()
+        {
+            let app = self.ensure_app(chat_id).await.map_err(|e| e.to_string())?;
+            self.deliver(app, from.get_addr(), &name, payload).await;
+            return Ok(());
+        }
+        // Not ours: their bridge, through its invite.
+        let via = via.ok_or("that person has no wallet on this bridge, and no bridge was named")?;
+        if !via.starts_with("https://i.delta.chat/#") {
+            return Err("`via` is not a Delta Chat invite link".into());
+        }
+        let kind = payload["kind"].as_str().unwrap_or("payload").to_owned();
+        let envelope = format!(
+            "{ENVELOPE_PREFIX}{}",
+            json!({ "to": to, "from": from.get_addr(), "name": name, "payload": payload })
+        );
+        let peer_addr = via
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("a="))
+            .map(|a| a.replace("%40", "@"))
+            .ok_or("`via` names no address")?;
+        if let Ok(Some(contact)) =
+            Contact::lookup_id_by_addr(&self.ctx, &peer_addr, Origin::Unknown).await
+            && let Ok(Some(chat_id)) = ChatId::lookup_by_contact(&self.ctx, contact).await
+            && !self.joining.contains_key(&chat_id)
+        {
+            chat::send_text_msg(&self.ctx, chat_id, envelope)
+                .await
+                .map_err(|e| e.to_string())?;
+            eprintln!("bridge: handed a {kind} to {peer_addr}");
+            return Ok(());
+        }
+        if let Some((_, waiting)) = self.joining.values_mut().find(|(link, _)| link == via) {
+            waiting.push(Handoff { envelope });
+            return Ok(());
+        }
+        let chat_id = securejoin::join_securejoin(&self.ctx, via)
+            .await
+            .map_err(|e| format!("joining the other bridge: {e}"))?;
+        eprintln!("bridge: joining {peer_addr} to hand over a {kind}");
+        self.joining
+            .insert(chat_id, (via.to_owned(), vec![Handoff { envelope }]));
         Ok(())
     }
 
-    /// A message from an owner in their chat: a forwarded contact card or
-    /// request goes to their app; so does a proof file from a CLI user.
+    /// A payload into a local owner's app, with the chat line.
+    async fn deliver(&self, app: MsgId, from_addr: &str, name: &str, payload: Value) {
+        let info = Self::info_line(name, &payload);
+        let mut pushed = payload;
+        pushed["from"] = Value::String(from_addr.to_owned());
+        pushed["name"] = Value::String(name.to_owned());
+        self.push(app, pushed, info).await;
+    }
+
+    /// A message in a chat: an envelope from another bridge goes to the owner
+    /// it names; an owner's forwarded card or request goes to their app; so
+    /// does a proof file from a CLI user.
     async fn on_incoming(&mut self, chat_id: ChatId, msg_id: MsgId) -> anyhow::Result<()> {
         let msg = Message::load_from_db(&self.ctx, msg_id).await?;
         if msg.get_from_id() == ContactId::SELF {
             return Ok(());
         }
         let chat = Chat::load_from_db(&self.ctx, chat_id).await?;
-        if chat.typ != Chattype::Single {
+        if !matches!(chat.typ, Chattype::Single | Chattype::Group) {
             return Ok(());
         }
         if chat.is_contact_request() {
             chat_id.accept(&self.ctx).await?;
         }
-        let app = self.ensure_app(chat_id).await?;
         let text = match msg.get_file(&self.ctx) {
             Some(path)
                 if msg
@@ -443,23 +571,56 @@ impl Bridge {
             Some(_) => return Ok(()),
             None => msg.get_text(),
         };
-        if let Some((name, addr)) = parse_card(&text) {
+        // Another bridge handing over a payload for one of our owners.
+        if let Some(envelope) = text.trim().strip_prefix(ENVELOPE_PREFIX) {
+            if !self.sent_by_a_bot(&msg).await {
+                return Ok(());
+            }
+            let env: Value = serde_json::from_str(envelope).context("envelope")?;
+            let to = env["to"].as_str().context("envelope without `to`")?;
+            let contact = Contact::lookup_id_by_addr(&self.ctx, to, Origin::Unknown)
+                .await?
+                .context("the envelope names nobody here")?;
+            let target = ChatId::lookup_by_contact(&self.ctx, contact)
+                .await?
+                .context("no chat with that owner")?;
+            let app = self.ensure_app(target).await?;
+            let payload = env.get("payload").cloned().unwrap_or(Value::Null);
+            let from = env["from"].as_str().unwrap_or_default();
+            let name = env["name"].as_str().unwrap_or("someone");
+            eprintln!(
+                "bridge: delivered a {} handed over for {to}",
+                payload["kind"].as_str().unwrap_or("payload")
+            );
+            self.deliver(app, from, name, payload).await;
+            return Ok(());
+        }
+        // The owner's own chat with us: things they forward to their wallet.
+        let Ok(peer) = self.peer_of(chat_id).await else {
+            return Ok(());
+        };
+        if msg.get_from_id() != peer.id {
+            return Ok(());
+        }
+        let app = self.ensure_app(chat_id).await?;
+        if let Some(contact) = parse_card(&text) {
+            let name = contact.name.clone();
             self.push(
                 app,
-                json!({ "contact": { "addr": addr, "name": name } }),
+                json!({ "contact": {
+                    "addr": contact.addr, "name": contact.name,
+                    "key": contact.key, "bridge": contact.bridge,
+                } }),
                 Some(format!("{name} is now a contact")),
             )
             .await;
             return Ok(());
         }
         if let Some(request) = find_request(&text) {
-            let amount = request
-                .amount
-                .map_or("any amount".to_owned(), |a| a.0.to_string());
             self.push(
                 app,
-                json!({ "request": request.encode()?, "amount": request.amount.map(|a| a.0) }),
-                Some(format!("A request for {amount} was forwarded to you")),
+                json!({ "request": request.encode()?, "forwarded": true }),
+                Some("A payment request was forwarded to you".to_owned()),
             )
             .await;
             return Ok(());
@@ -477,25 +638,46 @@ impl Bridge {
     }
 }
 
-/// The contact card an owner shares into a chat; the recipient forwards it
+/// A contact card: who, where, their messaging key, and the bridge that
+/// reaches them. Shared by its owner into a chat; the recipient forwards it
 /// to their own wallet chat.
-fn card(name: &str, addr: &str) -> String {
+fn card(name: &str, addr: &str, key: &str, bridge: &str) -> String {
     format!(
-        "{CARD_PREFIX} {name} <{addr}>. Forward this message to your Shielded Wallet chat \
-         to add them as a contact."
+        "{CARD_PREFIX} {name} <{addr}> key={key} bridge={bridge}\n\
+         Forward this message to your Shielded Wallet chat to add them as a contact."
     )
 }
 
-/// `(name, address)` from a card, if the text is one.
-fn parse_card(text: &str) -> Option<(String, String)> {
+#[derive(Debug, PartialEq, Eq)]
+struct Card {
+    name: String,
+    addr: String,
+    key: Option<String>,
+    bridge: Option<String>,
+}
+
+/// The card in a message, if the text is one.
+fn parse_card(text: &str) -> Option<Card> {
     let rest = text.trim().strip_prefix(CARD_PREFIX)?.trim_start();
     let (name, tail) = rest.split_once('<')?;
-    let (addr, _) = tail.split_once('>')?;
+    let (addr, tail) = tail.split_once('>')?;
     let (name, addr) = (name.trim(), addr.trim());
     if name.is_empty() || !addr.contains('@') {
         return None;
     }
-    Some((name.to_owned(), addr.to_owned()))
+    let first_line = tail.lines().next().unwrap_or_default();
+    let field = |k: &str| {
+        first_line
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix(k))
+            .map(str::to_owned)
+    };
+    Some(Card {
+        name: name.to_owned(),
+        addr: addr.to_owned(),
+        key: field("key=").filter(|k| k.len() == 64),
+        bridge: field("bridge=").filter(|b| b.starts_with("https://i.delta.chat/#")),
+    })
 }
 
 /// The first payment request in a message, if any.
@@ -539,12 +721,31 @@ async fn wait_for<T>(
 mod tests {
     use super::*;
 
+    const INVITE: &str =
+        "https://i.delta.chat/#ABCD&v=3&i=x&s=y&a=bridge%40nine.testrun.org&n=Shielded+Wallet";
+
     #[test]
     fn cards_round_trip() {
-        let text = card("Alice", "alice@nine.testrun.org");
+        let key = "ab".repeat(32);
+        let text = card("Alice", "alice@nine.testrun.org", &key, INVITE);
         assert_eq!(
             parse_card(&text),
-            Some(("Alice".into(), "alice@nine.testrun.org".into()))
+            Some(Card {
+                name: "Alice".into(),
+                addr: "alice@nine.testrun.org".into(),
+                key: Some(key),
+                bridge: Some(INVITE.into()),
+            })
+        );
+        // Older cards without key and bridge still parse.
+        assert_eq!(
+            parse_card("Shielded Wallet contact: Bob <bob@x.org>. Forward this."),
+            Some(Card {
+                name: "Bob".into(),
+                addr: "bob@x.org".into(),
+                key: None,
+                bridge: None,
+            })
         );
         assert_eq!(parse_card("hello"), None);
         assert_eq!(parse_card("Shielded Wallet contact: <x>"), None);
@@ -558,5 +759,15 @@ mod tests {
         let s = r.encode().unwrap();
         assert_eq!(find_request(&format!("pay me: scsv:{s}")), Some(r));
         assert_eq!(find_request("nothing here"), None);
+    }
+
+    #[test]
+    fn info_lines_name_only_the_kind() {
+        let line = Bridge::info_line("Alice", &json!({ "kind": "proof", "box": "…" }));
+        assert_eq!(line.as_deref(), Some("Alice paid you"));
+        assert_eq!(
+            Bridge::info_line("Alice", &json!({ "kind": "other" })),
+            None
+        );
     }
 }
