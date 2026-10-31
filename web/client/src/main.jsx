@@ -845,7 +845,12 @@ function sendContactCard() {
   // Pre-minted where the seam has it (the bridge's card is asked for as the
   // wallet opens), so the one click opens the chat picker at once.
   const ready = wallet.cachedContactCard?.();
-  if (ready) return void globalThis.webxdc?.sendToChat?.({ text: ready });
+  if (ready) {
+    globalThis.webxdc?.sendToChat?.({ text: ready });
+    // The next share gets a card of its own (its spare request is single-use).
+    wallet.contactCard().catch(() => {});
+    return;
+  }
   wallet
     .contactCard()
     .then((text) => globalThis.webxdc?.sendToChat?.({ text }))
@@ -1289,7 +1294,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
               {recipient?.contact && (
                 <div className="flex max-w-full flex-col items-start gap-0.5 text-[13px]">
                   <span className="font-medium">{recipient.contact.name}</span>
-                  <span className="max-w-full truncate">Your wallet asks theirs for a request and pays it</span>
+                  <span className="max-w-full truncate">Paid by the request their card left here; without one, your wallet asks theirs</span>
                 </div>
               )}
             </div>
@@ -1363,11 +1368,13 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
 // the amount: the address it pays (its start and end), then the courier its
 // proof goes to and the payee's message.
 function RequestDetails({ request }) {
-  const via = request.courier ? hostOf(request.courier) : "No courier";
+  // The chat wallet has no couriers: proofs travel through the chat.
+  const via = XDC ? "" : request.courier ? hostOf(request.courier) : "No courier";
+  const line = request.memo ? (via ? `${via} · “${request.memo}”` : `“${request.memo}”`) : via;
   return (
     <div className="flex max-w-full flex-col items-start gap-0.5 text-[13px]">
       <span className="font-medium tabular-nums">{`${request.address.slice(0, 10)}…${request.address.slice(-10)}`}</span>
-      <span className="max-w-full truncate">{request.memo ? `${via} · “${request.memo}”` : via}</span>
+      {line && <span className="max-w-full truncate">{line}</span>}
     </div>
   );
 }
@@ -1792,17 +1799,19 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
                   return ask(taking ?? shown?.amount ?? null, memo).finally(() => setSaying(null));
                 }}
               />
-              <CourierMenu
-                courier={courier}
-                label={via(shown) ? hostOf(via(shown)) : "No courier"}
-                onPick={(url) => {
-                  wallet.setCourier(url);
-                  setCourierState(wallet.courier());
-                  made.current = undefined;
-                  setShown(null);
-                  onCourier();
-                }}
-              />
+              {XDC ? null : (
+                <CourierMenu
+                  courier={courier}
+                  label={via(shown) ? hostOf(via(shown)) : "No courier"}
+                  onPick={(url) => {
+                    wallet.setCourier(url);
+                    setCourierState(wallet.courier());
+                    made.current = undefined;
+                    setShown(null);
+                    onCourier();
+                  }}
+                />
+              )}
               <TextAction icon={LIST_ICON} onClick={() => setPage(1)}>
                 History
               </TextAction>

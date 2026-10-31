@@ -41,7 +41,9 @@
     // Pushes the peer's contact card into the app (its key is this wallet's own).
     card() {
       if (!fake.key) return console.warn("no key yet: Add contact first");
-      push({ contact: { addr: fake.peer.addr, name: fake.peer.name, key: fake.key, bridge: INVITE } });
+      // With the spare request the last shared card carried, if any.
+      const pay = /pay=(\S+)/.exec(window.lastSentToChat?.text || "")?.[1] || null;
+      push({ contact: { addr: fake.peer.addr, name: fake.peer.name, key: fake.key, bridge: INVITE, request: pay } });
     },
     // A proof file or a request text the owner forwarded.
     forward(text) {

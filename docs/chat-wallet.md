@@ -512,6 +512,17 @@ and Create makes a wallet inside the app.
   first screen does the same from the words alone, and takes a file by hand
   (From file) when the chat holds none. The bridge holds only ciphertext
   under the words.
+- **A contact is paid while their wallet is closed.** Every card carries a
+  standing any-amount request of its issuer (`pay=` on the text card,
+  `request` in the sealed one), signed by their key. Pay takes that spare
+  and pays it at once, no round trip; the spare is used once, and the
+  payee's app, when it credits the proof, sends a fresh one back in a sealed
+  card. Without a spare, Pay asks their wallet for a request and waits a
+  minute and a half for the answer; an unanswered ask stays open for half an
+  hour, so a late request still pays the asked amount by itself, and a
+  second slide for the same contact meanwhile is refused rather than paying
+  twice. Pushes are handled in order, so a card and an ask replayed
+  together land the key before the ask is judged by it.
 - **A person is their key, not their address.** Delta Chat keeps a contact's
   key when their address changes (a move to another chatmail relay), so a
   card or request naming the old address would reach nobody. A relay names

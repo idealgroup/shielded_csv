@@ -867,6 +867,7 @@ impl Bridge {
                 json!({ "contact": {
                     "addr": contact.addr, "name": contact.name,
                     "key": contact.key, "bridge": contact.bridge,
+                    "request": contact.request,
                 } }),
                 Some(format!("{name} is now a contact")),
             )
@@ -932,6 +933,9 @@ struct Card {
     addr: String,
     key: Option<String>,
     bridge: Option<String>,
+    /// A standing request of theirs (`pay=`), so the reader can pay them
+    /// while their wallet is closed.
+    request: Option<String>,
 }
 
 /// The card in a message, if the text is one.
@@ -960,6 +964,7 @@ fn parse_card(text: &str) -> Option<Card> {
         addr: addr.to_owned(),
         key: field("key=").filter(|k| k.len() == 64),
         bridge: field("bridge=").filter(|b| b.starts_with("https://i.delta.chat/#")),
+        request: field("pay=").filter(|r| find_request(r).is_some()),
     })
 }
 
@@ -1020,6 +1025,7 @@ mod tests {
                 addr: "alice@nine.testrun.org".into(),
                 key: Some(key),
                 bridge: Some(INVITE.into()),
+                request: None,
             })
         );
         // Older cards without key and bridge still parse.
@@ -1030,6 +1036,7 @@ mod tests {
                 addr: "bob@x.org".into(),
                 key: None,
                 bridge: None,
+                request: None,
             })
         );
         assert_eq!(parse_card("hello"), None);

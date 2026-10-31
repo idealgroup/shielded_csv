@@ -898,6 +898,9 @@ async function settleProofs() {
       try {
         await receive(entry.proof);
         keepProofs(pendingProofs().filter((p) => p.id !== entry.id));
+        // They paid by a spare or an answer; a new spare goes back to them.
+        const payer = chatContacts()[entry.from];
+        if (payer?.key) sendOwnCard(entry.from, payer).catch(() => {});
       } catch (e) {
         const error = String(e?.message || e);
         if (/already/i.test(error)) {
@@ -976,8 +979,8 @@ async function declineRequest(id) {
 // while no push has reached us.
 const CARD_PREFIX = "Shielded Wallet contact:";
 
-function mintCard(name, addr, key, invite) {
-  const text = `Hi, please forward this to your Shielded Wallet to add me as a contact.\n${CARD_PREFIX} ${name} <${addr}> key=${key} bridge=${invite}`;
+function mintCard(name, addr, key, invite, pay) {
+  const text = `Hi, please forward this to your Shielded Wallet to add me as a contact.\n${CARD_PREFIX} ${name} <${addr}> key=${key} bridge=${invite}${pay ? ` pay=${pay}` : ""}`;
   const at = bridgeAddress(invite);
   return at ? `${text}\nOr tap, on a computer: mailto:${at}?body=${percent(text)}` : text;
 }
@@ -1005,7 +1008,10 @@ async function contactCard() {
   const key = await serialized(() => requireWallet().message_pubkey());
   const addr = bridge.me();
   const invite = bridge.bridgeInvite();
-  const text = addr && invite ? mintCard(bridge.myName() || addr, addr, key, invite) : String(await bridge.call("card", { key }));
+  // With a spare request in it, so its reader can pay us while this app
+  // is closed; the card is minted again after each share, so each reader
+  // gets their own.
+  const text = addr && invite ? mintCard(bridge.myName() || addr, addr, key, invite, await freshRequest()) : String(await bridge.call("card", { key }));
   cardCache = { text, name: bridge.myName() };
   return text;
 }
@@ -1086,37 +1092,81 @@ async function relay(to, via, kind, payload, peerKey) {
   await bridge.call("relay", { to, to_key: peerKey, via: via || undefined, payload: { kind, from_key, box } });
 }
 
+// A fresh request of this wallet, stamped and signed: for `amount` with
+// `memo`, or for any amount (a spare a contact keeps to pay us by).
+function freshRequest(amount, memo) {
+  return serialized(async () => {
+    const w = requireWallet();
+    return stamped(w, withCourier(await w.new_request(amount ? BigInt(amount) : undefined, memo || undefined)));
+  });
+}
+
 // Ask a contact for a payment: a fresh request for `amount` with `memo`,
 // stamped and signed, sealed to them.
 async function requestFrom(addr, amount, memo) {
   if (!BRIDGE) throw new Error("Only the chat wallet can ask a contact");
   const contact = chatContacts()[addr];
   if (!contact) throw new Error("That contact is not known");
-  const request = await serialized(async () => {
-    const w = requireWallet();
-    return stamped(w, withCourier(await w.new_request(amount ? BigInt(amount) : undefined, memo || undefined)));
-  });
+  const request = await freshRequest(amount, memo);
   await relay(addr, contact.bridge, "request", { request }, contact.key);
   return request;
+}
+
+// A contact's spare: the any-amount request their card carried (and each
+// card since), signed by their key. Paid once, then gone until their next
+// card refills it; a contact whose wallet is closed is paid by it.
+function takeSpare(addr, contact) {
+  const spare = contact?.spare;
+  if (!spare || safeRead(spare)?.key !== contact.key) return null;
+  keepContacts({ ...chatContacts(), [addr]: { ...contact, spare: null } });
+  return spare;
 }
 
 // Waiting for a contact's request after an ask: by address.
 const asked = new Map();
 const PAY_TO_WAIT_MS = 90000;
+// An ask the contact has not answered in that time stays open this long:
+// their request, when it comes, pays the asked amount by itself.
+const ASK_OPEN_MS = 30 * 60 * 1000;
+const CHAT_ASKS_KEY = "glass_chat_asks";
 
-// Pay a contact without a request in hand: an ask goes to their wallet,
-// which answers with a request (their app must be open); that request is
-// paid once it arrives, or the payment fails after a while.
+function openAsks() {
+  try {
+    return JSON.parse(localStorage.getItem(CHAT_ASKS_KEY)) || {};
+  } catch {
+    return {};
+  }
+}
+
+function keepAsks(asks) {
+  localStorage.setItem(CHAT_ASKS_KEY, JSON.stringify(asks));
+}
+
+function openAsk(addr) {
+  const ask = openAsks()[addr];
+  return ask && Date.now() - ask.at < ASK_OPEN_MS ? ask : null;
+}
+
+// Pay a contact: by the spare request their card left with us, at once;
+// without one, an ask goes to their wallet, which answers with a request
+// when it runs. The request is paid when it arrives, in this call while
+// the owner waits, or later by itself: an ask stays open, so a slow answer
+// still pays, and a second slide for the same contact meanwhile is refused
+// rather than paying twice.
 async function payTo(addr, amount, memo) {
   if (!BRIDGE) throw new Error("Only the chat wallet can pay a contact");
   const contact = chatContacts()[addr];
   if (!contact) throw new Error("That contact is not known");
   const sum = Number(amount || 0);
   if (!Number.isSafeInteger(sum) || sum <= 0) throw new Error("amount_sats is required");
+  const name = contact.name || addr;
+  const spare = takeSpare(addr, contact);
+  if (spare) return payLightningInvoice({ invoice: spare, amount_sats: sum });
+  if (openAsk(addr)) throw new Error(`Still waiting on ${name}'s wallet: it is paid as soon as they answer, so no need to send again`);
   const arriving = new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       asked.delete(addr);
-      reject(new Error(`${contact.name || addr} did not answer: their wallet must be open to be paid`));
+      reject(new Error(`${name}'s wallet has not answered yet. It is paid as soon as it does; no need to send again`));
     }, PAY_TO_WAIT_MS);
     asked.set(addr, (request) => {
       clearTimeout(timer);
@@ -1124,9 +1174,28 @@ async function payTo(addr, amount, memo) {
       resolve(request);
     });
   });
+  keepAsks({ ...openAsks(), [addr]: { amount: sum, memo: memo || null, at: Date.now() } });
   await relay(addr, contact.bridge, "ask", { ask: true, amount: sum, memo: memo || null }, contact.key);
   const request = await arriving;
+  keepAsks(Object.fromEntries(Object.entries(openAsks()).filter(([a]) => a !== addr)));
   return payLightningInvoice({ invoice: request, amount_sats: sum });
+}
+
+// A contact's request after the wait for it ended: paid by itself when
+// an ask for them is still open and the request fits it.
+async function payLate(addr, request) {
+  const ask = openAsk(addr);
+  if (!ask) return false;
+  const read = safeRead(request);
+  if (!read || (read.amount && Number(read.amount) !== ask.amount)) return false;
+  keepAsks(Object.fromEntries(Object.entries(openAsks()).filter(([a]) => a !== addr)));
+  try {
+    await payLightningInvoice({ invoice: request, amount_sats: ask.amount });
+    emitWalletEvent({ type: "paid_late", from: addr });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // A request that reached this wallet, into the inbox: trusted when signed
@@ -1148,7 +1217,8 @@ function takeIn(request, from, name, trustedKey) {
 async function sendOwnCard(addr, contact) {
   try {
     const key = await serialized(() => requireWallet().message_pubkey());
-    await relay(addr, contact.bridge, "card", { name: bridge.myName() || bridge.me(), addr: bridge.me(), key, bridge: bridge.bridgeInvite() || null }, contact.key);
+    const request = await freshRequest();
+    await relay(addr, contact.bridge, "card", { name: bridge.myName() || bridge.me(), addr: bridge.me(), key, bridge: bridge.bridgeInvite() || null, request }, contact.key);
     keepContacts({ ...chatContacts(), [addr]: { ...chatContacts()[addr], carded: true } });
   } catch {}
 }
@@ -1171,7 +1241,16 @@ async function answerAsk(addr, contact, { amount, memo }) {
 const queuedPushes = [];
 function drainPushes() {
   const queued = queuedPushes.splice(0);
-  for (const [push, serial] of queued) void onBridgePush(push, serial);
+  for (const [push, serial] of queued) void handlePush(push, serial);
+}
+
+// Pushes are handled one after another, in order: a card and an ask
+// replayed together must land the key before the ask is judged by it.
+let pushChain = Promise.resolve();
+
+function handlePush(push, serial) {
+  pushChain = pushChain.then(() => onBridgePush(push, serial)).catch(() => {});
+  return pushChain;
 }
 
 async function onBridgePush(push, serial) {
@@ -1186,11 +1265,12 @@ async function onBridgePush(push, serial) {
     if (push.contact?.addr) {
       // A card the owner forwarded: the contact, and our own card back to
       // them, sealed, once (`carded`), so one forwarded card pairs both.
-      const { addr, name, key, bridge: via } = push.contact;
+      const { addr, name, key, bridge: via, request: pay } = push.contact;
       // One's own card, forwarded into one's own wallet chat: not a contact.
       if (key && key === (await serialized(() => requireWallet().message_pubkey()))) return;
       const known = chatContacts()[addr];
-      const contact = { ...known, name: name || addr, key: key || null, bridge: via || null };
+      const spare = typeof pay === "string" && key && safeRead(pay)?.key === key ? pay : known?.spare || null;
+      const contact = { ...known, name: name || addr, key: key || null, bridge: via || null, spare };
       keepContacts({ ...chatContacts(), [addr]: contact });
       emitWalletEvent({ type: "contacts_changed" });
       if (!known?.carded && contact.key) {
@@ -1236,6 +1316,7 @@ async function onBridgePush(push, serial) {
     if (push.kind === "request" && typeof payload.request === "string") {
       const waiting = asked.get(from);
       if (trusted && waiting) return void waiting(payload.request);
+      if (trusted && (await payLate(from, payload.request))) return;
       takeIn(payload.request, from, trusted ? contact.name : push.name || from, trusted ? contact.key : "untrusted");
       emitWalletEvent({ type: "inbox_changed" });
     } else if (push.kind === "card" && payload && typeof payload.key === "string") {
@@ -1247,9 +1328,10 @@ async function onBridgePush(push, serial) {
       const addr = String(payload.addr || from);
       if (!addr) return;
       const known = chatContacts()[addr];
+      const spare = typeof payload.request === "string" && safeRead(payload.request)?.key === payload.key ? payload.request : known?.spare || null;
       keepContacts({
         ...chatContacts(),
-        [addr]: { ...known, name: String(payload.name || push.name || addr), key: payload.key, bridge: payload.bridge || known?.bridge || null, carded: true },
+        [addr]: { ...known, name: String(payload.name || push.name || addr), key: payload.key, bridge: payload.bridge || known?.bridge || null, carded: true, spare },
       });
       emitWalletEvent({ type: "contacts_changed" });
     } else if (push.kind === "proof" && typeof payload.proof === "string") {
@@ -1262,7 +1344,7 @@ async function onBridgePush(push, serial) {
 }
 
 if (BRIDGE) {
-  bridge.onPush((push, serial) => void onBridgePush(push, serial));
+  bridge.onPush((push, serial) => void handlePush(push, serial));
   bridge.identify().catch(() => {});
 }
 
