@@ -1745,7 +1745,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
                     value={asked}
                     format={formatDigits}
                     label={`Requested in ${SIGN}`}
-                    trailing={editing ? <TextCaret /> : undefined}
+                    trailing={editing || (XDC && page === 0) ? <TextCaret /> : undefined}
                     className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight"
                   />
                 </>
