@@ -213,7 +213,10 @@ async function storedMnemonic() {
 
 function load(instance) {
   wallet = instance;
-  if (BRIDGE) drainPushes();
+  if (BRIDGE) {
+    drainPushes();
+    settleProofs().catch(() => {});
+  }
   wallet.set_clock(() => Math.floor(Date.now() / 1000));
   // Listeners fire inside a wallet call; defer so subscribers can call back
   // into the wallet.
@@ -343,6 +346,7 @@ async function cycle() {
       }
     }
   }
+  if (BRIDGE) await settleProofs();
   const couriers = couriersUsed();
   if (couriers.length) {
     const announced = await step(() => w.incoming().length);
@@ -852,6 +856,62 @@ const CHAT_CONTACTS_KEY = "glass_chat_contacts";
 // The inbox: `[{ id, from, name, amount, memo, request, trusted }]`,
 // requests other wallets relayed or the owner forwarded, newest last.
 const CHAT_INBOX_KEY = "glass_chat_inbox";
+// Proofs relayed to this wallet that are not credited yet: `[{ id, from,
+// name, proof, error, tries }]`. A proof can arrive before its coin's
+// publication has landed, or while the node is out of reach, and the wallet
+// then refuses it for now; it is kept and tried again at every background
+// cycle and at open, so a payment is never lost for arriving early. The
+// last refusal's words are kept for the owner to see.
+const CHAT_PROOFS_KEY = "glass_chat_proofs";
+
+function pendingProofs() {
+  try {
+    return JSON.parse(localStorage.getItem(CHAT_PROOFS_KEY)) || [];
+  } catch {
+    return [];
+  }
+}
+
+function keepProofs(list) {
+  localStorage.setItem(CHAT_PROOFS_KEY, JSON.stringify(list));
+  emitWalletEvent({ type: "proofs_changed" });
+}
+
+async function takeProof(proof, from, name) {
+  const text = String(proof || "").trim();
+  if (!text) return;
+  const list = pendingProofs();
+  if (list.some((p) => p.proof === text)) return;
+  keepProofs([...list, { id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, from, name, proof: text, error: "", tries: 0 }]);
+  await settleProofs();
+}
+
+let settling = false;
+
+// Credit what can be credited now. A proof the wallet already holds the coin
+// of is done; any other refusal is kept with its words and tried again later.
+async function settleProofs() {
+  if (settling || !wallet) return;
+  settling = true;
+  try {
+    for (const entry of pendingProofs()) {
+      try {
+        await receive(entry.proof);
+        keepProofs(pendingProofs().filter((p) => p.id !== entry.id));
+      } catch (e) {
+        const error = String(e?.message || e);
+        if (/already/i.test(error)) {
+          keepProofs(pendingProofs().filter((p) => p.id !== entry.id));
+          continue;
+        }
+        keepProofs(pendingProofs().map((p) => (p.id === entry.id ? { ...p, error, tries: p.tries + 1 } : p)));
+      }
+    }
+  } finally {
+    settling = false;
+  }
+}
+
 // The last bridge push handled, by status-update serial: updates replay
 // when the app opens, and a proof or an ask is acted on once.
 const PUSH_SEEN_KEY = "glass_push_seen";
@@ -1140,7 +1200,7 @@ async function onBridgePush(push, serial) {
       return;
     }
     if (typeof push.proof === "string" && !push.kind) {
-      await receive(push.proof).catch(() => {});
+      await takeProof(push.proof, "", push.name || "");
       return;
     }
     if (typeof push.kind !== "string" || typeof push.box !== "string" || typeof push.from_key !== "string") return;
@@ -1176,7 +1236,7 @@ async function onBridgePush(push, serial) {
       emitWalletEvent({ type: "contacts_changed" });
     } else if (push.kind === "proof" && typeof payload.proof === "string") {
       // The wallet checks the proof itself; its sender's identity is beside the point.
-      await receive(payload.proof).catch(() => {});
+      await takeProof(payload.proof, from, (trusted && contact.name) || push.name || from);
     } else if (push.kind === "ask" && trusted) {
       await answerAsk(from, contact, payload || {}).catch(() => {});
     }
@@ -1223,6 +1283,14 @@ async function restoreBackup(words) {
   if (!words?.trim()) throw new Error("The 12 words are needed");
   const [picked] = await globalThis.webxdc.importFiles({ extensions: [".enc"], multiple: false });
   if (!picked) throw new Error("No backup file was picked");
+  return restoreBackupFile(picked, words);
+}
+
+// A backup file already picked (the first screen's From file), opened with
+// the words; a plain wallet file, as the browser wallet saves, needs none.
+async function restoreBackupFile(picked, words) {
+  if (!/\.enc$/i.test(picked?.name || "")) return restoreKeyfile(picked);
+  if (!words?.trim()) throw new Error("Enter the backup's 12 words, then pick the file");
   const file = new Uint8Array(await picked.arrayBuffer());
   if (file.length < 29) throw new Error("That is not a backup file");
   let bytes;
@@ -1247,9 +1315,11 @@ export {
   courier,
   declineRequest,
   inbox,
+  pendingProofs as proofs,
   invite,
   requestFrom,
   restoreBackup,
+  restoreBackupFile,
   saveBackup,
   checkCourier,
   setCourier,

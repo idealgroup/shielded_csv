@@ -2591,6 +2591,8 @@ function App() {
   // `[{ id, from, amount, memo, request }]`, newest last.
   const [chatContacts, setChatContacts] = useState([]);
   const [inbox, setInbox] = useState([]);
+  // Payments relayed to this wallet (bridge variant) not credited yet.
+  const [proofs, setProofs] = useState([]);
   // The Contacts screen, over Activity: opened from its right corner, closed
   // by Back or by any tab.
   const [contactsOpen, setContactsOpen] = useState(false);
@@ -2626,6 +2628,7 @@ function App() {
         const same = (next) => (prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
         setChatContacts(same(wallet.contacts()));
         setInbox(same(wallet.inbox()));
+        if (BRIDGE) setProofs(same(wallet.proofs()));
       }
       // A payment being sent again has gone once nothing sent is pending.
       if (!history.some((t) => t.direction === "OUTGOING" && t.status === "PENDING")) setFailure((f) => (f?.resending ? null : f));
@@ -2889,6 +2892,19 @@ function App() {
         dismissLabel="Decline"
       />
     )),
+    // A payment that reached this wallet but is not credited yet (bridge
+    // variant): its coin's publication may not have landed, or the node was
+    // out of reach. The wallet keeps trying; the last refusal is shown after
+    // the first, so a payment that stays stuck says why.
+    ...(BRIDGE ? proofs : []).map((entry) => (
+      <CollapsibleBanner
+        key={`proof-${entry.id}`}
+        title={`${entry.name || "Someone"}'s payment is on its way`}
+        description={entry.tries > 1 && entry.error ? `Not credited yet: ${entry.error}` : "Crediting it as soon as the ledger has it."}
+        icon={<Icon path={HOURGLASS_ICON} className="size-[14px]" />}
+        dismissible={false}
+      />
+    )),
     inviteNotice && (
       <CollapsibleBanner
         key="invite"
@@ -2936,9 +2952,10 @@ function App() {
               error={loginError}
               restoring={earlyTap === "I already have a wallet"}
               onCreate={create}
-              onRestoreFile={async (file) => {
+              onRestoreFile={async (file, words) => {
             try {
-              opened = wallet.restoreKeyfile(file);
+              // A chat backup (`.enc`) opens with the words; a wallet file as is.
+              opened = BRIDGE ? wallet.restoreBackupFile(file, words) : wallet.restoreKeyfile(file);
               await opened;
               // The balance, history, queue and requests shown were another
               // wallet's.

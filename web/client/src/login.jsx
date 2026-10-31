@@ -19,11 +19,13 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
       setError(e.message);
     }
   };
+  // Inside a chat the host picks the file (a file input has no picker
+  // there); the words go with it, since a chat backup opens only with them.
   const restoreFile = async () => {
-    const file = await pickFile();
+    const file = globalThis.webxdc?.importFiles ? (await globalThis.webxdc.importFiles({ multiple: false }))[0] : await pickFile();
     if (!file) return;
     try {
-      await onRestoreFile(file);
+      await onRestoreFile(file, words.join(" "));
     } catch (e) {
       setError(e.message);
     }

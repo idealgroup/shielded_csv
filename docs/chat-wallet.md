@@ -505,7 +505,13 @@ and Create makes a wallet inside the app.
 - **Backup is a file.** Received coins live only in the wallet state, so the
   12 words alone do not restore a balance. Save backup encrypts the keyfile
   under a key derived from the words and hands it to Delta Chat to send,
-  best to Saved Messages; Restore picks it and asks for the words.
+  best to Saved Messages; Restore picks it and asks for the words. A fresh
+  app's first screen restores the same way: the words, then From file.
+- **A proof is never dropped.** A relayed proof can reach the payee before
+  its coin's publication has landed, or while the node is out of reach, and
+  the wallet refuses it for now. The app keeps it (`glass_chat_proofs`),
+  shows "X's payment is on its way", and tries again every background cycle
+  and at open; after the first retry the banner also shows the last refusal.
 
 What a person notices against the desktop app: payments complete only while
 the app is open (the app holds the keys; each network call is a round trip
