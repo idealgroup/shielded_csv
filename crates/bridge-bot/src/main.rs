@@ -414,7 +414,13 @@ impl Bridge {
                     &self.invite,
                     to,
                 );
-                Ok(Value::from(mailto(&self.addr, &text)))
+                // Forwardable as it is (every Delta Chat), and with a link
+                // that drafts it into the reader's bridge chat where
+                // `mailto:` links open in the app (Desktop).
+                Ok(Value::from(format!(
+                    "{text}\nOr tap, on a computer: {}",
+                    mailto(&self.addr, &text)
+                )))
             }
             "relay" => {
                 let to = a["to"].as_str().ok_or("relay needs `to`")?.to_owned();
