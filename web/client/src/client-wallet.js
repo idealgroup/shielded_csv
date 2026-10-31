@@ -1187,6 +1187,8 @@ async function onBridgePush(push, serial) {
       // A card the owner forwarded: the contact, and our own card back to
       // them, sealed, once (`carded`), so one forwarded card pairs both.
       const { addr, name, key, bridge: via } = push.contact;
+      // One's own card, forwarded into one's own wallet chat: not a contact.
+      if (key && key === (await serialized(() => requireWallet().message_pubkey()))) return;
       const known = chatContacts()[addr];
       const contact = { ...known, name: name || addr, key: key || null, bridge: via || null };
       keepContacts({ ...chatContacts(), [addr]: contact });
@@ -1241,6 +1243,7 @@ async function onBridgePush(push, serial) {
       // under `from_key`, so a card naming that key is theirs. Not answered:
       // it is the answer.
       if (payload.key !== push.from_key) return;
+      if (payload.key === (await serialized(() => requireWallet().message_pubkey()))) return;
       const addr = String(payload.addr || from);
       if (!addr) return;
       const known = chatContacts()[addr];

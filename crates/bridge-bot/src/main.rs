@@ -804,6 +804,17 @@ impl Bridge {
         }
         let app = self.ensure_app(home).await?;
         if let Some(contact) = parse_card(&text) {
+            if contact.addr.eq_ignore_ascii_case(peer.get_addr()) {
+                chat::send_text_msg(
+                    &self.ctx,
+                    chat_id,
+                    "That is your own card: share it with someone else, who forwards it to their \
+                     Shielded Wallet."
+                        .to_owned(),
+                )
+                .await?;
+                return Ok(());
+            }
             let name = contact.name.clone();
             self.push(
                 app,
