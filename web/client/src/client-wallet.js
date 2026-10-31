@@ -1022,6 +1022,16 @@ function takeIn(request, from, name, trustedKey) {
   keepInbox([...chatInbox(), { id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, from: sender, name: senderName, amount: read.amount, memo: read.memo, request, trusted }]);
 }
 
+// Our own card to a contact, sealed: `{ name, addr, key, bridge }`, so a
+// card forwarded one way pairs both wallets. Marked on the contact.
+async function sendOwnCard(addr, contact) {
+  try {
+    const key = await serialized(() => requireWallet().message_pubkey());
+    await relay(addr, contact.bridge, "card", { name: bridge.myName() || bridge.me(), addr: bridge.me(), key, bridge: bridge.bridgeInvite() || null }, contact.key);
+    keepContacts({ ...chatContacts(), [addr]: { ...chatContacts()[addr], carded: true } });
+  } catch {}
+}
+
 // Answer an ask: a fresh request for what they offer, sealed back to them.
 async function answerAsk(addr, contact, { amount, memo }) {
   const request = await serialized(async () => {
@@ -1039,9 +1049,16 @@ async function onBridgePush(push, serial) {
   if (serial) localStorage.setItem(PUSH_SEEN_KEY, String(serial));
   try {
     if (push.contact?.addr) {
+      // A card the owner forwarded: the contact, and our own card back to
+      // them, sealed, once (`carded`), so one forwarded card pairs both.
       const { addr, name, key, bridge: via } = push.contact;
-      keepContacts({ ...chatContacts(), [addr]: { name: name || addr, key: key || null, bridge: via || null } });
+      const known = chatContacts()[addr];
+      const contact = { ...known, name: name || addr, key: key || null, bridge: via || null };
+      keepContacts({ ...chatContacts(), [addr]: contact });
       emitWalletEvent({ type: "contacts_changed" });
+      if (!known?.carded && contact.key) {
+        await sendOwnCard(addr, contact);
+      }
       return;
     }
     if (typeof push.request === "string" && !push.kind) {
@@ -1071,6 +1088,19 @@ async function onBridgePush(push, serial) {
       if (trusted && waiting) return void waiting(payload.request);
       takeIn(payload.request, from, trusted ? contact.name : push.name || from, trusted ? contact.key : "untrusted");
       emitWalletEvent({ type: "inbox_changed" });
+    } else if (push.kind === "card" && payload && typeof payload.key === "string") {
+      // Their card, sealed, in answer to ours (or offered): the box opened
+      // under `from_key`, so a card naming that key is theirs. Not answered:
+      // it is the answer.
+      if (payload.key !== push.from_key) return;
+      const addr = String(payload.addr || from);
+      if (!addr) return;
+      const known = chatContacts()[addr];
+      keepContacts({
+        ...chatContacts(),
+        [addr]: { ...known, name: String(payload.name || push.name || addr), key: payload.key, bridge: payload.bridge || known?.bridge || null, carded: true },
+      });
+      emitWalletEvent({ type: "contacts_changed" });
     } else if (push.kind === "proof" && typeof payload.proof === "string") {
       // The wallet checks the proof itself; its sender's identity is beside the point.
       await receive(payload.proof).catch(() => {});
