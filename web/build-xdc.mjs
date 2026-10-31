@@ -1,10 +1,21 @@
-// Build the wallet mini-app (webxdc) into dist-xdc/ and zip it as
-// dist-xdc/glass-wallet.xdc: the same UI as the web app (client/src/main.jsx),
-// with the wasm wallet seam swapped for xdc/client-wallet-xdc.js, which drives
-// the owner's chat bot over webxdc status updates, and the courier rendezvous
-// for a stub. One bundle, no code splitting, no wasm, no explorer, every URL
-// relative: the webxdc sandbox serves the zip's files with no origin of its
-// own and no network.
+// Build the wallet mini-app (webxdc) and zip it. Two variants:
+//
+// - `node build-xdc.mjs` (npm run build:xdc): the bot variant, dist-xdc/ and
+//   dist-xdc/glass-wallet.xdc. The same UI as the web app
+//   (client/src/main.jsx), with the wasm wallet seam swapped for
+//   xdc/client-wallet-xdc.js, which drives the owner's chat bot over webxdc
+//   status updates, and the courier rendezvous for a stub. No wasm inside.
+// - `node build-xdc.mjs --bridge` (npm run build:xdc-bridge): the bridge
+//   variant, dist-xdc-bridge/ and dist-xdc-bridge/shielded-wallet-bridge.xdc.
+//   The real client-wallet.js and the wasm package (client/pkg) inside, the
+//   page's fetch bridged to a stateless bridge bot by
+//   xdc-bridge/bridge-transport.js, the network from client/network.json
+//   (`--network <file>` for another, `--chain local|test|main` over it) with
+//   no courier, `BRIDGE` defined true.
+//
+// Either way: one bundle, no code splitting, no explorer, every URL relative,
+// the Tailwind CSS inline, the fonts beside: the webxdc sandbox serves the
+// zip's files with no origin of its own and no network.
 import * as esbuild from "esbuild";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -12,15 +23,25 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { shieldPng } from "./xdc/icon.mjs";
 
-const DIST = "dist-xdc";
+const BRIDGE = process.argv.includes("--bridge");
+const DIST = BRIDGE ? "dist-xdc-bridge" : "dist-xdc";
 const ASSETS = path.join(DIST, "assets");
-const ENTRY = "client/src/main.jsx";
-const XDC = path.join(DIST, "glass-wallet.xdc");
+const ENTRY = BRIDGE ? "xdc-bridge/main.js" : "client/src/main.jsx";
+const XDC = path.join(DIST, BRIDGE ? "shielded-wallet-bridge.xdc" : "glass-wallet.xdc");
+// The network the app is built for: client/network.json as the web build,
+// or another file with `--network <file>`; `--chain local|test|main` sets
+// the chain over it (the bridge demo runs on the local in-memory chain).
+const option = (name) => {
+  const at = process.argv.indexOf(name);
+  return at >= 0 ? process.argv[at + 1] : undefined;
+};
+const NETWORK = option("--network") ?? "client/network.json";
+const CHAIN = option("--chain");
 
 fs.rmSync(DIST, { recursive: true, force: true });
 fs.mkdirSync(ASSETS, { recursive: true });
 
-// The wallet seam and the rendezvous, swapped for the chat versions.
+// The bot variant: the wallet seam and the rendezvous, swapped for the chat versions.
 const swap = {
   name: "xdc-swap",
   setup(build) {
@@ -57,11 +78,16 @@ await esbuild.build({
   format: "esm",
   jsx: "automatic",
   outfile: path.join(ASSETS, "app.js"),
-  plugins: [swap],
+  plugins: BRIDGE ? [] : [swap],
+  // The wasm beside the bundle, imported by its relative path.
+  loader: BRIDGE ? { ".wasm": "file" } : {},
+  publicPath: "assets",
+  assetNames: "[name]-[hash]",
   define: {
     "process.env.NODE_ENV": '"production"',
     QR_WORKER_URL: JSON.stringify("assets/qr-worker.js"),
     XDC: "true",
+    BRIDGE: BRIDGE ? "true" : "false",
   },
 });
 
@@ -73,10 +99,14 @@ execFileSync(path.join("node_modules", ".bin", "tailwindcss"), ["-i", "client/sr
 const css = fs.readFileSync(cssTmp, "utf8").replace(/url\((["']?)\/fonts\//g, "url($1fonts/");
 fs.rmSync(cssTmp);
 
-// The network: the wallet modules parse it at import; here only its chain
-// matters, since the bot talks to the node.
-const { chain } = JSON.parse(fs.readFileSync("client/network.json", "utf8"));
-const network = JSON.stringify({ chain }).replace(/</g, "\\u003c");
+// The network: the wallet modules parse it at import. The bot variant needs
+// only its chain (the bot talks to the node); the bridge variant the node
+// URLs too, which route its calls through the bridge, and no courier (proofs
+// go by relay).
+const networkJson = { ...JSON.parse(fs.readFileSync(NETWORK, "utf8")), ...(CHAIN ? { chain: CHAIN } : {}) };
+if (!["local", "test", "main"].includes(networkJson.chain)) throw new Error(`unknown chain ${networkJson.chain}`);
+const network = JSON.stringify(BRIDGE ? { ...networkJson, courier: null } : { chain: networkJson.chain }).replace(/</g, "\\u003c");
+console.log(`network: ${NETWORK}, chain ${networkJson.chain}${BRIDGE ? ", courier none" : ""}`);
 
 fs.writeFileSync(
   path.join(DIST, "index.html"),
@@ -91,7 +121,7 @@ fs.copyFileSync("xdc/manifest.toml", path.join(DIST, "manifest.toml"));
 // The icon is the QR's shield, drawn by xdc/icon.mjs.
 fs.writeFileSync(path.join(DIST, "icon.png"), shieldPng(512));
 
-// The .xdc: a zip of dist-xdc/ with index.html at its root, written here
+// The .xdc: a zip of the dist with index.html at its root, written here
 // (Deflate) so the build needs no zip tool.
 function zip(root, entries) {
   const local = [];

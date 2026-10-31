@@ -25,8 +25,16 @@
 import init, { GlassWallet } from "../pkg/glass_wallet.js";
 import wasmUrl from "../pkg/glass_wallet_bg.wasm";
 import { DEMO_STARTING_BALANCE } from "./demo.js";
+import { parseRequest as readRequest, withChat, withReply } from "../../xdc/bech32m.mjs";
 
 const network = JSON.parse(document.getElementById("network").textContent);
+// The bridge variant of the mini-app (`BRIDGE`, a build-time define; see
+// docs/chat-wallet.md, "Bridge variant"): this same wallet inside a webxdc
+// app, its node calls proxied and its messages relayed by a stateless bridge
+// bot through `web/xdc-bridge/bridge-transport.js`, loaded before this
+// module and found at `globalThis.glassBridge`.
+const bridge = BRIDGE ? globalThis.glassBridge : null;
+const HRP = { main: "scsv", test: "tscsv", local: "rscsv" }[network.chain] ?? "rscsv";
 // The courier this wallet's requests name: the network's by default, one
 // the user set, or none (`null`), when payers hand proofs over by file.
 // Kept as `{ courier }`; every courier set is kept too, since a payment to
@@ -46,7 +54,9 @@ function couriersUsed() {
   } catch {}
   return [...new Set([network.courier, DEFAULT_COURIER, ...used].filter(Boolean))];
 }
-const BACKGROUND_MS = 4000;
+// Over the bridge every call is a round trip through the chat relay, so the
+// cycle runs seldom, and only while the app is on screen.
+const BACKGROUND_MS = BRIDGE ? 20000 : 4000;
 // Where the wasm wallet keeps its keyfile (`KEYFILE_KEY` in crates/wallet-wasm).
 const KEYFILE_KEY = "glass_wallet_keyfile";
 // Per tab (sessionStorage): two tabs taking from one shared list could hand
@@ -161,7 +171,9 @@ addEventListener("storage", (event) => {
 
 async function ensureReady() {
   if (!ready) {
-    ready = init({ module_or_path: new URL(wasmUrl, location.origin) }).catch((err) => {
+    // In the webxdc sandbox the page has no origin to speak of: the wasm is
+    // fetched by its relative path.
+    ready = init({ module_or_path: BRIDGE ? wasmUrl : new URL(wasmUrl, location.origin) }).catch((err) => {
       ready = null;
       throw err;
     });
@@ -248,7 +260,7 @@ function startBackground() {
   // queue ahead of the user's own.
   const tick = async () => {
     const last = Number(localStorage.getItem(CYCLED_KEY)) || 0;
-    if (document.visibilityState === "visible" || Date.now() - last > 3 * BACKGROUND_MS) {
+    if (document.visibilityState === "visible" || (!BRIDGE && Date.now() - last > 3 * BACKGROUND_MS)) {
       await cycle().catch(() => {});
       localStorage.setItem(CYCLED_KEY, String(Date.now()));
     }
@@ -310,6 +322,24 @@ async function cycle() {
     } catch {
       if (wallet !== w) return;
       emitWalletEvent({ type: "delivery_failed", transfer_id: String(t.id) });
+    }
+  }
+  if (BRIDGE) {
+    // A confirmed payment to a request that named no courier but a chat
+    // address: its proof goes to the payee's wallet through the bridge,
+    // sealed, then the payment is marked delivered.
+    for (const t of history.filter((t) => t.direction === "sent" && t.status === "confirmed" && !t.courier)) {
+      const request = paidRequests()[String(t.id)];
+      const to = request ? safeRead(request) : null;
+      if (!to?.chat) continue;
+      try {
+        const proof = await step(() => w.coin_proof(BigInt(t.id)));
+        await relay(to.chat, to.reply, "proof", { proof, amount: Number(t.amount) }, to.key);
+        await step(() => w.deliver(BigInt(t.id), "download"));
+        emitWalletEvent({ type: "payment_delivered", transfer_id: String(t.id) });
+      } catch {
+        if (wallet !== w) return;
+      }
     }
   }
   const couriers = couriersUsed();
@@ -561,8 +591,42 @@ function issuedRequest() {
 
 async function issueRequest(w) {
   // Under the courier set now, should it have changed while this waited.
-  const request = withCourier(await w.new_request(undefined, undefined));
+  const request = stamped(w, withCourier(await w.new_request(undefined, undefined)));
   keepIssued([...issued(), request]);
+}
+
+// Bridge variant: every request this wallet issues names its owner's chat
+// address (record 11) and the bridge that reaches them (record 9), so the
+// payer's wallet can relay the proof, and is signed by the messaging key
+// (records 13 and 15) after its terms are set, so a bridge cannot alter it.
+// Elsewhere, the request as it is.
+function stamped(w, request) {
+  if (!BRIDGE) return request;
+  try {
+    let out = request;
+    const me = bridge.me();
+    const invite = bridge.bridgeInvite();
+    if (me) out = withChat(out, me);
+    if (invite) out = withReply(out, invite);
+    return w ? w.sign_request(out) : out;
+  } catch {
+    return request;
+  }
+}
+
+// `parseRequest` from the JS codec, with the signing key: null for what it
+// cannot read.
+function safeRead(request) {
+  try {
+    const read = readRequest(String(request || "").trim(), HRP);
+    let key = null;
+    try {
+      key = GlassWallet.verify_request(network, request) ?? null;
+    } catch {}
+    return { ...read, key };
+  } catch {
+    return null;
+  }
 }
 
 // Issue requests ahead until there are `AHEAD`, inside a wallet call (as the
@@ -589,7 +653,10 @@ function takeIssuedRequest() {
 
 // A payment request on a fresh diversified address, as an "invoice".
 async function createLightningInvoice({ amount_sats = 0 } = {}) {
-  const request = await serialized(() => requireWallet().new_request(undefined, undefined));
+  const request = await serialized(() => {
+    const w = requireWallet();
+    return w.new_request(undefined, undefined).then((r) => stamped(w, withCourier(r)));
+  });
   return {
     id: request,
     encoded_invoice: request,
@@ -638,10 +705,13 @@ function setCourier(url) {
 // request issued ahead takes them at once when there is one.
 function createRequest(amount, memo) {
   const ahead = takeIssuedRequest();
-  if (ahead) return Promise.resolve(GlassWallet.with_terms(network, ahead, amount ? BigInt(amount) : undefined, memo || undefined));
-  return serialized(async () =>
-    withCourier(await requireWallet().new_request(amount ? BigInt(amount) : undefined, memo || undefined)),
-  );
+  // Signed again once its terms are set (the wallet, when open, is not
+  // waited for: an unsigned request is still a request).
+  if (ahead) return Promise.resolve(stamped(wallet, GlassWallet.with_terms(network, ahead, amount ? BigInt(amount) : undefined, memo || undefined)));
+  return serialized(async () => {
+    const w = requireWallet();
+    return stamped(w, withCourier(await w.new_request(amount ? BigInt(amount) : undefined, memo || undefined)));
+  });
 }
 
 // `{ address, courier, amount, memo }` of a request, or a bare address;
@@ -675,7 +745,32 @@ async function payLightningInvoice({ invoice, amount_sats } = {}) {
     requireWallet().pay([{ to, amount, download: !request.courier }], 0),
   );
   const id = String(payment.ids[0]);
+  rememberPaid({ [id]: to });
   return { id, transfer_id: id, status: "PENDING" };
+}
+
+// Bridge variant: the request each sent payment paid, by payment id, so the
+// cycle can relay its proof to the chat address the request named.
+const PAID_REQUESTS_KEY = "glass_paid_requests";
+
+function paidRequests() {
+  try {
+    return JSON.parse(localStorage.getItem(PAID_REQUESTS_KEY)) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+function rememberPaid(byId) {
+  if (!BRIDGE) return;
+  const all = { ...paidRequests(), ...byId };
+  try {
+    localStorage.setItem(PAID_REQUESTS_KEY, JSON.stringify(all));
+  } catch {}
+  // A request from the inbox, once paid, leaves it.
+  const paid = new Set(Object.values(byId));
+  const left = chatInbox().filter((e) => !paid.has(e.request));
+  if (left.length !== chatInbox().length) keepInbox(left);
 }
 
 // How many payments the wallet has sent: more after a failed send than
@@ -695,7 +790,9 @@ async function payMany(recipients) {
     }),
   );
   const payment = await serialized(() => requireWallet().pay(items, 0));
-  return payment.ids.map(String);
+  const ids = payment.ids.map(String);
+  rememberPaid(Object.fromEntries(ids.map((id, i) => [id, items[i]?.to])));
+  return ids;
 }
 
 async function getSparkAddress() {
@@ -740,27 +837,297 @@ function mint(amount) {
   return serialized(() => requireWallet().mint(BigInt(amount)));
 }
 
-// The chat wallet's surface (web/xdc/client-wallet-xdc.js): there, the
-// owner's bot is paired with other bots and keeps the requests they sent.
-// The browser wallet has neither; the app shows these only in the mini-app.
-function contacts() {
-  return [];
+// The chat wallet's surface. In the bot variant (web/xdc/client-wallet-xdc.js)
+// the owner's bot is paired with other bots and keeps the requests they
+// sent. In the bridge variant (`BRIDGE`) this wallet keeps them itself:
+// contacts are cards forwarded to the bridge, requests and proofs arrive
+// sealed through it. The browser wallet has none of this; the app shows it
+// only in the mini-app.
+
+// Contacts: `{ [addr]: { name, key, bridge } }`, from cards the owner
+// forwarded to the bridge, which pushes `{ contact }`. The key is trusted
+// on first use (the card came through the humans' own encrypted chat).
+const CHAT_CONTACTS_KEY = "glass_chat_contacts";
+// The inbox: `[{ id, from, name, amount, memo, request, trusted }]`,
+// requests other wallets relayed or the owner forwarded, newest last.
+const CHAT_INBOX_KEY = "glass_chat_inbox";
+// The last bridge push handled, by status-update serial: updates replay
+// when the app opens, and a proof or an ask is acted on once.
+const PUSH_SEEN_KEY = "glass_push_seen";
+
+function chatContacts() {
+  try {
+    return JSON.parse(localStorage.getItem(CHAT_CONTACTS_KEY)) ?? {};
+  } catch {
+    return {};
+  }
 }
 
+function keepContacts(all) {
+  try {
+    localStorage.setItem(CHAT_CONTACTS_KEY, JSON.stringify(all));
+  } catch {}
+}
+
+function chatInbox() {
+  try {
+    return JSON.parse(localStorage.getItem(CHAT_INBOX_KEY)) ?? [];
+  } catch {
+    return [];
+  }
+}
+
+function keepInbox(list) {
+  try {
+    localStorage.setItem(CHAT_INBOX_KEY, JSON.stringify(list.slice(-50)));
+  } catch {}
+}
+
+// `[{ id, name }]`, the id being the contact's chat address.
+function contacts() {
+  if (!BRIDGE) return [];
+  return Object.entries(chatContacts())
+    .map(([addr, c]) => ({ id: addr, name: c.name || addr, key: c.key ?? null, bridge: c.bridge ?? null }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+// In the shape the UI's banners take: `from` is the sender's name.
 function inbox() {
-  return [];
+  if (!BRIDGE) return [];
+  return chatInbox().map((e) => ({ id: e.id, from: e.name || e.from || "", amount: e.amount, memo: e.memo, request: e.request, untrusted: !e.trusted }));
 }
 
 function invite() {
   return "";
 }
 
-async function requestFrom() {
-  throw new Error("Only the chat wallet can ask a contact");
+async function declineRequest(id) {
+  if (BRIDGE) keepInbox(chatInbox().filter((e) => e.id !== String(id)));
+  return null;
 }
 
-async function declineRequest() {
-  return null;
+// The contact card the owner shares into a chat: the bridge mints it with
+// this wallet's messaging key and its own invite.
+async function contactCard() {
+  if (!BRIDGE) throw new Error("Only the chat wallet has contact cards");
+  const key = await serialized(() => requireWallet().message_pubkey());
+  return String(await bridge.call("card", { key }));
+}
+
+// Sealed relay: `{ kind, from_key, box }`, the box being AES-GCM-256 under
+// HKDF-SHA256 of the secp256k1 shared secret between the two wallets'
+// messaging keys (salt empty, info "shielded-wallet relay v1"), a 12-byte
+// nonce first; base64. The bridge sees only the kind. A box that opens
+// under `from_key` was made by whoever holds that key.
+const RELAY_INFO = "shielded-wallet relay v1";
+
+async function relayKey(peerKey) {
+  const secret = await serialized(() => requireWallet().shared_secret(peerKey));
+  const ikm = Uint8Array.from(secret.match(/../g).map((h) => parseInt(h, 16)));
+  const base = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: new TextEncoder().encode(RELAY_INFO) },
+    base,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+const toBase64 = (bytes) => btoa(String.fromCharCode(...bytes));
+const fromBase64 = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+
+async function seal(peerKey, kind, payload) {
+  const key = await relayKey(peerKey);
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, key, new TextEncoder().encode(JSON.stringify(payload))));
+  const box = new Uint8Array(12 + sealed.length);
+  box.set(nonce);
+  box.set(sealed, 12);
+  return toBase64(box);
+}
+
+async function open(peerKey, kind, box) {
+  const key = await relayKey(peerKey);
+  const bytes = fromBase64(box);
+  const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes.slice(0, 12) }, key, bytes.slice(12));
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+
+// `payload` of `kind` to the wallet at `to` (its chat address), sealed to
+// its messaging key `peerKey`, through `via` (the invite of the bridge that
+// reaches it) when it is not on this bridge.
+async function relay(to, via, kind, payload, peerKey) {
+  if (!peerKey) throw new Error("No messaging key is known for that contact");
+  const from_key = await serialized(() => requireWallet().message_pubkey());
+  const box = await seal(peerKey, kind, payload);
+  await bridge.call("relay", { to, via: via || undefined, payload: { kind, from_key, box } });
+}
+
+// Ask a contact for a payment: a fresh request for `amount` with `memo`,
+// stamped and signed, sealed to them.
+async function requestFrom(addr, amount, memo) {
+  if (!BRIDGE) throw new Error("Only the chat wallet can ask a contact");
+  const contact = chatContacts()[addr];
+  if (!contact) throw new Error("That contact is not known");
+  const request = await serialized(async () => {
+    const w = requireWallet();
+    return stamped(w, withCourier(await w.new_request(amount ? BigInt(amount) : undefined, memo || undefined)));
+  });
+  await relay(addr, contact.bridge, "request", { request }, contact.key);
+  return request;
+}
+
+// Waiting for a contact's request after an ask: by address.
+const asked = new Map();
+const PAY_TO_WAIT_MS = 90000;
+
+// Pay a contact without a request in hand: an ask goes to their wallet,
+// which answers with a request (their app must be open); that request is
+// paid once it arrives, or the payment fails after a while.
+async function payTo(addr, amount, memo) {
+  if (!BRIDGE) throw new Error("Only the chat wallet can pay a contact");
+  const contact = chatContacts()[addr];
+  if (!contact) throw new Error("That contact is not known");
+  const sum = Number(amount || 0);
+  if (!Number.isSafeInteger(sum) || sum <= 0) throw new Error("amount_sats is required");
+  const arriving = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      asked.delete(addr);
+      reject(new Error(`${contact.name || addr} did not answer: their wallet must be open to be paid`));
+    }, PAY_TO_WAIT_MS);
+    asked.set(addr, (request) => {
+      clearTimeout(timer);
+      asked.delete(addr);
+      resolve(request);
+    });
+  });
+  await relay(addr, contact.bridge, "ask", { ask: true, amount: sum, memo: memo || null }, contact.key);
+  const request = await arriving;
+  return payLightningInvoice({ invoice: request, amount_sats: sum });
+}
+
+// A request that reached this wallet, into the inbox: trusted when signed
+// by the key on file for its sender (or, forwarded by the owner, by any
+// contact's key); the UI offers to pay only those.
+function takeIn(request, from, name, trustedKey) {
+  const read = safeRead(request);
+  if (!read) return;
+  if (chatInbox().some((e) => e.request === request)) return;
+  const byKey = read.key ? Object.entries(chatContacts()).find(([, c]) => c.key === read.key) : null;
+  const trusted = !!read.key && (trustedKey ? read.key === trustedKey : !!byKey);
+  const sender = from || byKey?.[0] || read.chat || "";
+  const senderName = name || byKey?.[1]?.name || sender;
+  keepInbox([...chatInbox(), { id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, from: sender, name: senderName, amount: read.amount, memo: read.memo, request, trusted }]);
+}
+
+// Answer an ask: a fresh request for what they offer, sealed back to them.
+async function answerAsk(addr, contact, { amount, memo }) {
+  const request = await serialized(async () => {
+    const w = requireWallet();
+    return stamped(w, withCourier(await w.new_request(amount ? BigInt(amount) : undefined, memo || undefined)));
+  });
+  await relay(addr, contact.bridge, "request", { request }, contact.key);
+}
+
+// What the bridge pushes: a contact card the owner forwarded, a request
+// (forwarded, or relayed sealed by another wallet), a proof, an ask.
+async function onBridgePush(push, serial) {
+  const seen = Number(localStorage.getItem(PUSH_SEEN_KEY)) || 0;
+  if (serial && serial <= seen) return;
+  if (serial) localStorage.setItem(PUSH_SEEN_KEY, String(serial));
+  try {
+    if (push.contact?.addr) {
+      const { addr, name, key, bridge: via } = push.contact;
+      keepContacts({ ...chatContacts(), [addr]: { name: name || addr, key: key || null, bridge: via || null } });
+      emitWalletEvent({ type: "contacts_changed" });
+      return;
+    }
+    if (typeof push.request === "string" && !push.kind) {
+      takeIn(push.request, "", "", null);
+      emitWalletEvent({ type: "inbox_changed" });
+      return;
+    }
+    if (typeof push.proof === "string" && !push.kind) {
+      await receive(push.proof).catch(() => {});
+      return;
+    }
+    if (typeof push.kind !== "string" || typeof push.box !== "string" || typeof push.from_key !== "string") return;
+    const from = String(push.from || "");
+    let contact = chatContacts()[from];
+    const payload = await open(push.from_key, push.kind, push.box);
+    // A signed request from someone not yet a contact: trusted on first use
+    // under the key that signed it, as a card would be (their bridge is not
+    // known until a card comes).
+    if (push.kind === "request" && !contact && from && safeRead(payload.request)?.key === push.from_key) {
+      contact = { name: push.name || from, key: push.from_key, bridge: null };
+      keepContacts({ ...chatContacts(), [from]: contact });
+      emitWalletEvent({ type: "contacts_changed" });
+    }
+    const trusted = !!contact?.key && contact.key === push.from_key;
+    if (push.kind === "request" && typeof payload.request === "string") {
+      const waiting = asked.get(from);
+      if (trusted && waiting) return void waiting(payload.request);
+      takeIn(payload.request, from, trusted ? contact.name : push.name || from, trusted ? contact.key : "untrusted");
+      emitWalletEvent({ type: "inbox_changed" });
+    } else if (push.kind === "proof" && typeof payload.proof === "string") {
+      // The wallet checks the proof itself; its sender's identity is beside the point.
+      await receive(payload.proof).catch(() => {});
+    } else if (push.kind === "ask" && trusted) {
+      await answerAsk(from, contact, payload || {}).catch(() => {});
+    }
+  } catch {}
+}
+
+if (BRIDGE) {
+  bridge.onPush((push, serial) => void onBridgePush(push, serial));
+  bridge.identify().catch(() => {});
+}
+
+// Backup (bridge variant): the keyfile, encrypted under the 12 words, as a
+// file Delta Chat sends (best to Saved Messages); restored from that file
+// and the words. AES-GCM-256 under PBKDF2-SHA256 (200 000 rounds) of the
+// words, the file being salt (16) ‖ nonce (12) ‖ ciphertext.
+const BACKUP_NAME = "shielded-wallet-backup.enc";
+const BACKUP_ROUNDS = 200000;
+
+async function backupKey(words, salt) {
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(words.trim().toLowerCase().split(/\s+/).join(" ")), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt, iterations: BACKUP_ROUNDS }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+
+async function saveBackup() {
+  if (!BRIDGE) throw new Error("Only the chat wallet backs up to a chat");
+  const words = await storedMnemonic();
+  if (!words) throw new Error("This wallet has no backup words");
+  const bytes = await serialized(() => requireWallet().export_keyfile());
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, await backupKey(words, salt), bytes));
+  const file = new Uint8Array(28 + sealed.length);
+  file.set(salt);
+  file.set(nonce, 16);
+  file.set(sealed, 28);
+  await globalThis.webxdc.sendToChat({
+    file: { name: BACKUP_NAME, base64: toBase64(file) },
+    text: "Shielded Wallet backup. Keep it in Saved Messages; it opens only with the 12 words.",
+  });
+}
+
+async function restoreBackup(words) {
+  if (!BRIDGE) throw new Error("Only the chat wallet restores from a chat");
+  if (!words?.trim()) throw new Error("The 12 words are needed");
+  const [picked] = await globalThis.webxdc.importFiles({ extensions: [".enc"], multiple: false });
+  if (!picked) throw new Error("No backup file was picked");
+  const file = new Uint8Array(await picked.arrayBuffer());
+  if (file.length < 29) throw new Error("That is not a backup file");
+  let bytes;
+  try {
+    bytes = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: file.slice(16, 28) }, await backupKey(words, file.slice(0, 16)), file.slice(28)));
+  } catch {
+    throw new Error("The words do not open this backup");
+  }
+  return restoreKeyfile(new Blob([bytes]));
 }
 
 ensureReady().catch(() => {});
@@ -768,6 +1135,7 @@ ensureReady().catch(() => {});
 export {
   DEMO_STARTING_BALANCE,
   coinProof,
+  contactCard,
   contacts,
   createLightningInvoice,
   createRequest,
@@ -776,10 +1144,13 @@ export {
   inbox,
   invite,
   requestFrom,
+  restoreBackup,
+  saveBackup,
   checkCourier,
   setCourier,
   withCourier,
   payMany,
+  payTo,
   transferCount,
   createWallet,
   ensureReady,

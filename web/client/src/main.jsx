@@ -26,7 +26,7 @@ import { PressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { SlideToConfirm } from "./components/interior/slide-to-confirm";
 import { ValueFlash } from "./components/interior/value-flash";
-import { MnemonicInput } from "./mnemonic-input.jsx";
+import { MnemonicInput, WORD_COUNT } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
 import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
 import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, SIGN, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, formatDigits, pickFile, useFit } from "./shell.jsx";
@@ -795,14 +795,12 @@ function ContactPicker({ contacts, onPick }) {
 // Add contact under them (alone, with a word on it, while there are none):
 // it hands this wallet's invite to a human chat, whose reader forwards it
 // to their wallet, and both wallets become contacts.
-const ADD_CONTACT_TEXT = "Add my wallet as a contact: forward this message to your wallet.\n";
 
 function AskContact({ contacts, onPick }) {
   const [open, setOpen] = useState(false);
   const addContact = () => {
     setOpen(false);
-    const invite = wallet.invite();
-    if (invite) globalThis.webxdc?.sendToChat?.({ text: ADD_CONTACT_TEXT + invite }).catch?.(() => {});
+    sendContactCard();
   };
   return (
     <>
@@ -826,13 +824,134 @@ function AskContact({ contacts, onPick }) {
           {!contacts.length && (
             <p className="text-[13.5px]">Send your wallet's card to someone in a chat; once they forward it to their wallet, you can ask them here.</p>
           )}
-          <PressDepth onClick={addContact} disabled={!wallet.invite()} className="w-full justify-start! gap-2">
+          <PressDepth onClick={addContact} className="w-full justify-start! gap-2">
             <Icon path={ADD_ICON} className="size-[14px]" />
             Add contact
           </PressDepth>
         </div>
       </Modal>
     </>
+  );
+}
+
+// This wallet's invite, to a chat the owner picks, as a card to forward to
+// a wallet: the two bots then pair.
+function sendContactCard() {
+  wallet
+    .contactCard()
+    .then((text) => globalThis.webxdc?.sendToChat?.({ text }))
+    .catch(() => {});
+}
+
+// The Contacts screen's foot: Back on the left, Add contact on the right.
+function AddContactAction({ onBack }) {
+  return (
+    <>
+      <TextAction icon={CHEVRON_LEFT_ICON} onClick={onBack}>
+        Back
+      </TextAction>
+      <TextAction icon={ADD_ICON} onClick={sendContactCard}>
+        Add contact
+      </TextAction>
+    </>
+  );
+}
+
+// Contacts (mini-app), a screen over Activity opened from its right corner:
+// the bots this owner's bot is paired with, by name, each with Pay (Send
+// with them chosen; the bots settle the request between them) and Ask (an
+// amount and a message, sent to their wallet as a request).
+function ContactsPanel({ contacts, onPay }) {
+  const [asking, setAsking] = useState(null);
+  const [note, setNote] = useState("");
+  const noteTimer = useRef(null);
+  const say = (text) => {
+    setNote(text);
+    clearTimeout(noteTimer.current);
+    noteTimer.current = setTimeout(() => setNote(""), 3000);
+  };
+  return (
+    <>
+      <ActivityLayout
+        top={
+          <AnimatePresence initial={false}>
+            {note && (
+              <Collapse key="note">
+                <p className="pb-3 text-[12.5px] font-semibold">{note}</p>
+              </Collapse>
+            )}
+          </AnimatePresence>
+        }
+        history={
+          contacts.length ? (
+            <ul className="relative">
+              {contacts.map((c) => (
+                <li key={c.id} className="flex items-center justify-between gap-3 border-b border-black px-3.5 py-3 dark:border-white">
+                  <span className="min-w-0 truncate text-[14px] font-medium">{c.name}</span>
+                  <span className="flex shrink-0 items-center gap-1.5">
+                    <PressDepth onClick={() => onPay(c)} className="h-8!">
+                      Pay
+                    </PressDepth>
+                    <PressDepth onClick={() => setAsking(c)} className="h-8!">
+                      Ask
+                    </PressDepth>
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="px-6 py-10 text-center text-[13px]">No contacts yet. Add contact sends your wallet's card to a chat; once they forward it to their wallet, they appear here.</p>
+          )
+        }
+      />
+      <AskPrompt contact={asking} onClose={() => setAsking(null)} onAsked={say} />
+    </>
+  );
+}
+
+// Ask a contact for a payment: the amount (none: any) and a message, in a
+// modal like the backup words; `requestFrom` sends the request to their wallet.
+function AskPrompt({ contact, onClose, onAsked }) {
+  const [amount, setAmount] = useState("");
+  const [memo, setMemo] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    setAmount("");
+    setMemo("");
+    setError("");
+  }, [contact]);
+  const ask = async (event) => {
+    event.preventDefault();
+    if (!contact || busy) return;
+    const sum = parseInt(amount) || 0;
+    setBusy(true);
+    try {
+      await wallet.requestFrom(contact.id, sum || null, memo.trim() || null);
+      onAsked(`Asked ${contact.name} for ${sum ? formatBtc(sum) : "any amount"}`);
+      onClose();
+    } catch (e) {
+      setError(uiError(e, "Could not ask"));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal open={!!contact} onClose={onClose} title={contact ? `Ask ${contact.name}` : "Ask"}>
+      <form onSubmit={ask} className="flex flex-col gap-2">
+        <FloatingLabelInput
+          label="Amount (empty for any)"
+          value={amount}
+          onChange={(value) => setAmount(String(value).replace(/\D/g, "").slice(0, MAX_SATS_DIGITS))}
+          fieldProps={{ inputMode: "numeric" }}
+          autoComplete="off"
+        />
+        <FloatingLabelInput label="Message" value={memo} onChange={setMemo} maxLength={80} autoComplete="off" hint={error} invalid={!!error} />
+        <PressDepth type="submit" disabled={busy}>
+          Ask
+        </PressDepth>
+      </form>
+    </Modal>
   );
 }
 
@@ -857,9 +976,10 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
   const reduced = useReducedMotion();
   const [mode, setMode] = useState("pad");
   const [address, setAddress] = useState("");
-  // The parsed request, or `{ link: true }` for a payment link; null while
+  // The parsed request, `{ link: true }` for a payment link, or
+  // `{ contact }` for a contact paid through the bots (mini-app); null while
   // there is none.
-  const [recipient, setRecipient] = useState(null);
+  const [recipient, setRecipient] = useState(start.contact ? { contact: start.contact } : null);
   const [recipientError, setRecipientError] = useState("");
   const [touched, setTouched] = useState(false);
   const [room, setRoom] = useState(start.room);
@@ -867,7 +987,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
   const pending = useRef(null);
   const reads = useRef(0);
   const field = useRef(null);
-  const [status, setStatus] = useState("");
+  const [status, setStatus] = useState(start.contact ? `To ${start.contact.name}` : "");
   const [requested, setRequested] = useState(null);
   const [sent, setSent] = useState(false);
   // Every payment the slide makes, all on one sigil: `[{ address, amount }]`,
@@ -1017,7 +1137,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
   const confirm = () => {
     if (!many) {
       if (!ready()) return false;
-      onSend({ address: recipient.link ? pending.current : address, amount: sats, room, queued: start.queued });
+      onSend({ address: recipient.link ? pending.current : address, amount: sats, room, queued: start.queued, contact: recipient.contact ?? null });
       setSent(true);
       return true;
     }
@@ -1036,8 +1156,8 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
     mode === "pad" ? (
       <Slide key="pad" dir={side} className="absolute inset-0 flex items-start gap-2">
         <FloatingLabelInput
-          label={many ? `Payment ${at + 1} of ${payments.length}` : "Payment request"}
-          value={address}
+          label={many ? `Payment ${at + 1} of ${payments.length}` : recipient?.contact ? "Contact" : "Payment request"}
+          value={recipient?.contact ? recipient.contact.name : address}
           inputRef={field}
           onChange={(value) => {
             setTouched(false);
@@ -1048,9 +1168,9 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
           hint={touched ? recipientError : ""}
           invalid={touched && !!recipientError}
           trailing={
-            (many || (!address && navigator.clipboard?.readText)) && (
+            (many || (!address && !recipient?.contact && navigator.clipboard?.readText)) && (
               <span className="flex items-center gap-1">
-                {!address && navigator.clipboard?.readText && (
+                {!address && !recipient?.contact && navigator.clipboard?.readText && (
                   <PasteButton
                     compact={hasContacts(contacts) || many}
                     onPaste={(text) => {
@@ -1145,6 +1265,12 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
                   <RequestDetails request={recipient} />
                 </Swap>
               )}
+              {recipient?.contact && (
+                <div className="flex max-w-full flex-col items-start gap-0.5 text-[13px]">
+                  <span className="font-medium">{recipient.contact.name}</span>
+                  <span className="max-w-full truncate">Your wallet asks theirs for a request and pays it</span>
+                </div>
+              )}
             </div>
             <AmountLine
               amount={amount}
@@ -1172,6 +1298,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
                     ) : (
                       recipient &&
                       !recipient.link &&
+                      !recipient.contact &&
                       sats > 0 && (
                         <motion.span key="add" {...FADE} className="flex">
                           <PressDepth aria-label="Add another payee" onClick={addAnother} className="h-10! w-10! px-0!">
@@ -2047,6 +2174,16 @@ function BackupWords() {
     setWords((await wallet.storedMnemonic()).split(" "));
     setOpen(true);
   };
+  // Bridge variant: the backup is a file encrypted under the words that
+  // Delta Chat sends (best to Saved Messages), and Restore picks one and
+  // asks for its words.
+  const [note, setNote] = useState("");
+  const [restoring, setRestoring] = useState(false);
+  const say = (promise, done) =>
+    promise.then(
+      () => setNote(done),
+      (e) => setNote(uiError(e, "That did not work")),
+    );
   return (
     <>
       <BackupWordsButton onClick={show} />
@@ -2055,19 +2192,83 @@ function BackupWords() {
         onClose={() => setOpen(false)}
         initialFocusRef={shown}
         title="Your 12 backup words"
-        description="Save the wallet file too: the words alone don't restore the balance. Anyone with either can spend it."
+        description={
+          BRIDGE
+            ? "Save backup sends the wallet, encrypted under these words, to a chat: keep it in Saved Messages. The words alone don't restore the balance. Anyone with the file and the words can spend it."
+            : "Save the wallet file too: the words alone don't restore the balance. Anyone with either can spend it."
+        }
         footer={
-          <>
-            <PressDepth onClick={() => wallet.saveKeyfile().catch(() => {})}>Save wallet file</PressDepth>
-            <PressDepth onClick={() => setOpen(false)}>Done</PressDepth>
-          </>
+          BRIDGE ? (
+            <>
+              <PressDepth onClick={() => say(wallet.saveBackup(), "Backup sent: pick the chat to keep it in")}>Save backup</PressDepth>
+              <PressDepth onClick={() => setRestoring(true)}>Restore</PressDepth>
+              <PressDepth onClick={() => setOpen(false)}>Done</PressDepth>
+            </>
+          ) : (
+            <>
+              <PressDepth onClick={() => wallet.saveKeyfile().catch(() => {})}>Save wallet file</PressDepth>
+              <PressDepth onClick={() => setOpen(false)}>Done</PressDepth>
+            </>
+          )
         }
       >
         <div ref={shown} tabIndex={-1} className="outline-none">
           {words && <MnemonicInput words={words} onChange={() => {}} readOnly />}
+          {note && <p className="pt-3 text-[13px]">{note}</p>}
         </div>
       </Modal>
+      {BRIDGE && (
+        <RestoreBackup
+          open={restoring}
+          onClose={() => setRestoring(false)}
+          onRestored={() => {
+            setRestoring(false);
+            setOpen(false);
+            location.reload();
+          }}
+        />
+      )}
     </>
+  );
+}
+
+// Restore (bridge variant): the words of the backup, then the file is
+// picked from the chat and opened with them; the restored wallet replaces
+// this one and the app starts again on it.
+function RestoreBackup({ open, onClose, onRestored }) {
+  const [words, setWords] = useState(() => Array.from({ length: WORD_COUNT }, () => ""));
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const restore = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      await wallet.restoreBackup(words.join(" "));
+      onRestored();
+    } catch (e) {
+      setError(uiError(e, "Could not restore"));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="Restore a backup"
+      description="Enter the backup's 12 words, then pick the backup file from the chat it was kept in. The wallet in this app is replaced."
+      footer={
+        <>
+          <PressDepth onClick={restore} disabled={busy}>
+            Pick the file
+          </PressDepth>
+          <PressDepth onClick={onClose}>Cancel</PressDepth>
+        </>
+      }
+    >
+      <MnemonicInput words={words} onChange={setWords} />
+      {error && <p className="pt-3 text-[13px] text-red-600 dark:text-red-400">{error}</p>}
+    </Modal>
   );
 }
 
@@ -2312,6 +2513,9 @@ function App() {
   // `[{ id, from, amount, memo, request }]`, newest last.
   const [chatContacts, setChatContacts] = useState([]);
   const [inbox, setInbox] = useState([]);
+  // The Contacts screen, over Activity: opened from its right corner, closed
+  // by Back or by any tab.
+  const [contactsOpen, setContactsOpen] = useState(false);
 
   useEffect(() => {
     if (XDC) return;
@@ -2401,12 +2605,15 @@ function App() {
   // Panes slide in from the side of the tab they belong to.
   const showTab = useCallback((next) => {
     const order = (value) => TABS.findIndex((t) => t.value === value);
+    setContactsOpen(false);
     setView((prev) => ({ tab: next, dir: order(next) < order(prev.tab) ? -1 : 1 }));
   }, []);
 
   // `amount` and `queued` (its id) when a queued payment is sent again.
-  const openSend = useCallback((address = "", room = null, amount = 0, queued = null) => {
-    setSendStart((prev) => ({ address, room, amount, queued, key: prev.key + 1 }));
+  // `contact` (mini-app): `{ id, name }` to pay through the bots, with no
+  // request in hand.
+  const openSend = useCallback((address = "", room = null, amount = 0, queued = null, contact = null) => {
+    setSendStart((prev) => ({ address, room, amount, queued, contact, key: prev.key + 1 }));
     showTab("send");
   }, [showTab]);
 
@@ -2436,7 +2643,9 @@ function App() {
     wallet.parseRequest(request).then((parsed) => updateContact(parsed.address, { request }), () => {});
 
   // `batch`: several payees, `[{ address, amount }]`, paid on one sigil.
-  const send = async ({ address: to, amount, room, queued: resent, batch }) => {
+  // `contact` (mini-app): the bot asks the contact's wallet for a request
+  // and pays it (`payTo`), which takes a few seconds; its error is shown.
+  const send = async ({ address: to, amount, room, queued: resent, batch, contact }) => {
     setFailure(null);
     if (batch) return sendBatch(batch);
     let address = typeof to === "string" ? to : "";
@@ -2445,15 +2654,19 @@ function App() {
       address = await to;
       await opened;
       before = await wallet.transferCount();
-      await wallet.payLightningInvoice({
-        invoice: address,
-        max_fee_sats: LIGHTNING_MAX_FEE_SATS,
-        amount_sats: amount,
-        prefer_spark: !!room,
-      });
+      if (contact) {
+        await wallet.payTo(contact.id, amount, null);
+      } else {
+        await wallet.payLightningInvoice({
+          invoice: address,
+          max_fee_sats: LIGHTNING_MAX_FEE_SATS,
+          amount_sats: amount,
+          prefer_spark: !!room,
+        });
+      }
       if (room) rendezvous.post(room, "payee", { type: "paid" }).catch(() => {});
       if (resent) updateQueued((list) => list.filter((q) => q.id !== resent));
-      remember(address);
+      if (address) remember(address);
       // The payee hears of it once the pending row is on screen.
       refresh().then(() => wallet.announce());
       return;
@@ -2465,7 +2678,7 @@ function App() {
       // the background cycle sends it again, and Retry would pay twice.
       if (!landing && before !== null && (await wallet.transferCount().catch(() => before)) > before) {
         if (resent) updateQueued((list) => list.filter((q) => q.id !== resent));
-        remember(address);
+        if (address) remember(address);
         setFailure({
           key: Date.now(),
           landing: true,
@@ -2477,10 +2690,10 @@ function App() {
       }
       // A payment link's payee waits on this payment, so it is retried
       // rather than queued; a queued payment stays queued.
-      const queueable = landing && !room && !resent;
+      const queueable = landing && !room && !resent && !contact;
       const retry = () => {
         setFailure(null);
-        openSend(address, room, amount, resent);
+        openSend(address, room, amount, resent, contact);
       };
       const queue = () => {
         setFailure(null);
@@ -2570,19 +2783,23 @@ function App() {
   };
 
   const banners = [
-    // Requests other owners' bots sent (mini-app): Pay opens Send with the
-    // request and amount filled in, so the owner only slides; the bot drops
-    // the entry once paid or declined, and the next push lacks it.
+    // Requests other owners' wallets sent (mini-app): Pay opens Send with the
+    // request and amount filled in, so the owner only slides; the entry goes
+    // once paid or declined. One whose signature is not a known contact's
+    // (`untrusted`, bridge variant) is shown as such and cannot be paid from
+    // here: a bridge could have forged it.
     ...(XDC ? inbox : []).map((entry) => (
       <CollapsibleBanner
         key={`ask-${entry.id}`}
-        title={`${entry.from || "Someone"} asks for ${entry.amount ? formatBtc(entry.amount) : "any amount"}`}
-        description={entry.memo || ""}
+        title={`${entry.untrusted ? "Unverified: " : ""}${entry.from || "Someone"} asks for ${entry.amount ? formatBtc(entry.amount) : "any amount"}`}
+        description={entry.untrusted ? [entry.memo, "Not signed by a contact you know"].filter(Boolean).join(" · ") : entry.memo || ""}
         icon={<Icon path={ARROW_ICON} className="size-[14px]" />}
         action={
-          <PressDepth onClick={() => openSend(entry.request, null, Number(entry.amount) || 0)} className="h-8!">
-            Pay
-          </PressDepth>
+          entry.untrusted ? null : (
+            <PressDepth onClick={() => openSend(entry.request, null, Number(entry.amount) || 0)} className="h-8!">
+              Pay
+            </PressDepth>
+          )
         }
         onDismiss={() => {
           setInbox((list) => list.filter((e) => e.id !== entry.id));
@@ -2673,8 +2890,17 @@ function App() {
               dir={shift}
               onSelect={selectTab}
               foot={
-                tab === "activity" ? (
-                  <WalletCorners backup={<BackupWords />} />
+                contactsOpen ? (
+                  <AddContactAction onBack={() => setContactsOpen(false)} />
+                ) : tab === "activity" ? (
+                  <WalletCorners
+                    backup={<BackupWords />}
+                    contacts={
+                      <TextAction icon={PERSON_ICON} onClick={() => setContactsOpen(true)}>
+                        Contacts
+                      </TextAction>
+                    }
+                  />
                 ) : tab === "request" ? (
                   <div ref={(el) => el && setRequestFoot(el)} className="contents" />
                 ) : null
@@ -2694,8 +2920,9 @@ function App() {
             >
               <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
                 <AnimatePresence initial={false} mode="popLayout" custom={shift}>
-                  <Pane key={tab === "send" ? `send-${sendStart.key}` : tab} dir={shift}>
-                    {tab === "activity" && (
+                  <Pane key={contactsOpen ? "contacts" : tab === "send" ? `send-${sendStart.key}` : tab} dir={shift}>
+                    {contactsOpen && <ContactsPanel contacts={chatContacts} onPay={(c) => openSend("", null, 0, null, c)} />}
+                    {!contactsOpen && tab === "activity" && (
                       <ActivityLayout
                         top={
                           <AnimatePresence initial={false}>

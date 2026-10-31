@@ -177,11 +177,12 @@ export const TEXT_ACTION = "h-7! gap-1.5! border-0! px-1.5! text-[12.5px]! font-
 
 // Activity's foot: the backup on the left, the explorer on the right. The
 // mini-app (`XDC`, a build-time define) has no explorer: the sandbox cannot
-// reach the node.
-export function WalletCorners({ backup }) {
+// reach the node; its right corner is `contacts`, opening its address book.
+export function WalletCorners({ backup, contacts = null }) {
   return (
     <>
       {backup}
+      {XDC && contacts}
       {!XDC && (
       <PressDepth depth={0} onClick={() => location.assign("/explorer")} className={TEXT_ACTION}>
         <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">

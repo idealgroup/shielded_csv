@@ -5,7 +5,9 @@
   "scripts": {
     "build": "node build.mjs",
     "build:xdc": "node build-xdc.mjs",
+    "build:xdc-bridge": "node build-xdc.mjs --bridge",
     "dev:xdc": "node xdc/dev/serve.mjs",
+    "dev:xdc-bridge": "node xdc/dev/serve.mjs --bridge",
     "start": "node server.js"
   },
   "dependencies": {

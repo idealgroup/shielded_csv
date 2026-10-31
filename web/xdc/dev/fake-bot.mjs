@@ -137,6 +137,14 @@ export function makeBot(send) {
     address() {
       return "ee".repeat(32);
     },
+    // Alice answers after a moment; Carol's wallet never does.
+    async payTo(contactId, amount, memo) {
+      const contact = state.contacts.find((c) => c.id === contactId);
+      if (!contact) throw new Error("no such contact");
+      await new Promise((r) => setTimeout(r, 2500));
+      if (contact.name === "Carol") throw new Error("Carol's wallet did not answer");
+      return calls.payLightningInvoice({ invoice: issue({ amount, memo }), amount_sats: amount });
+    },
     requestFrom(contactId, amount, memo) {
       const contact = state.contacts.find((c) => c.id === contactId);
       if (!contact) throw new Error("no such contact");
@@ -165,10 +173,10 @@ export function makeBot(send) {
     onUpdate(payload) {
       if (!payload || typeof payload.req === "undefined") return;
       const fn = calls[payload.call];
-      setTimeout(() => {
+      setTimeout(async () => {
         try {
           if (!fn) throw new Error(`unknown call ${payload.call}`);
-          send({ res: payload.req, ok: fn(...(payload.args ?? [])) ?? null });
+          send({ res: payload.req, ok: (await fn(...(payload.args ?? []))) ?? null });
         } catch (e) {
           send({ res: payload.req, err: String(e.message ?? e) });
         }

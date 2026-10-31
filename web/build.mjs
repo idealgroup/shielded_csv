@@ -50,7 +50,7 @@ const { metafile } = await esbuild.build({
   chunkNames: "[name]-[hash]",
   assetNames: "[name]-[hash]",
   // `XDC`: the mini-app build (build-xdc.mjs) sets it; here it is off.
-  define: { "process.env.NODE_ENV": '"production"', QR_WORKER_URL: JSON.stringify(QR_WORKER_URL), XDC: "false" },
+  define: { "process.env.NODE_ENV": '"production"', QR_WORKER_URL: JSON.stringify(QR_WORKER_URL), XDC: "false", BRIDGE: "false" },
   // The interior components carry Next.js's "use client"; a bundle has no use for it.
   logOverride: { "module-level-directive": "silent" },
   metafile: true,
@@ -97,7 +97,7 @@ await esbuild.build({
   packages: "external",
   jsx: "automatic",
   outfile: prerenderFile,
-  define: { "process.env.NODE_ENV": '"production"', XDC: "false" },
+  define: { "process.env.NODE_ENV": '"production"', XDC: "false", BRIDGE: "false" },
   logOverride: { "module-level-directive": "silent" },
 });
 const { login: prerendered, walletShell } = await import(path.resolve(prerenderFile));

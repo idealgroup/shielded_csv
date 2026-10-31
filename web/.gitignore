@@ -8,3 +8,4 @@ cert.pem
 client/pkg/
 dist/
 dist-xdc/
+dist-xdc-bridge/

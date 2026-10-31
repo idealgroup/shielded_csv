@@ -210,6 +210,34 @@ function requestFrom(contactId, amount, memo) {
   return call("requestFrom", String(contactId), amount ? Number(amount) : null, memo || null);
 }
 
+// Pay a contact without a request in hand: the bot asks the contact's
+// wallet for one and pays it, answering as `payLightningInvoice` does, after
+// a few seconds; its error (the contact's wallet did not answer, say) is the
+// rejection's message.
+async function payTo(contactId, amount, memo) {
+  const sum = Number(amount || 0);
+  if (!Number.isSafeInteger(sum) || sum <= 0) throw new Error("amount_sats is required");
+  const id = String(await call("payTo", String(contactId), sum, memo || null));
+  return { id, transfer_id: id, status: "PENDING" };
+}
+
+// The card the owner shares into a chat: this wallet's invite, with a line
+// saying to forward it to a wallet.
+async function contactCard() {
+  const link = invite();
+  if (!link) throw new Error("The bot has not said its invite yet");
+  return `Add my wallet as a contact: forward this message to your wallet.\n${link}`;
+}
+
+// Backup is the bot's business (its keyfile on the owner's machine).
+async function saveBackup() {
+  throw new Error(NOT_HERE);
+}
+
+async function restoreBackup() {
+  throw new Error(NOT_HERE);
+}
+
 // Turn an inbox entry down: the bot drops it and the next push lacks it.
 function declineRequest(id) {
   return call("declineRequest", String(id)).then(() => null);
@@ -334,6 +362,7 @@ async function shareProof() {
 export {
   DEMO_STARTING_BALANCE,
   coinProof,
+  contactCard,
   contacts,
   createLightningInvoice,
   createRequest,
@@ -342,10 +371,13 @@ export {
   inbox,
   invite,
   requestFrom,
+  restoreBackup,
+  saveBackup,
   checkCourier,
   setCourier,
   withCourier,
   payMany,
+  payTo,
   transferCount,
   createWallet,
   ensureReady,

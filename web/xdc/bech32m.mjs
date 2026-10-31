@@ -1,9 +1,11 @@
 // bech32m (BIP 350) and the payment request TLV stream
 // (crates/wallet/src/request.rs): types 0 version (u8 0), 2 address (32
-// bytes), 3 courier, 5 amount (u64 big-endian), 7 memo, 9 reply, strictly
-// increasing, at most once each; type and length are BigSize. The mini-app
-// uses `withTerms` to put an amount and message on a request the bot issued
-// ahead without a round trip; the dev shim's fake bot uses the rest.
+// bytes), 3 courier, 5 amount (u64 big-endian), 7 memo, 9 reply, 11 chat
+// (the payee's Delta Chat address, for a bridge to relay the proof to),
+// strictly increasing, at most once each; type and length are BigSize. The
+// mini-app uses `withTerms` to put an amount and message on a request the
+// bot issued ahead without a round trip, the bridge variant `withChat` to
+// name its owner on every request; the dev shim's fake bot uses the rest.
 
 const CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
@@ -85,7 +87,7 @@ function readBigSize(bytes, at) {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-export function encodeRequest(hrp, { address, courier, amount, memo, reply }) {
+export function encodeRequest(hrp, { address, courier, amount, memo, reply, chat }) {
   const records = [[0, [0]], [2, [...address]]];
   if (courier) records.push([3, [...encoder.encode(courier)]]);
   if (amount) {
@@ -95,6 +97,7 @@ export function encodeRequest(hrp, { address, courier, amount, memo, reply }) {
   }
   if (memo) records.push([7, [...encoder.encode(memo)]]);
   if (reply) records.push([9, [...encoder.encode(reply)]]);
+  if (chat) records.push([11, [...encoder.encode(chat)]]);
   const bytes = records.flatMap(([t, v]) => [...bigSize(t), ...bigSize(v.length), ...v]);
   return encode(hrp, Uint8Array.from(bytes));
 }
@@ -121,25 +124,42 @@ function records(bytes) {
 // and under the same network; the same address, so a payment to it is the
 // issuer's. Throws for anything not a request.
 export function withTerms(request, amount, memo) {
-  const { hrp, bytes } = decode(request.trim());
-  const kept = records(bytes).filter(([type]) => type !== 5 && type !== 7);
-  if (amount) {
+  const amountBytes = () => {
     const a = new Uint8Array(8);
     new DataView(a.buffer).setBigUint64(0, BigInt(amount));
-    kept.push([5, a]);
-  }
-  if (memo) kept.push([7, encoder.encode(memo)]);
+    return a;
+  };
+  return withRecords(request, { 5: amount ? amountBytes() : null, 7: memo ? encoder.encode(memo) : null });
+}
+
+// `request` naming `chat`, the payee's Delta Chat address (type 11), in
+// place of any it named; the rest kept.
+export function withChat(request, chat) {
+  return withRecords(request, { 11: chat ? encoder.encode(chat) : null });
+}
+
+// `request` naming `reply` (type 9: the invite link of the bot or bridge
+// that reaches the payee), in place of any it named; the rest kept.
+export function withReply(request, reply) {
+  return withRecords(request, { 9: reply ? encoder.encode(reply) : null });
+}
+
+// `request` with each record in `set` replaced (null: removed), the rest kept.
+function withRecords(request, set) {
+  const { hrp, bytes } = decode(request.trim());
+  const kept = records(bytes).filter(([type]) => !(type in set));
+  for (const [type, value] of Object.entries(set)) if (value) kept.push([Number(type), value]);
   kept.sort((a, b) => a[0] - b[0]);
   return encode(hrp, Uint8Array.from(kept.flatMap(([t, v]) => [...bigSize(t), ...bigSize(v.length), ...v])));
 }
 
-// `{ address (hex), courier, amount, memo, reply }`, or throws.
+// `{ address (hex), courier, amount, memo, reply, chat }`, or throws.
 export function parseRequest(s, hrp) {
   const trimmed = s.trim();
-  if (/^[0-9a-f]{64}$/i.test(trimmed)) return { address: trimmed.toLowerCase(), courier: null, amount: null, memo: null, reply: null };
+  if (/^[0-9a-f]{64}$/i.test(trimmed)) return { address: trimmed.toLowerCase(), courier: null, amount: null, memo: null, reply: null, chat: null };
   const { hrp: found, bytes } = decode(trimmed);
   if (found !== hrp) throw new Error(`a request for another network (${found}, not ${hrp})`);
-  const out = { address: null, courier: null, amount: null, memo: null, reply: null };
+  const out = { address: null, courier: null, amount: null, memo: null, reply: null, chat: null };
   let at = 0;
   let last = -1;
   while (at < bytes.length) {
@@ -157,6 +177,7 @@ export function parseRequest(s, hrp) {
     else if (type === 5) out.amount = Number(new DataView(value.buffer, value.byteOffset).getBigUint64(0));
     else if (type === 7) out.memo = decoder.decode(value);
     else if (type === 9) out.reply = decoder.decode(value);
+    else if (type === 11) out.chat = decoder.decode(value);
     else if (type % 2 === 0) throw new Error(`unknown record ${type}`);
   }
   if (!out.address) throw new Error("not a payment request: no address");
