@@ -480,7 +480,7 @@ impl Bridge {
             Some("request") => Some(format!("{name} sent you a payment request")),
             Some("proof") => Some(format!("{name} paid you")),
             Some("ask") => Some(format!("{name} wants to pay you")),
-            Some("card") => Some(format!("{name} shared a contact")),
+            Some("card") => Some(format!("{name} added you as a contact")),
             _ => None,
         }
     }
