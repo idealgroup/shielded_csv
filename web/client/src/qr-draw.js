@@ -3,6 +3,10 @@
 import "./qr-encoder.js";
 
 const SHIELD_ICON = "M480-80q-139-35-229.5-159.5T160-516v-244l320-120 320 120v244q0 152-90.5 276.5T480-80Z";
+// The shield's fill: black in the web wallet, a translucent pastel lilac in
+// the chat wallet (the modules under it are cleared, so it never has to be
+// dark to scan).
+export const SHIELD_FILL = typeof XDC !== "undefined" && XDC ? "rgba(176, 132, 222, 0.78)" : "#000";
 export const QR_QUIET = 2;
 
 // The shield at the centre of a QR `size` pixels a side.
@@ -32,7 +36,7 @@ export function drawQr(text, size, canvas) {
   };
   globalThis.QrCode.render({ text, radius: 0.5, ecLevel: "H", fill: "#000", background: "#fff", quiet: QR_QUIET, size, clear }, canvas);
   const ctx = canvas.getContext("2d");
-  ctx.fillStyle = "#000";
+  ctx.fillStyle = SHIELD_FILL;
   ctx.fill(shield);
   return { canvas, count };
 }

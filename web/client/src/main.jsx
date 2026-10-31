@@ -16,7 +16,7 @@ import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useAnimate, useIsPresent, useReducedMotion } from "motion/react";
 import * as wallet from "./client-wallet.js";
 import * as rendezvous from "./rendezvous.js";
-import { QR_QUIET, drawQr, drawn, qrShield } from "./qr-draw.js";
+import { QR_QUIET, SHIELD_FILL, drawQr, drawn, qrShield } from "./qr-draw.js";
 import { useCopyToClipboard } from "./components/interior/copy-button";
 import { FloatingLabelInput } from "./components/interior/floating-label";
 import { CollapsibleBanner } from "./components/interior/collapsible-banner";
@@ -534,7 +534,7 @@ function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
       showing.current = null;
       ctx.fillStyle = "#fff";
       ctx.fillRect(0, 0, size, size);
-      ctx.fillStyle = "#000";
+      ctx.fillStyle = SHIELD_FILL;
       ctx.fill(qrShield(size));
     }
     if (!text) return;

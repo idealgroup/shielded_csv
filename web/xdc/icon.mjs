@@ -1,5 +1,5 @@
 // The mini-app's icon: the shield the QR carries (SHIELD_ICON in
-// client/src/qr-draw.js), black on white, drawn here as a PNG without a
+// client/src/qr-draw.js), pastel lilac on pink, drawn here as a PNG without a
 // canvas: the path's curves are flattened and the shape scan-filled, with
 // 4×4 samples a pixel for its edges.
 import zlib from "node:zlib";
@@ -66,8 +66,10 @@ export function shieldPng(size = 512) {
         for (let sx = 0; sx < samples; sx++) {
           if (inside(outline, (px + (sx + 0.5) / samples) * scale, (py + (sy + 0.5) / samples) * scale)) covered++;
         }
-      const shade = Math.round(255 * (1 - covered / (samples * samples)));
-      row.set([shade, shade, shade, 255], 1 + px * 4);
+      // A pastel lilac shield, a little translucent, on the theme's pink.
+      const a = (0.85 * covered) / (samples * samples);
+      const mix = (bg, fg) => Math.round(bg * (1 - a) + fg * a);
+      row.set([mix(0xff, 0xb0), mix(0xe6, 0x84), mix(0xf1, 0xde), 255], 1 + px * 4);
     }
     rows.push(row);
   }
