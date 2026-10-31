@@ -505,9 +505,23 @@ impl ChatSide {
         {
             eprintln!("chat: sending a notice: {e}");
         }
-        // And an event, so an open app refreshes at once.
-        self.send_update(json!({ "event": { "type": "inbox_changed" } }))
-            .await;
+        // And the same line as a webxdc `info` update: shown under the app
+        // and clickable to open it. Its payload is an event, so an open app
+        // refreshes at once. No `notify`: the message above notifies.
+        let app = self.store.lock().unwrap().state.app_msg;
+        let Some(app) = app else { return };
+        let update = json!({
+            "payload": { "event": { "type": "inbox_changed" } },
+            "info": text,
+        })
+        .to_string();
+        if let Err(e) = self
+            .ctx
+            .send_webxdc_status_update(MsgId::new(app), &update)
+            .await
+        {
+            eprintln!("chat: sending an app notice: {e}");
+        }
     }
 
     /// The peer's name for a message's sender: the name in the bot state, else
