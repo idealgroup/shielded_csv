@@ -253,12 +253,19 @@ impl Bridge {
                 return Ok(msg_id);
             }
         }
+        self.send_app(chat_id).await
+    }
+
+    /// A fresh app into a chat, whatever is there already: each instance is
+    /// its own wallet, so this is what `/wallet` asks for.
+    async fn send_app(&mut self, chat_id: ChatId) -> anyhow::Result<MsgId> {
         let mut msg = Message::new(Viewtype::Webxdc);
         msg.set_file_and_deduplicate(&self.ctx, &self.xdc, Some("shielded-wallet.xdc"), None)
             .with_context(|| format!("reading the mini-app {}", self.xdc.display()))?;
         msg.set_text(WELCOME.to_owned());
         let msg_id = chat::send_msg(&self.ctx, chat_id, &mut msg).await?;
         self.apps.insert(chat_id.to_u32(), msg_id);
+        self.seen.remove(&msg_id.to_u32());
         // The app needs its owner's address (it stamps requests with it) and
         // this bridge's invite (so others can reach the owner through it).
         let peer = self.peer_of(chat_id).await?;
@@ -615,6 +622,12 @@ impl Bridge {
             return Ok(());
         };
         if msg.get_from_id() != peer.id {
+            return Ok(());
+        }
+        // `/wallet`: the app again, a fresh instance (a new wallet; the old
+        // one, if any, stays in its own message).
+        if text.trim().eq_ignore_ascii_case("/wallet") {
+            self.send_app(chat_id).await?;
             return Ok(());
         }
         let app = self.ensure_app(chat_id).await?;
