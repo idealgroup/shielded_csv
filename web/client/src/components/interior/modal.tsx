@@ -449,7 +449,7 @@ export function Modal({
             ) : null}
 
             {footer ? (
-              <div className="flex shrink-0 items-center justify-end gap-2 border-t border-black px-4 py-3 dark:border-white">
+              <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-black px-4 py-3 dark:border-white">
                 {footer}
               </div>
             ) : null}

@@ -511,7 +511,10 @@ and Create makes a wallet inside the app.
   one there (`backup_latest`) and opens it with the words; a fresh app's
   first screen does the same from the words alone, and takes a file by hand
   (From file) when the chat holds none. The bridge holds only ciphertext
-  under the words.
+  under the words. Copy to a chat sends the same file through the host's
+  chat picker (`webxdc.sendToChat`) to a chat of the owner's choice, Saved
+  Messages say, which no bot can write to; on Desktop the picker opens in
+  the main window, not the app's. Such a copy is restored by hand, From file.
 - **A contact is paid while their wallet is closed.** Every card carries a
   standing any-amount request of its issuer (`pay=` on the text card,
   `request` in the sealed one), signed by their key. Pay takes that spare
