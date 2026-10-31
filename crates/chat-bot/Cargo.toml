@@ -1,0 +1,28 @@
+[package]
+name = "glass-chat-bot"
+description = "A Delta Chat bot holding a Glass Coins wallet: the owner drives it from a webxdc mini-app, bots hand each other payment requests and coin proofs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "glass-bot"
+path = "src/main.rs"
+
+[dependencies]
+glass-core.workspace = true
+glass-wallet.workspace = true
+glass-node.workspace = true
+glass-cli = { path = "../cli" }
+deltachat = { git = "https://github.com/chatmail/core", tag = "v2.66.0" }
+# Not used here: `netwatch` (under iroh, under deltachat) builds its socket2
+# 0.5 copy only with the `all` feature, which nothing else in this workspace
+# turns on since tokio moved to socket2 0.6. Feature unification carries it.
+socket2 = { version = "0.5", features = ["all"] }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+hex.workspace = true
+rand.workspace = true
