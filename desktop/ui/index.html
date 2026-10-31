@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Shielded Wallet</title>
+  <style>
+    :root { color-scheme: light dark; --fg: #111; --bg: #fff; --muted: #666; --line: #ddd; --accent: #111; --accent-fg: #fff; --bad: #b00020; }
+    @media (prefers-color-scheme: dark) { :root { --fg: #f2f2f2; --bg: #1c1c1e; --muted: #9a9a9a; --line: #333; --accent: #f2f2f2; --accent-fg: #111; --bad: #ff6b6b; } }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { display: flex; flex-direction: column; padding: 28px 28px 20px; box-sizing: border-box; -webkit-user-select: none; user-select: none; }
+    h1 { font-size: 20px; margin: 0 0 4px; }
+    .sub { color: var(--muted); margin: 0 0 20px; }
+    .card { display: none; flex: 1; flex-direction: column; }
+    .card.on { display: flex; }
+    p { margin: 0 0 14px; }
+    button { font: inherit; padding: 10px 16px; border-radius: 10px; border: 1px solid var(--line); background: transparent; color: var(--fg); cursor: pointer; }
+    button.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+    button:disabled { opacity: .5; cursor: default; }
+    .row { display: flex; gap: 10px; margin-top: auto; }
+    .row.top { margin-top: 0; }
+    .err { color: var(--bad); }
+    code, textarea { font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .link { word-break: break-all; padding: 10px; border: 1px solid var(--line); border-radius: 10px; -webkit-user-select: text; user-select: text; }
+    .words { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px 14px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; -webkit-user-select: text; user-select: text; }
+    .words span { color: var(--muted); display: inline-block; width: 1.6em; text-align: right; margin-right: 6px; }
+    textarea { width: 100%; box-sizing: border-box; height: 200px; resize: none; border: 1px solid var(--line); border-radius: 10px; padding: 10px; background: transparent; color: var(--fg); -webkit-user-select: text; user-select: text; }
+    .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid var(--line); border-top-color: var(--fg); border-radius: 50%; animation: spin .8s linear infinite; vertical-align: -2px; margin-right: 8px; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    label { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <h1>Shielded Wallet</h1>
+  <p class="sub" id="sub">Runs in the background and keeps your wallet.</p>
+
+  <section class="card on" id="starting">
+    <p><span class="spinner"></span>Creating your wallet and its chat account…</p>
+    <p class="err" id="start-error"></p>
+  </section>
+
+  <section class="card" id="waiting">
+    <p>Connect it to Delta Chat to begin. Delta Chat will ask to start a chat with your wallet; say yes.</p>
+    <p class="err" id="connect-error"></p>
+    <div id="fallback" style="display:none">
+      <p>Or paste this invite into Delta Chat's QR dialog (Paste):</p>
+      <div class="link" id="invite"></div>
+      <p><button id="copy">Copy</button></p>
+    </div>
+    <div class="row">
+      <button class="primary" id="connect">Connect to Delta Chat</button>
+    </div>
+  </section>
+
+  <section class="card" id="connected">
+    <p id="owner-line">Connected to Delta Chat.</p>
+    <p>Your wallet is in the chat with <strong id="wallet-name">your wallet</strong>. Pay, request and manage contacts there. This window can be closed; the wallet keeps running in the menu bar.</p>
+    <p class="err" id="node-line"></p>
+    <label><input type="checkbox" id="autostart"> Start at login</label>
+    <div class="row">
+      <button class="primary" id="open">Open Delta Chat</button>
+      <button id="to-backup">Backup words</button>
+    </div>
+  </section>
+
+  <section class="card" id="backup">
+    <p>These 12 words recover your wallet's keys. Write them down and keep them private; anyone with them can spend. They are shown only here.</p>
+    <div class="words" id="words"></div>
+    <p class="err" id="backup-error"></p>
+    <div class="row">
+      <button id="reveal" class="primary">Show words</button>
+      <button id="backup-done">Done</button>
+    </div>
+  </section>
+
+  <section class="card" id="advanced">
+    <p>The node this wallet talks to (<code>glass_coins.toml</code>). Saving restarts the wallet.</p>
+    <textarea id="toml" spellcheck="false"></textarea>
+    <p class="err" id="advanced-error"></p>
+    <div class="row">
+      <button class="primary" id="save-toml">Save</button>
+      <button id="advanced-done">Cancel</button>
+    </div>
+  </section>
+
+  <script>
+    const { invoke } = window.__TAURI__.core;
+    const { listen } = window.__TAURI__.event;
+    const $ = (id) => document.getElementById(id);
+    const cards = ["starting", "waiting", "connected", "backup", "advanced"];
+    let view = null;           // a card the owner asked for (backup/advanced), or null
+    let status = null;
+
+    function show(id) { for (const c of cards) $(c).classList.toggle("on", c === id); }
+
+    function render() {
+      if (view) return show(view);
+      if (!status) return show("starting");
+      switch (status.phase) {
+        case "starting": show("starting"); break;
+        case "waiting_for_owner": show("waiting"); break;
+        case "connected":
+          $("owner-line").textContent = status.owner ? `Connected to ${status.owner}'s Delta Chat.` : "Connected to Delta Chat.";
+          $("node-line").textContent = status.node_ok ? "" : `The node is not answering${status.last_error ? ": " + status.last_error : ""}.`;
+          show("connected");
+          break;
+        case "stopped":
+          $("start-error").textContent = status.last_error ? `Stopped: ${status.last_error}` : "Stopped.";
+          show("starting");
+          break;
+      }
+    }
+
+    async function refresh() {
+      try { status = await invoke("status"); } catch {}
+      try { $("autostart").checked = await invoke("autostart_enabled"); } catch {}
+      render();
+    }
+
+    listen("status", (e) => { status = e.payload; render(); });
+    listen("show", (e) => { view = e.payload; if (view === "advanced") loadToml(); render(); });
+    listen("notice", (e) => { $("connect-error").textContent = e.payload; $("node-line").textContent = e.payload; });
+
+    $("connect").onclick = async () => {
+      $("connect").disabled = true;
+      $("connect-error").textContent = "";
+      try {
+        const invite = await invoke("connect");
+        $("invite").textContent = invite;
+      } catch (e) {
+        $("connect-error").textContent = String(e);
+        try { $("invite").textContent = (await invoke("invite_link")) || ""; } catch {}
+        $("fallback").style.display = "block";
+      }
+      $("connect").disabled = false;
+    };
+    $("copy").onclick = async () => {
+      try { await navigator.clipboard.writeText($("invite").textContent); $("copy").textContent = "Copied"; }
+      catch { $("copy").textContent = "Select and copy the text"; }
+    };
+    $("open").onclick = async () => {
+      try { await invoke("open_delta_chat"); } catch (e) { $("node-line").textContent = String(e); }
+    };
+    $("autostart").onchange = async (e) => {
+      try { await invoke("set_autostart", { enabled: e.target.checked }); } catch (err) { $("node-line").textContent = String(err); }
+    };
+    $("to-backup").onclick = () => { view = "backup"; render(); };
+    $("reveal").onclick = async () => {
+      $("backup-error").textContent = "";
+      try {
+        const words = (await invoke("mnemonic")).split(" ");
+        $("words").innerHTML = words.map((w, i) => `<div><span>${i + 1}</span>${w}</div>`).join("");
+        $("reveal").disabled = true;
+      } catch (e) { $("backup-error").textContent = String(e); }
+    };
+    $("backup-done").onclick = () => { $("words").innerHTML = ""; $("reveal").disabled = false; view = null; render(); };
+    async function loadToml() {
+      try { $("toml").value = await invoke("node_config"); } catch (e) { $("advanced-error").textContent = String(e); }
+    }
+    $("save-toml").onclick = async () => {
+      $("advanced-error").textContent = "";
+      try { await invoke("set_node_config", { toml: $("toml").value }); view = null; render(); }
+      catch (e) { $("advanced-error").textContent = String(e); }
+    };
+    $("advanced-done").onclick = () => { view = null; render(); };
+
+    refresh();
+  </script>
+</body>
+</html>

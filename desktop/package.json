@@ -1,0 +1,15 @@
+{
+  "name": "shielded-wallet-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Shielded Wallet: the chat wallet bot as a desktop app (Tauri)",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "icons": "tauri icon ../web/dist-xdc/icon.png -o src-tauri/icons"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.9.0"
+  }
+}
