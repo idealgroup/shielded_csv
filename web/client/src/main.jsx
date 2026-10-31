@@ -1366,7 +1366,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
                 )
               }
             />
-            <Keypad onPress={amount.press} />
+            {XDC ? <AmountField amount={amount} /> : <Keypad onPress={amount.press} />}
             <div className="mt-2">
               <SlideToConfirm onConfirm={confirm} label="Slide to send" confirmedLabel="Sent" />
             </div>
@@ -1416,6 +1416,16 @@ function useAmount({ price, initial = 0, limit = () => false, fixed = false }) {
     setAmountStr(value);
     setSats(next);
   };
+  // What was typed into the amount field (mini-app): digits only, within
+  // the pad's limits, over `limit` shaken off like a key.
+  const type = (text) => {
+    if (fixed) return shake();
+    const value = String(text).replace(/\D/g, "").replace(/^0+(?=\d)/, "").slice(0, inUsd ? MAX_USD_CENTS_DIGITS : MAX_SATS_DIGITS);
+    const next = satsFrom(value, inUsd);
+    if (limit(next)) return shake();
+    setAmountStr(value);
+    setSats(next);
+  };
   const setCurrency = (usd) => {
     if (!price || usd === inUsd) return;
     setInUsd(usd);
@@ -1427,7 +1437,41 @@ function useAmount({ price, initial = 0, limit = () => false, fixed = false }) {
     setInUsd(false);
     setSats(value);
   };
-  return { amountStr, inUsd, sats, scope, shake, press, setCurrency, set };
+  return { amountStr, inUsd, sats, scope, shake, press, type, setCurrency, set };
+}
+
+// The mini-app's amount entry in place of the number pad: one large numeric
+// field, focused as its screen opens; Enter does what the pad's check key
+// did (`onDone`).
+function AmountField({ amount, onDone, autoFocus = true }) {
+  const ref = useRef(null);
+  // Again once the pane has slid in: focus given while it moves can be lost.
+  useEffect(() => {
+    if (!autoFocus) return;
+    const timer = setTimeout(() => ref.current?.focus({ preventScroll: true }), 300);
+    return () => clearTimeout(timer);
+  }, [autoFocus]);
+  return (
+    <input
+      ref={ref}
+      type="text"
+      inputMode="decimal"
+      autoFocus={autoFocus}
+      autoComplete="off"
+      enterKeyHint="done"
+      aria-label={`Amount in ${SIGN}`}
+      placeholder="0"
+      value={amount.amountStr}
+      onChange={(e) => amount.type(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key !== "Enter") return;
+        e.preventDefault();
+        if (onDone) onDone();
+        else e.currentTarget.blur();
+      }}
+      className="h-14 w-full rounded-[12px] border border-black bg-white px-4 text-center text-[28px] font-semibold tabular-nums tracking-tight text-black outline-none placeholder:text-black/40 focus-visible:ring-2 focus-visible:ring-black dark:border-white dark:bg-black dark:text-white dark:placeholder:text-white/40 dark:focus-visible:ring-white"
+    />
+  );
 }
 
 // The amount over the number pad: the figure, the line `sub` under it, and
@@ -1791,7 +1835,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
                 />
               </div>
             ) : null}
-            <Keypad onPress={amount.press} onDone={toggle} />
+            {XDC ? <AmountField amount={amount} onDone={toggle} /> : <Keypad onPress={amount.press} onDone={toggle} />}
           </Slide>
         ) : (
         <Slide key="qr" dir={turn} className="flex flex-col items-center gap-2.5">
