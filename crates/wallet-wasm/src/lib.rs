@@ -760,7 +760,7 @@ impl GlassWallet {
     }
 
     /// Read a payment request for `network`, or a bare 64-hex address:
-    /// `{ address, courier, amount, memo }`. Static, so reading one never
+    /// `{ address, courier, amount, memo, reply }`. Static, so reading one never
     /// waits for the wallet's own calls.
     pub fn parse_request(network: JsValue, request: String) -> Result<JsValue, JsValue> {
         let request =
@@ -771,12 +771,14 @@ impl GlassWallet {
             courier: Option<String>,
             amount: Option<u64>,
             memo: Option<String>,
+            reply: Option<String>,
         }
         to_js(&View {
             address: hex::encode(request.address.to_bytes()),
             courier: request.courier,
             amount: request.amount.map(|a| a.0),
             memo: request.memo,
+            reply: request.reply,
         })
     }
 

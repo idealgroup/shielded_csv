@@ -10,6 +10,8 @@
 //! 3 courier   UTF-8 http(s) URL: where the payer delivers the coin proof
 //! 5 amount    u64 big-endian: absent means the payer chooses
 //! 7 memo      UTF-8
+//! 9 reply     UTF-8 Delta Chat invite link: where the payer's chat wallet
+//!             delivers the coin proof when no courier is named
 //! ```
 //!
 //! Types appear in strictly increasing order, at most once each. As in
@@ -66,6 +68,11 @@ pub struct PaymentRequest {
     pub courier: Option<String>,
     pub amount: Option<Value>,
     pub memo: Option<String>,
+    /// Where the payer's chat wallet reaches the payee's: a Delta Chat invite
+    /// link (`https://i.delta.chat/#…`). The chat wallet delivers the coin
+    /// proof there when the request names no courier. Optional (odd type):
+    /// a payer that does not know it skips it.
+    pub reply: Option<String>,
 }
 
 /// Why a request could not be read or written.
@@ -127,6 +134,8 @@ const TYPE_ADDRESS: u64 = 2;
 const TYPE_COURIER: u64 = 3;
 const TYPE_AMOUNT: u64 = 5;
 const TYPE_MEMO: u64 = 7;
+const TYPE_REPLY: u64 = 9;
+const REPLY_PREFIX: &str = "https://i.delta.chat/#";
 
 /// Lightning's BigSize: 1 byte below `0xfd`, else a marker and the value
 /// big-endian in 2, 4 or 8 bytes.
@@ -212,6 +221,7 @@ impl PaymentRequest {
             courier: None,
             amount: None,
             memo: None,
+            reply: None,
         }
     }
 
@@ -231,6 +241,14 @@ impl PaymentRequest {
         }
         if let Some(memo) = &self.memo {
             write_record(&mut data, TYPE_MEMO, memo.as_bytes());
+        }
+        if let Some(reply) = &self.reply {
+            if !reply.starts_with(REPLY_PREFIX) {
+                return Err(RequestError::Malformed(
+                    "reply is not a Delta Chat invite link",
+                ));
+            }
+            write_record(&mut data, TYPE_REPLY, reply.as_bytes());
         }
         let hrp = Hrp::parse(self.chain.hrp()).expect("valid human-readable part");
         bech32::encode::<Bech32m>(hrp, &data).map_err(|_| RequestError::TooLong)
@@ -289,6 +307,15 @@ impl PaymentRequest {
                     request.amount = Some(Value(u64::from_be_bytes(bytes)));
                 }
                 TYPE_MEMO => request.memo = Some(utf8(value, "memo is not UTF-8")?),
+                TYPE_REPLY => {
+                    let reply = utf8(value, "reply is not UTF-8")?;
+                    if !reply.starts_with(REPLY_PREFIX) {
+                        return Err(RequestError::Malformed(
+                            "reply is not a Delta Chat invite link",
+                        ));
+                    }
+                    request.reply = Some(reply);
+                }
                 kind if kind % 2 == 0 => return Err(RequestError::UnknownRequiredType(kind)),
                 _ => {}
             }
@@ -343,8 +370,12 @@ mod tests {
             courier: Some("https://89.167.40.38/courier".into()),
             amount: Some(Value(21)),
             memo: Some("coffee".into()),
+            reply: None,
         }
     }
+
+    const INVITE: &str =
+        "https://i.delta.chat/#1234ABCD&v=3&i=xyz&s=abc&a=bot%40nine.testrun.org&n=Bob";
 
     /// Re-encode `data` under `hrp` without any checks, to build invalid
     /// streams behind a valid checksum.
@@ -377,7 +408,16 @@ mod tests {
 
     #[test]
     fn requests_round_trip() {
-        for request in [full(), PaymentRequest::new(Chain::Main, Address([7; 32]))] {
+        let with_reply = PaymentRequest {
+            reply: Some(INVITE.into()),
+            courier: None,
+            ..full()
+        };
+        for request in [
+            full(),
+            with_reply,
+            PaymentRequest::new(Chain::Main, Address([7; 32])),
+        ] {
             let s = request.encode().unwrap();
             assert_eq!(PaymentRequest::decode(&s), Ok(request.clone()));
             assert_eq!(PaymentRequest::decode(&s.to_uppercase()), Ok(request));
@@ -466,6 +506,13 @@ mod tests {
                 RequestError::Malformed("courier is not an http(s) URL"),
             ),
             (
+                raw(
+                    "tscsv",
+                    &records(&[(0, &[0]), (2, address), (9, b"https://example.org/x")]),
+                ),
+                RequestError::Malformed("reply is not a Delta Chat invite link"),
+            ),
+            (
                 raw("tscsv", &[0, 1, 0, 2, 40, 0xab]),
                 RequestError::Malformed("record longer than the request"),
             ),
@@ -490,7 +537,10 @@ mod tests {
             assert_eq!(PaymentRequest::decode(&s), Err(expected), "{s}");
         }
         // An unknown odd type is skipped.
-        let s = raw("tscsv", &records(&[(0, &[0]), (2, address), (9, b"later")]));
+        let s = raw(
+            "tscsv",
+            &records(&[(0, &[0]), (2, address), (11, b"later")]),
+        );
         assert_eq!(
             PaymentRequest::decode(&s),
             Ok(PaymentRequest::new(Chain::Test, Address([0xab; 32])))

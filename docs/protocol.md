@@ -203,6 +203,7 @@ record `type ‖ length ‖ value` with type and length in Lightning's BigSize
 | 3 | courier | UTF-8 `http(s)` URL: where the payer delivers the coin proof |
 | 5 | amount | `u64` big-endian; absent means the payer chooses |
 | 7 | memo | UTF-8 |
+| 9 | reply | UTF-8 Delta Chat invite link (`https://i.delta.chat/#…`): where the payer's [chat wallet](chat-wallet.md) delivers the coin proof when no courier is named |
 
 Types appear in strictly increasing order, once each; an unknown even type is
 refused and an unknown odd type skipped, so later versions can add optional
