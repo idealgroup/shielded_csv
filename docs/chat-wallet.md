@@ -1,0 +1,421 @@
+# Chat wallet: a Delta Chat bot frontend
+
+A wallet that lives in a Delta Chat bot on the owner's own device. The owner
+drives it from a wallet mini-app inside the chat; bots hand each other payment
+requests and coin proofs as chat messages. Read before changing
+`crates/chat-bot`, the mini-app build under `web/xdc`, or how requests and
+proofs travel between people. The wallet flows it drives are in
+[Wallet lifecycle](wallet.md); the objects it carries are in
+[Protocol formats](protocol.md).
+
+The same caveats as the rest of this repository apply: the proof system is
+stubbed and there is no bridge ([status](status.md)), so this is a demo of the
+transport and the user experience, not a wallet for real value.
+
+## Why a chat bot
+
+Every Glass Coins payment has two halves. One sigil goes to the ledger through
+a publisher; the coin proof goes to the payee by any channel the two parties
+share. The SDK treats that channel as pluggable: `Destination::Courier` posts
+to the node's HTTP mailbox, `Destination::FileDownload` hands the proof back
+to the platform, and `Origin::Handoff` credits whatever the platform was
+given (`crates/wallet/src/service.rs`). The browser wallet uses the courier,
+and meets other browsers through it for invites.
+
+Delta Chat is a better channel than the courier: end-to-end encrypted,
+store-and-forward while the payee is offline, addressed by contact rather than
+by URL, and already installed on the payee's phone. A coin proof is at most
+512 KiB (`MAX_PROOF_BYTES`, `crates/node/src/courier.rs`), well inside what
+chatmail relays accept as an attachment. With the bot as the channel, no
+courier needs to run.
+
+## Scope
+
+What exists (the desktop demo):
+
+- One owner, one bot, one wallet keyfile. The bot is `glass-bot`
+  (`crates/chat-bot`), a Rust binary linking `glass-wallet` and the
+  `deltachat` core crate.
+- The owner's interface is the **wallet mini-app** ("Shielded Wallet"): the
+  web wallet's UI, packaged as a webxdc app the bot sends into the owner's
+  chat. No language model anywhere; every action is a tap the owner makes in
+  the app, and the owner never copies anything between bots.
+- Wallets that know each other (**contacts**) ask each other for payment
+  directly; the asked owner gets a notification and a Pay button.
+- Wallets meet through what their owners already do in Delta Chat: a request
+  or a wallet card shared into a human chat and forwarded to one's own wallet.
+- One-to-one chats only. The bot ignores groups.
+- Counterparties who run the same bot, and counterparties who are a person
+  paying by hand from the CLI or the web wallet.
+
+Deferred: group chats (a bot in a room sees every message and a proof posted
+there reaches every member), more than one device holding the wallet, a PIN
+(Delta Chat Desktop has none; the slide-to-send is the authorization), and any
+natural-language interface.
+
+## Parties and components
+
+```mermaid
+flowchart LR
+    subgraph OwnerApp[Owner's Delta Chat]
+        MiniApp[Wallet mini-app: web UI, no wasm]
+    end
+    MiniApp <-- "webxdc status updates, 1:1 chat" --> Chat
+    subgraph Device[Owner's device: glass-bot]
+        Chat[chat side] <--> Wallet[wallet task: WalletService]
+        Wallet --> Keyfile[(keyfile + lock)]
+        Chat --> Store[(bot state)]
+    end
+    Wallet -- HTTP --> Node[publisher, vRPC, validator]
+    Chat <-- "requests, proofs, receipts, 1:1" --> Peer[Another wallet's bot, or a person]
+```
+
+- **Owner.** A person with the Delta Chat app. They never hold the keyfile;
+  the mini-app in their chat with the bot is the UI, and the same chat keeps
+  the wallet's log as ordinary messages.
+- **Mini-app.** The web wallet's interface (`web/client/src/main.jsx`) built
+  as a webxdc container with the wasm wallet replaced by a thin client that
+  forwards each call to the bot. See [The mini-app](#the-mini-app).
+- **Bot.** One Delta Chat account of its own, on an always-on-enough device
+  the owner controls. Two halves in one process (`crates/chat-bot/src`):
+  the **wallet task** (`wallet.rs`) is the one owner of the `WalletService`
+  and the keyfile, answers the app's calls and runs the background cycle;
+  the **chat side** (`chat.rs`) owns the Delta Chat account, reads the app's
+  updates, pairs with other wallets, carries requests and proofs, and writes
+  the owner's log. They talk over channels; nothing else touches the wallet.
+- **Keyfile.** The wallet, as `glass wallet` keeps it (`FileStorage`,
+  `crates/wallet/src/storage.rs`): seed, state, pending sigil, history, with
+  an exclusive `.lock`, so a second process cannot open it.
+- **Bot state** (`<keyfile>.bot.json`, `state.rs`): the owner's contact and
+  chat; the mini-app message the bot listens to and the last update serial
+  handled; the bot's own invite link, fixed on first run; the requests issued
+  ahead; each sent payment's `reply` link and whether its proof went out; the
+  **peers** (other wallets, by address, with their name and 1:1 chat); and
+  the **inbox** of requests waiting for the owner.
+- **Counterparty.** Another wallet's bot, or a person who pays and receives
+  by hand.
+
+## The `reply` record: how a payer's bot finds the payee's
+
+A payment request may carry an optional record, TLV type 9 `reply`
+([protocol formats](protocol.md#payment-requests)): the payee bot's Delta
+Chat **invite link** (`https://i.delta.chat/#…`). Every request the bot
+issues carries its own link and names no courier. The link is fixed when the
+bot first runs, so every request it ever issued points at the same code. The
+record is odd-typed, so a wallet that does not know it skips it, and a request
+so marked still pays like any other from the CLI or the web app.
+
+That is how the proof finds its way without a courier: the payer's bot reads
+the link and sends the proof to the payee's wallet if it is already a peer,
+or joins the link now (SecureJoin, whose handshake chatmail relays admit) and
+sends once the handshake is through. The payee chose where to be paid, so
+following the link in the request is sound. The link is a stable pseudonym of
+the bot, see [Privacy](#privacy).
+
+A request without the record (a bare address, a CLI request without one) pays
+normally, and the bot says on its console that the proof must be handed over
+by hand; the app shows the payment completed, as the proof exists.
+
+## Contacts: how two wallets meet
+
+A wallet's contacts are its peers: other bots it has a 1:1 chat with. Once two
+wallets are peers, either owner asks the other from the app (Request → Ask →
+a name), and the proof of the payment goes back the same way. Wallets become
+peers in any of these ways, all of them things a person can do in Delta Chat:
+
+- **Through a request.** Bob shares a request from his app into his chat with
+  Alice. Alice forwards that message to her wallet. Her bot reads the request,
+  names the asker after the `reply` link (`n=` in the link: "Bob's wallet"),
+  and puts it in her inbox. When she pays, her bot joins Bob's wallet through
+  the link; Bob's bot records Alice's wallet as a peer when it arrives, and
+  Alice's records Bob's when the handshake completes.
+- **Through a wallet card.** Add contact, under Ask in the app, sends the
+  wallet's own invite link into a chat the owner picks, with a line saying to
+  forward it to one's wallet. The other owner forwards it; their bot joins the
+  link, and both bots record each other. No payment is needed.
+- **Directly.** Anyone who joins a bot's invite becomes a peer of that bot,
+  and a request a bot receives from a wallet it does not know makes that
+  wallet a peer too, so the answer can go back.
+- **By configuration.** `glass-bot --peer Name=<invite link>` pairs at start,
+  for setups where the links are known in advance. The name given is what the
+  owner's app shows.
+
+The forward is the one gesture a person makes: a webxdc app cannot read its
+owner's other chats, so the owner hands a request or a card to their wallet
+the same way they would hand it to a person.
+
+## The mini-app
+
+A webxdc app is a zip of static files that a messenger runs in a sandbox
+inside a chat. The sandbox has **no network access**, so a wasm wallet inside
+it could neither publish a sigil nor fetch a proof. That decides where the
+wallet lives: in the bot, with the app as a remote control. The app and the
+bot talk through webxdc status updates (`webxdc.sendUpdate`,
+`webxdc.setUpdateListener`), which the messenger delivers to both members of
+the 1:1 chat the app was sent in; Delta Chat core gives the bot each one as
+an event and lets it send its own.
+
+The web app's UI speaks to the wallet through one module,
+`web/client/src/client-wallet.js`, whose functions call into the wasm package.
+The mini-app keeps the UI and swaps that module for `web/xdc/client-wallet-xdc.js`,
+which sends every call as an update and resolves on the bot's reply. The
+envelope, inside the update's `payload`:
+
+| direction | payload | meaning |
+| --- | --- | --- |
+| app → bot | `{"req": id, "call": "<name>", "args": [...]}` | A `client-wallet.js` function, by name, with its arguments |
+| bot → app | `{"res": id, "ok": value}` / `{"res": id, "err": "message"}` | Its result, or the wallet's error text |
+| bot → app | `{"push": {...}}` | The whole snapshot the app renders from, after every change |
+| bot → app | `{"event": {"type": ...}}` | A wallet event, for the app to refresh on |
+
+The snapshot (`wallet.rs`, `snapshot`) holds `balance` (a number), `history`
+(rows in the shape the UI already consumes, `view.rs`), `pool` (requests
+issued ahead), `contacts` (`[{id, name}]`, the peers), `inbox`
+(`[{id, from, amount, memo, request}]`) and `invite` (the bot's own link, for
+Add contact). Status updates persist and replay when the app opens, so the
+app ignores replies to calls it is not waiting on and takes the latest `push`
+as its state.
+
+The wallet task answers (`wallet.rs`, `dispatch`): `getBalance`, `getHistory`,
+`transferCount`, `createRequest(amount, memo)`, `createLightningInvoice`,
+`parseRequest`, `payLightningInvoice`, `payMany`, `coinProof`,
+`receive`/`importProof` (the proof as text), `mint`, `address`, `topUp`,
+`requestFrom(contact, amount, memo)` and `declineRequest(id)`;
+`unlockStored` and its kin just push the snapshot. A sent payment's history
+row names the payee's `reply` link as its courier, so the UI never offers
+"Share the proof": the bot delivers.
+
+The **pool**: the UI takes a request synchronously when the Request screen
+opens, so the bot keeps three any-amount requests issued ahead and pushes
+them. The app stamps an amount and message onto a pooled request itself
+(`web/xdc/bech32m.mjs`, a small bech32m/TLV codec; address and `reply` kept),
+so a new amount shows its QR at once, and asks the bot for a top-up as the
+pool shrinks. Each pooled request is one more address of the wallet, issued
+and saved like any other.
+
+What the sandbox keeps the app from doing is stubbed on the app side: the
+courier rendezvous, the courier menu, keyfile export and restore, the block
+explorer, the BTC price (amounts show with `$`, without a fiat line). The
+app's Copy may not work in Delta Chat Desktop, whose webxdc sandbox denies
+clipboard permission; Share and Add contact hand their text to
+`webxdc.sendToChat`, which opens the chat picker. See `web/README.md` for the
+build.
+
+## What the owner sees in the chat
+
+Besides the app, the bot writes each wallet event as an ordinary message in
+the owner's chat, so the chat keeps a log and Delta Chat raises its own
+notification for each:
+
+| event | message |
+| --- | --- |
+| a request arrives | Bob's wallet asks for 20 |
+| the owner asks a contact | Asked Alice's wallet for 20 |
+| the owner declines a request | Declined Bob's wallet's request for 20 |
+| a payment's proof is delivered | Paid 20 to Alice's wallet |
+| a coin is credited | Received 20 from Bob's wallet |
+
+Each also sends the app an event, so an open app refreshes at once.
+
+## Trust model
+
+The protocol's own guarantees are unchanged by the frontend: a coin credits
+only the holder of its address, a `CoinCode` alone credits nothing, and a
+sender cannot spend twice. What the frontend adds is a machine that holds
+spending keys and listens to a chat.
+
+### Only the owner can spend, and only deliberately
+
+- **One principal.** On first run the bot joins the owner's invite link
+  (`--owner-invite`) and pins the contact behind it as the principal and
+  that 1:1 chat as the owner chat. Re-pairing means deleting the bot state.
+- **One app instance.** The bot reads status updates on the app message it
+  sent last (`--resend-app` replaces it after a rebuild). A 1:1 chat has two
+  parties, so every `req` there is the owner's or the bot's own (told apart by
+  shape).
+- **A spend is a tap.** A request from a contact lands in the inbox; the pay
+  form shows its amount and details, and the slide-to-send is the
+  authorization. Nothing but a `pay` call on that instance starts a payment.
+
+### Counterparties are data
+
+- A request from anyone goes to the inbox and nowhere else. Paying it is the
+  owner's act; declining it tells the asker.
+- A proof from anyone is credited if it verifies. A text message is read as a
+  proof only when it is a long hex string; a file only when named
+  `*.glassproof`.
+- A `reply` link is followed only to deliver a proof for a payment the owner
+  made against that request. An invite link is joined only when the owner
+  forwards it into the owner chat.
+- Spam: anyone who joins the bot's invite (which every request carries)
+  becomes a peer and can put requests in the inbox, each one a notification;
+  a proof that fails to verify costs the bot proof-service round trips. The
+  demo has no rate limit or block list; one belongs in `on_incoming` and the
+  inviter handler before this runs for anyone.
+
+## Messages between bots
+
+- **Request.** A text message: "Payment request for 20 (memo): <the bech32m
+  string>". The receiving bot finds the request in any 1:1 message, with or
+  without the `scsv:` scheme.
+- **Decline.** A text reply: "Declined the request for 20."
+- **Proof.** A file message: `coin-<id>.glassproof` holding the proof in the
+  text form `deliver <id> <file>` writes (hex), with a line of text saying
+  what it is and that `glass wallet receive <file>` credits it. A hand
+  receiver saves the file and runs that.
+- **Receipt.** A text reply: "Received N. Thank you!", or why the proof could
+  not be credited, or that it waits for the ledger (the sender's anchor not
+  chainable yet: `Error::Unattested`/`Pruned`; the demo does not retry those,
+  the sender can resend).
+
+Identity across messages is the request string for requests (paying one
+removes it from the inbox; a repeat is not added twice) and the coin id for
+proofs: crediting is idempotent (received coins live in a tree keyed by coin
+id), so a resent proof is harmless.
+
+## Flows
+
+### Pairing with the owner
+
+1. First run: `glass-bot --owner-invite <link> …`. The bot creates its
+   account on the chatmail relay (`--chatmail`, a `dcaccount:` URL), joins the
+   owner's invite, pins the principal, fixes its own invite link, sends the
+   mini-app, and creates the wallet with the demo issuance (`--mint`, 100 by
+   default, as the web app does on creation).
+2. The owner opens the mini-app in the chat: balance and an empty history.
+
+### Asking a contact
+
+1. In the app, Request: an amount (and a message), then Ask, then a name.
+2. The wallet task issues a fresh request and the chat side sends it to that
+   peer's chat; the owner's log reads "Asked Alice's wallet for 20".
+3. The other bot puts it in its owner's inbox and logs "Bob's wallet asks for
+   20", which notifies the owner. Their app shows a banner with Pay.
+
+### Asking someone who is not a contact
+
+1. Request, an amount, Share, and a human chat with the payer.
+2. The payer forwards that message to their wallet. Their bot reads the
+   request, names the asker from its `reply` link, and continues as step 3
+   above. Paying makes the two wallets peers.
+
+### Paying
+
+1. The owner taps Pay on an inbox banner (or pastes a request into Send),
+   sees the amount and details, and slides to send.
+2. The wallet task pays with a zero timeout (`pay`, `Destination::FileDownload`):
+   one coin, one sigil, published, preconfirmed on the publisher's receipt.
+   It records the request's `reply` link against the payment id and drops the
+   request from the inbox.
+3. The 4 s cycle ratchets once the sigil lands; the payment is confirmed.
+4. The cycle hands the proof (`coin_proof_for`) to the chat side with the
+   link. The chat side sends it to the peer behind that link, or joins the
+   link and sends when the handshake completes, then has the wallet mark the
+   payment delivered (`deliver(FileDownload)`); the log reads "Paid 20 to
+   Bob's wallet".
+5. The payee's bot credits it, logs "Received 20 from Alice's wallet" for its
+   owner, and answers with a receipt.
+
+### An unsolicited proof
+
+Credited, logged and receipted like step 5 above.
+
+## Online requirements and recovery
+
+The payer's bot stays online from the owner's tap through publication, the
+ratchet and sending the proof. The payee need not be online: the relay holds
+the proof, and requests wait in the relay for an offline bot the same way.
+
+- **The bot dies between publish and ratchet.** The keyfile holds the signed
+  sigil and the receipt. On restart the cycle ratchets, finds the confirmed
+  payment with no proof sent (bot state), and delivers.
+- **The proof message was sent but the bot died before marking.** The payee
+  gets the proof twice; the second is harmless and receipted as already
+  credited.
+- **A second payment is tapped while one is pending.** The wallet refuses
+  with "the previous payment is not in the ledger yet…"; the app shows the
+  error and offers to queue the payment, as it does with the courier.
+- **Publish failed** (publisher unreachable). The coin stays made and
+  unpublished; the cycle publishes it when the publisher answers.
+- **App calls made while the bot was down.** Status updates persist; on
+  start the bot reads every update past the last serial it handled and
+  answers them.
+
+## Privacy
+
+Inside a 1:1 chat everything is end-to-end encrypted between the two Delta
+Chat accounts. A coin proof reveals to the payee what the protocol already
+tells a payee. Relays see envelope metadata.
+
+Two things are new relative to the protocol's own privacy. Diversified
+addresses make every request unlinkable, but the bot's invite link, carried
+in every request, is one stable pseudonym: every payee can tell that two
+requests came from the same bot, and the relay sees it talk to all of them.
+And the app's status updates and the owner's log travel the same path as
+messages: they carry balances, history and counterparties' names, encrypted
+to the owner's account only.
+
+## Running the demo
+
+Three owners (Alice, Bob, Charlie) in Delta Chat Desktop, a bot each on the
+same machine, one local node.
+
+The `deltachat` crate builds SQLCipher and OpenSSL from source on the first
+build (a C compiler and perl; several minutes).
+
+```sh
+cargo build --release                      # glass and glass-bot
+cd web && npm ci && npm run build:xdc && cd ..   # web/dist-xdc/glass-wallet.xdc
+cp config/glass_coins.example.toml glass_coins.toml
+./target/release/glass node                # memory DA, a block every 2 s
+```
+
+In Delta Chat Desktop add a profile per owner (Add profile → Create new
+profile), and let the owners add each other (an invite link, pasted in the
+QR dialog), so they have human chats to share requests in. For each owner,
+copy the profile's invite link (QR code → copy) and start a bot:
+
+```sh
+./target/release/glass-bot --name "Alice's wallet" \
+    --keyfile .data/alice-bot.bin --dc-dir .data/alice-bot.dc \
+    --owner-invite '<Alice's invite link>'
+```
+
+Each bot creates its chatmail account, joins its owner, sends the mini-app,
+and prints its address and invite link. Then:
+
+1. Bob opens his app: Request, 10, Share, the chat with Alice.
+2. Alice forwards Bob's message to "Alice's wallet". She is notified "Bob's
+   wallet asks for 10"; in her app she taps Pay and slides.
+3. Within a few seconds Alice's history shows the payment completed and her
+   log reads "Paid 10 to Bob's wallet"; Bob's reads "Received 10 from Alice's
+   wallet".
+4. From now on Bob and Alice are contacts: either asks the other with Request
+   → Ask, no human chat involved. Add contact pairs two wallets without a
+   payment.
+
+The flags take `--config` for another `glass_coins.toml`, `--chatmail` for
+another relay, `--peer Name=<link>` to pair at start, and `--resend-app` to
+send a rebuilt mini-app; on a second run only `--keyfile` and `--dc-dir`
+matter, the rest is in the bot state. Deleting the keyfile and its
+`.bot.json` gives a fresh wallet on the same bot account; deleting the
+`--dc-dir` too gives a new bot that knows no one.
+
+The same `.xdc` runs in Delta Chat Android: the owner profile on the phone,
+the bot wherever it is.
+
+## Open questions
+
+- **Group chats.** Requests in a room are the obvious use (splitting a bill).
+  Proofs must still go 1:1. Deferred.
+- **Rate limits, mutes and blocking** for peers that spam requests or send
+  proofs that fail to verify.
+- **Latency.** A status update is a message through the relay; a round trip
+  takes a few seconds. Requests are now made in the app, but paying and the
+  inbox still wait on the relay; webxdc realtime channels would cut that.
+- **Where the bot runs.** A bot the owner installs keeps the keys with the
+  owner; a hosted one is custodial. Folding the wallet into a Delta Chat
+  client, or giving webxdc apps network access, would remove the bot.
+- **Multiple devices.** The owner's second device is another Delta Chat
+  client of the same account; webxdc updates reach every device, so the
+  mini-app works on both. A second bot is a second wallet.

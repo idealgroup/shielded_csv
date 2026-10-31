@@ -18,6 +18,10 @@ A Cargo workspace, `crates/*`:
 - `glass-node` — DA layer, publisher, the axum servers, config, `glass node`.
 - `glass-cli` — the `glass` binary (`glass wallet` lives here) and the e2e
   tests.
+- `glass-chat-bot` — `glass-bot`, a Delta Chat bot holding a wallet: the
+  owner drives it from a webxdc mini-app, bots hand each other coin proofs.
+  Links `glass-wallet` and the `deltachat` core crate (a git dependency, not
+  on crates.io). See [Chat wallet](chat-wallet.md).
 - `glass-wallet-wasm` — wasm-bindgen bindings (`GlassWallet`) over
   `WalletService` for the browser; `scripts/build-wasm.sh` builds the
   package the web app loads. Empty on native targets.
@@ -44,7 +48,8 @@ flowchart LR
 
 The browser and iOS applications are consumers of the wallet library; the
 browser app lives in `web/`, the iOS application's source is outside this
-repository. Native builds leave the WASM
+repository. The Delta Chat bot frontend is
+`crates/chat-bot` with its mini-app under `web/xdc` ([Chat wallet](chat-wallet.md)). Native builds leave the WASM
 binding empty; see [target validation](../CONTRIBUTING.md#browser-target).
 
 ## Services (one binary, `glass node`; `crates/node/src/cli.rs`)

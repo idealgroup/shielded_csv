@@ -35,6 +35,7 @@ needs. Edit this file directly; `CLAUDE.md` and `GEMINI.md` are symlinks to it.
 | Change consensus, history, proof serving | [Consensus](docs/consensus.md) | `crates/core/src/{ledger,vrpc,archive}` |
 | Change payments, retries, keys, recovery | [Wallet lifecycle](docs/wallet.md) | `crates/wallet/src/{wallet,service,storage}.rs` |
 | Change the browser wallet app or its deploy | [Web app](web/README.md) | `web/`, `deploy/`, `.github/workflows/deploy.yml` |
+| Change the Delta Chat bot wallet or its mini-app | [Chat wallet](docs/chat-wallet.md) | `crates/chat-bot`, `web/xdc` |
 | Change relations / check spec conformance | [Relations](docs/relations.md), [local spec](docs/spec.md), [status and gaps](docs/status.md) | `crates/core/src/relations` |
 | Build, test, or contribute | [Contributing](CONTRIBUTING.md) | `.github/workflows/ci.yml`, `crates/cli/tests` |
 | Configure a harness / maintain skills | [Agent workflow](docs/agent-workflow.md) | `.agents/skills` |
