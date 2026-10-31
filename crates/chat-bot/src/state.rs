@@ -113,6 +113,16 @@ pub fn name_of(link: &str) -> Option<String> {
         .filter(|n| !n.is_empty())
 }
 
+/// An `https://i.delta.chat/#…` invite as the `OPENPGP4FPR:` link Delta Chat
+/// Desktop registers a URL handler for: the prefix swapped and the first `&`
+/// of the fragment turned into `#`, as core's own decoder does in reverse.
+pub fn openpgp4fpr_of(link: &str) -> Option<String> {
+    let fragment = link
+        .strip_prefix("https://i.delta.chat/#")
+        .or_else(|| link.strip_prefix("https://i.delta.chat#"))?;
+    Some(format!("OPENPGP4FPR:{}", fragment.replacen('&', "#", 1)))
+}
+
 /// The `a=` address in a Delta Chat invite link, percent-decoded: what
 /// identifies a peer across the link's changing auth codes.
 pub fn addr_of(link: &str) -> Option<String> {
@@ -155,5 +165,14 @@ mod tests {
             Some("bot@nine.testrun.org".into())
         );
         assert_eq!(addr_of("https://example.org/"), None);
+    }
+
+    #[test]
+    fn invite_links_convert_to_the_desktop_scheme() {
+        assert_eq!(
+            openpgp4fpr_of("https://i.delta.chat/#ABCD&v=3&i=x&s=y&a=bot%40nine.testrun.org&n=Bob"),
+            Some("OPENPGP4FPR:ABCD#v=3&i=x&s=y&a=bot%40nine.testrun.org&n=Bob".into())
+        );
+        assert_eq!(openpgp4fpr_of("https://example.org/#x&y"), None);
     }
 }

@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::state::{Payment, Store};
+use crate::status::StatusTx;
 use crate::view;
 
 /// How many any-amount requests the Request screen can take at once.
@@ -47,6 +48,8 @@ pub enum Call {
     DeliveryFailed(u64),
     /// Something in the bot state the app shows changed (peers, inbox).
     Push,
+    /// The wallet's backup words, for the owner's eyes.
+    Mnemonic(oneshot::Sender<Option<String>>),
 }
 
 /// What the wallet tells the chat side.
@@ -103,6 +106,7 @@ pub struct WalletTask {
     events: mpsc::UnboundedReceiver<Event>,
     /// Payments handed to the chat side and not yet marked or failed.
     inflight: HashSet<u64>,
+    status: StatusTx,
 }
 
 impl WalletTask {
@@ -112,11 +116,14 @@ impl WalletTask {
         invite: String,
         calls: mpsc::Receiver<Call>,
         out: mpsc::Sender<Outbound>,
+        status: StatusTx,
     ) -> Self {
         let (tx, events) = mpsc::unbounded_channel();
         wallet.subscribe(Box::new(move |e| {
             let _ = tx.send(e.clone());
         }));
+        let balance = wallet.balance().0;
+        status.set(|s| s.balance = Some(balance));
         Self {
             wallet,
             store,
@@ -125,7 +132,20 @@ impl WalletTask {
             out,
             events,
             inflight: HashSet::new(),
+            status,
         }
+    }
+
+    /// Note whether the proof services answered, for the frontend's status.
+    fn node(&self, ok: bool, error: Option<String>) {
+        self.status.set(|s| {
+            s.node_ok = ok;
+            if let Some(e) = error {
+                s.last_error = Some(e);
+            } else if ok {
+                s.last_error = None;
+            }
+        });
     }
 
     pub async fn run(mut self) {
@@ -179,6 +199,9 @@ impl WalletTask {
                 self.inflight.remove(&payment);
             }
             Call::Push => self.push().await,
+            Call::Mnemonic(reply) => {
+                let _ = reply.send(self.wallet.wallet().mnemonic().map(|m| m.to_string()));
+            }
         }
     }
 
@@ -215,9 +238,15 @@ impl WalletTask {
         let mut changed = false;
         if self.wallet.ratchet_pending() {
             match self.wallet.ratchet().await {
-                Ok(RatchetOutcome::Landed(_)) => changed = true,
-                Ok(RatchetOutcome::NotLanded { .. }) => {}
-                Err(e) => eprintln!("wallet: ratchet: {e}"),
+                Ok(RatchetOutcome::Landed(_)) => {
+                    changed = true;
+                    self.node(true, None);
+                }
+                Ok(RatchetOutcome::NotLanded { .. }) => self.node(true, None),
+                Err(e) => {
+                    eprintln!("wallet: ratchet: {e}");
+                    self.node(false, Some(e.to_string()));
+                }
             }
         } else {
             let unpublished = self
@@ -227,11 +256,23 @@ impl WalletTask {
                 .any(|t| t.direction == Direction::Sent && t.status == Status::Pending);
             if unpublished {
                 match self.wallet.publish().await {
-                    Ok(_) => changed = true,
-                    Err(e) => eprintln!("wallet: publish: {e}"),
+                    Ok(_) => {
+                        changed = true;
+                        self.node(true, None);
+                    }
+                    Err(e) => {
+                        eprintln!("wallet: publish: {e}");
+                        self.node(false, Some(e.to_string()));
+                    }
                 }
-            } else if let Err(e) = self.wallet.update_ledger_state().await {
-                eprintln!("wallet: update ledger state: {e}");
+            } else {
+                match self.wallet.update_ledger_state().await {
+                    Ok(_) => self.node(true, None),
+                    Err(e) => {
+                        eprintln!("wallet: update ledger state: {e}");
+                        self.node(false, Some(e.to_string()));
+                    }
+                }
             }
         }
         // Confirmed payments whose proof has not gone out.
@@ -367,6 +408,8 @@ impl WalletTask {
     }
 
     async fn push(&mut self) {
+        let balance = self.wallet.balance().0;
+        self.status.set(|s| s.balance = Some(balance));
         let _ = self.out.send(Outbound::Push(self.snapshot())).await;
     }
 
@@ -748,8 +791,9 @@ mod tests {
         let store = Arc::new(Mutex::new(Store::open(dir.join("state.json")).unwrap()));
         let (_calls_tx, calls_rx) = mpsc::channel(4);
         let (out_tx, out_rx) = mpsc::channel(64);
+        let (status, _status_rx) = StatusTx::new();
         (
-            WalletTask::new(wallet, store, INVITE.into(), calls_rx, out_tx),
+            WalletTask::new(wallet, store, INVITE.into(), calls_rx, out_tx, status),
             out_rx,
         )
     }

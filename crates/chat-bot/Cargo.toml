@@ -5,9 +5,18 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[lib]
+name = "glass_chat_bot"
+path = "src/lib.rs"
+
 [[bin]]
 name = "glass-bot"
 path = "src/main.rs"
+
+[features]
+# Embed `web/dist-xdc/glass-wallet.xdc` (built by `npm run build:xdc`) so the
+# bot needs no file beside it: what the desktop app turns on.
+embed-xdc = []
 
 [dependencies]
 glass-core.workspace = true

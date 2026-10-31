@@ -23,7 +23,13 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::state::{InboxEntry, Peer, Store, addr_of, name_of};
+use crate::status::{Phase, StatusTx};
 use crate::wallet::{Call, Outbound};
+
+/// The mini-app built by `npm run build:xdc`, when the crate is built with
+/// the `embed-xdc` feature: the desktop app needs no file beside it.
+#[cfg(feature = "embed-xdc")]
+const EMBEDDED_XDC: &[u8] = include_bytes!("../../../web/dist-xdc/glass-wallet.xdc");
 
 /// How long to wait for the relay to create the account, or for an invite
 /// to be accepted, during setup.
@@ -35,11 +41,13 @@ pub struct ChatArgs {
     /// A `dcaccount:` URL of a chatmail relay, for a first run.
     pub chatmail: String,
     pub owner_invite: Option<String>,
-    pub xdc: PathBuf,
+    /// The mini-app file; `None` for the embedded one.
+    pub xdc: Option<PathBuf>,
     /// Send the mini-app again even though one was sent before.
     pub resend_app: bool,
     /// Other bots to pair with: `(name, invite link)`.
     pub peers: Vec<(String, String)>,
+    pub status: StatusTx,
 }
 
 /// A proof waiting for its payee's chat to be ready.
@@ -58,6 +66,9 @@ pub struct ChatSide {
     joining: HashMap<ChatId, (String, Vec<Delivery>)>,
     /// Payments whose proof is queued or sent and not yet marked.
     inflight: HashSet<u64>,
+    /// The mini-app to send: a file given, or the embedded one written out.
+    app_file: Option<PathBuf>,
+    status: StatusTx,
 }
 
 impl ChatSide {
@@ -110,29 +121,63 @@ impl ChatSide {
         }
         eprintln!("chat: this bot is {addr}");
         eprintln!("chat: invite link (what its payment requests carry): {invite}");
+        args.status.set(|s| {
+            s.address = Some(addr.clone());
+            s.invite = Some(invite.clone());
+        });
 
+        let app_file = match args.xdc {
+            Some(path) => Some(path),
+            None => embedded_xdc(&args.dc_dir)?,
+        };
         let mut side = Self {
             ctx,
             emitter,
             store,
             joining: HashMap::new(),
             inflight: HashSet::new(),
+            app_file,
+            status: args.status,
         };
-        side.pair_owner(args.owner_invite.as_deref()).await?;
+        let paired = side.pair_owner(args.owner_invite.as_deref()).await?;
         for (name, link) in &args.peers {
             side.pair_peer(name, link).await?;
         }
-        side.send_app(&args.xdc, args.resend_app).await?;
+        if paired {
+            side.send_app(args.resend_app).await?;
+            side.mark_connected().await;
+        } else {
+            eprintln!("chat: no owner yet; whoever joins the invite first becomes the owner");
+            side.status.set(|s| s.phase = Phase::WaitingForOwner);
+        }
         Ok((side, invite))
     }
 
-    /// Join the owner's invite once, and pin the owner as the principal.
-    async fn pair_owner(&mut self, invite: Option<&str>) -> anyhow::Result<()> {
+    /// The owner's name into the status, once paired.
+    async fn mark_connected(&self) {
+        let principal = self.store.lock().unwrap().state.principal;
+        let owner = match principal {
+            Some(id) => Contact::get_by_id(&self.ctx, ContactId::new(id))
+                .await
+                .map(|c| c.get_display_name().to_owned())
+                .ok(),
+            None => None,
+        };
+        self.status.set(|s| {
+            s.phase = Phase::Connected;
+            s.owner = owner;
+        });
+    }
+
+    /// Pair with the owner: already paired, or join the invite given. Without
+    /// an invite the bot waits for whoever joins its own invite first
+    /// ([`Self::on_event`], the inviter arm). Whether paired now.
+    async fn pair_owner(&mut self, invite: Option<&str>) -> anyhow::Result<bool> {
         if self.store.lock().unwrap().state.owner_chat.is_some() {
-            return Ok(());
+            return Ok(true);
         }
         let Some(invite) = invite else {
-            bail!("first run: pass --owner-invite <the owner's Delta Chat invite link>");
+            return Ok(false);
         };
         eprintln!("chat: joining the owner's invite");
         let chat_id = self
@@ -144,6 +189,11 @@ impl ChatSide {
             .into_iter()
             .find(|c| *c != ContactId::SELF)
             .context("the owner chat has no contact")?;
+        self.pin_owner(principal, chat_id)?;
+        Ok(true)
+    }
+
+    fn pin_owner(&self, principal: ContactId, chat_id: ChatId) -> anyhow::Result<()> {
         let store = &mut *self.store.lock().unwrap();
         store.state.owner_chat = Some(chat_id.to_u32());
         store.state.principal = Some(principal.to_u32());
@@ -194,7 +244,7 @@ impl ChatSide {
     }
 
     /// Send the mini-app into the owner chat once.
-    async fn send_app(&mut self, xdc: &Path, again: bool) -> anyhow::Result<()> {
+    async fn send_app(&mut self, again: bool) -> anyhow::Result<()> {
         let (owner_chat, app_msg) = {
             let store = self.store.lock().unwrap();
             (store.state.owner_chat, store.state.app_msg)
@@ -202,9 +252,13 @@ impl ChatSide {
         if app_msg.is_some() && !again {
             return Ok(());
         }
+        let xdc = self
+            .app_file
+            .clone()
+            .context("no mini-app to send: pass --xdc, or build with the `embed-xdc` feature")?;
         let chat_id = ChatId::new(owner_chat.context("no owner chat")?);
         let mut msg = Message::new(Viewtype::Webxdc);
-        msg.set_file_and_deduplicate(&self.ctx, xdc, Some("glass-wallet.xdc"), None)
+        msg.set_file_and_deduplicate(&self.ctx, &xdc, Some("glass-wallet.xdc"), None)
             .with_context(|| format!("reading the mini-app {}", xdc.display()))?;
         msg.set_text("Your wallet. Open it to see your balance, request and send.".into());
         let msg_id = chat::send_msg(&self.ctx, chat_id, &mut msg)
@@ -219,7 +273,14 @@ impl ChatSide {
         Ok(())
     }
 
-    pub async fn run(mut self, calls: mpsc::Sender<Call>, mut out: mpsc::Receiver<Outbound>) {
+    /// The event loop, until `stop` fires or a channel closes; then the
+    /// account's connections are closed.
+    pub async fn run(
+        mut self,
+        calls: mpsc::Sender<Call>,
+        mut out: mpsc::Receiver<Outbound>,
+        mut stop: oneshot::Receiver<()>,
+    ) {
         // Catch up on app calls made while the bot was down.
         self.handle_updates(&calls).await;
         loop {
@@ -232,8 +293,11 @@ impl ChatSide {
                     None => break,
                     Some(item) => self.on_outbound(item, &calls).await,
                 },
+                _ = &mut stop => break,
             }
         }
+        self.ctx.stop_io().await;
+        eprintln!("chat: stopped");
     }
 
     async fn on_event(&mut self, event: EventType, calls: &mpsc::Sender<Call>) {
@@ -290,8 +354,28 @@ impl ChatSide {
                 chat_id,
                 ..
             } => {
-                let owner = self.store.lock().unwrap().state.owner_chat;
-                if owner == Some(chat_id.to_u32()) || contact_id == ContactId::SELF {
+                if contact_id == ContactId::SELF {
+                    return;
+                }
+                let (owner, unpaired) = {
+                    let store = self.store.lock().unwrap();
+                    (store.state.owner_chat, store.state.principal.is_none())
+                };
+                // The first to join an unpaired bot's invite is its owner:
+                // the invite was opened on the owner's machine during setup.
+                if unpaired {
+                    if let Err(e) = self.pin_owner(contact_id, chat_id) {
+                        eprintln!("chat: pairing with the owner: {e}");
+                        return;
+                    }
+                    if let Err(e) = self.send_app(false).await {
+                        eprintln!("chat: sending the mini-app: {e}");
+                    }
+                    self.mark_connected().await;
+                    let _ = calls.send(Call::Push).await;
+                    return;
+                }
+                if owner == Some(chat_id.to_u32()) {
                     return;
                 }
                 let Ok(contact) = Contact::get_by_id(&self.ctx, contact_id).await else {
@@ -776,6 +860,25 @@ fn find_request(text: &str) -> Option<PaymentRequest> {
         }
         PaymentRequest::decode(word).ok()
     })
+}
+
+/// The embedded mini-app written beside the account, for `set_file` to read;
+/// `None` when the crate was built without it.
+fn embedded_xdc(dc_dir: &Path) -> anyhow::Result<Option<PathBuf>> {
+    #[cfg(feature = "embed-xdc")]
+    {
+        let path = dc_dir.join("glass-wallet.xdc");
+        if std::fs::read(&path).ok().as_deref() != Some(EMBEDDED_XDC) {
+            std::fs::write(&path, EMBEDDED_XDC)
+                .with_context(|| format!("writing the mini-app to {}", path.display()))?;
+        }
+        Ok(Some(path))
+    }
+    #[cfg(not(feature = "embed-xdc"))]
+    {
+        let _ = dc_dir;
+        Ok(None)
+    }
 }
 
 /// Consume events until `pick` returns something, or `timeout` passes.
