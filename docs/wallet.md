@@ -69,6 +69,7 @@ format** (`crates/core/src/resource/id.rs`, documented side by side there):
 | address | `H(0x04 ‖ identity ‖ blind_i)` | a diversified address |
 | key-schedule master | `H(0x05 ‖ seed ‖ accumulator)` | BIP32 master of every ephemeral key |
 | sigil message | `H(0x06 ‖ cm(σ) ‖ anchor)` | what a sigil's signature is over |
+| messaging key | `H(0x08 ‖ seed)` | a secp256k1 key that signs payment requests and agrees keys with other wallets; never spends (the chat wallet) |
 
 The ephemeral key at rotation index `i` is the BIP32 child `i` of that master
 (`IDSeed::ephemeral_privkey`); the genesis key `P` is child 0. The whole key

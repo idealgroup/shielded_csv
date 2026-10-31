@@ -205,6 +205,8 @@ record `type ‖ length ‖ value` with type and length in Lightning's BigSize
 | 7 | memo | UTF-8 |
 | 9 | reply | UTF-8 Delta Chat invite link (`https://i.delta.chat/#…`): where the payer's [chat wallet](chat-wallet.md) delivers the coin proof when no courier is named |
 | 11 | chat | UTF-8 Delta Chat address of the payee: where a [bridge](chat-wallet.md#bridge-variant) relays the coin proof to a wallet running inside their chat app |
+| 13 | key | 32 bytes: the issuer's messaging public key (x-only), `H(0x08 ‖ seed)` as a secp256k1 scalar |
+| 15 | sig | 64 bytes: a BIP340 signature by `key` over `H(every record but 15)`, so a relay can neither forge a request nor change one |
 
 Types appear in strictly increasing order, once each; an unknown even type is
 refused and an unknown odd type skipped, so later versions can add optional

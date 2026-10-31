@@ -76,6 +76,9 @@ pub(crate) mod tag {
     /// The message a publisher's receipt is over: its key and the sigil it
     /// accepted (`claim::sigil`).
     pub const RECEIPT_MESSAGE: u8 = 0x07;
+    /// [`IDSeed::message_privkey`] — the wallet's messaging key, which signs
+    /// payment requests and agrees keys with other wallets, and never spends.
+    pub const MESSAGE_KEY: u8 = 0x08;
 }
 
 /// The account's **identity** — its account id: the ledger accumulator the
@@ -212,6 +215,34 @@ impl IDSeed {
     /// finalisation instead; that divergence is confined to this function.
     pub fn ephemeral_privkey(&self, ledger_accumulator: &Digest, index: u32) -> PrivateKey {
         PrivateKey::derive(&self.master_xpriv(ledger_accumulator), index)
+    }
+
+    /// The wallet's **messaging key**: what signs its payment requests and
+    /// agrees shared secrets with other wallets, so a relay between them can
+    /// neither forge nor read. Apart from the spending schedule by its tag,
+    /// and from any accumulator, so one seed has one messaging identity:
+    ///
+    /// ```text
+    /// message_privkey = H(0x08 ‖ seed)        (‖ counter if not a valid scalar)
+    /// ```
+    ///
+    /// A digest is an invalid secp256k1 scalar with probability about 2⁻¹²⁸;
+    /// the counter byte covers that case deterministically.
+    pub fn message_privkey(&self) -> PrivateKey {
+        let mut preimage = Vec::with_capacity(34);
+        preimage.push(tag::MESSAGE_KEY);
+        preimage.extend_from_slice(&self.0);
+        if let Ok(key) = SecretKey::from_slice(&hash_bytes(&preimage)) {
+            return PrivateKey(key);
+        }
+        for counter in 0u8.. {
+            preimage.truncate(33);
+            preimage.push(counter);
+            if let Ok(key) = SecretKey::from_slice(&hash_bytes(&preimage)) {
+                return PrivateKey(key);
+            }
+        }
+        unreachable!("some counter yields a valid scalar")
     }
 }
 

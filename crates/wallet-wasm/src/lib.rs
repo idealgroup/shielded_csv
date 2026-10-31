@@ -800,6 +800,74 @@ impl GlassWallet {
         request.encode().map_err(error)
     }
 
+    /// This wallet's messaging public key (x-only, hex): what signs its
+    /// requests and agrees keys with other wallets. Never spends.
+    pub fn message_pubkey(&self) -> Result<String, JsValue> {
+        let key = self.service()?.wallet().message_privkey();
+        Ok(hex::encode(key.derive_pubkey().0.serialize()))
+    }
+
+    /// `request` signed by this wallet's messaging key: records 13 (key) and
+    /// 15 (signature) added. Sign *after* stamping amount and message, since
+    /// any later change breaks the signature.
+    pub fn sign_request(&self, request: String) -> Result<String, JsValue> {
+        let service = self.service()?;
+        let mut request =
+            PaymentRequest::parse(&request, service.network().chain).map_err(error)?;
+        request
+            .sign(&service.wallet().message_privkey())
+            .map_err(error)?;
+        request.encode().map_err(error)
+    }
+
+    /// The messaging key (hex) that signed `request`, or `undefined` when it
+    /// is unsigned or was changed since. Static.
+    pub fn verify_request(network: JsValue, request: String) -> Result<Option<String>, JsValue> {
+        let request =
+            PaymentRequest::parse(&request, parse_network(network)?.chain).map_err(error)?;
+        Ok(request.verify().map(hex::encode))
+    }
+
+    /// A BIP340 signature (hex) by the messaging key over `message` bytes.
+    pub fn sign(&self, message: Uint8Array) -> Result<String, JsValue> {
+        let key = self.service()?.wallet().message_privkey();
+        let keypair = secp256k1::Keypair::from_secret_key(secp256k1::SECP256K1, &key.0);
+        let digest = glass_core::hash::hash_bytes(&message.to_vec());
+        let sig = secp256k1::SECP256K1
+            .sign_schnorr_no_aux_rand(&secp256k1::Message::from_digest(digest), &keypair);
+        Ok(hex::encode(sig.serialize()))
+    }
+
+    /// Whether `sig` (hex) by `pubkey` (x-only hex) signs `message`. Static.
+    pub fn verify(pubkey: String, message: Uint8Array, sig: String) -> bool {
+        let (Ok(pk), Ok(sig)) = (hex::decode(pubkey), hex::decode(sig)) else {
+            return false;
+        };
+        let (Ok(pk), Ok(sig)) = (
+            secp256k1::XOnlyPublicKey::from_slice(&pk),
+            secp256k1::schnorr::Signature::from_slice(&sig),
+        ) else {
+            return false;
+        };
+        let digest = glass_core::hash::hash_bytes(&message.to_vec());
+        secp256k1::SECP256K1
+            .verify_schnorr(&sig, &secp256k1::Message::from_digest(digest), &pk)
+            .is_ok()
+    }
+
+    /// The x coordinate (hex, 32 bytes) of the secp256k1 Diffie-Hellman
+    /// point between this wallet's messaging key and `peer` (x-only hex):
+    /// the same on both sides whatever the parity of either key, so run it
+    /// through HKDF for a shared encryption key.
+    pub fn shared_secret(&self, peer: String) -> Result<String, JsValue> {
+        let peer = hex::decode(peer).map_err(error)?;
+        let peer = secp256k1::XOnlyPublicKey::from_slice(&peer).map_err(error)?;
+        let peer = peer.public_key(secp256k1::Parity::Even);
+        let key = self.service()?.wallet().message_privkey();
+        let point = secp256k1::ecdh::shared_secret_point(&peer, &key.0);
+        Ok(hex::encode(&point[..32]))
+    }
+
     /// `request` naming `courier` instead (`undefined` for none), the rest
     /// kept: the same address, so a payment to either is this wallet's.
     /// Static, so changing the courier never waits for the wallet's calls.

@@ -428,6 +428,12 @@ impl Wallet {
         self.state.identity
     }
 
+    /// The wallet's messaging key ([`IDSeed::message_privkey`]): signs its
+    /// payment requests and agrees keys with other wallets; never spends.
+    pub fn message_privkey(&self) -> PrivateKey {
+        IDSeed(self.seed).message_privkey()
+    }
+
     /// The account's first receiving address (blind index 0), always issued.
     pub fn address(&self) -> Address {
         self.address_at(0)

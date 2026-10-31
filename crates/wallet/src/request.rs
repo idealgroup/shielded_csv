@@ -14,6 +14,8 @@
 //!             delivers the coin proof when no courier is named
 //! 11 chat     UTF-8 Delta Chat address of the payee, for a bridge to relay
 //!             the coin proof to their in-chat wallet
+//! 13 key      32 bytes, the issuer's messaging public key (x-only)
+//! 15 sig      64 bytes, BIP340 signature by `key` over H(all records but 15)
 //! ```
 //!
 //! Types appear in strictly increasing order, at most once each. As in
@@ -79,6 +81,12 @@ pub struct PaymentRequest {
     /// proof when the payee's wallet runs inside their chat app rather than
     /// in a bot of its own. Optional (odd type).
     pub chat: Option<String>,
+    /// The issuer's messaging public key (x-only, 32 bytes), when signed.
+    pub key: Option<[u8; 32]>,
+    /// A BIP340 signature by `key` over every other record
+    /// ([`Self::signing_message`]), when signed. A payer that knows the
+    /// payee's key can tell a request they issued from one a relay forged.
+    pub sig: Option<[u8; 64]>,
 }
 
 /// Why a request could not be read or written.
@@ -143,6 +151,8 @@ const TYPE_MEMO: u64 = 7;
 const TYPE_REPLY: u64 = 9;
 const REPLY_PREFIX: &str = "https://i.delta.chat/#";
 const TYPE_CHAT: u64 = 11;
+const TYPE_KEY: u64 = 13;
+const TYPE_SIG: u64 = 15;
 
 /// A Delta Chat address: one `@`, something on both sides, no whitespace.
 fn is_chat_address(s: &str) -> bool {
@@ -236,11 +246,57 @@ impl PaymentRequest {
             memo: None,
             reply: None,
             chat: None,
+            key: None,
+            sig: None,
         }
     }
 
     /// The bech32m string, lowercase.
     pub fn encode(&self) -> Result<String, RequestError> {
+        let data = self.records(true)?;
+        let hrp = Hrp::parse(self.chain.hrp()).expect("valid human-readable part");
+        bech32::encode::<Bech32m>(hrp, &data).map_err(|_| RequestError::TooLong)
+    }
+
+    /// What a signature is over: the protocol hash of every record but the
+    /// signature's own, so the chain prefix aside, any change to the request
+    /// breaks it.
+    pub fn signing_message(&self) -> Result<[u8; 32], RequestError> {
+        Ok(glass_core::hash::hash_bytes(&self.records(false)?))
+    }
+
+    /// Sign with the issuer's messaging key: sets `key` and `sig`.
+    pub fn sign(&mut self, key: &glass_core::resource::id::PrivateKey) -> Result<(), RequestError> {
+        let keypair = secp256k1::Keypair::from_secret_key(secp256k1::SECP256K1, &key.0);
+        self.key = Some(
+            secp256k1::XOnlyPublicKey::from_keypair(&keypair)
+                .0
+                .serialize(),
+        );
+        let message = secp256k1::Message::from_digest(self.signing_message()?);
+        self.sig = Some(
+            secp256k1::SECP256K1
+                .sign_schnorr_no_aux_rand(&message, &keypair)
+                .serialize(),
+        );
+        Ok(())
+    }
+
+    /// The messaging key that signed this request, when it carries a valid
+    /// signature; `None` when unsigned or tampered with.
+    pub fn verify(&self) -> Option<[u8; 32]> {
+        let (key, sig) = (self.key?, self.sig?);
+        let pubkey = secp256k1::XOnlyPublicKey::from_slice(&key).ok()?;
+        let signature = secp256k1::schnorr::Signature::from_slice(&sig).ok()?;
+        let message = secp256k1::Message::from_digest(self.signing_message().ok()?);
+        secp256k1::SECP256K1
+            .verify_schnorr(&signature, &message, &pubkey)
+            .ok()
+            .map(|()| key)
+    }
+
+    /// The TLV stream, with or without the signature record.
+    fn records(&self, with_sig: bool) -> Result<Vec<u8>, RequestError> {
         let mut data = Vec::new();
         write_record(&mut data, TYPE_VERSION, &[VERSION]);
         write_record(&mut data, TYPE_ADDRESS, &self.address.to_bytes());
@@ -270,8 +326,13 @@ impl PaymentRequest {
             }
             write_record(&mut data, TYPE_CHAT, chat.as_bytes());
         }
-        let hrp = Hrp::parse(self.chain.hrp()).expect("valid human-readable part");
-        bech32::encode::<Bech32m>(hrp, &data).map_err(|_| RequestError::TooLong)
+        if let Some(key) = &self.key {
+            write_record(&mut data, TYPE_KEY, key);
+        }
+        if with_sig && let Some(sig) = &self.sig {
+            write_record(&mut data, TYPE_SIG, sig);
+        }
+        Ok(data)
     }
 
     /// Read a bech32m request, of any network.
@@ -343,6 +404,20 @@ impl PaymentRequest {
                     }
                     request.chat = Some(chat);
                 }
+                TYPE_KEY => {
+                    request.key = Some(
+                        value
+                            .try_into()
+                            .map_err(|_| RequestError::Malformed("key is not 32 bytes"))?,
+                    );
+                }
+                TYPE_SIG => {
+                    request.sig = Some(
+                        value
+                            .try_into()
+                            .map_err(|_| RequestError::Malformed("sig is not 64 bytes"))?,
+                    );
+                }
                 kind if kind % 2 == 0 => return Err(RequestError::UnknownRequiredType(kind)),
                 _ => {}
             }
@@ -399,7 +474,46 @@ mod tests {
             memo: Some("coffee".into()),
             reply: None,
             chat: None,
+            key: None,
+            sig: None,
         }
+    }
+
+    #[test]
+    fn signed_requests_verify_and_tampering_shows() {
+        use glass_core::resource::id::IDSeed;
+        let key = IDSeed([9; 32]).message_privkey();
+        let mut request = PaymentRequest {
+            chat: Some("alice@nine.testrun.org".into()),
+            courier: None,
+            ..full()
+        };
+        assert_eq!(request.verify(), None, "unsigned");
+        request.sign(&key).unwrap();
+        let expected = request.key.unwrap();
+        assert_eq!(request.verify(), Some(expected));
+        // Survives the wire.
+        let decoded = PaymentRequest::decode(&request.encode().unwrap()).unwrap();
+        assert_eq!(decoded, request);
+        assert_eq!(decoded.verify(), Some(expected));
+        // Any change breaks it, including the amount a relay might raise.
+        let mut tampered = decoded.clone();
+        tampered.amount = Some(Value(2100));
+        assert_eq!(tampered.verify(), None);
+        let mut other_key = decoded;
+        other_key.key = Some(
+            IDSeed([8; 32])
+                .message_privkey()
+                .derive_pubkey()
+                .0
+                .serialize(),
+        );
+        assert_eq!(other_key.verify(), None);
+        // The same seed always yields the same messaging key.
+        assert_eq!(
+            IDSeed([9; 32]).message_privkey().derive_pubkey(),
+            key.derive_pubkey()
+        );
     }
 
     const INVITE: &str =
@@ -580,7 +694,7 @@ mod tests {
         // An unknown odd type is skipped.
         let s = raw(
             "tscsv",
-            &records(&[(0, &[0]), (2, address), (13, b"later")]),
+            &records(&[(0, &[0]), (2, address), (17, b"later")]),
         );
         assert_eq!(
             PaymentRequest::decode(&s),
