@@ -772,6 +772,7 @@ impl GlassWallet {
             amount: Option<u64>,
             memo: Option<String>,
             reply: Option<String>,
+            chat: Option<String>,
         }
         to_js(&View {
             address: hex::encode(request.address.to_bytes()),
@@ -779,6 +780,7 @@ impl GlassWallet {
             amount: request.amount.map(|a| a.0),
             memo: request.memo,
             reply: request.reply,
+            chat: request.chat,
         })
     }
 

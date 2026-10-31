@@ -12,6 +12,8 @@
 //! 7 memo      UTF-8
 //! 9 reply     UTF-8 Delta Chat invite link: where the payer's chat wallet
 //!             delivers the coin proof when no courier is named
+//! 11 chat     UTF-8 Delta Chat address of the payee, for a bridge to relay
+//!             the coin proof to their in-chat wallet
 //! ```
 //!
 //! Types appear in strictly increasing order, at most once each. As in
@@ -73,6 +75,10 @@ pub struct PaymentRequest {
     /// proof there when the request names no courier. Optional (odd type):
     /// a payer that does not know it skips it.
     pub reply: Option<String>,
+    /// The payee's own Delta Chat address: where a bridge relays the coin
+    /// proof when the payee's wallet runs inside their chat app rather than
+    /// in a bot of its own. Optional (odd type).
+    pub chat: Option<String>,
 }
 
 /// Why a request could not be read or written.
@@ -136,6 +142,13 @@ const TYPE_AMOUNT: u64 = 5;
 const TYPE_MEMO: u64 = 7;
 const TYPE_REPLY: u64 = 9;
 const REPLY_PREFIX: &str = "https://i.delta.chat/#";
+const TYPE_CHAT: u64 = 11;
+
+/// A Delta Chat address: one `@`, something on both sides, no whitespace.
+fn is_chat_address(s: &str) -> bool {
+    matches!(s.split_once('@'), Some((user, host)) if !user.is_empty() && host.contains('.'))
+        && !s.chars().any(char::is_whitespace)
+}
 
 /// Lightning's BigSize: 1 byte below `0xfd`, else a marker and the value
 /// big-endian in 2, 4 or 8 bytes.
@@ -222,6 +235,7 @@ impl PaymentRequest {
             amount: None,
             memo: None,
             reply: None,
+            chat: None,
         }
     }
 
@@ -249,6 +263,12 @@ impl PaymentRequest {
                 ));
             }
             write_record(&mut data, TYPE_REPLY, reply.as_bytes());
+        }
+        if let Some(chat) = &self.chat {
+            if !is_chat_address(chat) {
+                return Err(RequestError::Malformed("chat is not a Delta Chat address"));
+            }
+            write_record(&mut data, TYPE_CHAT, chat.as_bytes());
         }
         let hrp = Hrp::parse(self.chain.hrp()).expect("valid human-readable part");
         bech32::encode::<Bech32m>(hrp, &data).map_err(|_| RequestError::TooLong)
@@ -316,6 +336,13 @@ impl PaymentRequest {
                     }
                     request.reply = Some(reply);
                 }
+                TYPE_CHAT => {
+                    let chat = utf8(value, "chat is not UTF-8")?;
+                    if !is_chat_address(&chat) {
+                        return Err(RequestError::Malformed("chat is not a Delta Chat address"));
+                    }
+                    request.chat = Some(chat);
+                }
                 kind if kind % 2 == 0 => return Err(RequestError::UnknownRequiredType(kind)),
                 _ => {}
             }
@@ -371,6 +398,7 @@ mod tests {
             amount: Some(Value(21)),
             memo: Some("coffee".into()),
             reply: None,
+            chat: None,
         }
     }
 
@@ -413,9 +441,15 @@ mod tests {
             courier: None,
             ..full()
         };
+        let with_chat = PaymentRequest {
+            chat: Some("alice@nine.testrun.org".into()),
+            courier: None,
+            ..full()
+        };
         for request in [
             full(),
             with_reply,
+            with_chat,
             PaymentRequest::new(Chain::Main, Address([7; 32])),
         ] {
             let s = request.encode().unwrap();
@@ -513,6 +547,13 @@ mod tests {
                 RequestError::Malformed("reply is not a Delta Chat invite link"),
             ),
             (
+                raw(
+                    "tscsv",
+                    &records(&[(0, &[0]), (2, address), (11, b"not an address")]),
+                ),
+                RequestError::Malformed("chat is not a Delta Chat address"),
+            ),
+            (
                 raw("tscsv", &[0, 1, 0, 2, 40, 0xab]),
                 RequestError::Malformed("record longer than the request"),
             ),
@@ -539,7 +580,7 @@ mod tests {
         // An unknown odd type is skipped.
         let s = raw(
             "tscsv",
-            &records(&[(0, &[0]), (2, address), (11, b"later")]),
+            &records(&[(0, &[0]), (2, address), (13, b"later")]),
         );
         assert_eq!(
             PaymentRequest::decode(&s),
