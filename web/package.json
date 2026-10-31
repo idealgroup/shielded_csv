@@ -4,6 +4,8 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
+    "build:xdc": "node build-xdc.mjs",
+    "dev:xdc": "node xdc/dev/serve.mjs",
     "start": "node server.js"
   },
   "dependencies": {

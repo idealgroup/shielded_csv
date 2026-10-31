@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8">
+    <title>Shielded Wallet</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="description" content="A private wallet for Glass Coins, driven from a chat">
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+    <style>{{css}}</style>
+    <!-- The wallet modules read the network at import; in the chat wallet only its chain matters. -->
+    <script type="application/json" id="network">{{network}}</script>
+    <!-- Provided by the webxdc host (Delta Chat); the dev shim serves its own. -->
+    <script src="webxdc.js"></script>
+    <script type="module" src="{{js}}"></script>
+</head>
+
+<body class="bg-white text-black antialiased dark:bg-black dark:text-white">
+    <div id="root"></div>
+</body>
+
+</html>

@@ -17,6 +17,10 @@ export const TABS = [
   { value: "send", label: "Send" },
 ];
 
+// The currency sign before amounts: ₿ in the web wallet; the mini-app
+// (`XDC`, a build-time define) shows a plain $, the figures unchanged.
+export const SIGN = XDC ? "$" : "₿";
+
 export function formatDigits(amount) {
   return Number(amount).toLocaleString("en-US").replace(/,/g, "\u2009");
 }
@@ -46,7 +50,7 @@ export function pickFile(accept) {
 }
 
 export function formatBtc(amount) {
-  return "₿ " + Number(amount).toLocaleString("en-US").replace(/,/g, " ");
+  return `${SIGN} ` + Number(amount).toLocaleString("en-US").replace(/,/g, " ");
 }
 
 export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
@@ -139,9 +143,9 @@ export function Balance({ balance, usd }) {
         className="inline-flex items-center whitespace-nowrap text-[44px] leading-none"
       >
         <span aria-hidden className="w-[calc(1em+0.375rem)] pr-[0.2em] text-right font-semibold tracking-tight">
-          ₿
+          {SIGN}
         </span>
-        <ValueFlash value={balance ?? 0} format={formatDigits} label="Balance in ₿" className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
+        <ValueFlash value={balance ?? 0} format={formatDigits} label={`Balance in ${SIGN}`} className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
       </motion.div>
       <div className="h-5 text-[14px] text-black dark:text-white">{usd}</div>
     </section>
@@ -171,17 +175,21 @@ export function NoTransactions() {
 // still gives under the finger.
 export const TEXT_ACTION = "h-7! gap-1.5! border-0! px-1.5! text-[12.5px]! font-semibold!";
 
-// Activity's foot: the backup on the left, the explorer on the right.
+// Activity's foot: the backup on the left, the explorer on the right. The
+// mini-app (`XDC`, a build-time define) has no explorer: the sandbox cannot
+// reach the node.
 export function WalletCorners({ backup }) {
   return (
     <>
       {backup}
+      {!XDC && (
       <PressDepth depth={0} onClick={() => location.assign("/explorer")} className={TEXT_ACTION}>
         <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
           <path d={EXPLORE_ICON} />
         </svg>
         Explorer
       </PressDepth>
+      )}
     </>
   );
 }

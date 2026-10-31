@@ -29,7 +29,7 @@ import { ValueFlash } from "./components/interior/value-flash";
 import { MnemonicInput } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
 import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
-import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, formatDigits, pickFile, useFit } from "./shell.jsx";
+import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, SIGN, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, formatDigits, pickFile, useFit } from "./shell.jsx";
 
 const CACHE_KEY = "glass_app_cache";
 const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
@@ -790,6 +790,52 @@ function ContactPicker({ contacts, onPick }) {
   );
 }
 
+// Request's way to ask someone (mini-app): the bots this owner's bot is
+// paired with, `[{ id, name }]`, in a modal like Send's address book, with
+// Add contact under them (alone, with a word on it, while there are none):
+// it hands this wallet's invite to a human chat, whose reader forwards it
+// to their wallet, and both wallets become contacts.
+const ADD_CONTACT_TEXT = "Add my wallet as a contact: forward this message to your wallet.\n";
+
+function AskContact({ contacts, onPick }) {
+  const [open, setOpen] = useState(false);
+  const addContact = () => {
+    setOpen(false);
+    const invite = wallet.invite();
+    if (invite) globalThis.webxdc?.sendToChat?.({ text: ADD_CONTACT_TEXT + invite }).catch?.(() => {});
+  };
+  return (
+    <>
+      <TextAction icon={PERSON_ICON} onClick={() => setOpen(true)}>
+        Ask
+      </TextAction>
+      <Modal open={open} onClose={() => setOpen(false)} title={contacts.length ? "Ask for a payment" : "No contacts yet"}>
+        <div className="flex flex-col gap-2">
+          {contacts.map((c) => (
+            <PressDepth
+              key={c.id}
+              onClick={() => {
+                setOpen(false);
+                onPick(c);
+              }}
+              className="w-full justify-start!"
+            >
+              {c.name}
+            </PressDepth>
+          ))}
+          {!contacts.length && (
+            <p className="text-[13.5px]">Send your wallet's card to someone in a chat; once they forward it to their wallet, you can ask them here.</p>
+          )}
+          <PressDepth onClick={addContact} disabled={!wallet.invite()} className="w-full justify-start! gap-2">
+            <Icon path={ADD_ICON} className="size-[14px]" />
+            Add contact
+          </PressDepth>
+        </div>
+      </Modal>
+    </>
+  );
+}
+
 // What to do next, as a numbered list for the top section above the tab bar.
 function Steps({ items }) {
   return (
@@ -1147,7 +1193,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
                   </span>
                 ) : (
                   <span className="truncate">
-                    {amount.inUsd ? formatBtc(sats) : formatUsd(sats, price) || "$0.00"}
+                    {amount.inUsd ? formatBtc(sats) : formatUsd(sats, price) || (XDC ? "" : "$0.00")}
                     {" · "}
                     <Swap id={status || "available"}>{status || (balance !== null ? `${formatBtc(balance)} available` : "")}</Swap>
                   </span>
@@ -1237,8 +1283,8 @@ function AmountLine({ amount, price, side, sub }) {
         <SegmentedControl
           label="Currency"
           options={[
-            { value: "btc", label: "₿" },
-            { value: "usd", label: "$" },
+            { value: "btc", label: SIGN },
+            { value: "usd", label: XDC ? "US$" : "$" },
           ]}
           value={amount.inUsd ? "usd" : "btc"}
           onValueChange={(value) => amount.setCurrency(value === "usd")}
@@ -1253,7 +1299,28 @@ const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
 
 // `compact` keys are a little shorter. `onDone` puts a check key in the
 // empty corner beside 0, styled like delete: Request's way back to its QR.
+// A physical keyboard works the pad too while it is on screen: digits,
+// Backspace for delete and Enter for the check key (where there is one),
+// unless a text field has focus, whose typing and paste are its own.
 function Keypad({ onPress, onDone, compact }) {
+  const handlers = useRef(null);
+  handlers.current = { onPress, onDone };
+  useEffect(() => {
+    const onKey = (event) => {
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target;
+      if (target instanceof Element && (target.closest("input, textarea, select") || target.isContentEditable)) return;
+      const { onPress, onDone } = handlers.current;
+      if (/^[0-9]$/.test(event.key)) onPress(event.key);
+      else if (event.key === "Backspace" || event.key === "Delete") onPress("del");
+      else if (event.key === "Enter" && onDone) onDone();
+      else return;
+      // Not also the focused button's own activation (Enter on a digit).
+      event.preventDefault();
+    };
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
+  }, []);
   return (
     <div className="grid grid-cols-3 gap-2">
       {KEYS.map((key) =>
@@ -1332,7 +1399,7 @@ function requestState(entry) {
 // a dropdown. Share (Copy where the device cannot share) and Requests, the
 // list of those asked, each open or paid, are text under it. Tapping the QR
 // copies, and the link says so.
-function RequestPanel({ request, link, requests, price, header, foot, onCreate, onCourier }) {
+function RequestPanel({ request, link, requests, price, header, foot, onCreate, onCourier, askable = [] }) {
   // The QR or the requests asked.
   const [page, setPage] = useState(0);
   // The request asked on show, or null for the any-amount one.
@@ -1341,14 +1408,18 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   const [courier, setCourierState] = useState(() => wallet.courier());
   const current = shown ? shown.request : request;
   const { copy, status } = useCopyToClipboard();
+  // In the mini-app (`XDC`), Share hands the request itself to a chat
+  // through the webxdc host: the shortest way to a payer there, and the
+  // sandbox has no share sheet (nor a reliable clipboard).
   const share = async () => {
     try {
-      await navigator.share({ text: uri });
+      if (XDC && globalThis.webxdc?.sendToChat) await globalThis.webxdc.sendToChat({ text: current });
+      else await navigator.share({ text: uri });
     } catch {}
   };
   // The share sheet on phones and tablets; Copy on a desktop, whose share
   // sheet is no shorter a way to hand a request over.
-  const canShare = !!navigator.share && matchMedia("(pointer: coarse)").matches;
+  const canShare = XDC ? !!globalThis.webxdc?.sendToChat : !!navigator.share && matchMedia("(pointer: coarse)").matches;
   // The courier the request on show names; one made before couriers could
   // be chosen named the current one.
   const via = (entry) => (entry && "courier" in entry ? entry.courier : courier.current);
@@ -1398,6 +1469,21 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   // (dimmed only when there is no request at all, not for that moment).
   const uri = taking !== null || saying !== null ? "" : current ? `web+scsv:${current}` : link;
   const asked = editing ? amount.sats : (taking ?? shown?.amount ?? 0);
+  // Ask (mini-app): a contact's bot is sent a request for the amount and
+  // message on show; the line under the QR says so for a moment.
+  const [note, setNote] = useState("");
+  const noteTimer = useRef(null);
+  const askContact = async (contact) => {
+    const sum = taking ?? shown?.amount ?? null;
+    try {
+      await wallet.requestFrom(contact.id, sum || null, (saying ?? shown?.memo) || null);
+      setNote(`Asked ${contact.name} for ${sum ? formatBtc(sum) : "any amount"}`);
+    } catch (e) {
+      setNote(uiError(e, "Could not ask"));
+    }
+    clearTimeout(noteTimer.current);
+    noteTimer.current = setTimeout(() => setNote(""), 3000);
+  };
   // The QR as large as the page leaves room for: its width, less the card's
   // frame, and its height, less the line under it.
   const qrPage = useRef(null);
@@ -1448,12 +1534,12 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
                 <>
                   {/* As wide as the arrow's slot on the right, as on Activity, so the digits are centred. */}
                   <span aria-hidden className="w-[calc(1em+0.375rem)] pr-[0.2em] text-right">
-                    ₿
+                    {SIGN}
                   </span>
                   <ValueFlash
                     value={asked}
                     format={formatDigits}
-                    label="Requested in ₿"
+                    label={`Requested in ${SIGN}`}
                     trailing={editing ? <TextCaret /> : undefined}
                     className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight"
                   />
@@ -1467,7 +1553,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
             {editing
               ? amount.inUsd
                 ? formatBtc(amount.sats)
-                : formatUsd(amount.sats, price) || "$0.00"
+                : formatUsd(amount.sats, price) || (XDC ? "" : "$0.00")
               : asked
                 ? formatUsd(asked, price) || ""
                 : "Any amount"}
@@ -1530,8 +1616,8 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
                 <SegmentedControl
                   label="Currency"
                   options={[
-                    { value: "btc", label: "₿" },
-                    { value: "usd", label: "$" },
+                    { value: "btc", label: SIGN },
+                    { value: "usd", label: XDC ? "US$" : "$" },
                   ]}
                   value={amount.inUsd ? "usd" : "btc"}
                   onValueChange={(value) => amount.setCurrency(value === "usd")}
@@ -1553,15 +1639,24 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
             size={qrSize}
           />
           <div className="flex items-center whitespace-nowrap text-[12.5px]">
-            {canShare && (current || link) ? (
-              <TextAction icon={status === "copied" ? CHECK_ICON : SHARE_ICON} onClick={() => uri && share()}>
-                {status === "copied" ? "Copied" : "Share"}
-              </TextAction>
-            ) : (
-              <TextAction icon={status === "copied" ? CHECK_ICON : COPY_ICON} onClick={() => uri && copy(uri)} disabled={!current && !link}>
-                {status === "copied" ? "Copied" : "Copy"}
-              </TextAction>
-            )}
+            <Swap id={note ? "note" : "actions"} className="flex items-center gap-1">
+              {note ? (
+                <span className="px-1.5 font-semibold">{note}</span>
+              ) : (
+                <>
+                  {canShare && (current || link) ? (
+                    <TextAction icon={status === "copied" ? CHECK_ICON : SHARE_ICON} onClick={() => uri && share()}>
+                      {status === "copied" ? "Copied" : "Share"}
+                    </TextAction>
+                  ) : (
+                    <TextAction icon={status === "copied" ? CHECK_ICON : COPY_ICON} onClick={() => uri && copy(uri)} disabled={!current && !link}>
+                      {status === "copied" ? "Copied" : "Copy"}
+                    </TextAction>
+                  )}
+                  {XDC && <AskContact contacts={askable} onPick={askContact} />}
+                </>
+              )}
+            </Swap>
           </div>
         </Slide>
         )}
@@ -2061,7 +2156,7 @@ function ContactLabel({ tx, contacts, onName, onPay }) {
         />
         <div className="flex gap-2">
           <PressDepth type="submit">Save</PressDepth>
-          {tx.direction === "OUTGOING" && tx.nullifier && (
+          {!XDC && tx.direction === "OUTGOING" && tx.nullifier && (
             <PressDepth onClick={() => location.assign(`/explorer#${tx.nullifier}`)} aria-label="This payment's sigil in the explorer">
               Sigil
             </PressDepth>
@@ -2151,7 +2246,8 @@ function App() {
   const [loginError, setLoginError] = useState("");
   const [balance, setBalance] = useState(cache.balance ?? null);
   const [transfers, setTransfers] = useState(cache.transfers ?? []);
-  const [price, setPrice] = useState(cache.price ?? 0);
+  // The mini-app has no network for the price: no fiat line, no toggle.
+  const [price, setPrice] = useState(XDC ? 0 : (cache.price ?? 0));
   // `dir` is the side the pane comes in from: 1 from the right, -1 from the left.
   const [{ tab, dir }, setView] = useState({ tab: "activity", dir: 1 });
   // Reduced motion: panes only fade.
@@ -2211,8 +2307,14 @@ function App() {
   const [balanceRead, setBalanceRead] = useState(false);
   const live = useRef({});
   live.current = { tab };
+  // From the chat bot's snapshot (mini-app only): the bots this one is
+  // paired with, `[{ id, name }]`, and the requests they sent this owner,
+  // `[{ id, from, amount, memo, request }]`, newest last.
+  const [chatContacts, setChatContacts] = useState([]);
+  const [inbox, setInbox] = useState([]);
 
   useEffect(() => {
+    if (XDC) return;
     const fetchPrice = async () => {
       try {
         const res = await fetch("https://mempool.space/api/v1/prices");
@@ -2238,6 +2340,11 @@ function App() {
       // Unchanged history keeps its array, so the rows do not render again.
       setTransfers((prev) => (JSON.stringify(prev) === JSON.stringify(history) ? prev : history));
       writeCache({ balance: available, transfers: history });
+      if (XDC) {
+        const same = (next) => (prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
+        setChatContacts(same(wallet.contacts()));
+        setInbox(same(wallet.inbox()));
+      }
       // A payment being sent again has gone once nothing sent is pending.
       if (!history.some((t) => t.direction === "OUTGOING" && t.status === "PENDING")) setFailure((f) => (f?.resending ? null : f));
       // A payment to the request on screen: show it arriving in Activity.
@@ -2463,6 +2570,27 @@ function App() {
   };
 
   const banners = [
+    // Requests other owners' bots sent (mini-app): Pay opens Send with the
+    // request and amount filled in, so the owner only slides; the bot drops
+    // the entry once paid or declined, and the next push lacks it.
+    ...(XDC ? inbox : []).map((entry) => (
+      <CollapsibleBanner
+        key={`ask-${entry.id}`}
+        title={`${entry.from || "Someone"} asks for ${entry.amount ? formatBtc(entry.amount) : "any amount"}`}
+        description={entry.memo || ""}
+        icon={<Icon path={ARROW_ICON} className="size-[14px]" />}
+        action={
+          <PressDepth onClick={() => openSend(entry.request, null, Number(entry.amount) || 0)} className="h-8!">
+            Pay
+          </PressDepth>
+        }
+        onDismiss={() => {
+          setInbox((list) => list.filter((e) => e.id !== entry.id));
+          wallet.declineRequest(entry.id).catch(() => {});
+        }}
+        dismissLabel="Decline"
+      />
+    )),
     inviteNotice && (
       <CollapsibleBanner
         key="invite"
@@ -2609,6 +2737,7 @@ function App() {
                         header={requestTop}
                         foot={requestFoot}
                         onCreate={createRequest}
+                        askable={XDC ? chatContacts : []}
                         onCourier={() => setRequest((shown) => shown && wallet.withCourier(shown))}
                       />
                     )}

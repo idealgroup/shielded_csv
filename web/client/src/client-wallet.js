@@ -740,14 +740,42 @@ function mint(amount) {
   return serialized(() => requireWallet().mint(BigInt(amount)));
 }
 
+// The chat wallet's surface (web/xdc/client-wallet-xdc.js): there, the
+// owner's bot is paired with other bots and keeps the requests they sent.
+// The browser wallet has neither; the app shows these only in the mini-app.
+function contacts() {
+  return [];
+}
+
+function inbox() {
+  return [];
+}
+
+function invite() {
+  return "";
+}
+
+async function requestFrom() {
+  throw new Error("Only the chat wallet can ask a contact");
+}
+
+async function declineRequest() {
+  return null;
+}
+
 ensureReady().catch(() => {});
 
 export {
   DEMO_STARTING_BALANCE,
   coinProof,
+  contacts,
   createLightningInvoice,
   createRequest,
   courier,
+  declineRequest,
+  inbox,
+  invite,
+  requestFrom,
   checkCourier,
   setCourier,
   withCourier,

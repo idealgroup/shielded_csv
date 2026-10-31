@@ -1,0 +1,160 @@
+// Build the wallet mini-app (webxdc) into dist-xdc/ and zip it as
+// dist-xdc/glass-wallet.xdc: the same UI as the web app (client/src/main.jsx),
+// with the wasm wallet seam swapped for xdc/client-wallet-xdc.js, which drives
+// the owner's chat bot over webxdc status updates, and the courier rendezvous
+// for a stub. One bundle, no code splitting, no wasm, no explorer, every URL
+// relative: the webxdc sandbox serves the zip's files with no origin of its
+// own and no network.
+import * as esbuild from "esbuild";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import zlib from "node:zlib";
+import { shieldPng } from "./xdc/icon.mjs";
+
+const DIST = "dist-xdc";
+const ASSETS = path.join(DIST, "assets");
+const ENTRY = "client/src/main.jsx";
+const XDC = path.join(DIST, "glass-wallet.xdc");
+
+fs.rmSync(DIST, { recursive: true, force: true });
+fs.mkdirSync(ASSETS, { recursive: true });
+
+// The wallet seam and the rendezvous, swapped for the chat versions.
+const swap = {
+  name: "xdc-swap",
+  setup(build) {
+    const seams = {
+      "./client-wallet.js": path.resolve("xdc/client-wallet-xdc.js"),
+      "./rendezvous.js": path.resolve("xdc/rendezvous-stub.js"),
+    };
+    build.onResolve({ filter: /^\.\/(client-wallet|rendezvous)\.js$/ }, (args) =>
+      path.resolve(args.resolveDir) === path.resolve("client/src") ? { path: seams[args.path] } : undefined,
+    );
+  },
+};
+
+const common = {
+  bundle: true,
+  platform: "browser",
+  target: "es2022",
+  minify: true,
+  logOverride: { "module-level-directive": "silent" },
+};
+
+// The QR worker, a script of its own that the app starts by URL.
+await esbuild.build({
+  ...common,
+  entryPoints: ["client/src/qr-worker.js"],
+  format: "iife",
+  outfile: path.join(ASSETS, "qr-worker.js"),
+});
+
+await esbuild.build({
+  ...common,
+  entryPoints: [ENTRY],
+  splitting: false,
+  format: "esm",
+  jsx: "automatic",
+  outfile: path.join(ASSETS, "app.js"),
+  plugins: [swap],
+  define: {
+    "process.env.NODE_ENV": '"production"',
+    QR_WORKER_URL: JSON.stringify("assets/qr-worker.js"),
+    XDC: "true",
+  },
+});
+
+// Tailwind, inlined, with the fonts by relative URL.
+const cssTmp = path.join(DIST, "app.css");
+execFileSync(path.join("node_modules", ".bin", "tailwindcss"), ["-i", "client/src/styles.css", "-o", cssTmp, "--minify"], {
+  stdio: "inherit",
+});
+const css = fs.readFileSync(cssTmp, "utf8").replace(/url\((["']?)\/fonts\//g, "url($1fonts/");
+fs.rmSync(cssTmp);
+
+// The network: the wallet modules parse it at import; here only its chain
+// matters, since the bot talks to the node.
+const { chain } = JSON.parse(fs.readFileSync("client/network.json", "utf8"));
+const network = JSON.stringify({ chain }).replace(/</g, "\\u003c");
+
+fs.writeFileSync(
+  path.join(DIST, "index.html"),
+  fs
+    .readFileSync("xdc/index.html", "utf8")
+    .replace("{{css}}", () => css)
+    .replace("{{network}}", network)
+    .replace("{{js}}", "assets/app.js"),
+);
+fs.cpSync("client/fonts", path.join(DIST, "fonts"), { recursive: true });
+fs.copyFileSync("xdc/manifest.toml", path.join(DIST, "manifest.toml"));
+// The icon is the QR's shield, drawn by xdc/icon.mjs.
+fs.writeFileSync(path.join(DIST, "icon.png"), shieldPng(512));
+
+// The .xdc: a zip of dist-xdc/ with index.html at its root, written here
+// (Deflate) so the build needs no zip tool.
+function zip(root, entries) {
+  const local = [];
+  const central = [];
+  let offset = 0;
+  for (const name of entries) {
+    const data = fs.readFileSync(path.join(root, name));
+    const deflated = zlib.deflateRawSync(data, { level: 9 });
+    const store = deflated.length >= data.length;
+    const body = store ? data : deflated;
+    const crc = zlib.crc32(data);
+    const nameBytes = Buffer.from(name, "utf8");
+    const fixed = (signature, extra) => {
+      const b = Buffer.alloc(extra ? 46 : 30);
+      let p = 0;
+      const u16 = (v) => ((b.writeUInt16LE(v, p), (p += 2)));
+      const u32 = (v) => ((b.writeUInt32LE(v >>> 0, p), (p += 4)));
+      u32(signature);
+      if (extra) u16(20); // version made by
+      u16(20); // version needed: 2.0, deflate
+      u16(0x0800); // flags: UTF-8 names
+      u16(store ? 0 : 8);
+      u16(0); // time
+      u16(0x21); // date: 1980-01-01 (reproducible)
+      u32(crc);
+      u32(body.length);
+      u32(data.length);
+      u16(nameBytes.length);
+      u16(0); // extra length
+      if (extra) {
+        u16(0); // comment length
+        u16(0); // disk
+        u16(0); // internal attributes
+        u32(0); // external attributes
+        u32(offset);
+      }
+      return b;
+    };
+    local.push(fixed(0x04034b50, false), nameBytes, body);
+    central.push(fixed(0x02014b50, true), nameBytes);
+    offset += 30 + nameBytes.length + body.length;
+  }
+  const centralBytes = Buffer.concat(central);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(0, 4);
+  end.writeUInt16LE(0, 6);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(centralBytes.length, 12);
+  end.writeUInt32LE(offset, 16);
+  end.writeUInt16LE(0, 20);
+  return Buffer.concat([...local, centralBytes, end]);
+}
+
+const files = fs
+  .readdirSync(DIST, { recursive: true })
+  .map((f) => f.split(path.sep).join("/"))
+  .filter((f) => fs.statSync(path.join(DIST, f)).isFile())
+  .sort();
+fs.writeFileSync(XDC, zip(DIST, files));
+
+for (const file of files) {
+  console.log(`${file.padEnd(36)} ${(fs.statSync(path.join(DIST, file)).size / 1024).toFixed(0).padStart(6)} KiB`);
+}
+console.log(`${path.basename(XDC).padEnd(36)} ${(fs.statSync(XDC).size / 1024).toFixed(0).padStart(6)} KiB`);
