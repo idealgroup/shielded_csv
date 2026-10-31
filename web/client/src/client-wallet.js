@@ -972,35 +972,24 @@ async function declineRequest(id) {
 
 // The contact card the owner shares into a chat: this wallet's name,
 // address and messaging key with its bridge's invite, as the bridge's
-// `card` call would mint it (and under it, the card as a mailto link to
-// the bridge, for Desktop). Minted here from what the bridge's first push
+// `card` call would mint it. Minted here from what the bridge's first push
 // told us, so Add contact needs no round trip through the bridge (seconds,
 // on a phone, with nothing to show meanwhile); the bridge mints it only
 // while no push has reached us.
+//
+// The card is a line to forward: name, address, and a signed any-amount
+// request, which carries the rest (the bridge's invite as `reply`, the
+// address as `chat`, the messaging key) so nothing is written twice. Above
+// it, what to do with it, and the bridge's invite for a reader with no
+// wallet yet. The same text parsed by the bridge's `parse_card`.
 const CARD_PREFIX = "Shielded Wallet contact:";
 
-function mintCard(name, addr, key, invite, pay) {
-  const text = `Hi, please forward this to your Shielded Wallet to add me as a contact.\n${CARD_PREFIX} ${name} <${addr}> key=${key} bridge=${invite}${pay ? ` pay=${pay}` : ""}`;
-  const at = bridgeAddress(invite);
-  return at ? `${text}\nOr tap, on a computer: mailto:${at}?body=${percent(text)}` : text;
+function mintCard(name, addr, invite, pay) {
+  return `${cardNote(invite)}\n${CARD_PREFIX} ${name} <${addr}> ${pay}`;
 }
 
-// The bridge's address, named in its invite link (`a=`).
-function bridgeAddress(invite) {
-  const m = /[#&?]a=([^&]+)/.exec(invite || "");
-  try {
-    return m ? decodeURIComponent(m[1]) : null;
-  } catch {
-    return null;
-  }
-}
-
-// Percent-encoding as the bridge does it: only the unreserved bytes stay.
-function percent(text) {
-  return Array.from(new TextEncoder().encode(text), (b) => {
-    const c = String.fromCharCode(b);
-    return /[A-Za-z0-9\-_.~]/.test(c) ? c : `%${b.toString(16).toUpperCase().padStart(2, "0")}`;
-  }).join("");
+function cardNote(invite) {
+  return `Forward this message to your Shielded Wallet to add me as a contact. No wallet yet? Tap ${invite} and the Shielded Relay Bot sets one up; then forward this there.`;
 }
 
 async function contactCard() {
@@ -1011,7 +1000,7 @@ async function contactCard() {
   // With a spare request in it, so its reader can pay us while this app
   // is closed; the card is minted again after each share, so each reader
   // gets their own.
-  const text = addr && invite ? mintCard(bridge.myName() || addr, addr, key, invite, await freshRequest()) : String(await bridge.call("card", { key }));
+  const text = addr && invite ? mintCard(bridge.myName() || addr, addr, invite, await freshRequest()) : String(await bridge.call("card", { key }));
   cardCache = { text, name: bridge.myName() };
   return text;
 }

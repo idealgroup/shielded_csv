@@ -30,8 +30,8 @@
   const push = (payload) => deliver({ payload: { push: payload } });
   const answer = (req, result) => deliver({ payload: { res: req, ...result } });
 
-  const card = (name, addr, key, bridge, to) =>
-    `Hi${to ? ` ${to}` : ""}, please forward this to your Shielded Wallet to add me as a contact.\nShielded Wallet contact: ${name} <${addr}> key=${key} bridge=${bridge}`;
+  const card = (name, addr, key, bridge) =>
+    `Forward this message to your Shielded Wallet to add me as a contact. No wallet yet? Tap ${bridge} and the Shielded Relay Bot sets one up; then forward this there.\nShielded Wallet contact: ${name} <${addr}> key=${key} bridge=${bridge}`;
 
   // The other owner on this fake bridge: this same wallet, under another
   // address, so relays come back to this page.
@@ -42,7 +42,7 @@
     card() {
       if (!fake.key) return console.warn("no key yet: Add contact first");
       // With the spare request the last shared card carried, if any.
-      const pay = /pay=(\S+)/.exec(window.lastSentToChat?.text || "")?.[1] || null;
+      const pay = /\b[rt]?scsv1[a-z0-9]+/i.exec(window.lastSentToChat?.text || "")?.[0] || null;
       push({ contact: { addr: fake.peer.addr, name: fake.peer.name, key: fake.key, bridge: INVITE, request: pay } });
     },
     // A proof file or a request text the owner forwarded.
@@ -66,7 +66,7 @@
     async card(a) {
       if (!/^[0-9a-f]{64}$/.test(a?.key || "")) throw new Error("`key` is not a 32-byte hex public key");
       fake.key = a.key;
-      return card(NAME, ME, a.key, INVITE, "");
+      return card(NAME, ME, a.key, INVITE);
     },
     async relay(a) {
       if (!a?.to || !a?.payload) throw new Error("relay needs `to` and `payload`");

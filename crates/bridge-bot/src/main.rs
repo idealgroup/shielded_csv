@@ -87,9 +87,6 @@ struct Bridge {
     /// This bridge's own invite link: in every owner's first push, so their
     /// requests can say which bridge reaches them.
     invite: String,
-    /// This bridge's own address: the card is a `mailto:` to it, so its
-    /// reader's click opens a chat with the bridge, the card as the draft.
-    addr: String,
     /// Base URLs the proxy may call.
     allow: Vec<String>,
     http: reqwest::Client,
@@ -172,7 +169,6 @@ async fn main() -> anyhow::Result<()> {
         ctx,
         xdc: args.xdc,
         invite,
-        addr,
         allow,
         http: reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
@@ -526,24 +522,15 @@ impl Bridge {
             })),
             "card" => {
                 let key = a["key"].as_str().ok_or("card needs the wallet's `key`")?;
-                let to = a["to"].as_str();
                 if key.len() != 64 || !key.chars().all(|c| c.is_ascii_hexdigit()) {
                     return Err("`key` is not a 32-byte hex public key".into());
                 }
                 self.keys.insert(key.to_owned(), peer.id);
-                let text = card(
+                Ok(Value::from(card(
                     peer.get_display_name(),
                     peer.get_addr(),
                     key,
                     &self.invite,
-                    to,
-                );
-                // Forwardable as it is (every Delta Chat), and with a link
-                // that drafts it into the reader's bridge chat where
-                // `mailto:` links open in the app (Desktop).
-                Ok(Value::from(format!(
-                    "{text}\nOr tap, on a computer: {}",
-                    mailto(&self.addr, &text)
                 )))
             }
             "relay" => {
@@ -850,35 +837,22 @@ impl Bridge {
     }
 }
 
-/// A contact card: who, where, their messaging key, and the bridge that
-/// reaches them. Shared by its owner into a chat; the recipient forwards it
-/// to their own wallet chat.
-fn card(name: &str, addr: &str, key: &str, bridge: &str, to: Option<&str>) -> String {
-    let greeting = match to.map(str::trim).filter(|t| !t.is_empty()) {
-        Some(to) => format!("Hi {to}, please"),
-        None => "Hi, please".to_owned(),
-    };
+/// A contact card: a line to forward, under a note saying so, with the
+/// bridge's invite for a reader with no wallet yet. The app mints its own
+/// with a signed request on the line, which carries its key and bridge; this
+/// one, for an app no push has reached, names them as fields instead.
+fn card(name: &str, addr: &str, key: &str, bridge: &str) -> String {
     format!(
-        "{greeting} forward this to your Shielded Wallet to add me as a contact.\n\
-         {CARD_PREFIX} {name} <{addr}> key={key} bridge={bridge}"
+        "{}\n{CARD_PREFIX} {name} <{addr}> key={key} bridge={bridge}",
+        card_note(bridge)
     )
 }
 
-/// The card as a `mailto:` link to the bridge with the card as the body:
-/// shared into a chat, its reader clicks it, Delta Chat opens their chat
-/// with the bridge with the card drafted, and one tap sends it. Nothing to
-/// forward, nothing to copy.
-fn mailto(bridge_addr: &str, body: &str) -> String {
-    let mut out = String::with_capacity(body.len() * 3);
-    for b in body.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    format!("mailto:{bridge_addr}?body={out}")
+fn card_note(bridge: &str) -> String {
+    format!(
+        "Forward this message to your Shielded Wallet to add me as a contact. No wallet yet? \
+         Tap {bridge} and the Shielded Relay Bot sets one up; then forward this there."
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -887,8 +861,8 @@ struct Card {
     addr: String,
     key: Option<String>,
     bridge: Option<String>,
-    /// A standing request of theirs (`pay=`), so the reader can pay them
-    /// while their wallet is closed.
+    /// A standing request of theirs, so the reader can pay them while their
+    /// wallet is closed.
     request: Option<String>,
 }
 
@@ -913,12 +887,25 @@ fn parse_card(text: &str) -> Option<Card> {
             .find_map(|w| w.strip_prefix(k))
             .map(str::to_owned)
     };
+    // A request on the line carries the key and the bridge (`reply`); the
+    // bridge's own cards name them as fields.
+    let request = find_request(first_line);
+    let key = request
+        .as_ref()
+        .and_then(|r| r.key)
+        .map(|k| k.iter().map(|b| format!("{b:02x}")).collect::<String>())
+        .or_else(|| field("key=").filter(|k| k.len() == 64));
+    let bridge = request
+        .as_ref()
+        .and_then(|r| r.reply.clone())
+        .or_else(|| field("bridge="))
+        .filter(|b| b.starts_with("https://i.delta.chat/#"));
     Some(Card {
         name: name.to_owned(),
         addr: addr.to_owned(),
-        key: field("key=").filter(|k| k.len() == 64),
-        bridge: field("bridge=").filter(|b| b.starts_with("https://i.delta.chat/#")),
-        request: field("pay=").filter(|r| find_request(r).is_some()),
+        key,
+        bridge,
+        request: request.and_then(|r| r.encode().ok()),
     })
 }
 
@@ -969,9 +956,9 @@ mod tests {
     #[test]
     fn cards_round_trip() {
         let key = "ab".repeat(32);
-        let text = card("Alice", "alice@nine.testrun.org", &key, INVITE, Some("Bob"));
-        assert!(text.starts_with("Hi Bob, please forward this to your Shielded Wallet"));
-        assert!(card("Alice", "a@x.org", &key, INVITE, None).starts_with("Hi, please forward"));
+        let text = card("Alice", "alice@nine.testrun.org", &key, INVITE);
+        assert!(text.starts_with("Forward this message to your Shielded Wallet"));
+        assert!(text.contains(&format!("Tap {INVITE} and")));
         assert_eq!(
             parse_card(&text),
             Some(Card {
@@ -980,6 +967,28 @@ mod tests {
                 key: Some(key),
                 bridge: Some(INVITE.into()),
                 request: None,
+            })
+        );
+        // The app's card: the request on the line carries key and bridge.
+        use glass_core::resource::id::Address;
+        use glass_wallet::request::Chain;
+        let mut r = PaymentRequest::new(Chain::Test, Address([1; 32]));
+        r.reply = Some(INVITE.into());
+        r.chat = Some("alice@nine.testrun.org".into());
+        r.key = Some([0xab; 32]);
+        let s = r.encode().unwrap();
+        let text = format!(
+            "{}\n{CARD_PREFIX} Alice <alice@nine.testrun.org> {s}",
+            card_note(INVITE)
+        );
+        assert_eq!(
+            parse_card(&text),
+            Some(Card {
+                name: "Alice".into(),
+                addr: "alice@nine.testrun.org".into(),
+                key: Some("ab".repeat(32)),
+                bridge: Some(INVITE.into()),
+                request: Some(s),
             })
         );
         // Older cards without key and bridge still parse.
@@ -995,16 +1004,6 @@ mod tests {
         );
         assert_eq!(parse_card("hello"), None);
         assert_eq!(parse_card("Shielded Wallet contact: <x>"), None);
-    }
-
-    #[test]
-    fn mailto_cards_carry_the_card() {
-        let link = mailto(
-            "bridge@x.org",
-            "Hi, please forward.\nShielded Wallet contact: A <a@x.org> key=k bridge=https://i.delta.chat/#X&v=3",
-        );
-        assert!(link.starts_with("mailto:bridge@x.org?body=Hi%2C%20please%20forward.%0AShielded%20Wallet%20contact%3A%20A%20%3Ca%40x.org%3E"));
-        assert!(!link.contains('&') && !link.contains('#'));
     }
 
     #[test]
