@@ -159,6 +159,12 @@ export function makeBot(send) {
   };
 
   return {
+    // A payment came in (window.fakeBot.received(n)): a new history row.
+    received(amount = 2) {
+      state.balance += amount;
+      state.history.unshift({ id: String(state.nextId++), direction: "INCOMING", amount, status: "COMPLETED", courier: REPLY, counterparty: "ab".repeat(32), nullifier: null, type: "TRANSFER", created: new Date().toISOString(), memo: null, recipient: null });
+      push();
+    },
     // Unpair everyone (window.fakeBot.noContacts()), to see Ask with none.
     noContacts() {
       state.contacts = [];

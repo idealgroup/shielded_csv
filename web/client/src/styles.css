@@ -52,11 +52,14 @@ body {
 
 /* A phone on its side: the wallet is laid out upright, and a page cannot
    lock the orientation outside fullscreen, so it asks for upright instead. */
+/* Not while a field is being typed in: the keyboard shrinks the viewport
+   to a landscape shape, and the wallet must stay put under the owner's
+   hands. */
 @media (orientation: landscape) and (pointer: coarse) and (max-height: 520px) {
-    body > * {
+    body:not(:has(input:focus, textarea:focus)) > * {
         display: none !important;
     }
-    body::before {
+    body:not(:has(input:focus, textarea:focus))::before {
         content: "Turn your phone upright";
         position: fixed;
         inset: 0;
@@ -69,7 +72,7 @@ body {
     }
 }
 @media (orientation: landscape) and (pointer: coarse) and (max-height: 520px) and (prefers-color-scheme: dark) {
-    body::before {
+    body:not(:has(input:focus, textarea:focus))::before {
         background: #000;
         color: #fff;
     }

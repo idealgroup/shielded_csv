@@ -840,42 +840,18 @@ function AskContact({ contacts, onPick }) {
 
 // This wallet's invite, to a chat the owner picks, as a card to forward to
 // a wallet: the two bots then pair.
-function sendContactCard(to) {
+function sendContactCard() {
   wallet
-    .contactCard(to)
+    .contactCard()
     .then((text) => globalThis.webxdc?.sendToChat?.({ text }))
     .catch(() => {});
 }
 
-// Add contact: in the bridge variant the card is addressed to its reader,
-// so their first name is asked for first ("Hi Bob, please forward this…");
-// `render(open)` is the button. Elsewhere the card goes out at once.
+// Add contact: the card goes to the chat the owner picks; `render(start)`
+// is the button. (The app never learns which chat was picked, so the card's
+// greeting is generic.)
 function AddContact({ render }) {
-  const [open, setOpen] = useState(false);
-  const [name, setName] = useState("");
-  const start = () => {
-    if (!BRIDGE) return sendContactCard();
-    setName("");
-    setOpen(true);
-  };
-  const go = (event) => {
-    event?.preventDefault();
-    setOpen(false);
-    sendContactCard(name.trim());
-  };
-  return (
-    <>
-      {render(start)}
-      {BRIDGE && (
-        <Modal open={open} onClose={() => setOpen(false)} title="Who is this for?" description="Their first name goes on the card you are about to share.">
-          <form onSubmit={go} className="flex flex-col gap-2">
-            <FloatingLabelInput label="Name" value={name} onChange={setName} maxLength={40} autoComplete="off" />
-            <PressDepth type="submit">Continue</PressDepth>
-          </form>
-        </Modal>
-      )}
-    </>
-  );
+  return render(sendContactCard);
 }
 
 // The Contacts screen's foot: Back on the left, Add contact on the right.
@@ -1516,6 +1492,8 @@ function Keypad({ onPress, onDone, compact }) {
   const handlers = useRef(null);
   handlers.current = { onPress, onDone };
   useEffect(() => {
+    // The mini-app types into a field instead (AmountField): no global keys.
+    if (XDC) return;
     const onKey = (event) => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
       const target = event.target;
@@ -2640,7 +2618,10 @@ function App() {
         setInviteNotice(null);
         requestUsed.current = true;
       }
-      if (fresh && live.current.tab === "request") showTab("activity");
+      // Not while the owner is typing (the mini-app's amount field): nothing
+      // moves the screen under their hands until they confirm.
+      const typing = XDC && /^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName || "");
+      if (fresh && live.current.tab === "request" && !typing) showTab("activity");
     } catch {}
   }, []);
 

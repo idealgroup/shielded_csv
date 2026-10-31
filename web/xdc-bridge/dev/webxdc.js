@@ -64,7 +64,7 @@
     async card(a) {
       if (!/^[0-9a-f]{64}$/.test(a?.key || "")) throw new Error("`key` is not a 32-byte hex public key");
       fake.key = a.key;
-      return card(NAME, ME, a.key, INVITE, String(a.to || "").trim());
+      return card(NAME, ME, a.key, INVITE, "");
     },
     async relay(a) {
       if (!a?.to || !a?.payload) throw new Error("relay needs `to` and `payload`");
