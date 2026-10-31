@@ -27,6 +27,7 @@ import { SegmentedControl } from "./components/interior/segmented-control";
 import { SlideToConfirm } from "./components/interior/slide-to-confirm";
 import { ValueFlash } from "./components/interior/value-flash";
 import { MnemonicInput, WORD_COUNT } from "./mnemonic-input.jsx";
+import { unsigned, withTerms } from "../../xdc/bech32m.mjs";
 import { Login } from "./login.jsx";
 import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
 import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, SIGN, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, formatDigits, pickFile, useFit } from "./shell.jsx";
@@ -841,6 +842,10 @@ function AskContact({ contacts, onPick }) {
 // This wallet's invite, to a chat the owner picks, as a card to forward to
 // a wallet: the two bots then pair.
 function sendContactCard() {
+  // Pre-minted where the seam has it (the bridge's card is asked for as the
+  // wallet opens), so the one click opens the chat picker at once.
+  const ready = wallet.cachedContactCard?.();
+  if (ready) return void globalThis.webxdc?.sendToChat?.({ text: ready });
   wallet
     .contactCard()
     .then((text) => globalThis.webxdc?.sendToChat?.({ text }))
@@ -1601,7 +1606,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   // sandbox has no share sheet (nor a reliable clipboard).
   const share = async () => {
     try {
-      if (XDC && globalThis.webxdc?.sendToChat) await globalThis.webxdc.sendToChat({ text: current });
+      if (XDC && globalThis.webxdc?.sendToChat) await globalThis.webxdc.sendToChat({ text: (await commitTyped()) ?? current });
       else await navigator.share({ text: uri });
     } catch {}
   };
@@ -1623,9 +1628,27 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
       const entry = amount || memo ? await onCreate(amount || null, memo, made.current === undefined ? replaces : made.current) : null;
       made.current = entry?.request ?? null;
       setShown(entry);
+      return entry;
     });
     asking.current = run.catch(() => {});
     return run;
+  };
+  // Mini-app: the amount field and the QR share the view. The QR previews
+  // the typed amount at once (re-encoded locally, unsigned); Enter, Share
+  // or Ask makes the real request for it. Resolves with that request.
+  const typedDiffers = () => XDC && (amount.sats || 0) !== (shown?.amount || 0);
+  const commitTyped = async () => {
+    if (!typedDiffers()) return null;
+    const entry = await ask(amount.sats, saying ?? shown?.memo ?? "").catch(() => null);
+    return entry?.request ?? null;
+  };
+  const preview = (base) => {
+    if (!XDC || !base || !typedDiffers()) return base;
+    try {
+      return unsigned(withTerms(base, amount.sats || null, (saying ?? shown?.memo) || null));
+    } catch {
+      return base;
+    }
   };
   // The amount asked, in the top section where the balance is elsewhere,
   // ₿ 0 for any amount: tapping it swaps the QR for the number pad, from 0,
@@ -1656,13 +1679,14 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   // show no longer asks what the page does, so Copy and Share wait too
   // (dimmed only when there is no request at all, not for that moment).
   const uri = taking !== null || saying !== null ? "" : current ? `web+scsv:${current}` : link;
-  const asked = editing ? amount.sats : (taking ?? shown?.amount ?? 0);
+  const asked = XDC ? amount.sats : editing ? amount.sats : (taking ?? shown?.amount ?? 0);
   // Ask (mini-app): a contact's bot is sent a request for the amount and
   // message on show; the line under the QR says so for a moment.
   const [note, setNote] = useState("");
   const noteTimer = useRef(null);
   const askContact = async (contact) => {
-    const sum = taking ?? shown?.amount ?? null;
+    if (XDC) await commitTyped();
+    const sum = XDC ? amount.sats || null : (taking ?? shown?.amount ?? null);
     try {
       await wallet.requestFrom(contact.id, sum || null, (saying ?? shown?.memo) || null);
       setNote(`Asked ${contact.name} for ${sum ? formatBtc(sum) : "any amount"}`);
@@ -1704,7 +1728,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
       <PressDepth
         depth={0}
         tilt={3}
-        onClick={toggle}
+        onClick={XDC ? () => document.querySelector("input[inputmode=decimal]")?.focus() : toggle}
         aria-label={editing ? "Take this amount" : "Change the amount"}
         className="h-auto! flex-col! gap-1! border-0! px-3! py-1!"
       >
@@ -1817,11 +1841,16 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
           </Slide>
         ) : (
         <Slide key="qr" dir={turn} className="flex flex-col items-center gap-2.5">
+          {XDC && (
+            <div className="w-full">
+              <AmountField amount={amount} onDone={commitTyped} />
+            </div>
+          )}
           {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
           {/* While a new amount or message becomes a request, the placeholder,
               never the request it replaces. */}
           <QrCanvas
-            text={taking !== null || saying !== null ? "" : current ? `scsv:${current}`.toUpperCase() : link}
+            text={taking !== null || saying !== null ? "" : current ? `scsv:${preview(current)}`.toUpperCase() : link}
             onClick={() => uri && copy(uri)}
             label="Copy payment request"
             size={qrSize}

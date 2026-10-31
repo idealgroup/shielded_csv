@@ -229,6 +229,12 @@ async function contactCard() {
   return `Add my wallet as a contact: forward this message to your wallet.\n${link}`;
 }
 
+// The same card at once, when the invite is known.
+function cachedContactCard() {
+  const link = invite();
+  return link ? `Add my wallet as a contact: forward this message to your wallet.\n${link}` : null;
+}
+
 // Backup is the bot's business (its keyfile on the owner's machine).
 async function saveBackup() {
   throw new Error(NOT_HERE);
@@ -361,6 +367,7 @@ async function shareProof() {
 
 export {
   DEMO_STARTING_BALANCE,
+  cachedContactCard,
   coinProof,
   contactCard,
   contacts,

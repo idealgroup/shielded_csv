@@ -911,7 +911,33 @@ async function declineRequest(id) {
 async function contactCard() {
   if (!BRIDGE) throw new Error("Only the chat wallet has contact cards");
   const key = await serialized(() => requireWallet().message_pubkey());
-  return String(await bridge.call("card", { key }));
+  const text = String(await bridge.call("card", { key }));
+  cardCache = { text, name: bridge.myName() };
+  return text;
+}
+
+// The card as last minted, when it was minted under the current name: asked
+// for as the wallet opens, so Add contact needs no round trip.
+let cardCache = null;
+
+function cachedContactCard() {
+  if (!BRIDGE || !cardCache) return null;
+  if (cardCache.name !== bridge.myName()) {
+    contactCard().catch(() => {});
+    return null;
+  }
+  return cardCache.text;
+}
+
+if (BRIDGE) {
+  const prime = () => contactCard().catch(() => setTimeout(prime, 15000));
+  ready_then(prime);
+}
+
+// Run `fn` once the wallet is open (polls, cheaply: the seam has no open hook).
+function ready_then(fn) {
+  const tick = () => (wallet ? fn() : setTimeout(tick, 1000));
+  setTimeout(tick, 1000);
 }
 
 // Sealed relay: `{ kind, from_key, box }`, the box being AES-GCM-256 under
@@ -1164,6 +1190,7 @@ ensureReady().catch(() => {});
 
 export {
   DEMO_STARTING_BALANCE,
+  cachedContactCard,
   coinProof,
   contactCard,
   contacts,

@@ -144,6 +144,12 @@ export function withReply(request, reply) {
   return withRecords(request, { 9: reply ? encoder.encode(reply) : null });
 }
 
+// `request` without its signature (records 13 and 15): a preview of other
+// terms is honestly unsigned rather than signed wrong.
+export function unsigned(request) {
+  return withRecords(request, { 13: null, 15: null });
+}
+
 // `request` with each record in `set` replaced (null: removed), the rest kept.
 function withRecords(request, set) {
   const { hrp, bytes } = decode(request.trim());
