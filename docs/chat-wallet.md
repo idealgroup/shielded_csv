@@ -476,11 +476,15 @@ chat with it, the bridge sends the bridge build of the mini-app
   The payer's app refuses a request whose signature fails or whose key is not
   the one on file for that contact; a card for a new contact is trusted on
   first use, through the humans' own encrypted chat.
-- **Contacts** are cards the bridge mints (it knows each owner's address) from
-  the key the app gives it: `Shielded Wallet contact: Alice <addr> key=<hex>
-  bridge=<invite>`. Add contact shares the card into a human chat, the other
-  owner forwards it to their Shielded Wallet chat, the bridge pushes it into
-  their app.
+- **Contacts** are cards: `Shielded Wallet contact: Alice <addr> key=<hex>
+  bridge=<invite>`, under a line asking the reader to forward it, with the
+  same card as a `mailto:` link to the bridge beneath (one click on Desktop;
+  phones forward the text). The app mints its own card from the bridge's first
+  push (address, name, invite) and its messaging key, so Add contact opens the
+  chat picker at once with no round trip; the bridge's `card` call mints the
+  same text for an app no push has reached. Add contact shares the card into
+  a human chat, the other owner forwards it to their Shielded Wallet chat, the
+  bridge pushes it into their app.
 - **Several bridges, one wallet.** The owner can put two or more bridges in a
   group with themself. Every bridge sees the app's calls and every other
   bridge's answers in the same update stream, so a call is answered by the
