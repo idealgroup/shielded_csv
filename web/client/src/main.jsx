@@ -10,7 +10,7 @@
 // pending row in Activity while the screen moves on. The wasm loads underneath; calls
 // that need it wait on `opened`.
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Component, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useAnimate, useIsPresent, useReducedMotion } from "motion/react";
@@ -2257,7 +2257,7 @@ const SAVED_NOTE = "If it waits as a draft, tap send; on a computer, pick the ch
 // collapse as it fades.
 // `intro`: a wallet just made shows its words unasked, once, to be copied
 // and kept somewhere safe before anything else; `onIntroDone` when closed.
-function BackupWords({ intro = false, onIntroDone }) {
+function BackupWords({ intro = false, onIntroDone, onRestore }) {
   const [words, setWords] = useState(null);
   const [open, setOpen] = useState(false);
   // Focus starts on the words, not on × with a ring around it.
@@ -2344,10 +2344,10 @@ function BackupWords({ intro = false, onIntroDone }) {
         <RestoreBackup
           open={restoring}
           onClose={() => setRestoring(false)}
+          onRestore={onRestore}
           onRestored={() => {
             setRestoring(false);
             setOpen(false);
-            location.reload();
           }}
         />
       )}
@@ -2356,9 +2356,10 @@ function BackupWords({ intro = false, onIntroDone }) {
 }
 
 // Restore (bridge variant): the words of the backup, then the file is
-// picked from the chat and opened with them; the restored wallet replaces
-// this one and the app starts again on it.
-function RestoreBackup({ open, onClose, onRestored }) {
+// picked from Saved Messages and opened with them; the restored wallet
+// replaces this one in place (`onRestore`), with no page reload, which a
+// chat's app sandbox may not come back from.
+function RestoreBackup({ open, onClose, onRestore, onRestored }) {
   const [words, setWords] = useState(() => Array.from({ length: WORD_COUNT }, () => ""));
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -2366,7 +2367,7 @@ function RestoreBackup({ open, onClose, onRestored }) {
     setBusy(true);
     setError("");
     try {
-      await wallet.restoreBackup(words.join(" "));
+      await onRestore(words.join(" "));
       onRestored();
     } catch (e) {
       setError(uiError(e, "Could not restore"));
@@ -2895,6 +2896,21 @@ function App() {
     if (early) selectTab(early.value);
   }, []);
 
+  // Another wallet takes this one's place: what was on screen was the old
+  // one's (balance, history, queue, requests), and the new one is read.
+  const replaceWith = async (restoring) => {
+    opened = restoring;
+    await opened;
+    seen.current = null;
+    setBalance(null);
+    setTransfers([]);
+    updateQueued(() => []);
+    updateRequests(() => []);
+    setRequest("");
+    setScreen("wallet");
+    refresh();
+  };
+
   const create = () => {
     opened = prepared ?? wallet.createWallet();
     prepared = null;
@@ -3004,16 +3020,7 @@ function App() {
               onRestoreFile={async (file, words) => {
             try {
               // A chat backup (`.enc`) opens with the words; a wallet file as is.
-              opened = BRIDGE ? wallet.restoreBackupFile(file, words) : wallet.restoreKeyfile(file);
-              await opened;
-              // The balance, history, queue and requests shown were another
-              // wallet's.
-              setBalance(null);
-              setTransfers([]);
-              updateQueued(() => []);
-              updateRequests(() => []);
-              setRequest("");
-              setScreen("wallet");
+              await replaceWith(BRIDGE ? wallet.restoreBackupFile(file, words) : wallet.restoreKeyfile(file));
             } catch (e) {
               throw new Error(uiError(e, "This file is not a wallet"));
             }
@@ -3023,10 +3030,7 @@ function App() {
                   // The chat wallet's backup is a file in Saved Messages,
                   // picked here with the words; elsewhere the words alone
                   // start the account afresh.
-                  opened = BRIDGE ? wallet.restoreBackup(words) : wallet.initialize(words);
-                  await opened;
-                  setRequest("");
-                  setScreen("wallet");
+                  await replaceWith(BRIDGE ? wallet.restoreBackup(words) : wallet.initialize(words));
                 } catch (e) {
                   throw new Error(uiError(e, "Could not unlock wallet"));
                 }
@@ -3044,7 +3048,7 @@ function App() {
                   <AddContactAction onBack={() => setContactsOpen(false)} />
                 ) : tab === "activity" ? (
                   <WalletCorners
-                    backup={<BackupWords intro={firstWords} onIntroDone={() => setFirstWords(false)} />}
+                    backup={<BackupWords intro={firstWords} onIntroDone={() => setFirstWords(false)} onRestore={(words) => replaceWith(wallet.restoreBackup(words))} />}
                     contacts={
                       <TextAction icon={PERSON_ICON} onClick={() => setContactsOpen(true)}>
                         Contacts
@@ -3140,9 +3144,33 @@ function App() {
   );
 }
 
+// A crash in rendering says so, with the reason and a way on, instead of
+// leaving a white page (the wallet itself is safe in storage).
+class Crashed extends Component {
+  state = { error: null };
+  static getDerivedStateFromError(error) {
+    return { error };
+  }
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <main className="mx-auto flex min-h-dvh max-w-[400px] flex-col justify-center gap-3 px-6">
+        <h1 className="text-center text-[18px] font-semibold">Something went wrong</h1>
+        <p className="text-center text-[13px]">{uiError(this.state.error, "The screen could not be drawn")}</p>
+        <p className="text-center text-[12.5px]">Your wallet is kept. Restart the app to carry on.</p>
+        <PressDepth onClick={() => location.reload()} className="h-11! w-full text-[15px]!">
+          Restart
+        </PressDepth>
+      </main>
+    );
+  }
+}
+
 // Reduced motion keeps the fades and drops the movement.
 createRoot(document.getElementById("root")).render(
-  <MotionConfig reducedMotion="user">
-    <App />
-  </MotionConfig>,
+  <Crashed>
+    <MotionConfig reducedMotion="user">
+      <App />
+    </MotionConfig>
+  </Crashed>,
 );
