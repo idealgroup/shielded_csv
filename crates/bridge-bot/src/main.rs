@@ -200,6 +200,7 @@ impl Bridge {
                 contact_id,
                 chat_id,
                 progress: 1000,
+                ..
             } if contact_id != ContactId::SELF => {
                 if let Err(e) = self.welcome(chat_id).await {
                     eprintln!("bridge: sending the app: {e}");
