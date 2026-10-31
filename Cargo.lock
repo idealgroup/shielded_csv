@@ -2266,6 +2266,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "glass-bridge-bot"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "deltachat",
+ "glass-cli",
+ "glass-core",
+ "glass-node",
+ "glass-wallet",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "socket2 0.5.9",
+ "tokio",
+]
+
+[[package]]
 name = "glass-chat-bot"
 version = "0.1.0"
 dependencies = [
