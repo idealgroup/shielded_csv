@@ -1349,10 +1349,9 @@ if (BRIDGE) {
 }
 
 // Backup (bridge variant): the keyfile, encrypted under the 12 words, as a
-// file kept in the wallet chat by the bridge, or in a chat of the owner's
-// choice (Saved Messages, say) through the host's chat picker; restored from
-// that file and the words. AES-GCM-256 under PBKDF2-SHA256 (200 000 rounds)
-// of the words, the file being salt (16) ‖ nonce (12) ‖ ciphertext.
+// file Delta Chat sends (best to Saved Messages); restored from that file
+// and the words. AES-GCM-256 under PBKDF2-SHA256 (200 000 rounds) of the
+// words, the file being salt (16) ‖ nonce (12) ‖ ciphertext.
 const BACKUP_NAME = "shielded-wallet-backup.enc";
 const BACKUP_ROUNDS = 200000;
 
@@ -1361,8 +1360,7 @@ async function backupKey(words, salt) {
   return crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt, iterations: BACKUP_ROUNDS }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
 }
 
-// The backup file's bytes, freshly sealed under the words.
-async function backupFile() {
+async function saveBackup() {
   if (!BRIDGE) throw new Error("Only the chat wallet backs up to a chat");
   const words = await storedMnemonic();
   if (!words) throw new Error("This wallet has no backup words");
@@ -1374,24 +1372,9 @@ async function backupFile() {
   file.set(salt);
   file.set(nonce, 16);
   file.set(sealed, 28);
-  return file;
-}
-
-// The bridge posts the backup into the wallet chat (an app cannot pick a
-// chat itself); Restore asks the bridge for the latest one there.
-async function saveBackup() {
-  await bridge.call("backup", { base64: toBase64(await backupFile()) });
-}
-
-// A copy for a chat the owner picks in the host, Saved Messages say, which
-// no bot can write to; Restore's From file opens it with the words.
-async function copyBackup() {
-  const file = await backupFile();
-  if (!globalThis.webxdc?.sendToChat) throw new Error("This Delta Chat cannot send files from an app");
-  await globalThis.webxdc.sendToChat({
-    text: "Shielded Wallet backup: it opens only with the wallet's 12 words. Restore it from the wallet's first screen, From file.",
-    file: { name: BACKUP_NAME, base64: toBase64(file) },
-  });
+  // The bridge posts it into the wallet chat (a host lets an app pick no
+  // chat itself); Restore asks the bridge for the latest one there.
+  await bridge.call("backup", { base64: toBase64(file) });
 }
 
 // The latest backup in the wallet chat, from the bridge; a file picked by
@@ -1450,7 +1433,6 @@ export {
   restoreBackupFile,
   hasChatBackup,
   saveBackup,
-  copyBackup,
   checkCourier,
   setCourier,
   withCourier,

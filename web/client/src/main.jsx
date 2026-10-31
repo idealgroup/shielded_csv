@@ -2261,9 +2261,9 @@ function BackupWords() {
     setWords((await wallet.storedMnemonic()).split(" "));
     setOpen(true);
   };
-  // Bridge variant: the backup is a file encrypted under the words, kept in
-  // the wallet chat by the bridge, or copied to a chat the owner picks in
-  // Delta Chat (Saved Messages, say); Restore opens one with the words.
+  // Bridge variant: the backup is a file encrypted under the words that
+  // Delta Chat sends (best to Saved Messages), and Restore picks one and
+  // asks for its words.
   const [note, setNote] = useState("");
   const [restoring, setRestoring] = useState(false);
   const say = (promise, done) =>
@@ -2281,14 +2281,13 @@ function BackupWords() {
         title="Your 12 backup words"
         description={
           BRIDGE
-            ? "Save backup keeps the wallet, encrypted under these words, in this chat, where Restore finds it with the words. Copy to a chat sends the same file to a chat you pick, such as Saved Messages. The words alone don't restore the balance. Anyone with the file and the words can spend it."
+            ? "Save backup keeps the wallet, encrypted under these words, in this chat, where Restore finds it with the words. The words alone don't restore the balance. Anyone with the file and the words can spend it."
             : "Save the wallet file too: the words alone don't restore the balance. Anyone with either can spend it."
         }
         footer={
           BRIDGE ? (
             <>
               <PressDepth onClick={() => say(wallet.saveBackup(), "Backup saved in this chat")}>Save backup</PressDepth>
-              <PressDepth onClick={() => say(wallet.copyBackup(), "Pick the chat to keep it in. On a computer, the picker opens in the main Delta Chat window.")}>Copy to a chat</PressDepth>
               <PressDepth onClick={() => setRestoring(true)}>Restore</PressDepth>
               <PressDepth onClick={() => setOpen(false)}>Done</PressDepth>
             </>
