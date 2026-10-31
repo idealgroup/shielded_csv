@@ -444,14 +444,26 @@ the bot wherever it is.
 The other way to run the wallet: **nothing installed**, the wallet inside the
 mini-app, and a **stateless bridge** bot (`crates/bridge-bot`, `glass-bridge`)
 that anyone can host. A person taps the bridge's invite, Delta Chat opens a
-chat with it, the bridge sends the bridge build of the mini-app
-(`web/dist-xdc-bridge`), and Create makes a wallet inside the app.
+chat with it, the bridge makes a group "Shielded Wallet" of the two of them
+and sends the bridge build of the mini-app (`web/dist-xdc-bridge`) into it,
+and Create makes a wallet inside the app.
 
 - **The wallet lives in the app**, in its browser storage on that device,
   never written into the chat. The bridge stores nothing: it holds no keys,
   no wallet, no ciphertext and no bookkeeping file. Which calls it has
   answered, which chats it is in and who is behind an address it reads from
   its own Delta Chat account.
+- **The wallet's chat is the owner's.** The app message sits in a group of
+  the owner and bots, so it belongs to no bridge: the owner can add a bridge
+  to the group or remove one, and the chat and the wallet stay when a bridge
+  goes away. The bridge makes the group on first contact (and says so in the
+  owner's own chat with it); an owner can make one themself and add bridges
+  to it. A bridge added to a group with one person in it adopts the latest
+  app there from any bot, or sends one. Whatever the owner forwards to their
+  wallet, a card, a request or a proof, reaches it from either chat, the
+  group or their 1:1 chat with the bridge, where `mailto:` cards land.
+  `/wallet` in either sends a fresh app into the group, and moves a wallet
+  from before groups, still in the 1:1 chat, into one.
 - **Network by proxy.** The sandbox has no network, so the app's `fetch`
   calls to the node (publisher, vRPC, archive, validator) go to the bridge as
   status updates (`{"req", "call": "http", "method", "url", "body"}`) and the

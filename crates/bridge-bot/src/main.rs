@@ -24,6 +24,7 @@ use anyhow::{Context as _, bail};
 use base64::Engine as _;
 use clap::Parser;
 use deltachat::chat::{self, Chat, ChatId, ChatItem};
+use deltachat::chatlist::Chatlist;
 use deltachat::config::Config;
 use deltachat::constants::Chattype;
 use deltachat::contact::{Contact, ContactId, Origin};
@@ -43,6 +44,12 @@ const CARD_PREFIX: &str = "Shielded Wallet contact:";
 const ENVELOPE_PREFIX: &str = "glass-bridge/1 ";
 const WELCOME: &str = "This is your Shielded Wallet. Open the app above to create your wallet; \
     it stays on this device, and the bridge only carries its messages.";
+/// The group an owner's wallet lives in, made by the bridge on first contact.
+const WALLET_GROUP: &str = "Shielded Wallet";
+/// Said once in the owner's own chat with the bridge, when the group is made.
+const GROUP_NOTE: &str = "Your wallet is in our group \"Shielded Wallet\": that chat is yours, and \
+    stays with you whatever happens to me. Forward contact cards and payment requests there, \
+    or to me here. Send /wallet for a fresh wallet.";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -91,6 +98,8 @@ struct Bridge {
     seen: HashMap<u32, (u32, HashSet<String>)>,
     /// Per chat: the app message in it (derivable, cached).
     apps: HashMap<u32, MsgId>,
+    /// Per owner: the chat their wallet lives in (derivable, cached).
+    wallets: HashMap<ContactId, ChatId>,
     /// Other bridges whose invites were joined this run and whose handshake
     /// has not finished, by the chat the join created, with what waits.
     joining: HashMap<ChatId, (String, Vec<Handoff>)>,
@@ -163,6 +172,7 @@ async fn main() -> anyhow::Result<()> {
             .build()?,
         seen: HashMap::new(),
         apps: HashMap::new(),
+        wallets: HashMap::new(),
         joining: HashMap::new(),
     };
     while let Some(event) = emitter.recv().await {
@@ -184,13 +194,14 @@ impl Bridge {
                     eprintln!("bridge: app updates: {e}");
                 }
             }
-            // Someone joined through the invite: they get the app at once.
+            // Someone joined through the invite: they get their wallet group
+            // and the app in it at once.
             EventType::SecurejoinInviterProgress {
                 contact_id,
                 chat_id,
                 ..
             } if contact_id != ContactId::SELF => {
-                if let Err(e) = self.ensure_app(chat_id).await {
+                if let Err(e) = self.welcome(chat_id).await {
                     eprintln!("bridge: sending the app: {e}");
                 }
             }
@@ -237,21 +248,93 @@ impl Bridge {
         }
     }
 
-    /// The app message in a chat, sent now if there is none: a webxdc from
-    /// any bot (another bridge's counts, in a shared group).
-    async fn ensure_app(&mut self, chat_id: ChatId) -> anyhow::Result<MsgId> {
-        if let Some(id) = self.apps.get(&chat_id.to_u32()) {
-            return Ok(*id);
+    /// A person who just reached the bridge through its invite: their wallet
+    /// group, made now if they have none, with the app in it, and a word in
+    /// their own chat with the bridge saying where the wallet is.
+    async fn welcome(&mut self, chat_id: ChatId) -> anyhow::Result<()> {
+        let owner = self.peer_of(chat_id).await?;
+        let (home, made) = self.wallet_chat(&owner).await?;
+        self.ensure_app(home).await?;
+        if made {
+            chat::send_text_msg(&self.ctx, chat_id, GROUP_NOTE.to_owned()).await?;
         }
+        Ok(())
+    }
+
+    /// The chat an owner's wallet lives in, and whether it was made just now:
+    /// a group of the owner and bots. The bridge makes it on first contact;
+    /// the owner can make one too, and add bridges to it or drop them, and
+    /// it stays theirs when a bridge goes. Among their chats, the most
+    /// recently active group with an app wins, then their own chat with the
+    /// bridge when the app is there (wallets from before groups), then a
+    /// group of theirs still waiting for an app.
+    async fn wallet_chat(&mut self, owner: &Contact) -> anyhow::Result<(ChatId, bool)> {
+        if let Some(home) = self.wallets.get(&owner.id).copied()
+            && self.peer_of(home).await.is_ok_and(|p| p.id == owner.id)
+        {
+            return Ok((home, false));
+        }
+        let list = Chatlist::try_load(&self.ctx, 0, None, Some(owner.id)).await?;
+        let (mut single, mut empty_group) = (None, None);
+        for i in 0..list.len() {
+            let chat_id = list.get_chat_id(i)?;
+            let chat = Chat::load_from_db(&self.ctx, chat_id).await?;
+            if !matches!(chat.typ, Chattype::Single | Chattype::Group)
+                || !self.peer_of(chat_id).await.is_ok_and(|p| p.id == owner.id)
+            {
+                continue;
+            }
+            let has_app = self.find_app(chat_id).await?.is_some();
+            match (chat.typ, has_app) {
+                (Chattype::Group, true) => {
+                    self.wallets.insert(owner.id, chat_id);
+                    return Ok((chat_id, false));
+                }
+                (Chattype::Single, true) => single.get_or_insert(chat_id),
+                (Chattype::Group, false) => empty_group.get_or_insert(chat_id),
+                _ => continue,
+            };
+        }
+        if let Some(home) = single.or(empty_group) {
+            self.wallets.insert(owner.id, home);
+            return Ok((home, false));
+        }
+        Ok((self.make_group(owner).await?, true))
+    }
+
+    /// A wallet group for an owner, made now.
+    async fn make_group(&mut self, owner: &Contact) -> anyhow::Result<ChatId> {
+        let home = chat::create_group(&self.ctx, WALLET_GROUP).await?;
+        chat::add_contact_to_chat(&self.ctx, home, owner.id).await?;
+        self.wallets.insert(owner.id, home);
+        eprintln!("bridge: wallet group made for {}", owner.get_addr());
+        Ok(home)
+    }
+
+    /// The app message in a chat: the latest webxdc from any bot (another
+    /// bridge's counts, in a shared group; after `/wallet`, the fresh one).
+    async fn find_app(&self, chat_id: ChatId) -> anyhow::Result<Option<MsgId>> {
+        let mut found = None;
         for item in chat::get_chat_msgs(&self.ctx, chat_id).await? {
             if let ChatItem::Message { msg_id } = item
                 && let Ok(msg) = Message::load_from_db(&self.ctx, msg_id).await
                 && msg.get_viewtype() == Viewtype::Webxdc
                 && self.sent_by_a_bot(&msg).await
             {
-                self.apps.insert(chat_id.to_u32(), msg_id);
-                return Ok(msg_id);
+                found = Some(msg_id);
             }
+        }
+        Ok(found)
+    }
+
+    /// The app message in a chat, sent now if there is none.
+    async fn ensure_app(&mut self, chat_id: ChatId) -> anyhow::Result<MsgId> {
+        if let Some(id) = self.apps.get(&chat_id.to_u32()) {
+            return Ok(*id);
+        }
+        if let Some(msg_id) = self.find_app(chat_id).await? {
+            self.apps.insert(chat_id.to_u32(), msg_id);
+            return Ok(msg_id);
         }
         self.send_app(chat_id).await
     }
@@ -509,19 +592,9 @@ impl Bridge {
         payload: Value,
     ) -> Result<(), String> {
         let name = from.get_display_name().to_owned();
-        let local = match Contact::lookup_id_by_addr(&self.ctx, to, Origin::Unknown).await {
-            Ok(Some(contact)) => ChatId::lookup_by_contact(&self.ctx, contact)
-                .await
-                .ok()
-                .flatten(),
-            _ => None,
-        };
-        if let Some(chat_id) = local
-            && let Ok(chat) = Chat::load_from_db(&self.ctx, chat_id).await
-            && matches!(chat.typ, Chattype::Single | Chattype::Group)
-            && self.peer_of(chat_id).await.is_ok()
-        {
-            let app = self.ensure_app(chat_id).await.map_err(|e| e.to_string())?;
+        if let Some(owner) = self.owner_by_addr(to).await {
+            let (home, _) = self.wallet_chat(&owner).await.map_err(|e| e.to_string())?;
+            let app = self.ensure_app(home).await.map_err(|e| e.to_string())?;
             self.deliver(app, from.get_addr(), &name, payload).await;
             return Ok(());
         }
@@ -562,6 +635,23 @@ impl Bridge {
         self.joining
             .insert(chat_id, (via.to_owned(), vec![Handoff { envelope }]));
         Ok(())
+    }
+
+    /// A person on this bridge, by address: one who has reached it, so has
+    /// a chat with it, and is not a bot.
+    async fn owner_by_addr(&self, addr: &str) -> Option<Contact> {
+        let id = Contact::lookup_id_by_addr(&self.ctx, addr, Origin::Unknown)
+            .await
+            .ok()
+            .flatten()?;
+        ChatId::lookup_by_contact(&self.ctx, id)
+            .await
+            .ok()
+            .flatten()?;
+        Contact::get_by_id(&self.ctx, id)
+            .await
+            .ok()
+            .filter(|c| !c.is_bot())
     }
 
     /// A payload into a local owner's app, with the chat line.
@@ -606,13 +696,12 @@ impl Bridge {
             }
             let env: Value = serde_json::from_str(envelope).context("envelope")?;
             let to = env["to"].as_str().context("envelope without `to`")?;
-            let contact = Contact::lookup_id_by_addr(&self.ctx, to, Origin::Unknown)
-                .await?
+            let owner = self
+                .owner_by_addr(to)
+                .await
                 .context("the envelope names nobody here")?;
-            let target = ChatId::lookup_by_contact(&self.ctx, contact)
-                .await?
-                .context("no chat with that owner")?;
-            let app = self.ensure_app(target).await?;
+            let (home, _) = self.wallet_chat(&owner).await?;
+            let app = self.ensure_app(home).await?;
             let payload = env.get("payload").cloned().unwrap_or(Value::Null);
             let from = env["from"].as_str().unwrap_or_default();
             let name = env["name"].as_str().unwrap_or("someone");
@@ -623,20 +712,28 @@ impl Bridge {
             self.deliver(app, from, name, payload).await;
             return Ok(());
         }
-        // The owner's own chat with us: things they forward to their wallet.
+        // An owner's chat with us, their own or their wallet group: things
+        // they forward to their wallet go to the wallet, wherever it is.
         let Ok(peer) = self.peer_of(chat_id).await else {
             return Ok(());
         };
         if msg.get_from_id() != peer.id {
             return Ok(());
         }
+        let (home, _) = self.wallet_chat(&peer).await?;
         // `/wallet`: the app again, a fresh instance (a new wallet; the old
-        // one, if any, stays in its own message).
+        // one, if any, stays in its own message), in the owner's group: a
+        // wallet still in their chat with the bridge moves to one.
         if text.trim().eq_ignore_ascii_case("/wallet") {
-            self.send_app(chat_id).await?;
+            let mut home = home;
+            if Chat::load_from_db(&self.ctx, home).await?.typ == Chattype::Single {
+                home = self.make_group(&peer).await?;
+                chat::send_text_msg(&self.ctx, chat_id, GROUP_NOTE.to_owned()).await?;
+            }
+            self.send_app(home).await?;
             return Ok(());
         }
-        let app = self.ensure_app(chat_id).await?;
+        let app = self.ensure_app(home).await?;
         if let Some(contact) = parse_card(&text) {
             let name = contact.name.clone();
             self.push(
