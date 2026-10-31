@@ -2270,16 +2270,24 @@ function BackupWords({ intro = false, onIntroDone }) {
     setOpen(false);
     if (intro) onIntroDone?.();
   };
-  // Bridge variant: the backup is a file encrypted under the words that
-  // Delta Chat sends (best to Saved Messages), and Restore picks one and
-  // asks for its words.
   const [note, setNote] = useState("");
-  const [restoring, setRestoring] = useState(false);
   const say = (promise, done) =>
     promise.then(
       () => setNote(done),
       (e) => setNote(uiError(e, "That did not work")),
     );
+  // Inside a chat the sandbox has no working clipboard (the call succeeds
+  // and copies nothing), so the words go out through the host's chat
+  // picker instead, for Saved Messages.
+  const sendWords = () =>
+    say(
+      globalThis.webxdc.sendToChat({ text: `Shielded Wallet backup words. Keep them to yourself: anyone with them can spend.\n\n${words.join(" ")}` }),
+      "Pick Saved Messages, so they stay with you. On a computer the picker opens in the main Delta Chat window.",
+    );
+  // Bridge variant: the backup is a file encrypted under the words that
+  // Delta Chat sends (best to Saved Messages), and Restore picks one and
+  // asks for its words.
+  const [restoring, setRestoring] = useState(false);
   return (
     <>
       <BackupWordsButton onClick={show} />
@@ -2290,7 +2298,9 @@ function BackupWords({ intro = false, onIntroDone }) {
         title={intro ? "Save your 12 words" : "Your 12 backup words"}
         description={
           intro
-            ? "They are the only way back into this wallet. Copy them now and keep them somewhere safe, outside this chat. Anyone with them can spend from it. Backup shows them again any time."
+            ? XDC
+              ? "They are the only way back into this wallet. Write them down, or send them to your Saved Messages, and keep them to yourself: anyone with them can spend from it. Backup shows them again any time."
+              : "They are the only way back into this wallet. Copy them now and keep them somewhere safe. Anyone with them can spend from it. Backup shows them again any time."
             : BRIDGE
               ? "Save backup keeps the wallet, encrypted under these words, in this chat, where Restore finds it with the words. The words alone don't restore the balance. Anyone with the file and the words can spend it."
               : "Save the wallet file too: the words alone don't restore the balance. Anyone with either can spend it."
@@ -2298,7 +2308,13 @@ function BackupWords({ intro = false, onIntroDone }) {
         footer={
           intro ? (
             <>
-              <CopyPress value={words?.join(" ") ?? ""} label="Copy words" disabled={!words} />
+              {XDC && globalThis.webxdc?.sendToChat ? (
+                <PressDepth onClick={sendWords} disabled={!words}>
+                  Send to Saved Messages
+                </PressDepth>
+              ) : (
+                <CopyPress value={words?.join(" ") ?? ""} label="Copy words" disabled={!words} />
+              )}
               <PressDepth onClick={close}>I saved them</PressDepth>
             </>
           ) : BRIDGE ? (
