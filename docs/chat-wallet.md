@@ -502,11 +502,16 @@ and Create makes a wallet inside the app.
   bridge's answers in the same update stream, so a call is answered by the
   first bridge to see it and skipped by the rest; one bridge going down costs
   nothing. A bridge accepts a group only when exactly one member is a person.
-- **Backup is a file.** Received coins live only in the wallet state, so the
-  12 words alone do not restore a balance. Save backup encrypts the keyfile
-  under a key derived from the words and hands it to Delta Chat to send,
-  best to Saved Messages; Restore picks it and asks for the words. A fresh
-  app's first screen restores the same way: the words, then From file.
+- **Backup is a file in the wallet chat.** Received coins live only in the
+  wallet state, so the 12 words alone do not restore a balance. Save backup
+  encrypts the keyfile under a key derived from the words (PBKDF2-SHA256,
+  AES-GCM) and hands it to the bridge (`backup`), which posts it into the
+  wallet chat as a file: a host lets an app pick no chat itself, and there
+  every device of the owner has it. Restore asks the bridge for the latest
+  one there (`backup_latest`) and opens it with the words; a fresh app's
+  first screen does the same from the words alone, and takes a file by hand
+  (From file) when the chat holds none. The bridge holds only ciphertext
+  under the words.
 - **A person is their key, not their address.** Delta Chat keeps a contact's
   key when their address changes (a move to another chatmail relay), so a
   card or request naming the old address would reach nobody. A relay names

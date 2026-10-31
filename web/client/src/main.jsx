@@ -2272,13 +2272,13 @@ function BackupWords() {
         title="Your 12 backup words"
         description={
           BRIDGE
-            ? "Save backup sends the wallet, encrypted under these words, to a chat: keep it in Saved Messages. The words alone don't restore the balance. Anyone with the file and the words can spend it."
+            ? "Save backup keeps the wallet, encrypted under these words, in this chat, where Restore finds it with the words. The words alone don't restore the balance. Anyone with the file and the words can spend it."
             : "Save the wallet file too: the words alone don't restore the balance. Anyone with either can spend it."
         }
         footer={
           BRIDGE ? (
             <>
-              <PressDepth onClick={() => say(wallet.saveBackup(), "Backup sent: pick the chat to keep it in")}>Save backup</PressDepth>
+              <PressDepth onClick={() => say(wallet.saveBackup(), "Backup saved in this chat")}>Save backup</PressDepth>
               <PressDepth onClick={() => setRestoring(true)}>Restore</PressDepth>
               <PressDepth onClick={() => setOpen(false)}>Done</PressDepth>
             </>
@@ -2334,11 +2334,11 @@ function RestoreBackup({ open, onClose, onRestored }) {
       open={open}
       onClose={onClose}
       title="Restore a backup"
-      description="Enter the backup's 12 words, then pick the backup file from the chat it was kept in. The wallet in this app is replaced."
+      description="Enter the backup's 12 words: the latest backup in this chat opens with them (a file is asked for only when there is none). The wallet in this app is replaced."
       footer={
         <>
           <PressDepth onClick={restore} disabled={busy}>
-            Pick the file
+            Restore
           </PressDepth>
           <PressDepth onClick={onClose}>Cancel</PressDepth>
         </>
@@ -2971,7 +2971,9 @@ function App() {
           }}
           onRestore={async (words) => {
                 try {
-                  opened = wallet.initialize(words);
+                  // A backup in the wallet chat (bridge variant) is that
+                  // wallet, balance and all; the words alone start it afresh.
+                  opened = BRIDGE && (await wallet.hasChatBackup()) ? wallet.restoreBackup(words) : wallet.initialize(words);
                   await opened;
                   setRequest("");
                   setScreen("wallet");

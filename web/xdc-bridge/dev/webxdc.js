@@ -61,6 +61,15 @@
     async me() {
       return { addr: ME, name: NAME, bridge: INVITE };
     },
+    // The backup kept "in the chat": sessionStorage, across reloads.
+    async backup(a) {
+      sessionStorage.setItem("webxdc-dev-backup", a.base64);
+      return true;
+    },
+    async backup_latest() {
+      const base64 = sessionStorage.getItem("webxdc-dev-backup");
+      return base64 ? { base64 } : null;
+    },
     async card(a) {
       if (!/^[0-9a-f]{64}$/.test(a?.key || "")) throw new Error("`key` is not a 32-byte hex public key");
       fake.key = a.key;

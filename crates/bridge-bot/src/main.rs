@@ -42,6 +42,11 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(180);
 const CARD_PREFIX: &str = "Shielded Wallet contact:";
 /// A payload handed from one bridge to another, as a text message.
 const ENVELOPE_PREFIX: &str = "glass-bridge/1 ";
+/// The owner's backup, as the app names it: the keyfile encrypted under
+/// the 12 words, kept in the wallet chat; Restore asks for the latest.
+const BACKUP_NAME: &str = "shielded-wallet-backup.enc";
+const BACKUP_TEXT: &str = "Shielded Wallet backup. It opens only with the 12 words; Restore in the app \
+    finds the latest one here.";
 const WELCOME: &str = "This is your Shielded Wallet. Open the app above to create your wallet; \
     it stays on this device, and the bridge only carries its messages.";
 /// The group an owner's wallet lives in, made by the bridge on first contact.
@@ -554,6 +559,47 @@ impl Bridge {
                 self.relay(peer, &to, to_key.as_deref(), via.as_deref(), payload)
                     .await?;
                 Ok(Value::Bool(true))
+            }
+            // The backup, into the wallet chat as a file: no chat to pick,
+            // and every device of the owner has it. The bridge keeps only
+            // what it cannot read.
+            "backup" => {
+                let b64 = a["base64"].as_str().ok_or("backup needs `base64`")?;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| format!("backup is not base64: {e}"))?;
+                if bytes.len() > 1 << 20 {
+                    return Err("backup is too large".into());
+                }
+                let (home, _) = self.wallet_chat(peer).await.map_err(|e| e.to_string())?;
+                let mut msg = Message::new(Viewtype::File);
+                msg.set_file_from_bytes(&self.ctx, BACKUP_NAME, &bytes, None)
+                    .map_err(|e| e.to_string())?;
+                msg.set_text(BACKUP_TEXT.to_owned());
+                chat::send_msg(&self.ctx, home, &mut msg)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(Value::Bool(true))
+            }
+            // The latest backup in the wallet chat, or null.
+            "backup_latest" => {
+                let (home, _) = self.wallet_chat(peer).await.map_err(|e| e.to_string())?;
+                let items = chat::get_chat_msgs(&self.ctx, home)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                for item in items.into_iter().rev() {
+                    if let ChatItem::Message { msg_id } = item
+                        && let Ok(msg) = Message::load_from_db(&self.ctx, msg_id).await
+                        && msg.get_filename().as_deref() == Some(BACKUP_NAME)
+                        && let Some(path) = msg.get_file(&self.ctx)
+                        && let Ok(bytes) = std::fs::read(path)
+                    {
+                        return Ok(json!({
+                            "base64": base64::engine::general_purpose::STANDARD.encode(bytes),
+                        }));
+                    }
+                }
+                Ok(Value::Null)
             }
             "ping" => Ok(Value::Bool(true)),
             other => Err(format!("unknown call {other}")),

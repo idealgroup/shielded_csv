@@ -1290,18 +1290,29 @@ async function saveBackup() {
   file.set(salt);
   file.set(nonce, 16);
   file.set(sealed, 28);
-  await globalThis.webxdc.sendToChat({
-    file: { name: BACKUP_NAME, base64: toBase64(file) },
-    text: "Shielded Wallet backup. Keep it in Saved Messages; it opens only with the 12 words.",
-  });
+  // The bridge posts it into the wallet chat (a host lets an app pick no
+  // chat itself); Restore asks the bridge for the latest one there.
+  await bridge.call("backup", { base64: toBase64(file) });
 }
 
+// The latest backup in the wallet chat, from the bridge; a file picked by
+// hand when there is none there (a backup kept elsewhere).
 async function restoreBackup(words) {
   if (!BRIDGE) throw new Error("Only the chat wallet restores from a chat");
   if (!words?.trim()) throw new Error("The 12 words are needed");
+  const latest = await bridge.call("backup_latest").catch(() => null);
+  if (latest?.base64) return restoreBackupFile(new File([fromBase64(latest.base64)], BACKUP_NAME), words);
   const [picked] = await globalThis.webxdc.importFiles({ extensions: [".enc"], multiple: false });
-  if (!picked) throw new Error("No backup file was picked");
+  if (!picked) throw new Error("No backup in this chat, and no file was picked");
   return restoreBackupFile(picked, words);
+}
+
+// Whether the wallet chat holds a backup: the first screen's Restore then
+// brings that wallet back with the words, instead of starting one afresh.
+async function hasChatBackup() {
+  if (!BRIDGE) return false;
+  const latest = await bridge.call("backup_latest").catch(() => null);
+  return !!latest?.base64;
 }
 
 // A backup file already picked (the first screen's From file), opened with
@@ -1338,6 +1349,7 @@ export {
   requestFrom,
   restoreBackup,
   restoreBackupFile,
+  hasChatBackup,
   saveBackup,
   checkCourier,
   setCourier,
