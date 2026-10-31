@@ -907,11 +907,12 @@ async function declineRequest(id) {
 }
 
 // The contact card the owner shares into a chat: the bridge mints it with
-// this wallet's messaging key and its own invite.
-async function contactCard() {
+// this wallet's messaging key and its own invite, addressed to `to` (the
+// recipient's first name) when given.
+async function contactCard(to) {
   if (!BRIDGE) throw new Error("Only the chat wallet has contact cards");
   const key = await serialized(() => requireWallet().message_pubkey());
-  return String(await bridge.call("card", { key }));
+  return String(await bridge.call("card", { key, to: String(to || "").trim() }));
 }
 
 // Sealed relay: `{ kind, from_key, box }`, the box being AES-GCM-256 under

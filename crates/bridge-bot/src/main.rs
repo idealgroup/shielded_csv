@@ -284,10 +284,12 @@ impl Bridge {
 
     /// A status update into an app: `payload` under `push`, with an optional
     /// `info` line the owner sees in the chat and can click to open the app.
+    /// The line also goes as a plain text message, which is what raises a
+    /// notification on the owner's device; an info line alone does not.
     async fn push(&self, app: MsgId, payload: Value, info: Option<String>) {
         let mut update = json!({ "payload": { "push": payload } });
-        if let Some(info) = info {
-            update["info"] = Value::String(info);
+        if let Some(info) = &info {
+            update["info"] = Value::String(info.clone());
         }
         if let Err(e) = self
             .ctx
@@ -295,6 +297,12 @@ impl Bridge {
             .await
         {
             eprintln!("bridge: sending an update: {e}");
+        }
+        if let Some(info) = info
+            && let Ok(msg) = Message::load_from_db(&self.ctx, app).await
+            && let Err(e) = chat::send_text_msg(&self.ctx, msg.get_chat_id(), info).await
+        {
+            eprintln!("bridge: sending the notice: {e}");
         }
     }
 
@@ -384,6 +392,7 @@ impl Bridge {
             })),
             "card" => {
                 let key = a["key"].as_str().ok_or("card needs the wallet's `key`")?;
+                let to = a["to"].as_str();
                 if key.len() != 64 || !key.chars().all(|c| c.is_ascii_hexdigit()) {
                     return Err("`key` is not a 32-byte hex public key".into());
                 }
@@ -392,6 +401,7 @@ impl Bridge {
                     peer.get_addr(),
                     key,
                     &self.invite,
+                    to,
                 )))
             }
             "relay" => {
@@ -641,10 +651,14 @@ impl Bridge {
 /// A contact card: who, where, their messaging key, and the bridge that
 /// reaches them. Shared by its owner into a chat; the recipient forwards it
 /// to their own wallet chat.
-fn card(name: &str, addr: &str, key: &str, bridge: &str) -> String {
+fn card(name: &str, addr: &str, key: &str, bridge: &str, to: Option<&str>) -> String {
+    let greeting = match to.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(to) => format!("Hi {to}, please"),
+        None => "Hi, please".to_owned(),
+    };
     format!(
-        "{CARD_PREFIX} {name} <{addr}> key={key} bridge={bridge}\n\
-         Forward this message to your Shielded Wallet chat to add them as a contact."
+        "{greeting} forward this to your Shielded Wallet to add me as a contact.\n\
+         {CARD_PREFIX} {name} <{addr}> key={key} bridge={bridge}"
     )
 }
 
@@ -658,7 +672,12 @@ struct Card {
 
 /// The card in a message, if the text is one.
 fn parse_card(text: &str) -> Option<Card> {
-    let rest = text.trim().strip_prefix(CARD_PREFIX)?.trim_start();
+    // The card line may follow a greeting.
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with(CARD_PREFIX))?;
+    let rest = line[CARD_PREFIX.len()..].trim_start();
     let (name, tail) = rest.split_once('<')?;
     let (addr, tail) = tail.split_once('>')?;
     let (name, addr) = (name.trim(), addr.trim());
@@ -727,7 +746,9 @@ mod tests {
     #[test]
     fn cards_round_trip() {
         let key = "ab".repeat(32);
-        let text = card("Alice", "alice@nine.testrun.org", &key, INVITE);
+        let text = card("Alice", "alice@nine.testrun.org", &key, INVITE, Some("Bob"));
+        assert!(text.starts_with("Hi Bob, please forward this to your Shielded Wallet"));
+        assert!(card("Alice", "a@x.org", &key, INVITE, None).starts_with("Hi, please forward"));
         assert_eq!(
             parse_card(&text),
             Some(Card {

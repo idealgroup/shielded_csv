@@ -798,9 +798,9 @@ function ContactPicker({ contacts, onPick }) {
 
 function AskContact({ contacts, onPick }) {
   const [open, setOpen] = useState(false);
-  const addContact = () => {
+  const addContact = (start) => {
     setOpen(false);
-    sendContactCard();
+    start();
   };
   return (
     <>
@@ -824,10 +824,14 @@ function AskContact({ contacts, onPick }) {
           {!contacts.length && (
             <p className="text-[13.5px]">Send your wallet's card to someone in a chat; once they forward it to their wallet, you can ask them here.</p>
           )}
-          <PressDepth onClick={addContact} className="w-full justify-start! gap-2">
-            <Icon path={ADD_ICON} className="size-[14px]" />
-            Add contact
-          </PressDepth>
+          <AddContact
+            render={(start) => (
+              <PressDepth onClick={() => addContact(start)} className="w-full justify-start! gap-2">
+                <Icon path={ADD_ICON} className="size-[14px]" />
+                Add contact
+              </PressDepth>
+            )}
+          />
         </div>
       </Modal>
     </>
@@ -836,11 +840,42 @@ function AskContact({ contacts, onPick }) {
 
 // This wallet's invite, to a chat the owner picks, as a card to forward to
 // a wallet: the two bots then pair.
-function sendContactCard() {
+function sendContactCard(to) {
   wallet
-    .contactCard()
+    .contactCard(to)
     .then((text) => globalThis.webxdc?.sendToChat?.({ text }))
     .catch(() => {});
+}
+
+// Add contact: in the bridge variant the card is addressed to its reader,
+// so their first name is asked for first ("Hi Bob, please forward this…");
+// `render(open)` is the button. Elsewhere the card goes out at once.
+function AddContact({ render }) {
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState("");
+  const start = () => {
+    if (!BRIDGE) return sendContactCard();
+    setName("");
+    setOpen(true);
+  };
+  const go = (event) => {
+    event?.preventDefault();
+    setOpen(false);
+    sendContactCard(name.trim());
+  };
+  return (
+    <>
+      {render(start)}
+      {BRIDGE && (
+        <Modal open={open} onClose={() => setOpen(false)} title="Who is this for?" description="Their first name goes on the card you are about to share.">
+          <form onSubmit={go} className="flex flex-col gap-2">
+            <FloatingLabelInput label="Name" value={name} onChange={setName} maxLength={40} autoComplete="off" />
+            <PressDepth type="submit">Continue</PressDepth>
+          </form>
+        </Modal>
+      )}
+    </>
+  );
 }
 
 // The Contacts screen's foot: Back on the left, Add contact on the right.
@@ -850,9 +885,13 @@ function AddContactAction({ onBack }) {
       <TextAction icon={CHEVRON_LEFT_ICON} onClick={onBack}>
         Back
       </TextAction>
-      <TextAction icon={ADD_ICON} onClick={sendContactCard}>
-        Add contact
-      </TextAction>
+      <AddContact
+        render={(start) => (
+          <TextAction icon={ADD_ICON} onClick={start}>
+            Add contact
+          </TextAction>
+        )}
+      />
     </>
   );
 }
