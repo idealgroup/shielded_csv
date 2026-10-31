@@ -1030,6 +1030,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
   const exceeds = (value) => balance !== null && value + others > balance;
   // A request that names its amount fixes the pad.
   const amount = useAmount({ price, initial: start.amount, limit: exceeds, fixed: requested !== null });
+  useTypingKeys(amount.press, undefined, XDC);
   const { sats, shake } = amount;
 
   // Read what was typed, pasted or scanned: a payment link or a request.
@@ -1347,7 +1348,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
                 )
               }
             />
-            {XDC ? <AmountField amount={amount} /> : <Keypad onPress={amount.press} />}
+            {XDC ? null : <Keypad onPress={amount.press} />}
             <div className="mt-2">
               <SlideToConfirm onConfirm={confirm} label="Slide to send" confirmedLabel="Sent" />
             </div>
@@ -1421,38 +1422,29 @@ function useAmount({ price, initial = 0, limit = () => false, fixed = false }) {
   return { amountStr, inUsd, sats, scope, shake, press, type, setCurrency, set };
 }
 
-// The mini-app's amount entry in place of the number pad: one large numeric
-// field, focused as its screen opens; Enter does what the pad's check key
-// did (`onDone`).
-function AmountField({ amount, onDone, autoFocus = true }) {
-  const ref = useRef(null);
-  // Again once the pane has slid in: focus given while it moves can be lost.
+// The mini-app's amount entry in place of the number pad: the keyboard
+// types straight into the figure on show (digits, Backspace, Enter for
+// `onDone`), with no field on screen, unless a text field has focus, whose
+// typing is its own. `active` names the screen that takes it.
+function useTypingKeys(onPress, onDone, active) {
+  const handlers = useRef(null);
+  handlers.current = { onPress, onDone };
   useEffect(() => {
-    if (!autoFocus) return;
-    const timer = setTimeout(() => ref.current?.focus({ preventScroll: true }), 300);
-    return () => clearTimeout(timer);
-  }, [autoFocus]);
-  return (
-    <input
-      ref={ref}
-      type="text"
-      inputMode="decimal"
-      autoFocus={autoFocus}
-      autoComplete="off"
-      enterKeyHint="done"
-      aria-label={`Amount in ${SIGN}`}
-      placeholder="0"
-      value={amount.amountStr}
-      onChange={(e) => amount.type(e.target.value)}
-      onKeyDown={(e) => {
-        if (e.key !== "Enter") return;
-        e.preventDefault();
-        if (onDone) onDone();
-        else e.currentTarget.blur();
-      }}
-      className="h-14 w-full rounded-[12px] border border-black bg-white px-4 text-center text-[28px] font-semibold tabular-nums tracking-tight text-black outline-none placeholder:text-black/40 focus-visible:ring-2 focus-visible:ring-black dark:border-white dark:bg-black dark:text-white dark:placeholder:text-white/40 dark:focus-visible:ring-white"
-    />
-  );
+    if (!active) return;
+    const onKey = (event) => {
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target;
+      if (target instanceof Element && (target.closest("input, textarea, select") || target.isContentEditable)) return;
+      const { onPress, onDone } = handlers.current;
+      if (/^[0-9]$/.test(event.key)) onPress(event.key);
+      else if (event.key === "Backspace" || event.key === "Delete") onPress("del");
+      else if (event.key === "Enter" && onDone) onDone();
+      else return;
+      event.preventDefault();
+    };
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
+  }, [active]);
 }
 
 // The amount over the number pad: the figure, the line `sub` under it, and
@@ -1497,7 +1489,7 @@ function Keypad({ onPress, onDone, compact }) {
   const handlers = useRef(null);
   handlers.current = { onPress, onDone };
   useEffect(() => {
-    // The mini-app types into a field instead (AmountField): no global keys.
+    // The mini-app types into the figure instead (useTypingKeys): no pad keys.
     if (XDC) return;
     const onKey = (event) => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -1633,7 +1625,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
     asking.current = run.catch(() => {});
     return run;
   };
-  // Mini-app: the amount field and the QR share the view. The QR previews
+  // Mini-app: the amount is typed into the figure over the QR. The QR previews
   // the typed amount at once (re-encoded locally, unsigned); Enter, Share
   // or Ask makes the real request for it. Resolves with that request.
   const typedDiffers = () => XDC && (amount.sats || 0) !== (shown?.amount || 0);
@@ -1718,6 +1710,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   }, [page]);
   // The pad comes in from the right and the QR back from the left; with
   // reduced motion they only fade.
+  useTypingKeys(amount.press, commitTyped, XDC && page === 0 && !editing);
   const turn = useReducedMotion() ? 0 : editing ? 1 : -1;
   // The figure rolls the way it moves (interior's ValueFlash) as it is typed
   // and taken; being typed, it has a blinking caret after it. A large one
@@ -1728,7 +1721,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
       <PressDepth
         depth={0}
         tilt={3}
-        onClick={XDC ? () => document.querySelector("input[inputmode=decimal]")?.focus() : toggle}
+        onClick={XDC ? () => amount.set(0) : toggle}
         aria-label={editing ? "Take this amount" : "Change the amount"}
         className="h-auto! flex-col! gap-1! border-0! px-3! py-1!"
       >
@@ -1837,15 +1830,10 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
                 />
               </div>
             ) : null}
-            {XDC ? <AmountField amount={amount} onDone={toggle} /> : <Keypad onPress={amount.press} onDone={toggle} />}
+            {XDC ? null : <Keypad onPress={amount.press} onDone={toggle} />}
           </Slide>
         ) : (
         <Slide key="qr" dir={turn} className="flex flex-col items-center gap-2.5">
-          {XDC && (
-            <div className="w-full">
-              <AmountField amount={amount} onDone={commitTyped} />
-            </div>
-          )}
           {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
           {/* While a new amount or message becomes a request, the placeholder,
               never the request it replaces. */}
