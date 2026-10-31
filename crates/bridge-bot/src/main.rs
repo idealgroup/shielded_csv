@@ -199,7 +199,7 @@ impl Bridge {
             EventType::SecurejoinInviterProgress {
                 contact_id,
                 chat_id,
-                ..
+                progress: 1000,
             } if contact_id != ContactId::SELF => {
                 if let Err(e) = self.welcome(chat_id).await {
                     eprintln!("bridge: sending the app: {e}");
@@ -305,7 +305,11 @@ impl Bridge {
     /// A wallet group for an owner, made now.
     async fn make_group(&mut self, owner: &Contact) -> anyhow::Result<ChatId> {
         let home = chat::create_group(&self.ctx, WALLET_GROUP).await?;
-        chat::add_contact_to_chat(&self.ctx, home, owner.id).await?;
+        if let Err(e) = chat::add_contact_to_chat(&self.ctx, home, owner.id).await {
+            // Not left behind empty.
+            let _ = home.delete(&self.ctx).await;
+            return Err(e);
+        }
         self.wallets.insert(owner.id, home);
         eprintln!("bridge: wallet group made for {}", owner.get_addr());
         Ok(home)
