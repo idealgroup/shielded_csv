@@ -453,7 +453,14 @@ async function initialize(mnemonic) {
 // background. The words alone cannot restore a balance; the file can.
 async function restoreKeyfile(file) {
   crumb("reading the wallet file");
-  const bytes = new Uint8Array(await file.arrayBuffer());
+  return restoreKeyfileBytes(new Uint8Array(await file.arrayBuffer()));
+}
+
+// The keyfile's bytes become this app's wallet. Bytes, not a Blob: on
+// Desktop, wrapping the decrypted backup in a Blob killed the window's
+// process (the step after "backup decrypted" never ran).
+async function restoreKeyfileBytes(bytes) {
+  crumb("loading the wallet");
   await ensureReady();
   return serialized(async () => {
     crumb("importing the keyfile");
@@ -1449,7 +1456,7 @@ async function restoreBackupFile(picked, words) {
     throw new Error("The words do not open this backup");
   }
   crumb("backup decrypted");
-  return restoreKeyfile(new Blob([bytes]));
+  return restoreKeyfileBytes(bytes);
 }
 
 ensureReady().catch(() => {});
