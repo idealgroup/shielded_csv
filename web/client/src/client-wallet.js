@@ -1081,7 +1081,9 @@ async function relay(to, via, kind, payload, peerKey) {
   if (!peerKey) throw new Error("No messaging key is known for that contact");
   const from_key = await serialized(() => requireWallet().message_pubkey());
   const box = await seal(peerKey, kind, payload);
-  await bridge.call("relay", { to, via: via || undefined, payload: { kind, from_key, box } });
+  // `to_key` lets the bridge find them when their address has changed
+  // since (a Delta Chat identity is its key; the address can move).
+  await bridge.call("relay", { to, to_key: peerKey, via: via || undefined, payload: { kind, from_key, box } });
 }
 
 // Ask a contact for a payment: a fresh request for `amount` with `memo`,
@@ -1206,6 +1208,19 @@ async function onBridgePush(push, serial) {
     if (typeof push.kind !== "string" || typeof push.box !== "string" || typeof push.from_key !== "string") return;
     const from = String(push.from || "");
     let contact = chatContacts()[from];
+    // A known key under a new address: the contact moved (Delta Chat keeps
+    // the key when an address changes); the entry follows them.
+    if (!contact && from) {
+      const moved = Object.entries(chatContacts()).find(([, c]) => c.key && c.key === push.from_key);
+      if (moved) {
+        const next = { ...chatContacts() };
+        delete next[moved[0]];
+        next[from] = moved[1];
+        keepContacts(next);
+        contact = moved[1];
+        emitWalletEvent({ type: "contacts_changed" });
+      }
+    }
     const payload = await open(push.from_key, push.kind, push.box);
     // A signed request from someone not yet a contact: trusted on first use
     // under the key that signed it, as a card would be (their bridge is not

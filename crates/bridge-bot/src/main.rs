@@ -100,6 +100,13 @@ struct Bridge {
     apps: HashMap<u32, MsgId>,
     /// Per owner: the chat their wallet lives in (derivable, cached).
     wallets: HashMap<ContactId, ChatId>,
+    /// Messaging keys seen in clear on relays and cards, by owner: a relay
+    /// to an address that has moved still finds its wallet by `to_key`.
+    /// Rebuilt from the apps' update streams after a restart.
+    keys: HashMap<String, ContactId>,
+    /// Per app: the owner address it was last told (`push.me`), so a
+    /// changed address is pushed again.
+    told: HashMap<u32, String>,
     /// Other bridges whose invites were joined this run and whose handshake
     /// has not finished, by the chat the join created, with what waits.
     joining: HashMap<ChatId, (String, Vec<Handoff>)>,
@@ -173,6 +180,8 @@ async fn main() -> anyhow::Result<()> {
         seen: HashMap::new(),
         apps: HashMap::new(),
         wallets: HashMap::new(),
+        keys: HashMap::new(),
+        told: HashMap::new(),
         joining: HashMap::new(),
     };
     while let Some(event) = emitter.recv().await {
@@ -452,9 +461,15 @@ impl Bridge {
         let peer = self.peer_of(chat_id).await?;
         for item in &items {
             last = last.max(item.serial);
+            if let Some(me) = item.payload["push"]["me"].as_str() {
+                self.told.insert(app.to_u32(), me.to_owned());
+            }
             let Some(req) = item.payload.get("req") else {
                 continue;
             };
+            if let Some(key) = item.payload["args"][0]["payload"]["from_key"].as_str() {
+                self.keys.insert(key.to_owned(), peer.id);
+            }
             if !answered.insert(req.to_string()) {
                 continue;
             }
@@ -472,6 +487,26 @@ impl Bridge {
             self.reply(app, req, result).await;
         }
         self.seen.insert(app.to_u32(), (last, answered));
+        // The owner's address moved (their key stayed): the app is told, so
+        // its requests and cards name the address that reaches them now.
+        if self
+            .told
+            .get(&app.to_u32())
+            .is_some_and(|was| was != peer.get_addr())
+        {
+            eprintln!("bridge: {} moved; the app is told", peer.get_addr());
+            self.told.insert(app.to_u32(), peer.get_addr().to_owned());
+            self.push(
+                app,
+                json!({
+                    "me": peer.get_addr(),
+                    "name": peer.get_display_name(),
+                    "bridge": self.invite,
+                }),
+                None,
+            )
+            .await;
+        }
         Ok(())
     }
 
@@ -495,6 +530,7 @@ impl Bridge {
                 if key.len() != 64 || !key.chars().all(|c| c.is_ascii_hexdigit()) {
                     return Err("`key` is not a 32-byte hex public key".into());
                 }
+                self.keys.insert(key.to_owned(), peer.id);
                 let text = card(
                     peer.get_display_name(),
                     peer.get_addr(),
@@ -512,9 +548,11 @@ impl Bridge {
             }
             "relay" => {
                 let to = a["to"].as_str().ok_or("relay needs `to`")?.to_owned();
+                let to_key = a["to_key"].as_str().map(str::to_owned);
                 let via = a["via"].as_str().map(str::to_owned);
                 let payload = a.get("payload").cloned().ok_or("relay needs `payload`")?;
-                self.relay(peer, &to, via.as_deref(), payload).await?;
+                self.relay(peer, &to, to_key.as_deref(), via.as_deref(), payload)
+                    .await?;
                 Ok(Value::Bool(true))
             }
             "ping" => Ok(Value::Bool(true)),
@@ -593,11 +631,26 @@ impl Bridge {
         &mut self,
         from: &Contact,
         to: &str,
+        to_key: Option<&str>,
         via: Option<&str>,
         payload: Value,
     ) -> Result<(), String> {
         let name = from.get_display_name().to_owned();
-        if let Some(owner) = self.owner_by_addr(to).await {
+        if let Some(key) = payload["from_key"].as_str() {
+            self.keys.insert(key.to_owned(), from.id);
+        }
+        let mut owner = self.owner_by_addr(to).await;
+        if owner.is_none()
+            && let Some(id) = to_key.and_then(|k| self.keys.get(k)).copied()
+            && let Ok(contact) = Contact::get_by_id(&self.ctx, id).await
+        {
+            eprintln!(
+                "bridge: {to} has moved; found by key at {}",
+                contact.get_addr()
+            );
+            owner = Some(contact);
+        }
+        if let Some(owner) = owner {
             let (home, _) = self.wallet_chat(&owner).await.map_err(|e| e.to_string())?;
             let app = self.ensure_app(home).await.map_err(|e| e.to_string())?;
             self.deliver(app, from.get_addr(), &name, payload).await;
@@ -644,19 +697,30 @@ impl Bridge {
 
     /// A person on this bridge, by address: one who has reached it, so has
     /// a chat with it, and is not a bot.
+    /// A person is their key: the key-contact at that address (a chat is
+    /// with a key), else the address alone.
     async fn owner_by_addr(&self, addr: &str) -> Option<Contact> {
-        let id = Contact::lookup_id_by_addr(&self.ctx, addr, Origin::Unknown)
+        let mut ids = Contact::get_all(&self.ctx, 0, Some(addr))
             .await
-            .ok()
-            .flatten()?;
-        ChatId::lookup_by_contact(&self.ctx, id)
-            .await
-            .ok()
-            .flatten()?;
-        Contact::get_by_id(&self.ctx, id)
-            .await
-            .ok()
-            .filter(|c| !c.is_bot())
+            .unwrap_or_default();
+        ids.extend(
+            Contact::lookup_id_by_addr(&self.ctx, addr, Origin::Unknown)
+                .await
+                .ok()
+                .flatten(),
+        );
+        for id in ids {
+            if let Ok(contact) = Contact::get_by_id(&self.ctx, id).await
+                && contact.get_addr().eq_ignore_ascii_case(addr)
+                && !contact.is_bot()
+                && ChatId::lookup_by_contact(&self.ctx, id)
+                    .await
+                    .is_ok_and(|c| c.is_some())
+            {
+                return Some(contact);
+            }
+        }
+        None
     }
 
     /// A payload into a local owner's app, with the chat line.
