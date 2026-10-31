@@ -2911,6 +2911,8 @@ function App() {
     wallet.crumb("drawing the restored wallet");
     setScreen("wallet");
     refresh();
+    // The screen may have been the wallet's already (Restore in Backup).
+    setTimeout(() => wallet.crumb("done"), 500);
   };
 
   // Where the last run stopped, if a restore never got to a drawn wallet

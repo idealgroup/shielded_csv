@@ -1397,12 +1397,38 @@ async function saveBackup() {
 async function restoreBackup(words) {
   if (!BRIDGE) throw new Error("Only the chat wallet restores from a chat");
   if (!words?.trim()) throw new Error("The 12 words are needed");
-  if (!globalThis.webxdc?.importFiles) throw new Error("This Delta Chat cannot pick files for an app");
   crumb("picking the file");
-  const [picked] = await globalThis.webxdc.importFiles({ extensions: [".enc"], multiple: false });
+  const picked = await pickBackupFile();
   if (!picked) throw new Error("Pick the backup file: it is in your Saved Messages");
   crumb("file picked");
   return restoreBackupFile(picked, words);
+}
+
+// The host's `importFiles` on a phone. On Desktop it is a file input the
+// host makes in its own world, and the file it hands back across
+// Electron's context bridge kills the window's process; a file input of
+// the page's own gives the same dialog with nothing to cross.
+const ELECTRON = /Electron\//.test(navigator.userAgent);
+
+async function pickBackupFile() {
+  if (!ELECTRON && globalThis.webxdc?.importFiles) {
+    const [picked] = await globalThis.webxdc.importFiles({ extensions: [".enc"], multiple: false });
+    return picked ?? null;
+  }
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".enc";
+    input.hidden = true;
+    const done = (file) => {
+      input.remove();
+      resolve(file);
+    };
+    input.onchange = () => done(input.files[0] ?? null);
+    input.oncancel = () => done(null);
+    document.body.append(input);
+    input.click();
+  });
 }
 
 // A backup file already picked (the first screen's From file), opened with
