@@ -2246,6 +2246,10 @@ function useInvite() {
   return [notice, setNotice];
 }
 
+// What the host does with a message an app sends: a phone drafts it into
+// Saved Messages, where it is sent with a tap; a computer asks which chat.
+const SAVED_NOTE = "If it waits as a draft, tap send; on a computer, pick the chat in the main Delta Chat window.";
+
 // The wallet's 12 words, read from its keyfile, in the same grid, and the
 // wallet file: the words alone do not restore a balance yet (it lives in
 // the file), and this browser's storage can be cleared.
@@ -2277,16 +2281,16 @@ function BackupWords({ intro = false, onIntroDone }) {
       (e) => setNote(uiError(e, "That did not work")),
     );
   // Inside a chat the sandbox has no working clipboard (the call succeeds
-  // and copies nothing), so the words go out through the host's chat
-  // picker instead, for Saved Messages.
+  // and copies nothing), so the words go out through the host instead, to
+  // Saved Messages: a phone drafts them there, a computer asks which chat.
   const sendWords = () =>
     say(
       globalThis.webxdc.sendToChat({ text: `Shielded Wallet backup words. Keep them to yourself: anyone with them can spend.\n\n${words.join(" ")}` }),
-      "Pick Saved Messages, so they stay with you. On a computer the picker opens in the main Delta Chat window.",
+      `The words are in Saved Messages. ${SAVED_NOTE}`,
     );
-  // Bridge variant: the backup is a file encrypted under the words that
-  // Delta Chat sends (best to Saved Messages), and Restore picks one and
-  // asks for its words.
+  // Bridge variant: the backup is a file encrypted under the words that the
+  // host sends to Saved Messages the same way, and Restore picks it back
+  // from there with the words.
   const [restoring, setRestoring] = useState(false);
   return (
     <>
@@ -2302,7 +2306,7 @@ function BackupWords({ intro = false, onIntroDone }) {
               ? "They are the only way back into this wallet. Write them down, or send them to your Saved Messages, and keep them to yourself: anyone with them can spend from it. Backup shows them again any time."
               : "They are the only way back into this wallet. Copy them now and keep them somewhere safe. Anyone with them can spend from it. Backup shows them again any time."
             : BRIDGE
-              ? "Save backup keeps the wallet, encrypted under these words, in this chat, where Restore finds it with the words. The words alone don't restore the balance. Anyone with the file and the words can spend it."
+              ? "Save backup sends the wallet, encrypted under these words, to your Saved Messages, where Restore picks it up with the words. The words alone don't restore the balance. Anyone with the file and the words can spend it."
               : "Save the wallet file too: the words alone don't restore the balance. Anyone with either can spend it."
         }
         footer={
@@ -2319,7 +2323,7 @@ function BackupWords({ intro = false, onIntroDone }) {
             </>
           ) : BRIDGE ? (
             <>
-              <PressDepth onClick={() => say(wallet.saveBackup(), "Backup saved in this chat")}>Save backup</PressDepth>
+              <PressDepth onClick={() => say(wallet.saveBackup(), `The backup is in Saved Messages. ${SAVED_NOTE}`)}>Save backup</PressDepth>
               <PressDepth onClick={() => setRestoring(true)}>Restore</PressDepth>
               <PressDepth onClick={close}>Done</PressDepth>
             </>
@@ -2375,7 +2379,7 @@ function RestoreBackup({ open, onClose, onRestored }) {
       open={open}
       onClose={onClose}
       title="Restore a backup"
-      description="Enter the backup's 12 words: the latest backup in this chat opens with them (a file is asked for only when there is none). The wallet in this app is replaced."
+      description="Enter the backup's 12 words, then pick the backup file from your Saved Messages. The wallet in this app is replaced."
       footer={
         <>
           <PressDepth onClick={restore} disabled={busy}>
@@ -3016,9 +3020,10 @@ function App() {
           }}
           onRestore={async (words) => {
                 try {
-                  // A backup in the wallet chat (bridge variant) is that
-                  // wallet, balance and all; the words alone start it afresh.
-                  opened = BRIDGE && (await wallet.hasChatBackup()) ? wallet.restoreBackup(words) : wallet.initialize(words);
+                  // The chat wallet's backup is a file in Saved Messages,
+                  // picked here with the words; elsewhere the words alone
+                  // start the account afresh.
+                  opened = BRIDGE ? wallet.restoreBackup(words) : wallet.initialize(words);
                   await opened;
                   setRequest("");
                   setScreen("wallet");

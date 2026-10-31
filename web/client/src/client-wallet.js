@@ -1349,10 +1349,13 @@ if (BRIDGE) {
 }
 
 // Backup (bridge variant): the keyfile, encrypted under the 12 words, as a
-// file Delta Chat sends (best to Saved Messages); restored from that file
-// and the words. AES-GCM-256 under PBKDF2-SHA256 (200 000 rounds) of the
-// words, the file being salt (16) ‖ nonce (12) ‖ ciphertext.
+// file the host sends to Saved Messages (`sendToChat`: a phone drafts it
+// there, a computer asks which chat); restored from that file and the
+// words. The bridge never holds it. AES-GCM-256 under PBKDF2-SHA256
+// (200 000 rounds) of the words, the file being salt (16) ‖ nonce (12) ‖
+// ciphertext.
 const BACKUP_NAME = "shielded-wallet-backup.enc";
+const BACKUP_TEXT = "Shielded Wallet backup: it opens only with the wallet's 12 words. Restore it from the wallet's first screen.";
 const BACKUP_ROUNDS = 200000;
 
 async function backupKey(words, salt) {
@@ -1372,29 +1375,19 @@ async function saveBackup() {
   file.set(salt);
   file.set(nonce, 16);
   file.set(sealed, 28);
-  // The bridge posts it into the wallet chat (a host lets an app pick no
-  // chat itself); Restore asks the bridge for the latest one there.
-  await bridge.call("backup", { base64: toBase64(file) });
+  if (!globalThis.webxdc?.sendToChat) throw new Error("This Delta Chat cannot send files from an app");
+  await globalThis.webxdc.sendToChat({ text: BACKUP_TEXT, file: { name: BACKUP_NAME, base64: toBase64(file) } });
 }
 
-// The latest backup in the wallet chat, from the bridge; a file picked by
-// hand when there is none there (a backup kept elsewhere).
+// The backup file, picked from Saved Messages through the host (an app
+// reads no chat itself), opened with the words.
 async function restoreBackup(words) {
   if (!BRIDGE) throw new Error("Only the chat wallet restores from a chat");
   if (!words?.trim()) throw new Error("The 12 words are needed");
-  const latest = await bridge.call("backup_latest").catch(() => null);
-  if (latest?.base64) return restoreBackupFile(new File([fromBase64(latest.base64)], BACKUP_NAME), words);
+  if (!globalThis.webxdc?.importFiles) throw new Error("This Delta Chat cannot pick files for an app");
   const [picked] = await globalThis.webxdc.importFiles({ extensions: [".enc"], multiple: false });
-  if (!picked) throw new Error("No backup in this chat, and no file was picked");
+  if (!picked) throw new Error("Pick the backup file: it is in your Saved Messages");
   return restoreBackupFile(picked, words);
-}
-
-// Whether the wallet chat holds a backup: the first screen's Restore then
-// brings that wallet back with the words, instead of starting one afresh.
-async function hasChatBackup() {
-  if (!BRIDGE) return false;
-  const latest = await bridge.call("backup_latest").catch(() => null);
-  return !!latest?.base64;
 }
 
 // A backup file already picked (the first screen's From file), opened with
@@ -1431,7 +1424,6 @@ export {
   requestFrom,
   restoreBackup,
   restoreBackupFile,
-  hasChatBackup,
   saveBackup,
   checkCourier,
   setCourier,

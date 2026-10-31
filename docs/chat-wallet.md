@@ -502,18 +502,18 @@ and Create makes a wallet inside the app.
   bridge's answers in the same update stream, so a call is answered by the
   first bridge to see it and skipped by the rest; one bridge going down costs
   nothing. A bridge accepts a group only when exactly one member is a person.
-- **Backup is a file in the wallet chat.** Received coins live only in the
-  wallet state, so the 12 words alone do not restore a balance. Save backup
-  encrypts the keyfile under a key derived from the words (PBKDF2-SHA256,
-  AES-GCM) and hands it to the bridge (`backup`), which posts it into the
-  wallet chat as a file: a host lets an app pick no chat itself, and there
-  every device of the owner has it. Restore asks the bridge for the latest
-  one there (`backup_latest`) and opens it with the words; a fresh app's
-  first screen does the same from the words alone, and takes a file by hand
-  (From file) when the chat holds none. The bridge holds only ciphertext
-  under the words. A wallet just made shows its 12 words before anything
-  else, to write down or send to Saved Messages through the host's chat
-  picker (the sandbox's clipboard copies nothing); Backup shows them again.
+- **Backup is a file in Saved Messages; the bridge holds none.** Received
+  coins live only in the wallet state, so the 12 words alone do not restore
+  a balance. Save backup encrypts the keyfile under a key derived from the
+  words (PBKDF2-SHA256, AES-GCM) and hands the file to the host
+  (`webxdc.sendToChat`), which a phone drafts into Saved Messages and a
+  computer sends to a chat picked in the main window: the bridge is never
+  given it. Restore, in the app or on a fresh app's first screen, takes the
+  words and then the file, picked from Saved Messages through the host
+  (`importFiles`), since an app reads no chat itself. A wallet just made
+  shows its 12 words before anything else, to write down or send to Saved
+  Messages the same way (the sandbox's clipboard copies nothing); Backup
+  shows them again.
 - **A contact is paid while their wallet is closed.** Every card carries a
   standing any-amount request of its issuer (`pay=` on the text card,
   `request` in the sealed one), signed by their key. Pay takes that spare
