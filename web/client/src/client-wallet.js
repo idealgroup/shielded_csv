@@ -452,14 +452,38 @@ async function initialize(mnemonic) {
 // this browser — on the login screen, the unused wallet made in the
 // background. The words alone cannot restore a balance; the file can.
 async function restoreKeyfile(file) {
+  crumb("reading the wallet file");
   const bytes = new Uint8Array(await file.arrayBuffer());
   await ensureReady();
   return serialized(async () => {
+    crumb("importing the keyfile");
     GlassWallet.import_keyfile(bytes);
     sessionStorage.removeItem(NEXT_REQUEST_KEY);
+    crumb("opening the wallet");
     attach(await GlassWallet.open(network));
+    crumb("issuing a request");
     await issueAhead(wallet);
+    crumb("wallet open");
   });
+}
+
+// Where a restore got to, written to storage before each step: a host that
+// kills the page mid-way (a renderer crash shows nothing) leaves the last
+// step behind, and the next open says so. `done` once the wallet is drawn.
+const STOP_KEY = "glass_last_stop";
+function crumb(step) {
+  try {
+    localStorage.setItem(STOP_KEY, step);
+  } catch {}
+}
+function lastStop() {
+  try {
+    const step = localStorage.getItem(STOP_KEY);
+    localStorage.removeItem(STOP_KEY);
+    return step && step !== "done" ? step : null;
+  } catch {
+    return null;
+  }
 }
 
 // The wallet as a file to keep somewhere safe: the share sheet where the
@@ -1374,8 +1398,10 @@ async function restoreBackup(words) {
   if (!BRIDGE) throw new Error("Only the chat wallet restores from a chat");
   if (!words?.trim()) throw new Error("The 12 words are needed");
   if (!globalThis.webxdc?.importFiles) throw new Error("This Delta Chat cannot pick files for an app");
+  crumb("picking the file");
   const [picked] = await globalThis.webxdc.importFiles({ extensions: [".enc"], multiple: false });
   if (!picked) throw new Error("Pick the backup file: it is in your Saved Messages");
+  crumb("file picked");
   return restoreBackupFile(picked, words);
 }
 
@@ -1384,14 +1410,19 @@ async function restoreBackup(words) {
 async function restoreBackupFile(picked, words) {
   if (!/\.enc$/i.test(picked?.name || "")) return restoreKeyfile(picked);
   if (!words?.trim()) throw new Error("Enter the backup's 12 words, then pick the file");
+  crumb("reading the backup file");
   const file = new Uint8Array(await picked.arrayBuffer());
   if (file.length < 29) throw new Error("That is not a backup file");
   let bytes;
   try {
-    bytes = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: file.slice(16, 28) }, await backupKey(words, file.slice(0, 16)), file.slice(28)));
+    crumb("deriving the key from the words");
+    const key = await backupKey(words, file.slice(0, 16));
+    crumb("decrypting the backup");
+    bytes = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: file.slice(16, 28) }, key, file.slice(28)));
   } catch {
     throw new Error("The words do not open this backup");
   }
+  crumb("backup decrypted");
   return restoreKeyfile(new Blob([bytes]));
 }
 
@@ -1414,6 +1445,8 @@ export {
   restoreBackup,
   restoreBackupFile,
   saveBackup,
+  crumb,
+  lastStop,
   checkCourier,
   setCourier,
   withCourier,

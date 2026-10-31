@@ -2901,15 +2901,33 @@ function App() {
   const replaceWith = async (restoring) => {
     opened = restoring;
     await opened;
+    wallet.crumb("clearing the old wallet's screen");
     seen.current = null;
     setBalance(null);
     setTransfers([]);
     updateQueued(() => []);
     updateRequests(() => []);
     setRequest("");
+    wallet.crumb("drawing the restored wallet");
     setScreen("wallet");
     refresh();
   };
+
+  // Where the last run stopped, if a restore never got to a drawn wallet
+  // (the host killed the page): said once, on the next open.
+  const [stopped, setStopped] = useState(() => wallet.lastStop());
+  useEffect(() => {
+    if (screen !== "wallet") return;
+    let gone = false;
+    opened.then(() => {
+      if (gone) return;
+      // A moment after the wallet is on screen: this run got through.
+      setTimeout(() => !gone && wallet.crumb("done"), 500);
+    });
+    return () => {
+      gone = true;
+    };
+  }, [screen]);
 
   const create = () => {
     opened = prepared ?? wallet.createWallet();
@@ -2932,6 +2950,15 @@ function App() {
   };
 
   const banners = [
+    stopped && (
+      <CollapsibleBanner
+        key="stopped"
+        title="The app stopped last time"
+        description={`It got as far as ${stopped}. Closing and opening the app again brings the wallet back.`}
+        icon={<Icon path={HOURGLASS_ICON} className="size-[14px]" />}
+        onDismiss={() => setStopped(null)}
+      />
+    ),
     // Requests other owners' wallets sent (mini-app): Pay opens Send with the
     // request and amount filled in, so the owner only slides; the entry goes
     // once paid or declined. One whose signature is not a known contact's
@@ -3014,7 +3041,7 @@ function App() {
         {screen === "login" ? (
           <motion.div key="login" {...FADE}>
             <Login
-              error={loginError}
+              error={loginError || (stopped ? `The app stopped last time, while ${stopped}.` : "")}
               restoring={earlyTap === "I already have a wallet"}
               onCreate={create}
               onRestoreFile={async (file, words) => {
