@@ -486,7 +486,7 @@ impl Bridge {
         match payload["kind"].as_str() {
             Some("request") => Some(format!("{name} sent you a payment request")),
             Some("proof") => Some(format!("{name} paid you")),
-            Some("ask") => Some(format!("{name} wants to pay you")),
+            Some("ask") => Some(format!("{name} sent you a payment")),
             Some("card") => Some(format!("{name} added you as a contact")),
             _ => None,
         }
