@@ -94,8 +94,18 @@ export async function identify() {
   store(BRIDGE_KEY, answer?.bridge);
 }
 
+// Pushes replayed before any listener is in place (a host that replays as
+// the listener is set, before the wallet module has registered its own):
+// kept, and handed to the first listener.
+const earlyPushes = [];
+
 export function onPush(listener) {
   pushListeners.add(listener);
+  for (const [push, serial] of earlyPushes.splice(0)) {
+    try {
+      listener(push, serial);
+    } catch {}
+  }
   return () => pushListeners.delete(listener);
 }
 
@@ -114,6 +124,7 @@ function onUpdate(update) {
       store(NAME_KEY, payload.push.name);
       store(BRIDGE_KEY, payload.push.bridge);
     }
+    if (!pushListeners.size) earlyPushes.push([payload.push, Number(update.serial) || 0]);
     for (const listener of pushListeners) {
       try {
         listener(payload.push, Number(update.serial) || 0);
