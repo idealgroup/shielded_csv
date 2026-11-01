@@ -1435,11 +1435,31 @@ async function backupKey(words, salt) {
   return crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt, iterations: BACKUP_ROUNDS }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
 }
 
+// What a backup carries beside the keyfile: the app's own state, which the
+// keyfile knows nothing of and a restore would otherwise lose. Contacts
+// with their spare requests, which request each sent payment paid (how a
+// proof finds its payee), payments received but not yet credited, open
+// asks, the inbox, and the requests issued.
+const BACKUP_KEYS = [CHAT_CONTACTS_KEY, PAID_REQUESTS_KEY, CHAT_PROOFS_KEY, CHAT_ASKS_KEY, CHAT_INBOX_KEY, "glass_requests"];
+
+// The plaintext: a JSON envelope, `{ v: 2, keyfile (base64), local }`. A
+// keyfile's bytes never start with `{`, so an older backup, the bare
+// keyfile, is told apart on restore.
+async function backupPlain() {
+  const keyfile = await serialized(() => requireWallet().export_keyfile());
+  const local = {};
+  for (const key of BACKUP_KEYS) {
+    const value = localStorage.getItem(key);
+    if (value !== null) local[key] = value;
+  }
+  return new TextEncoder().encode(JSON.stringify({ v: 2, keyfile: toBase64(keyfile), local }));
+}
+
 async function saveBackup() {
   if (!BRIDGE) throw new Error("Only the chat wallet backs up to a chat");
   const words = await storedMnemonic();
   if (!words) throw new Error("This wallet has no backup words");
-  const bytes = await serialized(() => requireWallet().export_keyfile());
+  const bytes = await backupPlain();
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const nonce = crypto.getRandomValues(new Uint8Array(12));
   const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, await backupKey(words, salt), bytes));
@@ -1489,7 +1509,22 @@ async function restoreBackupFile(picked, words) {
     throw new Error("The words do not open this backup");
   }
   crumb("backup decrypted");
-  return restoreKeyfileBytes(bytes);
+  if (bytes[0] !== 0x7b) return restoreKeyfileBytes(bytes);
+  let envelope;
+  try {
+    envelope = JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    throw new Error("That is not a backup file");
+  }
+  if (typeof envelope?.keyfile !== "string") throw new Error("That is not a backup file");
+  // The app's state first, so the wallet opens among its contacts and
+  // the cycle can hand over what the backup left undelivered.
+  for (const key of BACKUP_KEYS) {
+    const value = envelope.local?.[key];
+    if (typeof value === "string") localStorage.setItem(key, value);
+    else localStorage.removeItem(key);
+  }
+  return restoreKeyfileBytes(fromBase64(envelope.keyfile));
 }
 
 ensureReady().catch(() => {});

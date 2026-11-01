@@ -522,8 +522,13 @@ and Create makes a wallet inside the app.
   nothing. A bridge accepts a group only when exactly one member is a person.
 - **Backup is a file in Saved Messages; the bridge holds none.** Received
   coins live only in the wallet state, so the 12 words alone do not restore
-  a balance. Save backup encrypts the keyfile under a key derived from the
-  words (PBKDF2-SHA256, AES-GCM) and hands the file to the host
+  a balance. Save backup encrypts, under a key derived from the words
+  (PBKDF2-SHA256, AES-GCM), a JSON envelope of the keyfile and the app's own
+  state beside it: contacts with their spare requests, which request each
+  sent payment paid (so a restored app can still hand its proof over), the
+  payments received but not yet credited, open asks, the inbox and the
+  requests issued. A bare keyfile, the older form, still restores. The
+  file goes to the host
   (`webxdc.sendToChat`), which a phone drafts into Saved Messages and a
   computer sends to a chat picked in the main window: the bridge is never
   given it. Restore, in the app or on a fresh app's first screen, takes the

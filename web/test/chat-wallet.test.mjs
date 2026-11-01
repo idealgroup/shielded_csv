@@ -81,3 +81,24 @@ test("a payment left behind by closing at once is handed over at the next open",
   assert.equal(sent.length, 2);
   assert.ok(sent.every((t) => t.handed), "both payments handed over");
 });
+
+test("a backup restored into a fresh app brings the contacts and hands a left-behind payment over", { timeout: 120000 }, async () => {
+  await alice.open();
+  await alice.call("unlockStored");
+  await until(async () => spare(alice, bob.addr), { timeout: 30000, what: "a fresh spare from Bob" }).catch(() => {});
+  // Paid, backed up at once (the payment pending, its request on record),
+  // and the app gone: the backup is all that is left of it.
+  await alice.call("payTo", bob.addr, 3, "");
+  const words = await alice.call("storedMnemonic");
+  await alice.call("saveBackup");
+  const backup = alice.sent.findLast((m) => m.file?.name?.endsWith(".enc"));
+  assert.ok(backup, "a backup file was sent to the chat");
+  await alice.close();
+  // A new app on the same address, nothing in its storage.
+  alice.storage = { local: {}, session: {} };
+  await alice.open();
+  await alice.call("restoreBackupBase64", backup.file.base64, backup.file.name, words);
+  assert.ok(await spare(alice, bob.addr) !== undefined, "Bob is a contact again");
+  assert.equal((await alice.call("contacts")).map((c) => c.name).join(), "Bob");
+  await until(async () => (await balance(bob)) === DEMO + 15, { timeout: 40000, what: "Bob to be credited from the restored app" });
+});

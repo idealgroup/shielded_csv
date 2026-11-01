@@ -110,6 +110,8 @@ parentPort.on("message", async (m) => {
         ? globalThis.fakeBridge.lastCard
         : m.fn === "storageGet"
           ? local.getItem(m.args[0])
+          : m.fn === "restoreBackupBase64"
+            ? await wallet.restoreBackupFile(new File([Buffer.from(m.args[0], "base64")], m.args[1]), m.args[2])
           : await wallet[m.fn](...m.args);
     parentPort.postMessage({ t: "result", id: m.id, ok: result === undefined ? null : JSON.parse(JSON.stringify(result, (_, v) => (typeof v === "bigint" ? Number(v) : v))) });
   } catch (e) {
