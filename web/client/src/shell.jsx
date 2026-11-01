@@ -208,16 +208,30 @@ export function BackupWordsButton({ onClick, onAbort, compact = false }) {
   // `compact`: the key, held, for a corner of the frame (the mini-app has it
   // at the top left of every tab), with "hold" written under it so no one
   // taps and waits; `onAbort` when it is let go early (a tap), for a hint.
+  // With the depth the pressable buttons have (PressDepth, 4 px): a backing
+  // under the face, which sinks onto it while held.
   if (compact)
     return (
-      <HoldToConfirm onConfirm={onClick} onAbort={onAbort} duration={1000} resetAfter={600} confirmLabel="" label="Hold for backup" faceClassName="px-0" className="h-8! w-9! px-0!">
-        <span className="flex flex-col items-center leading-none">
-          <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
-            <path d={KEY_ICON} />
-          </svg>
-          <span className="text-[8px] font-semibold tracking-wide uppercase">hold</span>
-        </span>
-      </HoldToConfirm>
+      <span className="relative inline-block pb-[4px]">
+        <span aria-hidden className="absolute inset-x-0 top-[4px] bottom-0 rounded-[9px] bg-black dark:bg-white" />
+        <HoldToConfirm
+          onConfirm={onClick}
+          onAbort={onAbort}
+          duration={1000}
+          resetAfter={600}
+          confirmLabel=""
+          label="Hold for backup"
+          faceClassName="px-0"
+          className="relative h-8! w-9! px-0! transition-transform duration-100 active:translate-y-[4px]"
+        >
+          <span className="flex flex-col items-center leading-none">
+            <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
+              <path d={KEY_ICON} />
+            </svg>
+            <span className="text-[8px] font-semibold tracking-wide uppercase">hold</span>
+          </span>
+        </HoldToConfirm>
+      </span>
     );
   return (
     <HoldToConfirm
