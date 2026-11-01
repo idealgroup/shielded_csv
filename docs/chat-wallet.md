@@ -554,7 +554,12 @@ and Create makes a wallet inside the app.
   was paid. Request's History shows both directions of requests; Send
   lists this wallet's sends under the slide. An ask sent to a contact is
   kept as one of this wallet's requests, paid as payments to its address
-  arrive.
+  arrive. Rows name their other side by themselves: a received payment
+  landed on a diversified address this wallet handed a contact (in a card
+  sent back, an ask, or an answer to theirs; `glass_chat_given`), so it is
+  "Received from" them, and a sent one is "Paid" the payee of the request
+  it paid. A payment to an address from a card shared into a chat stays
+  unnamed: whoever forwarded it is unknown here. Nothing is named by hand.
 - **Send pays a contact or a pasted request.** The person button on Send
   opens the contact list (with Add contact when it is empty) and the pick
   fills the field; a request pasted or sent in by a contact fills it too.

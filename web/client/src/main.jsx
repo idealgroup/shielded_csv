@@ -206,6 +206,8 @@ function historyLabel(tx, contacts) {
   if (tx.status === "PRECONFIRMED") return "Incoming";
   if (tx.status === "PENDING") return "Pending";
   const recipient =
+    tx.payee ||
+    tx.payer ||
     contacts?.[tx.counterparty]?.name ||
     (tx.recipient && !isCrypticPaymentString(tx.recipient) ? String(tx.recipient).trim() : "");
   if (recipient) return tx.direction === "INCOMING" ? `Received from ${recipient}` : `Paid ${recipient}`;
@@ -2609,10 +2611,13 @@ function History({ transfers, queued = [], requests = [], inbox = [], price, con
               >
                 <div className="min-w-0">
                   <div className="text-[14px] font-medium">
-                    {tx.counterparty ? (
+                    {/* The mini-app names rows itself, from the addresses it
+                        handed out and the requests it paid; the browser
+                        wallet's popup names an address by hand. */}
+                    {tx.counterparty && !XDC ? (
                       <ContactLabel tx={tx} contacts={contacts} onName={onName} onPay={onPay} />
                     ) : (
-                      <Swap id={historyLabel(tx)}>{historyLabel(tx)}</Swap>
+                      <Swap id={historyLabel(tx, contacts)}>{historyLabel(tx, contacts)}</Swap>
                     )}
                   </div>
                   {desc && <div className="truncate text-[12px] text-black dark:text-white">{desc}</div>}

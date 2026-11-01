@@ -582,8 +582,10 @@ async function getHistory(limit = 20) {
   const transfers = history.map((t) => {
     const incoming = t.direction === "received";
     // Bridge variant: whom a sent payment is for, by the request it paid,
-    // and whether its proof has reached them.
+    // and whether its proof has reached them; whom a received one is from,
+    // by the address it landed on (`given`).
     const paid = BRIDGE && !incoming ? safeRead(paidRequests()[String(t.id)]) : null;
+    const payer = BRIDGE && incoming ? (given()[t.counterparty] ?? null) : null;
     return {
       id: String(t.id),
       direction: incoming ? "INCOMING" : "OUTGOING",
@@ -591,6 +593,7 @@ async function getHistory(limit = 20) {
       status: ["confirmed", "delivered", "delivery_failed"].includes(t.status) ? "COMPLETED" : "PENDING",
       handed: incoming || ["delivered", "delivery_failed"].includes(t.status),
       payee: paid?.chat ? (chatContacts()[paid.chat]?.name ?? null) : null,
+      payer,
       courier: t.courier ?? null,
       counterparty: t.counterparty,
       // The key the sigil finalising a sent payment exposes: public, on
@@ -1178,6 +1181,7 @@ async function requestFrom(addr, amount, memo) {
   const contact = chatContacts()[addr];
   if (!contact) throw new Error("That contact is not known");
   const request = await freshRequest(amount, memo);
+  noteGiven(request, contact.name || addr);
   await relay(addr, contact.bridge, "request", { request }, contact.key);
   return request;
 }
@@ -1288,6 +1292,7 @@ async function sendOwnCard(addr, contact) {
   try {
     const key = await serialized(() => requireWallet().message_pubkey());
     const request = await freshRequest();
+    noteGiven(request, contact.name || addr);
     await relay(addr, contact.bridge, "card", { name: bridge.myName() || bridge.me(), addr: bridge.me(), key, bridge: bridge.bridgeInvite() || null, request }, contact.key);
     keepContacts({ ...chatContacts(), [addr]: { ...chatContacts()[addr], carded: true } });
   } catch {}
@@ -1299,7 +1304,30 @@ async function answerAsk(addr, contact, { amount, memo }) {
     const w = requireWallet();
     return stamped(w, withCourier(await w.new_request(amount ? BigInt(amount) : undefined, memo || undefined)));
   });
+  noteGiven(request, contact.name || addr);
   await relay(addr, contact.bridge, "request", { request }, contact.key);
+}
+
+// Whom each diversified address this wallet handed a contact went to: a
+// payment that lands on it came from them, so its row says so without
+// anyone naming anything. (An address in a card shared into a chat went to
+// whoever forwarded it, unknown here: such a payment stays unnamed.)
+const GIVEN_KEY = "glass_chat_given";
+
+function given() {
+  try {
+    return JSON.parse(localStorage.getItem(GIVEN_KEY)) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+function noteGiven(request, name) {
+  const address = safeRead(request)?.address;
+  if (!address || !name) return;
+  try {
+    localStorage.setItem(GIVEN_KEY, JSON.stringify({ ...given(), [address]: name }));
+  } catch {}
 }
 
 // What the bridge pushes: a contact card the owner forwarded, a request
@@ -1441,7 +1469,7 @@ async function backupKey(words, salt) {
 // with their spare requests, which request each sent payment paid (how a
 // proof finds its payee), payments received but not yet credited, open
 // asks, the inbox, and the requests issued.
-const BACKUP_KEYS = [CHAT_CONTACTS_KEY, PAID_REQUESTS_KEY, CHAT_PROOFS_KEY, CHAT_ASKS_KEY, CHAT_INBOX_KEY, "glass_requests"];
+const BACKUP_KEYS = [CHAT_CONTACTS_KEY, PAID_REQUESTS_KEY, CHAT_PROOFS_KEY, CHAT_ASKS_KEY, CHAT_INBOX_KEY, GIVEN_KEY, "glass_requests"];
 
 // The plaintext: a JSON envelope, `{ v: 2, keyfile (base64), local }`. A
 // keyfile's bytes never start with `{`, so an older backup, the bare
