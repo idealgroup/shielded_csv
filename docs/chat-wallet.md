@@ -527,6 +527,13 @@ and Create makes a wallet inside the app.
   wallet behind it may be a fresh app on a known key (after `/wallet`, or
   restored from an older backup) with no contacts of its own. Forwarding is
   the one flow: there is no `mailto:` form of the card.
+- **Starting over means leaving the group.** Deleting a chat is local to a
+  phone: the owner stays a member, so the bridge still takes that group
+  for their wallet, and a card link they tap next only adds the contact
+  there, which brings the chat back on the phone without the app message
+  they deleted. Leaving the group is what the bridge sees: it forgets the
+  wallet at once (`ChatModified` with no owner left), and the next card
+  link gives a fresh group. The app message in every group says so.
 - **Joining with no word to the bridge.** With `--listen <addr>` the bridge
   serves a page (`/`) that hands out join links: it keeps `--pool` wallet
   groups made ahead, each with the app already in it and a join link of its

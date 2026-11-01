@@ -43,7 +43,8 @@ const CARD_PREFIX: &str = "Shielded Wallet contact:";
 /// A payload handed from one bridge to another, as a text message.
 const ENVELOPE_PREFIX: &str = "glass-bridge/1 ";
 const WELCOME: &str = "This is your Shielded Wallet. Open the app above to create your wallet; \
-    it stays on this device, and the bridge only carries its messages.";
+    it stays on this device, and the bridge only carries its messages. To start over, leave \
+    this group: deleting the chat alone keeps you in it.";
 /// The group an owner's wallet lives in, made by the bridge on first contact.
 const WALLET_GROUP: &str = "Shielded Wallet";
 /// Said once in the owner's own chat with the bridge, when the group is made.
@@ -274,6 +275,19 @@ impl Bridge {
             EventType::IncomingMsg { chat_id, msg_id } => {
                 if let Err(e) = self.on_incoming(chat_id, msg_id).await {
                     eprintln!("bridge: incoming message: {e}");
+                }
+            }
+            // A wallet group whose owner left (deleting the chat alone keeps
+            // them in it): no longer their wallet, so a card link they tap
+            // next gives them a fresh one.
+            EventType::ChatModified(chat_id) => {
+                if let Some((owner, _)) = self.wallets.iter().find(|(_, home)| **home == chat_id)
+                    && !self.peer_of(chat_id).await.is_ok_and(|p| p.id == *owner)
+                {
+                    let owner = *owner;
+                    self.wallets.remove(&owner);
+                    self.apps.remove(&chat_id.to_u32());
+                    eprintln!("bridge: a wallet group lost its owner; forgotten");
                 }
             }
             EventType::WebxdcStatusUpdate { msg_id, .. } => {
