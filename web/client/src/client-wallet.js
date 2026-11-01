@@ -1343,11 +1343,12 @@ async function onBridgePush(push, serial) {
       const contact = { ...known, name: name || addr, key: key || null, bridge: via || null, spare };
       keepContacts({ ...chatContacts(), [addr]: contact });
       emitWalletEvent({ type: "contacts_changed" });
-      // Our card back to a new contact, and to a known one with a new key:
-      // a wallet made afresh at their address knows nobody yet.
-      if (contact.key && (!known?.carded || known.key !== contact.key)) {
-        await sendOwnCard(addr, contact);
-      }
+      // Our card back, every time: a forwarded card is a person asking to
+      // pair, and the wallet behind it may be a fresh app on a key we know
+      // (a new app after /wallet, restored from an older backup), with no
+      // contacts of its own. A card is small, and a repeat only refreshes
+      // their spare request for us.
+      if (contact.key) await sendOwnCard(addr, contact);
       return;
     }
     if (typeof push.request === "string" && !push.kind) {

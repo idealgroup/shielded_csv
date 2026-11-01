@@ -513,8 +513,11 @@ and Create makes a wallet inside the app.
   trip; the bridge's `card` call mints one for an app no push has reached,
   with `key=` and `bridge=` as fields and no request. Add contact shares the
   card into a human chat, the other owner forwards it to their Shielded
-  Wallet chat, the bridge pushes it into their app. Forwarding is the one
-  flow: there is no `mailto:` form of the card.
+  Wallet chat, the bridge pushes it into their app, and their app sends its own card back,
+  sealed, every time: a forwarded card is a person asking to pair, and the
+  wallet behind it may be a fresh app on a known key (after `/wallet`, or
+  restored from an older backup) with no contacts of its own. Forwarding is
+  the one flow: there is no `mailto:` form of the card.
 - **Several bridges, one wallet.** The owner can put two or more bridges in a
   group with themself. Every bridge sees the app's calls and every other
   bridge's answers in the same update stream, so a call is answered by the
