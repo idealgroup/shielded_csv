@@ -79,6 +79,10 @@
     async ping() {
       return true;
     },
+    async refresh() {
+      console.log("fake bridge: a fresh app would be posted into the chat");
+      return true;
+    },
   };
 
   window.webxdc = {

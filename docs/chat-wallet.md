@@ -520,6 +520,22 @@ and Create makes a wallet inside the app.
   wallet behind it may be a fresh app on a known key (after `/wallet`, or
   restored from an older backup) with no contacts of its own. Forwarding is
   the one flow: there is no `mailto:` form of the card.
+- **Joining with no word to the bridge.** With `--listen <addr>` the bridge
+  serves a page (`/`) that hands out join links: it keeps `--pool` wallet
+  groups made ahead, each with the app already in it and a join link of its
+  own (`get_securejoin_qr` for that group), and shows the first one as a QR
+  and an "Open in Delta Chat" button, moving to the next once someone has
+  joined (`/link` is the current one as JSON). The join is a SecureJoin
+  handshake with the bridge underneath, but no chat with it opens: the
+  person sees a "Shielded Wallet" group appear with the wallet in it, and
+  the bridge tells the app whose it is. A link used twice puts a second
+  person in a taken group: the bridge moves them to a group of their own.
+  Inside the app, Fresh app (in Backup) sends the backup to Saved Messages
+  and asks the bridge (`refresh`) for a new copy of the app in the chat,
+  so `/wallet` is never needed; the bridge's own contact invite still works
+  for those who have it. Because a link names one group, one printed QR for
+  a room cannot do this: the page, or a screen showing it, is what people
+  scan.
 - **Several bridges, one wallet.** The owner can put two or more bridges in a
   group with themself. Every bridge sees the app's calls and every other
   bridge's answers in the same update stream, so a call is answered by the

@@ -73,6 +73,15 @@ struct Args {
     /// The bridge variant of the mini-app, sent into every new chat.
     #[arg(long, default_value = "web/dist-xdc-bridge/shielded-wallet-bridge.xdc")]
     xdc: PathBuf,
+    /// Serve the page that hands out wallet-group join links here, e.g.
+    /// `127.0.0.1:8140`: a person joins their own "Shielded Wallet" group
+    /// straight from it, with no chat to the bridge.
+    #[arg(long)]
+    listen: Option<String>,
+    /// How many wallet groups, each with the app in it and a join link of
+    /// its own, are kept ready for the page.
+    #[arg(long, default_value_t = 3)]
+    pool: usize,
 }
 
 /// A payload for an owner on another bridge, waiting for that bridge's
@@ -107,6 +116,13 @@ struct Bridge {
     /// Other bridges whose invites were joined this run and whose handshake
     /// has not finished, by the chat the join created, with what waits.
     joining: HashMap<ChatId, (String, Vec<Handoff>)>,
+    /// Wallet groups made ahead, each with the app in it and its own join
+    /// link, oldest first: the page hands the first one out, and a group
+    /// leaves the pool as someone joins it.
+    pool: Vec<(ChatId, String)>,
+    pool_size: usize,
+    /// The pool as the page sees it: `(group id, link)` pairs.
+    pool_view: tokio::sync::watch::Sender<Vec<(u32, String)>>,
 }
 
 #[tokio::main]
@@ -165,6 +181,7 @@ async fn main() -> anyhow::Result<()> {
     eprintln!("bridge: invite link (anyone who joins gets a wallet): {invite}");
     eprintln!("bridge: proxying {}", allow.join(", "));
 
+    let (pool_view, pool_seen) = tokio::sync::watch::channel(Vec::new());
     let mut bridge = Bridge {
         ctx,
         xdc: args.xdc,
@@ -179,12 +196,73 @@ async fn main() -> anyhow::Result<()> {
         keys: HashMap::new(),
         told: HashMap::new(),
         joining: HashMap::new(),
+        pool: Vec::new(),
+        pool_size: if args.listen.is_some() { args.pool } else { 0 },
+        pool_view,
     };
+    if let Some(listen) = &args.listen {
+        bridge.fill_pool().await;
+        let listener = tokio::net::TcpListener::bind(listen)
+            .await
+            .with_context(|| format!("listening on {listen}"))?;
+        eprintln!("bridge: wallet links at http://{listen}/");
+        tokio::spawn(axum::serve(listener, link_page(pool_seen)).into_future());
+    }
     while let Some(event) = emitter.recv().await {
         bridge.on_event(event.typ).await;
     }
     Ok(())
 }
+
+/// The page that hands out join links: `/` shows the first ready group's
+/// link as a QR and a button, and moves on to the next once someone has
+/// joined it; `/link` is that link as JSON, `{ group, link }`, or null.
+fn link_page(pool: tokio::sync::watch::Receiver<Vec<(u32, String)>>) -> axum::Router {
+    use axum::extract::State;
+    use axum::response::{Html, Json};
+    use axum::routing::get;
+    async fn page() -> Html<&'static str> {
+        Html(LINK_PAGE)
+    }
+    async fn link(
+        State(pool): State<tokio::sync::watch::Receiver<Vec<(u32, String)>>>,
+    ) -> Json<Value> {
+        Json(match pool.borrow().first() {
+            Some((group, link)) => json!({ "group": group, "link": link }),
+            None => Value::Null,
+        })
+    }
+    axum::Router::new()
+        .route("/", get(page))
+        .route("/link", get(link))
+        .with_state(pool)
+}
+
+/// The link page: the QR encoder the app uses, inline, and a little script
+/// that shows the current link and polls for the next.
+const LINK_PAGE: &str = concat!(
+    "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>",
+    "<title>Shielded Wallet</title>",
+    "<style>body{margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;",
+    "gap:18px;font:16px/1.4 system-ui,sans-serif;background:#f7f0ff;color:#2b1d3a;text-align:center;padding:24px}",
+    "canvas{background:#fff;border:1px solid #4a2a5e;border-radius:12px;padding:12px;width:280px;height:280px}",
+    "a.open{display:inline-block;padding:12px 20px;border:1px solid #4a2a5e;border-radius:10px;background:#fff;color:#2b1d3a;",
+    "text-decoration:none;font-weight:600}p{max-width:360px;margin:0}#state{font-weight:600;min-height:1.4em}</style>",
+    "<h1 style='margin:0;font-size:22px'>Get a Shielded Wallet</h1>",
+    "<p>Scan with Delta Chat, or tap the button on your phone. A “Shielded Wallet” chat appears with the wallet in it.</p>",
+    "<canvas id=qr width=560 height=560></canvas><a class=open id=open href='#'>Open in Delta Chat</a><div id=state></div>",
+    "<script>",
+    include_str!("../../../web/client/src/qr-encoder.js"),
+    "</script><script>",
+    "let shown=null;",
+    "async function tick(){try{const r=await fetch('/link',{cache:'no-store'});const cur=await r.json();",
+    "if(!cur){document.getElementById('state').textContent='No wallet ready right now; one moment.';return;}",
+    "if(shown&&shown.group!==cur.group){document.getElementById('state').textContent='Joined. Here is the next one.';}",
+    "if(!shown||shown.group!==cur.group){shown=cur;QrCode.render({text:cur.link,size:560,ecLevel:'M',fill:'#2b1d3a',background:'#fff',quiet:1},document.getElementById('qr'));",
+    "document.getElementById('open').href=cur.link;}}catch(e){document.getElementById('state').textContent='The bridge is not answering.';}}",
+    "tick();setInterval(tick,3000);",
+    "</script>",
+);
 
 impl Bridge {
     async fn on_event(&mut self, event: EventType) {
@@ -199,17 +277,23 @@ impl Bridge {
                     eprintln!("bridge: app updates: {e}");
                 }
             }
-            // Someone joined through the invite: they get their wallet group
-            // and the app in it at once.
+            // Someone joined, through the bridge's own invite or a wallet
+            // group's link: they get their wallet group and the app in it.
             EventType::SecurejoinInviterProgress {
                 contact_id,
                 chat_id,
+                chat_type,
                 progress: 1000,
-                ..
             } if contact_id != ContactId::SELF => {
-                if let Err(e) = self.welcome(chat_id).await {
+                let joined = if chat_type == Chattype::Group {
+                    self.joined_group(contact_id, chat_id).await
+                } else {
+                    self.welcome(chat_id).await
+                };
+                if let Err(e) = joined {
                     eprintln!("bridge: sending the app: {e}");
                 }
+                self.fill_pool().await;
             }
             // Another bridge's invite we joined is through: send what waited.
             EventType::SecurejoinJoinerProgress {
@@ -252,6 +336,68 @@ impl Bridge {
             0 => bail!("the chat has no person in it"),
             n => bail!("the chat has {n} people; a wallet chat has one owner"),
         }
+    }
+
+    /// A person who joined a wallet group through its link, from the page:
+    /// the group is theirs, with the app already in it, and no word to
+    /// anyone. A link that was used twice puts a second person in a group
+    /// that has one: they are moved to a group of their own.
+    async fn joined_group(&mut self, contact_id: ContactId, chat_id: ChatId) -> anyhow::Result<()> {
+        self.pool.retain(|(id, _)| *id != chat_id);
+        self.publish_pool();
+        let joiner = Contact::get_by_id(&self.ctx, contact_id).await?;
+        match self.peer_of(chat_id).await {
+            Ok(owner) if owner.id == contact_id => {
+                self.wallets.insert(contact_id, chat_id);
+                self.ensure_app(chat_id).await?;
+                self.tell_owner(chat_id).await;
+                eprintln!("bridge: {} joined their wallet group", joiner.get_addr());
+            }
+            _ => {
+                chat::remove_contact_from_chat(&self.ctx, chat_id, contact_id).await?;
+                let home = self.make_group(&joiner).await?;
+                self.send_app(home).await?;
+                eprintln!(
+                    "bridge: {} joined a group already taken; moved to one of their own",
+                    joiner.get_addr()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Wallet groups kept ready for the page: each made, given the app, and
+    /// linked, until there are `pool_size` of them.
+    async fn fill_pool(&mut self) {
+        while self.pool.len() < self.pool_size {
+            let made = async {
+                let home = chat::create_group(&self.ctx, WALLET_GROUP).await?;
+                self.post_app(home).await?;
+                let link = securejoin::get_securejoin_qr(&self.ctx, Some(home)).await?;
+                anyhow::Ok((home, link))
+            }
+            .await;
+            match made {
+                Ok(ready) => {
+                    eprintln!("bridge: a wallet group is ready for the page");
+                    self.pool.push(ready);
+                }
+                Err(e) => {
+                    eprintln!("bridge: making a wallet group for the page: {e}");
+                    break;
+                }
+            }
+        }
+        self.publish_pool();
+    }
+
+    fn publish_pool(&self) {
+        let view = self
+            .pool
+            .iter()
+            .map(|(id, link)| (id.to_u32(), link.clone()))
+            .collect();
+        let _ = self.pool_view.send(view);
     }
 
     /// A person who just reached the bridge through its invite: their wallet
@@ -337,6 +483,42 @@ impl Bridge {
         Ok(found)
     }
 
+    /// The app message posted into a chat, with nothing said to anyone yet
+    /// (a pool group has no owner to tell).
+    async fn post_app(&mut self, chat_id: ChatId) -> anyhow::Result<MsgId> {
+        let mut msg = Message::new(Viewtype::Webxdc);
+        msg.set_file_and_deduplicate(&self.ctx, &self.xdc, Some("shielded-wallet.xdc"), None)
+            .with_context(|| format!("reading the mini-app {}", self.xdc.display()))?;
+        msg.set_text(WELCOME.to_owned());
+        let msg_id = chat::send_msg(&self.ctx, chat_id, &mut msg).await?;
+        self.apps.insert(chat_id.to_u32(), msg_id);
+        self.seen.remove(&msg_id.to_u32());
+        Ok(msg_id)
+    }
+
+    /// The app in a chat told whose it is: its owner's address (it stamps
+    /// requests with it) and this bridge's invite (so others can reach the
+    /// owner through it). Nothing without an owner in the chat.
+    async fn tell_owner(&mut self, chat_id: ChatId) {
+        let (Some(app), Ok(peer)) = (
+            self.apps.get(&chat_id.to_u32()).copied(),
+            self.peer_of(chat_id).await,
+        ) else {
+            return;
+        };
+        self.push(
+            app,
+            json!({
+                "me": peer.get_addr(),
+                "name": peer.get_display_name(),
+                "bridge": self.invite,
+            }),
+            None,
+        )
+        .await;
+        eprintln!("bridge: app sent to {}", peer.get_addr());
+    }
+
     /// The app message in a chat, sent now if there is none.
     async fn ensure_app(&mut self, chat_id: ChatId) -> anyhow::Result<MsgId> {
         if let Some(id) = self.apps.get(&chat_id.to_u32()) {
@@ -352,27 +534,8 @@ impl Bridge {
     /// A fresh app into a chat, whatever is there already: each instance is
     /// its own wallet, so this is what `/wallet` asks for.
     async fn send_app(&mut self, chat_id: ChatId) -> anyhow::Result<MsgId> {
-        let mut msg = Message::new(Viewtype::Webxdc);
-        msg.set_file_and_deduplicate(&self.ctx, &self.xdc, Some("shielded-wallet.xdc"), None)
-            .with_context(|| format!("reading the mini-app {}", self.xdc.display()))?;
-        msg.set_text(WELCOME.to_owned());
-        let msg_id = chat::send_msg(&self.ctx, chat_id, &mut msg).await?;
-        self.apps.insert(chat_id.to_u32(), msg_id);
-        self.seen.remove(&msg_id.to_u32());
-        // The app needs its owner's address (it stamps requests with it) and
-        // this bridge's invite (so others can reach the owner through it).
-        let peer = self.peer_of(chat_id).await?;
-        self.push(
-            msg_id,
-            json!({
-                "me": peer.get_addr(),
-                "name": peer.get_display_name(),
-                "bridge": self.invite,
-            }),
-            None,
-        )
-        .await;
-        eprintln!("bridge: app sent to {}", peer.get_addr());
+        let msg_id = self.post_app(chat_id).await?;
+        self.tell_owner(chat_id).await;
         Ok(msg_id)
     }
 
@@ -540,6 +703,13 @@ impl Bridge {
                 let payload = a.get("payload").cloned().ok_or("relay needs `payload`")?;
                 self.relay(peer, &to, to_key.as_deref(), via.as_deref(), payload)
                     .await?;
+                Ok(Value::Bool(true))
+            }
+            // A fresh app into the owner's wallet chat (what `/wallet` does),
+            // asked from inside the app: no word to the bridge needed.
+            "refresh" => {
+                let (home, _) = self.wallet_chat(peer).await.map_err(|e| e.to_string())?;
+                self.send_app(home).await.map_err(|e| e.to_string())?;
                 Ok(Value::Bool(true))
             }
             "ping" => Ok(Value::Bool(true)),

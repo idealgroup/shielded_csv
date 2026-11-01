@@ -1500,6 +1500,14 @@ async function saveBackup() {
   await globalThis.webxdc.sendToChat({ text: BACKUP_TEXT, file: { name: BACKUP_NAME, base64: toBase64(file) } });
 }
 
+// A fresh copy of the app into the wallet chat (a newer build, say), with
+// this wallet's backup sent to Saved Messages first: the new app starts
+// empty, and Restore there brings everything over. No word to the bridge.
+async function freshApp() {
+  await saveBackup();
+  await bridge.call("refresh");
+}
+
 // The backup file, picked from Saved Messages through the host (an app
 // reads no chat itself), opened with the words.
 async function restoreBackup(words) {
@@ -1575,6 +1583,7 @@ export {
   restoreBackup,
   restoreBackupFile,
   saveBackup,
+  freshApp,
   crumb,
   lastStop,
   checkCourier,

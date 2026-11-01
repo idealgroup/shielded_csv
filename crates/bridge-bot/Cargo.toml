@@ -19,6 +19,8 @@ deltachat = { git = "https://github.com/chatmail/core", tag = "v2.66.0" }
 socket2 = { version = "0.5", features = ["all"] }
 reqwest.workspace = true
 tokio.workspace = true
+# The page that hands out wallet-group join links (`--listen`).
+axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
