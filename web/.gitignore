@@ -9,3 +9,4 @@ client/pkg/
 dist/
 dist-xdc/
 dist-xdc-bridge/
+test/.build/

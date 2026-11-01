@@ -82,6 +82,14 @@ with Nix; outside Nix, set the documented compiler/header variables.
 loads; CI builds it and the app bundle on every pull request. Report a
 missing toolchain as an unrun check. A build alone is not a browser runtime test.
 
+`npm test` (in `web/`) runs the chat wallet end to end in Node: two apps in
+worker threads on the real wallet module and wasm, a bridge between them
+answering as the Rust bridge does, and the local node under them (started
+from `target/{release,debug}/glass` or `$GLASS_BIN` when none is running). It
+covers what the Rust tests cannot: the app's own cycles, their timing, and the
+hand-over of a proof from the payer's app to the payee's, with an app closed
+and opened again. See `web/test/` and [the chat wallet guide](docs/chat-wallet.md).
+
 ## Changes and handoffs
 
 1. State the intended behavior and acceptance check. Trace callers across the

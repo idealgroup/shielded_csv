@@ -165,7 +165,7 @@ export function parseRequest(s, hrp) {
   if (/^[0-9a-f]{64}$/i.test(trimmed)) return { address: trimmed.toLowerCase(), courier: null, amount: null, memo: null, reply: null, chat: null };
   const { hrp: found, bytes } = decode(trimmed);
   if (found !== hrp) throw new Error(`a request for another network (${found}, not ${hrp})`);
-  const out = { address: null, courier: null, amount: null, memo: null, reply: null, chat: null };
+  const out = { address: null, courier: null, amount: null, memo: null, reply: null, chat: null, key: null };
   let at = 0;
   let last = -1;
   while (at < bytes.length) {
@@ -184,6 +184,7 @@ export function parseRequest(s, hrp) {
     else if (type === 7) out.memo = decoder.decode(value);
     else if (type === 9) out.reply = decoder.decode(value);
     else if (type === 11) out.chat = decoder.decode(value);
+    else if (type === 13) out.key = hex(value);
     else if (type % 2 === 0) throw new Error(`unknown record ${type}`);
   }
   if (!out.address) throw new Error("not a payment request: no address");

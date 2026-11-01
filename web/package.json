@@ -8,7 +8,8 @@
     "build:xdc-bridge": "node build-xdc.mjs --bridge",
     "dev:xdc": "node xdc/dev/serve.mjs",
     "dev:xdc-bridge": "node xdc/dev/serve.mjs --bridge",
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "dotenv": "^17.4.2"
@@ -16,6 +17,7 @@
   "devDependencies": {
     "@tailwindcss/cli": "^4.3.3",
     "esbuild": "^0.28.0",
+    "fake-indexeddb": "^6.2.7",
     "jsqr": "1.4.0",
     "motion": "^12.43.0",
     "react": "^19.3.1",

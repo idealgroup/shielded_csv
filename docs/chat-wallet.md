@@ -542,6 +542,15 @@ and Create makes a wallet inside the app.
   fills the field; a request pasted or sent in by a contact fills it too.
   The browser wallet's scanner and invite are not there: a mini-app gets no
   camera, and the card does what the invite did.
+- **Tests.** `npm test` in `web/` drives this flow end to end in Node
+  (`web/test/`): Alice's and Bob's apps as worker threads running the real
+  wallet module and wasm with the browser globals stubbed, a bridge in the
+  main thread answering `me`, `http` (proxied to the local node) and `relay`
+  as the Rust bridge does, cards forwarded as `contact` pushes. One scenario
+  pays and expects the proof handed over within seconds while the payer's
+  app is open; the other closes the payer's app the instant the slide is
+  done, checks the payee gets nothing, reopens it and expects the hand-over
+  then. These found the hand-over gap the Rust unit tests could not see.
 - **A payment just made is chased to its hand-over.** The payee's wallet
   gets the proof only once the ledger holds the publication, the payer's
   wallet has ratcheted on it and a cycle has relayed the proof; the
