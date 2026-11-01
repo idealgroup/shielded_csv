@@ -42,6 +42,10 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(180);
 const CARD_PREFIX: &str = "Shielded Wallet contact:";
 /// A payload handed from one bridge to another, as a text message.
 const ENVELOPE_PREFIX: &str = "glass-bridge/1 ";
+/// A card whose link is a group's, kept in that group as the bridge's own
+/// message (a member joining later never receives it): whoever joins gets
+/// the card's owner as a contact, at every join and across restarts.
+const OFFER_PREFIX: &str = "glass-bridge/offer ";
 const WELCOME: &str = "This is your Shielded Wallet. Open the app above to create your wallet; \
     it stays on this device, and the bridge only carries its messages. To start over, leave \
     this group: deleting the chat alone keeps you in it.";
@@ -124,9 +128,6 @@ struct Bridge {
     pool_size: usize,
     /// The pool as the page sees it: `(group id, link)` pairs.
     pool_view: tokio::sync::watch::Sender<Vec<(u32, String)>>,
-    /// Groups whose link went into someone's contact card (`link`), with the
-    /// card: whoever joins through it gets the sender as a contact.
-    offers: HashMap<ChatId, Card>,
 }
 
 #[tokio::main]
@@ -203,7 +204,6 @@ async fn main() -> anyhow::Result<()> {
         pool: Vec::new(),
         pool_size: if args.listen.is_some() { args.pool } else { 0 },
         pool_view,
-        offers: HashMap::new(),
     };
     if let Some(listen) = &args.listen {
         bridge.fill_pool().await;
@@ -363,7 +363,7 @@ impl Bridge {
     async fn joined_group(&mut self, contact_id: ContactId, chat_id: ChatId) -> anyhow::Result<()> {
         self.pool.retain(|(id, _)| *id != chat_id);
         self.publish_pool();
-        let offer = self.offers.remove(&chat_id);
+        let offer = self.offer_in(chat_id).await?;
         let joiner = Contact::get_by_id(&self.ctx, contact_id).await?;
         let app = if let Some(home) = self.other_wallet(&joiner, chat_id).await? {
             // A wallet of theirs already: the link in a friend's card was
@@ -422,6 +422,23 @@ impl Bridge {
             );
         }
         Ok(())
+    }
+
+    /// The card whose link is this group's, from the bridge's own message in
+    /// it (`OFFER_PREFIX`), if any.
+    async fn offer_in(&self, chat_id: ChatId) -> anyhow::Result<Option<Card>> {
+        let mut found = None;
+        for item in chat::get_chat_msgs(&self.ctx, chat_id).await? {
+            if let ChatItem::Message { msg_id } = item
+                && let Ok(msg) = Message::load_from_db(&self.ctx, msg_id).await
+                && msg.get_from_id() == ContactId::SELF
+                && let Some(line) = msg.get_text().strip_prefix(OFFER_PREFIX)
+                && let Some(card) = parse_card(line)
+            {
+                found = Some(card);
+            }
+        }
+        Ok(found)
     }
 
     /// A wallet group of the owner's other than `except`: one with an app,
@@ -822,7 +839,10 @@ impl Bridge {
                 let line = a["card"].as_str().ok_or("link needs the `card` line")?;
                 let card = parse_card(line).ok_or("that is not a card line")?;
                 let (home, link) = self.take_group().await.map_err(|e| e.to_string())?;
-                self.offers.insert(home, card);
+                chat::send_text_msg(&self.ctx, home, format!("{OFFER_PREFIX}{}", line.trim()))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                eprintln!("bridge: a group link went into {}'s card", card.name);
                 Ok(Value::String(link))
             }
             // A fresh app into the owner's wallet chat (what `/wallet` does),

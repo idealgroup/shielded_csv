@@ -504,9 +504,12 @@ and Create makes a wallet inside the app.
   some Macs), with a caption saying to forward it to one's Shielded Wallet
   and, for a reader who has none yet, a link to tap. That link is a wallet
   group's: the app asks the bridge for one (`link`, with the card line),
-  the bridge takes a group made ahead (see below) and keeps the card with
-  it, and whoever joins through the link gets the app posted into the
-  group and the sender pushed in as a contact; their app sends its card
+  the bridge takes a group made ahead (see below) and keeps the card line
+  in that group as a message of its own (`glass-bridge/offer …`; a member
+  joining later never receives it, and the bridge reads its own history,
+  so it holds across restarts and repeated joins), and whoever joins
+  through the link gets the app posted into the group and the sender
+  pushed in as a contact; their app sends its card
   back once the wallet is made (a push before then waits). Someone who has
   a wallet already and taps it is taken out of that group and gets the
   contact in their own app instead. The bridge's own invite is the link
