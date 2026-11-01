@@ -53,7 +53,7 @@ export function formatBtc(amount) {
   return `${SIGN} ` + Number(amount).toLocaleString("en-US").replace(/,/g, " ");
 }
 
-export function WalletFrame({ tab, dir = 1, onSelect, top, corner = null, foot, children }) {
+export function WalletFrame({ tab, dir = 1, onSelect, top, corner = null, cornerLeft = null, foot, children }) {
   // The page never scrolls: the wallet is a block as tall as a small phone's
   // screen allows, centred, so a taller screen pads it above and below rather
   // than stretching it. Each tab's top section, its pane, the tab's own two
@@ -68,7 +68,9 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, corner = null, foot, 
             a digit rolling above or below the line must not be cut. */}
         <div className="relative h-[92px] shrink-0 overflow-x-clip">
           {top}
-          {/* A button in the top right corner (the mini-app's Contacts). */}
+          {/* Buttons in the top corners (the mini-app's Backup key at the
+              left, its Contacts at the right), on every tab. */}
+          {cornerLeft && <div className="absolute top-0 left-0 z-10">{cornerLeft}</div>}
           {corner && <div className="absolute top-0 right-0 z-10">{corner}</div>}
         </div>
         <div className="h-2 shrink-0" />
@@ -202,7 +204,17 @@ const EXPLORE_ICON =
 
 // At the foot, behind a hold: backing up is rare, and holding guards the
 // 12 words against an accidental tap.
-export function BackupWordsButton({ onClick }) {
+export function BackupWordsButton({ onClick, compact = false }) {
+  // `compact`: the key alone, held, for a corner of the frame (the mini-app
+  // has it at the top left of every tab).
+  if (compact)
+    return (
+      <HoldToConfirm onConfirm={onClick} duration={1000} resetAfter={600} confirmLabel="" label="Hold for backup" faceClassName="px-0" className="h-8! w-8! px-0!">
+        <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[16px]">
+          <path d={KEY_ICON} />
+        </svg>
+      </HoldToConfirm>
+    );
   return (
     <HoldToConfirm
       onConfirm={onClick}

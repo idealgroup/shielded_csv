@@ -570,6 +570,11 @@ and Create makes a wallet inside the app.
   shows its 12 words before anything else, to write down or send to Saved
   Messages the same way (the sandbox's clipboard copies nothing); Backup
   shows them again.
+- **The corners.** On every tab the frame's top left holds the Backup key
+  (held for a second, as before: the words, Save backup, Restore, Fresh
+  app) and its top right the Contacts menu, except on Send, whose own
+  person button beside the field picks whom to pay. On Request the menu's
+  Ask starts from the amount and message the page shows.
 - **Three lists.** Activity shows everything by time: payments sent and
   received, requests other wallets sent this one (each row with Pay and
   Decline; one not signed by a known contact says so and cannot be paid),

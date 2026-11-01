@@ -797,26 +797,6 @@ function ContactPicker({ contacts, onPick }) {
   );
 }
 
-// Request's way to ask someone (mini-app): the bots this owner's bot is
-// paired with, `[{ id, name }]`, in a modal like Send's address book, with
-// Add contact under them (alone, with a word on it, while there are none):
-// it hands this wallet's invite to a human chat, whose reader forwards it
-// to their wallet, and both wallets become contacts.
-
-function AskContact({ contacts, onPick }) {
-  return (
-    <ContactChooser
-      contacts={contacts}
-      onPick={onPick}
-      title="Ask for a payment"
-      trigger={(open) => (
-        <TextAction icon={PERSON_ICON} onClick={open}>
-          Ask
-        </TextAction>
-      )}
-    />
-  );
-}
 
 // Send's way to pay a contact (mini-app) with no request at hand: the same
 // list, behind the person button where the browser wallet has its address
@@ -905,7 +885,7 @@ function AddContact({ render }) {
 // Pay (Send with them chosen; the bots settle the request between them) and
 // Ask (an amount and a message, sent to their wallet as a request), and Add
 // contact at the bottom, alone with a word on it while there are none.
-function ContactsMenu({ contacts, onPay, onAsk, onAsked }) {
+function ContactsMenu({ contacts, onPay, onAsk, onAsked, askStart = null }) {
   const [open, setOpen] = useState(false);
   const [asking, setAsking] = useState(null);
   const pick = (action) => () => {
@@ -955,21 +935,22 @@ function ContactsMenu({ contacts, onPay, onAsk, onAsked }) {
           )}
         />
       </Popover>
-      <AskPrompt contact={asking} onClose={() => setAsking(null)} onAsk={onAsk} onAsked={onAsked} />
+      <AskPrompt contact={asking} onClose={() => setAsking(null)} onAsk={onAsk} onAsked={onAsked} start={askStart} />
     </>
   );
 }
 
 // Ask a contact for a payment: the amount (none: any) and a message, in a
 // modal like the backup words; `requestFrom` sends the request to their wallet.
-function AskPrompt({ contact, onClose, onAsk, onAsked }) {
+// `start`: the amount and message to begin with (what Request shows).
+function AskPrompt({ contact, onClose, onAsk, onAsked, start = null }) {
   const [amount, setAmount] = useState("");
   const [memo, setMemo] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => {
-    setAmount("");
-    setMemo("");
+    setAmount(start?.amount ? String(start.amount) : "");
+    setMemo(start?.memo || "");
     setError("");
   }, [contact]);
   const ask = async (event) => {
@@ -1219,7 +1200,7 @@ function SendFlow({ start, balance, price, header, contacts, chatContacts = [], 
   const side = reduced ? 0 : mode === "pad" ? -1 : 1;
   const top =
     mode === "pad" ? (
-      <Slide key="pad" dir={side} className="absolute inset-0 flex items-start gap-2">
+      <Slide key="pad" dir={side} className={`absolute inset-0 flex items-start gap-2 ${XDC ? "pl-10" : ""}`}>
         <FloatingLabelInput
           label={many ? `Payment ${at + 1} of ${payments.length}` : recipient?.contact ? "Contact" : "Payment request"}
           value={recipient?.contact ? recipient.contact.name : address}
@@ -1734,18 +1715,6 @@ function RequestPanel({ request, link, requests, inbox = [], price, header, foot
   // message on show; the line under the QR says so for a moment.
   const [note, setNote] = useState("");
   const noteTimer = useRef(null);
-  const askContact = async (contact) => {
-    if (TYPED) await commitTyped();
-    const sum = TYPED ? amount.sats || null : (taking ?? shown?.amount ?? null);
-    try {
-      await onAsk(contact, sum || null, (saying ?? shown?.memo) || null);
-      setNote(`Asked ${contact.name} for ${sum ? formatBtc(sum) : "any amount"}`);
-    } catch (e) {
-      setNote(uiError(e, "Could not ask"));
-    }
-    clearTimeout(noteTimer.current);
-    noteTimer.current = setTimeout(() => setNote(""), 3000);
-  };
   // The QR as large as the page leaves room for: its width, less the card's
   // frame, and its height, less the line under it.
   const qrPage = useRef(null);
@@ -1775,7 +1744,7 @@ function RequestPanel({ request, link, requests, inbox = [], price, header, foot
   // shrinks to the width of the top section (less the button's padding).
   const figure = useFit(44, (el) => el.closest("button").parentElement, 24);
   const top = (
-    <div className="flex h-full items-center justify-center pb-4">
+    <div className={`flex h-full items-center justify-center pb-4 ${XDC ? "px-10" : ""}`}>
       <PressDepth
         depth={0}
         tilt={3}
@@ -1918,7 +1887,6 @@ function RequestPanel({ request, link, requests, inbox = [], price, header, foot
                       {status === "copied" ? "Copied" : "Copy"}
                     </TextAction>
                   )}
-                  {XDC && <AskContact contacts={askable} onPick={askContact} />}
                 </>
               )}
             </Swap>
@@ -2329,7 +2297,7 @@ const SAVED_NOTE = "If it waits as a draft, tap send; on a computer, pick the ch
 // collapse as it fades.
 // `intro`: a wallet just made shows its words unasked, once, to be copied
 // and kept somewhere safe before anything else; `onIntroDone` when closed.
-function BackupWords({ intro = false, onIntroDone, onRestore }) {
+function BackupWords({ intro = false, onIntroDone, onRestore, compact = false }) {
   const [words, setWords] = useState(null);
   const [open, setOpen] = useState(false);
   // Focus starts on the words, not on × with a ring around it.
@@ -2366,7 +2334,7 @@ function BackupWords({ intro = false, onIntroDone, onRestore }) {
   const [restoring, setRestoring] = useState(false);
   return (
     <>
-      <BackupWordsButton onClick={show} />
+      <BackupWordsButton onClick={show} compact={compact} />
       <Modal
         open={open}
         onClose={close}
@@ -3208,10 +3176,22 @@ function App() {
               tab={tab}
               dir={shift}
               onSelect={selectTab}
-              corner={XDC && tab === "activity" ? <ContactsMenu contacts={chatContacts} onPay={(c) => openSend("", null, 0, null, c)} onAsk={askContact} onAsked={noteFromContacts} /> : null}
+              cornerLeft={XDC ? <BackupWords compact intro={firstWords} onIntroDone={() => setFirstWords(false)} onRestore={(words) => replaceWith(wallet.restoreBackup(words))} /> : null}
+              corner={
+                XDC && tab !== "send" ? (
+                  <ContactsMenu
+                    contacts={chatContacts}
+                    onPay={(c) => openSend("", null, 0, null, c)}
+                    onAsk={askContact}
+                    onAsked={noteFromContacts}
+                    // On Request, Ask starts from what the page shows.
+                    askStart={tab === "request" ? (requests.find((e) => e.request === request) ?? null) : null}
+                  />
+                ) : null
+              }
               foot={
                 tab === "activity" ? (
-                  <WalletCorners backup={<BackupWords intro={firstWords} onIntroDone={() => setFirstWords(false)} onRestore={(words) => replaceWith(wallet.restoreBackup(words))} />} />
+                  XDC ? null : <WalletCorners backup={<BackupWords intro={firstWords} onIntroDone={() => setFirstWords(false)} onRestore={(words) => replaceWith(wallet.restoreBackup(words))} />} />
                 ) : tab === "request" ? (
                   <div ref={(el) => el && setRequestFoot(el)} className="contents" />
                 ) : null
