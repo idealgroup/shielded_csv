@@ -2297,7 +2297,7 @@ const SAVED_NOTE = "If it waits as a draft, tap send; on a computer, pick the ch
 // collapse as it fades.
 // `intro`: a wallet just made shows its words unasked, once, to be copied
 // and kept somewhere safe before anything else; `onIntroDone` when closed.
-function BackupWords({ intro = false, onIntroDone, onRestore, compact = false }) {
+function BackupWords({ intro = false, onIntroDone, onRestore, compact = false, onHint }) {
   const [words, setWords] = useState(null);
   const [open, setOpen] = useState(false);
   // Focus starts on the words, not on × with a ring around it.
@@ -2334,7 +2334,7 @@ function BackupWords({ intro = false, onIntroDone, onRestore, compact = false })
   const [restoring, setRestoring] = useState(false);
   return (
     <>
-      <BackupWordsButton onClick={show} compact={compact} />
+      <BackupWordsButton onClick={show} compact={compact} onAbort={onHint} />
       <Modal
         open={open}
         onClose={close}
@@ -3176,7 +3176,17 @@ function App() {
               tab={tab}
               dir={shift}
               onSelect={selectTab}
-              cornerLeft={XDC ? <BackupWords compact intro={firstWords} onIntroDone={() => setFirstWords(false)} onRestore={(words) => replaceWith(wallet.restoreBackup(words))} /> : null}
+              cornerLeft={
+                XDC ? (
+                  <BackupWords
+                    compact
+                    intro={firstWords}
+                    onIntroDone={() => setFirstWords(false)}
+                    onRestore={(words) => replaceWith(wallet.restoreBackup(words))}
+                    onHint={() => noteFromContacts("Hold the key for a second to open Backup")}
+                  />
+                ) : null
+              }
               corner={
                 XDC && tab !== "send" ? (
                   <ContactsMenu
