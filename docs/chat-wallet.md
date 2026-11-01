@@ -594,11 +594,13 @@ and Create makes a wallet inside the app.
   figure opens the pad, Done making the request, as in the browser wallet.
   Send's list of sends is shown only where there is no pad, since a phone
   has no room for both; Activity has them all.
-- **Send pays a contact or a pasted request.** The person button on Send
-  opens the contact list (with Add contact when it is empty) and the pick
-  fills the field; a request pasted or sent in by a contact fills it too.
-  The browser wallet's scanner and invite are not there: a mini-app gets no
-  camera, and the card does what the invite did.
+- **Send pays a contact or a request from Activity.** The chat wallet's
+  Send has no request box: the person button at its top right opens the
+  contact list (with Add contact when it is empty), and a request another
+  wallet sent is paid from its row in Activity, which opens Send with it.
+  The pane says which payee is chosen. The browser wallet's box, paste,
+  scanner and invite are not there: a mini-app gets no camera nor a
+  reliable clipboard, and the card does what the invite did.
 - **Tests.** `npm test` in `web/` drives this flow end to end in Node
   (`web/test/`): Alice's and Bob's apps as worker threads running the real
   wallet module and wasm with the browser globals stubbed, a bridge in the

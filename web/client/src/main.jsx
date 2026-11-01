@@ -1199,8 +1199,14 @@ function SendFlow({ start, balance, price, header, contacts, chatContacts = [], 
   // left; with reduced motion they only fade.
   const side = reduced ? 0 : mode === "pad" ? -1 : 1;
   const top =
-    mode === "pad" ? (
-      <Slide key="pad" dir={side} className={`absolute inset-0 flex items-start gap-2 ${XDC ? "pl-10" : ""}`}>
+    mode === "pad" && XDC ? (
+      // The chat wallet has no request box: a payee is a contact picked here,
+      // or a request Activity's Pay brought along; the pane shows which.
+      <Slide key="pad" dir={side} className="absolute inset-0 flex items-start justify-end">
+        <PayContact contacts={chatContacts} onPick={pickContact} />
+      </Slide>
+    ) : mode === "pad" ? (
+      <Slide key="pad" dir={side} className="absolute inset-0 flex items-start gap-2">
         <FloatingLabelInput
           label={many ? `Payment ${at + 1} of ${payments.length}` : recipient?.contact ? "Contact" : "Payment request"}
           value={recipient?.contact ? recipient.contact.name : address}
@@ -1321,6 +1327,9 @@ function SendFlow({ start, balance, price, header, contacts, chatContacts = [], 
                 <div className="flex max-w-full flex-col items-start gap-0.5 text-[13px]">
                   <span className="font-medium">{recipient.contact.name}</span>
                 </div>
+              )}
+              {XDC && !recipient && (
+                <p className="text-[13px]">{recipientError || "Pick a contact at the top right, or Pay a request from Activity."}</p>
               )}
             </div>
             <AmountLine
