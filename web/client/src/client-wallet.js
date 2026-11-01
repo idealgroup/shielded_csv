@@ -1059,8 +1059,8 @@ function cardLine(name, addr, pay) {
   return `${CARD_PREFIX} ${name} <${addr}> ${pay}`;
 }
 
-function cardNote(invite) {
-  return `Forward this message to your Shielded Wallet to add me as a contact. No wallet yet? Tap ${invite} and the Shielded Relay Bot sets one up; then forward this there.`;
+function cardNote(link) {
+  return `Forward this message to your Shielded Wallet to add me as a contact. No wallet yet? Tap ${link}: a Shielded Wallet chat appears with the wallet in it, and me in its contacts.`;
 }
 
 async function contactCard() {
@@ -1077,7 +1077,10 @@ async function contactCard() {
   if (addr && invite) {
     const line = cardLine(bridge.myName() || addr, addr, await freshRequest());
     if (globalThis.fakeBridge) globalThis.fakeBridge.lastCard = line;
-    card = { text: cardNote(invite), file: { name: CARD_FILE, base64: toBase64(await qrPng(line)) } };
+    // The note's link joins a wallet group made for this card, with us in
+    // it as a contact; the bridge's own invite when it has none to give.
+    const link = (await bridge.call("link", { card: line }).catch(() => null)) || invite;
+    card = { text: cardNote(link), file: { name: CARD_FILE, base64: toBase64(await qrPng(line)) } };
   } else {
     card = { text: String(await bridge.call("card", { key })), file: null };
   }

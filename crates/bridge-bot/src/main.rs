@@ -123,6 +123,9 @@ struct Bridge {
     pool_size: usize,
     /// The pool as the page sees it: `(group id, link)` pairs.
     pool_view: tokio::sync::watch::Sender<Vec<(u32, String)>>,
+    /// Groups whose link went into someone's contact card (`link`), with the
+    /// card: whoever joins through it gets the sender as a contact.
+    offers: HashMap<ChatId, Card>,
 }
 
 #[tokio::main]
@@ -199,6 +202,7 @@ async fn main() -> anyhow::Result<()> {
         pool: Vec::new(),
         pool_size: if args.listen.is_some() { args.pool } else { 0 },
         pool_view,
+        offers: HashMap::new(),
     };
     if let Some(listen) = &args.listen {
         bridge.fill_pool().await;
@@ -345,39 +349,112 @@ impl Bridge {
     async fn joined_group(&mut self, contact_id: ContactId, chat_id: ChatId) -> anyhow::Result<()> {
         self.pool.retain(|(id, _)| *id != chat_id);
         self.publish_pool();
+        let offer = self.offers.remove(&chat_id);
         let joiner = Contact::get_by_id(&self.ctx, contact_id).await?;
-        match self.peer_of(chat_id).await {
-            Ok(owner) if owner.id == contact_id => {
-                self.wallets.insert(contact_id, chat_id);
-                self.ensure_app(chat_id).await?;
-                self.tell_owner(chat_id).await;
-                eprintln!("bridge: {} joined their wallet group", joiner.get_addr());
+        let app = if let Some(home) = self.other_wallet(&joiner, chat_id).await? {
+            // A wallet of theirs already: the link in a friend's card was
+            // tapped by someone who has one. The group they joined is not
+            // theirs; the card's sender becomes a contact where they are.
+            chat::remove_contact_from_chat(&self.ctx, chat_id, contact_id).await?;
+            eprintln!(
+                "bridge: {} has a wallet already; the group link only adds the contact",
+                joiner.get_addr()
+            );
+            self.ensure_app(home).await?
+        } else {
+            match self.peer_of(chat_id).await {
+                Ok(owner) if owner.id == contact_id => {
+                    self.wallets.insert(contact_id, chat_id);
+                    let app = self.ensure_app(chat_id).await?;
+                    self.tell_owner(chat_id).await;
+                    eprintln!("bridge: {} joined their wallet group", joiner.get_addr());
+                    app
+                }
+                _ => {
+                    chat::remove_contact_from_chat(&self.ctx, chat_id, contact_id).await?;
+                    let home = self.make_group(&joiner).await?;
+                    eprintln!(
+                        "bridge: {} joined a group already taken; moved to one of their own",
+                        joiner.get_addr()
+                    );
+                    self.send_app(home).await?
+                }
             }
-            _ => {
-                chat::remove_contact_from_chat(&self.ctx, chat_id, contact_id).await?;
-                let home = self.make_group(&joiner).await?;
-                self.send_app(home).await?;
-                eprintln!(
-                    "bridge: {} joined a group already taken; moved to one of their own",
-                    joiner.get_addr()
-                );
-            }
+        };
+        if let Some(card) = offer {
+            let name = card.name.clone();
+            self.push_contact(app, &card).await;
+            eprintln!(
+                "bridge: {} starts with {name} as a contact",
+                joiner.get_addr()
+            );
         }
         Ok(())
+    }
+
+    /// A wallet group of the owner's other than `except`: one with an app,
+    /// where they are the one person.
+    async fn other_wallet(
+        &mut self,
+        owner: &Contact,
+        except: ChatId,
+    ) -> anyhow::Result<Option<ChatId>> {
+        let list = Chatlist::try_load(&self.ctx, 0, None, Some(owner.id)).await?;
+        for i in 0..list.len() {
+            let chat_id = list.get_chat_id(i)?;
+            if chat_id == except {
+                continue;
+            }
+            let chat = Chat::load_from_db(&self.ctx, chat_id).await?;
+            if chat.typ == Chattype::Group
+                && self.peer_of(chat_id).await.is_ok_and(|p| p.id == owner.id)
+                && self.find_app(chat_id).await?.is_some()
+            {
+                return Ok(Some(chat_id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// A card's owner pushed into an app as a contact, as a forwarded card is.
+    async fn push_contact(&self, app: MsgId, card: &Card) {
+        self.push(
+            app,
+            json!({ "contact": {
+                "addr": card.addr, "name": card.name,
+                "key": card.key, "bridge": card.bridge,
+                "request": card.request,
+            } }),
+            Some(format!("{} is now a contact", card.name)),
+        )
+        .await;
+    }
+
+    /// A ready wallet group for a card: the first in the pool, or one made
+    /// now, the pool filled again after.
+    async fn take_group(&mut self) -> anyhow::Result<(ChatId, String)> {
+        if self.pool.is_empty() {
+            let ready = self.make_ready().await?;
+            self.pool.push(ready);
+        }
+        let taken = self.pool.remove(0);
+        self.fill_pool().await;
+        Ok(taken)
+    }
+
+    /// A wallet group made ahead: the app in it, and its join link.
+    async fn make_ready(&mut self) -> anyhow::Result<(ChatId, String)> {
+        let home = chat::create_group(&self.ctx, WALLET_GROUP).await?;
+        self.post_app(home).await?;
+        let link = securejoin::get_securejoin_qr(&self.ctx, Some(home)).await?;
+        Ok((home, link))
     }
 
     /// Wallet groups kept ready for the page: each made, given the app, and
     /// linked, until there are `pool_size` of them.
     async fn fill_pool(&mut self) {
         while self.pool.len() < self.pool_size {
-            let made = async {
-                let home = chat::create_group(&self.ctx, WALLET_GROUP).await?;
-                self.post_app(home).await?;
-                let link = securejoin::get_securejoin_qr(&self.ctx, Some(home)).await?;
-                anyhow::Ok((home, link))
-            }
-            .await;
-            match made {
+            match self.make_ready().await {
                 Ok(ready) => {
                     eprintln!("bridge: a wallet group is ready for the page");
                     self.pool.push(ready);
@@ -705,6 +782,16 @@ impl Bridge {
                     .await?;
                 Ok(Value::Bool(true))
             }
+            // A join link for the owner's contact card: a wallet group made
+            // ahead, which whoever has no wallet joins straight from the card
+            // and finds the owner in as a contact.
+            "link" => {
+                let line = a["card"].as_str().ok_or("link needs the `card` line")?;
+                let card = parse_card(line).ok_or("that is not a card line")?;
+                let (home, link) = self.take_group().await.map_err(|e| e.to_string())?;
+                self.offers.insert(home, card);
+                Ok(Value::String(link))
+            }
             // A fresh app into the owner's wallet chat (what `/wallet` does),
             // asked from inside the app: no word to the bridge needed.
             "refresh" => {
@@ -977,17 +1064,7 @@ impl Bridge {
                 .await?;
                 return Ok(());
             }
-            let name = contact.name.clone();
-            self.push(
-                app,
-                json!({ "contact": {
-                    "addr": contact.addr, "name": contact.name,
-                    "key": contact.key, "bridge": contact.bridge,
-                    "request": contact.request,
-                } }),
-                Some(format!("{name} is now a contact")),
-            )
-            .await;
+            self.push_contact(app, &contact).await;
             return Ok(());
         }
         if let Some(request) = find_request(&text) {

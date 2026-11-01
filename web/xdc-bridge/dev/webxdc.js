@@ -79,6 +79,10 @@
     async ping() {
       return true;
     },
+    async link(a) {
+      if (!/^Shielded Wallet contact: /.test(a?.card || "")) throw new Error("that is not a card line");
+      return INVITE;
+    },
     async refresh() {
       console.log("fake bridge: a fresh app would be posted into the chat");
       return true;

@@ -502,8 +502,15 @@ and Create makes a wallet inside the app.
   sent as a picture, the line in a QR code (a 1-bit PNG the app writes from
   the QR's module model, with no canvas: Desktop paints canvases wrong on
   some Macs), with a caption saying to forward it to one's Shielded Wallet
-  and the bridge's invite for a reader who has none yet (the bot sets a
-  wallet up on joining). The bridge reads the QR out of a forwarded picture
+  and, for a reader who has none yet, a link to tap. That link is a wallet
+  group's: the app asks the bridge for one (`link`, with the card line),
+  the bridge takes a group made ahead (see below) and keeps the card with
+  it, and whoever joins through the link finds the group with the wallet
+  in it and the sender pushed in as a contact; their app sends its card
+  back once the wallet is made (a push before then waits). Someone who has
+  a wallet already and taps it is taken out of that group and gets the
+  contact in their own app instead. The bridge's own invite is the link
+  only when it has no group to give. The bridge reads the QR out of a forwarded picture
   (`rqrr`; a JPEG recoding by the sender's Delta Chat still reads, see the
   fixtures under `crates/bridge-bot/tests`), and a text card still parses.
   No scanning is involved: a mini-app gets no camera, so the forward is the
