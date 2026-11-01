@@ -583,6 +583,12 @@ and Create makes a wallet inside the app.
   "Received from" them, and a sent one is "Paid" the payee of the request
   it paid. A payment to an address from a card shared into a chat stays
   unnamed: whoever forwarded it is unknown here. Nothing is named by hand.
+- **Amounts on a touch screen.** The mini-app types an amount into the
+  figure from a keyboard, which a phone has none of: where the pointer is
+  coarse it shows the number pad on Send, and on Request a tap on the
+  figure opens the pad, Done making the request, as in the browser wallet.
+  Send's list of sends is shown only where there is no pad, since a phone
+  has no room for both; Activity has them all.
 - **Send pays a contact or a pasted request.** The person button on Send
   opens the contact list (with Add contact when it is empty) and the pick
   fills the field; a request pasted or sent in by a contact fills it too.

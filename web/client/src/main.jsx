@@ -37,6 +37,10 @@ const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
 // Requests made with an amount, newest first:
 // `[{ request, address, amount, memo, created, paid }]`.
 const REQUESTS_KEY = "glass_requests";
+// The mini-app types an amount into the figure from a keyboard, which a
+// phone has none of: on a touch screen it shows the number pad, and
+// Request's amount is edited by a tap, as in the browser wallet.
+const TYPED = XDC && !(typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches);
 // The request Request shows, kept across tabs and reloads (its `request`).
 const SHOWN_REQUEST_KEY = "glass_shown_request";
 // Names for addresses: `{ [address hex]: { name?, request? } }`.
@@ -1057,7 +1061,7 @@ function SendFlow({ start, balance, price, header, contacts, chatContacts = [], 
   const exceeds = (value) => balance !== null && value + others > balance;
   // A request that names its amount fixes the pad.
   const amount = useAmount({ price, initial: start.amount, limit: exceeds, fixed: requested !== null });
-  useTypingKeys(amount.press, undefined, XDC);
+  useTypingKeys(amount.press, undefined, TYPED);
   const { sats, shake } = amount;
 
   // Read what was typed, pasted or scanned: a payment link or a request.
@@ -1393,13 +1397,13 @@ function SendFlow({ start, balance, price, header, contacts, chatContacts = [], 
                 )
               }
             />
-            {XDC ? null : <Keypad onPress={amount.press} />}
+            {TYPED ? null : <Keypad onPress={amount.press} />}
             <div className="mt-2">
               <SlideToConfirm onConfirm={confirm} label="Slide to send" confirmedLabel="Sent" />
             </div>
-            {/* The mini-app has no number pad here: the room under the slide
-                lists what this wallet has sent. */}
-            {XDC && transfers.some((t) => t.direction === "OUTGOING") && (
+            {/* Where the mini-app has no number pad, the room under the slide
+                lists what this wallet has sent (a phone has no room). */}
+            {TYPED && transfers.some((t) => t.direction === "OUTGOING") && (
               <div className="no-scrollbar mt-3 min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
                 <History transfers={transfers.filter((t) => t.direction === "OUTGOING")} price={price} contacts={contacts} />
               </div>
@@ -1682,7 +1686,7 @@ function RequestPanel({ request, link, requests, inbox = [], price, header, foot
   // Mini-app: the amount is typed into the figure over the QR. The QR previews
   // the typed amount at once (re-encoded locally, unsigned); Enter, Share
   // or Ask makes the real request for it. Resolves with that request.
-  const typedDiffers = () => XDC && (amount.sats || 0) !== (shown?.amount || 0);
+  const typedDiffers = () => TYPED && (amount.sats || 0) !== (shown?.amount || 0);
   const commitTyped = async () => {
     if (!typedDiffers()) return null;
     const entry = await ask(amount.sats, saying ?? shown?.memo ?? "").catch(() => null);
@@ -1725,14 +1729,14 @@ function RequestPanel({ request, link, requests, inbox = [], price, header, foot
   // show no longer asks what the page does, so Copy and Share wait too
   // (dimmed only when there is no request at all, not for that moment).
   const uri = taking !== null || saying !== null ? "" : current ? `web+scsv:${current}` : link;
-  const asked = XDC ? amount.sats : editing ? amount.sats : (taking ?? shown?.amount ?? 0);
+  const asked = TYPED ? amount.sats : editing ? amount.sats : (taking ?? shown?.amount ?? 0);
   // Ask (mini-app): a contact's bot is sent a request for the amount and
   // message on show; the line under the QR says so for a moment.
   const [note, setNote] = useState("");
   const noteTimer = useRef(null);
   const askContact = async (contact) => {
-    if (XDC) await commitTyped();
-    const sum = XDC ? amount.sats || null : (taking ?? shown?.amount ?? null);
+    if (TYPED) await commitTyped();
+    const sum = TYPED ? amount.sats || null : (taking ?? shown?.amount ?? null);
     try {
       await onAsk(contact, sum || null, (saying ?? shown?.memo) || null);
       setNote(`Asked ${contact.name} for ${sum ? formatBtc(sum) : "any amount"}`);
@@ -1764,7 +1768,7 @@ function RequestPanel({ request, link, requests, inbox = [], price, header, foot
   }, [page]);
   // The pad comes in from the right and the QR back from the left; with
   // reduced motion they only fade.
-  useTypingKeys(amount.press, commitTyped, XDC && page === 0 && !editing);
+  useTypingKeys(amount.press, commitTyped, TYPED && page === 0 && !editing);
   const turn = useReducedMotion() ? 0 : editing ? 1 : -1;
   // The figure rolls the way it moves (interior's ValueFlash) as it is typed
   // and taken; being typed, it has a blinking caret after it. A large one
@@ -1775,7 +1779,7 @@ function RequestPanel({ request, link, requests, inbox = [], price, header, foot
       <PressDepth
         depth={0}
         tilt={3}
-        onClick={XDC ? () => amount.set(0) : toggle}
+        onClick={TYPED ? () => amount.set(0) : toggle}
         aria-label={editing ? "Take this amount" : "Change the amount"}
         className="h-auto! flex-col! gap-1! border-0! px-3! py-1!"
       >
@@ -1799,7 +1803,7 @@ function RequestPanel({ request, link, requests, inbox = [], price, header, foot
                     value={asked}
                     format={formatDigits}
                     label={`Requested in ${SIGN}`}
-                    trailing={editing || (XDC && page === 0) ? <TextCaret /> : undefined}
+                    trailing={editing || (TYPED && page === 0) ? <TextCaret /> : undefined}
                     className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight"
                   />
                 </>
@@ -1886,7 +1890,7 @@ function RequestPanel({ request, link, requests, inbox = [], price, header, foot
                 />
               </div>
             ) : null}
-            {XDC ? null : <Keypad onPress={amount.press} onDone={toggle} />}
+            {TYPED ? null : <Keypad onPress={amount.press} onDone={toggle} />}
           </Slide>
         ) : (
         <Slide key="qr" dir={turn} className="flex flex-col items-center gap-2.5">
