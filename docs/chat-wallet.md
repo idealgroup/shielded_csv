@@ -514,9 +514,12 @@ and Create makes a wallet inside the app.
   computer sends to a chat picked in the main window: the bridge is never
   given it. Restore, in the app or on a fresh app's first screen, takes the
   words and then the file, picked from Saved Messages through the host
-  (`importFiles`), since an app reads no chat itself; on Desktop the app
-  uses a file input of its own, as a file handed back over Electron's
-  context bridge kills the window's process. A wallet just made
+  (`importFiles`), since an app reads no chat itself. The decrypted
+  keyfile is imported as bytes: in Desktop's app window, wrapping it in a
+  Blob to read it back killed the window's process, leaving a white
+  window with the restore done. Each restore step is written to storage
+  first, so an app a host kills mid-way says on its next open where it
+  stopped. A wallet just made
   shows its 12 words before anything else, to write down or send to Saved
   Messages the same way (the sandbox's clipboard copies nothing); Backup
   shows them again.

@@ -456,9 +456,10 @@ async function restoreKeyfile(file) {
   return restoreKeyfileBytes(new Uint8Array(await file.arrayBuffer()));
 }
 
-// The keyfile's bytes become this app's wallet. Bytes, not a Blob: on
-// Desktop, wrapping the decrypted backup in a Blob killed the window's
-// process (the step after "backup decrypted" never ran).
+// The keyfile's bytes become this app's wallet. Bytes, not a Blob: in
+// Delta Chat Desktop's app window, wrapping the decrypted backup in a Blob
+// to read it back killed the window's process (the breadcrumbs ended at
+// "backup decrypted"; with the bytes passed on directly, the restore holds).
 async function restoreKeyfileBytes(bytes) {
   crumb("loading the wallet");
   await ensureReady();
@@ -1411,31 +1412,12 @@ async function restoreBackup(words) {
   return restoreBackupFile(picked, words);
 }
 
-// The host's `importFiles` on a phone. On Desktop it is a file input the
-// host makes in its own world, and the file it hands back across
-// Electron's context bridge kills the window's process; a file input of
-// the page's own gives the same dialog with nothing to cross.
-const ELECTRON = /Electron\//.test(navigator.userAgent);
-
+// The host's file picker (a page's own file input is not wired up on
+// every host).
 async function pickBackupFile() {
-  if (!ELECTRON && globalThis.webxdc?.importFiles) {
-    const [picked] = await globalThis.webxdc.importFiles({ extensions: [".enc"], multiple: false });
-    return picked ?? null;
-  }
-  return new Promise((resolve) => {
-    const input = document.createElement("input");
-    input.type = "file";
-    input.accept = ".enc";
-    input.hidden = true;
-    const done = (file) => {
-      input.remove();
-      resolve(file);
-    };
-    input.onchange = () => done(input.files[0] ?? null);
-    input.oncancel = () => done(null);
-    document.body.append(input);
-    input.click();
-  });
+  if (!globalThis.webxdc?.importFiles) throw new Error("This Delta Chat cannot pick files for an app");
+  const [picked] = await globalThis.webxdc.importFiles({ extensions: [".enc"], multiple: false });
+  return picked ?? null;
 }
 
 // A backup file already picked (the first screen's From file), opened with
