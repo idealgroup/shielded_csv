@@ -798,6 +798,40 @@ function ContactPicker({ contacts, onPick }) {
 // to their wallet, and both wallets become contacts.
 
 function AskContact({ contacts, onPick }) {
+  return (
+    <ContactChooser
+      contacts={contacts}
+      onPick={onPick}
+      title="Ask for a payment"
+      trigger={(open) => (
+        <TextAction icon={PERSON_ICON} onClick={open}>
+          Ask
+        </TextAction>
+      )}
+    />
+  );
+}
+
+// Send's way to pay a contact (mini-app) with no request at hand: the same
+// list, behind the person button where the browser wallet has its address
+// book, scanner and invite (a mini-app gets no camera, and a card replaces
+// the invite).
+function PayContact({ contacts, onPick }) {
+  return (
+    <ContactChooser
+      contacts={contacts}
+      onPick={onPick}
+      title="Pay a contact"
+      trigger={(open) => (
+        <PressDepth aria-label="Pay a contact" onClick={open}>
+          <Icon path={PERSON_ICON} className="size-[18px]" />
+        </PressDepth>
+      )}
+    />
+  );
+}
+
+function ContactChooser({ contacts, onPick, title, trigger }) {
   const [open, setOpen] = useState(false);
   const addContact = (start) => {
     setOpen(false);
@@ -805,10 +839,8 @@ function AskContact({ contacts, onPick }) {
   };
   return (
     <>
-      <TextAction icon={PERSON_ICON} onClick={() => setOpen(true)}>
-        Ask
-      </TextAction>
-      <Modal open={open} onClose={() => setOpen(false)} title={contacts.length ? "Ask for a payment" : "No contacts yet"}>
+      {trigger(() => setOpen(true))}
+      <Modal open={open} onClose={() => setOpen(false)} title={contacts.length ? title : "No contacts yet"}>
         <div className="flex flex-col gap-2">
           {contacts.map((c) => (
             <PressDepth
@@ -995,7 +1027,7 @@ function Steps({ items }) {
 // Send: the number pad straight away, with the request it pays in the top
 // section above the tab bar (typed, pasted, scanned, or from a friend who
 // scans an invite), then slide to send.
-function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
+function SendFlow({ start, balance, price, header, contacts, chatContacts = [], onSend, onDone }) {
   const reduced = useReducedMotion();
   const [mode, setMode] = useState("pad");
   const [address, setAddress] = useState("");
@@ -1037,6 +1069,19 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
   const { sats, shake } = amount;
 
   // Read what was typed, pasted or scanned: a payment link or a request.
+  // A contact picked on the pad (mini-app): paid through the bots, no
+  // request typed; whatever was typed goes.
+  const pickContact = (contact) => {
+    reads.current += 1;
+    pending.current = null;
+    setRecipientError("");
+    setRequested(null);
+    setStatus("");
+    setTouched(false);
+    setAddress("");
+    setRecipient({ contact });
+  };
+
   const resolve = async (value) => {
     const read = ++reads.current;
     pending.current = null;
@@ -1214,19 +1259,25 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
           className="min-w-0 flex-1"
         />
         <div className="flex gap-1.5 pt-[20px]">
-          <ContactPicker
-            contacts={contacts}
-            onPick={(request) => {
-              setTouched(true);
-              resolve(request);
-            }}
-          />
-          <PressDepth aria-label="Scan QR code" onClick={() => setMode("scan")}>
-            <Icon path={SCAN_ICON} className="size-[18px]" />
-          </PressDepth>
-          <PressDepth aria-label="Invite someone new" onClick={() => setMode("invite")}>
-            <Icon path={QR_ICON} className="size-[18px]" />
-          </PressDepth>
+          {XDC ? (
+            <PayContact contacts={chatContacts} onPick={pickContact} />
+          ) : (
+            <>
+              <ContactPicker
+                contacts={contacts}
+                onPick={(request) => {
+                  setTouched(true);
+                  resolve(request);
+                }}
+              />
+              <PressDepth aria-label="Scan QR code" onClick={() => setMode("scan")}>
+                <Icon path={SCAN_ICON} className="size-[18px]" />
+              </PressDepth>
+              <PressDepth aria-label="Invite someone new" onClick={() => setMode("invite")}>
+                <Icon path={QR_ICON} className="size-[18px]" />
+              </PressDepth>
+            </>
+          )}
         </div>
       </Slide>
     ) : (
@@ -3154,6 +3205,7 @@ function App() {
                         start={sendStart}
                         header={sendTop}
                         contacts={contacts}
+                        chatContacts={XDC ? chatContacts : []}
                         balance={balance}
                         price={price}
                         onSend={send}

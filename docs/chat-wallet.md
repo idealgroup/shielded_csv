@@ -537,6 +537,11 @@ and Create makes a wallet inside the app.
   shows its 12 words before anything else, to write down or send to Saved
   Messages the same way (the sandbox's clipboard copies nothing); Backup
   shows them again.
+- **Send pays a contact or a pasted request.** The person button on Send
+  opens the contact list (with Add contact when it is empty) and the pick
+  fills the field; a request pasted or sent in by a contact fills it too.
+  The browser wallet's scanner and invite are not there: a mini-app gets no
+  camera, and the card does what the invite did.
 - **A contact is paid while their wallet is closed.** Every card carries a
   standing any-amount request of its issuer (`pay=` on the text card,
   `request` in the sealed one), signed by their key. Pay takes that spare
