@@ -1343,7 +1343,6 @@ function SendFlow({ start, balance, price, header, contacts, chatContacts = [], 
               {recipient?.contact && (
                 <div className="flex max-w-full flex-col items-start gap-0.5 text-[13px]">
                   <span className="font-medium">{recipient.contact.name}</span>
-                  <span className="max-w-full truncate">Paid by the request their card left here; without one, your wallet asks theirs</span>
                 </div>
               )}
             </div>
