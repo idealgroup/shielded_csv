@@ -15,11 +15,19 @@
 # the node once more from empty. Any other failure fails the job and leaves
 # the data alone.
 #
-# Repository settings it needs: the DEPLOY_SSH_KEY secret (a private key in
-# root's authorized_keys on the host), the GLASS_DA_SECRET secret (the funded
+# Settings it needs: the DEPLOY_SSH_KEY secret (a private key in root's
+# authorized_keys on the host), the GLASS_DA_SECRET secret (the funded
 # Mutinynet key the publisher pays its DA transactions with) and the
 # DEPLOY_HOST / DEPLOY_HOST_KEY variables (the host's address and its
 # ssh-keyscan line). The runner needs Nix for the wallet's wasm32 C toolchain.
+#
+# Two hosts: the job runs in a GitHub Environment named after the branch's
+# deployment, `web` for main (the web-wallet host, whose settings are the
+# repository-level ones) and `chat-demo` for the chat-demo branch (its own
+# host, with DEPLOY_SSH_KEY, DEPLOY_HOST and DEPLOY_HOST_KEY set on that
+# Environment; GLASS_DA_SECRET falls back to the repository's). An
+# Environment's settings override the repository's for that job only, so
+# one branch's deploy never reaches the other's host.
 name: Deploy
 
 on:
@@ -37,6 +45,7 @@ env:
 jobs:
   deploy:
     runs-on: self-hosted
+    environment: ${{ github.ref_name == 'chat-demo' && 'chat-demo' || 'web' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
