@@ -70,6 +70,9 @@ let ready = null;
 let queue = Promise.resolve();
 let backgroundTimer = null;
 let backgroundRun = 0;
+// A payment just made being chased to its hand-over (bridge variant), so
+// the background tick stays out of the way meanwhile.
+let chasing = null;
 const eventSubscribers = new Set();
 
 function isLocalDebugOrigin() {
@@ -265,7 +268,7 @@ function startBackground() {
   // queue ahead of the user's own.
   const tick = async () => {
     const last = Number(localStorage.getItem(CYCLED_KEY)) || 0;
-    if (document.visibilityState === "visible" || (!BRIDGE && Date.now() - last > 3 * BACKGROUND_MS)) {
+    if (!chasing && (document.visibilityState === "visible" || (!BRIDGE && Date.now() - last > 3 * BACKGROUND_MS))) {
       await cycle().catch(() => {});
       localStorage.setItem(CYCLED_KEY, String(Date.now()));
     }
@@ -578,11 +581,16 @@ async function getHistory(limit = 20) {
   }));
   const transfers = history.map((t) => {
     const incoming = t.direction === "received";
+    // Bridge variant: whom a sent payment is for, by the request it paid,
+    // and whether its proof has reached them.
+    const paid = BRIDGE && !incoming ? safeRead(paidRequests()[String(t.id)]) : null;
     return {
       id: String(t.id),
       direction: incoming ? "INCOMING" : "OUTGOING",
       amount: Number(t.amount),
       status: ["confirmed", "delivered", "delivery_failed"].includes(t.status) ? "COMPLETED" : "PENDING",
+      handed: incoming || ["delivered", "delivery_failed"].includes(t.status),
+      payee: paid?.chat ? (chatContacts()[paid.chat]?.name ?? null) : null,
       courier: t.courier ?? null,
       counterparty: t.counterparty,
       // The key the sigil finalising a sent payment exposes: public, on
@@ -784,7 +792,33 @@ async function payLightningInvoice({ invoice, amount_sats } = {}) {
   );
   const id = String(payment.ids[0]);
   rememberPaid({ [id]: to });
+  if (BRIDGE) chase(id);
   return { id, transfer_id: id, status: "PENDING" };
+}
+
+// A sent payment's proof reaches the payee's wallet only once the ledger
+// holds the publication and a cycle has ratcheted on it and relayed the
+// proof; the background cycle comes every 20 s, and only while the app is
+// open. So a payment just made is chased: a cycle now and every few
+// seconds, until it is handed over (or two minutes pass), so sliding and
+// looking on for a moment is enough. A payment left behind is handed over
+// by the first cycle of the next open.
+function chase(id) {
+  if (chasing) return chasing;
+  chasing = (async () => {
+    const until = Date.now() + 120000;
+    while (Date.now() < until) {
+      await cycle().catch(() => {});
+      localStorage.setItem(CYCLED_KEY, String(Date.now()));
+      const t = (await serialized(() => requireWallet().history()).catch(() => []))
+        .find((t) => String(t.id) === id);
+      if (!t || ["delivered", "delivery_failed"].includes(t.status)) return;
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+    }
+  })().finally(() => {
+    chasing = null;
+  });
+  return chasing;
 }
 
 // Bridge variant: the request each sent payment paid, by payment id, so the

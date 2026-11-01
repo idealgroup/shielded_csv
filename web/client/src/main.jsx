@@ -3038,6 +3038,17 @@ function App() {
     // variant): its coin's publication may not have landed, or the node was
     // out of reach. The wallet keeps trying; the last refusal is shown after
     // the first, so a payment that stays stuck says why.
+    // A payment just sent (bridge variant), until its proof has reached the
+    // payee's wallet: the app chases it, and must stay open meanwhile.
+    ...(BRIDGE ? transfers.filter((t) => t.direction === "OUTGOING" && !t.handed) : []).map((t) => (
+      <CollapsibleBanner
+        key={`sending-${t.id}`}
+        title={`Paying ${t.payee || "your contact"}`}
+        description="Keep the app open a moment: the payment is handed over once the ledger has it."
+        icon={<Icon path={HOURGLASS_ICON} className="size-[14px]" />}
+        dismissible={false}
+      />
+    )),
     ...(BRIDGE ? proofs : []).map((entry) => (
       <CollapsibleBanner
         key={`proof-${entry.id}`}

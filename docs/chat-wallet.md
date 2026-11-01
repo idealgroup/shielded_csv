@@ -542,6 +542,15 @@ and Create makes a wallet inside the app.
   fills the field; a request pasted or sent in by a contact fills it too.
   The browser wallet's scanner and invite are not there: a mini-app gets no
   camera, and the card does what the invite did.
+- **A payment just made is chased to its hand-over.** The payee's wallet
+  gets the proof only once the ledger holds the publication, the payer's
+  wallet has ratcheted on it and a cycle has relayed the proof; the
+  background cycle runs every 20 s and only while the app is open. So after
+  a slide the app runs a cycle at once and every few seconds until the
+  payment is `delivered` (two minutes at most), under a banner saying to
+  keep the app open a moment. A payment left behind by closing the app is
+  handed over by the first cycle of the next open: the payee sees nothing
+  until then.
 - **A contact is paid while their wallet is closed.** Every card carries a
   standing any-amount request of its issuer (`pay=` on the text card,
   `request` in the sealed one), signed by their key. Pay takes that spare
