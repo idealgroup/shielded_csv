@@ -148,6 +148,14 @@ the same way they would hand it to a person.
 
 ## The mini-app
 
+> **Desktop, icons and QR as solid squares.** Delta Chat Desktop 2.65
+> (Electron 43, Chrome 150) on an Apple Silicon Mac paints every filled path
+> in an app window as its bounding box: button icons become squares and the
+> QR a purple square, while the main window is fine. It is Chromium's Skia
+> Graphite rasterizer, not the app; `open -a DeltaChat --args
+> --disable-features=SkiaGraphite` renders both correctly. Diagnosed from the
+> QR canvas: its white margin read as the shield's purple over black.
+
 A webxdc app is a zip of static files that a messenger runs in a sandbox
 inside a chat. The sandbox has **no network access**, so a wasm wallet inside
 it could neither publish a sigil nor fetch a proof. That decides where the
