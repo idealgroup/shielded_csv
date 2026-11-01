@@ -742,6 +742,11 @@ impl Bridge {
             {
                 std::fs::read_to_string(path)?
             }
+            // A picture: a contact card is a QR, forwarded as the app sent it.
+            Some(path) if msg.get_viewtype() == Viewtype::Image => match read_qr(&path) {
+                Some(text) => text,
+                None => return Ok(()),
+            },
             Some(_) => return Ok(()),
             None => msg.get_text(),
         };
@@ -835,6 +840,16 @@ impl Bridge {
         }
         Ok(())
     }
+}
+
+/// The text of the first QR code in a picture, if there is one it can read.
+fn read_qr(path: &std::path::Path) -> Option<String> {
+    let img = image::open(path).ok()?.to_luma8();
+    let mut prepared = rqrr::PreparedImage::prepare(img);
+    prepared
+        .detect_grids()
+        .into_iter()
+        .find_map(|grid| grid.decode().ok().map(|(_, text)| text))
 }
 
 /// A contact card: a line to forward, under a note saying so, with the
@@ -1004,6 +1019,24 @@ mod tests {
         );
         assert_eq!(parse_card("hello"), None);
         assert_eq!(parse_card("Shielded Wallet contact: <x>"), None);
+    }
+
+    // The card as the app sends it: a QR picture, and the same recoded to
+    // JPEG at quality 75, as a phone's Delta Chat may send a picture.
+    #[test]
+    fn card_pictures_are_read() {
+        let line = include_str!("../tests/fixtures/card.txt").trim();
+        for name in ["card.png", "card.jpg"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(name);
+            let read = read_qr(&path);
+            eprintln!("{name}: {read:?}");
+            assert_eq!(read.as_deref(), Some(line), "{name}");
+        }
+        let card = parse_card(line).expect("a card");
+        assert_eq!(card.addr, "alice@example.org");
+        assert!(card.request.is_some() && card.key.is_some());
     }
 
     #[test]

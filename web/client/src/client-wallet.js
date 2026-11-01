@@ -23,6 +23,7 @@
 // page renders.
 
 import init, { GlassWallet } from "../pkg/glass_wallet.js";
+import { qrPng } from "./qr-png.js";
 import wasmUrl from "../pkg/glass_wallet_bg.wasm";
 import { DEMO_STARTING_BALANCE } from "./demo.js";
 import { parseRequest as readRequest, withChat, withReply } from "../../xdc/bech32m.mjs";
@@ -1015,9 +1016,10 @@ async function declineRequest(id) {
 // it, what to do with it, and the bridge's invite for a reader with no
 // wallet yet. The same text parsed by the bridge's `parse_card`.
 const CARD_PREFIX = "Shielded Wallet contact:";
+const CARD_FILE = "shielded-wallet-card.png";
 
-function mintCard(name, addr, invite, pay) {
-  return `${cardNote(invite)}\n${CARD_PREFIX} ${name} <${addr}> ${pay}`;
+function cardLine(name, addr, pay) {
+  return `${CARD_PREFIX} ${name} <${addr}> ${pay}`;
 }
 
 function cardNote(invite) {
@@ -1032,9 +1034,18 @@ async function contactCard() {
   // With a spare request in it, so its reader can pay us while this app
   // is closed; the card is minted again after each share, so each reader
   // gets their own.
-  const text = addr && invite ? mintCard(bridge.myName() || addr, addr, invite, await freshRequest()) : String(await bridge.call("card", { key }));
-  cardCache = { text, name: bridge.myName() };
-  return text;
+  // As a picture: the card line in a QR, the note as its caption. A
+  // forwarded picture is read by the bridge; a text card still is too.
+  let card;
+  if (addr && invite) {
+    const line = cardLine(bridge.myName() || addr, addr, await freshRequest());
+    if (globalThis.fakeBridge) globalThis.fakeBridge.lastCard = line;
+    card = { text: cardNote(invite), file: { name: CARD_FILE, base64: toBase64(await qrPng(line)) } };
+  } else {
+    card = { text: String(await bridge.call("card", { key })), file: null };
+  }
+  cardCache = { card, name: bridge.myName() };
+  return card;
 }
 
 // The card as last minted, when it was minted under the current name: asked
@@ -1047,7 +1058,7 @@ function cachedContactCard() {
     contactCard().catch(() => {});
     return null;
   }
-  return cardCache.text;
+  return cardCache.card;
 }
 
 if (BRIDGE) {
@@ -1081,7 +1092,11 @@ async function relayKey(peerKey) {
   );
 }
 
-const toBase64 = (bytes) => btoa(String.fromCharCode(...bytes));
+const toBase64 = (bytes) => {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+};
 const fromBase64 = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
 
 async function seal(peerKey, kind, payload) {

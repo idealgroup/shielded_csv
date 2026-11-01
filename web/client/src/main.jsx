@@ -844,17 +844,15 @@ function AskContact({ contacts, onPick }) {
 function sendContactCard() {
   // Pre-minted where the seam has it (the bridge's card is asked for as the
   // wallet opens), so the one click opens the chat picker at once.
+  const send = (card) => globalThis.webxdc?.sendToChat?.(card.file ? { text: card.text, file: card.file } : { text: card.text });
   const ready = wallet.cachedContactCard?.();
   if (ready) {
-    globalThis.webxdc?.sendToChat?.({ text: ready });
+    send(ready);
     // The next share gets a card of its own (its spare request is single-use).
     wallet.contactCard().catch(() => {});
     return;
   }
-  wallet
-    .contactCard()
-    .then((text) => globalThis.webxdc?.sendToChat?.({ text }))
-    .catch(() => {});
+  wallet.contactCard().then(send).catch(() => {});
 }
 
 // Add contact: the card goes to the chat the owner picks; `render(start)`

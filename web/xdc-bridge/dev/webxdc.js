@@ -42,7 +42,7 @@
     card() {
       if (!fake.key) return console.warn("no key yet: Add contact first");
       // With the spare request the last shared card carried, if any.
-      const pay = /\b[rt]?scsv1[a-z0-9]+/i.exec(window.lastSentToChat?.text || "")?.[0] || null;
+      const pay = /\b[rt]?scsv1[a-z0-9]+/i.exec(fake.lastCard || window.lastSentToChat?.text || "")?.[0] || null;
       push({ contact: { addr: fake.peer.addr, name: fake.peer.name, key: fake.key, bridge: INVITE, request: pay } });
     },
     // A proof file or a request text the owner forwarded.

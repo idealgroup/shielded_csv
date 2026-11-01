@@ -24,3 +24,6 @@ serde_json.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 base64 = "0.22"
+# A forwarded contact card is a QR picture.
+rqrr = "0.11"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

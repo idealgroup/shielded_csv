@@ -497,9 +497,15 @@ and Create makes a wallet inside the app.
   the one on file for that contact; a card for a new contact is trusted on
   first use, through the humans' own encrypted chat.
 - **Contacts** are cards: `Shielded Wallet contact: Alice <addr> <request>`,
-  under a note saying to forward it to one's Shielded Wallet, with the
-  bridge's invite for a reader who has none yet (the bot sets a wallet up on
-  joining). The request is a signed any-amount one and carries the rest,
+  sent as a picture, the line in a QR code (a 1-bit PNG the app writes from
+  the QR's module model, with no canvas: Desktop paints canvases wrong on
+  some Macs), with a caption saying to forward it to one's Shielded Wallet
+  and the bridge's invite for a reader who has none yet (the bot sets a
+  wallet up on joining). The bridge reads the QR out of a forwarded picture
+  (`rqrr`; a JPEG recoding by the sender's Delta Chat still reads, see the
+  fixtures under `crates/bridge-bot/tests`), and a text card still parses.
+  No scanning is involved: a mini-app gets no camera, so the forward is the
+  scan. The request is a signed any-amount one and carries the rest,
   the messaging key (13), the bridge's invite (`reply`) and the address
   (`chat`), so the card names nothing twice; `parse_card` reads them from
   it. The app mints its own card from the bridge's first push (address,
