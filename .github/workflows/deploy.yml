@@ -1,8 +1,11 @@
-# Build the glass binary and the web app and roll both out to the demo VPS as
-# systemd services behind Caddy, which serves HTTPS on the bare IP with a
-# Let's Encrypt IP-address certificate: the app at the root and the node's
-# services under /publisher, /vrpc, /archive, /validator and /courier on the
-# same origin.
+# Build the glass binary, the chat-wallet bridge and the web app and roll
+# them out to the demo VPS as systemd services behind Caddy, which serves
+# HTTPS on the bare IP with a Let's Encrypt IP-address certificate: the app at
+# the root, the node's services under /publisher, /vrpc, /archive, /validator
+# and /courier, and the bridge's join-link page under /wallet/, all on the
+# same origin. The bridge's Delta Chat account lives in
+# /var/lib/glasscoins/bridge/dc and is kept across deploys (a first run makes
+# one on the chatmail relay named in deploy/glasscoins-bridge.service).
 # The node goes first, so the browser wallet the app ships, built from the
 # same commit, always meets a node that speaks its format.
 #
@@ -40,7 +43,7 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p glass-cli
+      - run: cargo build --release -p glass-cli -p glass-bridge-bot
 
       - name: Build the browser wallet
         env:
@@ -53,10 +56,18 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      - name: Build the web app
+      # The chat wallet's mini-app, before the web app's rewrite of
+      # client/network.json: its node calls go through the bridge, which
+      # proxies the node's localhost addresses, on the Mutinynet chain.
+      - name: Build the chat wallet mini-app
         working-directory: web
         run: |
           npm ci
+          npm run build:xdc-bridge -- --chain test
+
+      - name: Build the web app
+        working-directory: web
+        run: |
           sed -i -e 's#http://127.0.0.1:8080#https://${{ vars.DEPLOY_HOST }}/publisher#' \
                  -e 's#http://127.0.0.1:8090#https://${{ vars.DEPLOY_HOST }}/vrpc#' \
                  -e 's#http://127.0.0.1:8100#https://${{ vars.DEPLOY_HOST }}/archive#' \
@@ -127,6 +138,33 @@ jobs:
             fi
           '
 
+      - name: Copy the bridge, its mini-app and unit
+        run: |
+          ssh deploy 'mkdir -p /tmp/glasscoins-bridge'
+          scp target/release/glass-bridge web/dist-xdc-bridge/shielded-wallet-bridge.xdc deploy/glasscoins-bridge.service deploy:/tmp/glasscoins-bridge/
+
+      - name: Install and restart the bridge
+        run: |
+          ssh deploy '
+            set -e
+            install -m 755 /tmp/glasscoins-bridge/glass-bridge /usr/local/bin/glass-bridge
+            install -d -o glasscoins -g glasscoins /opt/glasscoins/bridge
+            install -m 644 -o glasscoins -g glasscoins /tmp/glasscoins-bridge/shielded-wallet-bridge.xdc /opt/glasscoins/bridge/shielded-wallet-bridge.xdc
+            install -d -o glasscoins -g glasscoins /var/lib/glasscoins/bridge
+            install -m 644 /tmp/glasscoins-bridge/glasscoins-bridge.service /etc/systemd/system/glasscoins-bridge.service
+            rm -rf /tmp/glasscoins-bridge
+            systemctl daemon-reload
+            systemctl enable --now glasscoins-bridge
+            systemctl restart glasscoins-bridge
+            for _ in $(seq 60); do
+              curl -fs http://127.0.0.1:8140/link >/dev/null && break
+              systemctl is-failed --quiet glasscoins-bridge && break
+              sleep 2
+            done
+            systemctl is-active glasscoins-bridge || { journalctl -u glasscoins-bridge -n 40 --no-pager; exit 1; }
+            journalctl -u glasscoins-bridge -n 5 --no-pager | grep -i "invite link" || true
+          '
+
       - name: Copy app, units and Caddyfile
         run: scp app.tar.gz deploy/glasscoins-app.service deploy/caddy.service deploy/Caddyfile deploy:/tmp/
 
@@ -178,3 +216,4 @@ jobs:
           curl -fsS https://${{ vars.DEPLOY_HOST }}/vrpc/health
           curl -fsS https://${{ vars.DEPLOY_HOST }}/validator/health
           curl -fsS https://${{ vars.DEPLOY_HOST }}/courier/health
+          curl -fsS -o /dev/null https://${{ vars.DEPLOY_HOST }}/wallet/

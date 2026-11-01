@@ -400,6 +400,35 @@ The app runs the same bot through the library in `crates/chat-bot`, with the
 mini-app embedded (`embed-xdc`), the node from `config/mutinynet-wallet.toml`
 by default, and its files in the app data directory.
 
+## Hosting the bridge demo
+
+Two processes on one small Linux host, both from
+[the deploy workflow](../.github/workflows/deploy.yml) with units in
+[`deploy/`](../deploy):
+
+- **The node**, `glasscoins-node.service`: one `glass node` on the deploy
+  config (`deploy/glass_coins.toml`), which settles on Mutinynet and keeps
+  its data under `/var/lib/glasscoins/node`, so a restart resumes. (The
+  local `glass_coins.toml` uses the in-memory DA: every restart is a fresh
+  chain, and every wallet made before it stops verifying.)
+- **The bridge**, `glasscoins-bridge.service`: `glass-bridge` on the same
+  config, proxying the node's localhost services, with its Delta Chat
+  account in `/var/lib/glasscoins/bridge/dc` (kept across deploys; made on
+  the chatmail relay on the first run, the name and relay settable in
+  `/etc/glasscoins/bridge.env` as `BRIDGE_NAME` and `BRIDGE_CHATMAIL`) and
+  the mini-app at `/opt/glasscoins/bridge/shielded-wallet-bridge.xdc`,
+  built with `--chain test` for that chain. It needs outbound internet to
+  the relay and nothing inbound; its join-link page, on `127.0.0.1:8140`, is
+  served by Caddy under `/wallet/` for a screen or a phone.
+
+The mini-app needs no hosting: Delta Chat delivers it. To move a bridge
+that already has owners from one machine to another, copy its account
+directory once (`.data/bridge.dc` here) to `/var/lib/glasscoins/bridge/dc`
+and run it in one place only; a fresh account is a new bot that knows no
+one, and every owner joins again. The deploy restarts the bridge on every
+run; owners' apps keep working across that, and a newer mini-app reaches
+them through Fresh app.
+
 ## Running the demo from the command line
 
 Three owners (Alice, Bob, Charlie) in Delta Chat Desktop, a bot each on the

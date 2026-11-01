@@ -221,7 +221,9 @@ async fn main() -> anyhow::Result<()> {
 
 /// The page that hands out join links: `/` shows the first ready group's
 /// link as a QR and a button, and moves on to the next once someone has
-/// joined it; `/link` is that link as JSON, `{ group, link }`, or null.
+/// joined it; `/link` is that link as JSON, `{ group, link }`, or null. The
+/// page fetches `link` relative to itself, so it serves under a prefix too
+/// (the demo host's `/wallet/`).
 fn link_page(pool: tokio::sync::watch::Receiver<Vec<(u32, String)>>) -> axum::Router {
     use axum::extract::State;
     use axum::response::{Html, Json};
@@ -260,7 +262,7 @@ const LINK_PAGE: &str = concat!(
     include_str!("../../../web/client/src/qr-encoder.js"),
     "</script><script>",
     "let shown=null;",
-    "async function tick(){try{const r=await fetch('/link',{cache:'no-store'});const cur=await r.json();",
+    "async function tick(){try{const r=await fetch('link',{cache:'no-store'});const cur=await r.json();",
     "if(!cur){document.getElementById('state').textContent='No wallet ready right now; one moment.';return;}",
     "if(shown&&shown.group!==cur.group){document.getElementById('state').textContent='Joined. Here is the next one.';}",
     "if(!shown||shown.group!==cur.group){shown=cur;QrCode.render({text:cur.link,size:560,ecLevel:'M',fill:'#2b1d3a',background:'#fff',quiet:1},document.getElementById('qr'));",
