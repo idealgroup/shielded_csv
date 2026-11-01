@@ -1343,7 +1343,9 @@ async function onBridgePush(push, serial) {
       const contact = { ...known, name: name || addr, key: key || null, bridge: via || null, spare };
       keepContacts({ ...chatContacts(), [addr]: contact });
       emitWalletEvent({ type: "contacts_changed" });
-      if (!known?.carded && contact.key) {
+      // Our card back to a new contact, and to a known one with a new key:
+      // a wallet made afresh at their address knows nobody yet.
+      if (contact.key && (!known?.carded || known.key !== contact.key)) {
         await sendOwnCard(addr, contact);
       }
       return;
