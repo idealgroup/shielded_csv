@@ -1025,7 +1025,7 @@ function contacts() {
 // In the shape the UI's banners take: `from` is the sender's name.
 function inbox() {
   if (!BRIDGE) return [];
-  return chatInbox().map((e) => ({ id: e.id, from: e.name || e.from || "", amount: e.amount, memo: e.memo, request: e.request, untrusted: !e.trusted }));
+  return chatInbox().map((e) => ({ id: e.id, from: e.name || e.from || "", amount: e.amount, memo: e.memo, request: e.request, untrusted: !e.trusted, created: e.created ?? null }));
 }
 
 function invite() {
@@ -1279,7 +1279,7 @@ function takeIn(request, from, name, trustedKey) {
   const trusted = !!read.key && (trustedKey ? read.key === trustedKey : !!byKey);
   const sender = from || byKey?.[0] || read.chat || "";
   const senderName = name || byKey?.[1]?.name || sender;
-  keepInbox([...chatInbox(), { id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, from: sender, name: senderName, amount: read.amount, memo: read.memo, request, trusted }]);
+  keepInbox([...chatInbox(), { id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, from: sender, name: senderName, amount: read.amount, memo: read.memo, request, trusted, created: new Date().toISOString() }]);
 }
 
 // Our own card to a contact, sealed: `{ name, addr, key, bridge }`, so a

@@ -899,7 +899,7 @@ function AddContact({ render }) {
 // Pay (Send with them chosen; the bots settle the request between them) and
 // Ask (an amount and a message, sent to their wallet as a request), and Add
 // contact at the bottom, alone with a word on it while there are none.
-function ContactsMenu({ contacts, onPay, onAsked }) {
+function ContactsMenu({ contacts, onPay, onAsk, onAsked }) {
   const [open, setOpen] = useState(false);
   const [asking, setAsking] = useState(null);
   const pick = (action) => () => {
@@ -949,14 +949,14 @@ function ContactsMenu({ contacts, onPay, onAsked }) {
           )}
         />
       </Popover>
-      <AskPrompt contact={asking} onClose={() => setAsking(null)} onAsked={onAsked} />
+      <AskPrompt contact={asking} onClose={() => setAsking(null)} onAsk={onAsk} onAsked={onAsked} />
     </>
   );
 }
 
 // Ask a contact for a payment: the amount (none: any) and a message, in a
 // modal like the backup words; `requestFrom` sends the request to their wallet.
-function AskPrompt({ contact, onClose, onAsked }) {
+function AskPrompt({ contact, onClose, onAsk, onAsked }) {
   const [amount, setAmount] = useState("");
   const [memo, setMemo] = useState("");
   const [error, setError] = useState("");
@@ -972,7 +972,7 @@ function AskPrompt({ contact, onClose, onAsked }) {
     const sum = parseInt(amount) || 0;
     setBusy(true);
     try {
-      await wallet.requestFrom(contact.id, sum || null, memo.trim() || null);
+      await onAsk(contact, sum || null, memo.trim() || null);
       onAsked(`Asked ${contact.name} for ${sum ? formatBtc(sum) : "any amount"}`);
       onClose();
     } catch (e) {
@@ -1017,7 +1017,7 @@ function Steps({ items }) {
 // Send: the number pad straight away, with the request it pays in the top
 // section above the tab bar (typed, pasted, scanned, or from a friend who
 // scans an invite), then slide to send.
-function SendFlow({ start, balance, price, header, contacts, chatContacts = [], onSend, onDone }) {
+function SendFlow({ start, balance, price, header, contacts, chatContacts = [], transfers = [], onSend, onDone }) {
   const reduced = useReducedMotion();
   const [mode, setMode] = useState("pad");
   const [address, setAddress] = useState("");
@@ -1395,6 +1395,13 @@ function SendFlow({ start, balance, price, header, contacts, chatContacts = [], 
             <div className="mt-2">
               <SlideToConfirm onConfirm={confirm} label="Slide to send" confirmedLabel="Sent" />
             </div>
+            {/* The mini-app has no number pad here: the room under the slide
+                lists what this wallet has sent. */}
+            {XDC && transfers.some((t) => t.direction === "OUTGOING") && (
+              <div className="no-scrollbar mt-3 min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
+                <History transfers={transfers.filter((t) => t.direction === "OUTGOING")} price={price} contacts={contacts} />
+              </div>
+            )}
           </Slide>
         )}
       </AnimatePresence>
@@ -1629,7 +1636,7 @@ function requestState(entry) {
 // a dropdown. Share (Copy where the device cannot share) and Requests, the
 // list of those asked, each open or paid, are text under it. Tapping the QR
 // copies, and the link says so.
-function RequestPanel({ request, link, requests, price, header, foot, onCreate, onCourier, askable = [] }) {
+function RequestPanel({ request, link, requests, inbox = [], price, header, foot, onCreate, onCourier, askable = [], onAsk, onPayAsk }) {
   // The QR or the requests asked.
   const [page, setPage] = useState(0);
   // The request asked on show, or null for the any-amount one.
@@ -1725,7 +1732,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
     if (XDC) await commitTyped();
     const sum = XDC ? amount.sats || null : (taking ?? shown?.amount ?? null);
     try {
-      await wallet.requestFrom(contact.id, sum || null, (saying ?? shown?.memo) || null);
+      await onAsk(contact, sum || null, (saying ?? shown?.memo) || null);
       setNote(`Asked ${contact.name} for ${sum ? formatBtc(sum) : "any amount"}`);
     } catch (e) {
       setNote(uiError(e, "Could not ask"));
@@ -1917,6 +1924,8 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
         <div className="flex min-h-0 flex-1 flex-col gap-3">
           <RequestList
             requests={requests}
+            inbox={inbox}
+            onPay={onPayAsk}
             onPick={(entry) => {
               made.current = undefined;
               setShown(entry);
@@ -2161,38 +2170,57 @@ function hostOf(url) {
 }
 
 // The requests asked with an amount, newest first; tapping one shows its QR.
-function RequestList({ requests, onPick }) {
+// Request's history: the requests this wallet issued or sent a contact
+// (a tap shows one again), and in the mini-app the ones other wallets sent
+// it, with Pay; both by time, newest first.
+function RequestList({ requests, inbox = [], onPick, onPay }) {
+  const at = (e) => Date.parse(e.created) || 0;
+  const rows = [...requests.map((e) => ({ out: e, created: e.created })), ...inbox.map((e) => ({ ask: e, created: e.created }))].sort((a, b) => at(b) - at(a));
   return (
     <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
-      {requests.length ? (
+      {rows.length ? (
         <ul className="relative">
           <AnimatePresence initial={false} mode="popLayout">
-            {requests.map((entry) => (
-              <motion.li key={entry.request} layout="position" {...FADE} transition={SPRING} className="border-b border-black dark:border-white">
-                <PressDepth
-                  depth={0}
-                  tilt={2}
-                  onClick={() => onPick(entry)}
-                  wrapperClassName="w-full"
-                  className="h-auto! w-full items-start! justify-between! gap-3! rounded-none! border-0! px-3.5! py-3! text-left font-normal!"
-                >
+            {rows.map(({ out: entry, ask }) =>
+              ask ? (
+                <motion.li key={`ask-${ask.id}`} layout="position" {...FADE} transition={SPRING} className="flex items-start justify-between gap-3 border-b border-black px-3.5 py-3 dark:border-white">
                   <div className="min-w-0">
-                    <div className="text-[14px] font-medium tabular-nums">{entry.amount ? formatBtc(entry.amount) : "Any amount"}</div>
-                    {entry.memo && <div className="truncate text-[12px]">{entry.memo}</div>}
-                    <div className="text-[12px]">
-                      {timeAgo(entry.created)}
+                    <div className="text-[14px] font-medium">{`${ask.untrusted ? "Unverified: " : ""}From ${ask.from || "someone"}`}</div>
+                    <div className="text-[13px] tabular-nums">{ask.amount ? formatBtc(ask.amount) : "Any amount"}</div>
+                    {ask.memo && <div className="truncate text-[12px]">{ask.memo}</div>}
+                    <div className="text-[12px]">{ask.created ? timeAgo(ask.created) : ""}</div>
+                  </div>
+                  {!ask.untrusted && (
+                    <PressDepth onClick={() => onPay?.(ask)} className="h-8! shrink-0">
+                      Pay
+                    </PressDepth>
+                  )}
+                </motion.li>
+              ) : (
+                <motion.li key={entry.request} layout="position" {...FADE} transition={SPRING} className="border-b border-black dark:border-white">
+                  <PressDepth
+                    depth={0}
+                    tilt={2}
+                    onClick={() => onPick(entry)}
+                    wrapperClassName="w-full"
+                    className="h-auto! w-full items-start! justify-between! gap-3! rounded-none! border-0! px-3.5! py-3! text-left font-normal!"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-[14px] font-medium tabular-nums">{entry.to ? `To ${entry.to}: ` : ""}{entry.amount ? formatBtc(entry.amount) : "Any amount"}</div>
+                      {entry.memo && <div className="truncate text-[12px]">{entry.memo}</div>}
+                      <div className="text-[12px]">{timeAgo(entry.created)}</div>
                     </div>
-                  </div>
-                  <div className="shrink-0 text-[13px] font-medium">
-                    <Swap id={requestState(entry)}>{requestState(entry)}</Swap>
-                  </div>
-                </PressDepth>
-              </motion.li>
-            ))}
+                    <div className="shrink-0 text-[13px] font-medium">
+                      <Swap id={requestState(entry)}>{requestState(entry)}</Swap>
+                    </div>
+                  </PressDepth>
+                </motion.li>
+              ),
+            )}
           </AnimatePresence>
         </ul>
       ) : (
-        <p className="py-10 text-center text-[13px]">No requests with an amount yet</p>
+        <p className="py-10 text-center text-[13px]">No requests yet</p>
       )}
     </div>
   );
@@ -2542,7 +2570,12 @@ function ContactLabel({ tx, contacts, onName, onPay }) {
 }
 
 // Queued payments first, newest first, then the wallet's history.
-function History({ transfers, queued, price, contacts, onName, onPay, onResend, onRemove }) {
+// Activity (and Send's own list of sends): payments sent and received,
+// queued ones first, and in the mini-app also what was asked, each way:
+// a request another wallet sent this one (`inbox`), with Pay and Decline
+// on its row, and a request this wallet issued or sent a contact
+// (`requests`), with how much of it was paid. All by time, newest first.
+function History({ transfers, queued = [], requests = [], inbox = [], price, contacts, onName, onPay, onResend, onRemove, onPayAsk, onDecline }) {
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -2551,12 +2584,17 @@ function History({ transfers, queued, price, contacts, onName, onPay, onResend, 
     created: q.created,
     queued: q,
   }));
+  const asks = inbox.map((e) => ({ id: `ask-${e.id}`, kind: "ask", ask: e, amount: e.amount, created: e.created }));
+  const asked = requests.map((e) => ({ id: `req-${e.request}`, kind: "request", req: e, amount: e.amount, created: e.created }));
+  const at = (row) => Date.parse(row.created) || 0;
+  const rows = [...waiting, ...[...transfers, ...asks, ...asked].sort((a, b) => at(b) - at(a))];
   const landing = transfers.some((t) => t.direction === "OUTGOING" && t.status === "PENDING");
   return (
     <section>
       <ul className="relative">
         <AnimatePresence initial={false} mode="popLayout">
-          {[...waiting, ...transfers].map((tx) => {
+          {rows.map((tx) => {
+            if (tx.kind) return <RequestRow key={tx.id} row={tx} price={price} onPay={onPayAsk} onDecline={onDecline} />;
             const incoming = tx.direction === "INCOMING";
             const desc = historyDescription(tx);
             return (
@@ -2601,6 +2639,47 @@ function History({ transfers, queued, price, contacts, onName, onPay, onResend, 
         </AnimatePresence>
       </ul>
     </section>
+  );
+}
+
+// A request's row in Activity: one that came in (`ask`), with Pay and
+// Decline, or one that went out (`request`), with its state.
+function RequestRow({ row, price, onPay, onDecline }) {
+  const ask = row.ask;
+  const req = row.req;
+  const label = ask ? `${ask.untrusted ? "Unverified: " : ""}${ask.from || "Someone"} asks` : req.to ? `Asked ${req.to}` : "Requested";
+  const memo = ask ? [ask.memo, ask.untrusted ? "Not signed by a contact you know" : ""].filter(Boolean).join(" · ") : req.memo || "";
+  return (
+    <motion.li
+      layout="position"
+      initial={{ opacity: 0, y: -6 }}
+      animate={{ opacity: 1, y: 0, transition: IN }}
+      exit={FADE.exit}
+      transition={SPRING}
+      className="flex items-start justify-between gap-3 border-b border-black px-3.5 py-3 dark:border-white"
+    >
+      <div className="min-w-0">
+        <div className="text-[14px] font-medium">{label}</div>
+        {memo && <div className="truncate text-[12px] text-black dark:text-white">{memo}</div>}
+        <div className="text-[12px] text-black dark:text-white">{row.created ? timeAgo(row.created) : ""}</div>
+      </div>
+      <div className="flex shrink-0 items-center gap-2">
+        {ask && !ask.untrusted && (
+          <PressDepth onClick={() => onPay?.(ask)} className="h-8!">
+            Pay
+          </PressDepth>
+        )}
+        {ask && (
+          <PressDepth aria-label="Decline" onClick={() => onDecline?.(ask)} className="h-8! w-8! px-0!">
+            <Icon path={CLOSE_ICON} className="size-[12px]" />
+          </PressDepth>
+        )}
+        <div className="text-right tabular-nums">
+          <div className="text-[14px] font-medium">{row.amount ? formatBtc(row.amount) : "Any amount"}</div>
+          <div className="text-[12px] text-black dark:text-white">{req ? requestState(req) : formatUsd(row.amount, price)}</div>
+        </div>
+      </div>
+    </motion.li>
   );
 }
 
@@ -2656,6 +2735,20 @@ function App() {
       return paid.every((p, i) => p === (list[i].paid ?? 0)) ? list : list.map((entry, i) => ({ ...entry, paid: paid[i] }));
     });
   }, [transfers]);
+  // An ask sent to a contact (mini-app): their wallet gets the request, and
+  // it is kept as one of this wallet's requests, paid as payments to its
+  // address arrive.
+  const askContact = async (contact, amount, memo) => {
+    const request = await wallet.requestFrom(contact.id, amount || null, memo || null);
+    const { address } = await wallet.parseRequest(request);
+    const entry = { request, address, amount: amount || null, memo: memo || null, to: contact.name, created: new Date().toISOString(), paid: 0 };
+    updateRequests((list) => [entry, ...list].slice(0, 50));
+    return request;
+  };
+  const declineAsk = (entry) => {
+    setInbox((list) => list.filter((e) => e.id !== entry.id));
+    wallet.declineRequest(entry.id).catch(() => {});
+  };
   // `replaces`: the request on show it was asked from, which leaves the list
   // unless it has been paid (a payment to it still arrives).
   const createRequest = async (amount, memo, replaces) => {
@@ -3006,31 +3099,6 @@ function App() {
         onDismiss={() => setStopped(null)}
       />
     ),
-    // Requests other owners' wallets sent (mini-app): Pay opens Send with the
-    // request and amount filled in, so the owner only slides; the entry goes
-    // once paid or declined. One whose signature is not a known contact's
-    // (`untrusted`, bridge variant) is shown as such and cannot be paid from
-    // here: a bridge could have forged it.
-    ...(XDC ? inbox : []).map((entry) => (
-      <CollapsibleBanner
-        key={`ask-${entry.id}`}
-        title={`${entry.untrusted ? "Unverified: " : ""}${entry.from || "Someone"} asks for ${entry.amount ? formatBtc(entry.amount) : "any amount"}`}
-        description={entry.untrusted ? [entry.memo, "Not signed by a contact you know"].filter(Boolean).join(" · ") : entry.memo || ""}
-        icon={<Icon path={ARROW_ICON} className="size-[14px]" />}
-        action={
-          entry.untrusted ? null : (
-            <PressDepth onClick={() => openSend(entry.request, null, Number(entry.amount) || 0)} className="h-8!">
-              Pay
-            </PressDepth>
-          )
-        }
-        onDismiss={() => {
-          setInbox((list) => list.filter((e) => e.id !== entry.id));
-          wallet.declineRequest(entry.id).catch(() => {});
-        }}
-        dismissLabel="Decline"
-      />
-    )),
     // A payment that reached this wallet but is not credited yet (bridge
     // variant): its coin's publication may not have landed, or the node was
     // out of reach. The wallet keeps trying; the last refusal is shown after
@@ -3128,7 +3196,7 @@ function App() {
               tab={tab}
               dir={shift}
               onSelect={selectTab}
-              corner={XDC && tab === "activity" ? <ContactsMenu contacts={chatContacts} onPay={(c) => openSend("", null, 0, null, c)} onAsked={noteFromContacts} /> : null}
+              corner={XDC && tab === "activity" ? <ContactsMenu contacts={chatContacts} onPay={(c) => openSend("", null, 0, null, c)} onAsk={askContact} onAsked={noteFromContacts} /> : null}
               foot={
                 tab === "activity" ? (
                   <WalletCorners backup={<BackupWords intro={firstWords} onIntroDone={() => setFirstWords(false)} onRestore={(words) => replaceWith(wallet.restoreBackup(words))} />} />
@@ -3165,17 +3233,21 @@ function App() {
                         }
                         history={
                           <AnimatePresence initial={false} mode="wait">
-                            <motion.div key={transfers.length || queued.length ? "history" : "empty"} {...FADE}>
-                              {transfers.length || queued.length ? (
+                            <motion.div key={transfers.length || queued.length || (XDC && (requests.length || inbox.length)) ? "history" : "empty"} {...FADE}>
+                              {transfers.length || queued.length || (XDC && (requests.length || inbox.length)) ? (
                                 <History
                                   transfers={transfers}
                                   queued={queued}
+                                  requests={XDC ? requests : []}
+                                  inbox={XDC ? inbox : []}
                                   price={price}
                                   contacts={contacts}
                                   onName={updateContact}
                                   onPay={(request) => openSend(request)}
                                   onResend={(q) => openSend(q.address, null, q.amount, q.id)}
                                   onRemove={(q) => updateQueued((list) => list.filter((item) => item.id !== q.id))}
+                                  onPayAsk={(e) => openSend(e.request, null, Number(e.amount) || 0)}
+                                  onDecline={declineAsk}
                                 />
                               ) : (
                                 <NoTransactions />
@@ -3190,11 +3262,14 @@ function App() {
                         request={request}
                         link={requestLink}
                         requests={requests}
+                        inbox={XDC ? inbox : []}
                         price={price}
                         header={requestTop}
                         foot={requestFoot}
                         onCreate={createRequest}
                         askable={XDC ? chatContacts : []}
+                        onAsk={askContact}
+                        onPayAsk={(e) => openSend(e.request, null, Number(e.amount) || 0)}
                         onCourier={() => setRequest((shown) => shown && wallet.withCourier(shown))}
                       />
                     )}
@@ -3204,6 +3279,7 @@ function App() {
                         header={sendTop}
                         contacts={contacts}
                         chatContacts={XDC ? chatContacts : []}
+                        transfers={XDC ? transfers : []}
                         balance={balance}
                         price={price}
                         onSend={send}
