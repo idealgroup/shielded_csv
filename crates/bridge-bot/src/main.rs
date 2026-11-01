@@ -355,6 +355,23 @@ impl Bridge {
             // A wallet of theirs already: the link in a friend's card was
             // tapped by someone who has one. The group they joined is not
             // theirs; the card's sender becomes a contact where they are.
+            // Said in the chat first, so the join and removal they see in
+            // Delta Chat explain themselves.
+            let why = match &offer {
+                Some(card) => format!(
+                    "You have a Shielded Wallet already, so this chat is not for you: {} is now a \
+                     contact in your own wallet. This chat can be deleted.",
+                    card.name
+                ),
+                None => {
+                    "You have a Shielded Wallet already, so this chat is not for you. It can be \
+                         deleted."
+                        .to_owned()
+                }
+            };
+            if let Err(e) = chat::send_text_msg(&self.ctx, chat_id, why).await {
+                eprintln!("bridge: saying why a joiner is removed: {e}");
+            }
             chat::remove_contact_from_chat(&self.ctx, chat_id, contact_id).await?;
             eprintln!(
                 "bridge: {} has a wallet already; the group link only adds the contact",
