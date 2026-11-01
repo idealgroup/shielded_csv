@@ -222,7 +222,7 @@ export function BackupWordsButton({ onClick, onAbort, compact = false }) {
           confirmLabel=""
           label="Hold for backup"
           faceClassName="px-0"
-          className="relative h-8! w-9! px-0! transition-transform duration-100 active:translate-y-[4px]"
+          className="relative h-8! w-8! px-0! transition-transform duration-100 active:translate-y-[4px]"
         >
           <span className="flex flex-col items-center leading-none">
             <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">

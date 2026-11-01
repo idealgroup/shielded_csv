@@ -809,8 +809,8 @@ function PayContact({ contacts, onPick }) {
       onPick={onPick}
       title="Pay a contact"
       trigger={(open) => (
-        <PressDepth aria-label="Pay a contact" onClick={open}>
-          <Icon path={PERSON_ICON} className="size-[18px]" />
+        <PressDepth aria-label="Pay a contact" onClick={open} className="h-8! w-8! px-0!">
+          <Icon path={PERSON_ICON} className="size-[16px]" />
         </PressDepth>
       )}
     />
