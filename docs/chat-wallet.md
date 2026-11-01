@@ -505,8 +505,8 @@ and Create makes a wallet inside the app.
   and, for a reader who has none yet, a link to tap. That link is a wallet
   group's: the app asks the bridge for one (`link`, with the card line),
   the bridge takes a group made ahead (see below) and keeps the card with
-  it, and whoever joins through the link finds the group with the wallet
-  in it and the sender pushed in as a contact; their app sends its card
+  it, and whoever joins through the link gets the app posted into the
+  group and the sender pushed in as a contact; their app sends its card
   back once the wallet is made (a push before then waits). Someone who has
   a wallet already and taps it is taken out of that group and gets the
   contact in their own app instead. The bridge's own invite is the link
@@ -536,8 +536,10 @@ and Create makes a wallet inside the app.
   link gives a fresh group. The app message in every group says so.
 - **Joining with no word to the bridge.** With `--listen <addr>` the bridge
   serves a page (`/`) that hands out join links: it keeps `--pool` wallet
-  groups made ahead, each with the app already in it and a join link of its
-  own (`get_securejoin_qr` for that group), and shows the first one as a QR
+  groups made ahead, each with a join link of its own (`get_securejoin_qr`
+  for that group; the app is posted only when someone joins, since a
+  group's earlier messages never reach a member added later), and shows
+  the first one as a QR
   and an "Open in Delta Chat" button, moving to the next once someone has
   joined (`/link` is the current one as JSON). The join is a SecureJoin
   handshake with the bridge underneath, but no chat with it opens: the

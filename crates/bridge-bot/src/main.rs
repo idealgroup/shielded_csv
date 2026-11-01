@@ -396,8 +396,9 @@ impl Bridge {
             match self.peer_of(chat_id).await {
                 Ok(owner) if owner.id == contact_id => {
                     self.wallets.insert(contact_id, chat_id);
-                    let app = self.ensure_app(chat_id).await?;
-                    self.tell_owner(chat_id).await;
+                    // The app is posted now that they are in: a message
+                    // from before a member joined never reaches them.
+                    let app = self.send_app(chat_id).await?;
                     eprintln!("bridge: {} joined their wallet group", joiner.get_addr());
                     app
                 }
@@ -473,15 +474,16 @@ impl Bridge {
         Ok(taken)
     }
 
-    /// A wallet group made ahead: the app in it, and its join link.
+    /// A wallet group made ahead, with its join link. The app is not
+    /// posted until someone joins: a group's earlier messages never reach a
+    /// member added later.
     async fn make_ready(&mut self) -> anyhow::Result<(ChatId, String)> {
         let home = chat::create_group(&self.ctx, WALLET_GROUP).await?;
-        self.post_app(home).await?;
         let link = securejoin::get_securejoin_qr(&self.ctx, Some(home)).await?;
         Ok((home, link))
     }
 
-    /// Wallet groups kept ready for the page: each made, given the app, and
+    /// Wallet groups kept ready for the page and for cards: each made and
     /// linked, until there are `pool_size` of them.
     async fn fill_pool(&mut self) {
         while self.pool.len() < self.pool_size {
