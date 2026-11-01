@@ -894,72 +894,62 @@ function AddContact({ render }) {
   return render(sendContactCard);
 }
 
-// The Contacts screen's foot: Back on the left, Add contact on the right.
-function AddContactAction({ onBack }) {
-  return (
-    <>
-      <TextAction icon={CHEVRON_LEFT_ICON} onClick={onBack}>
-        Back
-      </TextAction>
-      <AddContact
-        render={(start) => (
-          <TextAction icon={ADD_ICON} onClick={start}>
-            Add contact
-          </TextAction>
-        )}
-      />
-    </>
-  );
-}
-
-// Contacts (mini-app), a screen over Activity opened from its right corner:
-// the bots this owner's bot is paired with, by name, each with Pay (Send
-// with them chosen; the bots settle the request between them) and Ask (an
-// amount and a message, sent to their wallet as a request).
-function ContactsPanel({ contacts, onPay }) {
+// Contacts (mini-app): a person button at the wallet's top right corner,
+// opening a list under it of the wallets this one is paired with, each with
+// Pay (Send with them chosen; the bots settle the request between them) and
+// Ask (an amount and a message, sent to their wallet as a request), and Add
+// contact at the bottom, alone with a word on it while there are none.
+function ContactsMenu({ contacts, onPay, onAsked }) {
+  const [open, setOpen] = useState(false);
   const [asking, setAsking] = useState(null);
-  const [note, setNote] = useState("");
-  const noteTimer = useRef(null);
-  const say = (text) => {
-    setNote(text);
-    clearTimeout(noteTimer.current);
-    noteTimer.current = setTimeout(() => setNote(""), 3000);
+  const pick = (action) => () => {
+    setOpen(false);
+    action();
   };
   return (
     <>
-      <ActivityLayout
-        top={
-          <AnimatePresence initial={false}>
-            {note && (
-              <Collapse key="note">
-                <p className="pb-3 text-[12.5px] font-semibold">{note}</p>
-              </Collapse>
-            )}
-          </AnimatePresence>
+      <Popover
+        label="Contacts"
+        open={open}
+        onOpenChange={setOpen}
+        side="bottom"
+        align="end"
+        className="w-[min(320px,calc(100vw-32px))] p-2!"
+        trigger={
+          <PressDepth aria-label="Contacts" className="h-8! w-8! px-0!">
+            <Icon path={PERSON_ICON} className="size-[16px]" />
+          </PressDepth>
         }
-        history={
-          contacts.length ? (
-            <ul className="relative">
-              {contacts.map((c) => (
-                <li key={c.id} className="flex items-center justify-between gap-3 border-b border-black px-3.5 py-3 dark:border-white">
-                  <span className="min-w-0 truncate text-[14px] font-medium">{c.name}</span>
-                  <span className="flex shrink-0 items-center gap-1.5">
-                    <PressDepth onClick={() => onPay(c)} className="h-8!">
-                      Pay
-                    </PressDepth>
-                    <PressDepth onClick={() => setAsking(c)} className="h-8!">
-                      Ask
-                    </PressDepth>
-                  </span>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="px-6 py-10 text-center text-[13px]">No contacts yet. Add contact sends your wallet's card to a chat; once they forward it to their wallet, they appear here.</p>
-          )
-        }
-      />
-      <AskPrompt contact={asking} onClose={() => setAsking(null)} onAsked={say} />
+      >
+        {contacts.length ? (
+          <ul className="max-h-[260px] overflow-y-auto">
+            {contacts.map((c) => (
+              <li key={c.id} className="flex items-center justify-between gap-3 border-b border-black px-1.5 py-2 last:border-b-0 dark:border-white">
+                <span className="min-w-0 truncate text-[14px] font-medium">{c.name}</span>
+                <span className="flex shrink-0 items-center gap-1.5">
+                  <PressDepth onClick={pick(() => onPay(c))} className="h-8!">
+                    Pay
+                  </PressDepth>
+                  <PressDepth onClick={pick(() => setAsking(c))} className="h-8!">
+                    Ask
+                  </PressDepth>
+                </span>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="px-1.5 pt-1 pb-2 text-[12.5px]">No contacts yet. Add contact sends your wallet's card to a chat; once they forward it to their wallet, they appear here.</p>
+        )}
+        <AddContact
+          render={(start) => (
+            <PressDepth onClick={pick(start)} className="mt-1 w-full justify-start! gap-2">
+              <Icon path={ADD_ICON} className="size-[14px]" />
+              Add contact
+            </PressDepth>
+          )}
+        />
+      </Popover>
+      <AskPrompt contact={asking} onClose={() => setAsking(null)} onAsked={onAsked} />
     </>
   );
 }
@@ -2692,7 +2682,14 @@ function App() {
   const [proofs, setProofs] = useState([]);
   // The Contacts screen, over Activity: opened from its right corner, closed
   // by Back or by any tab.
-  const [contactsOpen, setContactsOpen] = useState(false);
+  // A word from Contacts (an ask sent), shown under the balance for a moment.
+  const [contactsNote, setContactsNote] = useState("");
+  const noteTimer = useRef(null);
+  const noteFromContacts = (text) => {
+    setContactsNote(text);
+    clearTimeout(noteTimer.current);
+    noteTimer.current = setTimeout(() => setContactsNote(""), 4000);
+  };
 
   useEffect(() => {
     if (XDC) return;
@@ -2786,7 +2783,6 @@ function App() {
   // Panes slide in from the side of the tab they belong to.
   const showTab = useCallback((next) => {
     const order = (value) => TABS.findIndex((t) => t.value === value);
-    setContactsOpen(false);
     setView((prev) => ({ tab: next, dir: order(next) < order(prev.tab) ? -1 : 1 }));
   }, []);
 
@@ -3000,6 +2996,7 @@ function App() {
   };
 
   const banners = [
+    contactsNote && <CollapsibleBanner key="contacts-note" title={contactsNote} icon={<Icon path={PERSON_ICON} className="size-[14px]" />} dismissible={false} />,
     stopped && (
       <CollapsibleBanner
         key="stopped"
@@ -3131,18 +3128,10 @@ function App() {
               tab={tab}
               dir={shift}
               onSelect={selectTab}
+              corner={XDC && tab === "activity" ? <ContactsMenu contacts={chatContacts} onPay={(c) => openSend("", null, 0, null, c)} onAsked={noteFromContacts} /> : null}
               foot={
-                contactsOpen ? (
-                  <AddContactAction onBack={() => setContactsOpen(false)} />
-                ) : tab === "activity" ? (
-                  <WalletCorners
-                    backup={<BackupWords intro={firstWords} onIntroDone={() => setFirstWords(false)} onRestore={(words) => replaceWith(wallet.restoreBackup(words))} />}
-                    contacts={
-                      <TextAction icon={PERSON_ICON} onClick={() => setContactsOpen(true)}>
-                        Contacts
-                      </TextAction>
-                    }
-                  />
+                tab === "activity" ? (
+                  <WalletCorners backup={<BackupWords intro={firstWords} onIntroDone={() => setFirstWords(false)} onRestore={(words) => replaceWith(wallet.restoreBackup(words))} />} />
                 ) : tab === "request" ? (
                   <div ref={(el) => el && setRequestFoot(el)} className="contents" />
                 ) : null
@@ -3162,9 +3151,8 @@ function App() {
             >
               <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
                 <AnimatePresence initial={false} mode="popLayout" custom={shift}>
-                  <Pane key={contactsOpen ? "contacts" : tab === "send" ? `send-${sendStart.key}` : tab} dir={shift}>
-                    {contactsOpen && <ContactsPanel contacts={chatContacts} onPay={(c) => openSend("", null, 0, null, c)} />}
-                    {!contactsOpen && tab === "activity" && (
+                  <Pane key={tab === "send" ? `send-${sendStart.key}` : tab} dir={shift}>
+                    {tab === "activity" && (
                       <ActivityLayout
                         top={
                           <AnimatePresence initial={false}>

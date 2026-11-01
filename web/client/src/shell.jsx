@@ -53,7 +53,7 @@ export function formatBtc(amount) {
   return `${SIGN} ` + Number(amount).toLocaleString("en-US").replace(/,/g, " ");
 }
 
-export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
+export function WalletFrame({ tab, dir = 1, onSelect, top, corner = null, foot, children }) {
   // The page never scrolls: the wallet is a block as tall as a small phone's
   // screen allows, centred, so a taller screen pads it above and below rather
   // than stretching it. Each tab's top section, its pane, the tab's own two
@@ -68,6 +68,8 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
             a digit rolling above or below the line must not be cut. */}
         <div className="relative h-[92px] shrink-0 overflow-x-clip">
           {top}
+          {/* A button in the top right corner (the mini-app's Contacts). */}
+          {corner && <div className="absolute top-0 right-0 z-10">{corner}</div>}
         </div>
         <div className="h-2 shrink-0" />
         {children}

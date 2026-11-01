@@ -131,7 +131,9 @@ peers in any of these ways, all of them things a person can do in Delta Chat:
   and puts it in her inbox. When she pays, her bot joins Bob's wallet through
   the link; Bob's bot records Alice's wallet as a peer when it arrives, and
   Alice's records Bob's when the handshake completes.
-- **Through a wallet card.** Add contact, under Ask in the app, sends the
+- **Through a wallet card.** Add contact, at the bottom of the Contacts
+  menu (the person button at the wallet's top right corner, listing each
+  contact with Pay and Ask), sends the
   wallet's own invite link into a chat the owner picks, with a line saying to
   forward it to one's wallet. The other owner forwards it; their bot joins the
   link, and both bots record each other. No payment is needed.
