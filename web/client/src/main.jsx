@@ -1962,11 +1962,9 @@ function RequestPanel({ request, link, requests, inbox = [], price, header, foot
 // back from the left; with reduced motion they only fade.
 // Request (mini-app), shaped like Send: the person button at the top right
 // picks whom to ask, the pane names them, the amount goes on the pad, and
-// Slide to ask sends the request to their wallet. With no one picked, the
-// slide is Share to a chat, for whoever will forward the request to their
-// wallet. Message adds a line to the request; History lists requests both
-// ways.
-function AskFlow({ price, header, foot, chatContacts, requests, inbox, onAsk, onShare, onPayAsk, onDone }) {
+// Slide to ask sends the request to their wallet. Message adds a line to
+// the request; History lists requests both ways.
+function AskFlow({ price, header, foot, chatContacts, requests, inbox, onAsk, onPayAsk, onDone }) {
   const [contact, setContact] = useState(null);
   const [memo, setMemo] = useState("");
   const [writing, setWriting] = useState(false);
@@ -1977,7 +1975,10 @@ function AskFlow({ price, header, foot, chatContacts, requests, inbox, onAsk, on
   const reduced = useReducedMotion();
   const side = reduced ? 0 : 1;
   const confirm = () => {
-    if (!contact) return false;
+    if (!contact) {
+      setStatus("Select a contact");
+      return false;
+    }
     onAsk(contact, amount.sats || null, memo || null)
       .then(() => {
         setStatus(`Asked ${contact.name} for ${amount.sats ? formatBtc(amount.sats) : "any amount"}`);
@@ -1985,15 +1986,6 @@ function AskFlow({ price, header, foot, chatContacts, requests, inbox, onAsk, on
       })
       .catch((e) => setStatus(uiError(e, "Could not ask")));
     return true;
-  };
-  const share = async () => {
-    try {
-      const request = await onShare(amount.sats || null, memo || null);
-      await globalThis.webxdc?.sendToChat?.({ text: request });
-      onDone();
-    } catch (e) {
-      setStatus(uiError(e, "Could not share"));
-    }
   };
   const top = (
     <Slide key="ask" dir={side} className="absolute inset-0 flex items-start justify-end">
@@ -2024,20 +2016,13 @@ function AskFlow({ price, header, foot, chatContacts, requests, inbox, onAsk, on
                 {memo && <span className="max-w-full truncate">“{memo}”</span>}
               </div>
             ) : (
-              <p className="text-[13px]">{status || "Pick a contact at the top right to ask them, or share a request into a chat."}</p>
+              <p className="text-[13px]">{status || "Pick a contact at the top right to ask them."}</p>
             )}
           </div>
           <AmountLine amount={amount} price={price} sub={<span className="truncate">{amount.sats ? "" : "Any amount"}</span>} />
           {TYPED ? null : <Keypad onPress={amount.press} />}
           <div className="mt-2">
-            {contact ? (
-              <SlideToConfirm onConfirm={confirm} label="Slide to ask" confirmedLabel="Asked" />
-            ) : (
-              <PressDepth onClick={share} className="w-full gap-2">
-                <Icon path={SHARE_ICON} className="size-[14px]" />
-                Share to a chat
-              </PressDepth>
-            )}
+            <SlideToConfirm onConfirm={confirm} label="Slide to ask" confirmedLabel="Asked" />
           </div>
         </div>
         <div className="flex min-h-0 flex-1 flex-col gap-3">
@@ -3415,7 +3400,6 @@ function App() {
                         requests={requests}
                         inbox={inbox}
                         onAsk={askContact}
-                        onShare={async (amount, memo) => (await createRequest(amount, memo)).request}
                         onPayAsk={(e) => openSend(e.request, null, Number(e.amount) || 0)}
                         onDone={() => showTab("activity")}
                       />

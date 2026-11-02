@@ -620,10 +620,10 @@ and Create makes a wallet inside the app.
   `AskFlow`: the person button at its top right picks whom to ask, the
   pane names them, the amount goes on the pad (typed on a keyboard where
   there is one), and Slide to ask sends the request to their wallet, then
-  Activity shows it as Asked. With no one picked the slide is Share to a
-  chat, which hands a request for that amount to a chat the owner picks,
-  for whoever forwards it to their wallet. Message adds a line; History
-  lists requests both ways. No QR, since no mini-app can scan one; the
+  Activity shows it as Asked; slid with no one picked, it says "Select a
+  contact". Message adds a line; History lists requests both ways. A
+  request reaches someone only as a contact: there is no sharing of a
+  request into a chat. No QR, since no mini-app can scan one; the
   browser wallet keeps its own Request page.
 - **Three lists.** Activity shows everything by time: payments sent and
   received, requests other wallets sent this one (each row with Pay and
