@@ -2474,7 +2474,7 @@ function BackupWords({ intro = false, onIntroDone, onRestore, compact = false, o
               ? "They are the only way back into this wallet. Write them down, or send them to your Saved Messages, and keep them to yourself: anyone with them can spend from it. Backup shows them again any time."
               : "They are the only way back into this wallet. Copy them now and keep them somewhere safe. Anyone with them can spend from it. Backup shows them again any time."
             : BRIDGE
-              ? "Save backup sends the wallet, encrypted under these words, to your Saved Messages, where Restore picks it up with the words. The words alone don't restore the balance. Anyone with the file and the words can spend it."
+              ? "Save wallet backup sends the wallet, encrypted under these words, to your Saved Messages, where Restore from backup picks it up with the words. The words alone don't restore the balance. Anyone with the file and the words can spend it."
               : "Save the wallet file too: the words alone don't restore the balance. Anyone with either can spend it."
         }
         footer={
@@ -2491,7 +2491,7 @@ function BackupWords({ intro = false, onIntroDone, onRestore, compact = false, o
             </>
           ) : BRIDGE ? (
             <>
-              <PressDepth onClick={() => say(wallet.saveBackup(), `The backup is in Saved Messages. ${SAVED_NOTE}`)}>Save backup</PressDepth>
+              <PressDepth onClick={() => say(wallet.saveBackup(), `The backup is in Saved Messages. ${SAVED_NOTE}`)}>Save wallet backup</PressDepth>
               <PressDepth onClick={() => setRestoring(true)}>Restore from backup</PressDepth>
             </>
           ) : (
