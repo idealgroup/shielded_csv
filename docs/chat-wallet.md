@@ -428,8 +428,8 @@ and run it in one place only; a fresh account is a new bot that knows no
 one, and every owner joins again. The deploy restarts the bridge on every
 run, and the node only when its binary, config, key or unit changed;
 owners' apps keep working across that; a newer mini-app reaches an owner
-through `/wallet` in their wallet chat (Save wallet backup first, Restore
-from backup in the new app, delete the old one). At a start the bridge
+only in a fresh chat (Save wallet backup, leave the group, tap a link,
+Restore from backup in the new app). At a start the bridge
 reads every app's update stream, every instance in a chat, so the keys
 each wallet holds are known before the first relay.
 
@@ -505,14 +505,14 @@ and Create makes a wallet inside the app.
   app there from any bot, or sends one. Whatever the owner forwards to their
   wallet, a card, a request or a proof, reaches it from either chat, the
   group or their 1:1 chat with the bridge.
-  `/wallet` in either sends the app again into the group (a newer build),
-  and moves a wallet from before groups, still in the 1:1 chat, into one.
-  Each app message is a wallet of its own, so a chat should hold one: when
-  the group has an app already, the bridge first says how to move the
-  wallet over (Save wallet backup in the old app, Restore from backup in
-  the new, then delete the old app message) and that the chat holds two
-  wallets until then. Every instance in a chat is read, each for the keys
-  it holds, so a relay sealed to an older instance's key still reaches it.
+  `/wallet` in either puts the app into the group when it has none, and
+  moves a wallet from before groups, still in the 1:1 chat, into one. Each
+  app message is a wallet of its own, so a wallet chat holds one: asked
+  for another there (`/wallet`, or the app's `refresh` call), the bridge
+  says where the wallet is, that a fresh wallet comes only with a fresh
+  chat (leave the group, tap a link), and that Restore from backup brings
+  an older wallet into the app. Older instances left in a chat from before
+  this rule are read all the same, each for the keys it holds.
   A relay finds its owner by address among the people who share a chat with
   the bridge, a wallet group or a 1:1 chat (someone who came through a card
   or page link never wrote to the bridge, so a wallet group is all they
@@ -601,9 +601,9 @@ and Create makes a wallet inside the app.
   people, one at a time or at once, and the lobby chat they came through
   can be deleted. Links of wallet groups from before lobbies still work:
   a join there moves the person to a group of their own, in view of that
-  group's owner. A newer build reaches an existing owner by `/wallet` in
-  their wallet chat, as above. The bridge's own contact invite still works
-  for those who have it. Because a link names one lobby, one printed QR for
+  group's owner. A newer build reaches an existing owner only in a fresh
+  chat, as above. The bridge's own contact invite still works for those
+  who have it. Because a link names one lobby, one printed QR for
   a room does do: the page, or a screen showing it, is what people scan.
 - **Several bridges, one wallet.** The owner can put two or more bridges in a
   group with themself. Every bridge sees the app's calls and every other

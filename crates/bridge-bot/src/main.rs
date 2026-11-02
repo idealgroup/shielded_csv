@@ -46,10 +46,11 @@ const ENVELOPE_PREFIX: &str = "glass-bridge/1 ";
 /// message (a member joining later never receives it): whoever joins gets
 /// the card's owner as a contact, at every join and across restarts.
 const OFFER_PREFIX: &str = "glass-bridge/offer ";
-const WELCOME: &str = "This is your Shielded Wallet. Open the app above to create your wallet; \
-    it stays on this device, and the bridge only carries its messages. To start over, leave \
-    this group: deleting the chat alone keeps you in it. A \"Shielded Wallet link\" chat you \
-    came through can be deleted.";
+const WELCOME: &str = "This is your Shielded Wallet. Open the app above to create your wallet. \
+    It lives on the device you create it on: on another device this chat shows the app but \
+    not the wallet, and only Save wallet backup, then Restore from backup there, moves it. \
+    The bridge only carries its messages. To start over, leave this group: deleting the chat \
+    alone keeps you in it. A \"Shielded Wallet link\" chat you came through can be deleted.";
 /// The group an owner's wallet lives in, made by the bridge on first contact.
 const WALLET_GROUP: &str = "Shielded Wallet";
 /// A lobby behind a join link (the page's, a card's): a broadcast channel
@@ -60,10 +61,10 @@ const LOBBY: &str = "Shielded Wallet link";
 const GROUP_NOTE: &str = "Your wallet is in our group \"Shielded Wallet\": that chat is yours, and \
     stays with you whatever happens to me. Forward contact cards and payment requests there, \
     or to me here.";
-/// Said before a new app goes into a chat that has a wallet already.
-const NEW_APP: &str = "A new app follows. It is an empty wallet until yours is moved in: in the \
-    app above, Save wallet backup; in the new one, Restore from backup; then delete the app \
-    above, so this chat holds one wallet. Until then it holds two.";
+/// Said where a wallet was asked for in a chat that has one.
+const HAS_WALLET: &str = "This chat has its wallet: open the Shielded Wallet app above. A fresh \
+    wallet comes only with a fresh chat: leave this group and tap a wallet link again. To bring \
+    an older wallet into the app, use Restore from backup on its first screen.";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -669,14 +670,15 @@ impl Bridge {
         Ok(found)
     }
 
-    /// The app into a wallet chat on request: a newer build, or the first
-    /// app of a group that has none. A chat that has one is told first
-    /// how to move the wallet into the new app and drop the old one, since
-    /// each instance is a wallet of its own (a second one, left as it is,
-    /// is a second wallet at the same address).
-    async fn another_app(&mut self, home: ChatId) -> anyhow::Result<()> {
+    /// A wallet chat has one wallet: the app goes into a group that has
+    /// none, and an owner who asks for one in a chat that has it is told
+    /// where it is and that a fresh wallet comes with a fresh chat. (Each
+    /// app message is a wallet of its own; a second one in the chat would
+    /// be a second wallet at the same address.)
+    async fn one_app(&mut self, home: ChatId, asked_in: ChatId) -> anyhow::Result<()> {
         if self.find_app(home).await?.is_some() {
-            chat::send_text_msg(&self.ctx, home, NEW_APP.to_owned()).await?;
+            chat::send_text_msg(&self.ctx, asked_in, HAS_WALLET.to_owned()).await?;
+            return Ok(());
         }
         self.send_app(home).await?;
         Ok(())
@@ -916,11 +918,12 @@ impl Bridge {
                 eprintln!("bridge: a group link went into {}'s card", card.name);
                 Ok(Value::String(link))
             }
-            // The app again in the owner's wallet chat (what `/wallet`
-            // does), asked from inside the app: no word to the bridge needed.
+            // The app into the owner's wallet chat when it has none (what
+            // `/wallet` does), asked from inside an app elsewhere; a chat
+            // with a wallet keeps its one.
             "refresh" => {
                 let (home, _) = self.wallet_chat(peer).await.map_err(|e| e.to_string())?;
-                self.another_app(home).await.map_err(|e| e.to_string())?;
+                self.one_app(home, home).await.map_err(|e| e.to_string())?;
                 Ok(Value::Bool(true))
             }
             "ping" => Ok(Value::Bool(true)),
@@ -1190,15 +1193,16 @@ impl Bridge {
             return Ok(());
         }
         let (home, _) = self.wallet_chat(&peer).await?;
-        // `/wallet`: the app again (a newer build) in the owner's group; a
-        // wallet still in their chat with the bridge moves to one.
+        // `/wallet`: the app into the owner's group when it has none (a
+        // wallet still in their chat with the bridge moves to one); a group
+        // with a wallet keeps its one.
         if text.trim().eq_ignore_ascii_case("/wallet") {
             let mut home = home;
             if Chat::load_from_db(&self.ctx, home).await?.typ == Chattype::Single {
                 home = self.make_group(&peer).await?;
                 chat::send_text_msg(&self.ctx, chat_id, GROUP_NOTE.to_owned()).await?;
             }
-            self.another_app(home).await?;
+            self.one_app(home, chat_id).await?;
             return Ok(());
         }
         let app = self.ensure_app(home).await?;
