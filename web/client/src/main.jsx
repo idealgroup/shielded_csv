@@ -885,12 +885,24 @@ function AddContact({ render }) {
 // Pay (Send with them chosen; the bots settle the request between them) and
 // Ask (an amount and a message, sent to their wallet as a request), and Add
 // contact at the bottom, alone with a word on it while there are none.
-function ContactsMenu({ contacts, onPay, onAsk, onAsked, askStart = null }) {
+// `askNow`: on Request, a tap on a name asks them for what the page shows
+// (`askStart`: its amount and message), nothing more to fill in; on Activity
+// each name has Pay and Ask.
+function ContactsMenu({ contacts, onPay, onAsk, onAsked, askStart = null, askNow = false }) {
   const [open, setOpen] = useState(false);
   const [asking, setAsking] = useState(null);
   const pick = (action) => () => {
     setOpen(false);
     action();
+  };
+  const ask = async (c) => {
+    const sum = askStart?.amount || null;
+    try {
+      await onAsk(c, sum, askStart?.memo || null);
+      onAsked(`Asked ${c.name} for ${sum ? formatBtc(sum) : "any amount"}`);
+    } catch (e) {
+      onAsked(uiError(e, "Could not ask"));
+    }
   };
   return (
     <>
@@ -910,16 +922,25 @@ function ContactsMenu({ contacts, onPay, onAsk, onAsked, askStart = null }) {
         {contacts.length ? (
           <ul className="max-h-[260px] overflow-y-auto">
             {contacts.map((c) => (
-              <li key={c.id} className="flex items-center justify-between gap-3 border-b border-black px-1.5 py-2 last:border-b-0 dark:border-white">
-                <span className="min-w-0 truncate text-[14px] font-medium">{c.name}</span>
-                <span className="flex shrink-0 items-center gap-1.5">
-                  <PressDepth onClick={pick(() => onPay(c))} className="h-8!">
-                    Pay
+              <li key={c.id} className="border-b border-black last:border-b-0 dark:border-white">
+                {askNow ? (
+                  <PressDepth depth={0} tilt={2} onClick={pick(() => ask(c))} wrapperClassName="w-full" className="h-auto! w-full justify-between! rounded-none! border-0! px-1.5! py-2! text-left text-[14px]!">
+                    <span className="min-w-0 truncate font-medium">{c.name}</span>
+                    <span className="shrink-0 text-[12.5px]">{`Ask for ${askStart?.amount ? formatBtc(askStart.amount) : "any amount"}`}</span>
                   </PressDepth>
-                  <PressDepth onClick={pick(() => setAsking(c))} className="h-8!">
-                    Ask
-                  </PressDepth>
-                </span>
+                ) : (
+                  <div className="flex items-center justify-between gap-3 px-1.5 py-2">
+                    <span className="min-w-0 truncate text-[14px] font-medium">{c.name}</span>
+                    <span className="flex shrink-0 items-center gap-1.5">
+                      <PressDepth onClick={pick(() => onPay(c))} className="h-8!">
+                        Pay
+                      </PressDepth>
+                      <PressDepth onClick={pick(() => setAsking(c))} className="h-8!">
+                        Ask
+                      </PressDepth>
+                    </span>
+                  </div>
+                )}
               </li>
             ))}
           </ul>
@@ -1568,7 +1589,7 @@ function Keypad({ onPress, onDone, compact }) {
           </PressDepth>
         ) : onDone ? (
           <PressDepth key="done" aria-label="Done" onClick={onDone} className={`${compact ? "h-9!" : "h-10!"} w-full`}>
-            <Icon path={CHECK_ICON} className="size-6" />
+            {XDC ? "Done" : <Icon path={CHECK_ICON} className="size-6" />}
           </PressDepth>
         ) : (
           <span key="blank" />
@@ -1632,12 +1653,16 @@ function requestState(entry) {
 // a dropdown. Share (Copy where the device cannot share) and Requests, the
 // list of those asked, each open or paid, are text under it. Tapping the QR
 // copies, and the link says so.
-function RequestPanel({ request, link, requests, inbox = [], price, header, foot, onCreate, onCourier, askable = [], onAsk, onPayAsk }) {
+function RequestPanel({ request, link, requests, inbox = [], price, header, foot, onCreate, onCourier, askable = [], onAsk, onPayAsk, onShown }) {
   // The QR or the requests asked.
   const [page, setPage] = useState(0);
   // The request asked on show, or null for the any-amount one.
   const [shown, setShown] = useState(() => requests.find((entry) => entry.request === readJson(SHOWN_REQUEST_KEY, null)) ?? null);
-  useEffect(() => writeJson(SHOWN_REQUEST_KEY, shown?.request ?? null), [shown]);
+  useEffect(() => {
+    writeJson(SHOWN_REQUEST_KEY, shown?.request ?? null);
+    // The app's corner menu asks for what this page shows.
+    onShown?.(shown);
+  }, [shown]);
   const [courier, setCourierState] = useState(() => wallet.courier());
   const current = shown ? shown.request : request;
   const { copy, status } = useCopyToClipboard();
@@ -1871,6 +1896,18 @@ function RequestPanel({ request, link, requests, inbox = [], price, header, foot
             {TYPED ? null : <Keypad onPress={amount.press} onDone={toggle} />}
           </Slide>
         ) : (
+        XDC ? (
+        // The mini-app has no scanner on the other side, so no QR: the request
+        // reaches a payer by Ask (Contacts, top right) or by Share into a chat.
+        <Slide key="qr" dir={turn} className="flex flex-1 flex-col items-center justify-center gap-3 px-4 text-center">
+          <p className="text-[13.5px]">Ask a contact from the top right, or share this request into a chat: whoever forwards it to their Shielded Wallet can pay it.</p>
+          <PressDepth onClick={() => uri && share()} disabled={!current && !link} className="gap-2">
+            <Icon path={SHARE_ICON} className="size-[14px]" />
+            Share to a chat
+          </PressDepth>
+          {note && <p className="text-[13px] font-semibold">{note}</p>}
+        </Slide>
+        ) : (
         <Slide key="qr" dir={turn} className="flex flex-col items-center gap-2.5">
           {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
           {/* While a new amount or message becomes a request, the placeholder,
@@ -1901,7 +1938,7 @@ function RequestPanel({ request, link, requests, inbox = [], price, header, foot
             </Swap>
           </div>
         </Slide>
-        )}
+        ))}
       </AnimatePresence>
       </div>
         <div className="flex min-h-0 flex-1 flex-col gap-3">
@@ -2695,6 +2732,9 @@ function App() {
       return next;
     });
   const [request, setRequest] = useState("");
+  // The request Request's page shows (its amount and message), for the
+  // corner menu's Ask there; null for the any-amount one.
+  const [shownRequest, setShownRequest] = useState(null);
   // A payment came in since the request was taken: it may have paid it.
   const requestUsed = useRef(false);
   const [requestLink, setRequestLink] = useState("");
@@ -3204,7 +3244,8 @@ function App() {
                     onAsk={askContact}
                     onAsked={noteFromContacts}
                     // On Request, Ask starts from what the page shows.
-                    askStart={tab === "request" ? (requests.find((e) => e.request === request) ?? null) : null}
+                    askStart={tab === "request" ? shownRequest : null}
+                    askNow={tab === "request"}
                   />
                 ) : null
               }
@@ -3281,6 +3322,7 @@ function App() {
                         askable={XDC ? chatContacts : []}
                         onAsk={askContact}
                         onPayAsk={(e) => openSend(e.request, null, Number(e.amount) || 0)}
+                        onShown={setShownRequest}
                         onCourier={() => setRequest((shown) => shown && wallet.withCourier(shown))}
                       />
                     )}
