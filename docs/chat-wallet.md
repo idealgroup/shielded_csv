@@ -614,13 +614,17 @@ and Create makes a wallet inside the app.
 - **The corners.** On every tab the frame's top left holds the Backup key
   (held for a second, as before: the words, Save backup, Restore, Fresh
   app) and its top right the Contacts menu, except on Send, whose own
-  person button beside the field picks whom to pay. On Request a tap on a
-  name asks them for the amount and message the page shows, nothing more
-  to fill in; on Activity each name has Pay and Ask.
-- **Request without a QR.** The mini-app's Request page shows the amount
-  (a tap opens the pad, Done makes the request) and the message, with Ask
-  from the corner menu and Share to a chat as the two ways to a payer; no
-  QR, since no mini-app can scan one. The browser wallet keeps its QR.
+  person button beside the field picks whom to pay, and Request, whose own
+  person button picks whom to ask. On Activity each name has Pay and Ask.
+- **Request is shaped like Send.** The mini-app's Request page is
+  `AskFlow`: the person button at its top right picks whom to ask, the
+  pane names them, the amount goes on the pad (typed on a keyboard where
+  there is one), and Slide to ask sends the request to their wallet, then
+  Activity shows it as Asked. With no one picked the slide is Share to a
+  chat, which hands a request for that amount to a chat the owner picks,
+  for whoever forwards it to their wallet. Message adds a line; History
+  lists requests both ways. No QR, since no mini-app can scan one; the
+  browser wallet keeps its own Request page.
 - **Three lists.** Activity shows everything by time: payments sent and
   received, requests other wallets sent this one (each row with Pay and
   Decline; one not signed by a known contact says so and cannot be paid),

@@ -802,14 +802,14 @@ function ContactPicker({ contacts, onPick }) {
 // list, behind the person button where the browser wallet has its address
 // book, scanner and invite (a mini-app gets no camera, and a card replaces
 // the invite).
-function PayContact({ contacts, onPick }) {
+function PayContact({ contacts, onPick, label = "Pay a contact" }) {
   return (
     <ContactChooser
       contacts={contacts}
       onPick={onPick}
-      title="Pay a contact"
+      title={label}
       trigger={(open) => (
-        <PressDepth aria-label="Pay a contact" onClick={open} className="h-8! w-8! px-0!">
+        <PressDepth aria-label={label} onClick={open} className="h-8! w-8! px-0!">
           <Icon path={PERSON_ICON} className="size-[16px]" />
         </PressDepth>
       )}
@@ -1960,6 +1960,103 @@ function RequestPanel({ request, link, requests, inbox = [], price, header, foot
 
 // Two pages, one on show: the second slides in from the right and the first
 // back from the left; with reduced motion they only fade.
+// Request (mini-app), shaped like Send: the person button at the top right
+// picks whom to ask, the pane names them, the amount goes on the pad, and
+// Slide to ask sends the request to their wallet. With no one picked, the
+// slide is Share to a chat, for whoever will forward the request to their
+// wallet. Message adds a line to the request; History lists requests both
+// ways.
+function AskFlow({ price, header, foot, chatContacts, requests, inbox, onAsk, onShare, onPayAsk, onDone }) {
+  const [contact, setContact] = useState(null);
+  const [memo, setMemo] = useState("");
+  const [writing, setWriting] = useState(false);
+  const [status, setStatus] = useState("");
+  const [page, setPage] = useState(0);
+  const amount = useAmount({ price });
+  useTypingKeys(amount.press, undefined, TYPED && page === 0);
+  const reduced = useReducedMotion();
+  const side = reduced ? 0 : 1;
+  const confirm = () => {
+    if (!contact) return false;
+    onAsk(contact, amount.sats || null, memo || null)
+      .then(() => {
+        setStatus(`Asked ${contact.name} for ${amount.sats ? formatBtc(amount.sats) : "any amount"}`);
+        onDone();
+      })
+      .catch((e) => setStatus(uiError(e, "Could not ask")));
+    return true;
+  };
+  const share = async () => {
+    try {
+      const request = await onShare(amount.sats || null, memo || null);
+      await globalThis.webxdc?.sendToChat?.({ text: request });
+      onDone();
+    } catch (e) {
+      setStatus(uiError(e, "Could not share"));
+    }
+  };
+  const top = (
+    <Slide key="ask" dir={side} className="absolute inset-0 flex items-start justify-end">
+      <PayContact contacts={chatContacts} onPick={setContact} label="Ask a contact" />
+    </Slide>
+  );
+  return (
+    <>
+      {header && createPortal(<AnimatePresence initial={false} custom={side}>{top}</AnimatePresence>, header)}
+      {foot &&
+        createPortal(
+          <>
+            <TextAction icon={MESSAGE_ICON} onClick={() => setWriting(true)}>
+              Message
+            </TextAction>
+            <TextAction icon={LIST_ICON} onClick={() => setPage((p) => (p ? 0 : 1))}>
+              {page ? "Back" : "History"}
+            </TextAction>
+          </>,
+          foot,
+        )}
+      <Pager page={page}>
+        <div className="flex min-h-0 flex-1 flex-col justify-end">
+          <div className="flex min-h-0 flex-1 flex-col justify-center overflow-hidden">
+            {contact ? (
+              <div className="flex max-w-full flex-col items-start gap-0.5 text-[13px]">
+                <span className="font-medium">{contact.name}</span>
+                {memo && <span className="max-w-full truncate">“{memo}”</span>}
+              </div>
+            ) : (
+              <p className="text-[13px]">{status || "Pick a contact at the top right to ask them, or share a request into a chat."}</p>
+            )}
+          </div>
+          <AmountLine amount={amount} price={price} sub={<span className="truncate">{amount.sats ? "" : "Any amount"}</span>} />
+          {TYPED ? null : <Keypad onPress={amount.press} />}
+          <div className="mt-2">
+            {contact ? (
+              <SlideToConfirm onConfirm={confirm} label="Slide to ask" confirmedLabel="Asked" />
+            ) : (
+              <PressDepth onClick={share} className="w-full gap-2">
+                <Icon path={SHARE_ICON} className="size-[14px]" />
+                Share to a chat
+              </PressDepth>
+            )}
+          </div>
+        </div>
+        <div className="flex min-h-0 flex-1 flex-col gap-3">
+          <RequestList requests={requests} inbox={inbox} onPay={onPayAsk} onPick={() => setPage(0)} />
+        </div>
+      </Pager>
+      <Modal
+        open={writing}
+        onClose={() => setWriting(false)}
+        title="Message"
+        description="A line that goes with the request."
+        footer={<PressDepth onClick={() => setWriting(false)}>Done</PressDepth>}
+      >
+        <FloatingLabelInput label="Message" value={memo} onChange={setMemo} maxLength={80} autoComplete="off" />
+      </Modal>
+    </>
+  );
+}
+
 function Pager({ page, children }) {
   const dir = useReducedMotion() ? 0 : page ? 1 : -1;
   return (
@@ -3237,7 +3334,7 @@ function App() {
                 ) : null
               }
               corner={
-                XDC && tab !== "send" ? (
+                XDC && tab === "activity" ? (
                   <ContactsMenu
                     contacts={chatContacts}
                     onPay={(c) => openSend("", null, 0, null, c)}
@@ -3309,7 +3406,21 @@ function App() {
                         }
                       />
                     )}
-                    {tab === "request" && (
+                    {tab === "request" && XDC && (
+                      <AskFlow
+                        price={price}
+                        header={requestTop}
+                        foot={requestFoot}
+                        chatContacts={chatContacts}
+                        requests={requests}
+                        inbox={inbox}
+                        onAsk={askContact}
+                        onShare={async (amount, memo) => (await createRequest(amount, memo)).request}
+                        onPayAsk={(e) => openSend(e.request, null, Number(e.amount) || 0)}
+                        onDone={() => showTab("activity")}
+                      />
+                    )}
+                    {tab === "request" && !XDC && (
                       <RequestPanel
                         request={request}
                         link={requestLink}
