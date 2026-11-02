@@ -29,7 +29,15 @@
 # Environment's settings override the repository's for that job only, so
 # one branch's deploy never reaches the other's host. The job's ssh alias is
 # written fresh each run, so a runner that has deployed the other branch
-# before cannot send this one to that branch's host.
+# before cannot send this one to that branch's host, and the job's last step,
+# run whatever happened, removes the ssh config and deploy key it wrote, so
+# it leaves no `deploy` alias behind for a later job on the same runner.
+#
+# The repository has more than one self-hosted runner. The chat-demo job runs
+# only on the one labelled `chat-demo` (a label set on that runner in the
+# repository's Actions settings), so its builds always come from the same
+# machine: builds from two machines differ byte for byte, and the node is
+# restarted whenever its binary differs from the one installed.
 name: Deploy
 
 on:
@@ -46,7 +54,7 @@ env:
 
 jobs:
   deploy:
-    runs-on: self-hosted
+    runs-on: ${{ github.ref_name == 'chat-demo' && fromJSON('["self-hosted", "chat-demo"]') || 'self-hosted' }}
     environment: ${{ github.ref_name == 'chat-demo' && 'chat-demo' || 'web' }}
     steps:
       - uses: actions/checkout@v4
@@ -244,3 +252,9 @@ jobs:
           curl -fsS https://${{ vars.DEPLOY_HOST }}/validator/health
           curl -fsS https://${{ vars.DEPLOY_HOST }}/courier/health
           curl -fsS -o /dev/null https://${{ vars.DEPLOY_HOST }}/wallet/
+
+      # Whatever happened above: the runner keeps neither this job's ssh
+      # alias nor its deploy key.
+      - name: Remove the ssh config and deploy key
+        if: always()
+        run: rm -f ~/.ssh/config ~/.ssh/deploy_key
