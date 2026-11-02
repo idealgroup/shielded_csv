@@ -200,6 +200,9 @@ jobs:
         run: |
           ssh deploy '
             set -e
+            # The unit runs /usr/bin/node: the distribution package, on a host
+            # that has none yet.
+            command -v node >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs
             install -d -o glasscoins -g glasscoins /opt/glasscoins/app
             rm -rf /opt/glasscoins/app/*
             tar xzf /tmp/app.tar.gz -C /opt/glasscoins/app
