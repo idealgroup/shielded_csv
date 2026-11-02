@@ -27,7 +27,9 @@
 # host, with DEPLOY_SSH_KEY, DEPLOY_HOST and DEPLOY_HOST_KEY set on that
 # Environment; GLASS_DA_SECRET falls back to the repository's). An
 # Environment's settings override the repository's for that job only, so
-# one branch's deploy never reaches the other's host.
+# one branch's deploy never reaches the other's host. The job's ssh alias is
+# written fresh each run, so a runner that has deployed the other branch
+# before cannot send this one to that branch's host.
 name: Deploy
 
 on:
@@ -96,7 +98,9 @@ jobs:
           echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
           echo "${{ vars.DEPLOY_HOST_KEY }}" >> ~/.ssh/known_hosts
-          cat >> ~/.ssh/config <<CFG
+          # Written whole, not appended: ssh takes the first `Host deploy`
+          # block, and a runner that deployed another branch has one.
+          cat > ~/.ssh/config <<CFG
           Host deploy
             HostName ${{ vars.DEPLOY_HOST }}
             User root
