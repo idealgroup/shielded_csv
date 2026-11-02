@@ -373,17 +373,19 @@ impl Bridge {
             // theirs; the card's sender becomes a contact where they are.
             // Said in the chat first, so the join and removal they see in
             // Delta Chat explain themselves.
+            let where_to = "If you had deleted that chat, it is back in your list without the app: \
+                            leave it there, then tap the link again for a fresh wallet. This chat \
+                            can be deleted.";
             let why = match &offer {
                 Some(card) => format!(
-                    "You have a Shielded Wallet already, so this chat is not for you: {} is now a \
-                     contact in your own wallet. This chat can be deleted.",
+                    "You have a Shielded Wallet already, so this chat is not for you: open your \
+                     \"Shielded Wallet\" chat, where {} is now a contact. {where_to}",
                     card.name
                 ),
-                None => {
-                    "You have a Shielded Wallet already, so this chat is not for you. It can be \
-                         deleted."
-                        .to_owned()
-                }
+                None => format!(
+                    "You have a Shielded Wallet already, so this chat is not for you: open your \
+                     \"Shielded Wallet\" chat. {where_to}"
+                ),
             };
             if let Err(e) = chat::send_text_msg(&self.ctx, chat_id, why).await {
                 eprintln!("bridge: saying why a joiner is removed: {e}");

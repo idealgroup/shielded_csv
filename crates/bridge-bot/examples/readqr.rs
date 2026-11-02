@@ -13,7 +13,10 @@ fn main() {
         let mut prepared = rqrr::PreparedImage::prepare(img);
         let grids = prepared.detect_grids();
         match grids.into_iter().find_map(|g| g.decode().ok()) {
-            Some((meta, text)) => println!("{path}: {w}x{h} version {} ecc {:?}: {}", meta.version.0, meta.ecc_level, &text),
+            Some((meta, text)) => println!(
+                "{path}: {w}x{h} version {} ecc {:?}: {}",
+                meta.version.0, meta.ecc_level, &text
+            ),
             None => println!("{path}: {w}x{h} no QR read"),
         }
     }
