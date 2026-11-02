@@ -2496,7 +2496,6 @@ function BackupWords({ intro = false, onIntroDone, onRestore, compact = false, o
               <PressDepth onClick={() => say(wallet.freshApp(), `A fresh app is in this chat, and the backup in Saved Messages: open the new app and Restore with these words. ${SAVED_NOTE}`)}>
                 Fresh app
               </PressDepth>
-              <PressDepth onClick={close}>Done</PressDepth>
             </>
           ) : (
             <>
