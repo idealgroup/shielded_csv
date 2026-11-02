@@ -598,8 +598,11 @@ and Create makes a wallet inside the app.
   the joiner out of the lobby at once, makes them a "Shielded Wallet" group
   with the app in it (or, for someone with a wallet, only adds the card's
   owner to it) and tells the app whose it is. A link serves any number of
-  people, one at a time or at once, and the lobby chat they came through
-  can be deleted. Links of wallet groups from before lobbies still work:
+  people, one at a time or at once. No one can delete a chat on another's
+  device, so the lobby stays in the joiner's list after their removal;
+  just before it, the bridge posts "Your wallet is in the "Shielded
+  Wallet" chat. You can delete this one." into the lobby, which reaches
+  only those subscribed at that instant and names no one. Links of wallet groups from before lobbies still work:
   a join there moves the person to a group of their own, in view of that
   group's owner. A newer build reaches an existing owner only in a fresh
   chat, as above. The bridge's own contact invite still works for those

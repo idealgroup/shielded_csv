@@ -57,6 +57,11 @@ const WALLET_GROUP: &str = "Shielded Wallet";
 /// of the bridge's, so whoever comes through it sees the bridge alone,
 /// never one another, and leaves it for a wallet group of their own.
 const LOBBY: &str = "Shielded Wallet link";
+/// Said in a lobby as someone comes through it, just before they leave it:
+/// a channel delivers a message only to whoever is subscribed when it goes
+/// out, so it reaches them (and at most someone who joined in the same
+/// instant), and names nobody.
+const LOBBY_NOTE: &str = "Your wallet is in the \"Shielded Wallet\" chat. You can delete this one.";
 /// Said once in the owner's own chat with the bridge, when the group is made.
 const GROUP_NOTE: &str = "Your wallet is in our group \"Shielded Wallet\": that chat is yours, and \
     stays with you whatever happens to me. Forward contact cards and payment requests there, \
@@ -524,6 +529,9 @@ impl Bridge {
     async fn joined_lobby(&mut self, contact_id: ContactId, lobby: ChatId) -> anyhow::Result<()> {
         self.pool.retain(|(id, _)| *id != lobby);
         self.publish_pool();
+        if let Err(e) = chat::send_text_msg(&self.ctx, lobby, LOBBY_NOTE.to_owned()).await {
+            eprintln!("bridge: the note in a lobby: {e}");
+        }
         chat::remove_contact_from_chat(&self.ctx, lobby, contact_id).await?;
         let offer = self.offer_in(lobby).await?;
         let joiner = Contact::get_by_id(&self.ctx, contact_id).await?;
