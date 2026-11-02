@@ -2492,7 +2492,7 @@ function BackupWords({ intro = false, onIntroDone, onRestore, compact = false, o
           ) : BRIDGE ? (
             <>
               <PressDepth onClick={() => say(wallet.saveBackup(), `The backup is in Saved Messages. ${SAVED_NOTE}`)}>Save backup</PressDepth>
-              <PressDepth onClick={() => setRestoring(true)}>Restore</PressDepth>
+              <PressDepth onClick={() => setRestoring(true)}>Restore from backup</PressDepth>
             </>
           ) : (
             <>
