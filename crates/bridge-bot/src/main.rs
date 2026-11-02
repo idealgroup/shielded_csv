@@ -214,6 +214,7 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("bridge: wallet links at http://{listen}/");
         tokio::spawn(axum::serve(listener, link_page(pool_seen)).into_future());
     }
+    bridge.relearn().await;
     while let Some(event) = emitter.recv().await {
         bridge.on_event(event.typ).await;
     }
@@ -419,19 +420,12 @@ impl Bridge {
             }
         };
         if let Some(card) = offer {
-            if card.addr.eq_ignore_ascii_case(joiner.get_addr()) {
-                // Their own card's link (a fresh wallet of their own): a
-                // contact for themselves would only have the app write to
-                // itself.
-                eprintln!("bridge: {} tapped their own card's link", joiner.get_addr());
-            } else {
-                let name = card.name.clone();
-                self.push_contact(app, &card).await;
-                eprintln!(
-                    "bridge: {} starts with {name} as a contact",
-                    joiner.get_addr()
-                );
-            }
+            let name = card.name.clone();
+            self.push_contact(app, &card).await;
+            eprintln!(
+                "bridge: {} starts with {name} as a contact",
+                joiner.get_addr()
+            );
         }
         Ok(())
     }
@@ -1027,6 +1021,33 @@ impl Bridge {
                 .is_ok_and(|p| p.id == owner.id),
             _ => false,
         }
+    }
+
+    /// At a start, every wallet app's stream is read, so what it shows (the
+    /// keys its wallet holds, the calls answered, the address it was told)
+    /// is known before the first relay comes, not only once that app speaks
+    /// again: a relay to the key of a wallet that stays quiet would
+    /// otherwise fall back to its owner's latest app.
+    async fn relearn(&mut self) {
+        let Ok(list) = Chatlist::try_load(&self.ctx, 0, None, None).await else {
+            return;
+        };
+        let mut apps = 0;
+        for i in 0..list.len() {
+            let Ok(chat_id) = list.get_chat_id(i) else {
+                continue;
+            };
+            if let Ok(Some(app)) = self.find_app(chat_id).await {
+                apps += 1;
+                if let Err(e) = self.on_updates(app).await {
+                    eprintln!("bridge: reading an app's stream at start: {e}");
+                }
+            }
+        }
+        eprintln!(
+            "bridge: {apps} wallet apps read; {} keys known",
+            self.keys.len()
+        );
     }
 
     /// A payload into a local owner's app, with the chat line.

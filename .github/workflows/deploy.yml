@@ -119,6 +119,12 @@ jobs:
         run: |
           ssh deploy '
             set -e
+            # The node keeps the demo chain in memory, so it is restarted
+            # only when its binary, config, key or unit changed.
+            changed=0
+            for pair in glass:/usr/local/bin/glass glass_coins.toml:/etc/glasscoins/glass_coins.toml node.env:/etc/glasscoins/node.env glasscoins-node.service:/etc/systemd/system/glasscoins-node.service; do
+              cmp -s "/tmp/glasscoins-node/${pair%%:*}" "${pair#*:}" || changed=1
+            done
             install -m 755 /tmp/glasscoins-node/glass /usr/local/bin/glass
             install -d -o glasscoins -g glasscoins /var/lib/glasscoins/node
             install -d /etc/glasscoins
@@ -137,6 +143,11 @@ jobs:
               journalctl -u glasscoins-node -n 20 --no-pager
               return 1
             }
+            if [ "$changed" = 0 ]; then
+              echo "node unchanged; not restarted"
+              healthy
+              exit 0
+            fi
             systemctl restart glasscoins-node
             if ! healthy; then
               [ "$(systemctl show -p ExecMainStatus --value glasscoins-node)" = 65 ] || exit 1

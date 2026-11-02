@@ -426,8 +426,10 @@ that already has owners from one machine to another, copy its account
 directory once (`.data/bridge.dc` here) to `/var/lib/glasscoins/bridge/dc`
 and run it in one place only; a fresh account is a new bot that knows no
 one, and every owner joins again. The deploy restarts the bridge on every
-run; owners' apps keep working across that, and a newer mini-app reaches
-them through Fresh app.
+run, and the node only when its binary, config, key or unit changed;
+owners' apps keep working across that, and a newer mini-app reaches them
+through Fresh app. At a start the bridge reads every wallet app's update
+stream, so the keys each wallet holds are known before the first relay.
 
 ## Running the demo from the command line
 
@@ -566,9 +568,7 @@ and Create makes a wallet inside the app.
   sealed, every time: a forwarded card is a person asking to pair, and the
   wallet behind it may be a fresh app on a known key (after `/wallet`, or
   restored from an older backup) with no contacts of its own. Forwarding is
-  the one flow: there is no `mailto:` form of the card. Tapping the link in
-  one's own card gives a fresh wallet with no contact seeded: a contact for
-  oneself would only have the app write to itself.
+  the one flow: there is no `mailto:` form of the card.
 - **Starting over means leaving the group.** Deleting a chat is local to a
   phone: the owner stays a member, so the bridge still takes that group
   for their wallet, and a card link they tap next only adds the contact
