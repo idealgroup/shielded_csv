@@ -578,9 +578,10 @@ and Create makes a wallet inside the app.
   person sees a "Shielded Wallet" group appear with the wallet in it, and
   the bridge tells the app whose it is. A link used twice puts a second
   person in a taken group: the bridge moves them to a group of their own.
-  Inside the app, Fresh app (in Backup) sends the backup to Saved Messages
-  and asks the bridge (`refresh`) for a new copy of the app in the chat,
-  so `/wallet` is never needed; the bridge's own contact invite still works
+  A newer build reaches an existing owner by `/wallet` sent in the wallet
+  chat (the bridge posts a fresh app; Save backup first, Restore in the new
+  one), or through the app's `freshApp` call, which does both at once and
+  currently sits on no button; the bridge's own contact invite still works
   for those who have it. Because a link names one group, one printed QR for
   a room cannot do this: the page, or a screen showing it, is what people
   scan.

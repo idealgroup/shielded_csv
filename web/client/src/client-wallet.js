@@ -1506,6 +1506,8 @@ async function saveBackup() {
 // A fresh copy of the app into the wallet chat (a newer build, say), with
 // this wallet's backup sent to Saved Messages first: the new app starts
 // empty, and Restore there brings everything over. No word to the bridge.
+// Not on any button at the moment (the modal lost it); `/wallet` in the
+// chat posts an app too, without the backup.
 async function freshApp() {
   await saveBackup();
   await bridge.call("refresh");
