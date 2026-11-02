@@ -585,22 +585,26 @@ and Create makes a wallet inside the app.
   wallet at once (`ChatModified` with no owner left), and the next card
   link gives a fresh group. The app message in every group says so.
 - **Joining with no word to the bridge.** With `--listen <addr>` the bridge
-  serves a page (`/`) that hands out join links: it keeps `--pool` wallet
-  groups made ahead, each with a join link of its own (`get_securejoin_qr`
-  for that group; the app is posted only when someone joins, since a
-  group's earlier messages never reach a member added later), and shows
-  the first one as a QR
-  and an "Open in Delta Chat" button, moving to the next once someone has
-  joined (`/link` is the current one as JSON). The join is a SecureJoin
-  handshake with the bridge underneath, but no chat with it opens: the
-  person sees a "Shielded Wallet" group appear with the wallet in it, and
-  the bridge tells the app whose it is. A link used twice puts a second
-  person in a taken group: the bridge moves them to a group of their own.
-  A newer build reaches an existing owner by `/wallet` in their wallet
-  chat, as above. The bridge's own contact invite still works for those
-  who have it. Because a link names one group, one printed QR for
-  a room cannot do this: the page, or a screen showing it, is what people
-  scan.
+  serves a page (`/`) that hands out join links: it keeps `--pool` lobbies
+  made ahead, each with a join link of its own, and shows the first one as
+  a QR and an "Open in Delta Chat" button, moving to the next once someone
+  has joined (`/link` is the current one as JSON). A lobby is a broadcast
+  channel of the bridge's ("Shielded Wallet link", `create_broadcast`,
+  `get_securejoin_qr` for it): whoever joins sees the bridge alone and
+  never another joiner, since a channel's subscribers are not shown one
+  another, and a card's lobby holds the card as the bridge's own message,
+  which no later subscriber receives. The join is a SecureJoin handshake
+  with the bridge underneath, but no chat with it opens: the bridge takes
+  the joiner out of the lobby at once, makes them a "Shielded Wallet" group
+  with the app in it (or, for someone with a wallet, only adds the card's
+  owner to it) and tells the app whose it is. A link serves any number of
+  people, one at a time or at once, and the lobby chat they came through
+  can be deleted. Links of wallet groups from before lobbies still work:
+  a join there moves the person to a group of their own, in view of that
+  group's owner. A newer build reaches an existing owner by `/wallet` in
+  their wallet chat, as above. The bridge's own contact invite still works
+  for those who have it. Because a link names one lobby, one printed QR for
+  a room does do: the page, or a screen showing it, is what people scan.
 - **Several bridges, one wallet.** The owner can put two or more bridges in a
   group with themself. Every bridge sees the app's calls and every other
   bridge's answers in the same update stream, so a call is answered by the

@@ -48,9 +48,14 @@ const ENVELOPE_PREFIX: &str = "glass-bridge/1 ";
 const OFFER_PREFIX: &str = "glass-bridge/offer ";
 const WELCOME: &str = "This is your Shielded Wallet. Open the app above to create your wallet; \
     it stays on this device, and the bridge only carries its messages. To start over, leave \
-    this group: deleting the chat alone keeps you in it.";
+    this group: deleting the chat alone keeps you in it. A \"Shielded Wallet link\" chat you \
+    came through can be deleted.";
 /// The group an owner's wallet lives in, made by the bridge on first contact.
 const WALLET_GROUP: &str = "Shielded Wallet";
+/// A lobby behind a join link (the page's, a card's): a broadcast channel
+/// of the bridge's, so whoever comes through it sees the bridge alone,
+/// never one another, and leaves it for a wallet group of their own.
+const LOBBY: &str = "Shielded Wallet link";
 /// Said once in the owner's own chat with the bridge, when the group is made.
 const GROUP_NOTE: &str = "Your wallet is in our group \"Shielded Wallet\": that chat is yours, and \
     stays with you whatever happens to me. Forward contact cards and payment requests there, \
@@ -311,10 +316,11 @@ impl Bridge {
                 chat_type,
                 progress: 1000,
             } if contact_id != ContactId::SELF => {
-                let joined = if chat_type == Chattype::Group {
-                    self.joined_group(contact_id, chat_id).await
-                } else {
-                    self.welcome(chat_id).await
+                let joined = match chat_type {
+                    Chattype::OutBroadcast => self.joined_lobby(contact_id, chat_id).await,
+                    // A wallet group's own link, from before lobbies.
+                    Chattype::Group => self.joined_group(contact_id, chat_id).await,
+                    _ => self.welcome(chat_id).await,
                 };
                 if let Err(e) = joined {
                     eprintln!("bridge: sending the app: {e}");
@@ -489,8 +495,8 @@ impl Bridge {
         .await;
     }
 
-    /// A ready wallet group for a card: the first in the pool, or one made
-    /// now, the pool filled again after.
+    /// A ready lobby for a card: the first in the pool, or one made now,
+    /// the pool filled again after.
     async fn take_group(&mut self) -> anyhow::Result<(ChatId, String)> {
         if self.pool.is_empty() {
             let ready = self.make_ready().await?;
@@ -501,26 +507,62 @@ impl Bridge {
         Ok(taken)
     }
 
-    /// A wallet group made ahead, with its join link. The app is not
-    /// posted until someone joins: a group's earlier messages never reach a
-    /// member added later.
+    /// A lobby made ahead, with its join link: a channel, so its
+    /// subscribers see the bridge alone.
     async fn make_ready(&mut self) -> anyhow::Result<(ChatId, String)> {
-        let home = chat::create_group(&self.ctx, WALLET_GROUP).await?;
-        let link = securejoin::get_securejoin_qr(&self.ctx, Some(home)).await?;
-        Ok((home, link))
+        let lobby = chat::create_broadcast(&self.ctx, LOBBY.to_owned()).await?;
+        let link = securejoin::get_securejoin_qr(&self.ctx, Some(lobby)).await?;
+        Ok((lobby, link))
     }
 
-    /// Wallet groups kept ready for the page and for cards: each made and
+    /// Someone came through a lobby's link: out of the lobby at once, and
+    /// into a wallet group of their own with the app, or, with a wallet
+    /// already, only the card's owner as a contact there. A lobby is a
+    /// channel, so they saw nobody in it but the bridge; its one message,
+    /// the card, is the bridge's own and never reaches them.
+    async fn joined_lobby(&mut self, contact_id: ContactId, lobby: ChatId) -> anyhow::Result<()> {
+        self.pool.retain(|(id, _)| *id != lobby);
+        self.publish_pool();
+        chat::remove_contact_from_chat(&self.ctx, lobby, contact_id).await?;
+        let offer = self.offer_in(lobby).await?;
+        let joiner = Contact::get_by_id(&self.ctx, contact_id).await?;
+        let app = if let Some(home) = self.other_wallet(&joiner, lobby).await? {
+            eprintln!(
+                "bridge: {} has a wallet already; the link only adds the contact",
+                joiner.get_addr()
+            );
+            self.ensure_app(home).await?
+        } else {
+            let home = self.make_group(&joiner).await?;
+            let app = self.send_app(home).await?;
+            eprintln!(
+                "bridge: {} came through a link; wallet group made",
+                joiner.get_addr()
+            );
+            app
+        };
+        if let Some(card) = offer {
+            let name = card.name.clone();
+            self.push_contact(app, &card).await;
+            eprintln!(
+                "bridge: {} starts with {name} as a contact",
+                joiner.get_addr()
+            );
+        }
+        Ok(())
+    }
+
+    /// Lobbies kept ready for the page and for cards: each made and
     /// linked, until there are `pool_size` of them.
     async fn fill_pool(&mut self) {
         while self.pool.len() < self.pool_size {
             match self.make_ready().await {
                 Ok(ready) => {
-                    eprintln!("bridge: a wallet group is ready for the page");
+                    eprintln!("bridge: a lobby is ready for the page");
                     self.pool.push(ready);
                 }
                 Err(e) => {
-                    eprintln!("bridge: making a wallet group for the page: {e}");
+                    eprintln!("bridge: making a lobby for the page: {e}");
                     break;
                 }
             }
