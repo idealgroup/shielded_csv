@@ -427,9 +427,11 @@ directory once (`.data/bridge.dc` here) to `/var/lib/glasscoins/bridge/dc`
 and run it in one place only; a fresh account is a new bot that knows no
 one, and every owner joins again. The deploy restarts the bridge on every
 run, and the node only when its binary, config, key or unit changed;
-owners' apps keep working across that, and a newer mini-app reaches them
-through Fresh app. At a start the bridge reads every wallet app's update
-stream, so the keys each wallet holds are known before the first relay.
+owners' apps keep working across that; a newer mini-app reaches an owner
+through `/wallet` in their wallet chat (Save wallet backup first, Restore
+from backup in the new app, delete the old one). At a start the bridge
+reads every app's update stream, every instance in a chat, so the keys
+each wallet holds are known before the first relay.
 
 ## Running the demo from the command line
 
@@ -503,8 +505,14 @@ and Create makes a wallet inside the app.
   app there from any bot, or sends one. Whatever the owner forwards to their
   wallet, a card, a request or a proof, reaches it from either chat, the
   group or their 1:1 chat with the bridge.
-  `/wallet` in either sends a fresh app into the group, and moves a wallet
-  from before groups, still in the 1:1 chat, into one.
+  `/wallet` in either sends the app again into the group (a newer build),
+  and moves a wallet from before groups, still in the 1:1 chat, into one.
+  Each app message is a wallet of its own, so a chat should hold one: when
+  the group has an app already, the bridge first says how to move the
+  wallet over (Save wallet backup in the old app, Restore from backup in
+  the new, then delete the old app message) and that the chat holds two
+  wallets until then. Every instance in a chat is read, each for the keys
+  it holds, so a relay sealed to an older instance's key still reaches it.
   A relay finds its owner by address among the people who share a chat with
   the bridge, a wallet group or a 1:1 chat (someone who came through a card
   or page link never wrote to the bridge, so a wallet group is all they
@@ -588,11 +596,9 @@ and Create makes a wallet inside the app.
   person sees a "Shielded Wallet" group appear with the wallet in it, and
   the bridge tells the app whose it is. A link used twice puts a second
   person in a taken group: the bridge moves them to a group of their own.
-  A newer build reaches an existing owner by `/wallet` sent in the wallet
-  chat (the bridge posts a fresh app; Save backup first, Restore in the new
-  one), or through the app's `freshApp` call, which does both at once and
-  currently sits on no button; the bridge's own contact invite still works
-  for those who have it. Because a link names one group, one printed QR for
+  A newer build reaches an existing owner by `/wallet` in their wallet
+  chat, as above. The bridge's own contact invite still works for those
+  who have it. Because a link names one group, one printed QR for
   a room cannot do this: the page, or a screen showing it, is what people
   scan.
 - **Several bridges, one wallet.** The owner can put two or more bridges in a

@@ -54,7 +54,11 @@ const WALLET_GROUP: &str = "Shielded Wallet";
 /// Said once in the owner's own chat with the bridge, when the group is made.
 const GROUP_NOTE: &str = "Your wallet is in our group \"Shielded Wallet\": that chat is yours, and \
     stays with you whatever happens to me. Forward contact cards and payment requests there, \
-    or to me here. Send /wallet for a fresh wallet.";
+    or to me here.";
+/// Said before a new app goes into a chat that has a wallet already.
+const NEW_APP: &str = "A new app follows. It is an empty wallet until yours is moved in: in the \
+    app above, Save wallet backup; in the new one, Restore from backup; then delete the app \
+    above, so this chat holds one wallet. Until then it holds two.";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -603,17 +607,37 @@ impl Bridge {
     /// The app message in a chat: the latest webxdc from any bot (another
     /// bridge's counts, in a shared group; after `/wallet`, the fresh one).
     async fn find_app(&self, chat_id: ChatId) -> anyhow::Result<Option<MsgId>> {
-        let mut found = None;
+        Ok(self.find_apps(chat_id).await?.pop())
+    }
+
+    /// Every app message a bot posted into a chat, oldest first: each is a
+    /// wallet of its own (one from before a fresh app was asked for, or a
+    /// bridge added to a group with one), and a relay to its key is its.
+    async fn find_apps(&self, chat_id: ChatId) -> anyhow::Result<Vec<MsgId>> {
+        let mut found = Vec::new();
         for item in chat::get_chat_msgs(&self.ctx, chat_id).await? {
             if let ChatItem::Message { msg_id } = item
                 && let Ok(msg) = Message::load_from_db(&self.ctx, msg_id).await
                 && msg.get_viewtype() == Viewtype::Webxdc
                 && self.sent_by_a_bot(&msg).await
             {
-                found = Some(msg_id);
+                found.push(msg_id);
             }
         }
         Ok(found)
+    }
+
+    /// The app into a wallet chat on request: a newer build, or the first
+    /// app of a group that has none. A chat that has one is told first
+    /// how to move the wallet into the new app and drop the old one, since
+    /// each instance is a wallet of its own (a second one, left as it is,
+    /// is a second wallet at the same address).
+    async fn another_app(&mut self, home: ChatId) -> anyhow::Result<()> {
+        if self.find_app(home).await?.is_some() {
+            chat::send_text_msg(&self.ctx, home, NEW_APP.to_owned()).await?;
+        }
+        self.send_app(home).await?;
+        Ok(())
     }
 
     /// The app message posted into a chat, with nothing said to anyone yet
@@ -850,11 +874,11 @@ impl Bridge {
                 eprintln!("bridge: a group link went into {}'s card", card.name);
                 Ok(Value::String(link))
             }
-            // A fresh app into the owner's wallet chat (what `/wallet` does),
-            // asked from inside the app: no word to the bridge needed.
+            // The app again in the owner's wallet chat (what `/wallet`
+            // does), asked from inside the app: no word to the bridge needed.
             "refresh" => {
                 let (home, _) = self.wallet_chat(peer).await.map_err(|e| e.to_string())?;
-                self.send_app(home).await.map_err(|e| e.to_string())?;
+                self.another_app(home).await.map_err(|e| e.to_string())?;
                 Ok(Value::Bool(true))
             }
             "ping" => Ok(Value::Bool(true)),
@@ -1037,7 +1061,9 @@ impl Bridge {
             let Ok(chat_id) = list.get_chat_id(i) else {
                 continue;
             };
-            if let Ok(Some(app)) = self.find_app(chat_id).await {
+            // Every instance in the chat, oldest first, so the latest is
+            // the chat's app afterwards and each one's keys are known.
+            for app in self.find_apps(chat_id).await.unwrap_or_default() {
                 apps += 1;
                 if let Err(e) = self.on_updates(app).await {
                     eprintln!("bridge: reading an app's stream at start: {e}");
@@ -1122,8 +1148,7 @@ impl Bridge {
             return Ok(());
         }
         let (home, _) = self.wallet_chat(&peer).await?;
-        // `/wallet`: the app again, a fresh instance (a new wallet; the old
-        // one, if any, stays in its own message), in the owner's group: a
+        // `/wallet`: the app again (a newer build) in the owner's group; a
         // wallet still in their chat with the bridge moves to one.
         if text.trim().eq_ignore_ascii_case("/wallet") {
             let mut home = home;
@@ -1131,7 +1156,7 @@ impl Bridge {
                 home = self.make_group(&peer).await?;
                 chat::send_text_msg(&self.ctx, chat_id, GROUP_NOTE.to_owned()).await?;
             }
-            self.send_app(home).await?;
+            self.another_app(home).await?;
             return Ok(());
         }
         let app = self.ensure_app(home).await?;
