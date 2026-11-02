@@ -1144,7 +1144,7 @@ function SendFlow({ start, balance, price, header, contacts, chatContacts = [], 
     }
     if (!recipient) {
       setTouched(true);
-      if (!recipientError) setRecipientError("Enter a payment request");
+      if (!recipientError) setRecipientError(XDC ? "Select a contact" : "Enter a payment request");
       field.current?.focus();
       return false;
     }
