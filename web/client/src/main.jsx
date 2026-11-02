@@ -1025,9 +1025,11 @@ function Steps({ items }) {
 // Send: the number pad straight away, with the request it pays in the top
 // section above the tab bar (typed, pasted, scanned, or from a friend who
 // scans an invite), then slide to send.
-function SendFlow({ start, balance, price, header, contacts, chatContacts = [], transfers = [], onSend, onDone }) {
+function SendFlow({ start, balance, price, header, foot, contacts, chatContacts = [], transfers = [], onSend, onDone }) {
   const reduced = useReducedMotion();
   const [mode, setMode] = useState("pad");
+  // Mini-app: the pad, or its History of sends (the foot's History/Back).
+  const [page, setPage] = useState(0);
   const [address, setAddress] = useState("");
   // The parsed request, `{ link: true }` for a payment link, or
   // `{ contact }` for a contact paid through the bots (mini-app); null while
@@ -1063,7 +1065,7 @@ function SendFlow({ start, balance, price, header, contacts, chatContacts = [], 
   const exceeds = (value) => balance !== null && value + others > balance;
   // A request that names its amount fixes the pad.
   const amount = useAmount({ price, initial: start.amount, limit: exceeds, fixed: requested !== null });
-  useTypingKeys(amount.press, undefined, TYPED);
+  useTypingKeys(amount.press, undefined, TYPED && page === 0);
   const { sats, shake } = amount;
 
   // Read what was typed, pasted or scanned: a payment link or a request.
@@ -1296,6 +1298,87 @@ function SendFlow({ start, balance, price, header, contacts, chatContacts = [], 
       </Slide>
     );
 
+  // The pad: the recipient, the amount and the slide. In the mini-app the
+  // pane pages between it and History, so it is one piece.
+  const pad = (
+    <div className="flex min-h-0 flex-1 flex-col justify-end">
+      <div className="flex min-h-0 flex-1 flex-col justify-center overflow-hidden">
+        {recipient?.address && (
+          <Swap id={`${recipient.address}:${recipient.courier}:${recipient.memo}`} className="max-w-full">
+            <RequestDetails request={recipient} />
+          </Swap>
+        )}
+        {recipient?.contact && (
+          <div className="flex max-w-full flex-col items-start gap-0.5 text-[13px]">
+            <span className="font-medium">{recipient.contact.name}</span>
+          </div>
+        )}
+        {XDC && !recipient && (
+          <p className="text-[13px]">{recipientError || "Pick a contact at the top right."}</p>
+        )}
+      </div>
+      <AmountLine
+        amount={amount}
+        price={price}
+        side={
+          // Two buttons: ‹ back to the payment before, once there is
+          // one; and + for another payee once the one on the pad has a
+          // request and an amount, which is › to the next one while
+          // the pad is not on the last.
+          <span className="flex shrink-0 items-center gap-1.5">
+            <AnimatePresence initial={false} mode="popLayout">
+              {at > 0 && (
+                <motion.span key="back" {...FADE} className="flex">
+                  <PressDepth aria-label="Previous payment" onClick={() => step(-1)} className="h-10! w-10! px-0!">
+                    <Icon path={CHEVRON_LEFT_ICON} className="size-[18px]" />
+                  </PressDepth>
+                </motion.span>
+              )}
+              {at < payments.length - 1 ? (
+                <motion.span key="next" {...FADE} className="flex">
+                  <PressDepth aria-label="Next payment" onClick={() => step(1)} className="h-10! w-10! px-0!">
+                    <Icon path={CHEVRON_RIGHT_ICON} className="size-[18px]" />
+                  </PressDepth>
+                </motion.span>
+              ) : (
+                recipient &&
+                !recipient.link &&
+                !recipient.contact &&
+                sats > 0 && (
+                  <motion.span key="add" {...FADE} className="flex">
+                    <PressDepth aria-label="Add another payee" onClick={addAnother} className="h-10! w-10! px-0!">
+                      <Icon path={ADD_ICON} className="size-[16px]" />
+                    </PressDepth>
+                  </motion.span>
+                )
+              )}
+            </AnimatePresence>
+          </span>
+        }
+        sub={
+          // With several payments, the total in place of the pad's
+          // other currency; which payment is on the pad is the field's
+          // label, and × beside it drops it.
+          many ? (
+            <span className="truncate">
+              <Swap id={status || "many"}>{status || `${formatBtc(sats + others)} total`}</Swap>
+            </span>
+          ) : (
+            <span className="truncate">
+              {amount.inUsd ? formatBtc(sats) : formatUsd(sats, price) || (XDC ? "" : "$0.00")}
+              {" · "}
+              <Swap id={status || "available"}>{status || (balance !== null ? `${formatBtc(balance)} available` : "")}</Swap>
+            </span>
+          )
+        }
+      />
+      {TYPED ? null : <Keypad onPress={amount.press} />}
+      <div className="mt-2">
+        <SlideToConfirm onConfirm={confirm} label="Slide to send" confirmedLabel="Sent" />
+      </div>
+    </div>
+  );
+  const sends = transfers.filter((t) => t.direction === "OUTGOING");
   return (
     <>
       {header &&
@@ -1304,6 +1387,17 @@ function SendFlow({ start, balance, price, header, contacts, chatContacts = [], 
             {top}
           </AnimatePresence>,
           header,
+        )}
+      {foot &&
+        createPortal(
+          <>
+            {/* On the right, where Request keeps its History. */}
+            <span />
+            <TextAction icon={LIST_ICON} onClick={() => setPage((p) => (p ? 0 : 1))}>
+              {page ? "Back" : "History"}
+            </TextAction>
+          </>,
+          foot,
         )}
       <AnimatePresence initial={false} mode="popLayout" custom={side}>
         {mode === "scan" && (
@@ -1338,86 +1432,21 @@ function SendFlow({ start, balance, price, header, contacts, chatContacts = [], 
         )}
         {mode === "pad" && (
           <Slide key="pad" dir={side} className="flex min-h-0 flex-1 flex-col justify-end">
-            <div className="flex min-h-0 flex-1 flex-col justify-center overflow-hidden">
-              {recipient?.address && (
-                <Swap id={`${recipient.address}:${recipient.courier}:${recipient.memo}`} className="max-w-full">
-                  <RequestDetails request={recipient} />
-                </Swap>
-              )}
-              {recipient?.contact && (
-                <div className="flex max-w-full flex-col items-start gap-0.5 text-[13px]">
-                  <span className="font-medium">{recipient.contact.name}</span>
+            {XDC ? (
+              <Pager page={page}>
+                {pad}
+                <div className="flex min-h-0 flex-1 flex-col gap-3">
+                  {sends.length ? (
+                    <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
+                      <History transfers={sends} price={price} contacts={contacts} />
+                    </div>
+                  ) : (
+                    <p className="px-1.5 pt-1 text-[13px]">Nothing sent yet.</p>
+                  )}
                 </div>
-              )}
-              {XDC && !recipient && (
-                <p className="text-[13px]">{recipientError || "Pick a contact at the top right, or Pay a request from Activity."}</p>
-              )}
-            </div>
-            <AmountLine
-              amount={amount}
-              price={price}
-              side={
-                // Two buttons: ‹ back to the payment before, once there is
-                // one; and + for another payee once the one on the pad has a
-                // request and an amount, which is › to the next one while
-                // the pad is not on the last.
-                <span className="flex shrink-0 items-center gap-1.5">
-                  <AnimatePresence initial={false} mode="popLayout">
-                    {at > 0 && (
-                      <motion.span key="back" {...FADE} className="flex">
-                        <PressDepth aria-label="Previous payment" onClick={() => step(-1)} className="h-10! w-10! px-0!">
-                          <Icon path={CHEVRON_LEFT_ICON} className="size-[18px]" />
-                        </PressDepth>
-                      </motion.span>
-                    )}
-                    {at < payments.length - 1 ? (
-                      <motion.span key="next" {...FADE} className="flex">
-                        <PressDepth aria-label="Next payment" onClick={() => step(1)} className="h-10! w-10! px-0!">
-                          <Icon path={CHEVRON_RIGHT_ICON} className="size-[18px]" />
-                        </PressDepth>
-                      </motion.span>
-                    ) : (
-                      recipient &&
-                      !recipient.link &&
-                      !recipient.contact &&
-                      sats > 0 && (
-                        <motion.span key="add" {...FADE} className="flex">
-                          <PressDepth aria-label="Add another payee" onClick={addAnother} className="h-10! w-10! px-0!">
-                            <Icon path={ADD_ICON} className="size-[16px]" />
-                          </PressDepth>
-                        </motion.span>
-                      )
-                    )}
-                  </AnimatePresence>
-                </span>
-              }
-              sub={
-                // With several payments, the total in place of the pad's
-                // other currency; which payment is on the pad is the field's
-                // label, and × beside it drops it.
-                many ? (
-                  <span className="truncate">
-                    <Swap id={status || "many"}>{status || `${formatBtc(sats + others)} total`}</Swap>
-                  </span>
-                ) : (
-                  <span className="truncate">
-                    {amount.inUsd ? formatBtc(sats) : formatUsd(sats, price) || (XDC ? "" : "$0.00")}
-                    {" · "}
-                    <Swap id={status || "available"}>{status || (balance !== null ? `${formatBtc(balance)} available` : "")}</Swap>
-                  </span>
-                )
-              }
-            />
-            {TYPED ? null : <Keypad onPress={amount.press} />}
-            <div className="mt-2">
-              <SlideToConfirm onConfirm={confirm} label="Slide to send" confirmedLabel="Sent" />
-            </div>
-            {/* Where the mini-app has no number pad, the room under the slide
-                lists what this wallet has sent (a phone has no room). */}
-            {TYPED && transfers.some((t) => t.direction === "OUTGOING") && (
-              <div className="no-scrollbar mt-3 min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
-                <History transfers={transfers.filter((t) => t.direction === "OUTGOING")} price={price} contacts={contacts} />
-              </div>
+              </Pager>
+            ) : (
+              pad
             )}
           </Slide>
         )}
@@ -2822,6 +2851,8 @@ function App() {
   const [requestTop, setRequestTop] = useState(null);
   // Request's foot above the tab bar: its import and history, which Request puts there.
   const [requestFoot, setRequestFoot] = useState(null);
+  // Send's foot in the mini-app: its History, which Send puts there.
+  const [sendFoot, setSendFoot] = useState(null);
   const [failure, setFailure] = useState(null);
   const [inviteNotice, setInviteNotice] = useInvite();
   const [contacts, updateContact] = useContacts();
@@ -3332,6 +3363,8 @@ function App() {
                   XDC ? null : <WalletCorners backup={<BackupWords intro={firstWords} onIntroDone={() => setFirstWords(false)} onRestore={(words) => replaceWith(wallet.restoreBackup(words))} />} />
                 ) : tab === "request" ? (
                   <div ref={(el) => el && setRequestFoot(el)} className="contents" />
+                ) : tab === "send" && XDC ? (
+                  <div ref={(el) => el && setSendFoot(el)} className="contents" />
                 ) : null
               }
               top={
@@ -3421,6 +3454,7 @@ function App() {
                       <SendFlow
                         start={sendStart}
                         header={sendTop}
+                        foot={XDC ? sendFoot : null}
                         contacts={contacts}
                         chatContacts={XDC ? chatContacts : []}
                         transfers={XDC ? transfers : []}

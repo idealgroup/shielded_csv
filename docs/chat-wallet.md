@@ -640,8 +640,8 @@ and Create makes a wallet inside the app.
   received, requests other wallets sent this one (each row with Pay and
   Decline; one not signed by a known contact says so and cannot be paid),
   and requests this wallet issued or sent a contact, with how much of each
-  was paid. Request's History shows both directions of requests; Send
-  lists this wallet's sends under the slide. An ask sent to a contact is
+  was paid. Request's History shows both directions of requests; Send's
+  History (its foot, History/Back as on Request) lists this wallet's sends. An ask sent to a contact is
   kept as one of this wallet's requests, paid as payments to its address
   arrive. Rows name their other side by themselves: a received payment
   landed on a diversified address this wallet handed a contact (in a card
