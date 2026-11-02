@@ -503,6 +503,14 @@ and Create makes a wallet inside the app.
   group or their 1:1 chat with the bridge.
   `/wallet` in either sends a fresh app into the group, and moves a wallet
   from before groups, still in the 1:1 chat, into one.
+  A relay finds its owner by address among the people who share a chat with
+  the bridge, a wallet group or a 1:1 chat (someone who came through a card
+  or page link never wrote to the bridge, so a wallet group is all they
+  share). The relay's `to_key` then picks, among an owner's wallets (fresh
+  apps, older groups kept), the app whose wallet holds that key, known from
+  its own relays, cards and links: a payment to a card from an older wallet
+  lands where it can be redeemed. A relay whose `via` is this bridge's own
+  invite, for someone with no wallet here, is refused rather than joined.
 - **Network by proxy.** The sandbox has no network, so the app's `fetch`
   calls to the node (publisher, vRPC, archive, validator) go to the bridge as
   status updates (`{"req", "call": "http", "method", "url", "body"}`) and the
@@ -558,7 +566,9 @@ and Create makes a wallet inside the app.
   sealed, every time: a forwarded card is a person asking to pair, and the
   wallet behind it may be a fresh app on a known key (after `/wallet`, or
   restored from an older backup) with no contacts of its own. Forwarding is
-  the one flow: there is no `mailto:` form of the card.
+  the one flow: there is no `mailto:` form of the card. Tapping the link in
+  one's own card gives a fresh wallet with no contact seeded: a contact for
+  oneself would only have the app write to itself.
 - **Starting over means leaving the group.** Deleting a chat is local to a
   phone: the owner stays a member, so the bridge still takes that group
   for their wallet, and a card link they tap next only adds the contact

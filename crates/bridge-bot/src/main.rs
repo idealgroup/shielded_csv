@@ -111,10 +111,11 @@ struct Bridge {
     apps: HashMap<u32, MsgId>,
     /// Per owner: the chat their wallet lives in (derivable, cached).
     wallets: HashMap<ContactId, ChatId>,
-    /// Messaging keys seen in clear on relays and cards, by owner: a relay
-    /// to an address that has moved still finds its wallet by `to_key`.
+    /// Messaging keys seen in clear on relays and cards: the owner and the
+    /// app whose wallet holds each. A relay's `to_key` finds the wallet when
+    /// the address has moved, and the right one of several at one address.
     /// Rebuilt from the apps' update streams after a restart.
-    keys: HashMap<String, ContactId>,
+    keys: HashMap<String, (ContactId, MsgId)>,
     /// Per app: the owner address it was last told (`push.me`), so a
     /// changed address is pushed again.
     told: HashMap<u32, String>,
@@ -418,12 +419,19 @@ impl Bridge {
             }
         };
         if let Some(card) = offer {
-            let name = card.name.clone();
-            self.push_contact(app, &card).await;
-            eprintln!(
-                "bridge: {} starts with {name} as a contact",
-                joiner.get_addr()
-            );
+            if card.addr.eq_ignore_ascii_case(joiner.get_addr()) {
+                // Their own card's link (a fresh wallet of their own): a
+                // contact for themselves would only have the app write to
+                // itself.
+                eprintln!("bridge: {} tapped their own card's link", joiner.get_addr());
+            } else {
+                let name = card.name.clone();
+                self.push_contact(app, &card).await;
+                eprintln!(
+                    "bridge: {} starts with {name} as a contact",
+                    joiner.get_addr()
+                );
+            }
         }
         Ok(())
     }
@@ -757,8 +765,8 @@ impl Bridge {
             let Some(req) = item.payload.get("req") else {
                 continue;
             };
-            if let Some(key) = item.payload["args"][0]["payload"]["from_key"].as_str() {
-                self.keys.insert(key.to_owned(), peer.id);
+            for key in keys_in(&item.payload) {
+                self.keys.insert(key, (peer.id, app));
             }
             if !answered.insert(req.to_string()) {
                 continue;
@@ -819,7 +827,6 @@ impl Bridge {
                 if key.len() != 64 || !key.chars().all(|c| c.is_ascii_hexdigit()) {
                     return Err("`key` is not a 32-byte hex public key".into());
                 }
-                self.keys.insert(key.to_owned(), peer.id);
                 Ok(Value::from(card(
                     peer.get_display_name(),
                     peer.get_addr(),
@@ -937,12 +944,10 @@ impl Bridge {
         payload: Value,
     ) -> Result<(), String> {
         let name = from.get_display_name().to_owned();
-        if let Some(key) = payload["from_key"].as_str() {
-            self.keys.insert(key.to_owned(), from.id);
-        }
+        let known = to_key.and_then(|k| self.keys.get(k)).copied();
         let mut owner = self.owner_by_addr(to).await;
         if owner.is_none()
-            && let Some(id) = to_key.and_then(|k| self.keys.get(k)).copied()
+            && let Some((id, _)) = known
             && let Ok(contact) = Contact::get_by_id(&self.ctx, id).await
         {
             eprintln!(
@@ -952,8 +957,16 @@ impl Bridge {
             owner = Some(contact);
         }
         if let Some(owner) = owner {
-            let (home, _) = self.wallet_chat(&owner).await.map_err(|e| e.to_string())?;
-            let app = self.ensure_app(home).await.map_err(|e| e.to_string())?;
+            // The wallet that holds the key, while its app is in a group of
+            // theirs: an owner with several wallets at one address (fresh
+            // apps, old groups kept) gets a proof where it can be redeemed.
+            let app = match known {
+                Some((id, app)) if id == owner.id && self.app_of(app, &owner).await => app,
+                _ => {
+                    let (home, _) = self.wallet_chat(&owner).await.map_err(|e| e.to_string())?;
+                    self.ensure_app(home).await.map_err(|e| e.to_string())?
+                }
+            };
             self.deliver(app, from.get_addr(), &name, payload).await;
             return Ok(());
         }
@@ -967,11 +980,14 @@ impl Bridge {
             "{ENVELOPE_PREFIX}{}",
             json!({ "to": to, "from": from.get_addr(), "name": name, "payload": payload })
         );
-        let peer_addr = via
-            .split('&')
-            .find_map(|kv| kv.strip_prefix("a="))
-            .map(|a| a.replace("%40", "@"))
-            .ok_or("`via` names no address")?;
+        let peer_addr = invite_addr(via).ok_or("`via` names no address")?;
+        if let Ok(me) = self.ctx.get_primary_self_addr().await
+            && me.eq_ignore_ascii_case(&peer_addr)
+        {
+            // Their card names this bridge, and no wallet group here has
+            // them: nothing to join, least of all ourselves.
+            return Err(format!("{to} has no wallet on this bridge"));
+        }
         if let Ok(Some(contact)) =
             Contact::lookup_id_by_addr(&self.ctx, &peer_addr, Origin::Unknown).await
             && let Ok(Some(chat_id)) = ChatId::lookup_by_contact(&self.ctx, contact).await
@@ -996,32 +1012,21 @@ impl Bridge {
         Ok(())
     }
 
-    /// A person on this bridge, by address: one who has reached it, so has
-    /// a chat with it, and is not a bot.
-    /// A person is their key: the key-contact at that address (a chat is
-    /// with a key), else the address alone.
+    /// A person on this bridge, by address: see [`person_by_addr`].
     async fn owner_by_addr(&self, addr: &str) -> Option<Contact> {
-        let mut ids = Contact::get_all(&self.ctx, 0, Some(addr))
-            .await
-            .unwrap_or_default();
-        ids.extend(
-            Contact::lookup_id_by_addr(&self.ctx, addr, Origin::Unknown)
+        person_by_addr(&self.ctx, addr).await
+    }
+
+    /// Whether an app message is still one of this owner's wallets: a
+    /// webxdc in a chat they alone are the person in.
+    async fn app_of(&self, app: MsgId, owner: &Contact) -> bool {
+        match Message::load_from_db(&self.ctx, app).await {
+            Ok(msg) if msg.get_viewtype() == Viewtype::Webxdc => self
+                .peer_of(msg.get_chat_id())
                 .await
-                .ok()
-                .flatten(),
-        );
-        for id in ids {
-            if let Ok(contact) = Contact::get_by_id(&self.ctx, id).await
-                && contact.get_addr().eq_ignore_ascii_case(addr)
-                && !contact.is_bot()
-                && ChatId::lookup_by_contact(&self.ctx, id)
-                    .await
-                    .is_ok_and(|c| c.is_some())
-            {
-                return Some(contact);
-            }
+                .is_ok_and(|p| p.id == owner.id),
+            _ => false,
         }
-        None
     }
 
     /// A payload into a local owner's app, with the chat line.
@@ -1265,6 +1270,63 @@ async fn wait_for<T>(
     .context("timed out")?
 }
 
+/// A person on a bridge, by address: one who has reached it, so shares a
+/// chat with it, and is not a bot. The chat is their wallet group when they
+/// came through a card or page link (they never write to the bridge, so
+/// there is no 1:1 chat), or the 1:1 chat from before groups; a past member
+/// of a group does not count.
+/// A person is their key: the key-contact at that address (a chat is with a
+/// key), else the address alone.
+async fn person_by_addr(ctx: &Context, addr: &str) -> Option<Contact> {
+    let mut ids = Contact::get_all(ctx, 0, Some(addr))
+        .await
+        .unwrap_or_default();
+    ids.extend(
+        Contact::lookup_id_by_addr(ctx, addr, Origin::Unknown)
+            .await
+            .ok()
+            .flatten(),
+    );
+    for id in ids {
+        if let Ok(contact) = Contact::get_by_id(ctx, id).await
+            && contact.get_addr().eq_ignore_ascii_case(addr)
+            && !contact.is_bot()
+            && Chatlist::try_load(ctx, 0, None, Some(id))
+                .await
+                .is_ok_and(|chats| !chats.is_empty())
+        {
+            return Some(contact);
+        }
+    }
+    None
+}
+
+/// The messaging keys an app's call shows in clear: the `from_key` of a
+/// relay, the `key` a card is minted for, the key in the card a link is
+/// minted for. All are the calling wallet's own.
+fn keys_in(call: &Value) -> Vec<String> {
+    let a = &call["args"][0];
+    let mut keys: Vec<String> = [a["payload"]["from_key"].as_str(), a["key"].as_str()]
+        .into_iter()
+        .flatten()
+        .map(str::to_owned)
+        .collect();
+    if call["call"].as_str() == Some("link")
+        && let Some(card) = a["card"].as_str().and_then(parse_card)
+    {
+        keys.extend(card.key);
+    }
+    keys
+}
+
+/// The address an invite link is for: its `a=` parameter.
+fn invite_addr(invite: &str) -> Option<String> {
+    invite
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("a="))
+        .map(|a| a.replace("%40", "@"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1361,5 +1423,79 @@ mod tests {
             Bridge::info_line("Alice", &json!({ "kind": "other" })),
             None
         );
+    }
+
+    #[test]
+    fn calls_show_their_wallets_key() {
+        let key = "ab".repeat(32);
+        let relay = json!({ "req": "1", "call": "relay", "args": [{ "to": "x", "payload": { "kind": "proof", "from_key": key } }] });
+        assert_eq!(keys_in(&relay), vec![key.clone()]);
+        let minted = json!({ "req": "2", "call": "card", "args": [{ "key": key }] });
+        assert_eq!(keys_in(&minted), vec![key.clone()]);
+        let line = card("Alice", "alice@nine.testrun.org", &key, INVITE);
+        let line = line
+            .lines()
+            .find(|l| l.contains("Shielded Wallet contact:"))
+            .expect("card line");
+        let link = json!({ "req": "3", "call": "link", "args": [{ "card": line }] });
+        assert_eq!(keys_in(&link), vec![key]);
+        assert!(
+            keys_in(&json!({ "req": "4", "call": "http", "args": [{ "url": "x" }] })).is_empty()
+        );
+    }
+
+    #[test]
+    fn invite_links_name_their_address() {
+        assert_eq!(
+            invite_addr(INVITE).as_deref(),
+            Some("bridge@nine.testrun.org")
+        );
+        assert_eq!(invite_addr("https://i.delta.chat/#ABCD&v=3"), None);
+    }
+
+    /// A person reached through a card or page link shares only their
+    /// wallet group with the bridge, and is found by it; nobody else is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_person_is_anyone_sharing_a_chat() {
+        let dir = std::env::temp_dir().join(format!(
+            "glass-bridge-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let ctx = ContextBuilder::new(dir.join("dc.sqlite"))
+            .open()
+            .await
+            .expect("an offline account");
+        let eve = "eve@nine.testrun.org";
+        assert!(person_by_addr(&ctx, eve).await.is_none(), "unknown");
+        let id = Contact::create(&ctx, "Eve", eve).await.expect("contact");
+        assert!(person_by_addr(&ctx, eve).await.is_none(), "known, no chat");
+        // An address-contact can only join an unencrypted group; membership
+        // is what is under test.
+        let group = chat::create_group_unencrypted(&ctx, WALLET_GROUP)
+            .await
+            .expect("group");
+        chat::add_contact_to_chat(&ctx, group, id)
+            .await
+            .expect("member");
+        let found = person_by_addr(&ctx, eve).await.expect("in a group");
+        assert_eq!(found.id, id);
+        assert_eq!(
+            person_by_addr(&ctx, "EVE@nine.testrun.org")
+                .await
+                .map(|c| c.id),
+            Some(id)
+        );
+        assert!(person_by_addr(&ctx, "bob@nine.testrun.org").await.is_none());
+        chat::remove_contact_from_chat(&ctx, group, id)
+            .await
+            .expect("removed");
+        assert!(person_by_addr(&ctx, eve).await.is_none(), "a past member");
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
