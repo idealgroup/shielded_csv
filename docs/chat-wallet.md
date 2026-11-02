@@ -644,6 +644,14 @@ and Create makes a wallet inside the app.
   shows its 12 words before anything else, to write down or send to Saved
   Messages the same way (the sandbox's clipboard copies nothing); Backup
   shows them again.
+  The app remembers how many transfers the wallet had at its last backup
+  (`glass_backup_mark`): with transfers and no backup, or transfers since
+  it, Activity shows a banner ("No backup of this wallet yet", "Backup is
+  3 payments old") with Save wallet backup on it, one tap, no hold; the
+  word after replaces it until dismissed. Restoring picks the file through
+  the host's picker (`importFiles`), a plain system picker that does not
+  see Delta Chat's attachments: the file has to be saved out of Saved
+  Messages first, which the Restore texts say.
 - **The corners.** On every tab the frame's top left holds the Backup key
   (held for a second, as before: the words, Save backup, Restore, Fresh
   app) and its top right the Contacts menu, except on Send, whose own

@@ -1501,6 +1501,29 @@ async function backupPlain() {
   return new TextEncoder().encode(JSON.stringify({ v: 2, keyfile: toBase64(keyfile), local }));
 }
 
+// The last backup's place in this wallet's history (how many transfers
+// it held), so Activity can say how far behind the backup is.
+const BACKUP_MARK_KEY = "glass_backup_mark";
+
+async function markBackup() {
+  const transfers = (await serialized(() => requireWallet().history()).catch(() => [])).length;
+  try {
+    localStorage.setItem(BACKUP_MARK_KEY, JSON.stringify({ transfers, at: Date.now() }));
+  } catch {}
+  emitWalletEvent({ type: "backup_saved" });
+}
+
+// `{ never, behind }`: whether a backup was ever saved from this app, and
+// how many transfers the wallet has made since the last one.
+async function backupAge() {
+  let mark = null;
+  try {
+    mark = JSON.parse(localStorage.getItem(BACKUP_MARK_KEY));
+  } catch {}
+  const transfers = (await serialized(() => requireWallet().history()).catch(() => [])).length;
+  return { never: !mark, behind: mark ? Math.max(0, transfers - Number(mark.transfers || 0)) : transfers };
+}
+
 async function saveBackup() {
   if (!BRIDGE) throw new Error("Only the chat wallet backs up to a chat");
   const words = await storedMnemonic();
@@ -1515,6 +1538,7 @@ async function saveBackup() {
   file.set(sealed, 28);
   if (!globalThis.webxdc?.sendToChat) throw new Error("This Delta Chat cannot send files from an app");
   await globalThis.webxdc.sendToChat({ text: BACKUP_TEXT, file: { name: BACKUP_NAME, base64: toBase64(file) } });
+  await markBackup();
 }
 
 // A fresh copy of the app into the wallet chat (a newer build, say), with
@@ -1534,7 +1558,7 @@ async function restoreBackup(words) {
   if (!words?.trim()) throw new Error("The 12 words are needed");
   crumb("picking the file");
   const picked = await pickBackupFile();
-  if (!picked) throw new Error("Pick the backup file: it is in your Saved Messages");
+  if (!picked) throw new Error("Pick the backup file: save it from your Saved Messages first, so the picker finds it");
   crumb("file picked");
   return restoreBackupFile(picked, words);
 }
@@ -1602,6 +1626,7 @@ export {
   restoreBackup,
   restoreBackupFile,
   saveBackup,
+  backupAge,
   freshApp,
   crumb,
   lastStop,

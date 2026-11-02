@@ -101,9 +101,11 @@ test("a backup restored into a fresh app brings the contacts and hands a left-be
   // and the app gone: the backup is all that is left of it.
   await alice.call("payTo", bob.addr, 3, "");
   const words = await alice.call("storedMnemonic");
+  assert.ok((await alice.call("backupAge")).never, "no backup yet");
   await alice.call("saveBackup");
   const backup = alice.sent.findLast((m) => m.file?.name?.endsWith(".enc"));
   assert.ok(backup, "a backup file was sent to the chat");
+  assert.deepEqual(await alice.call("backupAge"), { never: false, behind: 0 });
   await alice.close();
   // A new app on the same address, nothing in its storage.
   alice.storage = { local: {}, session: {} };

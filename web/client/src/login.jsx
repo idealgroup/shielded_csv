@@ -50,7 +50,7 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
         open={restoring}
         onClose={() => setRestoring(false)}
         title="Enter your 12 words"
-        description={BRIDGE ? "Restore then asks for the backup file, which is in your Saved Messages." : undefined}
+        description={BRIDGE ? "Then Restore asks for the backup file. First save it out of your Saved Messages (open the file there and save it), so the picker can find it." : undefined}
         footer={
           <>
             {BRIDGE ? null : <PressDepth onClick={restoreFile}>From file</PressDepth>}

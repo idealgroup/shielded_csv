@@ -30,7 +30,7 @@ import { MnemonicInput, WORD_COUNT } from "./mnemonic-input.jsx";
 import { unsigned, withTerms } from "../../xdc/bech32m.mjs";
 import { Login } from "./login.jsx";
 import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
-import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, SIGN, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, formatDigits, pickFile, useFit } from "./shell.jsx";
+import { ActivityLayout, BackupWordsButton, Balance, KEY_ICON, NoTransactions, SIGN, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, formatDigits, pickFile, useFit } from "./shell.jsx";
 
 const CACHE_KEY = "glass_app_cache";
 const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
@@ -2576,7 +2576,7 @@ function RestoreBackup({ open, onClose, onRestore, onRestored }) {
       open={open}
       onClose={onClose}
       title="Restore a backup"
-      description="Enter the backup's 12 words, then pick the backup file from your Saved Messages. The wallet in this app is replaced."
+      description="Enter the backup's 12 words, then pick the backup file. First save it out of your Saved Messages (open the file there and save it), so the picker can find it. The wallet in this app is replaced."
       footer={
         <>
           <PressDepth onClick={restore} disabled={busy}>
@@ -2834,6 +2834,10 @@ function App() {
   const [loginError, setLoginError] = useState("");
   const [balance, setBalance] = useState(cache.balance ?? null);
   const [transfers, setTransfers] = useState(cache.transfers ?? []);
+  // Bridge variant: how far the last backup is behind (`{ never, behind }`),
+  // and the word after a backup saved from the Activity banner.
+  const [backupAge, setBackupAge] = useState(null);
+  const [backupNote, setBackupNote] = useState("");
   // The mini-app has no network for the price: no fiat line, no toggle.
   const [price, setPrice] = useState(XDC ? 0 : (cache.price ?? 0));
   // `dir` is the side the pane comes in from: 1 from the right, -1 from the left.
@@ -2959,6 +2963,7 @@ function App() {
       // Unchanged history keeps its array, so the rows do not render again.
       setTransfers((prev) => (JSON.stringify(prev) === JSON.stringify(history) ? prev : history));
       writeCache({ balance: available, transfers: history });
+      if (BRIDGE) setBackupAge(await wallet.backupAge());
       if (XDC) {
         const same = (next) => (prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
         setChatContacts(same(wallet.contacts()));
@@ -3236,8 +3241,30 @@ function App() {
     else showTab(next);
   };
 
+  const backupBehind = BRIDGE && backupAge && transfers.length > 0 && (backupAge.never || backupAge.behind > 0);
+  const saveBackupNow = () =>
+    wallet.saveBackup().then(
+      () => setBackupNote(`The backup is in Saved Messages. ${SAVED_NOTE}`),
+      (e) => setBackupNote(uiError(e, "That did not work")),
+    );
   const banners = [
     contactsNote && <CollapsibleBanner key="contacts-note" title={contactsNote} icon={<Icon path={PERSON_ICON} className="size-[14px]" />} dismissible={false} />,
+    // Bridge variant: a backup behind the wallet, saved with one tap; the
+    // word after, until dismissed.
+    backupNote ? (
+      <CollapsibleBanner key="backup-note" title={backupNote} icon={<Icon path={KEY_ICON} className="size-[14px]" />} onDismiss={() => setBackupNote("")} />
+    ) : (
+      backupBehind && (
+        <CollapsibleBanner
+          key="backup"
+          title={backupAge.never ? "No backup of this wallet yet" : `Backup is ${backupAge.behind} ${backupAge.behind === 1 ? "payment" : "payments"} old`}
+          description="Save wallet backup sends it, encrypted under the 12 words, to your Saved Messages."
+          icon={<Icon path={KEY_ICON} className="size-[14px]" />}
+          action={<PressDepth onClick={saveBackupNow}>Save wallet backup</PressDepth>}
+          dismissible={false}
+        />
+      )
+    ),
     stopped && (
       <CollapsibleBanner
         key="stopped"
