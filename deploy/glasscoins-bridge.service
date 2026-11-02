@@ -12,8 +12,8 @@ WorkingDirectory=/var/lib/glasscoins/bridge
 # /var/lib/glasscoins/bridge/dc and is kept across deploys. To carry a
 # bridge over from another machine, copy its account directory there once,
 # and run it in one place only.
-Environment=BRIDGE_NAME=Shielded Relay Bot
-Environment=BRIDGE_CHATMAIL=dcaccount:https://nine.testrun.org/new
+Environment="BRIDGE_NAME=Shielded Relay Bot"
+Environment="BRIDGE_CHATMAIL=dcaccount:https://nine.testrun.org/new"
 EnvironmentFile=-/etc/glasscoins/bridge.env
 ExecStart=/usr/local/bin/glass-bridge \
     --config /etc/glasscoins/glass_coins.toml \
