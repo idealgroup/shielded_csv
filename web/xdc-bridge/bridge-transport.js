@@ -109,9 +109,38 @@ export function onPush(listener) {
   return () => pushListeners.delete(listener);
 }
 
+// Whether this app message's stream shows a wallet at work (a card
+// minted, a relay sent): the same message opened on another device of the
+// profile, or on this one before its storage went, has a wallet, and a
+// second one made here would be a second wallet at the same address.
+// Storage is per device, so a device without the wallet sees only this.
+let elsewhere = false;
+const elsewhereListeners = new Set();
+const WALLET_CALLS = new Set(["relay", "link", "card"]);
+
+export function walletElsewhere() {
+  return elsewhere;
+}
+
+export function onElsewhere(listener) {
+  elsewhereListeners.add(listener);
+  return () => elsewhereListeners.delete(listener);
+}
+
 function onUpdate(update) {
   const payload = update?.payload;
   if (!payload || typeof payload !== "object") return;
+  if (payload.req !== undefined && WALLET_CALLS.has(payload.call)) {
+    if (!elsewhere) {
+      elsewhere = true;
+      for (const listener of elsewhereListeners) {
+        try {
+          listener();
+        } catch {}
+      }
+    }
+    return;
+  }
   if ("res" in payload) {
     const waiting = pending.get(payload.res);
     if (!waiting) return;
@@ -191,4 +220,4 @@ globalThis.fetch = function fetch(input, init) {
   return nativeFetch(input, init);
 };
 
-globalThis.glassBridge = { call, onPush, me, myName, bridgeInvite, identify };
+globalThis.glassBridge = { call, onPush, me, myName, bridgeInvite, identify, walletElsewhere, onElsewhere };

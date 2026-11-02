@@ -94,6 +94,15 @@ export class Bridge {
     return app;
   }
 
+  // The same app message on another device of the same profile: the
+  // update stream is the one Delta Chat syncs, the storage is that
+  // device's own and empty.
+  device(app) {
+    const twin = new App(this, app.name);
+    twin.log = app.log;
+    return twin;
+  }
+
   // As the Rust bridge answers an app's call.
   async answer(app, call, a = {}) {
     if (process.env.DEBUG) console.error(`[bridge] ${app.name} ${call} ${call === "http" ? `${a.method ?? "GET"} ${a.url}` : call === "relay" ? `to ${a.to} kind ${a.payload?.kind}` : ""}`);
@@ -184,6 +193,9 @@ export class App {
 
   async onUpdate(payload) {
     if (!payload || payload.req === undefined) return;
+    // The app's own update goes into the stream too, as a host keeps it:
+    // replayed at the next open, here and on another device of the profile.
+    this.deliver({ payload });
     try {
       const ok = await this.bridge.answer(this, payload.call, payload.args?.[0]);
       this.deliver({ payload: { res: payload.req, ok: ok ?? null } });

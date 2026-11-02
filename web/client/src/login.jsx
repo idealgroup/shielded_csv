@@ -7,7 +7,7 @@ import { PressDepth } from "./components/interior/press-depth";
 import { MnemonicInput, WORD_COUNT, isMnemonicComplete } from "./mnemonic-input.jsx";
 import { pickFile } from "./shell.jsx";
 
-export function Login({ error: initialError = "", restoring: initialRestoring = false, onCreate, onRestore, onRestoreFile }) {
+export function Login({ error: initialError = "", restoring: initialRestoring = false, elsewhere = "", onCreate, onRestore, onRestoreFile }) {
   const [restoring, setRestoring] = useState(initialRestoring);
   const [words, setWords] = useState(() => Array(WORD_COUNT).fill(""));
   const [error, setError] = useState(initialError);
@@ -34,9 +34,14 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
   return (
     <main className="mx-auto flex min-h-dvh max-w-[400px] flex-col justify-center gap-3 px-6">
       <h1 className="mb-3 text-center text-[22px] font-semibold tracking-tight">Shielded CSV</h1>
-      <PressDepth onClick={onCreate} className="h-11! w-full text-[15px]!">
-        Create new wallet
-      </PressDepth>
+      {/* A wallet of this chat's at work on another device: none made here. */}
+      {elsewhere ? (
+        <p className="mb-1 text-center text-[12.5px]">{elsewhere}</p>
+      ) : (
+        <PressDepth onClick={onCreate} className="h-11! w-full text-[15px]!">
+          Create new wallet
+        </PressDepth>
+      )}
       <PressDepth onClick={() => setRestoring(true)} className="h-11! w-full text-[15px]!">
         I already have a wallet
       </PressDepth>

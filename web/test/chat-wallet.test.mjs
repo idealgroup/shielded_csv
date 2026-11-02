@@ -51,6 +51,17 @@ async function spare(app, addr) {
   return contacts[addr]?.spare ?? null;
 }
 
+test("a second device of the same profile cannot make a second wallet in the chat", { timeout: 60000 }, async () => {
+  const phone = bridge.device(alice);
+  await phone.open();
+  try {
+    await assert.rejects(phone.call("createWallet"), /another device/);
+    assert.equal(await phone.call("hasStoredWallet"), false);
+  } finally {
+    await phone.close();
+  }
+});
+
 test("a payment is handed over within seconds while the payer's app stays open", { timeout: 90000 }, async () => {
   const sent = Date.now();
   await alice.call("payTo", bob.addr, 5, "");

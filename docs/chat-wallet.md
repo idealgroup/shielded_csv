@@ -610,6 +610,18 @@ and Create makes a wallet inside the app.
   bridge's answers in the same update stream, so a call is answered by the
   first bridge to see it and skipped by the rest; one bridge going down costs
   nothing. A bridge accepts a group only when exactly one member is a person.
+- **An app's wallet is on one device.** Delta Chat syncs a chat's messages
+  and status updates to every device of a profile, but an app's own
+  storage, where the wallet keeps its seed and state, is that device's
+  alone. The same app message opened on a second device is empty there;
+  Save wallet backup to Saved Messages (which syncs) and Restore from
+  backup on the other device is what moves a wallet. So a second device
+  must not make a wallet of its own: the app reads its update stream as
+  it replays and, where it shows a wallet at work (a card minted, a relay
+  sent; `walletElsewhere` in `bridge-transport.js`) and this device holds
+  none, the first screen leaves Create out and says the wallet is on
+  another device, and `createWallet` refuses. A device whose storage was
+  cleared sees the same, since the wallet is gone from it either way.
 - **Backup is a file in Saved Messages; the bridge holds none.** Received
   coins live only in the wallet state, so the 12 words alone do not restore
   a balance. Save backup encrypts, under a key derived from the words
@@ -676,11 +688,15 @@ and Create makes a wallet inside the app.
   (`web/test/`): Alice's and Bob's apps as worker threads running the real
   wallet module and wasm with the browser globals stubbed, a bridge in the
   main thread answering `me`, `http` (proxied to the local node) and `relay`
-  as the Rust bridge does, cards forwarded as `contact` pushes. One scenario
+  as the Rust bridge does, cards forwarded as `contact` pushes, an app's
+  own updates kept in its stream as a host keeps them. One scenario
   pays and expects the proof handed over within seconds while the payer's
-  app is open; the other closes the payer's app the instant the slide is
+  app is open; another closes the payer's app the instant the slide is
   done, checks the payee gets nothing, reopens it and expects the hand-over
-  then. These found the hand-over gap the Rust unit tests could not see.
+  then; one restores a backup into a fresh app; one opens Alice's app
+  message on a second device (her stream, empty storage) and expects no
+  wallet to be made there. These found the hand-over gap the Rust unit
+  tests could not see.
 - **A payment just made is chased to its hand-over.** The payee's wallet
   gets the proof only once the ledger holds the publication, the payer's
   wallet has ratcheted on it and a cycle has relayed the proof; the

@@ -2816,8 +2816,18 @@ function RequestRow({ row, price, onPay, onDecline }) {
   );
 }
 
+// Whether this chat's wallet is at work on another device (mini-app):
+// read from the update stream as it replays, so the first screen can leave
+// Create out.
+function useWalletElsewhere() {
+  const [elsewhere, setElsewhere] = useState(() => !!wallet.walletElsewhere?.());
+  useEffect(() => wallet.onWalletElsewhere?.(() => setElsewhere(!!wallet.walletElsewhere?.())), []);
+  return elsewhere;
+}
+
 function App() {
   const [screen, setScreen] = useState(initialScreen);
+  const walletElsewhere = useWalletElsewhere();
   // A wallet made just now shows its 12 words first (a tap on the
   // prerendered Create too).
   const [firstWords, setFirstWords] = useState(earlyCreate);
@@ -3307,6 +3317,7 @@ function App() {
             <Login
               error={loginError || (stopped ? `The app stopped last time, while ${stopped}.` : "")}
               restoring={earlyTap === "I already have a wallet"}
+              elsewhere={walletElsewhere ? "This wallet is on another device. Use it there, or restore it here from its backup and 12 words." : ""}
               onCreate={create}
               onRestoreFile={async (file, words) => {
             try {

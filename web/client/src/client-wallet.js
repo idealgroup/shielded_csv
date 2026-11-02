@@ -521,8 +521,22 @@ async function saveKeyfile() {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+// Why a wallet is not created here: this app message's stream shows one
+// at work already, so it lives on another device of this profile (an
+// app's storage is per device), or in storage this device lost.
+const ELSEWHERE = "This wallet is on another device. Use it there, or restore it here from its backup and 12 words.";
+
+function walletElsewhere() {
+  return !!(BRIDGE && !hasStoredWallet() && bridge?.walletElsewhere?.());
+}
+
+function onWalletElsewhere(listener) {
+  return (BRIDGE && bridge?.onElsewhere?.(listener)) || (() => {});
+}
+
 async function createWallet() {
   await ensureReady();
+  if (walletElsewhere()) throw new Error(ELSEWHERE);
   try {
     const created = await createFresh();
     return { mnemonic: created.mnemonic };
@@ -1598,6 +1612,8 @@ export {
   payTo,
   transferCount,
   createWallet,
+  walletElsewhere,
+  onWalletElsewhere,
   ensureReady,
   exportKeyfile,
   restoreKeyfile,
