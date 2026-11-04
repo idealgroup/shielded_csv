@@ -10,7 +10,9 @@ import { pickFile } from "./shell.jsx";
 // The Telegram build (docs/telegram-wallet.md); undefined in the others.
 const TG = typeof TELEGRAM !== "undefined" && TELEGRAM;
 
-export function Login({ error: initialError = "", restoring: initialRestoring = false, elsewhere = "", synced = false, onCreate, onRestore, onRestoreFile, onUnlockSynced }) {
+// `invitedBy`: the page came with someone's contact link (null: none; ""
+// when it names nobody): once the wallet is made, it asks to add them.
+export function Login({ error: initialError = "", restoring: initialRestoring = false, elsewhere = "", synced = false, invitedBy = null, onCreate, onRestore, onRestoreFile, onUnlockSynced }) {
   const [restoring, setRestoring] = useState(initialRestoring);
   const [words, setWords] = useState(() => Array(WORD_COUNT).fill(""));
   const [error, setError] = useState(initialError);
@@ -46,9 +48,16 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
       ) : /* A wallet of this chat's at work on another device: none made here. */ elsewhere ? (
         <p className="mb-1 text-center text-[12.5px]">{elsewhere}</p>
       ) : (
-        <PressDepth onClick={onCreate} className="h-11! w-full text-[15px]!">
-          Create new wallet
-        </PressDepth>
+        <>
+          {invitedBy !== null && (
+            <p className="mb-1 text-center text-[13.5px]">
+              {`${invitedBy || "Someone"} invited you. Create a wallet (test coins only) and they become your contact, to pay and ask each other.`}
+            </p>
+          )}
+          <PressDepth onClick={onCreate} className="h-11! w-full text-[15px]!">
+            Create new wallet
+          </PressDepth>
+        </>
       )}
       <PressDepth onClick={() => setRestoring(true)} className="h-11! w-full text-[15px]!">
         {synced ? "Enter the 12 words" : "I already have a wallet"}

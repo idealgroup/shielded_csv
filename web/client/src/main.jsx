@@ -1050,6 +1050,16 @@ if (!XDC && /[#&]contact=/.test(globalThis.location?.hash || "")) {
   } catch {}
   history.replaceState(null, "", `${location.pathname}${location.search}`);
 }
+// Whose link it is, for the first screen of someone with no wallet yet:
+// one link both makes the wallet and adds them.
+const invitedBy = (() => {
+  try {
+    const opened = sessionStorage.getItem(CONTACT_LINK_OPENED);
+    return opened ? (wallet.readContactLink(opened)?.name ?? "") : null;
+  } catch {
+    return null;
+  }
+})();
 
 // Contacts (mini-app): a person button at the wallet's top right corner,
 // opening a list under it of the wallets this one is paired with, each with
@@ -1075,6 +1085,12 @@ function ContactName({ contact, className = "" }) {
 function ContactsMenu({ contacts, onPay, onAsk, onAsked, askStart = null, askNow = false }) {
   const [open, setOpen] = useState(false);
   const [asking, setAsking] = useState(null);
+  // Edit: each row offers Remove instead of Pay and Ask; Remove asks first.
+  const [editing, setEditing] = useState(false);
+  const [removing, setRemoving] = useState(null);
+  useEffect(() => {
+    if (!open || !contacts.length) setEditing(false);
+  }, [open, contacts.length]);
   const pick = (action) => () => {
     setOpen(false);
     action();
@@ -1107,7 +1123,14 @@ function ContactsMenu({ contacts, onPay, onAsk, onAsked, askStart = null, askNow
           <ul className="max-h-[260px] overflow-y-auto">
             {contacts.map((c) => (
               <li key={c.id} className="border-b border-black last:border-b-0 dark:border-white">
-                {c.gone || c.waiting ? (
+                {editing ? (
+                  <div className="flex items-center justify-between gap-3 px-1.5 py-2">
+                    <span className="min-w-0 truncate text-[14px] font-medium">{c.name}</span>
+                    <PressDepth onClick={() => setRemoving(c)} className="h-8!">
+                      Remove
+                    </PressDepth>
+                  </div>
+                ) : c.gone || c.waiting ? (
                   <div className="flex items-center justify-between gap-3 px-1.5 py-2">
                     <span className="min-w-0 truncate text-[14px] font-medium">{c.name}</span>
                     <span className="shrink-0 text-[12.5px]">{c.gone ? "Deleted their wallet" : "Waiting for their wallet"}</span>
@@ -1142,16 +1165,55 @@ function ContactsMenu({ contacts, onPay, onAsk, onAsked, askStart = null, askNow
                 : "No contacts yet. Share a contact link in any chat, or open someone else's: once their wallet answers, they appear here, to pay and ask."}
           </p>
         )}
-        <AddContact
-          render={(start, label, icon) => (
-            <PressDepth key={label} onClick={pick(start)} className="mt-1 w-full justify-start! gap-2">
-              <Icon path={icon} className="size-[14px]" />
-              {label}
-            </PressDepth>
-          )}
-        />
+        {editing ? (
+          <PressDepth onClick={() => setEditing(false)} className="mt-1 w-full">
+            Done
+          </PressDepth>
+        ) : (
+          <>
+            <AddContact
+              render={(start, label, icon) => (
+                <PressDepth key={label} onClick={pick(start)} className="mt-1 w-full justify-start! gap-2">
+                  <Icon path={icon} className="size-[14px]" />
+                  {label}
+                </PressDepth>
+              )}
+            />
+            {contacts.length > 0 && (
+              <PressDepth onClick={() => setEditing(true)} className="mt-1 w-full justify-start! gap-2">
+                <Icon path={CLOSE_ICON} className="size-[12px]" />
+                Remove contacts
+              </PressDepth>
+            )}
+          </>
+        )}
       </Popover>
       <AskPrompt contact={asking} onClose={() => setAsking(null)} onAsk={onAsk} onAsked={onAsked} start={askStart} />
+      <Modal
+        open={!!removing}
+        onClose={() => setRemoving(null)}
+        title={removing ? `Remove ${removing.name}?` : ""}
+        description="Their requests waiting here go too. Past payments keep their name, they are not told, and you can add them again later."
+        footer={
+          <>
+            <PressDepth onClick={() => setRemoving(null)}>Cancel</PressDepth>
+            <PressDepth
+              onClick={async () => {
+                const c = removing;
+                setRemoving(null);
+                try {
+                  await wallet.removeContact(c.id);
+                  onAsked(`Removed ${c.name}`);
+                } catch (e) {
+                  onAsked(uiError(e, "Could not remove"));
+                }
+              }}
+            >
+              Remove
+            </PressDepth>
+          </>
+        }
+      />
     </>
   );
 }
@@ -3715,6 +3777,7 @@ function App() {
               restoring={earlyTap === "I already have a wallet"}
               elsewhere={walletElsewhere ? "This wallet is on another device. Use it there, or restore it here from its backup and 12 words." : ""}
               synced={walletSynced}
+              invitedBy={invitedBy}
               onUnlockSynced={async (words) => {
                 try {
                   await replaceWith(wallet.unlockSynced(words));

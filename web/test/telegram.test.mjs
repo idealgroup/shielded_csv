@@ -399,6 +399,14 @@ test("a browser wallet and a Telegram wallet pay each other's requests, and add 
     await until(async () => (await balance(alice)) === aliceAsked + 2, { timeout: 90000, what: "Alice to be paid what she asked" });
     assert.equal((await dana.call("inbox")).length, 0, "a paid request leaves the inbox");
     assert.ok((await dana.call("getHistory")).transfers.some((t) => t.direction === "OUTGOING" && t.payee === "Alice"), "Dana's history names whom she paid");
+
+    // Dana removes Alice: gone from her contacts, and what Alice sends
+    // afterwards opens under no key Dana holds.
+    await dana.call("removeContact", accepted.addr);
+    assert.equal(await contact(dana, accepted.addr), undefined);
+    await alice.call("requestFrom", danaAddr, 1, "after");
+    await sleep(15000);
+    assert.ok(!(await dana.call("inbox")).some((e) => e.memo === "after"), "a removed contact's request is dropped");
   } finally {
     await dana.close();
   }

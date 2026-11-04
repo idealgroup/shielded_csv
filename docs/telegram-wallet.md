@@ -134,6 +134,10 @@ new wallet", with New wallet under her name for a week. Either side can pair
 again, through the picker or an invite. Payment history with the contact is
 kept as it was.
 
+**Removing a contact.** Contacts → Remove contacts → Remove: here only, as
+for courier contacts ([wallet contacts](wallet-contacts.md#removing-a-contact)).
+A removed Telegram contact who picks this account again pairs again.
+
 **A new device.** Open wallet on it, enter the 12 words: the newest copy comes
 from CloudStorage.
 

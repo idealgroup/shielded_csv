@@ -2161,6 +2161,28 @@ function pollCourier() {
   return courierReading;
 }
 
+// Remove a contact, here only: they are not told. What came from them and
+// waits goes too (their requests in the inbox, payments they announced, an
+// ask still open for them, a pairing under way); the history keeps their
+// name on past payments. What they send afterwards finds no key to open
+// under and is dropped; they can be added again, by a new pairing or link.
+function removeContact(addr) {
+  const all = chatContacts();
+  if (!all[addr]) return;
+  const { [addr]: _gone, ...rest } = all;
+  keepContacts(rest);
+  keepInbox(chatInbox().filter((e) => e.from !== addr));
+  keepIncomingByRelay(incomingByRelay().filter((e) => e.from !== addr));
+  keepAsks(Object.fromEntries(Object.entries(openAsks()).filter(([a]) => a !== addr)));
+  const pairing = hellos();
+  if (pairing[addr]) {
+    delete pairing[addr];
+    keepHellos(pairing);
+  }
+  emitWalletEvent({ type: "contacts_changed" });
+  emitWalletEvent({ type: "inbox_changed" });
+}
+
 // Telegram: the link into Telegram's share sheet, with a line.
 async function shareContactLink(link) {
   if (!TG) throw new Error("Only the Telegram wallet shares through Telegram");
@@ -2909,6 +2931,7 @@ const gatedReceive = gated(receive);
 const gatedDeclineRequest = gated(declineRequest);
 const gatedShareProof = gated(shareProof);
 const gatedMakeContactLink = gated(makeContactLink);
+const gatedRemoveContact = gated(removeContact);
 const gatedAcceptContactLink = gated(acceptContactLink);
 
 export {
@@ -2955,6 +2978,7 @@ export {
   setMyName,
   readContactLink,
   shareContactLink,
+  gatedRemoveContact as removeContact,
   deleteWallet,
   ensureReady,
   exportKeyfile,

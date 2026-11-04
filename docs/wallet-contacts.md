@@ -83,6 +83,22 @@ A courier contact is `c:<messaging key>` in the contact list (`route:
 Telegram account's name, or the name typed in the browser wallet when making
 or opening a link.
 
+**Someone with no wallet yet.** The same link does it: the browser
+wallet's first screen says who invited them, Create makes the wallet, and the
+next screen adds the inviter (with the name the newcomer gives themselves).
+The link waits in the tab's storage meanwhile, off the address bar.
+
+## Removing a contact
+
+Contacts → Remove contacts → Remove, after a confirmation. Here only: the
+contact is not told. What waits from them goes too (their requests in the
+inbox, payments they announced, an ask still open for them, a pairing under
+way); past payments keep their name. Whatever they send afterwards opens
+under no key this wallet holds and is dropped, though a courier contact
+still knows the inbox secret and can take up room in it. They can be added
+again by a new link (or, in Telegram, a new pairing, which they can also
+start).
+
 ## Paying a contact
 
 As for the chat wallets: by the spare request their card left, at once, or
