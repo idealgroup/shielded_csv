@@ -103,7 +103,9 @@ pub fn notice(kind: &str, name: &str) -> Option<String> {
         "request" => format!("{who} asks you for a payment."),
         "ask" => format!("{who} wants to pay you. Open your wallet so it can answer."),
         "hello" => format!("{who} wants to add you as a contact. Open your wallet to accept."),
-        "hello_card" => format!("{who} accepted. Open your wallet to finish adding them."),
+        // The wallet finishes the pairing whenever it is next open; nothing
+        // to do for it.
+        "hello_card" => format!("{who} accepted: you are contacts."),
         "hello_done" => return None,
         "gone" => {
             format!("{who} deleted their wallet. Payments to them stop until they add you again.")
@@ -370,6 +372,10 @@ mod tests {
             Some("Someone is paying you.")
         );
         assert_eq!(notice("hello_done", "Alice"), None);
+        assert_eq!(
+            notice("hello_card", "Rhubarb").as_deref(),
+            Some("Rhubarb accepted: you are contacts.")
+        );
         assert_eq!(
             notice("gone", "Alice").as_deref(),
             Some("Alice deleted their wallet. Payments to them stop until they add you again.")

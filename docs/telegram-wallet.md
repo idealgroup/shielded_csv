@@ -34,7 +34,7 @@ only.
 
 | What | Where | Notes |
 |---|---|---|
-| The 12 words | SecureStorage, `glass_words` | iOS Keychain, Android Keystore. Where a client has no SecureStorage (Desktop, Web), DeviceStorage, and the app says so. |
+| The 12 words | SecureStorage, `glass_words` | iOS Keychain, Android Keystore. Where a client has no SecureStorage (Desktop, Web), DeviceStorage. |
 | The wallet and the app's state | localStorage while open, mirrored to DeviceStorage `glass_local` | Encrypted (AES-GCM) under a key derived from the words. The mirror is rewritten after every change and read back before the app starts. |
 | The wallet's copy for other devices and recovery | CloudStorage | The chat wallet's sync entries (claims and snapshots, `web/client/src/wallet-sync.js`), sealed under the words, split into 4096-character values. The last few claims and snapshots are kept. |
 | Messages between wallets | The bot's mailbox | Sealed between the two apps; removed once handled. |
@@ -70,7 +70,10 @@ the bot without showing it a wallet key:
    (wallet messaging key and a standing request), sealed under the ECDH
    secret of the two one-time keys.
 3. The chooser's app opens it, keeps the contact, and sends `hello_done`: its
-   own card sealed the same way.
+   own card sealed the same way. That takes the chooser's wallet, so it
+   happens whenever that is next open (a Mini App does not run in the
+   background); the chooser is told only "Rhubarb accepted: you are
+   contacts", with nothing to do for it.
 
 Names come from Telegram (the bot sets `name` from the sender's account). A
 person who never started the bot cannot be messaged by it (Telegram's rule).
@@ -250,5 +253,5 @@ Telegram: that needs a bot from BotFather, the Mini App on an HTTPS host, and
 the relay bot running (`crates/tg-relay/README.md`). Open points: the copy in
 CloudStorage is polled every few seconds, so a device taking the wallet over
 waits on that; Telegram Desktop and Web have no SecureStorage, so the words
-sit in DeviceStorage there (the app says so); the Mini App's code is served
+sit in DeviceStorage there; the Mini App's code is served
 fresh on every open.

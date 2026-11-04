@@ -64,7 +64,6 @@ const fromBase64 = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0))
 // ---- The words and the device mirror -------------------------------------
 
 let words = "";
-let wordsInsecure = false;
 // Set once the wallet is being deleted: nothing more is written anywhere.
 let forgotten = false;
 let deviceKey = null;
@@ -88,10 +87,7 @@ async function readWords() {
   } catch {}
   try {
     const value = await device("getItem", WORDS_KEY);
-    if (value) {
-      wordsInsecure = true;
-      return value;
-    }
+    if (value) return value;
   } catch {}
   return "";
 }
@@ -103,10 +99,8 @@ async function walletStored(mnemonic) {
   deviceKey = await keyFor(words);
   try {
     await secure("setItem", WORDS_KEY, words);
-    wordsInsecure = false;
   } catch {
     await device("setItem", WORDS_KEY, words).catch(() => {});
-    wordsInsecure = true;
   }
   lastMirror = null;
   await mirror();
@@ -497,7 +491,6 @@ globalThis.glassBridge = {
   replayed,
   walletStored,
   forgetWallet,
-  wordsInsecure: () => wordsInsecure,
   // What a `t.me/<bot>?startapp=` link opened the Mini App with.
   startParam: () => String(tg?.initDataUnsafe?.start_param || ""),
   // The mailbox holds only messages not handled yet, whoever handled the

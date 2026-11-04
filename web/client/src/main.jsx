@@ -3719,7 +3719,8 @@ function App() {
 
   // The chat keeps the wallet's copy current; a backup file is for losing
   // the chat itself, so it is asked for once, not after every payment.
-  const backupBehind = BRIDGE && backupAge && transfers.length > 0 && backupAge.never;
+  // Not in Telegram: its wallet copies itself to Telegram's cloud.
+  const backupBehind = BRIDGE && !TG && backupAge && transfers.length > 0 && backupAge.never;
   const saveBackupNow = () =>
     wallet.saveBackup().then(
       () => setBackupNote(`The backup is in Saved Messages. ${SAVED_NOTE}`),
@@ -3752,15 +3753,6 @@ function App() {
       <CollapsibleBanner key="sync-claiming" title="Taking the wallet over from your other device" icon={<Icon path={HOURGLASS_ICON} className="size-[14px]" />} dismissible={false} />
     ),
     contactsNote && <CollapsibleBanner key="contacts-note" title={contactsNote} icon={<Icon path={PERSON_ICON} className="size-[14px]" />} dismissible={false} />,
-    // Telegram on a client with no secure storage (Desktop, Web): said once.
-    TG && globalThis.glassBridge?.wordsInsecure?.() && (
-      <CollapsibleBanner
-        key="words-insecure"
-        title="Your 12 words are in ordinary storage here"
-        description="This Telegram app has no secure storage, so the words are kept in its ordinary storage on this device."
-        icon={<Icon path={KEY_ICON} className="size-[14px]" />}
-      />
-    ),
     // Bridge variant: a backup behind the wallet, saved with one tap; the
     // word after, until dismissed.
     backupNote ? (
