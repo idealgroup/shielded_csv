@@ -38,3 +38,7 @@ https://DEPLOY_HOST {
 		reverse_proxy 127.0.0.1:3000
 	}
 }
+
+# Sites of their own installed beside this one (the Telegram wallet on the
+# chat-demo VPS: deploy/telegram.caddy). None elsewhere.
+import /etc/caddy/conf.d/*.caddy

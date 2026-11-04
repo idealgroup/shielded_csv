@@ -1,0 +1,28 @@
+# The Telegram wallet (docs/telegram-wallet.md) on the chat-demo VPS: its
+# relay bot and the node's services again, on a domain name (sslip.io names
+# resolve to the address they spell). The Mini App itself is on GitHub Pages,
+# https://ideal.group/test_tg_shielded_wallet/ (idealgroup/test_tg_shielded_wallet);
+# /telegram, where it was served first, sends there, keeping the fragment
+# that carries Telegram's initData. Installed as /etc/caddy/conf.d/telegram.caddy,
+# which the Caddyfile imports.
+https://2-29-129-43.sslip.io {
+	handle_path /publisher/* {
+		reverse_proxy 127.0.0.1:8080
+	}
+	handle_path /vrpc/* {
+		reverse_proxy 127.0.0.1:8090
+	}
+	handle_path /archive/* {
+		reverse_proxy 127.0.0.1:8100
+	}
+	handle_path /validator/* {
+		reverse_proxy 127.0.0.1:8120
+	}
+	handle_path /tg-relay/* {
+		reverse_proxy 127.0.0.1:8150
+	}
+	redir /telegram* https://ideal.group/test_tg_shielded_wallet/ 302
+	handle {
+		respond 404
+	}
+}

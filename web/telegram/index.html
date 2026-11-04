@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en" class="xdc">
+
+<head>
+    <meta charset="utf-8">
+    <title>Shielded Wallet</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="description" content="A private wallet for Glass Coins, inside Telegram">
+    <meta name="theme-color" content="#ffe6f1" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#2a1836" media="(prefers-color-scheme: dark)">
+    <style>{{css}}</style>
+    <!-- The wallet modules read the network at import: the node's services, the relay bot and its link. -->
+    <script type="application/json" id="network">{{network}}</script>
+    <!-- Telegram's Mini App API (window.Telegram.WebApp); the dev shim serves its own. -->
+    <script src="{{telegram}}"></script>
+    <script type="module" src="{{js}}"></script>
+</head>
+
+<body class="bg-white text-black antialiased dark:bg-black dark:text-white">
+    <div id="root"></div>
+</body>
+
+</html>

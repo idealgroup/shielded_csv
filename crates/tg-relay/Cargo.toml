@@ -1,0 +1,25 @@
+[package]
+name = "glass-tg-relay"
+description = "The Telegram wallet's relay bot: a mailbox of sealed messages between Mini Apps, notifications, and Telegram's contact picker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "glass-tg-relay"
+path = "src/main.rs"
+
+[dependencies]
+tokio.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+hex.workspace = true
+# Checking the Mini App's initData signature (HMAC-SHA256).
+hmac = "0.12"
+sha2 = "0.10"
+form_urlencoded = "1.2"

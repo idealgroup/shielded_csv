@@ -1,0 +1,22 @@
+[Unit]
+Description=Glass Coins Telegram wallet relay bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=glasscoins
+StateDirectory=glasscoins/tg-relay
+WorkingDirectory=/var/lib/glasscoins/tg-relay
+# The bot's token, readable by root alone on disk, handed to the service.
+LoadCredential=tg-bot-token:/etc/glasscoins/tg-bot-token
+ExecStart=/usr/local/bin/glass-tg-relay \
+    --token-file ${CREDENTIALS_DIRECTORY}/tg-bot-token \
+    --app-url https://ideal.group/test_tg_shielded_wallet/ \
+    --allow-origin https://ideal.group \
+    --listen 127.0.0.1:8150 \
+    --data /var/lib/glasscoins/tg-relay/tg-relay.json
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

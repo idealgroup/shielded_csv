@@ -13,6 +13,14 @@
 //   (`--network <file>` for another, `--chain local|test|main` over it) with
 //   no courier, `BRIDGE` defined true.
 //
+// - `node build-xdc.mjs --telegram` (npm run build:telegram): the Telegram
+//   Mini App (docs/telegram-wallet.md), dist-telegram/, to serve over HTTPS.
+//   The bridge variant's app with web/telegram/host.js as its host, the
+//   page's own fetch to the node, `TELEGRAM` defined true, and the relay
+//   bot's URL and the bot's t.me link in the network (`relay`, `bot`, from
+//   the network file or `--relay <url>` / `--bot <link>`). No zip. With
+//   `--dev`, a fake of Telegram's script (telegram/dev/) for a plain browser.
+//
 // Either way: one bundle, no code splitting, no explorer, every URL relative,
 // the Tailwind CSS inline, the fonts beside: the webxdc sandbox serves the
 // zip's files with no origin of its own and no network.
@@ -23,10 +31,11 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { shieldPng } from "./xdc/icon.mjs";
 
-const BRIDGE = process.argv.includes("--bridge");
-const DIST = BRIDGE ? "dist-xdc-bridge" : "dist-xdc";
+const TELEGRAM = process.argv.includes("--telegram");
+const BRIDGE = TELEGRAM || process.argv.includes("--bridge");
+const DIST = TELEGRAM ? "dist-telegram" : BRIDGE ? "dist-xdc-bridge" : "dist-xdc";
 const ASSETS = path.join(DIST, "assets");
-const ENTRY = BRIDGE ? "xdc-bridge/main.js" : "client/src/main.jsx";
+const ENTRY = TELEGRAM ? "telegram/main.js" : BRIDGE ? "xdc-bridge/main.js" : "client/src/main.jsx";
 const XDC = path.join(DIST, BRIDGE ? "shielded-wallet-bridge.xdc" : "glass-wallet.xdc");
 // The network the app is built for: client/network.json as the web build,
 // or another file with `--network <file>`; `--chain local|test|main` sets
@@ -90,6 +99,7 @@ await esbuild.build({
     QR_WORKER_URL: JSON.stringify("assets/qr-worker.js"),
     XDC: "true",
     BRIDGE: BRIDGE ? "true" : "false",
+    TELEGRAM: TELEGRAM ? "true" : "false",
   },
 });
 
@@ -107,18 +117,32 @@ fs.rmSync(cssTmp);
 // go by relay).
 const networkJson = { ...JSON.parse(fs.readFileSync(NETWORK, "utf8")), ...(CHAIN ? { chain: CHAIN } : {}) };
 if (!["local", "test", "main"].includes(networkJson.chain)) throw new Error(`unknown chain ${networkJson.chain}`);
+if (TELEGRAM) {
+  networkJson.relay = option("--relay") ?? networkJson.relay;
+  networkJson.bot = option("--bot") ?? networkJson.bot;
+  if (!networkJson.relay) console.warn("warning: no relay bot URL (--relay): the app cannot reach other wallets");
+}
 const network = JSON.stringify(BRIDGE ? { ...networkJson, courier: null } : { chain: networkJson.chain }).replace(/</g, "\\u003c");
-console.log(`network: ${NETWORK}, chain ${networkJson.chain}${BRIDGE ? ", courier none" : ""}`);
+console.log(`network: ${NETWORK}, chain ${networkJson.chain}${BRIDGE ? ", courier none" : ""}${TELEGRAM ? `, relay ${networkJson.relay ?? "none"}` : ""}`);
 
 fs.writeFileSync(
   path.join(DIST, "index.html"),
   fs
-    .readFileSync("xdc/index.html", "utf8")
+    .readFileSync(TELEGRAM ? "telegram/index.html" : "xdc/index.html", "utf8")
     .replace("{{css}}", () => css)
     .replace("{{network}}", network)
+    // `--dev`: a fake of Telegram's script beside the app, for a plain browser.
+    .replace("{{telegram}}", process.argv.includes("--dev") ? "telegram-dev.js" : "https://telegram.org/js/telegram-web-app.js")
     .replace("{{js}}", "assets/app.js"),
 );
 fs.cpSync("client/fonts", path.join(DIST, "fonts"), { recursive: true });
+if (TELEGRAM && process.argv.includes("--dev")) fs.copyFileSync("telegram/dev/telegram-web-app.js", path.join(DIST, "telegram-dev.js"));
+if (TELEGRAM) {
+  for (const file of fs.readdirSync(DIST, { recursive: true }).map(String).sort()) {
+    if (fs.statSync(path.join(DIST, file)).isFile()) console.log(`${file.padEnd(36)} ${(fs.statSync(path.join(DIST, file)).size / 1024).toFixed(0).padStart(6)} KiB`);
+  }
+  process.exit(0);
+}
 fs.copyFileSync("xdc/manifest.toml", path.join(DIST, "manifest.toml"));
 // The icon is the QR's shield, drawn by xdc/icon.mjs.
 fs.writeFileSync(path.join(DIST, "icon.png"), shieldPng(512));

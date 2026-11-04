@@ -9,4 +9,5 @@ client/pkg/
 dist/
 dist-xdc/
 dist-xdc-bridge/
+dist-telegram/
 test/.build/

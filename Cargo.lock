@@ -2397,6 +2397,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "glass-tg-relay"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "form_urlencoded",
+ "hex",
+ "hmac",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tower-http 0.7.1",
+]
+
+[[package]]
 name = "glass-wallet"
 version = "0.1.0"
 dependencies = [
