@@ -112,6 +112,38 @@ pub fn notice(kind: &str, name: &str) -> Option<String> {
     })
 }
 
+/// What the one adding someone sends them when the bot cannot reach them
+/// (they never started it): a line and the inviter's invite link.
+pub fn invite_text(link: &str) -> String {
+    format!(
+        "Try my Shielded Wallet in Telegram (test coins only). Tap the link and create your wallet: I'll be in your contacts. {link}"
+    )
+}
+
+/// Where the invite button goes: the chat with `username`, the invite
+/// typed in (`t.me/<username>?text=`), so one tap on Send sends it; with no
+/// username, Telegram's share sheet with the same text, to pick their chat.
+pub fn invite_button_url(username: Option<&str>, link: &str) -> String {
+    let encode = |text: &str| {
+        // Spaces as %20: `+` is not read as a space everywhere.
+        form_urlencoded::byte_serialize(text.as_bytes())
+            .collect::<String>()
+            .replace('+', "%20")
+    };
+    match username
+        .filter(|u| !u.is_empty() && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    {
+        Some(user) => format!("https://t.me/{user}?text={}", encode(&invite_text(link))),
+        None => format!(
+            "https://t.me/share/url?url={}&text={}",
+            encode(link),
+            encode(
+                "Try my Shielded Wallet in Telegram (test coins only). Tap the link and create your wallet: I'll be in your contacts."
+            )
+        ),
+    }
+}
+
 /// How long an invite link works.
 pub const INVITE_LIFETIME: u64 = 7 * 24 * 3600;
 
@@ -346,6 +378,21 @@ mod tests {
             notice("other", "Alice").as_deref(),
             Some("Something new in your wallet.")
         );
+    }
+
+    #[test]
+    fn the_invite_button_types_the_invite_into_their_chat_or_shares_it() {
+        let link = "https://t.me/test_bot?start=i101_x_y";
+        let url = invite_button_url(Some("dan_k"), link);
+        assert!(url.starts_with("https://t.me/dan_k?text=Try%20my%20Shielded%20Wallet"));
+        assert!(url.ends_with("https%3A%2F%2Ft.me%2Ftest_bot%3Fstart%3Di101_x_y"));
+        assert!(!url.contains('+') && !url.contains(' '));
+        // No username, or one that is not one: the share sheet.
+        for name in [None, Some(""), Some("dan k/../x")] {
+            assert!(invite_button_url(name, link).starts_with(
+                "https://t.me/share/url?url=https%3A%2F%2Ft.me%2Ftest_bot%3Fstart%3Di101_x_y&text=Try%20my"
+            ));
+        }
     }
 
     #[test]

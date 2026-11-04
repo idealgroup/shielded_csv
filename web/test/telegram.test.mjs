@@ -31,7 +31,7 @@ class FakeTelegram {
     this.sent = [];
     // Accounts that started the bot: the only ones it may message.
     this.started = new Set();
-    this.names = new Map([[101, "Alice"], [202, "Bob"], [303, "Carol"]]);
+    this.names = new Map([[101, "Alice"], [202, "Bob"], [303, "Carol"], [505, "Dan"]]);
   }
 
   async listen() {
@@ -319,6 +319,20 @@ test("an invite shared in a group pairs whoever starts the bot with it, without 
   } finally {
     await carol.close();
   }
+});
+
+test("picking someone who never started the bot gives a button that types them an invite", { timeout: 60000 }, async () => {
+  assert.ok(!fake.started.has(505));
+  fake.update({ chat: { id: 101, type: "private" }, from: { id: 101, first_name: "Alice" }, users_shared: { request_id: 1, users: [{ user_id: 505, first_name: "Dan", username: "dan_k" }] } });
+  const told = await until(() => fake.sent.find((m) => m.chat_id === 101 && m.reply_markup?.inline_keyboard?.[0]?.[0]?.text === "Invite Dan"), { timeout: 30000, what: "Alice to get an invite button for Dan" });
+  assert.match(told.text, /^Dan has not opened the wallet bot yet/);
+  const url = new URL(told.reply_markup.inline_keyboard[0][0].url);
+  assert.equal(url.origin + url.pathname, "https://t.me/dan_k", "the chat with Dan");
+  const code = /\?start=(i101_[0-9a-z]+_[0-9a-f]{16})$/.exec(url.searchParams.get("text"))?.[1];
+  assert.ok(code, "Alice's own invite, typed in");
+  // Dan taps it: Alice is his contact once his wallet is made.
+  fake.update({ chat: { id: 505, type: "private" }, from: { id: 505, first_name: "Dan" }, text: `/start ${code}` });
+  await until(() => fake.sent.some((m) => m.chat_id === 505 && /^Alice invited you/.test(m.text)), { timeout: 15000, what: "Dan's welcome" });
 });
 
 test("a new device opens the wallet from the cloud with the 12 words", { timeout: 60000 }, async () => {

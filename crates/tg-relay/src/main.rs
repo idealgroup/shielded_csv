@@ -31,7 +31,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
 use glass_tg_relay::{
-    Caller, INVITE_LIFETIME, Store, make_invite, notice, parse_addr, read_invite, verify_init_data,
+    Caller, INVITE_LIFETIME, Store, invite_button_url, make_invite, notice, parse_addr,
+    read_invite, verify_init_data,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -75,6 +76,10 @@ struct Relay {
     store: Mutex<Store>,
     notified: Mutex<HashMap<(i64, String), Instant>>,
     bot_link: Mutex<String>,
+    /// Whom each account last picked in the contact picker, by id: their
+    /// name and username, for the invite button should the bot not reach
+    /// them. In memory only; after a restart the button shares instead.
+    picked: Mutex<HashMap<i64, (String, String)>>,
 }
 
 type Shared = Arc<Relay>;
@@ -145,6 +150,14 @@ impl Relay {
                     .flatten()
                     .collect::<Vec<_>>()
                     .join(" ");
+                let username = user["username"].as_str().unwrap_or_default().to_owned();
+                {
+                    let mut picked = self.picked.lock().await;
+                    if picked.len() > 10_000 {
+                        picked.clear();
+                    }
+                    picked.insert(id, (name.clone(), username));
+                }
                 self.store.lock().await.push(
                     chat,
                     "bot".into(),
@@ -328,14 +341,45 @@ async fn relay_message(
         let Some(text) = text else { return };
         if let Err(e) = notifier.notify(to, text).await {
             // Someone who never started the bot cannot be told: the one
-            // adding them gets the bot's link to pass on.
+            // adding them gets a button that types an invite (theirs, so
+            // whoever starts the bot with it has them as a contact) into
+            // the chat with them, or shares it when no username is known.
             if hello {
-                let link = notifier.bot_link.lock().await.clone();
-                let text = format!(
-                    "They have not opened the wallet bot yet. Send them {link}: their wallet answers once they open it."
+                let (name, username) = notifier
+                    .picked
+                    .lock()
+                    .await
+                    .get(&to)
+                    .cloned()
+                    .unwrap_or_default();
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or_default();
+                let link = format!(
+                    "{}?start={}",
+                    notifier.bot_link.lock().await,
+                    make_invite(&notifier.token, from.id, now + INVITE_LIFETIME)
                 );
+                let who = if name.is_empty() {
+                    "They have".to_owned()
+                } else {
+                    format!("{name} has")
+                };
+                let text = format!(
+                    "{who} not opened the wallet bot yet, so it cannot tell them. Send them an invite: once they start the bot and create their wallet, you are in their contacts."
+                );
+                let label = if name.is_empty() {
+                    "Send an invite".to_owned()
+                } else {
+                    format!("Invite {name}")
+                };
+                let url = invite_button_url(Some(username.as_str()), &link);
                 let _ = notifier
-                    .bot("sendMessage", json!({ "chat_id": from.id, "text": text }))
+                    .bot(
+                        "sendMessage",
+                        json!({ "chat_id": from.id, "text": text, "reply_markup": { "inline_keyboard": [[{ "text": label, "url": url }]] } }),
+                    )
                     .await;
             }
             eprintln!("tg-relay: notifying a recipient: {e}");
@@ -391,7 +435,7 @@ async fn invite(State(relay): State<Shared>, headers: HeaderMap) -> Result<Json<
 async fn pick(State(relay): State<Shared>, headers: HeaderMap) -> Result<Json<Value>, Refused> {
     let me = caller(&relay, &headers)?;
     let keyboard = json!({
-        "keyboard": [[{ "text": "Choose contact", "request_users": { "request_id": 1, "user_is_bot": false, "max_quantity": 1, "request_name": true } }]],
+        "keyboard": [[{ "text": "Choose contact", "request_users": { "request_id": 1, "user_is_bot": false, "max_quantity": 1, "request_name": true, "request_username": true } }]],
         "one_time_keyboard": true,
         "resize_keyboard": true,
     });
@@ -426,6 +470,7 @@ async fn main() -> Result<()> {
         store: Mutex::new(Store::open(&args.data)?),
         notified: Mutex::new(HashMap::new()),
         bot_link: Mutex::new(String::new()),
+        picked: Mutex::new(HashMap::new()),
     });
     let me = relay
         .bot("getMe", json!({}))

@@ -63,8 +63,16 @@ the bot without showing it a wallet key:
    own card sealed the same way.
 
 Names come from Telegram (the bot sets `name` from the sender's account). A
-person who never started the bot cannot be messaged by it; the chooser is told
-so, with the bot's link to pass on. The bot is trusted not to swap the
+person who never started the bot cannot be messaged by it (Telegram's rule).
+The picker also gives the bot the picked person's username (kept in memory,
+by id), and when the hello cannot be announced to them the chooser gets
+"Dan has not opened the wallet bot yet…" with an **Invite Dan** button: it
+opens the chooser's chat with Dan with an invite already typed in
+(`t.me/<username>?text=`, the chooser's own invite link, as Invite to the
+wallet makes), so one tap on Send sends it. With no username (or after the
+bot restarted) the button opens the share sheet with the same text. Once Dan
+starts the bot with it and creates a wallet, the two pair as through an
+invite. The bot is trusted not to swap the
 one-time keys (an honest-but-curious relay, as the Delta Chat bridge is).
 
 **Inviting people.** Contacts → Invite to the wallet asks the bot for an open
