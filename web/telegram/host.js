@@ -246,7 +246,9 @@ export async function call(name, args = {}) {
       return true;
     }
     case "pick":
-      await relayCall("POST", "/pick", {});
+      // The wallet's one-time key for the hello, so the bot sends it at the
+      // pick (a public key of no wallet's: not a wallet key).
+      await relayCall("POST", "/pick", typeof args.eph === "string" ? { eph: args.eph } : {});
       return true;
     case "invite": {
       const { link } = await relayCall("POST", "/invite", {});

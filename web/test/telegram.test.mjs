@@ -274,6 +274,10 @@ test("picking a contact in Telegram pairs the two wallets without the bot seeing
   assert.ok(mailboxText.includes("hello_card"), "the pairing went through the bot");
   for (const key of keys) assert.ok(!mailboxText.includes(key), "no wallet key in the bot's mailboxes");
   assert.ok(fake.sent.some((m) => m.chat_id === 202 && m.text === "Alice wants to add you as a contact. Open your wallet to accept."), "Bob was told who is adding him");
+  // The bot sent the hello at the pick, under the key Alice's wallet gave
+  // with it: Alice was not asked to open her wallet again.
+  assert.ok(fake.sent.some((m) => m.chat_id === 101 && /^Asked Bob to add you back/.test(m.text)), "Alice was told it is on its way");
+  assert.ok(!fake.sent.some((m) => m.chat_id === 101 && /Open it to finish/.test(m.text)));
 });
 
 test("a payment to a contact reaches them through the bot and is credited", { timeout: 120000 }, async () => {

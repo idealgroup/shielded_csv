@@ -80,6 +80,10 @@ struct Relay {
     /// name and username, for the invite button should the bot not reach
     /// them. In memory only; after a restart the button shares instead.
     picked: Mutex<HashMap<i64, (String, String)>>,
+    /// The one-time public key each account's wallet gave with its last
+    /// Add contact (`/pick`), for the hello the pick itself sends: the
+    /// wallet need not be opened again. In memory; used once.
+    pick_keys: Mutex<HashMap<i64, String>>,
 }
 
 type Shared = Arc<Relay>;
@@ -132,6 +136,57 @@ impl Relay {
         Ok(())
     }
 
+    /// Tell `to` what `from` sent; whether they could be told. For a hello
+    /// to someone who never started the bot (who cannot be told), `from`
+    /// gets a button that types an invite (theirs, so whoever starts the
+    /// bot with it has them as a contact) into the chat with them, or
+    /// shares it when no username is known.
+    async fn announce(&self, from: &Caller, to: i64, text: String, hello: bool) -> bool {
+        let Err(e) = self.notify(to, text).await else {
+            return true;
+        };
+        eprintln!("tg-relay: notifying a recipient: {e}");
+        if hello {
+            let (name, username) = self
+                .picked
+                .lock()
+                .await
+                .get(&to)
+                .cloned()
+                .unwrap_or_default();
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or_default();
+            let link = format!(
+                "{}?start={}",
+                self.bot_link.lock().await,
+                make_invite(&self.token, from.id, now + INVITE_LIFETIME)
+            );
+            let who = if name.is_empty() {
+                "They have".to_owned()
+            } else {
+                format!("{name} has")
+            };
+            let text = format!(
+                "{who} not opened the wallet bot yet, so it cannot tell them. Send them an invite: once they start the bot and create their wallet, you are in their contacts."
+            );
+            let label = if name.is_empty() {
+                "Send an invite".to_owned()
+            } else {
+                format!("Invite {name}")
+            };
+            let url = invite_button_url(Some(username.as_str()), &link);
+            let _ = self
+                .bot(
+                    "sendMessage",
+                    json!({ "chat_id": from.id, "text": text, "reply_markup": { "inline_keyboard": [[{ "text": label, "url": url }]] } }),
+                )
+                .await;
+        }
+        false
+    }
+
     async fn on_update(&self, update: &Value) -> Result<()> {
         let message = &update["message"];
         let Some(chat) = message["chat"]["id"].as_i64() else {
@@ -158,22 +213,52 @@ impl Relay {
                     }
                     picked.insert(id, (name.clone(), username));
                 }
+                // The hello goes now, under the one-time key the wallet gave
+                // with the pick; the wallet hears the pick with that key
+                // and keeps the pairing. With none (the bot restarted, or an
+                // old wallet), the wallet sends the hello when next opened.
+                let eph = self.pick_keys.lock().await.remove(&chat);
+                let mut picked = json!({ "id": format!("tg:{id}"), "name": name });
+                if let Some(eph) = &eph {
+                    picked["eph"] = json!(eph);
+                }
                 self.store.lock().await.push(
                     chat,
                     "bot".into(),
                     String::new(),
-                    json!({ "picked": { "id": format!("tg:{id}"), "name": name } }),
+                    json!({ "picked": picked }),
                 )?;
-                let text = if name.is_empty() {
-                    "Adding them to your wallet. Open it to finish.".to_owned()
+                let them = if name.is_empty() {
+                    "them".to_owned()
                 } else {
-                    format!("Adding {name} to your wallet. Open it to finish.")
+                    name.clone()
                 };
-                self.bot(
-                    "sendMessage",
-                    json!({ "chat_id": chat, "text": text, "reply_markup": self.open_button() }),
-                )
-                .await?;
+                let Some(eph) = eph else {
+                    self.bot(
+                        "sendMessage",
+                        json!({ "chat_id": chat, "text": format!("Adding {them} to your wallet. Open it to finish."), "reply_markup": self.open_button() }),
+                    )
+                    .await?;
+                    continue;
+                };
+                let from = Caller {
+                    id: chat,
+                    name: sender_name(message),
+                };
+                self.store.lock().await.push(
+                    id,
+                    from.addr(),
+                    from.name.clone(),
+                    json!({ "kind": "hello", "eph": eph }),
+                )?;
+                let text = notice("hello", &from.name).unwrap_or_default();
+                if self.announce(&from, id, text, true).await {
+                    self.bot(
+                        "sendMessage",
+                        json!({ "chat_id": chat, "text": format!("Asked {them} to add you back. You are contacts as soon as their wallet answers: nothing more to do.") }),
+                    )
+                    .await?;
+                }
             }
             return Ok(());
         }
@@ -238,6 +323,18 @@ impl Relay {
             "{who} invited you to the Shielded Wallet, for test coins only. Open it below and create your wallet: {who} becomes a contact."
         ))
     }
+}
+
+/// The name Telegram gives a message's sender.
+fn sender_name(message: &Value) -> String {
+    [
+        message["from"]["first_name"].as_str(),
+        message["from"]["last_name"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ")
 }
 
 trait JsonText {
@@ -338,51 +435,8 @@ async fn relay_message(
         .map_err(|e| Refused(StatusCode::TOO_MANY_REQUESTS, e.to_string()))?;
     let notifier = relay.clone();
     tokio::spawn(async move {
-        let Some(text) = text else { return };
-        if let Err(e) = notifier.notify(to, text).await {
-            // Someone who never started the bot cannot be told: the one
-            // adding them gets a button that types an invite (theirs, so
-            // whoever starts the bot with it has them as a contact) into
-            // the chat with them, or shares it when no username is known.
-            if hello {
-                let (name, username) = notifier
-                    .picked
-                    .lock()
-                    .await
-                    .get(&to)
-                    .cloned()
-                    .unwrap_or_default();
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or_default();
-                let link = format!(
-                    "{}?start={}",
-                    notifier.bot_link.lock().await,
-                    make_invite(&notifier.token, from.id, now + INVITE_LIFETIME)
-                );
-                let who = if name.is_empty() {
-                    "They have".to_owned()
-                } else {
-                    format!("{name} has")
-                };
-                let text = format!(
-                    "{who} not opened the wallet bot yet, so it cannot tell them. Send them an invite: once they start the bot and create their wallet, you are in their contacts."
-                );
-                let label = if name.is_empty() {
-                    "Send an invite".to_owned()
-                } else {
-                    format!("Invite {name}")
-                };
-                let url = invite_button_url(Some(username.as_str()), &link);
-                let _ = notifier
-                    .bot(
-                        "sendMessage",
-                        json!({ "chat_id": from.id, "text": text, "reply_markup": { "inline_keyboard": [[{ "text": label, "url": url }]] } }),
-                    )
-                    .await;
-            }
-            eprintln!("tg-relay: notifying a recipient: {e}");
+        if let Some(text) = text {
+            notifier.announce(&from, to, text, hello).await;
         }
     });
     Ok(Json(json!({ "id": id })))
@@ -432,8 +486,34 @@ async fn invite(State(relay): State<Shared>, headers: HeaderMap) -> Result<Json<
     Ok(Json(json!({ "link": link, "expires": expires })))
 }
 
-async fn pick(State(relay): State<Shared>, headers: HeaderMap) -> Result<Json<Value>, Refused> {
+#[derive(Deserialize, Default)]
+struct PickBody {
+    /// The wallet's one-time P-256 public key for the hello (base64).
+    #[serde(default)]
+    eph: Option<String>,
+}
+
+async fn pick(
+    State(relay): State<Shared>,
+    headers: HeaderMap,
+    body: Option<Json<PickBody>>,
+) -> Result<Json<Value>, Refused> {
     let me = caller(&relay, &headers)?;
+    let eph = body.and_then(|Json(b)| b.eph).filter(|e| {
+        e.len() <= 200
+            && e.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+    });
+    {
+        let mut keys = relay.pick_keys.lock().await;
+        if keys.len() > 10_000 {
+            keys.clear();
+        }
+        match eph {
+            Some(eph) => keys.insert(me.id, eph),
+            None => keys.remove(&me.id),
+        };
+    }
     let keyboard = json!({
         "keyboard": [[{ "text": "Choose contact", "request_users": { "request_id": 1, "user_is_bot": false, "max_quantity": 1, "request_name": true, "request_username": true } }]],
         "one_time_keyboard": true,
@@ -471,6 +551,7 @@ async fn main() -> Result<()> {
         notified: Mutex::new(HashMap::new()),
         bot_link: Mutex::new(String::new()),
         picked: Mutex::new(HashMap::new()),
+        pick_keys: Mutex::new(HashMap::new()),
     });
     let me = relay
         .bot("getMe", json!({}))

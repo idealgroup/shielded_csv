@@ -49,13 +49,23 @@ and opening the app on another claims it (the chat wallet's rules).
 **Setting up.** Bot → Start → Open wallet → Create. The words go to
 SecureStorage, the wallet to DeviceStorage, the first copy to CloudStorage.
 
-**Adding a contact.** In the app, Add contact asks the bot for Telegram's
+**Add contact** is one button, opening three ways: Choose from Telegram (the
+picker, below), Invite with a link (below), and Someone not on Telegram (a
+contact link through the courier, below).
+
+**Adding a contact.** In the app, Choose from Telegram asks the bot for Telegram's
 contact picker and closes; the bot's chat shows a Choose contact button
 (`KeyboardButtonRequestUsers`). The picked person's Telegram id reaches the
 bot, which puts it in the chooser's mailbox. The two apps then pair through
 the bot without showing it a wallet key:
 
-1. The chooser's app sends `hello` with a one-time P-256 public key.
+1. The chooser's app makes a one-time P-256 key before it closes for the
+   picker and gives the bot its public half with the pick (`POST /pick
+   {eph}`); the bot sends `hello` with it the moment someone is picked, so
+   the chooser need not open the wallet again, and puts `{ picked: { id,
+   name, eph } }` in the chooser's mailbox, by which the app keeps the
+   private half for that pairing. (Without the key, after a bot restart,
+   the app sends the hello when next opened.)
 2. The other app answers `hello_card`: its own one-time key and its card
    (wallet messaging key and a standing request), sealed under the ECDH
    secret of the two one-time keys.
@@ -75,7 +85,7 @@ starts the bot with it and creates a wallet, the two pair as through an
 invite. The bot is trusted not to swap the
 one-time keys (an honest-but-curious relay, as the Delta Chat bridge is).
 
-**Inviting people.** Contacts → Invite to the wallet asks the bot for an open
+**Inviting people.** Add contact → Invite with a link asks the bot for an open
 invite link, `t.me/<bot>?start=<code>`, and opens Telegram's share sheet with
 it; it can go to any chat, a group too. The code names the inviter and an
 expiry a week out, signed under a key derived from the bot's token
@@ -106,7 +116,7 @@ name the courier as well as the Telegram address, so the proof of a payment
 from a browser wallet goes there, and the app collects it
 ([wallet contacts](wallet-contacts.md#paying-across-wallets)).
 
-**Contacts outside Telegram.** Contacts → Share a contact link makes a link
+**Contacts outside Telegram.** Add contact → Someone not on Telegram makes a link
 to the browser wallet's page, good for a week, into Telegram's share sheet;
 that page offers to open it in this Mini App instead (a `startapp` link), and
 Send's field takes a pasted one. Such contacts
@@ -164,7 +174,7 @@ token)`) and takes the caller from its `user`. Addresses are `tg:<user id>`.
 | `POST /relay {to, payload}` | Adds `{id, from, name, payload}` to `to`'s mailbox and notifies them (`notice` in the crate, by the payload's `kind`: `pending`, `proof`, `request`, `ask`, `hello`, `hello_card`, `gone`; the same text to the same person at most every 30 seconds; none for the last step of pairing). `payload` is at most 16 KiB. |
 | `GET /inbox` | The caller's mailbox, oldest first. |
 | `POST /ack {ids}` | Removes handled messages from the caller's mailbox. |
-| `POST /pick` | Sends the caller the contact picker in the bot's chat. |
+| `POST /pick {eph?}` | Sends the caller the contact picker in the bot's chat; `eph`, the wallet's one-time key, for the hello the pick sends. |
 | `POST /invite` | `{link, expires}`: an open invite from the caller, good for a week. |
 
 Relayed payloads carry no wallet key: the receiving app knows the sender's key

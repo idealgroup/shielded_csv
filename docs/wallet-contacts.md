@@ -5,8 +5,9 @@ the Telegram wallet alike, with neither the chat bridge nor the Telegram
 relay bot. One code path serves both builds: `web/client/src/client-wallet.js`
 ("Contacts through the courier") drives `web/client/src/courier-inbox.js`
 (the formats, no wallet), and the screens are the shared ones in
-`web/client/src/main.jsx` (Add contact → Share a contact link / Open a
-contact link, the Contacts menu, Pay and Ask). Telegram only adds its own
+`web/client/src/main.jsx` (the Contacts menu with one Add contact, which in
+the browser makes the contact link and in Telegram offers it beside
+Telegram's own ways, Pay and Ask). Telegram only adds its own
 share sheet and QR scanner, through its host (`web/telegram/host.js`).
 
 The same caveats as the rest of this repository apply: proofs are stubs,

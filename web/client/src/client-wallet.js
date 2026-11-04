@@ -1655,7 +1655,7 @@ function handlePush(push, serial = 0) {
 
 async function onBridgePush(push) {
   if (TG) {
-    if (push.picked) return void (await startHello(String(push.picked.id || ""), String(push.picked.name || "")));
+    if (push.picked) return void (await takePicked(push.picked));
     if (push.kind === "hello") return void (await answerHello(push));
     if (push.kind === "hello_card") return void (await takeHelloCard(push));
     if (push.kind === "hello_done") return void (await takeHelloDone(push));
@@ -1871,6 +1871,22 @@ function keepPaired(addr, name, card) {
 }
 
 // The chooser's side: someone picked in Telegram's contact picker.
+// Someone picked: when the bot already sent the hello under the key this
+// wallet gave with the pick, that pairing is kept, to finish when they
+// answer; otherwise (an invite, a bot that lost the key) the hello goes now.
+async function takePicked(picked) {
+  const addr = String(picked.id || "");
+  const name = String(picked.name || "");
+  const pending = hellos().pick;
+  if (/^tg:\d+$/.test(addr) && addr !== bridge.me() && typeof picked.eph === "string" && pending?.pub === picked.eph) {
+    const { pick: _used, ...rest } = hellos();
+    keepHellos({ ...rest, [addr]: { priv: pending.priv, name, at: Date.now() } });
+    emitWalletEvent({ type: "contact_pairing", addr, name });
+    return;
+  }
+  await startHello(addr, name);
+}
+
 // A pick (or an invite) is asked for, so the pairing runs even for someone
 // already a contact: their wallet may have changed without this one hearing
 // (deleted before deletion told contacts, or the word lost), and pairing
@@ -2310,9 +2326,14 @@ async function scanCode() {
 // Add contact (Telegram): the bot shows Telegram's contact picker in its
 // chat; the app closes so the picker is in view. The person picked comes
 // back through the mailbox as `{ picked }`.
+// The hello's one-time key is made first and its public half given to the
+// bot, which sends the hello at the pick: the wallet need not be opened
+// again. The private half waits here (`pick`) for the pick to name whom.
 async function pickContact() {
   if (!TG) throw new Error("Only the Telegram wallet picks contacts from Telegram");
-  await bridge.call("pick");
+  const mine = await oneTimeKey();
+  keepHellos({ ...hellos(), pick: { priv: mine.priv, pub: mine.pub, at: Date.now() } });
+  await bridge.call("pick", { eph: mine.pub });
   globalThis.Telegram?.WebApp?.close?.();
 }
 
