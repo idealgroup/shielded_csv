@@ -47,10 +47,11 @@ const ENVELOPE_PREFIX: &str = "glass-bridge/1 ";
 /// the card's owner as a contact, at every join and across restarts.
 const OFFER_PREFIX: &str = "glass-bridge/offer ";
 const WELCOME: &str = "This is your Shielded Wallet. Open the app above to create your wallet. \
-    It lives on the device you create it on: on another device this chat shows the app but \
-    not the wallet, and only Save wallet backup, then Restore from backup there, moves it. \
-    The bridge only carries its messages. To start over, leave this group: deleting the chat \
-    alone keeps you in it. A \"Shielded Wallet link\" chat you came through can be deleted.";
+    To use it on another device too, open the app there and enter your 12 words: it works on \
+    whichever device you last opened it on. The bridge carries its messages, among them an \
+    encrypted copy of your wallet that only the 12 words open. To start over, leave this \
+    group: deleting the chat alone keeps you in it. A \"Shielded Wallet link\" chat you came \
+    through can be deleted.";
 /// The group an owner's wallet lives in, made by the bridge on first contact.
 const WALLET_GROUP: &str = "Shielded Wallet";
 /// A lobby behind a join link (the page's, a card's): a broadcast channel
@@ -997,6 +998,7 @@ impl Bridge {
         match payload["kind"].as_str() {
             Some("request") => Some(format!("{name} sent you a payment request")),
             Some("proof") => Some(format!("{name} paid you")),
+            Some("pending") => Some(format!("{name} is paying you")),
             Some("ask") => Some(format!("{name} sent you a payment")),
             Some("card") => Some(format!("{name} added you as a contact")),
             _ => None,
@@ -1519,6 +1521,8 @@ mod tests {
     fn info_lines_name_only_the_kind() {
         let line = Bridge::info_line("Alice", &json!({ "kind": "proof", "box": "…" }));
         assert_eq!(line.as_deref(), Some("Alice paid you"));
+        let line = Bridge::info_line("Alice", &json!({ "kind": "pending", "box": "…" }));
+        assert_eq!(line.as_deref(), Some("Alice is paying you"));
         assert_eq!(
             Bridge::info_line("Alice", &json!({ "kind": "other" })),
             None

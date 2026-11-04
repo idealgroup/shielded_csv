@@ -55,10 +55,13 @@ test("a second device of the same profile cannot make a second wallet in the cha
   const phone = bridge.device(alice);
   await phone.open();
   try {
-    await assert.rejects(phone.call("createWallet"), /another device/);
+    // The chat holds the wallet's copy: the words open it there instead.
+    await assert.rejects(phone.call("createWallet"), /12 words/);
     assert.equal(await phone.call("hasStoredWallet"), false);
+    assert.equal(await phone.call("walletSynced"), true);
   } finally {
     await phone.close();
+    alice.stream.devices.delete(phone);
   }
 });
 

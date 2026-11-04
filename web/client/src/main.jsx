@@ -15,6 +15,9 @@ import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useAnimate, useIsPresent, useReducedMotion } from "motion/react";
 import * as wallet from "./client-wallet.js";
+
+// The Telegram build (docs/telegram-wallet.md); undefined in the others.
+const TG = typeof TELEGRAM !== "undefined" && TELEGRAM;
 import * as rendezvous from "./rendezvous.js";
 import { QR_QUIET, SHIELD_FILL, drawQr, drawn, qrShield } from "./qr-draw.js";
 import { useCopyToClipboard } from "./components/interior/copy-button";
@@ -207,7 +210,7 @@ function historyDescription(tx) {
 function historyLabel(tx, contacts) {
   if (tx.type === "ONCHAIN_DEPOSIT" && tx.status === "PENDING") return "Pending deposit";
   if (tx.status === "QUEUED") return "Queued";
-  if (tx.status === "PRECONFIRMED") return "Incoming";
+  if (tx.status === "PRECONFIRMED") return tx.payer ? `Incoming from ${tx.payer}` : "Incoming";
   if (tx.status === "PENDING") return "Pending";
   const recipient =
     tx.payee ||
@@ -860,6 +863,8 @@ function ContactChooser({ contacts, onPick, title, trigger }) {
 // This wallet's invite, to a chat the owner picks, as a card to forward to
 // a wallet: the two bots then pair.
 function sendContactCard() {
+  // Telegram: Telegram's own contact picker, in the bot's chat.
+  if (TG) return void wallet.pickContact().catch(() => {});
   // Pre-minted where the seam has it (the bridge's card is asked for as the
   // wallet opens), so the one click opens the chat picker at once.
   const send = (card) => globalThis.webxdc?.sendToChat?.(card.file ? { text: card.text, file: card.file } : { text: card.text });
@@ -945,7 +950,11 @@ function ContactsMenu({ contacts, onPay, onAsk, onAsked, askStart = null, askNow
             ))}
           </ul>
         ) : (
-          <p className="px-1.5 pt-1 pb-2 text-[12.5px]">No contacts yet. Add contact sends your wallet's card to a chat; once they forward it to their wallet, they appear here.</p>
+          <p className="px-1.5 pt-1 pb-2 text-[12.5px]">
+            {TG
+              ? "No contacts yet. Add contact opens Telegram's contact picker in the bot's chat; once the person you pick opens their wallet, they appear here."
+              : "No contacts yet. Add contact sends your wallet's card to a chat; once they forward it to their wallet, they appear here."}
+          </p>
         )}
         <AddContact
           render={(start) => (
@@ -1000,9 +1009,16 @@ function AskPrompt({ contact, onClose, onAsk, onAsked, start = null }) {
           autoComplete="off"
         />
         <FloatingLabelInput label="Message" value={memo} onChange={setMemo} maxLength={80} autoComplete="off" hint={error} invalid={!!error} />
-        <PressDepth type="submit" disabled={busy}>
-          Ask
-        </PressDepth>
+        {/* Buttons of their own size at the right, as the other dialogs have
+            them: a full-width one read as Send's slider. */}
+        <div className="mt-1 flex justify-end gap-2">
+          <PressDepth type="button" onClick={onClose}>
+            Cancel
+          </PressDepth>
+          <PressDepth type="submit" disabled={busy}>
+            {busy ? "Asking…" : "Ask"}
+          </PressDepth>
+        </div>
       </form>
     </Modal>
   );
@@ -1991,13 +2007,15 @@ function RequestPanel({ request, link, requests, inbox = [], price, header, foot
 // back from the left; with reduced motion they only fade.
 // Request (mini-app), shaped like Send: the person button at the top right
 // picks whom to ask, the pane names them, the amount goes on the pad, and
-// Slide to ask sends the request to their wallet. Message adds a line to
+// the Ask button sends the request to their wallet (a button of its own
+// size, not Send's slider: asking spends nothing). Message adds a line to
 // the request; History lists requests both ways.
 function AskFlow({ price, header, foot, chatContacts, requests, inbox, onAsk, onPayAsk, onDone }) {
   const [contact, setContact] = useState(null);
   const [memo, setMemo] = useState("");
   const [writing, setWriting] = useState(false);
   const [status, setStatus] = useState("");
+  const [asking, setAsking] = useState(false);
   const [page, setPage] = useState(0);
   const amount = useAmount({ price });
   useTypingKeys(amount.press, undefined, TYPED && page === 0);
@@ -2008,12 +2026,15 @@ function AskFlow({ price, header, foot, chatContacts, requests, inbox, onAsk, on
       setStatus("Select a contact");
       return false;
     }
+    if (asking) return false;
+    setAsking(true);
     onAsk(contact, amount.sats || null, memo || null)
       .then(() => {
         setStatus(`Asked ${contact.name} for ${amount.sats ? formatBtc(amount.sats) : "any amount"}`);
         onDone();
       })
-      .catch((e) => setStatus(uiError(e, "Could not ask")));
+      .catch((e) => setStatus(uiError(e, "Could not ask")))
+      .finally(() => setAsking(false));
     return true;
   };
   const top = (
@@ -2050,8 +2071,10 @@ function AskFlow({ price, header, foot, chatContacts, requests, inbox, onAsk, on
           </div>
           <AmountLine amount={amount} price={price} sub={<span className="truncate">{amount.sats ? "" : "Any amount"}</span>} />
           {TYPED ? null : <Keypad onPress={amount.press} />}
-          <div className="mt-2">
-            <SlideToConfirm onConfirm={confirm} label="Slide to ask" confirmedLabel="Asked" />
+          <div className="mt-2 flex justify-end">
+            <PressDepth onClick={confirm} disabled={asking} className="h-11! px-6! text-[15px]!">
+              {asking ? "Asking…" : contact ? `Ask ${contact.name}` : "Ask"}
+            </PressDepth>
           </div>
         </div>
         <div className="flex min-h-0 flex-1 flex-col gap-3">
@@ -2498,7 +2521,9 @@ function BackupWords({ intro = false, onIntroDone, onRestore, compact = false, o
         initialFocusRef={shown}
         title={intro ? "Save your 12 words" : "Your 12 backup words"}
         description={
-          intro
+          TG
+            ? "They open this wallet on any device of your Telegram account: Telegram's cloud keeps a copy of it, encrypted under them. Write them down and keep them to yourself: anyone with them can spend from it."
+            : intro
             ? XDC
               ? "They are the only way back into this wallet. Write them down, or send them to your Saved Messages, and keep them to yourself: anyone with them can spend from it. Backup shows them again any time."
               : "They are the only way back into this wallet. Copy them now and keep them somewhere safe. Anyone with them can spend from it. Backup shows them again any time."
@@ -2509,7 +2534,7 @@ function BackupWords({ intro = false, onIntroDone, onRestore, compact = false, o
         footer={
           intro ? (
             <>
-              {XDC && globalThis.webxdc?.sendToChat ? (
+              {XDC && !TG && globalThis.webxdc?.sendToChat ? (
                 <PressDepth onClick={sendWords} disabled={!words}>
                   Send to Saved Messages
                 </PressDepth>
@@ -2518,6 +2543,8 @@ function BackupWords({ intro = false, onIntroDone, onRestore, compact = false, o
               )}
               <PressDepth onClick={close}>I saved them</PressDepth>
             </>
+          ) : TG ? (
+            <PressDepth onClick={close}>Done</PressDepth>
           ) : BRIDGE ? (
             <>
               <PressDepth onClick={() => say(wallet.saveBackup(), `The backup is in Saved Messages. ${SAVED_NOTE}`)}>Save wallet backup</PressDepth>
@@ -2536,7 +2563,7 @@ function BackupWords({ intro = false, onIntroDone, onRestore, compact = false, o
           {note && <p className="pt-3 text-[13px]">{note}</p>}
         </div>
       </Modal>
-      {BRIDGE && (
+      {BRIDGE && !TG && (
         <RestoreBackup
           open={restoring}
           onClose={() => setRestoring(false)}
@@ -2825,9 +2852,38 @@ function useWalletElsewhere() {
   return elsewhere;
 }
 
+// Whether this chat's wallet is in its stream and not on this device
+// (mini-app): the first screen asks for the 12 words instead of Create.
+function useWalletSynced() {
+  const [synced, setSynced] = useState(() => !!wallet.walletSynced?.());
+  useEffect(() => wallet.onWalletSynced?.(() => setSynced(!!wallet.walletSynced?.())), []);
+  return synced;
+}
+
+// Which part this device plays for a wallet on several devices (mini-app):
+// `follower` while another device holds it, `claiming` while this one takes
+// it over.
+function useSyncMode() {
+  const [mode, setMode] = useState(() => wallet.walletSyncMode?.() ?? "active");
+  useEffect(() => wallet.subscribeEvents((e) => e.type === "sync_mode" && setMode(e.mode)), []);
+  return mode;
+}
+
+// Whether the wallet's last copy was too large for an update (mini-app):
+// the chat's copy is behind until the wallet shrinks, and a backup file is
+// then the only way to move it.
+function useSyncTooLarge() {
+  const [tooLarge, setTooLarge] = useState(false);
+  useEffect(() => wallet.subscribeEvents((e) => e.type === "sync_too_large" && setTooLarge(true)), []);
+  return [tooLarge, setTooLarge];
+}
+
 function App() {
   const [screen, setScreen] = useState(initialScreen);
   const walletElsewhere = useWalletElsewhere();
+  const walletSynced = useWalletSynced();
+  const syncMode = useSyncMode();
+  const [syncTooLarge, setSyncTooLarge] = useSyncTooLarge();
   // A wallet made just now shows its 12 words first (a tap on the
   // prerendered Create too).
   const [firstWords, setFirstWords] = useState(earlyCreate);
@@ -3241,14 +3297,50 @@ function App() {
     else showTab(next);
   };
 
-  const backupBehind = BRIDGE && backupAge && transfers.length > 0 && (backupAge.never || backupAge.behind > 0);
+  // The chat keeps the wallet's copy current; a backup file is for losing
+  // the chat itself, so it is asked for once, not after every payment.
+  const backupBehind = BRIDGE && backupAge && transfers.length > 0 && backupAge.never;
   const saveBackupNow = () =>
     wallet.saveBackup().then(
       () => setBackupNote(`The backup is in Saved Messages. ${SAVED_NOTE}`),
       (e) => setBackupNote(uiError(e, "That did not work")),
     );
   const banners = [
+    // Bridge variant: the wallet is held on another device of the profile;
+    // this one shows it as that one keeps it, until Use here (or anything
+    // that changes the wallet) takes it over.
+    BRIDGE && syncMode === "follower" && (
+      <CollapsibleBanner
+        key="sync-follower"
+        title="In use on your other device"
+        description="This device shows the wallet as your other device keeps it."
+        icon={<Icon path={HOURGLASS_ICON} className="size-[14px]" />}
+        action={<PressDepth onClick={() => wallet.takeOver().catch(() => {})}>Use here</PressDepth>}
+        dismissible={false}
+      />
+    ),
+    BRIDGE && syncTooLarge && (
+      <CollapsibleBanner
+        key="sync-too-large"
+        title="The wallet's copy in the chat is behind"
+        description="The wallet grew too large to copy into the chat, so your other devices may show an older state. Save wallet backup keeps a full copy."
+        icon={<Icon path={KEY_ICON} className="size-[14px]" />}
+        onDismiss={() => setSyncTooLarge(false)}
+      />
+    ),
+    BRIDGE && syncMode === "claiming" && (
+      <CollapsibleBanner key="sync-claiming" title="Taking the wallet over from your other device" icon={<Icon path={HOURGLASS_ICON} className="size-[14px]" />} dismissible={false} />
+    ),
     contactsNote && <CollapsibleBanner key="contacts-note" title={contactsNote} icon={<Icon path={PERSON_ICON} className="size-[14px]" />} dismissible={false} />,
+    // Telegram on a client with no secure storage (Desktop, Web): said once.
+    TG && globalThis.glassBridge?.wordsInsecure?.() && (
+      <CollapsibleBanner
+        key="words-insecure"
+        title="Your 12 words are in ordinary storage here"
+        description="This Telegram app has no secure storage, so the words are kept in its ordinary storage on this device."
+        icon={<Icon path={KEY_ICON} className="size-[14px]" />}
+      />
+    ),
     // Bridge variant: a backup behind the wallet, saved with one tap; the
     // word after, until dismissed.
     backupNote ? (
@@ -3345,6 +3437,14 @@ function App() {
               error={loginError || (stopped ? `The app stopped last time, while ${stopped}.` : "")}
               restoring={earlyTap === "I already have a wallet"}
               elsewhere={walletElsewhere ? "This wallet is on another device. Use it there, or restore it here from its backup and 12 words." : ""}
+              synced={walletSynced}
+              onUnlockSynced={async (words) => {
+                try {
+                  await replaceWith(wallet.unlockSynced(words));
+                } catch (e) {
+                  throw new Error(uiError(e, "Could not open the wallet"));
+                }
+              }}
               onCreate={create}
               onRestoreFile={async (file, words) => {
             try {
@@ -3359,7 +3459,8 @@ function App() {
                   // The chat wallet's backup is a file in Saved Messages,
                   // picked here with the words; elsewhere the words alone
                   // start the account afresh.
-                  await replaceWith(BRIDGE ? wallet.restoreBackup(words) : wallet.initialize(words));
+                  // Telegram: the words open the copy in Telegram's cloud.
+                  await replaceWith(TG ? wallet.unlockSynced(words) : BRIDGE ? wallet.restoreBackup(words) : wallet.initialize(words));
                 } catch (e) {
                   throw new Error(uiError(e, "Could not unlock wallet"));
                 }

@@ -27,6 +27,7 @@ import { qrPng } from "./qr-png.js";
 import wasmUrl from "../pkg/glass_wallet_bg.wasm";
 import { DEMO_STARTING_BALANCE } from "./demo.js";
 import { parseRequest as readRequest, withChat, withReply } from "../../xdc/bech32m.mjs";
+import { claimId, latestState, openSync, pushDigest, sealSync, syncKey, winnerOf } from "./wallet-sync.js";
 
 const network = JSON.parse(document.getElementById("network").textContent);
 // The bridge variant of the mini-app (`BRIDGE`, a build-time define; see
@@ -35,6 +36,10 @@ const network = JSON.parse(document.getElementById("network").textContent);
 // bot through `web/xdc-bridge/bridge-transport.js`, loaded before this
 // module and found at `globalThis.glassBridge`.
 const bridge = BRIDGE ? globalThis.glassBridge : null;
+// The Telegram build (docs/telegram-wallet.md): the bridge variant's app,
+// with web/telegram/host.js as its host and transport. Undefined in the
+// other builds.
+const TG = typeof TELEGRAM !== "undefined" && TELEGRAM;
 const HRP = { main: "scsv", test: "tscsv", local: "rscsv" }[network.chain] ?? "rscsv";
 // The courier this wallet's requests name: the network's by default, one
 // the user set, or none (`null`), when payers hand proofs over by file.
@@ -74,6 +79,20 @@ let backgroundRun = 0;
 // the background tick stays out of the way meanwhile.
 let chasing = null;
 const eventSubscribers = new Set();
+
+// One wallet on several devices (bridge variant; the sync section below):
+// which part this device plays. `none` until the stream has been read,
+// `claiming` while it waits for the device it takes over from to hand
+// its last state, `active` while it holds the wallet, `handing` while it
+// writes its last state for a device taking over, `follower` after.
+// Outside a chat there is one device and it always works.
+let syncMode = BRIDGE ? "none" : "active";
+// The bridge's pushes heard this session, in order, with their serials.
+const incoming = [];
+
+function canWork() {
+  return !BRIDGE || syncMode === "active";
+}
 
 function isLocalDebugOrigin() {
   const host = globalThis.location?.hostname || "";
@@ -163,6 +182,8 @@ function locked(fn) {
         if (now !== before) localStorage.setItem(SEQ_KEY, String((seq += 1)));
         await sharedKeyfile({ hex: now, seq }).catch(() => {});
       }
+      // The chat's copy follows (bridge variant, on the device holding it).
+      if (BRIDGE && now !== before) noteChange();
     }
   };
   return navigator.locks ? navigator.locks.request("glass-wallet", body) : body();
@@ -217,7 +238,9 @@ async function storedMnemonic() {
 
 function load(instance) {
   wallet = instance;
-  if (BRIDGE) {
+  // Only the device holding the wallet handles what comes in; another one
+  // shows the wallet as the holder last left it in the chat.
+  if (BRIDGE && canWork()) {
     drainPushes();
     settleProofs().catch(() => {});
   }
@@ -229,7 +252,9 @@ function load(instance) {
 
 function attach(instance) {
   load(instance);
-  startBackground();
+  // Telegram: the words go to the device's secure storage.
+  if (TG) bridge.walletStored?.(GlassWallet.stored_mnemonic() || "")?.catch?.(() => {});
+  if (canWork()) startBackground();
 }
 
 function forwardEvent(event) {
@@ -293,15 +318,20 @@ function stopBackground() {
 // would need no tap, which browsers block, and it would count as delivered
 // whether or not the file was saved.
 async function cycle() {
+  if (!canWork()) return;
   const w = requireWallet();
   // A wallet installed between steps saves to the same storage: each step
   // checks `w` is still the wallet, so an old cycle stops instead of saving
-  // over it.
+  // over it. A device that hands the wallet over stops the same way.
   const step = (fn) =>
     serialized(() => {
       if (wallet !== w) throw new Error("Wallet was replaced");
+      if (!canWork()) throw new Error("The wallet is held on another device");
       return fn();
     });
+  // Recover the request-to-transfer links before publishing or delivering
+  // anything left behind by an interrupted pay call.
+  if (BRIDGE) await step(() => recoverPaymentRoutes(w));
   // Coins a payment made whose publishing failed before it signed a sigil
   // (the vRPC or the publisher out of reach): publish them now, as that
   // payment meant to.
@@ -313,6 +343,10 @@ async function cycle() {
     // lost): the same sigil is sent again, which a publisher that has it
     // answers with its receipt.
     if (!(await step(() => w.holds_receipt()))) await step(() => w.publish()).catch(() => {});
+    // Bridge variant: the payees told, sealed through the relay, as soon as
+    // the publisher's receipt is in hand; before the ratchet, which a block
+    // landing at once would otherwise get to first.
+    if (BRIDGE && (await step(() => w.holds_receipt()))) await announceByRelay(w, step);
     await step(() => w.ratchet());
   }
   if (await step(() => w.ratchet_pending())) {
@@ -342,7 +376,7 @@ async function cycle() {
       if (!to?.chat) continue;
       try {
         const proof = await step(() => w.coin_proof(BigInt(t.id)));
-        await relay(to.chat, to.reply, "proof", { proof, amount: Number(t.amount) }, to.key);
+        await relay(to.chat, to.reply, "proof", { proof, amount: Number(t.amount), ref: paymentRef(t) }, to.key);
         await step(() => w.deliver(BigInt(t.id), "download"));
         emitWalletEvent({ type: "payment_delivered", transfer_id: String(t.id) });
       } catch {
@@ -420,7 +454,7 @@ async function createFresh() {
   // cannot read it.
   if (hasStoredWallet() && !storedUnreadable) throw new Error("This browser holds a wallet already");
   await ensureReady();
-  return serialized(async () => {
+  const created = await serialized(async () => {
     // Again under the lock, which may have brought another tab's wallet in.
     if (hasStoredWallet() && !storedUnreadable) throw new Error("This browser holds a wallet already");
     // Cleared inside the queue: an old wallet's step still in flight cannot
@@ -434,6 +468,9 @@ async function createFresh() {
     await issueAhead(wallet);
     return created;
   });
+  // The chat's first copy, and this device holds the wallet.
+  await holdFresh();
+  return created;
 }
 
 // Unlock: the stored wallet when its words match, else a fresh wallet from
@@ -467,7 +504,7 @@ async function restoreKeyfile(file) {
 async function restoreKeyfileBytes(bytes) {
   crumb("loading the wallet");
   await ensureReady();
-  return serialized(async () => {
+  await serialized(async () => {
     crumb("importing the keyfile");
     GlassWallet.import_keyfile(bytes);
     sessionStorage.removeItem(NEXT_REQUEST_KEY);
@@ -475,8 +512,12 @@ async function restoreKeyfileBytes(bytes) {
     attach(await GlassWallet.open(network));
     crumb("issuing a request");
     await issueAhead(wallet);
-    crumb("wallet open");
   });
+  // A restored wallet replaces whatever the chat held: this device takes it
+  // over at once with what it restored.
+  crumb("taking the wallet over");
+  await holdFresh();
+  crumb("wallet open");
 }
 
 // Where a restore got to, written to storage before each step: a host that
@@ -527,7 +568,7 @@ async function saveKeyfile() {
 const ELSEWHERE = "This wallet is on another device. Use it there, or restore it here from its backup and 12 words.";
 
 function walletElsewhere() {
-  return !!(BRIDGE && !hasStoredWallet() && bridge?.walletElsewhere?.());
+  return !!(BRIDGE && !hasStoredWallet() && !bridge?.walletSynced?.() && bridge?.walletElsewhere?.());
 }
 
 function onWalletElsewhere(listener) {
@@ -536,6 +577,10 @@ function onWalletElsewhere(listener) {
 
 async function createWallet() {
   await ensureReady();
+  // What the stream says about this chat's wallet is known once the host
+  // has replayed it: a wallet made before then could be a second one.
+  if (BRIDGE) await bridge.replayed?.();
+  if (walletSynced()) throw new Error(SYNCED);
   if (walletElsewhere()) throw new Error(ELSEWHERE);
   try {
     const created = await createFresh();
@@ -544,6 +589,7 @@ async function createWallet() {
     // Another tab made this browser's wallet first: this one opens it.
     if (!hasStoredWallet() || storedUnreadable) throw e;
     await openStored();
+    if (BRIDGE) void takeHold();
     return { mnemonic: await storedMnemonic() };
   }
 }
@@ -559,6 +605,9 @@ function storedIsUnreadable() {
 async function unlockStored() {
   await ensureReady();
   if (!GlassWallet.exists()) return { unlocked: false };
+  // The chat's newest copy first, if another device moved the wallet on
+  // since this one last held it.
+  if (BRIDGE) await syncBeforeOpen();
   try {
     await openStored();
   } catch (err) {
@@ -568,6 +617,9 @@ async function unlockStored() {
     }
     throw err;
   }
+  // Opening the app on this device makes it the one that works: it claims
+  // the wallet in the chat, in the background.
+  if (BRIDGE) void takeHold();
   return { unlocked: true };
 }
 
@@ -593,6 +645,23 @@ async function getHistory(limit = 20) {
     memo: "Preconfirmed",
     recipient: null,
   }));
+  // Bridge variant: heads-ups contacts' wallets relayed, likewise.
+  const relayed = BRIDGE
+    ? incomingByRelay()
+        .slice()
+        .reverse()
+        .map((e) => ({
+          id: `incoming-${e.ref}`,
+          direction: "INCOMING",
+          amount: e.amount,
+          status: "PRECONFIRMED",
+          type: "TRANSFER",
+          created: new Date(e.at).toISOString(),
+          memo: "Preconfirmed",
+          payer: e.name || null,
+          recipient: null,
+        }))
+    : [];
   const transfers = history.map((t) => {
     const incoming = t.direction === "received";
     // Bridge variant: whom a sent payment is for, by the request it paid,
@@ -606,7 +675,7 @@ async function getHistory(limit = 20) {
       amount: Number(t.amount),
       status: ["confirmed", "delivered", "delivery_failed"].includes(t.status) ? "COMPLETED" : "PENDING",
       handed: incoming || ["delivered", "delivery_failed"].includes(t.status),
-      payee: paid?.chat ? (chatContacts()[paid.chat]?.name ?? null) : null,
+      payee: paid?.chat ? (contactAt(paid.chat)?.name ?? null) : null,
       payer,
       courier: t.courier ?? null,
       counterparty: t.counterparty,
@@ -625,7 +694,7 @@ async function getHistory(limit = 20) {
       recipient: null,
     };
   });
-  return { transfers: [...announced, ...transfers].slice(0, limit) };
+  return { transfers: [...relayed, ...announced, ...transfers].slice(0, limit) };
 }
 
 // Payment requests issued ahead, for this network: a few are kept in this
@@ -667,7 +736,9 @@ function stamped(w, request) {
   if (!BRIDGE) return request;
   try {
     let out = request;
-    const me = bridge.me();
+    // The address requests name: the Telegram host gives one the request
+    // format accepts (docs/telegram-wallet.md), the chat app its own.
+    const me = bridge.chatAddress?.() || bridge.me();
     const invite = bridge.bridgeInvite();
     if (me) out = withChat(out, me);
     if (invite) out = withReply(out, invite);
@@ -708,6 +779,9 @@ function topUpIssued() {
 // A request issued ahead, handed out once; another is issued behind it.
 // `null` when none is stored yet: `createLightningInvoice` makes one then.
 function takeIssuedRequest() {
+  // A device only showing the wallet issues nothing: the caller makes a
+  // request instead, which takes the wallet over first.
+  if (!canWork()) return null;
   const [request = null, ...rest] = issued();
   keepIssued(rest);
   topUpIssued();
@@ -804,11 +878,8 @@ async function payLightningInvoice({ invoice, amount_sats } = {}) {
   // — to the request's courier, else as a download — once it is on the ledger.
   const to = String(invoice).trim();
   const request = await parseRequest(to);
-  const payment = await serialized(() =>
-    requireWallet().pay([{ to, amount, download: !request.courier }], 0),
-  );
+  const payment = await payWithRoutes([{ to, amount, download: !request.courier }]);
   const id = String(payment.ids[0]);
-  rememberPaid({ [id]: to });
   if (BRIDGE) chase(id);
   return { id, transfer_id: id, status: "PENDING" };
 }
@@ -838,9 +909,118 @@ function chase(id) {
   return chasing;
 }
 
+// Bridge variant: a payment's heads-up. Once the publisher has given its
+// receipt (its promise to publish the payment), the payer's wallet tells
+// each payee, sealed through the relay, `{ amount, ref }`; the payee's
+// wallet shows it as incoming until the proof, carrying the same `ref`,
+// arrives. `ref` is the sigil's nullifier, public once published.
+const ANNOUNCED_KEY = "glass_chat_announced";
+const INCOMING_KEY = "glass_chat_incoming";
+// A heads-up whose proof never came stops showing after this long.
+const INCOMING_MS = 60 * 60 * 1000;
+
+function paymentRef(t) {
+  return String(t.nullifier ?? t.id);
+}
+
+async function announceByRelay(w, step) {
+  let done;
+  try {
+    done = new Set(JSON.parse(localStorage.getItem(ANNOUNCED_KEY) || "[]"));
+  } catch {
+    done = new Set();
+  }
+  const history = await step(() => w.history());
+  for (const t of history.filter((t) => t.direction === "sent" && t.status === "published" && !done.has(String(t.id)))) {
+    const to = safeRead(paidRequests()[String(t.id)]);
+    if (!to?.chat || !to.key) continue;
+    try {
+      await relay(to.chat, to.reply, "pending", { amount: Number(t.amount), ref: paymentRef(t) }, to.key);
+      done.add(String(t.id));
+    } catch {}
+  }
+  localStorage.setItem(ANNOUNCED_KEY, JSON.stringify([...done].slice(-200)));
+}
+
+function incomingByRelay() {
+  try {
+    const list = JSON.parse(localStorage.getItem(INCOMING_KEY));
+    return Array.isArray(list) ? list.filter((e) => Date.now() - e.at < INCOMING_MS) : [];
+  } catch {
+    return [];
+  }
+}
+
+function keepIncomingByRelay(list) {
+  localStorage.setItem(INCOMING_KEY, JSON.stringify(list));
+}
+
+// A contact by the chat address a request names: the Telegram host's
+// request address (`<id>@telegram.invalid`) is the contact `tg:<id>`.
+function contactAt(chat) {
+  const all = chatContacts();
+  return all[chat] ?? all[String(chat).replace(/^(\d+)@telegram\.invalid$/, "tg:$1")] ?? null;
+}
+
 // Bridge variant: the request each sent payment paid, by payment id, so the
 // cycle can relay its proof to the chat address the request named.
 const PAID_REQUESTS_KEY = "glass_paid_requests";
+const PAYMENT_ROUTES_KEY = "glass_payment_routes";
+
+// A write-ahead record for one pay call, under the wallet's serialization
+// lock. The service saves all its new transfers before publishing, but a
+// failed publication returns no ids. Keep the requests first, then link
+// them to the appended transfers even when pay throws or the app closes.
+// Recovery only repairs delivery metadata; it never creates a payment.
+function recoverPaymentRoutes(w) {
+  const raw = localStorage.getItem(PAYMENT_ROUTES_KEY);
+  if (raw === null) return;
+  const intent = JSON.parse(raw);
+  // WASM exposes newest first; compare the append-only chronological log.
+  const history = w.history().slice().reverse();
+  const mismatch = () => new Error("Saved payment delivery information does not match this wallet; restore its matching wallet backup before sending again");
+  if (intent?.v !== 1 || intent.wallet !== w.message_pubkey() ||
+      !Number.isSafeInteger(intent.before) || intent.before < 0 || intent.before > history.length ||
+      !Array.isArray(intent.requests) || !intent.requests.length ||
+      (history[intent.before - 1]?.coin ?? null) !== intent.previous) throw mismatch();
+  const sent = history.slice(intent.before).filter((t) => t.direction === "sent");
+  if (sent.length) {
+    // pay appends recipients in order and persists the whole batch. Check
+    // both destination and amount; never guess a route for another coin.
+    if (sent.length !== intent.requests.length || sent.some((t, i) => {
+      const request = intent.requests[i];
+      return typeof request?.to !== "string" || t.counterparty !== request.address || Number(t.amount) !== request.amount;
+    })) throw mismatch();
+    rememberPaid(Object.fromEntries(sent.map((t, i) => [String(t.id), intent.requests[i].to])));
+  }
+  // No appended sends means the interruption was before payment creation.
+  // Remove only after the route map is saved, so a storage failure retries.
+  localStorage.removeItem(PAYMENT_ROUTES_KEY);
+}
+
+function payWithRoutes(items) {
+  return serialized(async () => {
+    const w = requireWallet();
+    if (!BRIDGE) return w.pay(items, 0);
+    recoverPaymentRoutes(w);
+    if (!items.length) return w.pay(items, 0);
+    const requests = await Promise.all(items.map(async ({ to, amount }) => ({
+      to, amount, address: (await parseRequest(to)).address,
+    })));
+    const history = w.history().slice().reverse();
+    // Failure to save is fatal BEFORE pay: never spend without a durable
+    // route. A later failure retains this record for the next cycle/open.
+    localStorage.setItem(PAYMENT_ROUTES_KEY, JSON.stringify({
+      v: 1, wallet: w.message_pubkey(), before: history.length,
+      previous: history.at(-1)?.coin ?? null, requests,
+    }));
+    try {
+      return await w.pay(items, 0);
+    } finally {
+      recoverPaymentRoutes(w);
+    }
+  });
+}
 
 function paidRequests() {
   try {
@@ -853,9 +1033,7 @@ function paidRequests() {
 function rememberPaid(byId) {
   if (!BRIDGE) return;
   const all = { ...paidRequests(), ...byId };
-  try {
-    localStorage.setItem(PAID_REQUESTS_KEY, JSON.stringify(all));
-  } catch {}
+  localStorage.setItem(PAID_REQUESTS_KEY, JSON.stringify(all));
   // A request from the inbox, once paid, leaves it.
   const paid = new Set(Object.values(byId));
   const left = chatInbox().filter((e) => !paid.has(e.request));
@@ -878,9 +1056,8 @@ async function payMany(recipients) {
       return { to: String(to).trim(), amount: Number(amount), download: !request.courier };
     }),
   );
-  const payment = await serialized(() => requireWallet().pay(items, 0));
+  const payment = await payWithRoutes(items);
   const ids = payment.ids.map(String);
-  rememberPaid(Object.fromEntries(ids.map((id, i) => [id, items[i]?.to])));
   return ids;
 }
 
@@ -975,7 +1152,7 @@ let settling = false;
 // Credit what can be credited now. A proof the wallet already holds the coin
 // of is done; any other refusal is kept with its words and tried again later.
 async function settleProofs() {
-  if (settling || !wallet) return;
+  if (settling || !wallet || !canWork()) return;
   settling = true;
   try {
     for (const entry of pendingProofs()) {
@@ -999,8 +1176,8 @@ async function settleProofs() {
   }
 }
 
-// The last bridge push handled, by status-update serial: updates replay
-// when the app opens, and a proof or an ask is acted on once.
+// The last bridge push durably staged, by status-update serial: updates
+// replay on open, while the staged queue holds work still to be handled.
 const PUSH_SEEN_KEY = "glass_push_seen";
 
 function chatContacts() {
@@ -1012,9 +1189,7 @@ function chatContacts() {
 }
 
 function keepContacts(all) {
-  try {
-    localStorage.setItem(CHAT_CONTACTS_KEY, JSON.stringify(all));
-  } catch {}
+  localStorage.setItem(CHAT_CONTACTS_KEY, JSON.stringify(all));
 }
 
 function chatInbox() {
@@ -1026,9 +1201,7 @@ function chatInbox() {
 }
 
 function keepInbox(list) {
-  try {
-    localStorage.setItem(CHAT_INBOX_KEY, JSON.stringify(list.slice(-50)));
-  } catch {}
+  localStorage.setItem(CHAT_INBOX_KEY, JSON.stringify(list.slice(-50)));
 }
 
 // `[{ id, name }]`, the id being the contact's chat address.
@@ -1251,9 +1424,11 @@ async function payTo(addr, amount, memo) {
   const sum = Number(amount || 0);
   if (!Number.isSafeInteger(sum) || sum <= 0) throw new Error("amount_sats is required");
   const name = contact.name || addr;
+  // A fresh card can refill the spare while an earlier ask still awaits
+  // its answer. Preserve it: that outstanding intent will pay the answer.
+  if (openAsk(addr)) throw new Error(`Still waiting on ${name}'s wallet: it is paid as soon as they answer, so no need to send again`);
   const spare = takeSpare(addr, contact);
   if (spare) return payLightningInvoice({ invoice: spare, amount_sats: sum });
-  if (openAsk(addr)) throw new Error(`Still waiting on ${name}'s wallet: it is paid as soon as they answer, so no need to send again`);
   const arriving = new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       asked.delete(addr);
@@ -1295,6 +1470,9 @@ async function payLate(addr, request) {
 function takeIn(request, from, name, trustedKey) {
   const read = safeRead(request);
   if (!read) return;
+  // A replay after a crash may arrive after its payment was saved. Do not
+  // offer that same signed request to the payer for a second payment.
+  if (BRIDGE && Object.values(paidRequests()).includes(request)) return;
   if (chatInbox().some((e) => e.request === request)) return;
   const byKey = read.key ? Object.entries(chatContacts()).find(([, c]) => c.key === read.key) : null;
   const trusted = !!read.key && (trustedKey ? read.key === trustedKey : !!byKey);
@@ -1349,120 +1527,309 @@ function noteGiven(request, name) {
 
 // What the bridge pushes: a contact card the owner forwarded, a request
 // (forwarded, or relayed sealed by another wallet), a proof, an ask.
-// Pushes that came before the wallet was open (the host replays every
-// update as the app starts, before the stored wallet is loaded): kept, and
-// handled once it is. A push counts as seen only once handled, so one that
-// fails is tried again on the next open.
-const queuedPushes = [];
+// Stage every update durably before advancing the replay cursor. A crash
+// between the two writes is safe: replay deduplicates by serial.
+const PUSH_PENDING_KEY = "glass_chat_pending_pushes";
+
+function pendingPushes() {
+  const raw = localStorage.getItem(PUSH_PENDING_KEY);
+  const pending = raw === null ? [] : JSON.parse(raw);
+  if (!Array.isArray(pending)) throw new Error("Saved incoming messages are unreadable");
+  return pending;
+}
+
+function stagePush(push, serial) {
+  const seen = Number(localStorage.getItem(PUSH_SEEN_KEY)) || 0;
+  if (serial && serial <= seen) return;
+  const pending = pendingPushes();
+  if (!serial || !pending.some((item) => item.serial === serial)) {
+    localStorage.setItem(PUSH_PENDING_KEY, JSON.stringify([...pending, { push, serial }]));
+  }
+  if (serial) localStorage.setItem(PUSH_SEEN_KEY, String(serial));
+}
+
 function drainPushes() {
-  const queued = queuedPushes.splice(0);
-  for (const [push, serial] of queued) void handlePush(push, serial);
+  void handlePush();
 }
 
 // Pushes are handled one after another, in order: a card and an ask
 // replayed together must land the key before the ask is judged by it.
 let pushChain = Promise.resolve();
 
-function handlePush(push, serial) {
-  pushChain = pushChain.then(() => onBridgePush(push, serial)).catch(() => {});
+function handlePush(push, serial = 0) {
+  pushChain = pushChain.then(async () => {
+    if (push) stagePush(push, serial);
+    if (!wallet || !canWork()) return;
+    for (;;) {
+      const pending = pendingPushes();
+      if (!pending.length) return;
+      await onBridgePush(pending[0].push);
+      // Named in the chat's copy, so another device taking over skips it.
+      noteHandled(pending[0].push);
+      // Removal acknowledges handling; a failed write leaves the message
+      // in the queue to be retried after reopening.
+      localStorage.setItem(PUSH_PENDING_KEY, JSON.stringify(pending.slice(1)));
+    }
+  }).catch(() => {});
   return pushChain;
 }
 
-async function onBridgePush(push, serial) {
-  const seen = Number(localStorage.getItem(PUSH_SEEN_KEY)) || 0;
-  if (serial && serial <= seen) return;
-  if (!wallet) {
-    queuedPushes.push([push, serial]);
+async function onBridgePush(push) {
+  if (TG) {
+    if (push.picked) return void (await startHello(String(push.picked.id || ""), String(push.picked.name || "")));
+    if (push.kind === "hello") return void (await answerHello(push));
+    if (push.kind === "hello_card") return void (await takeHelloCard(push));
+    if (push.kind === "hello_done") return void (await takeHelloDone(push));
+  }
+  if (push.contact?.addr) {
+    // A card the owner forwarded: the contact, and our own card back to
+    // them, sealed, once (`carded`), so one forwarded card pairs both.
+    const { addr, name, key, bridge: via, request: pay } = push.contact;
+    // One's own card, forwarded into one's own wallet chat: not a contact.
+    if (key && key === (await serialized(() => requireWallet().message_pubkey()))) return;
+    const known = chatContacts()[addr];
+    const spare = typeof pay === "string" && key && safeRead(pay)?.key === key ? pay : known?.spare || null;
+    const contact = { ...known, name: name || addr, key: key || null, bridge: via || null, spare };
+    keepContacts({ ...chatContacts(), [addr]: contact });
+    emitWalletEvent({ type: "contacts_changed" });
+    // Our card back, every time: a forwarded card is a person asking to
+    // pair, and the wallet behind it may be a fresh app on a key we know
+    // (a new app after /wallet, restored from an older backup), with no
+    // contacts of its own. A card is small, and a repeat only refreshes
+    // their spare request for us.
+    if (contact.key) await sendOwnCard(addr, contact);
     return;
   }
-  if (serial) localStorage.setItem(PUSH_SEEN_KEY, String(serial));
+  if (typeof push.request === "string" && !push.kind) {
+    takeIn(push.request, "", "", null);
+    emitWalletEvent({ type: "inbox_changed" });
+    return;
+  }
+  if (typeof push.proof === "string" && !push.kind) {
+    await takeProof(push.proof, "", push.name || "");
+    return;
+  }
+  if (typeof push.kind !== "string" || typeof push.box !== "string" ||
+      typeof push.from_key !== "string" || !/^[0-9a-f]{64}$/i.test(push.from_key)) return;
+  const from = String(push.from || "");
+  let contact = chatContacts()[from];
+  // A known key under a new address: the contact moved (Delta Chat keeps
+  // the key when an address changes); the entry follows them.
+  if (!contact && from) {
+    const moved = Object.entries(chatContacts()).find(([, c]) => c.key && c.key === push.from_key);
+    if (moved) {
+      const next = { ...chatContacts() };
+      delete next[moved[0]];
+      next[from] = moved[1];
+      keepContacts(next);
+      contact = moved[1];
+      emitWalletEvent({ type: "contacts_changed" });
+    }
+  }
+  // Invalid ciphertext is discarded so it cannot block later messages.
+  let payload;
   try {
-    if (push.contact?.addr) {
-      // A card the owner forwarded: the contact, and our own card back to
-      // them, sealed, once (`carded`), so one forwarded card pairs both.
-      const { addr, name, key, bridge: via, request: pay } = push.contact;
-      // One's own card, forwarded into one's own wallet chat: not a contact.
-      if (key && key === (await serialized(() => requireWallet().message_pubkey()))) return;
-      const known = chatContacts()[addr];
-      const spare = typeof pay === "string" && key && safeRead(pay)?.key === key ? pay : known?.spare || null;
-      const contact = { ...known, name: name || addr, key: key || null, bridge: via || null, spare };
-      keepContacts({ ...chatContacts(), [addr]: contact });
-      emitWalletEvent({ type: "contacts_changed" });
-      // Our card back, every time: a forwarded card is a person asking to
-      // pair, and the wallet behind it may be a fresh app on a key we know
-      // (a new app after /wallet, restored from an older backup), with no
-      // contacts of its own. A card is small, and a repeat only refreshes
-      // their spare request for us.
-      if (contact.key) await sendOwnCard(addr, contact);
-      return;
+    payload = await open(push.from_key, push.kind, push.box);
+  } catch (e) {
+    if (["OperationError", "InvalidCharacterError", "SyntaxError", "DataError"].includes(e?.name)) return;
+    throw e;
+  }
+  if (!payload || typeof payload !== "object") return;
+  // A signed request from someone not yet a contact: trusted on first use
+  // under the key that signed it, as a card would be (their bridge is not
+  // known until a card comes).
+  if (push.kind === "request" && !contact && from && safeRead(payload.request)?.key === push.from_key) {
+    contact = { name: push.name || from, key: push.from_key, bridge: null };
+    keepContacts({ ...chatContacts(), [from]: contact });
+    emitWalletEvent({ type: "contacts_changed" });
+  }
+  const trusted = !!contact?.key && contact.key === push.from_key;
+  if (push.kind === "request" && typeof payload.request === "string") {
+    const waiting = asked.get(from);
+    if (trusted && waiting) return void waiting(payload.request);
+    if (trusted && (await payLate(from, payload.request))) return;
+    takeIn(payload.request, from, trusted ? contact.name : push.name || from, trusted ? contact.key : "untrusted");
+    emitWalletEvent({ type: "inbox_changed" });
+  } else if (push.kind === "card" && payload && typeof payload.key === "string") {
+    // Their card, sealed, in answer to ours (or offered): the box opened
+    // under `from_key`, so a card naming that key is theirs. Not answered:
+    // it is the answer.
+    if (payload.key !== push.from_key) return;
+    if (payload.key === (await serialized(() => requireWallet().message_pubkey()))) return;
+    const addr = String(payload.addr || from);
+    if (!addr) return;
+    const known = chatContacts()[addr];
+    const spare = typeof payload.request === "string" && safeRead(payload.request)?.key === payload.key ? payload.request : known?.spare || null;
+    keepContacts({
+      ...chatContacts(),
+      [addr]: { ...known, name: String(payload.name || push.name || addr), key: payload.key, bridge: payload.bridge || known?.bridge || null, carded: true, spare },
+    });
+    emitWalletEvent({ type: "contacts_changed" });
+  } else if (push.kind === "pending" && trusted && Number.isSafeInteger(payload.amount) && payload.amount > 0 && typeof payload.ref === "string") {
+    // A contact's payment the publisher has promised to publish: shown as
+    // incoming until its proof comes, never in the balance.
+    if (!incomingByRelay().some((e) => e.ref === payload.ref && e.from === from)) {
+      keepIncomingByRelay([...incomingByRelay(), { ref: payload.ref, from, name: contact.name || push.name || from, amount: payload.amount, at: Date.now() }]);
+      emitWalletEvent({ type: "incoming_announced" });
     }
-    if (typeof push.request === "string" && !push.kind) {
-      takeIn(push.request, "", "", null);
-      emitWalletEvent({ type: "inbox_changed" });
-      return;
-    }
-    if (typeof push.proof === "string" && !push.kind) {
-      await takeProof(push.proof, "", push.name || "");
-      return;
-    }
-    if (typeof push.kind !== "string" || typeof push.box !== "string" || typeof push.from_key !== "string") return;
-    const from = String(push.from || "");
-    let contact = chatContacts()[from];
-    // A known key under a new address: the contact moved (Delta Chat keeps
-    // the key when an address changes); the entry follows them.
-    if (!contact && from) {
-      const moved = Object.entries(chatContacts()).find(([, c]) => c.key && c.key === push.from_key);
-      if (moved) {
-        const next = { ...chatContacts() };
-        delete next[moved[0]];
-        next[from] = moved[1];
-        keepContacts(next);
-        contact = moved[1];
-        emitWalletEvent({ type: "contacts_changed" });
-      }
-    }
-    const payload = await open(push.from_key, push.kind, push.box);
-    // A signed request from someone not yet a contact: trusted on first use
-    // under the key that signed it, as a card would be (their bridge is not
-    // known until a card comes).
-    if (push.kind === "request" && !contact && from && safeRead(payload.request)?.key === push.from_key) {
-      contact = { name: push.name || from, key: push.from_key, bridge: null };
-      keepContacts({ ...chatContacts(), [from]: contact });
-      emitWalletEvent({ type: "contacts_changed" });
-    }
-    const trusted = !!contact?.key && contact.key === push.from_key;
-    if (push.kind === "request" && typeof payload.request === "string") {
-      const waiting = asked.get(from);
-      if (trusted && waiting) return void waiting(payload.request);
-      if (trusted && (await payLate(from, payload.request))) return;
-      takeIn(payload.request, from, trusted ? contact.name : push.name || from, trusted ? contact.key : "untrusted");
-      emitWalletEvent({ type: "inbox_changed" });
-    } else if (push.kind === "card" && payload && typeof payload.key === "string") {
-      // Their card, sealed, in answer to ours (or offered): the box opened
-      // under `from_key`, so a card naming that key is theirs. Not answered:
-      // it is the answer.
-      if (payload.key !== push.from_key) return;
-      if (payload.key === (await serialized(() => requireWallet().message_pubkey()))) return;
-      const addr = String(payload.addr || from);
-      if (!addr) return;
-      const known = chatContacts()[addr];
-      const spare = typeof payload.request === "string" && safeRead(payload.request)?.key === payload.key ? payload.request : known?.spare || null;
-      keepContacts({
-        ...chatContacts(),
-        [addr]: { ...known, name: String(payload.name || push.name || addr), key: payload.key, bridge: payload.bridge || known?.bridge || null, carded: true, spare },
-      });
-      emitWalletEvent({ type: "contacts_changed" });
-    } else if (push.kind === "proof" && typeof payload.proof === "string") {
-      // The wallet checks the proof itself; its sender's identity is beside the point.
-      await takeProof(payload.proof, from, (trusted && contact.name) || push.name || from);
-    } else if (push.kind === "ask" && trusted) {
-      await answerAsk(from, contact, payload || {}).catch(() => {});
-    }
-  } catch {}
+  } else if (push.kind === "proof" && typeof payload.proof === "string") {
+    if (typeof payload.ref === "string") keepIncomingByRelay(incomingByRelay().filter((e) => !(e.ref === payload.ref && e.from === from)));
+    // The wallet checks the proof itself; its sender's identity is beside the point.
+    await takeProof(payload.proof, from, (trusted && contact.name) || push.name || from);
+  } else if (push.kind === "ask" && trusted) {
+    // Sending the reply is the point of this update. Keep it staged if
+    // relay fails so the next drain can try again.
+    await answerAsk(from, contact, payload);
+  }
 }
 
+// Telegram: two wallets pair through the relay bot without showing it a
+// wallet key (docs/telegram-wallet.md, "Adding a contact"). The chooser's
+// app sends a one-time P-256 key (`hello`); the other answers with its own
+// and its card sealed under the ECDH secret of the two (`hello_card`); the
+// chooser keeps the contact and sends its card the same way (`hello_done`).
+// A card is `{ key, request }`: the wallet's messaging key and a standing
+// request to pay it by; the name is the one Telegram gives the sender.
+const HELLO_KEY = "glass_tg_hello";
+const P256 = { name: "ECDH", namedCurve: "P-256" };
+
+function hellos() {
+  try {
+    return JSON.parse(localStorage.getItem(HELLO_KEY)) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+function keepHellos(all) {
+  localStorage.setItem(HELLO_KEY, JSON.stringify(all));
+}
+
+async function oneTimeKey() {
+  const pair = await crypto.subtle.generateKey(P256, true, ["deriveBits"]);
+  return {
+    pub: toBase64(new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey))),
+    priv: await crypto.subtle.exportKey("jwk", pair.privateKey),
+  };
+}
+
+async function helloKey(priv, theirs) {
+  const mine = await crypto.subtle.importKey("jwk", priv, P256, false, ["deriveBits"]);
+  const pub = await crypto.subtle.importKey("raw", fromBase64(theirs), P256, false, []);
+  const secret = await crypto.subtle.deriveBits({ name: "ECDH", public: pub }, mine, 256);
+  const base = await crypto.subtle.importKey("raw", secret, "HKDF", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: new TextEncoder().encode("shielded-wallet hello v1") },
+    base,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+async function sealWith(key, value) {
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, key, new TextEncoder().encode(JSON.stringify(value))));
+  const box = new Uint8Array(12 + sealed.length);
+  box.set(nonce);
+  box.set(sealed, 12);
+  return toBase64(box);
+}
+
+async function openWith(key, box) {
+  const bytes = fromBase64(box);
+  return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes.slice(0, 12) }, key, bytes.slice(12))));
+}
+
+// This wallet's card for `name`, its standing request noted as given.
+async function myCard(name) {
+  const key = await serialized(() => requireWallet().message_pubkey());
+  const request = await freshRequest();
+  noteGiven(request, name);
+  return { key, request };
+}
+
+// Their card, if it is one: a key, and a request signed by it.
+function cardOf(card) {
+  if (!card || typeof card.key !== "string" || !/^[0-9a-f]{64}$/i.test(card.key)) return null;
+  const spare = typeof card.request === "string" && safeRead(card.request)?.key === card.key ? card.request : null;
+  return { key: card.key, spare };
+}
+
+function keepPaired(addr, name, card) {
+  const known = chatContacts()[addr];
+  keepContacts({ ...chatContacts(), [addr]: { ...known, name: name || known?.name || addr, key: card.key, bridge: null, carded: true, spare: card.spare ?? known?.spare ?? null } });
+  emitWalletEvent({ type: "contacts_changed" });
+}
+
+// The chooser's side: someone picked in Telegram's contact picker.
+async function startHello(addr, name) {
+  if (!/^tg:\d+$/.test(addr) || addr === bridge.me() || chatContacts()[addr]?.key) return;
+  const mine = await oneTimeKey();
+  keepHellos({ ...hellos(), [addr]: { priv: mine.priv, name, at: Date.now() } });
+  await bridge.call("relay", { to: addr, payload: { kind: "hello", eph: mine.pub } });
+  emitWalletEvent({ type: "contact_pairing", addr, name });
+}
+
+// The other side: answered with a one-time key and this wallet's card.
+async function answerHello(push) {
+  const from = String(push.from || "");
+  if (!/^tg:\d+$/.test(from) || typeof push.eph !== "string") return;
+  const mine = await oneTimeKey();
+  const key = await helloKey(mine.priv, push.eph);
+  const box = await sealWith(key, await myCard(push.name || from));
+  keepHellos({ ...hellos(), [from]: { priv: mine.priv, theirs: push.eph, name: push.name || "", at: Date.now() } });
+  await bridge.call("relay", { to: from, payload: { kind: "hello_card", eph: mine.pub, box } });
+}
+
+// The chooser's side again: their card in, this wallet's card out.
+async function takeHelloCard(push) {
+  const from = String(push.from || "");
+  const state = hellos()[from];
+  if (!state || typeof push.eph !== "string" || typeof push.box !== "string") return;
+  const key = await helloKey(state.priv, push.eph);
+  const card = cardOf(await openWith(key, push.box).catch(() => null));
+  if (!card) return;
+  keepPaired(from, push.name || state.name, card);
+  const box = await sealWith(key, await myCard(push.name || state.name || from));
+  await bridge.call("relay", { to: from, payload: { kind: "hello_done", box } });
+  const left = hellos();
+  delete left[from];
+  keepHellos(left);
+}
+
+// The other side again: the chooser's card.
+async function takeHelloDone(push) {
+  const from = String(push.from || "");
+  const state = hellos()[from];
+  if (!state?.theirs || typeof push.box !== "string") return;
+  const key = await helloKey(state.priv, state.theirs);
+  const card = cardOf(await openWith(key, push.box).catch(() => null));
+  if (!card) return;
+  keepPaired(from, push.name || state.name, card);
+  const left = hellos();
+  delete left[from];
+  keepHellos(left);
+}
+
+// Add contact (Telegram): the bot shows Telegram's contact picker in its
+// chat; the app closes so the picker is in view. The person picked comes
+// back through the mailbox as `{ picked }`.
+async function pickContact() {
+  if (!TG) throw new Error("Only the Telegram wallet picks contacts from Telegram");
+  await bridge.call("pick");
+  globalThis.Telegram?.WebApp?.close?.();
+}
+
+// Every push is kept for this session; the device holding the wallet
+// handles each as it comes, and one taking it over goes through them all.
 if (BRIDGE) {
-  bridge.onPush((push, serial) => void handlePush(push, serial));
+  bridge.onPush((push, serial) => {
+    incoming.push({ push, serial });
+    // Staged, too, before this device knows its part (the wallet still
+    // locked): a copy taken in later starts the staging over.
+    if (canWork() || syncMode === "none") void handlePush(push, serial);
+  });
   bridge.identify().catch(() => {});
 }
 
@@ -1481,24 +1848,31 @@ async function backupKey(words, salt) {
   return crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt, iterations: BACKUP_ROUNDS }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
 }
 
-// What a backup carries beside the keyfile: the app's own state, which the
-// keyfile knows nothing of and a restore would otherwise lose. Contacts
-// with their spare requests, which request each sent payment paid (how a
-// proof finds its payee), payments received but not yet credited, open
-// asks, the inbox, and the requests issued.
-const BACKUP_KEYS = [CHAT_CONTACTS_KEY, PAID_REQUESTS_KEY, CHAT_PROOFS_KEY, CHAT_ASKS_KEY, CHAT_INBOX_KEY, GIVEN_KEY, "glass_requests"];
+// What a backup carries beside the keyfile: contacts and spare requests,
+// sent payment routes (including an interrupted send), staged incoming
+// pushes and proofs, open asks, the inbox, and requests issued.
+const BACKUP_KEYS = [CHAT_CONTACTS_KEY, PAID_REQUESTS_KEY, PAYMENT_ROUTES_KEY, PUSH_PENDING_KEY, CHAT_PROOFS_KEY, CHAT_ASKS_KEY, CHAT_INBOX_KEY, GIVEN_KEY, "glass_requests"];
 
 // The plaintext: a JSON envelope, `{ v: 2, keyfile (base64), local }`. A
 // keyfile's bytes never start with `{`, so an older backup, the bare
 // keyfile, is told apart on restore.
 async function backupPlain() {
-  const keyfile = await serialized(() => requireWallet().export_keyfile());
-  const local = {};
-  for (const key of BACKUP_KEYS) {
-    const value = localStorage.getItem(key);
-    if (value !== null) local[key] = value;
-  }
-  return new TextEncoder().encode(JSON.stringify({ v: 2, keyfile: toBase64(keyfile), local }));
+  // Keep the keyfile and its delivery records at the same point in the
+  // payment queue: another pay must not run between these two snapshots.
+  return serialized(async () => {
+    const keyfile = await requireWallet().export_keyfile();
+    const local = {};
+    for (const key of BACKUP_KEYS) {
+      const value = localStorage.getItem(key);
+      if (value === null) continue;
+      // The restored app has a different webxdc update stream. Preserve
+      // staged messages, but not their old stream's serial numbers.
+      local[key] = key === PUSH_PENDING_KEY
+        ? JSON.stringify(JSON.parse(value).map(({ push }) => ({ push, serial: 0 })))
+        : value;
+    }
+    return new TextEncoder().encode(JSON.stringify({ v: 2, keyfile: toBase64(keyfile), local }));
+  });
 }
 
 // The last backup's place in this wallet's history (how many transfers
@@ -1609,20 +1983,502 @@ async function restoreBackupFile(picked, words) {
 
 ensureReady().catch(() => {});
 
+// One wallet on several devices (bridge variant). The device holding the
+// wallet keeps a sealed copy of it in the app's own update stream, which
+// Delta Chat syncs to every device of the profile (and to the bridge, which
+// cannot open it): the keyfile and the app's state beside it, after every
+// change. Another device opens the wallet with the 12 words from that copy.
+// One device works at a time: opening the app claims the wallet, and the
+// device that held it, if it is open, writes its last state for the new
+// one and steps back to showing the wallet. Formats in wallet-sync.js.
+const SYNC_DEVICE_KEY = "glass_sync_device";
+// The seq of the copy this device's wallet is (written or taken in).
+const SYNC_SEQ_KEY = "glass_sync_seq";
+// The bridge pushes handled by whichever device held the wallet, newest last.
+const SYNC_HANDLED_KEY = "glass_sync_handled";
+const SYNC_HANDLED_MAX = 400;
+// Where the last copy taken in left the pushes, until this device next
+// works: `{ count, pending }`, the pushes its writer had heard and which of
+// them it had not handled yet. Pushes are counted in stream order, the
+// bridge's own sending order, the same on every device.
+const SYNC_BASE_KEY = "glass_sync_base";
+// How long a device taking the wallet over waits for the last holder's
+// final state before working from the copy it has.
+const HANDOVER_MS = 4000;
+const SYNC_POLL_MS = 2000;
+// What a copy carries beside the keyfile: what a backup carries, less the
+// staged pushes (the stream holds those, and the handled list says which
+// are done), plus that list.
+const SYNC_KEYS = BACKUP_KEYS.filter((key) => key !== PUSH_PENDING_KEY).concat(SYNC_HANDLED_KEY);
+const SYNCED = "This chat's wallet is on your other device. Enter its 12 words to open it here too.";
+
+let syncKeyP = null;
+// The stream's sync updates, in order: `{ serial, payload, entry }`, the
+// entry undefined until opened and null when it does not open.
+const syncLog = [];
+const syncByBox = new Map();
+let syncChain = Promise.resolve();
+// This device's claim while it holds or takes the wallet, and whether it
+// has written a copy under it.
+let myClaim = null;
+let wroteUnderClaim = false;
+// The state last written or taken in, so an unchanged wallet is not written.
+let lastSent = null;
+let publishing = Promise.resolve();
+let syncTimer = null;
+let handoverArrived = null;
+let takingOver = null;
+
+function setSyncMode(mode) {
+  if (syncMode === mode) return;
+  syncMode = mode;
+  emitWalletEvent({ type: "sync_mode", mode });
+}
+
+function walletSyncMode() {
+  return syncMode;
+}
+
+function syncDevice() {
+  let id = localStorage.getItem(SYNC_DEVICE_KEY);
+  if (!id) {
+    id = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
+    localStorage.setItem(SYNC_DEVICE_KEY, id);
+  }
+  return id;
+}
+
+const mySeq = () => Number(localStorage.getItem(SYNC_SEQ_KEY)) || 0;
+
+// Whether this chat's wallet lives in the stream and not on this device:
+// the first screen asks for the 12 words instead of offering Create.
+function walletSynced() {
+  return !!(BRIDGE && !hasStoredWallet() && bridge?.walletSynced?.());
+}
+
+function onWalletSynced(listener) {
+  return (BRIDGE && bridge?.onSynced?.(listener)) || (() => {});
+}
+
+// The key, from the words of the wallet stored here.
+function currentSyncKey() {
+  if (syncKeyP) return syncKeyP;
+  if (!hasStoredWallet()) return null;
+  syncKeyP = (async () => {
+    await ensureReady();
+    const words = GlassWallet.stored_mnemonic();
+    if (!words) throw new Error("This wallet has no backup words");
+    return syncKey(words);
+  })();
+  syncKeyP.catch(() => {
+    syncKeyP = null;
+  });
+  return syncKeyP;
+}
+
+function addToLog(payload, entry, serial) {
+  if (typeof payload?.box !== "string") return null;
+  const known = syncByBox.get(payload.box);
+  if (known) {
+    if (!known.serial) known.serial = serial;
+    return null;
+  }
+  const item = { serial, payload, entry };
+  syncLog.push(item);
+  syncByBox.set(payload.box, item);
+  return item;
+}
+
+async function syncEntries(key) {
+  for (const item of syncLog) {
+    if (item.entry === undefined) item.entry = await openSync(key, item.payload).catch(() => null);
+  }
+  return syncLog.map((item) => item.entry).filter(Boolean);
+}
+
+const hexToBytes = (hex) => Uint8Array.from(hex.match(/../g) ?? [], (h) => parseInt(h, 16));
+
+// The wallet and the app's state as they stand here, as one string.
+function currentState() {
+  const keyfile = localStorage.getItem(KEYFILE_KEY);
+  if (keyfile === null) return null;
+  const local = {};
+  for (const key of SYNC_KEYS) {
+    const value = localStorage.getItem(key);
+    if (value !== null) local[key] = value;
+  }
+  return JSON.stringify({ keyfile, local });
+}
+
+const stateOf = (snap) => JSON.stringify({ keyfile: snap.keyfile, local: snap.local ?? {} });
+
+function handledPushes() {
+  try {
+    const list = JSON.parse(localStorage.getItem(SYNC_HANDLED_KEY));
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+function noteHandled(push) {
+  if (!BRIDGE) return;
+  const digest = pushDigest(push);
+  const list = handledPushes();
+  if (list.includes(digest)) return;
+  list.push(digest);
+  localStorage.setItem(SYNC_HANDLED_KEY, JSON.stringify(list.slice(-SYNC_HANDLED_MAX)));
+}
+
+// The pushes this device has heard, and those of them not handled yet
+// (staged, or not even staged), as a copy records them.
+function pushPlace() {
+  const seen = Number(localStorage.getItem(PUSH_SEEN_KEY)) || 0;
+  const open = new Set(pendingPushes().map((item) => pushDigest(item.push)));
+  for (const { push, serial } of incoming) if (!serial || serial > seen) open.add(pushDigest(push));
+  return { pushes: incoming.length, pending: [...open] };
+}
+
+// Stage the pushes this device has to handle now it works: those after
+// where the last copy taken in left off, or after its own replay cursor,
+// less those any holder handled.
+function feedPushes() {
+  let base = null;
+  try {
+    base = JSON.parse(localStorage.getItem(SYNC_BASE_KEY));
+  } catch {}
+  const handled = new Set(handledPushes());
+  const staged = pendingPushes().filter((item) => !handled.has(pushDigest(item.push)));
+  const have = new Set(staged.map((item) => pushDigest(item.push)));
+  const seen = Number(localStorage.getItem(PUSH_SEEN_KEY)) || 0;
+  const pending = new Set(base?.pending ?? []);
+  incoming.forEach(({ push, serial }, i) => {
+    const digest = pushDigest(push);
+    if (handled.has(digest) || have.has(digest)) return;
+    // A mailbox (Telegram) holds only what nobody has handled: the handled
+    // list alone says what to skip.
+    if (!bridge?.mailbox && (base ? i < base.count && !pending.has(digest) : serial && serial <= seen)) return;
+    staged.push({ push, serial });
+    have.add(digest);
+  });
+  localStorage.setItem(PUSH_PENDING_KEY, JSON.stringify(staged));
+  const last = Math.max(seen, ...incoming.map((item) => item.serial || 0));
+  localStorage.setItem(PUSH_SEEN_KEY, String(last));
+  localStorage.removeItem(SYNC_BASE_KEY);
+  drainPushes();
+}
+
+// Write the wallet's copy into the stream: when it changed since the last
+// one, or always as the last state handed to a device taking over.
+function publishSnapshot(extra = {}) {
+  publishing = publishing.then(async () => {
+    const state = currentState();
+    if (state === null || (!extra.handover && state === lastSent)) return;
+    const key = await currentSyncKey();
+    if (!key) return;
+    const entries = await syncEntries(key);
+    const seq = Math.max(mySeq(), ...entries.filter((e) => e.t === "snap").map((e) => Number(e.seq) || 0)) + 1;
+    const { keyfile, local } = JSON.parse(state);
+    const entry = { t: "snap", v: 1, dev: syncDevice(), claim: myClaim, seq, at: Date.now(), keyfile, local, ...pushPlace(), ...extra };
+    const payload = await sealSync(key, entry);
+    const max = Number(globalThis.webxdc?.sendUpdateMaxSize) || 100 * 1024;
+    if (JSON.stringify({ payload: { sync: payload } }).length > max) {
+      // Said once per state, not tried again until the wallet changes.
+      lastSent = state;
+      emitWalletEvent({ type: "sync_too_large" });
+      return;
+    }
+    bridge.sendSync(payload, "snap");
+    addToLog(payload, entry, 0);
+    lastSent = state;
+    localStorage.setItem(SYNC_SEQ_KEY, String(seq));
+    if (myClaim && entry.claim === myClaim) wroteUnderClaim = true;
+  }).catch(() => {});
+  return publishing;
+}
+
+// A change on the device holding the wallet: its copy follows shortly,
+// one at a time as the host asks (`sendUpdateInterval`).
+function noteChange() {
+  if (syncMode !== "active" || syncTimer) return;
+  if (currentState() === lastSent) return;
+  const interval = Math.max(Number(globalThis.webxdc?.sendUpdateInterval) || 0, 1500);
+  syncTimer = setTimeout(() => {
+    syncTimer = null;
+    if (syncMode === "active") publishSnapshot();
+  }, interval);
+}
+
+async function postClaim() {
+  const key = await currentSyncKey();
+  const top = winnerOf(await syncEntries(key));
+  const entry = { t: "claim", v: 1, dev: syncDevice(), at: Math.max(Date.now(), (top?.at ?? 0) + 1) };
+  const payload = await sealSync(key, entry);
+  bridge.sendSync(payload, "claim");
+  addToLog(payload, entry, 0);
+  myClaim = claimId(entry);
+  wroteUnderClaim = false;
+}
+
+// Take a copy in as this device's wallet: the app's state, then the
+// keyfile, then the wallet opened again from it if one is open. What this
+// device had staged is dropped: the copy says which pushes are still to do.
+async function adopt(snap) {
+  await ensureReady();
+  await serialized(async () => {
+    for (const key of SYNC_KEYS) {
+      const value = snap.local?.[key];
+      if (typeof value === "string") localStorage.setItem(key, value);
+      else localStorage.removeItem(key);
+    }
+    // The pushes start again from where the copy left them.
+    localStorage.setItem(PUSH_PENDING_KEY, "[]");
+    if (Number.isSafeInteger(snap.pushes)) {
+      localStorage.setItem(SYNC_BASE_KEY, JSON.stringify({ count: snap.pushes, pending: Array.isArray(snap.pending) ? snap.pending : [] }));
+    }
+    GlassWallet.import_keyfile(hexToBytes(snap.keyfile));
+    sessionStorage.removeItem(NEXT_REQUEST_KEY);
+    if (wallet) {
+      const previous = wallet;
+      load(await GlassWallet.open(network));
+      previous.free?.();
+    }
+  });
+  localStorage.setItem(SYNC_SEQ_KEY, String(snap.seq));
+  lastSent = stateOf(snap);
+  emitWalletEvent({ type: "wallet_reloaded" });
+}
+
+// Before the stored wallet opens: the chat's newest copy, when another
+// device moved the wallet on since this one held it.
+async function syncBeforeOpen() {
+  try {
+    await bridge.replayed?.();
+    const key = await currentSyncKey();
+    if (!key) return;
+    const latest = latestState(await syncEntries(key));
+    if (!latest) return;
+    if (latest.seq > mySeq()) await adopt(latest);
+    else if (latest.dev === syncDevice()) lastSent = stateOf(latest);
+  } catch {}
+}
+
+// This device works now: it handles the pushes nobody handled, runs its
+// cycle and keeps the chat's copy current. Unless a newer claim came in
+// meanwhile, which another device holds.
+async function becomeActive() {
+  const top = winnerOf(syncLog.map((item) => item.entry).filter(Boolean));
+  if (myClaim && top && claimId(top) !== myClaim) {
+    myClaim = null;
+    setSyncMode("follower");
+    return;
+  }
+  setSyncMode("active");
+  feedPushes();
+  if (wallet) {
+    // Requests issued ahead were cleared with a copy taken in.
+    if (!issued().length) await serialized(() => issueAhead(wallet)).catch(() => {});
+    settleProofs().catch(() => {});
+    startBackground();
+  }
+  if (currentState() !== lastSent) noteChange();
+}
+
+function waitHandover() {
+  return new Promise((resolve) => {
+    const done = () => {
+      handoverArrived = null;
+      resolve();
+    };
+    handoverArrived = done;
+    setTimeout(done, HANDOVER_MS);
+  });
+}
+
+// After the app opens its stored or unlocked wallet: this device takes it.
+// When it held the wallet last, at once; else it claims it and waits a
+// moment for the last holder to hand over its final state.
+async function takeHold() {
+  try {
+    await bridge.replayed?.();
+    const key = await currentSyncKey();
+    const entries = await syncEntries(key);
+    const top = winnerOf(entries);
+    if (top && top.dev === syncDevice()) {
+      myClaim = claimId(top);
+      wroteUnderClaim = entries.some((e) => e.t === "snap" && e.claim === myClaim);
+      return await becomeActive();
+    }
+    await postClaim();
+    if (!top) return await becomeActive();
+    setSyncMode("claiming");
+    await waitHandover();
+    if (syncMode === "claiming") await becomeActive();
+  } catch {
+    // The chat's copy is out of reach: the wallet still works here.
+    if (syncMode === "none" || syncMode === "claiming") await becomeActive().catch(() => {});
+  }
+}
+
+// A wallet made or restored here: it holds the wallet with what it has,
+// and the chat's copy starts from it.
+async function holdFresh() {
+  if (!BRIDGE) return;
+  try {
+    await bridge.replayed?.();
+    await postClaim();
+    lastSent = null;
+    await publishSnapshot();
+  } catch {}
+  await becomeActive();
+}
+
+// The device showing the wallet takes it over (Use here, or any action
+// that changes it).
+function takeOver() {
+  if (syncMode !== "follower") return Promise.resolve();
+  takingOver ??= (async () => {
+    await postClaim();
+    setSyncMode("claiming");
+    await waitHandover();
+    if (syncMode === "claiming") await becomeActive();
+  })().finally(() => {
+    takingOver = null;
+  });
+  return takingOver;
+}
+
+// A newer claim from another device: finish what is in flight, write the
+// last state for it, then follow.
+async function handOver(to) {
+  const wasActive = syncMode === "active";
+  setSyncMode("handing");
+  stopBackground();
+  if (syncTimer) clearTimeout(syncTimer);
+  syncTimer = null;
+  await queue;
+  await publishing;
+  if (wasActive) await publishSnapshot({ handover: to });
+  myClaim = null;
+  setSyncMode("follower");
+  const latest = latestState(syncLog.map((item) => item.entry).filter(Boolean));
+  if (latest && latest.seq > mySeq() && latest.dev !== syncDevice()) await adopt(latest);
+}
+
+async function reactTo(entry) {
+  if (syncMode === "none") return;
+  const entries = syncLog.map((item) => item.entry).filter(Boolean);
+  if (entry.t === "claim") {
+    const top = winnerOf(entries);
+    if (claimId(top) !== myClaim && top?.dev !== syncDevice() && (syncMode === "active" || syncMode === "claiming")) {
+      await handOver(claimId(top));
+    }
+    return;
+  }
+  if (entry.t !== "snap" || entry.dev === syncDevice()) return;
+  if (syncMode === "follower") {
+    if (latestState(entries) === entry && entry.seq > mySeq()) await adopt(entry);
+  } else if (myClaim && entry.handover === myClaim && !wroteUnderClaim && entry.seq > mySeq()) {
+    // The last holder's final state, for this device's claim.
+    await adopt(entry);
+    handoverArrived?.();
+  }
+}
+
+function onSyncUpdate(payload, serial) {
+  const item = addToLog(payload, undefined, serial);
+  if (!item) return;
+  syncChain = syncChain
+    .then(async () => {
+      const key = await currentSyncKey();
+      if (!key) return;
+      if (item.entry === undefined) item.entry = await openSync(key, payload).catch(() => null);
+      if (item.entry) await reactTo(item.entry);
+    })
+    .catch(() => {});
+}
+
+// A device with no wallet of its own opens the chat's with the 12 words:
+// the newest copy becomes its wallet, and it takes the wallet over.
+async function unlockSynced(words) {
+  if (!BRIDGE) throw new Error("Only the chat wallet opens from a chat");
+  await ensureReady();
+  await bridge.replayed?.();
+  if (hasStoredWallet()) throw new Error("This app holds a wallet already");
+  const key = await syncKey(words);
+  const entries = [];
+  for (const item of syncLog) {
+    const entry = await openSync(key, item.payload).catch(() => null);
+    if (entry) entries.push((item.entry = entry));
+  }
+  const latest = latestState(entries);
+  if (!latest) throw new Error("These words do not open this chat's wallet");
+  syncKeyP = Promise.resolve(key);
+  await adopt(latest);
+  await openStored();
+  void takeHold();
+  return { mnemonic: GlassWallet.stored_mnemonic() || "" };
+}
+
+// Wallet calls that change the wallet wait until this device holds it,
+// and a device that only shows it takes it over first.
+async function activeGate() {
+  if (!BRIDGE || syncMode === "active" || !wallet) return;
+  if (syncMode === "follower") void takeOver();
+  const end = Date.now() + 20000;
+  while (syncMode !== "active") {
+    if (Date.now() > end) throw new Error("The wallet is busy on your other device: try again in a moment");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+const gated =
+  (fn) =>
+  async (...args) => {
+    await activeGate();
+    return fn(...args);
+  };
+
+if (BRIDGE) {
+  bridge.onSync(onSyncUpdate);
+  setInterval(noteChange, SYNC_POLL_MS);
+  // Closing or hiding the app: its copy goes now, not after the interval.
+  const flush = () => {
+    if (syncMode === "active" && currentState() !== lastSent) publishSnapshot();
+  };
+  document.addEventListener?.("visibilitychange", () => {
+    if (document.visibilityState === "hidden") flush();
+  });
+  globalThis.addEventListener?.("pagehide", flush);
+}
+
+const gatedPayTo = gated(payTo);
+const gatedPayMany = gated(payMany);
+const gatedPayLightningInvoice = gated(payLightningInvoice);
+const gatedCreateRequest = gated(createRequest);
+const gatedCreateLightningInvoice = gated(createLightningInvoice);
+const gatedRequestFrom = gated(requestFrom);
+const gatedContactCard = gated(contactCard);
+const gatedMint = gated(mint);
+const gatedImportProof = gated(importProof);
+const gatedReceive = gated(receive);
+const gatedDeclineRequest = gated(declineRequest);
+const gatedShareProof = gated(shareProof);
+
 export {
   DEMO_STARTING_BALANCE,
   cachedContactCard,
   coinProof,
-  contactCard,
+  gatedContactCard as contactCard,
   contacts,
-  createLightningInvoice,
-  createRequest,
+  gatedCreateLightningInvoice as createLightningInvoice,
+  gatedCreateRequest as createRequest,
   courier,
-  declineRequest,
+  gatedDeclineRequest as declineRequest,
   inbox,
   pendingProofs as proofs,
   invite,
-  requestFrom,
+  gatedRequestFrom as requestFrom,
   restoreBackup,
   restoreBackupFile,
   saveBackup,
@@ -1633,12 +2489,18 @@ export {
   checkCourier,
   setCourier,
   withCourier,
-  payMany,
-  payTo,
+  gatedPayMany as payMany,
+  gatedPayTo as payTo,
   transferCount,
   createWallet,
   walletElsewhere,
   onWalletElsewhere,
+  walletSynced,
+  onWalletSynced,
+  unlockSynced,
+  walletSyncMode,
+  takeOver,
+  pickContact,
   ensureReady,
   exportKeyfile,
   restoreKeyfile,
@@ -1648,15 +2510,15 @@ export {
   getSparkAddress,
   hasStoredWallet,
   storedIsUnreadable,
-  importProof,
+  gatedImportProof as importProof,
   initialize,
-  mint,
+  gatedMint as mint,
   parseRequest,
   announce,
-  payLightningInvoice,
-  receive,
+  gatedPayLightningInvoice as payLightningInvoice,
+  gatedReceive as receive,
   setTransferMeta,
-  shareProof,
+  gatedShareProof as shareProof,
   storedMnemonic,
   subscribeEvents,
   takeIssuedRequest,

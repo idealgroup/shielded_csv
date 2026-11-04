@@ -18,16 +18,16 @@ export const network = { ...JSON.parse(fs.readFileSync(path.join(WEB, "client/ne
 
 // The wallet module bundled for Node: BRIDGE and XDC as the mini-app has
 // them, the wasm as bytes read from the package.
-export async function bundle() {
-  const out = path.join(HERE, ".build/wallet.mjs");
+export async function bundle(name = "wallet", { entry = "entry.mjs", define = {} } = {}) {
+  const out = path.join(HERE, `.build/${name}.mjs`);
   await esbuild.build({
-    entryPoints: [path.join(HERE, "entry.mjs")],
+    entryPoints: [path.join(HERE, entry)],
     bundle: true,
     format: "esm",
     platform: "node",
     outfile: out,
     logLevel: "silent",
-    define: { XDC: "true", BRIDGE: "true" },
+    define: { XDC: "true", BRIDGE: "true", ...define },
     plugins: [
       {
         name: "wasm-bytes",
@@ -95,11 +95,12 @@ export class Bridge {
   }
 
   // The same app message on another device of the same profile: the
-  // update stream is the one Delta Chat syncs, the storage is that
-  // device's own and empty.
+  // update stream is the one Delta Chat syncs, delivered live to every
+  // device with the app open; the storage is that device's own and empty.
   device(app) {
     const twin = new App(this, app.name);
-    twin.log = app.log;
+    twin.stream = app.stream;
+    app.stream.devices.add(twin);
     return twin;
   }
 
@@ -148,13 +149,18 @@ export class App {
     this.bridge = bridge;
     this.name = name;
     this.addr = `${name.toLowerCase()}@test.invalid`;
-    this.log = [];
+    // The app message's update stream, shared by its devices.
+    this.stream = { log: [], devices: new Set([this]) };
     this.storage = { local: {}, session: {} };
     this.worker = null;
     this.calls = new Map();
     this.sent = [];
     this.events = [];
     this.ids = 0;
+  }
+
+  get log() {
+    return this.stream.log;
   }
 
   async open() {
@@ -179,6 +185,7 @@ export class App {
         } else if (m.t === "dump") this.calls.get(m.id)?.resolve(m.storage);
         else if (m.t === "replay") {
           for (const u of this.log) if (u.serial > m.since) worker.postMessage({ t: "deliver", update: u });
+          worker.postMessage({ t: "replayed" });
         } else if (m.t === "update") this.onUpdate(m.payload);
         else if (m.t === "sendToChat") this.sent.push(m.message);
         else if (m.t === "event") {
@@ -192,10 +199,11 @@ export class App {
   }
 
   async onUpdate(payload) {
-    if (!payload || payload.req === undefined) return;
+    if (!payload) return;
     // The app's own update goes into the stream too, as a host keeps it:
     // replayed at the next open, here and on another device of the profile.
     this.deliver({ payload });
+    if (payload.req === undefined) return;
     try {
       const ok = await this.bridge.answer(this, payload.call, payload.args?.[0]);
       this.deliver({ payload: { res: payload.req, ok: ok ?? null } });
@@ -212,7 +220,7 @@ export class App {
     const serial = this.log.length + 1;
     const entry = { ...update, serial, max_serial: serial };
     this.log.push(entry);
-    this.worker?.postMessage({ t: "deliver", update: entry });
+    for (const device of this.stream.devices) device.worker?.postMessage({ t: "deliver", update: entry });
   }
 
   call(fn, ...args) {

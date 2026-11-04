@@ -75,6 +75,7 @@ globalThis.document = {
 globalThis.fakeBridge = {};
 
 let listener = null;
+let replayDone = null;
 globalThis.webxdc = {
   selfAddr: workerData.selfAddr,
   selfName: workerData.selfName,
@@ -86,7 +87,8 @@ globalThis.webxdc = {
   setUpdateListener(cb, since = 0) {
     listener = cb;
     parentPort.postMessage({ t: "replay", since });
-    return Promise.resolve();
+    // Settled once the bridge has replayed the stream, as a host settles it.
+    return new Promise((resolve) => (replayDone = resolve));
   },
   sendToChat(message) {
     parentPort.postMessage({ t: "sendToChat", message });
@@ -102,6 +104,7 @@ wallet.subscribeEvents?.((event) => parentPort.postMessage({ t: "event", event }
 
 parentPort.on("message", async (m) => {
   if (m.t === "deliver") return void listener?.(m.update);
+  if (m.t === "replayed") return void replayDone?.();
   if (m.t === "dump") return void parentPort.postMessage({ t: "dump", id: m.id, storage: { local: local.dump(), session: session.dump() } });
   if (m.t !== "call") return;
   try {

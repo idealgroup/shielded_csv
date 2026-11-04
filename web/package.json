@@ -9,7 +9,7 @@
     "dev:xdc": "node xdc/dev/serve.mjs",
     "dev:xdc-bridge": "node xdc/dev/serve.mjs --bridge",
     "start": "node server.js",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test --test-concurrency=1 test/*.test.mjs"
   },
   "dependencies": {
     "dotenv": "^17.4.2"

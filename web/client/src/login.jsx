@@ -7,14 +7,18 @@ import { PressDepth } from "./components/interior/press-depth";
 import { MnemonicInput, WORD_COUNT, isMnemonicComplete } from "./mnemonic-input.jsx";
 import { pickFile } from "./shell.jsx";
 
-export function Login({ error: initialError = "", restoring: initialRestoring = false, elsewhere = "", onCreate, onRestore, onRestoreFile }) {
+// The Telegram build (docs/telegram-wallet.md); undefined in the others.
+const TG = typeof TELEGRAM !== "undefined" && TELEGRAM;
+
+export function Login({ error: initialError = "", restoring: initialRestoring = false, elsewhere = "", synced = false, onCreate, onRestore, onRestoreFile, onUnlockSynced }) {
   const [restoring, setRestoring] = useState(initialRestoring);
   const [words, setWords] = useState(() => Array(WORD_COUNT).fill(""));
   const [error, setError] = useState(initialError);
 
   const restore = async () => {
     try {
-      await onRestore(words.join(" "));
+      // This chat's wallet, from its copy in the chat; else a backup.
+      await (synced ? onUnlockSynced : onRestore)(words.join(" "));
     } catch (e) {
       setError(e.message);
     }
@@ -34,8 +38,12 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
   return (
     <main className="mx-auto flex min-h-dvh max-w-[400px] flex-col justify-center gap-3 px-6">
       <h1 className="mb-3 text-center text-[22px] font-semibold tracking-tight">Shielded CSV</h1>
-      {/* A wallet of this chat's at work on another device: none made here. */}
-      {elsewhere ? (
+      {/* This chat's wallet is in the chat: the words open it here. */}
+      {synced ? (
+        <p className="mb-1 text-center text-[12.5px]">
+          {TG ? "Your wallet is in Telegram's cloud. Enter its 12 words to open it on this device." : "This chat's wallet is on your other device. Enter its 12 words to open it here too."}
+        </p>
+      ) : /* A wallet of this chat's at work on another device: none made here. */ elsewhere ? (
         <p className="mb-1 text-center text-[12.5px]">{elsewhere}</p>
       ) : (
         <PressDepth onClick={onCreate} className="h-11! w-full text-[15px]!">
@@ -43,20 +51,30 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
         </PressDepth>
       )}
       <PressDepth onClick={() => setRestoring(true)} className="h-11! w-full text-[15px]!">
-        I already have a wallet
+        {synced ? "Enter the 12 words" : "I already have a wallet"}
       </PressDepth>
       {error && !restoring && <p className="text-center text-[12.5px] text-red-600 dark:text-red-400">{error}</p>}
       <Modal
         open={restoring}
         onClose={() => setRestoring(false)}
         title="Enter your 12 words"
-        description={BRIDGE ? "Then Restore asks for the backup file. First save it out of your Saved Messages (open the file there and save it), so the picker can find it." : undefined}
+        description={
+          synced
+            ? TG
+              ? "They open your wallet on this device. It works on whichever device you last opened it on."
+              : "They open this chat's wallet on this device. It works on whichever device you last opened it on."
+            : TG
+              ? "They open your wallet's copy in Telegram's cloud."
+              : BRIDGE
+              ? "Then Restore asks for the backup file. First save it out of your Saved Messages (open the file there and save it), so the picker can find it."
+              : undefined
+        }
         footer={
           <>
             {BRIDGE ? null : <PressDepth onClick={restoreFile}>From file</PressDepth>}
             <PressDepth onClick={() => setRestoring(false)}>Cancel</PressDepth>
             <PressDepth onClick={restore} disabled={!isMnemonicComplete(words)}>
-              Restore
+              {synced ? "Open" : "Restore"}
             </PressDepth>
           </>
         }

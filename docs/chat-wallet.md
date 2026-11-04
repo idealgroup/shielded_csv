@@ -491,11 +491,14 @@ chat with it, the bridge makes a group "Shielded Wallet" of the two of them
 and sends the bridge build of the mini-app (`web/dist-xdc-bridge`) into it,
 and Create makes a wallet inside the app.
 
-- **The wallet lives in the app**, in its browser storage on that device,
-  never written into the chat. The bridge stores nothing: it holds no keys,
-  no wallet, no ciphertext and no bookkeeping file. Which calls it has
-  answered, which chats it is in and who is behind an address it reads from
-  its own Delta Chat account.
+- **The wallet lives in the app**, in its browser storage on the device
+  that holds it, and a copy sealed under the 12 words travels in the app's
+  own update stream (see "One wallet on several devices" below). The bridge
+  keeps no state of its own: no keys, no wallet and no bookkeeping file.
+  As a member of the chat its Delta Chat account receives the sealed
+  copies as it receives every update, and cannot open them. Which calls it
+  has answered, which chats it is in and who is behind an address it reads
+  from its own Delta Chat account.
 - **The wallet's chat is the owner's.** The app message sits in a group of
   the owner and bots, so it belongs to no bridge: the owner can add a bridge
   to the group or remove one, and the chat and the wallet stay when a bridge
@@ -613,27 +616,63 @@ and Create makes a wallet inside the app.
   bridge's answers in the same update stream, so a call is answered by the
   first bridge to see it and skipped by the rest; one bridge going down costs
   nothing. A bridge accepts a group only when exactly one member is a person.
-- **An app's wallet is on one device.** Delta Chat syncs a chat's messages
+- **One wallet on several devices.** Delta Chat syncs a chat's messages
   and status updates to every device of a profile, but an app's own
   storage, where the wallet keeps its seed and state, is that device's
-  alone. The same app message opened on a second device is empty there;
-  Save wallet backup to Saved Messages (which syncs) and Restore from
-  backup on the other device is what moves a wallet. So a second device
-  must not make a wallet of its own: the app reads its update stream as
-  it replays and, where it shows a wallet at work (a card minted, a relay
-  sent; `walletElsewhere` in `bridge-transport.js`) and this device holds
-  none, the first screen leaves Create out and says the wallet is on
-  another device, and `createWallet` refuses. A device whose storage was
-  cleared sees the same, since the wallet is gone from it either way.
+  alone. So the device holding the wallet writes a sealed copy of it into
+  the app's update stream after every change (`client/src/wallet-sync.js`;
+  the driving code is the sync section of `client-wallet.js`): the keyfile
+  and the app's state beside it (what a backup carries, less staged
+  pushes), gzipped, then AES-GCM-256 under HKDF-SHA256 of the 12 words, as
+  `{ sync: { v, z, box } }`. The words carry 128 bits, so no slow password
+  hash is needed. The bridge ignores these updates.
+  - *Opening on another device.* The same app message on a second device
+    sees sealed copies in its stream (`walletSynced` in
+    `bridge-transport.js`) and holds no wallet: the first screen leaves
+    Create out and asks for the 12 words (`unlockSynced`), which open the
+    newest copy and make it this device's wallet. `createWallet` refuses
+    there, so no second wallet is made on the chat's address.
+  - *One device works at a time.* Opening the app claims the wallet: a
+    sealed `claim` naming the device, ordered by time then device id. The
+    device that held it, if its app is open, finishes what it is doing,
+    writes a last copy marked as a handover to the new claim, and becomes a
+    follower that shows each new copy as it comes ("In use on your other
+    device", with Use here). The new holder waits up to four seconds for
+    that handover before it works. Anything that changes the wallet on a
+    follower (pay, request, a card) takes the wallet over first. Only the
+    holder runs the background cycle and handles the bridge's pushes. A
+    copy written under an older claim after a newer one exists is a fork
+    and is passed over.
+  - *Pushes are handled once.* A copy records how many bridge pushes its
+    writer had heard and which of those it had not handled yet, and the
+    app keeps the latest handled pushes by content hash. A device taking
+    over handles only the pushes after that point, plus those listed, less
+    any already handled. Pushes are counted in stream order, which is the
+    bridge's sending order on every device.
+  - *Limits.* Two devices acting in the same few seconds can still fork the
+    wallet. The handover makes that rare, since an app runs only while
+    open. A copy is a few kilobytes and the stream keeps every one, so a
+    long-used wallet's stream grows. A copy over the host's update size
+    limit is not written and the app says so. Delta Chat's setting to
+    delete old messages would take the stream, and the copies with it.
+  An app message from before copies existed shows a wallet at work but no
+  copy (a card minted, a relay sent; `walletElsewhere`): there the first
+  screen still says the wallet is on another device and offers only
+  Restore from backup.
 - **Backup is a file in Saved Messages; the bridge holds none.** Received
   coins live only in the wallet state, so the 12 words alone do not restore
-  a balance. Save backup encrypts, under a key derived from the words
+  a balance without the chat's copy. The backup is for losing the chat
+  itself, so Activity asks for one once, after the first payment, not
+  after every payment. Save backup encrypts, under a key derived from the words
   (PBKDF2-SHA256, AES-GCM), a JSON envelope of the keyfile and the app's own
   state beside it: contacts with their spare requests, which request each
-  sent payment paid (so a restored app can still hand its proof over), the
-  payments received but not yet credited, open asks, the inbox and the
-  requests issued. A bare keyfile, the older form, still restores. The
-  file goes to the host
+  sent payment paid (so a restored app can still hand its proof over),
+  pending payment delivery records and incoming updates, payments received
+  but not yet credited, open asks, the inbox and the requests issued. The
+  keyfile and app state are captured under one wallet lock. Staged incoming
+  updates lose their old webxdc serials in the backup, since the restored
+  app has a different update stream. A bare keyfile, the older form, still
+  restores. The file goes to the host
   (`webxdc.sendToChat`), which a phone drafts into Saved Messages and a
   computer sends to a chat picked in the main window: the bridge is never
   given it. Restore, in the app or on a fresh app's first screen, takes the
@@ -663,9 +702,10 @@ and Create makes a wallet inside the app.
 - **Request is shaped like Send.** The mini-app's Request page is
   `AskFlow`: the person button at its top right picks whom to ask, the
   pane names them, the amount goes on the pad (typed on a keyboard where
-  there is one), and Slide to ask sends the request to their wallet, then
-  Activity shows it as Asked; slid with no one picked, it says "Select a
-  contact". Message adds a line; History lists requests both ways. A
+  there is one), and the Ask button ("Ask Bob" once Bob is picked; a
+  button of its own size rather than Send's slider, since asking spends
+  nothing) sends the request to their wallet, then Activity shows it as
+  Asked; tapped with no one picked, it says "Select a contact". Message adds a line; History lists requests both ways. A
   request reaches someone only as a contact: there is no sharing of a
   request into a chat. No QR, since no mini-app can scan one; the
   browser wallet keeps its own Request page.
@@ -707,7 +747,25 @@ and Create makes a wallet inside the app.
   then; one restores a backup into a fresh app; one opens Alice's app
   message on a second device (her stream, empty storage) and expects no
   wallet to be made there. These found the hand-over gap the Rust unit
-  tests could not see.
+  tests could not see. `test/sync.test.mjs` runs Alice's laptop and phone
+  on one stream: the phone opens the wallet with the words and takes it
+  over without sending Bob's card answer again, a payment in is credited
+  once and shown on the laptop, and paying from the laptop takes the
+  wallet back. `test/wallet-sync.test.mjs` checks the sealing, the claim
+  order and which copy is newest. The test files run one at a time
+  (`--test-concurrency=1`), since a file that starts the local node stops
+  it at its end.
+  Offline WASM tests also close a wallet while publication waits for a
+  response, reopen it with the saved keyfile, and check that its original
+  recipient route is recovered without creating another transfer. Another
+  test receives a proof while the wallet is locked, closes the app, then
+  reopens it and checks that the proof reaches the pending-proof list.
+  Small storage tests exercise interrupted push handling and replay.
+  The offline guard tests (`node --test test/pay-to.test.mjs` in `web/`)
+  exercise the production contact-payment functions with mocked storage,
+  request verification and submission. They check that an outstanding ask
+  blocks a second send without consuming a fresh spare, its late answer
+  pays only once, and expired or other-contact asks do not block a spare.
 - **A payment just made is chased to its hand-over.** The payee's wallet
   gets the proof only once the ledger holds the publication, the payer's
   wallet has ratcheted on it and a cycle has relayed the proof; the
@@ -717,6 +775,22 @@ and Create makes a wallet inside the app.
   keep the app open a moment. A payment left behind by closing the app is
   handed over by the first cycle of the next open: the payee sees nothing
   until then.
+- **Delivery routes survive interrupted sends.** Before starting a payment,
+  the app saves its signed requests with the wallet's current history
+  position in `glass_payment_routes`. The wallet service then persists its
+  transfers before publishing. Whether publication returns, fails, or the
+  app closes, recovery matches the new transfers by position, destination
+  and amount and records the requests by transfer ID in
+  `glass_paid_requests`. The background cycle uses those requests to relay
+  confirmed proofs. A record that does not match the wallet is refused;
+  recovery never creates another payment. Both records are part of backup.
+- **Incoming updates survive an interrupted open.** The app stores each
+  bridge push in `glass_chat_pending_pushes` before advancing
+  `glass_push_seen`. It removes the stored push only after handling it. A
+  crash during decryption or proof storage, or a failed reply to an ask,
+  leaves the push for a later drain; replay of the same serial does not add
+  a second copy. The staged queue is included in backup. A request already
+  linked to a sent payment is not offered again when replayed.
 - **A contact is paid while their wallet is closed.** Every card carries a
   standing any-amount request of its issuer (`pay=` on the text card,
   `request` in the sealed one), signed by their key. Pay takes that spare
@@ -726,8 +800,10 @@ and Create makes a wallet inside the app.
   minute and a half for the answer; an unanswered ask stays open for half an
   hour, so a late request still pays the asked amount by itself, and a
   second slide for the same contact meanwhile is refused rather than paying
-  twice. Pushes are handled in order, so a card and an ask replayed
-  together land the key before the ask is judged by it.
+  twice, even if a fresh card has refilled their spare in the meantime.
+  The outstanding ask is checked before taking a spare, leaving that spare
+  untouched for a later payment. Pushes are handled in order, so a card and
+  an ask replayed together land the key before the ask is judged by it.
 - **A person is their key, not their address.** Delta Chat keeps a contact's
   key when their address changes (a move to another chatmail relay), so a
   card or request naming the old address would reach nobody. A relay names
@@ -746,9 +822,9 @@ What a person notices against the desktop app: payments complete only while
 the app is open (the app holds the keys; each network call is a round trip
 through the relay, a few seconds, or sub-second over a webxdc realtime
 channel once added); a received coin is credited when the app is next
-opened, though "incoming, preconfirmed" shows at once; one device per wallet
-unless restored from the backup file; and devices need only internet to the
-chatmail relay, never a route to the node.
+opened, though "incoming, preconfirmed" shows at once; one device works at a
+time, and another opens the wallet with the 12 words; and devices need only
+internet to the chatmail relay, never a route to the node.
 
 ### What a bridge can and cannot do
 
@@ -758,7 +834,9 @@ issuer's signature or key, checked in the payer's app), read a relayed
 request, proof, ask or card (sealed to the recipient's messaging key), or
 alter one (AES-GCM authenticates). It **can** see which address talks to the
 node and when, which sigils and proofs each app submits through its proxy,
-who relays what kind of payload to whom, and it can drop or delay anything;
+who relays what kind of payload to whom, and when a wallet changes and how
+large its sealed copies are, which its account keeps as any chat member
+does; and it can drop or delay anything;
 a second bridge in the group removes the last point. Hiding which user
 submitted which sigil from the proxy would need mixing, out of scope.
 

@@ -88,7 +88,9 @@ answering as the Rust bridge does, and the local node under them (started
 from `target/{release,debug}/glass` or `$GLASS_BIN` when none is running). It
 covers what the Rust tests cannot: the app's own cycles, their timing, and the
 hand-over of a proof from the payer's app to the payee's, with an app closed
-and opened again. See `web/test/` and [the chat wallet guide](docs/chat-wallet.md).
+and opened again, and one wallet shared by two devices of a profile. The files
+run one at a time, since a file that starts the node stops it at its end. See
+`web/test/` and [the chat wallet guide](docs/chat-wallet.md).
 
 ## Changes and handoffs
 

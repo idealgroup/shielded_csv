@@ -16,7 +16,11 @@
 //   given with its status-update serial so a listener can skip those it
 //   handled in an earlier session (updates replay on open);
 // - keeps the owner's own Delta Chat address, which the bridge pushes as
-//   `{ push: { me } }` on first contact, in localStorage (`me()`).
+//   `{ push: { me } }` on first contact, in localStorage (`me()`);
+// - carries the wallet's own sealed copies, `{ sync: { v, z, box } }`
+//   (client/src/wallet-sync.js): `sendSync(payload)` posts one, and
+//   `onSync(listener)` hears every one in the stream, the app's own
+//   included, with its serial. The bridge ignores them.
 //
 // Request ids are a random per-session prefix plus a counter; an answer to
 // any other id is dropped.
@@ -109,6 +113,39 @@ export function onPush(listener) {
   return () => pushListeners.delete(listener);
 }
 
+// Sync updates heard before the wallet module listens, handed to its first
+// listener as pushes are.
+const syncListeners = new Set();
+const earlySync = [];
+
+export function sendSync(payload) {
+  xdc().sendUpdate({ payload: { sync: payload } }, "");
+}
+
+export function onSync(listener) {
+  syncListeners.add(listener);
+  for (const [payload, serial] of earlySync.splice(0)) {
+    try {
+      listener(payload, serial);
+    } catch {}
+  }
+  return () => syncListeners.delete(listener);
+}
+
+// Whether the stream holds the wallet's sealed copy: this chat's wallet
+// opens on this device with its 12 words.
+let synced = false;
+const syncedListeners = new Set();
+
+export function walletSynced() {
+  return synced;
+}
+
+export function onSynced(listener) {
+  syncedListeners.add(listener);
+  return () => syncedListeners.delete(listener);
+}
+
 // Whether this app message's stream shows a wallet at work (a card
 // minted, a relay sent): the same message opened on another device of the
 // profile, or on this one before its storage went, has a wallet, and a
@@ -130,6 +167,24 @@ export function onElsewhere(listener) {
 function onUpdate(update) {
   const payload = update?.payload;
   if (!payload || typeof payload !== "object") return;
+  if (payload.sync && typeof payload.sync === "object") {
+    if (!synced) {
+      synced = true;
+      for (const listener of syncedListeners) {
+        try {
+          listener();
+        } catch {}
+      }
+    }
+    const serial = Number(update.serial) || 0;
+    if (!syncListeners.size) earlySync.push([payload.sync, serial]);
+    for (const listener of syncListeners) {
+      try {
+        listener(payload.sync, serial);
+      } catch {}
+    }
+    return;
+  }
   if (payload.req !== undefined && WALLET_CALLS.has(payload.call)) {
     if (!elsewhere) {
       elsewhere = true;
@@ -162,9 +217,17 @@ function onUpdate(update) {
   }
 }
 
+// Settled once the host has handed over every update it held when the
+// listener was set (webxdc's `setUpdateListener` promise): what the stream
+// says about this chat's wallet is known from then on.
+let replay = Promise.resolve();
 try {
-  xdc().setUpdateListener(onUpdate, 0);
+  replay = Promise.resolve(xdc().setUpdateListener(onUpdate, 0)).catch(() => {});
 } catch {}
+
+export function replayed() {
+  return replay;
+}
 
 // fetch over the bridge
 
@@ -220,4 +283,4 @@ globalThis.fetch = function fetch(input, init) {
   return nativeFetch(input, init);
 };
 
-globalThis.glassBridge = { call, onPush, me, myName, bridgeInvite, identify, walletElsewhere, onElsewhere };
+globalThis.glassBridge = { call, onPush, me, myName, bridgeInvite, identify, walletElsewhere, onElsewhere, sendSync, onSync, walletSynced, onSynced, replayed };
