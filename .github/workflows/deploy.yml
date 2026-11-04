@@ -40,9 +40,11 @@
 # restarted whenever its binary differs from the one installed.
 name: Deploy
 
+# Every push to one of these branches deploys it: main and wallet-lib to the
+# web host, chat-demo to its own (the Environment named below). By hand too.
 on:
   push:
-    branches: [main, wallet-lib]
+    branches: [main, wallet-lib, chat-demo]
   workflow_dispatch:
 
 concurrency:
