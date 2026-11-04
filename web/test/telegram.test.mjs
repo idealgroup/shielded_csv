@@ -369,6 +369,7 @@ test("a browser wallet and a Telegram wallet pay each other's requests, and add 
     assert.ok(link.startsWith("https://wallet.test/#contact="), "a Telegram link opens the browser wallet");
     const read = await dana.call("readContactLink", link);
     assert.equal(read.name, "Alice");
+    assert.ok((await dana.call("telegramLinkFor", link)).startsWith("https://t.me/test_wallet_bot?startapp=c"), "the link opens in the Telegram wallet too");
     await dana.call("setMyName", "Dana");
     const accepted = await dana.call("acceptContactLink", link);
     assert.equal(accepted.name, "Alice");
@@ -376,6 +377,8 @@ test("a browser wallet and a Telegram wallet pay each other's requests, and add 
     const danaAddr = (await until(async () => (await alice.call("contacts")).find((c) => c.route === "courier" && c.name === "Dana"), { timeout: 60000, what: "Dana in Alice's contacts" })).id;
     await until(async () => !(await contact(dana, accepted.addr))?.waiting, { timeout: 60000, what: "Alice's card to reach Dana" });
     assert.equal((await contact(alice, danaAddr)).route, "courier");
+    // Dana names Alice her own way; Alice's later cards keep to it.
+    await dana.call("renameContact", accepted.addr, "Alice T");
     assert.ok(alice.events.some((e) => e.type === "contact_added" && e.name === "Dana"));
     // Through the courier, not the bot: nothing of it in the mailboxes.
     assert.ok(!mailboxText.includes(danaAddr.slice(2)), "the bot never saw Dana's key");
@@ -389,16 +392,17 @@ test("a browser wallet and a Telegram wallet pay each other's requests, and add 
     await until(async () => (await balance(dana)) === danaBefore + 1, { timeout: 90000, what: "Dana to be paid by her contact" });
     // The spare Dana used came back: Alice's wallet sent a new one.
     await until(async () => JSON.parse((await dana.call("storageGet", "glass_chat_contacts")) || "{}")[accepted.addr]?.spare, { timeout: 60000, what: "a new spare from Alice" });
+    assert.equal((await contact(dana, accepted.addr)).name, "Alice T", "a new card keeps the name Dana gave");
 
     // Asking: Alice asks Dana, whose browser wallet shows it in its inbox.
     await alice.call("requestFrom", danaAddr, 2, "lunch");
-    const asked = await until(async () => (await dana.call("inbox")).find((e) => e.from === "Alice" && e.memo === "lunch"), { timeout: 60000, what: "Alice's ask in Dana's inbox" });
+    const asked = await until(async () => (await dana.call("inbox")).find((e) => e.from === "Alice T" && e.memo === "lunch"), { timeout: 60000, what: "Alice's ask in Dana's inbox" });
     assert.equal(asked.untrusted, false);
     const aliceAsked = await balance(alice);
     await dana.call("payLightningInvoice", { invoice: asked.request, amount_sats: 2 });
     await until(async () => (await balance(alice)) === aliceAsked + 2, { timeout: 90000, what: "Alice to be paid what she asked" });
     assert.equal((await dana.call("inbox")).length, 0, "a paid request leaves the inbox");
-    assert.ok((await dana.call("getHistory")).transfers.some((t) => t.direction === "OUTGOING" && t.payee === "Alice"), "Dana's history names whom she paid");
+    assert.ok((await dana.call("getHistory")).transfers.some((t) => t.direction === "OUTGOING" && t.payee === "Alice T"), "Dana's history names whom she paid");
 
     // Dana removes Alice: gone from her contacts, and what Alice sends
     // afterwards opens under no key Dana holds.

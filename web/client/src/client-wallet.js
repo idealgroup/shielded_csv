@@ -1668,7 +1668,7 @@ async function onBridgePush(push) {
     if (key && key === (await serialized(() => requireWallet().message_pubkey()))) return;
     const known = chatContacts()[addr];
     const spare = typeof pay === "string" && key && safeRead(pay)?.key === key ? pay : known?.spare || null;
-    const contact = { ...known, name: name || addr, key: key || null, bridge: via || null, spare };
+    const contact = { ...known, name: (known?.named && known.name) || name || addr, key: key || null, bridge: via || null, spare };
     keepContacts({ ...chatContacts(), [addr]: contact });
     emitWalletEvent({ type: "contacts_changed" });
     // Our card back, every time: a forwarded card is a person asking to
@@ -1744,7 +1744,7 @@ async function onBridgePush(push) {
     const inbox = isCourierContact(addr) ? (inboxOf(payload.inbox) ?? known?.inbox ?? null) : undefined;
     keepContacts({
       ...chatContacts(),
-      [addr]: { ...known, name: String(payload.name || known?.name || push.name || addr).slice(0, 64), key: payload.key, bridge: payload.bridge || known?.bridge || null, carded: true, spare, ...(inbox !== undefined ? { inbox } : {}) },
+      [addr]: { ...known, name: known?.named ? known.name : String(payload.name || known?.name || push.name || addr).slice(0, 64), key: payload.key, bridge: payload.bridge || known?.bridge || null, carded: true, spare, ...(inbox !== undefined ? { inbox } : {}) },
     });
     emitWalletEvent({ type: "contacts_changed" });
     if (isCourierContact(addr) && !known?.inbox && inbox) emitWalletEvent({ type: "contact_added", addr, name: chatContacts()[addr].name });
@@ -1857,7 +1857,7 @@ function cardOf(card) {
 function keepPaired(addr, name, card) {
   const known = chatContacts()[addr];
   const renewed = !!known && (known.key ? known.key !== card.key : !!known.gone);
-  const shown = name || known?.name || addr;
+  const shown = (known?.named && known.name) || name || known?.name || addr;
   const spare = card.spare ?? (renewed ? null : (known?.spare ?? null));
   const entry = { ...known, name: shown, key: card.key, bridge: null, carded: true, spare, renewed: renewed ? Date.now() : (known?.renewed ?? null) };
   delete entry.gone;
@@ -1871,8 +1871,14 @@ function keepPaired(addr, name, card) {
 }
 
 // The chooser's side: someone picked in Telegram's contact picker.
+// A pick (or an invite) is asked for, so the pairing runs even for someone
+// already a contact: their wallet may have changed without this one hearing
+// (deleted before deletion told contacts, or the word lost), and pairing
+// again takes their current key. Only a pairing started a moment ago is
+// not started again.
 async function startHello(addr, name) {
-  if (!/^tg:\d+$/.test(addr) || addr === bridge.me() || chatContacts()[addr]?.key) return;
+  if (!/^tg:\d+$/.test(addr) || addr === bridge.me()) return;
+  if (Date.now() - (hellos()[addr]?.at ?? 0) < 60000) return;
   const mine = await oneTimeKey();
   keepHellos({ ...hellos(), [addr]: { priv: mine.priv, name, at: Date.now() } });
   await bridge.call("relay", { to: addr, payload: { kind: "hello", eph: mine.pub } });
@@ -2033,7 +2039,9 @@ async function makeContactLink(name) {
   const secret = courierBox.newSecret();
   localStorage.setItem(LINKS_KEY, JSON.stringify([...activeLinks(), { secret, courier, at: Date.now() }]));
   pollCourier().catch(() => {});
-  return courierBox.contactLink(base, { secret, key, name: myName(), courier });
+  // Telegram: the bot, so the link offers to open in its Mini App too.
+  const bot = TG ? (/t\.me\/([A-Za-z0-9_]+)/.exec(String(network.bot || ""))?.[1] ?? null) : null;
+  return courierBox.contactLink(base, { secret, key, name: myName(), courier, bot });
 }
 
 // Someone's contact link, opened here: they become a contact at once (by
@@ -2121,7 +2129,7 @@ async function takeIntro(bytes, link) {
   const addr = `c:${fromKey}`;
   const known = chatContacts()[addr];
   const spare = typeof card.request === "string" && safeRead(card.request)?.key === fromKey ? card.request : null;
-  const name = String(card.name || known?.name || "New contact").slice(0, 64);
+  const name = known?.named ? known.name : String(card.name || known?.name || "New contact").slice(0, 64);
   keepContacts({ ...chatContacts(), [addr]: { ...known, name, key: fromKey, inbox, spare: spare ?? known?.spare ?? null, carded: true, gone: null } });
   emitWalletEvent({ type: "contacts_changed" });
   if (!known?.inbox) emitWalletEvent({ type: "contact_added", addr, name });
@@ -2191,6 +2199,29 @@ async function shareContactLink(link) {
 
 function readContactLink(text) {
   return courierBox.readContactLink(text);
+}
+
+// The Telegram wallet's own link for a contact link that names its bot, or
+// null: whoever uses the Telegram wallet opens it there.
+function telegramLinkFor(text) {
+  return courierBox.telegramLink(courierBox.readContactLink(text));
+}
+
+// Telegram: the contact link the Mini App was opened with (a t.me
+// `startapp` link), or null.
+function startContactLink() {
+  return TG ? courierBox.linkFromStart(bridge.startParam?.()) : null;
+}
+
+// A contact's name as this wallet shows it: kept over the name their cards
+// and Telegram give from then on.
+function renameContact(addr, name) {
+  const clean = String(name || "").trim().slice(0, 64);
+  const all = chatContacts();
+  if (!all[addr]) throw new Error("That contact is not known");
+  if (!clean) throw new Error("Give them a name");
+  keepContacts({ ...all, [addr]: { ...all[addr], name: clean, named: true } });
+  emitWalletEvent({ type: "contacts_changed" });
 }
 
 function notePaidTo(addr, payment) {
@@ -2932,6 +2963,7 @@ const gatedDeclineRequest = gated(declineRequest);
 const gatedShareProof = gated(shareProof);
 const gatedMakeContactLink = gated(makeContactLink);
 const gatedRemoveContact = gated(removeContact);
+const gatedRenameContact = gated(renameContact);
 const gatedAcceptContactLink = gated(acceptContactLink);
 
 export {
@@ -2979,6 +3011,9 @@ export {
   readContactLink,
   shareContactLink,
   gatedRemoveContact as removeContact,
+  gatedRenameContact as renameContact,
+  telegramLinkFor,
+  startContactLink,
   deleteWallet,
   ensureReady,
   exportKeyfile,

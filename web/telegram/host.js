@@ -496,6 +496,8 @@ globalThis.glassBridge = {
   walletStored,
   forgetWallet,
   wordsInsecure: () => wordsInsecure,
+  // What a `t.me/<bot>?startapp=` link opened the Mini App with.
+  startParam: () => String(tg?.initDataUnsafe?.start_param || ""),
   // The mailbox holds only messages not handled yet, whoever handled the
   // rest: a device taking over goes by the handled list alone.
   mailbox: true,

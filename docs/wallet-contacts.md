@@ -58,12 +58,18 @@ copied with the rest of the wallet's state to another device.
 
 ## Contact links
 
-`<wallet page>#contact=<secret>.<key>.<name>&via=<courier>`: a fresh 32-byte
-secret and the inviter's messaging key (base64url), the name the inviter's
-card gives and the inviter's courier (URI-encoded). The fragment never
-reaches a server. A link made in the Telegram wallet opens the browser
-wallet's page (`network.wallet`); in the Telegram wallet one is pasted or
-scanned under Open a contact link, or into Send's field.
+`<wallet page>#contact=<secret>.<key>.<name>&via=<courier>[&tg=<bot>]`: a
+fresh 32-byte secret and the inviter's messaging key (base64url), the name
+the inviter's card gives and the inviter's courier (URI-encoded), and, for a
+link made in the Telegram wallet, its bot. The fragment never reaches a
+server. Such a link opens the browser wallet's page (`network.wallet`),
+which offers "I use the Telegram wallet": that opens the same link in the
+bot's Mini App, `https://t.me/<bot>?startapp=c<secret><key><name>` (all
+base64url, under Telegram's 512 characters; the courier is left out, the
+Telegram wallet's own being the one named), where the app takes it from its
+start parameter once per launch. This needs the bot's Main Mini App set in
+BotFather. Otherwise a link is pasted or scanned into Send's field, in either
+wallet.
 
 1. Whoever opens it becomes the inviter's contact at once, by the key and
    name in the link, shown as "Waiting for their wallet". Their wallet posts
@@ -88,9 +94,13 @@ wallet's first screen says who invited them, Create makes the wallet, and the
 next screen adds the inviter (with the name the newcomer gives themselves).
 The link waits in the tab's storage meanwhile, off the address bar.
 
-## Removing a contact
+## Renaming and removing a contact
 
-Contacts → Remove contacts → Remove, after a confirmation. Here only: the
+Contacts → Edit contacts gives each contact Rename and Remove. A name given
+here stays: the contact's later cards, and Telegram's name for them, no
+longer change it (`named` on the entry).
+
+Remove asks first. Here only: the
 contact is not told. What waits from them goes too (their requests in the
 inbox, payments they announced, an ask still open for them, a pairing under
 way); past payments keep their name. Whatever they send afterwards opens

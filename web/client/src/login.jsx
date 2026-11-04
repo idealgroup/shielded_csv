@@ -12,7 +12,8 @@ const TG = typeof TELEGRAM !== "undefined" && TELEGRAM;
 
 // `invitedBy`: the page came with someone's contact link (null: none; ""
 // when it names nobody): once the wallet is made, it asks to add them.
-export function Login({ error: initialError = "", restoring: initialRestoring = false, elsewhere = "", synced = false, invitedBy = null, onCreate, onRestore, onRestoreFile, onUnlockSynced }) {
+// `inTelegram`: that link's Telegram wallet link, when it names the bot.
+export function Login({ error: initialError = "", restoring: initialRestoring = false, elsewhere = "", synced = false, invitedBy = null, inTelegram = null, onCreate, onRestore, onRestoreFile, onUnlockSynced }) {
   const [restoring, setRestoring] = useState(initialRestoring);
   const [words, setWords] = useState(() => Array(WORD_COUNT).fill(""));
   const [error, setError] = useState(initialError);
@@ -57,6 +58,11 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
           <PressDepth onClick={onCreate} className="h-11! w-full text-[15px]!">
             Create new wallet
           </PressDepth>
+          {inTelegram && (
+            <PressDepth onClick={() => location.assign(inTelegram)} className="h-11! w-full text-[15px]!">
+              I use the Telegram wallet
+            </PressDepth>
+          )}
         </>
       )}
       <PressDepth onClick={() => setRestoring(true)} className="h-11! w-full text-[15px]!">

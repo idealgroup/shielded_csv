@@ -100,7 +100,8 @@ from a browser wallet goes there, and the app collects it
 
 **Contacts outside Telegram.** Contacts → Share a contact link makes a link
 to the browser wallet's page, good for a week, into Telegram's share sheet;
-Open a contact link (or Send's field) takes someone else's. Such contacts
+that page offers to open it in this Mini App instead (a `startapp` link), and
+Send's field takes a pasted one. Such contacts
 talk through the courier, never the bot, and get no notifications
 ([wallet contacts](wallet-contacts.md)).
 
@@ -134,9 +135,12 @@ new wallet", with New wallet under her name for a week. Either side can pair
 again, through the picker or an invite. Payment history with the contact is
 kept as it was.
 
-**Removing a contact.** Contacts → Remove contacts → Remove: here only, as
-for courier contacts ([wallet contacts](wallet-contacts.md#removing-a-contact)).
-A removed Telegram contact who picks this account again pairs again.
+**Renaming and removing a contact.** Contacts → Edit contacts → Rename or
+Remove, as for courier contacts
+([wallet contacts](wallet-contacts.md#renaming-and-removing-a-contact)). A
+removed Telegram contact who picks this account again pairs again. Picking
+someone already a contact pairs again too, so a wallet of theirs this one
+never heard was replaced is picked up.
 
 **A new device.** Open wallet on it, enter the 12 words: the newest copy comes
 from CloudStorage.

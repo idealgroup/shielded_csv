@@ -370,6 +370,8 @@ const COURIER_ICON = "M240-160q-50 0-85-35t-35-85H40v-440q0-33 23.5-56.5T120-800
 const LIST_ICON = "M280-600v-80h560v80H280Zm0 160v-80h560v80H280Zm0 160v-80h560v80H280ZM160-600q-17 0-28.5-11.5T120-640q0-17 11.5-28.5T160-680q17 0 28.5 11.5T200-640q0 17-11.5 28.5T160-600Zm0 160q-17 0-28.5-11.5T120-480q0-17 11.5-28.5T160-520q17 0 28.5 11.5T200-480q0 17-11.5 28.5T160-440Zm0 160q-17 0-28.5-11.5T120-320q0-17 11.5-28.5T160-360q17 0 28.5 11.5T200-320q0 17-11.5 28.5T160-280Z";
 const CHEVRON_LEFT_ICON = "M560-240 320-480l240-240 56 56-184 184 184 184-56 56Z";
 const CHEVRON_RIGHT_ICON = "M504-480 320-664l56-56 240 240-240 240-56-56 184-184Z";
+// Material Symbols "edit".
+const EDIT_ICON = "M200-200h57l391-391-57-57-391 391v57Zm-80 80v-170l528-527q12-11 26.5-17t30.5-6q16 0 31 6t26 18l55 56q12 11 17.5 26t5.5 30q0 16-5.5 30.5T817-647L290-120H120Zm640-584-56-56 56 56Zm-141 85-28-29 57 57-29-28Z";
 const CLOSE_ICON = "m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z";
 const BACKSPACE_ICON = "m456-320 104-104 104 104 56-56-104-104 104-104-56-56-104 104-104-104-56 56 104 104-104 104 56 56Zm-96 160q-19 0-36-8.5T296-192L80-480l216-288q11-15 28-23.5t36-8.5h440q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H360ZM180-480l180 240h440v-480H360L180-480Zm400 0Z";
 
@@ -894,12 +896,9 @@ function sendContactCard() {
 // Outside a chat, and in Telegram for wallets outside it: a contact link
 // to share, or someone's to open (ContactLinkHost).
 function AddContact({ render }) {
-  const links = (
-    <>
-      {render(() => showContactLink({ mode: "share" }), "Share a contact link", SHARE_ICON)}
-      {render(() => showContactLink({ mode: "open" }), "Open a contact link", ADD_ICON)}
-    </>
-  );
+  // Someone else's link opens from where it was tapped (in Telegram, its
+  // Open in Telegram); pasted, Send's field takes it.
+  const links = render(() => showContactLink({ mode: "share" }), "Share a contact link", SHARE_ICON);
   if (!XDC) return links;
   if (!TG) return render(sendContactCard, "Add contact", ADD_ICON);
   return (
@@ -914,8 +913,8 @@ function AddContact({ render }) {
 // Contact links (client-wallet.js, "Contacts through the courier"): one
 // dialog for the whole app, opened from Add contact and by a link the page
 // was opened with. `share`: this wallet's link (outside Telegram, with the
-// name its card gives); `open`: someone's link pasted; `accept`: the link
-// the page came with, `{ link }`, to accept under a name.
+// name its card gives); `accept`: a link the page came with, or pasted into
+// Send, `{ link }`, to accept (under a name, outside Telegram).
 const contactLinkListeners = new Set();
 function showContactLink(request) {
   for (const listener of contactLinkListeners) listener(request);
@@ -933,7 +932,6 @@ function ContactLinkHost({ onNote }) {
 function ContactLinkDialog({ request, onClose, onNote }) {
   const mode = request?.mode ?? null;
   const [name, setName] = useState("");
-  const [pasted, setPasted] = useState("");
   const [link, setLink] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -942,7 +940,6 @@ function ContactLinkDialog({ request, onClose, onNote }) {
   useEffect(() => {
     if (!mode) return;
     setName(TG ? "" : wallet.myName());
-    setPasted("");
     setLink("");
     setError("");
     setBusy(false);
@@ -980,7 +977,10 @@ function ContactLinkDialog({ request, onClose, onNote }) {
     } catch {}
   };
   const canShare = TG || (!!navigator.share && typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches);
-  const title = mode === "share" ? "Your contact link" : mode === "open" ? "Open a contact link" : inviter ? `${inviter} wants to add you` : "Someone wants to add you";
+  const title = mode === "share" ? "Your contact link" : inviter ? `${inviter} wants to add you` : "Someone wants to add you";
+  // Outside Telegram, a link made in the Telegram wallet: someone who uses
+  // that wallet opens it there instead.
+  const inTelegram = mode === "accept" && !XDC ? wallet.telegramLinkFor(request.link) : null;
   const nameField = !TG && (
     <FloatingLabelInput label="Your name, as they see it" value={name} onChange={setName} maxLength={64} autoComplete="off" />
   );
@@ -1012,16 +1012,7 @@ function ContactLinkDialog({ request, onClose, onNote }) {
                 </PressDepth>
               )}
             </div>
-            <p>{TG ? "In a browser it opens the browser wallet; someone with this Telegram wallet pastes it under Open a contact link." : "Someone with the Telegram wallet pastes it there, under Open a contact link."}</p>
-          </>
-        )}
-        {mode === "open" && (
-          <>
-            <FloatingLabelInput label="Contact link" value={pasted} onChange={setPasted} autoComplete="off" />
-            {nameField}
-            <PressDepth onClick={() => accept(pasted)} disabled={busy || !wallet.readContactLink(pasted)} className="w-full">
-              {busy ? "Adding…" : "Add contact"}
-            </PressDepth>
+            <p>{TG ? "It opens in this Telegram wallet, or in a browser wallet for someone without Telegram." : "Someone with the Telegram wallet pastes it into Send there."}</p>
           </>
         )}
         {mode === "accept" && (
@@ -1031,6 +1022,11 @@ function ContactLinkDialog({ request, onClose, onNote }) {
             <PressDepth onClick={() => accept(request.link)} disabled={busy} className="w-full">
               {busy ? "Adding…" : "Add contact"}
             </PressDepth>
+            {inTelegram && (
+              <PressDepth onClick={() => location.assign(inTelegram)} className="w-full">
+                I use the Telegram wallet
+              </PressDepth>
+            )}
           </>
         )}
         {error && <p className="text-red-600">{error}</p>}
@@ -1052,10 +1048,29 @@ if (!XDC && /[#&]contact=/.test(globalThis.location?.hash || "")) {
 }
 // Whose link it is, for the first screen of someone with no wallet yet:
 // one link both makes the wallet and adds them.
+// Telegram: the Mini App opened by a contact link's `startapp`, once per
+// launch (the parameter stays for the whole launch, reloads included).
+if (TG) {
+  const start = wallet.startContactLink();
+  try {
+    if (start && sessionStorage.getItem("glass_start_taken") !== start) {
+      sessionStorage.setItem("glass_start_taken", start);
+      sessionStorage.setItem(CONTACT_LINK_OPENED, start);
+    }
+  } catch {}
+}
 const invitedBy = (() => {
   try {
     const opened = sessionStorage.getItem(CONTACT_LINK_OPENED);
     return opened ? (wallet.readContactLink(opened)?.name ?? "") : null;
+  } catch {
+    return null;
+  }
+})();
+const invitedInTelegram = (() => {
+  try {
+    const opened = sessionStorage.getItem(CONTACT_LINK_OPENED);
+    return opened && !XDC ? wallet.telegramLinkFor(opened) : null;
   } catch {
     return null;
   }
@@ -1085,9 +1100,11 @@ function ContactName({ contact, className = "" }) {
 function ContactsMenu({ contacts, onPay, onAsk, onAsked, askStart = null, askNow = false }) {
   const [open, setOpen] = useState(false);
   const [asking, setAsking] = useState(null);
-  // Edit: each row offers Remove instead of Pay and Ask; Remove asks first.
+  // Edit: each row offers Rename and Remove instead of Pay and Ask; Remove
+  // asks first.
   const [editing, setEditing] = useState(false);
   const [removing, setRemoving] = useState(null);
+  const [renaming, setRenaming] = useState(null);
   useEffect(() => {
     if (!open || !contacts.length) setEditing(false);
   }, [open, contacts.length]);
@@ -1126,9 +1143,14 @@ function ContactsMenu({ contacts, onPay, onAsk, onAsked, askStart = null, askNow
                 {editing ? (
                   <div className="flex items-center justify-between gap-3 px-1.5 py-2">
                     <span className="min-w-0 truncate text-[14px] font-medium">{c.name}</span>
-                    <PressDepth onClick={() => setRemoving(c)} className="h-8!">
-                      Remove
-                    </PressDepth>
+                    <span className="flex shrink-0 items-center gap-1.5">
+                      <PressDepth onClick={() => setRenaming(c)} className="h-8!">
+                        Rename
+                      </PressDepth>
+                      <PressDepth onClick={() => setRemoving(c)} className="h-8!">
+                        Remove
+                      </PressDepth>
+                    </span>
                   </div>
                 ) : c.gone || c.waiting ? (
                   <div className="flex items-center justify-between gap-3 px-1.5 py-2">
@@ -1181,14 +1203,15 @@ function ContactsMenu({ contacts, onPay, onAsk, onAsked, askStart = null, askNow
             />
             {contacts.length > 0 && (
               <PressDepth onClick={() => setEditing(true)} className="mt-1 w-full justify-start! gap-2">
-                <Icon path={CLOSE_ICON} className="size-[12px]" />
-                Remove contacts
+                <Icon path={EDIT_ICON} className="size-[14px]" />
+                Edit contacts
               </PressDepth>
             )}
           </>
         )}
       </Popover>
       <AskPrompt contact={asking} onClose={() => setAsking(null)} onAsk={onAsk} onAsked={onAsked} start={askStart} />
+      <RenamePrompt contact={renaming} onClose={() => setRenaming(null)} onDone={onAsked} />
       <Modal
         open={!!removing}
         onClose={() => setRemoving(null)}
@@ -1215,6 +1238,46 @@ function ContactsMenu({ contacts, onPay, onAsk, onAsked, askStart = null, askNow
         }
       />
     </>
+  );
+}
+
+// A contact's name as this wallet shows it; their own cards and Telegram no
+// longer change it.
+function RenamePrompt({ contact, onClose, onDone }) {
+  const [name, setName] = useState("");
+  const [error, setError] = useState("");
+  useEffect(() => {
+    setName(contact?.name ?? "");
+    setError("");
+  }, [contact]);
+  const save = async (event) => {
+    event?.preventDefault?.();
+    try {
+      await wallet.renameContact(contact.id, name);
+      onClose();
+      onDone(`Renamed to ${name.trim()}`);
+    } catch (e) {
+      setError(uiError(e, "Could not rename"));
+    }
+  };
+  return (
+    <Modal
+      open={!!contact}
+      onClose={onClose}
+      title="Rename contact"
+      footer={
+        <>
+          <PressDepth onClick={onClose}>Cancel</PressDepth>
+          <PressDepth onClick={save} disabled={!name.trim()}>
+            Save
+          </PressDepth>
+        </>
+      }
+    >
+      <form onSubmit={save}>
+        <FloatingLabelInput label="Name" value={name} onChange={setName} maxLength={64} autoComplete="off" hint={error} invalid={!!error} />
+      </form>
+    </Modal>
   );
 }
 
@@ -3306,6 +3369,7 @@ function App() {
         if (e.type === "contact_gone") noteFromContacts(`${e.name} deleted their wallet`);
         else if (e.type === "contact_renewed") noteFromContacts(`${e.name} has a new wallet`);
         else if (e.type === "contact_added") noteFromContacts(`${e.name} is now a contact`);
+        else if (e.type === "contact_pairing") noteFromContacts(`Adding ${e.name || "them"}: they appear once their wallet answers`);
       }),
     [],
   );
@@ -3778,6 +3842,7 @@ function App() {
               elsewhere={walletElsewhere ? "This wallet is on another device. Use it there, or restore it here from its backup and 12 words." : ""}
               synced={walletSynced}
               invitedBy={invitedBy}
+              inTelegram={invitedInTelegram}
               onUnlockSynced={async (words) => {
                 try {
                   await replaceWith(wallet.unlockSynced(words));

@@ -12,9 +12,12 @@
 //   wallets' messaging keys as the relay seals (client-wallet.js, `seal`),
 //   its kind inside. No key, no kind outside: the reader tries the box under
 //   each contact's key.
-// - A contact link: `<wallet page>#contact=<secret>.<key>[.<name>]&via=<courier>`,
+// - A contact link: `<wallet page>#contact=<secret>.<key>[.<name>]&via=<courier>[&tg=<bot>]`,
 //   the secret 32 random bytes and the key the inviter's messaging key (both
-//   base64url), the name and the inviter's courier URI-encoded. Whoever opens it posts its own card,
+//   base64url), the name and the inviter's courier URI-encoded, and the
+//   Telegram wallet's bot, whose Mini App opens it too (`telegramLink`:
+//   `https://t.me/<bot>?startapp=c<secret><key><name, base64url>`, the
+//   courier left out: the Telegram wallet's is the one named). Whoever opens it posts its own card,
 //   sealed to that key, inside `{ v: 1, from_key, box }` sealed again under
 //   SHA-256("glass contact link key " ‖ secret), into the link's mailbox
 //   SHA-256("glass contact link " ‖ secret). The inviter reads the mailbox
@@ -56,9 +59,30 @@ export function newSecret() {
   return toB64url(crypto.getRandomValues(new Uint8Array(32)));
 }
 
-export function contactLink(base, { secret, key, name, courier }) {
+export function contactLink(base, { secret, key, name, courier = null, bot = null }) {
   const tail = name ? `.${encodeURIComponent(name).replace(/\./g, "%2E")}` : "";
-  return `${String(base).replace(/#.*$/, "")}#contact=${secret}.${toB64url(bytesOf(key))}${tail}&via=${encodeURIComponent(courier)}`;
+  const via = courier ? `&via=${encodeURIComponent(courier)}` : "";
+  const tg = bot && /^[A-Za-z0-9_]{3,64}$/.test(bot) ? `&tg=${bot}` : "";
+  return `${String(base).replace(/#.*$/, "")}#contact=${secret}.${toB64url(bytesOf(key))}${tail}${via}${tg}`;
+}
+
+// The same link as Telegram opens it in the bot's Mini App, or null when
+// the link names no bot. `startapp` takes 512 of [A-Za-z0-9_-].
+export function telegramLink(link) {
+  if (!link?.bot) return null;
+  return `https://t.me/${link.bot}?startapp=c${link.secret}${toB64url(bytesOf(link.key))}${toB64url(utf8.encode(link.name || ""))}`;
+}
+
+// A contact link from a Mini App's start parameter, as `readContactLink`
+// reads it, or null.
+export function linkFromStart(param) {
+  const match = /^c([A-Za-z0-9_-]{43})([A-Za-z0-9_-]{43})([A-Za-z0-9_-]*)$/.exec(String(param || ""));
+  if (!match) return null;
+  let name = "";
+  try {
+    name = new TextDecoder().decode(fromB64url(match[3])).slice(0, 64);
+  } catch {}
+  return `#contact=${match[1]}.${match[2]}${name ? `.${encodeURIComponent(name).replace(/\./g, "%2E")}` : ""}`;
 }
 
 // `{ secret, key, name, courier }` of a contact link (the whole URL, or what
@@ -76,12 +100,13 @@ export function readContactLink(text) {
     try {
       name = decodeURIComponent(match[3] || "").slice(0, 64);
     } catch {}
+    const tg = /[#&]tg=([A-Za-z0-9_]{3,64})/.exec(value);
     try {
       const via = /[#&]via=([^\s&#]+)/.exec(value);
       const url = via ? new URL(decodeURIComponent(via[1])) : null;
       if (url && (url.protocol === "https:" || url.protocol === "http:")) courier = url.href.replace(/\/+$/, "");
     } catch {}
-    return { secret: match[1], key: hexOf(key), name, courier };
+    return { secret: match[1], key: hexOf(key), name, courier, bot: tg ? tg[1] : null };
   } catch {
     return null;
   }
