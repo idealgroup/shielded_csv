@@ -4,6 +4,7 @@
 // and close logged. initData is unsigned, so a real relay bot refuses it.
 (() => {
   const user = { id: 1, first_name: "Dev" };
+  const closers = new Set();
   const store = (prefix) => ({
     setItem(k, v, cb) {
       localStorage.setItem(prefix + k, String(v));
@@ -23,6 +24,9 @@
       for (const k of keys) localStorage.removeItem(prefix + k);
       cb?.(null, true);
     },
+    getKeys(cb) {
+      cb(null, Object.keys(localStorage).filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length)));
+    },
   });
   window.Telegram = {
     WebApp: {
@@ -37,6 +41,18 @@
       },
       openTelegramLink(url) {
         console.log("Telegram.WebApp.openTelegramLink", url);
+      },
+      // The scanner as a prompt: paste what the code would have read.
+      showScanQrPopup(params, cb) {
+        const text = globalThis.prompt?.(params?.text || "Scan") ?? "";
+        if (text) cb(text);
+        else for (const f of closers) f();
+      },
+      onEvent(name, f) {
+        if (name === "scanQrPopupClosed") closers.add(f);
+      },
+      offEvent(name, f) {
+        closers.delete(f);
       },
       DeviceStorage: store("tg-device:"),
       SecureStorage: store("tg-secure:"),

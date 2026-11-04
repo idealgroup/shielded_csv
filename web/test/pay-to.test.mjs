@@ -38,6 +38,9 @@ function fixture({ age = null, spare = SPARE, askAddr = BOB } = {}) {
       return { status: "PENDING" };
     },
     emitWalletEvent() {},
+    // Bob is reached through the chat, not the courier.
+    isCourierContact: () => false,
+    notePaidTo: (_addr, payment) => payment,
     relay() { assert.fail("must not send another ask"); },
     setTimeout() { assert.fail("must not start another wait"); },
   });

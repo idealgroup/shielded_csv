@@ -20,6 +20,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "../..");
 const TOKEN = "4242:TEST-relay-token";
 const DEMO = 100;
+const COURIER = JSON.parse(fs.readFileSync(path.join(HERE, "../client/network.json"), "utf8")).courier;
 
 // ---- A fake Telegram Bot API ------------------------------------------------
 
@@ -30,6 +31,7 @@ class FakeTelegram {
     this.sent = [];
     // Accounts that started the bot: the only ones it may message.
     this.started = new Set();
+    this.names = new Map([[101, "Alice"], [202, "Bob"], [303, "Carol"]]);
   }
 
   async listen() {
@@ -43,6 +45,7 @@ class FakeTelegram {
         if (!req.url.startsWith(`/bot${TOKEN}/`)) return res.end(JSON.stringify({ ok: false, description: "Unauthorized" }));
         if (method === "getMe") return ok({ id: 1, is_bot: true, username: "test_wallet_bot" });
         if (method === "setChatMenuButton") return ok(true);
+        if (method === "getChat") return ok({ id: args.chat_id, type: "private", first_name: this.names.get(args.chat_id) ?? "" });
         if (method === "sendMessage") {
           if (!this.started.has(args.chat_id)) return res.end(JSON.stringify({ ok: false, error_code: 403, description: "Forbidden: bot can't initiate conversation with a user" }));
           this.sent.push(args);
@@ -61,6 +64,8 @@ class FakeTelegram {
   }
 
   update(message) {
+    // Sending the bot a message, Start included, starts it.
+    if (message.from?.id) this.started.add(message.from.id);
     this.updates.push({ update_id: this.nextUpdate++, message: { message_id: this.nextUpdate, date: 0, ...message } });
   }
 }
@@ -85,8 +90,11 @@ function cloudOf(id) {
 }
 
 class TgApp {
-  constructor(user, bundlePath, net) {
+  // `browser`: the browser wallet instead, with no Telegram, at `location`.
+  constructor(user, bundlePath, net, { browser = false, location = undefined } = {}) {
     this.user = user;
+    this.browser = browser;
+    this.location = location;
     this.addr = `tg:${user.id}`;
     this.bundle = bundlePath;
     this.network = net;
@@ -109,6 +117,8 @@ class TgApp {
         storage: this.storage,
         device: this.device,
         secure: this.secure,
+        browser: this.browser,
+        location: this.location,
       },
     });
     this.worker = worker;
@@ -133,6 +143,7 @@ class TgApp {
           else if (m.method === "getItem") value = cloud.get(a) ?? "";
           else if (m.method === "getItems") value = Object.fromEntries(a.map((k) => [k, cloud.get(k) ?? ""]));
           else if (m.method === "removeItems") for (const k of a) cloud.delete(k);
+          else if (m.method === "getKeys") value = [...cloud.keys()];
           worker.postMessage({ t: "cloudres", id: m.id, value });
         } else if (m.t === "event") {
           if (process.env.DEBUG) console.error(`[${this.user.first_name}] event ${JSON.stringify(m.event).slice(0, 160)}`);
@@ -216,7 +227,9 @@ before(async () => {
       mailboxText += fs.readFileSync(storeFile, "utf8");
     } catch {}
   }, 100);
-  const net = { ...network, courier: null, relay, bot: "https://t.me/test_wallet_bot" };
+  // The Telegram build names the courier (a browser wallet pays its
+  // requests through it) and the browser wallet's page (its contact links).
+  const net = { ...network, courier: COURIER, relay, bot: "https://t.me/test_wallet_bot", wallet: "https://wallet.test/" };
   const out = await bundle("telegram-wallet", { entry: "tg-entry.mjs", define: { TELEGRAM: "true" } });
   alice = new TgApp({ id: 101, first_name: "Alice" }, out, net);
   bob = new TgApp({ id: 202, first_name: "Bob" }, out, net);
@@ -284,6 +297,30 @@ test("a payment to a contact reaches them through the bot and is credited", { ti
   }, { timeout: 20000, what: "the mailboxes to empty" });
 });
 
+test("an invite shared in a group pairs whoever starts the bot with it, without a pick", { timeout: 90000 }, async () => {
+  const link = await alice.call("inviteFriends");
+  const shared = new URL(alice.links.at(-1));
+  assert.equal(shared.searchParams.get("url"), link, "the invite went to the share sheet");
+  const code = new URL(link).searchParams.get("start");
+  assert.match(code, /^i101_[0-9a-z]+_[0-9a-f]{16}$/);
+  // Carol, who has never used the bot, taps it in the group and starts it.
+  assert.ok(!fake.started.has(303));
+  fake.update({ chat: { id: 303, type: "private" }, from: { id: 303, first_name: "Carol" }, text: `/start ${code}` });
+  await until(() => fake.sent.some((m) => m.chat_id === 303 && /^Alice invited you/.test(m.text)), { timeout: 15000, what: "Carol's welcome" });
+  const carol = new TgApp({ id: 303, first_name: "Carol" }, alice.bundle, alice.network);
+  await carol.open();
+  try {
+    await carol.call("createWallet");
+    await until(async () => (await contact(carol, "tg:101"))?.key && (await contact(alice, "tg:303"))?.key, { timeout: 60000, what: "Carol and Alice to be contacts" });
+    assert.equal((await contact(alice, "tg:303")).name, "Carol");
+    // A forged invite (another inviter under the same signature) does nothing.
+    fake.update({ chat: { id: 404, type: "private" }, from: { id: 404, first_name: "Dan" }, text: `/start ${code.replace("i101_", "i202_")}` });
+    await until(() => fake.sent.some((m) => m.chat_id === 404 && /expired/.test(m.text)), { timeout: 15000, what: "Dan to be told the invite is not good" });
+  } finally {
+    await carol.close();
+  }
+});
+
 test("a new device opens the wallet from the cloud with the 12 words", { timeout: 60000 }, async () => {
   await sleep(3000);
   const phone = new TgApp(bob.user, bob.bundle, bob.network);
@@ -307,4 +344,111 @@ test("an app whose page storage the client cleared comes back from the device mi
   await alice.call("unlockStored");
   assert.equal(await balance(alice), DEMO - 5);
   assert.ok((await contact(alice, "tg:202"))?.key, "Bob is still a contact");
+});
+
+test("a browser wallet and a Telegram wallet pay each other's requests, and add each other by a contact link", { timeout: 300000 }, async () => {
+  const out = await bundle("browser-wallet", { entry: "browser-entry.mjs", define: { XDC: "false", BRIDGE: "false" } });
+  const dana = new TgApp({ id: 0, first_name: "Dana" }, out, { ...network, courier: COURIER }, { browser: true, location: { origin: "https://wallet.test", pathname: "/", href: "https://wallet.test/" } });
+  await dana.open();
+  try {
+    await dana.call("createWallet");
+    const start = await balance(alice);
+    // Part one: a request, pasted. Telegram's names the courier, so the
+    // browser wallet's proof reaches it; the browser's is paid from
+    // Telegram the same way.
+    const aliceRequest = (await alice.call("createLightningInvoice", { amount_sats: 0 })).encoded_invoice;
+    assert.ok((await dana.call("parseRequest", aliceRequest)).courier, "a Telegram request names the courier");
+    await dana.call("payLightningInvoice", { invoice: aliceRequest, amount_sats: 3 });
+    await until(async () => (await balance(alice)) === start + 3, { timeout: 90000, what: "Alice to be credited from the browser" });
+    const danaRequest = (await dana.call("createLightningInvoice", { amount_sats: 0 })).encoded_invoice;
+    await alice.call("payLightningInvoice", { invoice: danaRequest, amount_sats: 2 });
+    await until(async () => (await balance(dana)) === DEMO - 3 + 2, { timeout: 90000, what: "Dana to be credited from Telegram" });
+
+    // Part two: Alice's contact link, opened in Dana's browser wallet.
+    const link = await alice.call("makeContactLink");
+    assert.ok(link.startsWith("https://wallet.test/#contact="), "a Telegram link opens the browser wallet");
+    const read = await dana.call("readContactLink", link);
+    assert.equal(read.name, "Alice");
+    await dana.call("setMyName", "Dana");
+    const accepted = await dana.call("acceptContactLink", link);
+    assert.equal(accepted.name, "Alice");
+    assert.equal((await contact(dana, accepted.addr)).waiting, true, "waiting for Alice's wallet to answer");
+    const danaAddr = (await until(async () => (await alice.call("contacts")).find((c) => c.route === "courier" && c.name === "Dana"), { timeout: 60000, what: "Dana in Alice's contacts" })).id;
+    await until(async () => !(await contact(dana, accepted.addr))?.waiting, { timeout: 60000, what: "Alice's card to reach Dana" });
+    assert.equal((await contact(alice, danaAddr)).route, "courier");
+    assert.ok(alice.events.some((e) => e.type === "contact_added" && e.name === "Dana"));
+    // Through the courier, not the bot: nothing of it in the mailboxes.
+    assert.ok(!mailboxText.includes(danaAddr.slice(2)), "the bot never saw Dana's key");
+
+    // Paying by the spare each card left, both ways.
+    const aliceBefore = await balance(alice);
+    await dana.call("payTo", accepted.addr, 4, "");
+    await until(async () => (await balance(alice)) === aliceBefore + 4, { timeout: 90000, what: "Alice to be paid by her contact" });
+    const danaBefore = await balance(dana);
+    await alice.call("payTo", danaAddr, 1, "");
+    await until(async () => (await balance(dana)) === danaBefore + 1, { timeout: 90000, what: "Dana to be paid by her contact" });
+    // The spare Dana used came back: Alice's wallet sent a new one.
+    await until(async () => JSON.parse((await dana.call("storageGet", "glass_chat_contacts")) || "{}")[accepted.addr]?.spare, { timeout: 60000, what: "a new spare from Alice" });
+
+    // Asking: Alice asks Dana, whose browser wallet shows it in its inbox.
+    await alice.call("requestFrom", danaAddr, 2, "lunch");
+    const asked = await until(async () => (await dana.call("inbox")).find((e) => e.from === "Alice" && e.memo === "lunch"), { timeout: 60000, what: "Alice's ask in Dana's inbox" });
+    assert.equal(asked.untrusted, false);
+    const aliceAsked = await balance(alice);
+    await dana.call("payLightningInvoice", { invoice: asked.request, amount_sats: 2 });
+    await until(async () => (await balance(alice)) === aliceAsked + 2, { timeout: 90000, what: "Alice to be paid what she asked" });
+    assert.equal((await dana.call("inbox")).length, 0, "a paid request leaves the inbox");
+    assert.ok((await dana.call("getHistory")).transfers.some((t) => t.direction === "OUTGOING" && t.payee === "Alice"), "Dana's history names whom she paid");
+  } finally {
+    await dana.close();
+  }
+});
+
+// Alice's entry for Bob as her page keeps it (spare request included),
+// read from the page's storage as her app leaves it on closing.
+async function storedContact(app, addr) {
+  await app.close();
+  const entry = JSON.parse(app.storage.local.glass_chat_contacts || "{}")[addr];
+  await app.open();
+  await app.call("unlockStored");
+  return entry;
+}
+
+test("deleting a wallet leaves nothing of it with Telegram, the bot or the page", { timeout: 90000 }, async () => {
+  assert.ok(cloudOf(202).has("sync_index"), "Bob's copy is in the cloud before");
+  const before = await storedContact(alice, "tg:202");
+  assert.ok(before?.key && before.spare, "Alice holds Bob's key and a request to pay him by");
+  await bob.call("deleteWallet");
+  assert.deepEqual([...cloudOf(202).keys()].filter((k) => k.startsWith("sync")), [], "no copies in the cloud");
+  await bob.close();
+  assert.equal(bob.device.glass_local, undefined, "no mirror on the device");
+  assert.equal(bob.device.glass_words, undefined);
+  assert.equal(bob.secure.glass_words, undefined, "no words in secure storage");
+  assert.deepEqual(Object.keys(bob.storage.local).filter((k) => k.startsWith("glass_")), [], "nothing in the page's storage");
+  await bob.open();
+  assert.equal(await bob.call("hasStoredWallet"), false);
+  assert.equal(await bob.call("walletSynced"), false, "nothing to open with the words");
+  await bob.call("createWallet");
+  assert.equal(await balance(bob), DEMO, "a fresh wallet");
+
+  // Alice was told, sealed under Bob's old key: Bob stays a contact with
+  // nothing left to pay him by.
+  await until(async () => (await contact(alice, "tg:202"))?.gone, { timeout: 20000, what: "Alice to hear Bob deleted his wallet" });
+  assert.equal((await contact(alice, "tg:202")).key, null);
+  assert.ok(alice.events.some((e) => e.type === "contact_gone" && e.name === "Bob"));
+  assert.ok(fake.sent.some((m) => m.chat_id === 101 && m.text === "Bob deleted their wallet. Payments to them stop until they add you again."), "Alice was notified");
+  await assert.rejects(alice.call("payTo", "tg:202", 1, ""), "no paying a deleted wallet");
+
+  // Bob adds Alice again from his new wallet: her entry for him takes the
+  // new key and a request of the new wallet, and says he has a new wallet.
+  fake.update({ chat: { id: 202, type: "private" }, from: { id: 202, first_name: "Bob" }, users_shared: { request_id: 1, users: [{ user_id: 101, first_name: "Alice" }] } });
+  await until(async () => (await contact(alice, "tg:202"))?.key && (await contact(bob, "tg:101"))?.key, { timeout: 60000, what: "Bob and Alice to pair again" });
+  const renewed = await contact(alice, "tg:202");
+  assert.notEqual(renewed.key, before.key, "Bob's new wallet's key");
+  assert.equal(renewed.gone, false);
+  assert.ok(renewed.renewed, "marked as a new wallet");
+  assert.ok(alice.events.some((e) => e.type === "contact_renewed" && e.name === "Bob"));
+  const after = await storedContact(alice, "tg:202");
+  assert.ok(after.spare && after.spare !== before.spare, "the old wallet's request is gone");
+  assert.equal((await contact(bob, "tg:101")).renewed, null, "Alice's wallet is the one Bob knew");
 });

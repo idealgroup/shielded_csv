@@ -176,7 +176,7 @@ test("backup retains staged payloads without serials from the old app", async ()
   const f = fixture({ stored: new Map([[PENDING, JSON.stringify([{ push: proof(21), serial: 21 }])]]) });
   Object.assign(f.context, {
     CHAT_CONTACTS_KEY: "contacts", PAID_REQUESTS_KEY: "paid", PAYMENT_ROUTES_KEY: "routes",
-    CHAT_PROOFS_KEY: "proofs", CHAT_ASKS_KEY: "asks", CHAT_INBOX_KEY: "inbox", GIVEN_KEY: "given",
+    CHAT_PROOFS_KEY: "proofs", CHAT_ASKS_KEY: "asks", CHAT_INBOX_KEY: "inbox", GIVEN_KEY: "given", GIVEN_TO_KEY: "given_to",
     TextEncoder, toBase64: (bytes) => Buffer.from(bytes).toString("base64"),
     serialized: async (fn) => fn(),
     requireWallet: () => ({ export_keyfile: async () => Uint8Array.from([1, 2, 3]) }),

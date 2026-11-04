@@ -28,6 +28,7 @@ import wasmUrl from "../pkg/glass_wallet_bg.wasm";
 import { DEMO_STARTING_BALANCE } from "./demo.js";
 import { parseRequest as readRequest, withChat, withReply } from "../../xdc/bech32m.mjs";
 import { claimId, latestState, openSync, pushDigest, sealSync, syncKey, winnerOf } from "./wallet-sync.js";
+import * as courierBox from "./courier-inbox.js";
 
 const network = JSON.parse(document.getElementById("network").textContent);
 // The bridge variant of the mini-app (`BRIDGE`, a build-time define; see
@@ -62,7 +63,8 @@ function couriersUsed() {
 }
 // Over the bridge every call is a round trip through the chat relay, so the
 // cycle runs seldom, and only while the app is on screen.
-const BACKGROUND_MS = BRIDGE ? 20000 : 4000;
+// Telegram's Mini App calls the node itself, so it cycles oftener.
+const BACKGROUND_MS = TG ? 8000 : BRIDGE ? 20000 : 4000;
 // Where the wasm wallet keeps its keyfile (`KEYFILE_KEY` in crates/wallet-wasm).
 const KEYFILE_KEY = "glass_wallet_keyfile";
 // Per tab (sessionStorage): two tabs taking from one shared list could hand
@@ -198,7 +200,8 @@ async function ensureReady() {
   if (!ready) {
     // In the webxdc sandbox the page has no origin to speak of: the wasm is
     // fetched by its relative path.
-    ready = init({ module_or_path: BRIDGE ? wasmUrl : new URL(wasmUrl, location.origin) }).catch((err) => {
+    // (The tests hand the wasm over as bytes.)
+    ready = init({ module_or_path: BRIDGE || typeof wasmUrl !== "string" ? wasmUrl : new URL(wasmUrl, location.origin) }).catch((err) => {
       ready = null;
       throw err;
     });
@@ -240,7 +243,7 @@ function load(instance) {
   wallet = instance;
   // Only the device holding the wallet handles what comes in; another one
   // shows the wallet as the holder last left it in the chat.
-  if (BRIDGE && canWork()) {
+  if (canWork()) {
     drainPushes();
     settleProofs().catch(() => {});
   }
@@ -294,6 +297,7 @@ function startBackground() {
   const tick = async () => {
     const last = Number(localStorage.getItem(CYCLED_KEY)) || 0;
     if (!chasing && (document.visibilityState === "visible" || (!BRIDGE && Date.now() - last > 3 * BACKGROUND_MS))) {
+      await pollCourier().catch(() => {});
       await cycle().catch(() => {});
       localStorage.setItem(CYCLED_KEY, String(Date.now()));
     }
@@ -332,6 +336,8 @@ async function cycle() {
   // Recover the request-to-transfer links before publishing or delivering
   // anything left behind by an interrupted pay call.
   if (BRIDGE) await step(() => recoverPaymentRoutes(w));
+  // Courier contacts whose spare paid this wallet get a new one.
+  await refillSpares(await step(() => w.history())).catch(() => {});
   // Coins a payment made whose publishing failed before it signed a sigil
   // (the vRPC or the publisher out of reach): publish them now, as that
   // payment meant to.
@@ -358,7 +364,11 @@ async function cycle() {
   // delivered even when the ledger state cannot move up.
   await step(() => w.update_ledger_state()).catch(() => {});
   const history = await step(() => w.history());
-  for (const t of history.filter((t) => t.direction === "sent" && t.status === "confirmed" && t.courier)) {
+  // Bridge variant: a payment to a request naming a chat address goes to
+  // that wallet through the relay (a Telegram request names the courier
+  // too, for payers with no relay: the relay is the one that notifies).
+  const byRelay = (t) => BRIDGE && !!safeRead(paidRequests()[String(t.id)])?.chat;
+  for (const t of history.filter((t) => t.direction === "sent" && t.status === "confirmed" && t.courier && !byRelay(t))) {
     try {
       await step(() => w.deliver(BigInt(t.id), { courier: t.courier }));
     } catch {
@@ -367,17 +377,21 @@ async function cycle() {
     }
   }
   if (BRIDGE) {
-    // A confirmed payment to a request that named no courier but a chat
-    // address: its proof goes to the payee's wallet through the bridge,
-    // sealed, then the payment is marked delivered.
-    for (const t of history.filter((t) => t.direction === "sent" && t.status === "confirmed" && !t.courier)) {
+    // A confirmed payment to a request that named a chat address: its proof
+    // goes to the payee's wallet through the bridge, sealed, then the
+    // payment is marked delivered.
+    for (const t of history.filter((t) => t.direction === "sent" && t.status === "confirmed" && (!t.courier || byRelay(t)))) {
       const request = paidRequests()[String(t.id)];
       const to = request ? safeRead(request) : null;
       if (!to?.chat) continue;
       try {
         const proof = await step(() => w.coin_proof(BigInt(t.id)));
         await relay(to.chat, to.reply, "proof", { proof, amount: Number(t.amount), ref: paymentRef(t) }, to.key);
-        await step(() => w.deliver(BigInt(t.id), "download"));
+        // To the courier the request names as well, if any: a payee who
+        // has not added this wallet drops a relayed proof (it cannot tell
+        // whose it is), and collects the courier's. Credited once.
+        if (t.courier) await step(() => w.deliver(BigInt(t.id), { courier: t.courier })).catch(() => step(() => w.deliver(BigInt(t.id), "download")));
+        else await step(() => w.deliver(BigInt(t.id), "download"));
         emitWalletEvent({ type: "payment_delivered", transfer_id: String(t.id) });
       } catch {
         if (wallet !== w) return;
@@ -662,20 +676,22 @@ async function getHistory(limit = 20) {
           recipient: null,
         }))
     : [];
+  const paidToMap = readJson(PAID_TO_KEY, {});
   const transfers = history.map((t) => {
     const incoming = t.direction === "received";
     // Bridge variant: whom a sent payment is for, by the request it paid,
     // and whether its proof has reached them; whom a received one is from,
     // by the address it landed on (`given`).
     const paid = BRIDGE && !incoming ? safeRead(paidRequests()[String(t.id)]) : null;
-    const payer = BRIDGE && incoming ? (given()[t.counterparty] ?? null) : null;
+    const payer = incoming ? (given()[t.counterparty] ?? null) : null;
+    const paidTo = incoming ? null : chatContacts()[paidToMap[String(t.id)]]?.name ?? null;
     return {
       id: String(t.id),
       direction: incoming ? "INCOMING" : "OUTGOING",
       amount: Number(t.amount),
       status: ["confirmed", "delivered", "delivery_failed"].includes(t.status) ? "COMPLETED" : "PENDING",
       handed: incoming || ["delivered", "delivery_failed"].includes(t.status),
-      payee: paid?.chat ? (contactAt(paid.chat)?.name ?? null) : null,
+      payee: (paid?.chat ? (contactAt(paid.chat)?.name ?? null) : null) ?? paidTo,
       payer,
       courier: t.courier ?? null,
       counterparty: t.counterparty,
@@ -881,6 +897,7 @@ async function payLightningInvoice({ invoice, amount_sats } = {}) {
   const payment = await payWithRoutes([{ to, amount, download: !request.courier }]);
   const id = String(payment.ids[0]);
   if (BRIDGE) chase(id);
+  else leaveInbox([to]);
   return { id, transfer_id: id, status: "PENDING" };
 }
 
@@ -1030,6 +1047,17 @@ function paidRequests() {
   }
 }
 
+// A request from the inbox, once paid, leaves it (the bridge variant's
+// `rememberPaid` does this for it).
+function leaveInbox(requests) {
+  const paid = new Set(requests);
+  const left = chatInbox().filter((e) => !paid.has(e.request));
+  if (left.length !== chatInbox().length) {
+    keepInbox(left);
+    emitWalletEvent({ type: "inbox_changed" });
+  }
+}
+
 function rememberPaid(byId) {
   if (!BRIDGE) return;
   const all = { ...paidRequests(), ...byId };
@@ -1058,6 +1086,7 @@ async function payMany(recipients) {
   );
   const payment = await payWithRoutes(items);
   const ids = payment.ids.map(String);
+  if (!BRIDGE) leaveInbox(items.map((i) => i.to));
   return ids;
 }
 
@@ -1107,8 +1136,9 @@ function mint(amount) {
 // the owner's bot is paired with other bots and keeps the requests they
 // sent. In the bridge variant (`BRIDGE`) this wallet keeps them itself:
 // contacts are cards forwarded to the bridge, requests and proofs arrive
-// sealed through it. The browser wallet has none of this; the app shows it
-// only in the mini-app.
+// sealed through it. The browser wallet keeps the same lists for its
+// contacts through the courier ("Contacts through the courier" below), which
+// the Telegram wallet has as well.
 
 // Contacts: `{ [addr]: { name, key, bridge } }`, from cards the owner
 // forwarded to the bridge, which pushes `{ contact }`. The key is trusted
@@ -1205,16 +1235,26 @@ function keepInbox(list) {
 }
 
 // `[{ id, name }]`, the id being the contact's chat address.
+// `route`: "courier" for a contact reached through the courier, "chat"
+// otherwise; `waiting` while a courier contact has not answered (their
+// wallet has not opened since this one opened their link).
 function contacts() {
-  if (!BRIDGE) return [];
   return Object.entries(chatContacts())
-    .map(([addr, c]) => ({ id: addr, name: c.name || addr, key: c.key ?? null, bridge: c.bridge ?? null }))
+    .map(([addr, c]) => ({
+      id: addr,
+      name: c.name || addr,
+      key: c.key ?? null,
+      bridge: c.bridge ?? null,
+      gone: !!c.gone,
+      renewed: c.renewed ?? null,
+      route: isCourierContact(addr) ? "courier" : "chat",
+      waiting: isCourierContact(addr) && !!c.key && !c.inbox,
+    }))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
 // In the shape the UI's banners take: `from` is the sender's name.
 function inbox() {
-  if (!BRIDGE) return [];
   return chatInbox().map((e) => ({ id: e.id, from: e.name || e.from || "", amount: e.amount, memo: e.memo, request: e.request, untrusted: !e.trusted, created: e.created ?? null }));
 }
 
@@ -1306,7 +1346,23 @@ function ready_then(fn) {
 // under `from_key` was made by whoever holds that key.
 const RELAY_INFO = "shielded-wallet relay v1";
 
-async function relayKey(peerKey) {
+// Per wallet and contact key: the courier inbox tries every courier
+// contact's key on every message.
+const relayKeys = new WeakMap();
+
+function relayKey(peerKey) {
+  const w = requireWallet();
+  if (!relayKeys.has(w)) relayKeys.set(w, new Map());
+  const keys = relayKeys.get(w);
+  if (!keys.has(peerKey)) {
+    const derived = deriveRelayKey(peerKey);
+    keys.set(peerKey, derived);
+    derived.catch(() => keys.delete(peerKey));
+  }
+  return keys.get(peerKey);
+}
+
+async function deriveRelayKey(peerKey) {
   const secret = await serialized(() => requireWallet().shared_secret(peerKey));
   const ikm = Uint8Array.from(secret.match(/../g).map((h) => parseInt(h, 16)));
   const base = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveKey"]);
@@ -1348,6 +1404,7 @@ async function open(peerKey, kind, box) {
 // reaches it) when it is not on this bridge.
 async function relay(to, via, kind, payload, peerKey) {
   if (!peerKey) throw new Error("No messaging key is known for that contact");
+  if (isCourierContact(to)) return courierRelay(to, kind, payload, peerKey);
   const from_key = await serialized(() => requireWallet().message_pubkey());
   const box = await seal(peerKey, kind, payload);
   // `to_key` lets the bridge find them when their address has changed
@@ -1357,19 +1414,24 @@ async function relay(to, via, kind, payload, peerKey) {
 
 // A fresh request of this wallet, stamped and signed: for `amount` with
 // `memo`, or for any amount (a spare a contact keeps to pay us by).
+// Signed in every build: a contact's wallet takes a request only under the
+// key it knows them by. (The browser wallet's own requests, shown to anyone,
+// stay unsigned: a key on them would link them all.)
 function freshRequest(amount, memo) {
   return serialized(async () => {
     const w = requireWallet();
-    return stamped(w, withCourier(await w.new_request(amount ? BigInt(amount) : undefined, memo || undefined)));
+    const request = stamped(w, withCourier(await w.new_request(amount ? BigInt(amount) : undefined, memo || undefined)));
+    return BRIDGE ? request : w.sign_request(request);
   });
 }
 
 // Ask a contact for a payment: a fresh request for `amount` with `memo`,
 // stamped and signed, sealed to them.
 async function requestFrom(addr, amount, memo) {
-  if (!BRIDGE) throw new Error("Only the chat wallet can ask a contact");
   const contact = chatContacts()[addr];
   if (!contact) throw new Error("That contact is not known");
+  if (contact.gone) throw new Error(`${contact.name || addr} deleted their wallet`);
+  if (isCourierContact(addr) && !contact.inbox) throw new Error(`${contact.name || addr}'s wallet has not answered yet: once they open it, try again`);
   const request = await freshRequest(amount, memo);
   noteGiven(request, contact.name || addr);
   await relay(addr, contact.bridge, "request", { request }, contact.key);
@@ -1418,17 +1480,18 @@ function openAsk(addr) {
 // still pays, and a second slide for the same contact meanwhile is refused
 // rather than paying twice.
 async function payTo(addr, amount, memo) {
-  if (!BRIDGE) throw new Error("Only the chat wallet can pay a contact");
   const contact = chatContacts()[addr];
   if (!contact) throw new Error("That contact is not known");
   const sum = Number(amount || 0);
   if (!Number.isSafeInteger(sum) || sum <= 0) throw new Error("amount_sats is required");
   const name = contact.name || addr;
+  if (contact.gone) throw new Error(`${name} deleted their wallet: they can add you again from their new one`);
+  if (isCourierContact(addr) && !contact.inbox) throw new Error(`${name}'s wallet has not answered yet: once they open it, try again`);
   // A fresh card can refill the spare while an earlier ask still awaits
   // its answer. Preserve it: that outstanding intent will pay the answer.
   if (openAsk(addr)) throw new Error(`Still waiting on ${name}'s wallet: it is paid as soon as they answer, so no need to send again`);
   const spare = takeSpare(addr, contact);
-  if (spare) return payLightningInvoice({ invoice: spare, amount_sats: sum });
+  if (spare) return notePaidTo(addr, await payLightningInvoice({ invoice: spare, amount_sats: sum }));
   const arriving = new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       asked.delete(addr);
@@ -1444,7 +1507,7 @@ async function payTo(addr, amount, memo) {
   await relay(addr, contact.bridge, "ask", { ask: true, amount: sum, memo: memo || null }, contact.key);
   const request = await arriving;
   keepAsks(Object.fromEntries(Object.entries(openAsks()).filter(([a]) => a !== addr)));
-  return payLightningInvoice({ invoice: request, amount_sats: sum });
+  return notePaidTo(addr, await payLightningInvoice({ invoice: request, amount_sats: sum }));
 }
 
 // A contact's request after the wait for it ended: paid by itself when
@@ -1485,6 +1548,11 @@ function takeIn(request, from, name, trustedKey) {
 // card forwarded one way pairs both wallets. Marked on the contact.
 async function sendOwnCard(addr, contact) {
   try {
+    if (isCourierContact(addr)) {
+      await relay(addr, null, "card", await courierCard(contact.name || addr, addr), contact.key);
+      keepContacts({ ...chatContacts(), [addr]: { ...chatContacts()[addr], carded: true } });
+      return;
+    }
     const key = await serialized(() => requireWallet().message_pubkey());
     const request = await freshRequest();
     noteGiven(request, contact.name || addr);
@@ -1495,10 +1563,7 @@ async function sendOwnCard(addr, contact) {
 
 // Answer an ask: a fresh request for what they offer, sealed back to them.
 async function answerAsk(addr, contact, { amount, memo }) {
-  const request = await serialized(async () => {
-    const w = requireWallet();
-    return stamped(w, withCourier(await w.new_request(amount ? BigInt(amount) : undefined, memo || undefined)));
-  });
+  const request = await freshRequest(amount, memo);
   noteGiven(request, contact.name || addr);
   await relay(addr, contact.bridge, "request", { request }, contact.key);
 }
@@ -1517,11 +1582,25 @@ function given() {
   }
 }
 
-function noteGiven(request, name) {
+// And to which contact (`GIVEN_TO_KEY`, address → contact address), for a
+// courier contact: a payment landing there used up the spare they hold, so
+// a new one goes back to them (`refillSpares`).
+const GIVEN_TO_KEY = "glass_chat_given_to";
+
+function givenTo() {
+  try {
+    return JSON.parse(localStorage.getItem(GIVEN_TO_KEY)) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+function noteGiven(request, name, addr = null) {
   const address = safeRead(request)?.address;
   if (!address || !name) return;
   try {
     localStorage.setItem(GIVEN_KEY, JSON.stringify({ ...given(), [address]: name }));
+    if (addr) localStorage.setItem(GIVEN_TO_KEY, JSON.stringify(Object.fromEntries(Object.entries({ ...givenTo(), [address]: addr }).slice(-500))));
   } catch {}
 }
 
@@ -1660,11 +1739,15 @@ async function onBridgePush(push) {
     if (!addr) return;
     const known = chatContacts()[addr];
     const spare = typeof payload.request === "string" && safeRead(payload.request)?.key === payload.key ? payload.request : known?.spare || null;
+    // A courier contact's card names their inbox; the first one, after
+    // opening their link, completes the pairing.
+    const inbox = isCourierContact(addr) ? (inboxOf(payload.inbox) ?? known?.inbox ?? null) : undefined;
     keepContacts({
       ...chatContacts(),
-      [addr]: { ...known, name: String(payload.name || push.name || addr), key: payload.key, bridge: payload.bridge || known?.bridge || null, carded: true, spare },
+      [addr]: { ...known, name: String(payload.name || known?.name || push.name || addr).slice(0, 64), key: payload.key, bridge: payload.bridge || known?.bridge || null, carded: true, spare, ...(inbox !== undefined ? { inbox } : {}) },
     });
     emitWalletEvent({ type: "contacts_changed" });
+    if (isCourierContact(addr) && !known?.inbox && inbox) emitWalletEvent({ type: "contact_added", addr, name: chatContacts()[addr].name });
   } else if (push.kind === "pending" && trusted && Number.isSafeInteger(payload.amount) && payload.amount > 0 && typeof payload.ref === "string") {
     // A contact's payment the publisher has promised to publish: shown as
     // incoming until its proof comes, never in the balance.
@@ -1680,6 +1763,17 @@ async function onBridgePush(push) {
     // Sending the reply is the point of this update. Keep it staged if
     // relay fails so the next drain can try again.
     await answerAsk(from, contact, payload);
+  } else if (push.kind === "gone" && trusted) {
+    // The contact deleted their wallet (sealed under its key, so from it):
+    // they stay a contact by name, with nothing left to pay them by. Their
+    // announced payments will not come, and their requests would pay a
+    // wallet no one holds. Pairing again gives them a new key.
+    keepContacts({ ...chatContacts(), [from]: { ...contact, key: null, spare: null, carded: false, gone: Date.now() } });
+    keepIncomingByRelay(incomingByRelay().filter((e) => e.from !== from));
+    keepInbox(chatInbox().filter((e) => e.from !== from));
+    emitWalletEvent({ type: "contacts_changed" });
+    emitWalletEvent({ type: "inbox_changed" });
+    emitWalletEvent({ type: "contact_gone", addr: from, name: contact.name || push.name || from });
   }
 }
 
@@ -1756,10 +1850,24 @@ function cardOf(card) {
   return { key: card.key, spare };
 }
 
+// A contact paired again under another key has a new wallet (deleted and
+// made again, or another one on the account): its old standing request and
+// the requests it sent from the old wallet go, as they would pay a wallet
+// the contact no longer holds.
 function keepPaired(addr, name, card) {
   const known = chatContacts()[addr];
-  keepContacts({ ...chatContacts(), [addr]: { ...known, name: name || known?.name || addr, key: card.key, bridge: null, carded: true, spare: card.spare ?? known?.spare ?? null } });
+  const renewed = !!known && (known.key ? known.key !== card.key : !!known.gone);
+  const shown = name || known?.name || addr;
+  const spare = card.spare ?? (renewed ? null : (known?.spare ?? null));
+  const entry = { ...known, name: shown, key: card.key, bridge: null, carded: true, spare, renewed: renewed ? Date.now() : (known?.renewed ?? null) };
+  delete entry.gone;
+  keepContacts({ ...chatContacts(), [addr]: entry });
+  if (renewed) {
+    keepInbox(chatInbox().filter((e) => e.from !== addr || safeRead(e.request)?.key === card.key));
+    emitWalletEvent({ type: "inbox_changed" });
+  }
   emitWalletEvent({ type: "contacts_changed" });
+  if (renewed) emitWalletEvent({ type: "contact_renewed", addr, name: shown });
 }
 
 // The chooser's side: someone picked in Telegram's contact picker.
@@ -1812,6 +1920,340 @@ async function takeHelloDone(push) {
   keepHellos(left);
 }
 
+// Contacts through the courier (docs/wallet-contacts.md): any two wallets
+// with a courier, the browser's and Telegram's alike, outside the relay bot.
+// A contact link carries a secret and this wallet's messaging key; whoever
+// opens it posts their card, sealed to that key, into the link's mailbox,
+// and this wallet answers with its own card into their inbox. From then on
+// each writes into the other's inbox (courier-inbox.js): one mailbox an
+// hour, named from a secret in the card. The messages are those the relay
+// carries (card, request, ask, gone), sealed the same way, their kind
+// inside; proofs and heads-ups go by the courier the paid request names,
+// as for any payment. A courier contact is `c:<their messaging key>`:
+// `{ name, key, inbox: { courier, secret }, spare }`, `inbox` null until
+// their card has come.
+const INBOX_KEY = "glass_inbox";
+// `{ cursor, seen: { [mailbox]: { until, ids } } }`: the first hour not yet
+// read through, and the entries handled per mailbox, kept while the
+// mailbox can still change (`until`, an hour).
+const INBOX_SEEN_KEY = "glass_inbox_seen";
+// Links this wallet made: `[{ secret, courier, at }]`, read while they live.
+const LINKS_KEY = "glass_contact_links";
+// The name a card gives, outside Telegram (where it is the account's).
+const MY_NAME_KEY = "glass_my_name";
+// A payment to a courier contact, by payment id: whom it paid.
+const PAID_TO_KEY = "glass_chat_paid_to";
+// Received payments a new spare already went back for.
+const REFILLED_KEY = "glass_chat_refilled";
+// The hours a reader goes back for at most: the courier's lifetime.
+const INBOX_BACK_HOURS = 7 * 24;
+
+function isCourierContact(addr) {
+  return /^c:[0-9a-f]{64}$/.test(String(addr || ""));
+}
+
+function readJson(key, fallback) {
+  try {
+    return JSON.parse(localStorage.getItem(key)) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+// `{ courier, secret }`, if it is one.
+function inboxOf(value) {
+  if (!value || typeof value.secret !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(value.secret)) return null;
+  try {
+    const url = new URL(String(value.courier));
+    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    return { courier: url.href.replace(/\/+$/, ""), secret: value.secret };
+  } catch {
+    return null;
+  }
+}
+
+function courierOf() {
+  return network.courier || DEFAULT_COURIER || null;
+}
+
+// This wallet's inbox, made the first time a card needs it.
+function myInbox() {
+  const known = inboxOf(readJson(INBOX_KEY, null));
+  if (known) return known;
+  const courier = courierOf();
+  if (!courier) throw new Error("This wallet has no courier to keep an inbox at");
+  const made = { courier, secret: courierBox.newSecret() };
+  localStorage.setItem(INBOX_KEY, JSON.stringify(made));
+  return made;
+}
+
+function myName() {
+  return (TG && bridge.myName?.()) || String(readJson(MY_NAME_KEY, "") || "").slice(0, 64);
+}
+
+function setMyName(name) {
+  const clean = String(name || "").trim().slice(0, 64);
+  localStorage.setItem(MY_NAME_KEY, JSON.stringify(clean));
+  return clean;
+}
+
+// This wallet's card for a courier contact: its name, messaging key, inbox,
+// and a spare request signed by the key, noted as given to `addr`.
+async function courierCard(forName, addr) {
+  const key = await serialized(() => requireWallet().message_pubkey());
+  const request = await freshRequest();
+  noteGiven(request, forName, addr);
+  return { name: myName(), key, inbox: myInbox(), request };
+}
+
+// Into their inbox, this hour's mailbox. Not before their card named it.
+async function courierRelay(to, kind, payload, peerKey) {
+  const contact = chatContacts()[to];
+  const inbox = inboxOf(contact?.inbox);
+  if (!inbox) throw new Error(`${contact?.name || "Their"} wallet has not answered yet: once they open it, try again`);
+  const box = await seal(peerKey, kind, { ...payload, k: kind });
+  const mailbox = await courierBox.inboxMailbox(inbox.secret, courierBox.hourOf(Date.now()));
+  await courierBox.post(inbox.courier, mailbox, courierBox.inboxMessage(box));
+}
+
+function activeLinks() {
+  const list = readJson(LINKS_KEY, []);
+  return (Array.isArray(list) ? list : []).filter((l) => l && typeof l.secret === "string" && Date.now() - l.at < courierBox.LINK_MS && inboxOf(l));
+}
+
+// A contact link, open to whoever has it for a week: the page this wallet
+// runs on (the browser wallet's for the Telegram one, `network.wallet`),
+// this wallet's key and the name the card gives.
+async function makeContactLink(name) {
+  if (name !== undefined && !TG) setMyName(name);
+  const base = TG ? network.wallet : `${globalThis.location.origin}${globalThis.location.pathname}`;
+  if (!base) throw new Error("This build names no wallet page for contact links");
+  const key = await serialized(() => requireWallet().message_pubkey());
+  const { courier } = myInbox();
+  const secret = courierBox.newSecret();
+  localStorage.setItem(LINKS_KEY, JSON.stringify([...activeLinks(), { secret, courier, at: Date.now() }]));
+  pollCourier().catch(() => {});
+  return courierBox.contactLink(base, { secret, key, name: myName(), courier });
+}
+
+// Someone's contact link, opened here: they become a contact at once (by
+// the key and name the link gives), waiting for their card; this wallet's
+// card goes into the link's mailbox for them. `{ addr, name }`.
+async function acceptContactLink(text) {
+  const link = courierBox.readContactLink(text);
+  if (!link) throw new Error("Not a contact link");
+  const mine = await serialized(() => requireWallet().message_pubkey());
+  if (link.key === mine) throw new Error("That is your own contact link: send it to someone");
+  const courier = link.courier || courierOf();
+  if (!courier) throw new Error("This wallet has no courier to reach them through");
+  const addr = `c:${link.key}`;
+  const known = chatContacts()[addr];
+  const name = known?.name || link.name || "New contact";
+  if (known?.inbox && known.key === link.key) return { addr, name, known: true };
+  keepContacts({ ...chatContacts(), [addr]: { ...known, name, key: link.key, inbox: null, spare: null, carded: true, gone: null } });
+  emitWalletEvent({ type: "contacts_changed" });
+  const card = await courierCard(name, addr);
+  const box = await seal(link.key, "card", { ...card, k: "card" });
+  const body = await courierBox.sealIntro(link.secret, { v: 1, from_key: mine, box });
+  await courierBox.post(courier, await courierBox.linkMailbox(link.secret), body);
+  pollCourier().catch(() => {});
+  return { addr, name, known: false };
+}
+
+function inboxSeen() {
+  const state = readJson(INBOX_SEEN_KEY, {});
+  return { cursor: Number.isSafeInteger(state.cursor) ? state.cursor : null, seen: state.seen && typeof state.seen === "object" ? state.seen : {} };
+}
+
+function keepSeen(state) {
+  const now = courierBox.hourOf(Date.now());
+  const seen = Object.fromEntries(Object.entries(state.seen).filter(([, v]) => v && v.until >= now));
+  localStorage.setItem(INBOX_SEEN_KEY, JSON.stringify({ cursor: state.cursor, seen }));
+}
+
+// Each entry of `mailbox` not handled yet, to `take` (bytes), oldest first;
+// noted handled once `take` is through. `until`: the hour after which the
+// mailbox changes no more.
+async function readMailbox(courier, mailbox, until, take) {
+  const entries = await courierBox.list(courier, mailbox);
+  for (const entry of entries) {
+    const state = inboxSeen();
+    const done = state.seen[mailbox]?.ids ?? [];
+    if (done.includes(entry.id)) continue;
+    const bytes = await courierBox.fetchEntry(courier, mailbox, entry.id);
+    await take(bytes).catch(() => {});
+    const after = inboxSeen();
+    const ids = after.seen[mailbox]?.ids ?? [];
+    keepSeen({ ...after, seen: { ...after.seen, [mailbox]: { until, ids: [...ids, entry.id] } } });
+  }
+}
+
+// An inbox message: the box opened under each courier contact's key in turn;
+// the one it opens under sent it. Staged and handled as a relayed push.
+async function takeInboxMessage(bytes) {
+  const box = courierBox.readInboxMessage(bytes);
+  if (!box) return;
+  for (const [addr, contact] of Object.entries(chatContacts())) {
+    if (!isCourierContact(addr) || !contact?.key) continue;
+    let payload;
+    try {
+      payload = await open(contact.key, "", box);
+    } catch {
+      continue;
+    }
+    if (typeof payload?.k !== "string") return;
+    await handlePush({ kind: payload.k, box, from_key: contact.key, from: addr, name: contact.name || "" });
+    return;
+  }
+}
+
+// A card someone posted after opening one of this wallet's links: they
+// become a contact, and this wallet's card goes into their inbox.
+async function takeIntro(bytes, link) {
+  const intro = await courierBox.openIntro(link.secret, bytes);
+  const fromKey = String(intro?.from_key || "");
+  if (intro?.v !== 1 || !/^[0-9a-f]{64}$/.test(fromKey) || typeof intro.box !== "string") return;
+  if (fromKey === (await serialized(() => requireWallet().message_pubkey()))) return;
+  const card = await open(fromKey, "card", intro.box);
+  if (card?.key !== fromKey) return;
+  const inbox = inboxOf(card.inbox);
+  if (!inbox) return;
+  const addr = `c:${fromKey}`;
+  const known = chatContacts()[addr];
+  const spare = typeof card.request === "string" && safeRead(card.request)?.key === fromKey ? card.request : null;
+  const name = String(card.name || known?.name || "New contact").slice(0, 64);
+  keepContacts({ ...chatContacts(), [addr]: { ...known, name, key: fromKey, inbox, spare: spare ?? known?.spare ?? null, carded: true, gone: null } });
+  emitWalletEvent({ type: "contacts_changed" });
+  if (!known?.inbox) emitWalletEvent({ type: "contact_added", addr, name });
+  await relay(addr, null, "card", await courierCard(name, addr), fromKey);
+}
+
+// Read this wallet's inbox (the hours since it was last read through, and
+// the last one again, for a sender's clock a little behind) and the
+// mailboxes of its live links. Once at a time.
+let courierReading = null;
+
+function pollCourier() {
+  if (courierReading) return courierReading;
+  courierReading = (async () => {
+    if (!wallet || !canWork() || deleting) return;
+    drainPushes();
+    const inbox = inboxOf(readJson(INBOX_KEY, null));
+    const now = courierBox.hourOf(Date.now());
+    if (inbox) {
+      const { cursor } = inboxSeen();
+      const from = Math.max(cursor ?? now - 1, now - INBOX_BACK_HOURS);
+      // A long absence is caught up a day at a time, a cycle each.
+      const to = Math.min(now, from + 24);
+      for (let hour = from; hour <= to; hour++) {
+        const mailbox = await courierBox.inboxMailbox(inbox.secret, hour);
+        await readMailbox(inbox.courier, mailbox, hour + 2, takeInboxMessage);
+      }
+      keepSeen({ ...inboxSeen(), cursor: to === now ? now - 1 : to + 1 });
+    }
+    for (const link of activeLinks()) {
+      const mailbox = await courierBox.linkMailbox(link.secret);
+      await readMailbox(link.courier, mailbox, courierBox.hourOf(link.at + courierBox.LINK_MS) + 1, (bytes) => takeIntro(bytes, link));
+    }
+  })().finally(() => {
+    courierReading = null;
+  });
+  return courierReading;
+}
+
+// Telegram: the link into Telegram's share sheet, with a line.
+async function shareContactLink(link) {
+  if (!TG) throw new Error("Only the Telegram wallet shares through Telegram");
+  await bridge.call("share", { link, text: "Add me as a contact in Shielded Wallet (test coins only): open this in your wallet." });
+}
+
+function readContactLink(text) {
+  return courierBox.readContactLink(text);
+}
+
+function notePaidTo(addr, payment) {
+  const id = String(payment?.id ?? "");
+  if (id) localStorage.setItem(PAID_TO_KEY, JSON.stringify(Object.fromEntries(Object.entries({ ...readJson(PAID_TO_KEY, {}), [id]: addr }).slice(-500))));
+  return payment;
+}
+
+// A payment from a courier contact landed on the spare they held: a new
+// spare goes back to them, in a card, so they can pay again without asking.
+async function refillSpares(history) {
+  const to = givenTo();
+  const done = new Set(readJson(REFILLED_KEY, []));
+  for (const t of history.filter((t) => t.direction === "received" && !done.has(String(t.id)))) {
+    const addr = to[t.counterparty];
+    done.add(String(t.id));
+    localStorage.setItem(REFILLED_KEY, JSON.stringify([...done].slice(-500)));
+    const contact = addr && chatContacts()[addr];
+    if (contact?.key && contact.inbox && !contact.gone) await sendOwnCard(addr, contact);
+  }
+}
+
+// Delete (Telegram): the wallet goes from this Telegram account, here and in
+// Telegram's cloud. No more copies or pushes; what is in flight finishes;
+// each contact gets a sealed `gone`; the host clears Telegram's storages and the bot's mailbox; then the
+// keyfile, its copy for other tabs, and the app's own storage go, and the
+// page starts again at Create. Its coins go with it: the words alone do not
+// hold a balance.
+let deleting = false;
+
+async function deleteWallet() {
+  if (!TG) throw new Error("Only the Telegram wallet deletes itself from the app");
+  deleting = true;
+  stopBackground();
+  if (syncTimer) clearTimeout(syncTimer);
+  syncTimer = null;
+  setSyncMode("none");
+  await queue;
+  await publishing;
+  // Each contact is told, sealed under this wallet's key, so their wallet
+  // stops paying this one; a contact the bot cannot reach is passed over.
+  for (const [addr, c] of Object.entries(chatContacts())) {
+    if (c?.key && (/^tg:\d+$/.test(addr) || (isCourierContact(addr) && c.inbox))) await relay(addr, null, "gone", {}, c.key).catch(() => {});
+  }
+  await bridge.forgetWallet();
+  await ensureReady();
+  await serialized(async () => {
+    GlassWallet.clear_keyfile();
+  });
+  await shared
+    .then(
+      (db) =>
+        new Promise((resolve, reject) => {
+          const tx = db.transaction("keyfile", "readwrite");
+          tx.objectStore("keyfile").delete("latest");
+          tx.oncomplete = resolve;
+          tx.onerror = () => reject(tx.error);
+        }),
+    )
+    .catch(() => {});
+  const keys = [];
+  for (let i = 0; i < localStorage.length; i++) keys.push(localStorage.key(i));
+  for (const key of keys) if (key?.startsWith("glass_")) localStorage.removeItem(key);
+  sessionStorage.removeItem(NEXT_REQUEST_KEY);
+  wallet?.free?.();
+  wallet = null;
+  globalThis.location?.reload?.();
+}
+
+// Invite (Telegram): an open link from the bot, good for a week, shared
+// through Telegram's share sheet into any chat. Whoever starts the bot with
+// it gets this wallet as a contact (the bot puts `{ picked }` in their
+// mailbox, and the two wallets pair as through the picker).
+async function inviteFriends() {
+  if (!TG) throw new Error("Only the Telegram wallet makes invite links");
+  return bridge.call("invite");
+}
+
+// Scan (Telegram): Telegram's own QR scanner; the text it read, or "" when
+// closed without one.
+async function scanCode() {
+  if (!TG) throw new Error("Only the Telegram wallet scans with Telegram");
+  return String((await bridge.call("scan")) || "");
+}
+
 // Add contact (Telegram): the bot shows Telegram's contact picker in its
 // chat; the app closes so the picker is in view. The person picked comes
 // back through the mailbox as `{ picked }`.
@@ -1851,7 +2293,8 @@ async function backupKey(words, salt) {
 // What a backup carries beside the keyfile: contacts and spare requests,
 // sent payment routes (including an interrupted send), staged incoming
 // pushes and proofs, open asks, the inbox, and requests issued.
-const BACKUP_KEYS = [CHAT_CONTACTS_KEY, PAID_REQUESTS_KEY, PAYMENT_ROUTES_KEY, PUSH_PENDING_KEY, CHAT_PROOFS_KEY, CHAT_ASKS_KEY, CHAT_INBOX_KEY, GIVEN_KEY, "glass_requests"];
+const BACKUP_KEYS = [CHAT_CONTACTS_KEY, PAID_REQUESTS_KEY, PAYMENT_ROUTES_KEY, PUSH_PENDING_KEY, CHAT_PROOFS_KEY, CHAT_ASKS_KEY, CHAT_INBOX_KEY, GIVEN_KEY, "glass_requests",
+  INBOX_KEY, INBOX_SEEN_KEY, LINKS_KEY, MY_NAME_KEY, PAID_TO_KEY, REFILLED_KEY, GIVEN_TO_KEY];
 
 // The plaintext: a JSON envelope, `{ v: 2, keyfile (base64), local }`. A
 // keyfile's bytes never start with `{`, so an older backup, the bare
@@ -2172,6 +2615,7 @@ function feedPushes() {
 // one, or always as the last state handed to a device taking over.
 function publishSnapshot(extra = {}) {
   publishing = publishing.then(async () => {
+    if (deleting) return;
     const state = currentState();
     if (state === null || (!extra.handover && state === lastSent)) return;
     const key = await currentSyncKey();
@@ -2464,6 +2908,8 @@ const gatedImportProof = gated(importProof);
 const gatedReceive = gated(receive);
 const gatedDeclineRequest = gated(declineRequest);
 const gatedShareProof = gated(shareProof);
+const gatedMakeContactLink = gated(makeContactLink);
+const gatedAcceptContactLink = gated(acceptContactLink);
 
 export {
   DEMO_STARTING_BALANCE,
@@ -2501,6 +2947,15 @@ export {
   walletSyncMode,
   takeOver,
   pickContact,
+  scanCode,
+  inviteFriends,
+  gatedMakeContactLink as makeContactLink,
+  gatedAcceptContactLink as acceptContactLink,
+  myName,
+  setMyName,
+  readContactLink,
+  shareContactLink,
+  deleteWallet,
   ensureReady,
   exportKeyfile,
   restoreKeyfile,

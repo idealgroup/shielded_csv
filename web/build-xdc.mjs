@@ -114,16 +114,19 @@ fs.rmSync(cssTmp);
 // The network: the wallet modules parse it at import. The bot variant needs
 // only its chain (the bot talks to the node); the bridge variant the node
 // URLs too, which route its calls through the bridge, and no courier (proofs
-// go by relay).
+// go by relay). The Telegram build keeps the courier: a Mini App has the
+// network, so its requests name the courier too and a browser wallet can
+// pay them (`--courier <url>` names another).
 const networkJson = { ...JSON.parse(fs.readFileSync(NETWORK, "utf8")), ...(CHAIN ? { chain: CHAIN } : {}) };
 if (!["local", "test", "main"].includes(networkJson.chain)) throw new Error(`unknown chain ${networkJson.chain}`);
 if (TELEGRAM) {
   networkJson.relay = option("--relay") ?? networkJson.relay;
   networkJson.bot = option("--bot") ?? networkJson.bot;
+  networkJson.courier = option("--courier") ?? networkJson.courier ?? null;
   if (!networkJson.relay) console.warn("warning: no relay bot URL (--relay): the app cannot reach other wallets");
 }
-const network = JSON.stringify(BRIDGE ? { ...networkJson, courier: null } : { chain: networkJson.chain }).replace(/</g, "\\u003c");
-console.log(`network: ${NETWORK}, chain ${networkJson.chain}${BRIDGE ? ", courier none" : ""}${TELEGRAM ? `, relay ${networkJson.relay ?? "none"}` : ""}`);
+const network = JSON.stringify(BRIDGE ? { ...networkJson, courier: TELEGRAM ? networkJson.courier : null } : { chain: networkJson.chain }).replace(/</g, "\\u003c");
+console.log(`network: ${NETWORK}, chain ${networkJson.chain}${BRIDGE ? `, courier ${(TELEGRAM && networkJson.courier) || "none"}` : ""}${TELEGRAM ? `, relay ${networkJson.relay ?? "none"}` : ""}`);
 
 fs.writeFileSync(
   path.join(DIST, "index.html"),

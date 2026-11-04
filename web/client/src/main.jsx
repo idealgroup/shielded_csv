@@ -28,6 +28,7 @@ import { Popover } from "./components/interior/popover";
 import { PressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { SlideToConfirm } from "./components/interior/slide-to-confirm";
+import { HoldToConfirm } from "./components/interior/hold-to-confirm";
 import { ValueFlash } from "./components/interior/value-flash";
 import { MnemonicInput, WORD_COUNT } from "./mnemonic-input.jsx";
 import { unsigned, withTerms } from "../../xdc/bech32m.mjs";
@@ -335,7 +336,10 @@ else if (earlyCreate) opened = wallet.createWallet();
 else if (wallet.hasStoredWallet()) opened = wallet.unlockStored();
 // No wallet here yet: one is made in the background as soon as the wasm is
 // in, so Create shows it at once, funded and with a request issued.
-let prepared = initialScreen === "login" ? wallet.createWallet() : null;
+// Not in Telegram: there a wallet made is saved to the device and to
+// Telegram's cloud at once, so one is made only when Create is tapped (a
+// wallet just deleted must not come back as a new one nobody asked for).
+let prepared = initialScreen === "login" && !TG ? wallet.createWallet() : null;
 prepared?.catch(() => {});
 
 // Icons (Material Symbols)
@@ -820,8 +824,11 @@ function PayContact({ contacts, onPick, label = "Pay a contact" }) {
   );
 }
 
-function ContactChooser({ contacts, onPick, title, trigger }) {
+function ContactChooser({ contacts: all, onPick, title, trigger }) {
   const [open, setOpen] = useState(false);
+  // A contact who deleted their wallet has nothing to pay or ask by, nor
+  // one whose wallet has not answered their link yet.
+  const contacts = all.filter((c) => !c.gone && !c.waiting);
   const addContact = (start) => {
     setOpen(false);
     start();
@@ -847,10 +854,10 @@ function ContactChooser({ contacts, onPick, title, trigger }) {
             <p className="text-[13.5px]">Send your wallet's card to someone in a chat; once they forward it to their wallet, you can ask them here.</p>
           )}
           <AddContact
-            render={(start) => (
-              <PressDepth onClick={() => addContact(start)} className="w-full justify-start! gap-2">
-                <Icon path={ADD_ICON} className="size-[14px]" />
-                Add contact
+            render={(start, label, icon) => (
+              <PressDepth key={label} onClick={() => addContact(start)} className="w-full justify-start! gap-2">
+                <Icon path={icon} className="size-[14px]" />
+                {label}
               </PressDepth>
             )}
           />
@@ -881,8 +888,167 @@ function sendContactCard() {
 // Add contact: the card goes to the chat the owner picks; `render(start)`
 // is the button. (The app never learns which chat was picked, so the card's
 // greeting is generic.)
+// Telegram: Add contact is Telegram's picker, and Invite shares an open
+// link (a week long) into a chat, a group too; whoever taps it gets a
+// wallet with this one as a contact. `render(start, label, icon)`.
+// Outside a chat, and in Telegram for wallets outside it: a contact link
+// to share, or someone's to open (ContactLinkHost).
 function AddContact({ render }) {
-  return render(sendContactCard);
+  const links = (
+    <>
+      {render(() => showContactLink({ mode: "share" }), "Share a contact link", SHARE_ICON)}
+      {render(() => showContactLink({ mode: "open" }), "Open a contact link", ADD_ICON)}
+    </>
+  );
+  if (!XDC) return links;
+  if (!TG) return render(sendContactCard, "Add contact", ADD_ICON);
+  return (
+    <>
+      {render(sendContactCard, "Add contact", ADD_ICON)}
+      {render(() => void wallet.inviteFriends().catch(() => {}), "Invite to the wallet", SHARE_ICON)}
+      {links}
+    </>
+  );
+}
+
+// Contact links (client-wallet.js, "Contacts through the courier"): one
+// dialog for the whole app, opened from Add contact and by a link the page
+// was opened with. `share`: this wallet's link (outside Telegram, with the
+// name its card gives); `open`: someone's link pasted; `accept`: the link
+// the page came with, `{ link }`, to accept under a name.
+const contactLinkListeners = new Set();
+function showContactLink(request) {
+  for (const listener of contactLinkListeners) listener(request);
+}
+
+function ContactLinkHost({ onNote }) {
+  const [request, setRequest] = useState(null);
+  useEffect(() => {
+    contactLinkListeners.add(setRequest);
+    return () => contactLinkListeners.delete(setRequest);
+  }, []);
+  return <ContactLinkDialog request={request} onClose={() => setRequest(null)} onNote={onNote} />;
+}
+
+function ContactLinkDialog({ request, onClose, onNote }) {
+  const mode = request?.mode ?? null;
+  const [name, setName] = useState("");
+  const [pasted, setPasted] = useState("");
+  const [link, setLink] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const { copy, status } = useCopyToClipboard();
+  const inviter = mode === "accept" ? wallet.readContactLink(request.link)?.name || "" : "";
+  useEffect(() => {
+    if (!mode) return;
+    setName(TG ? "" : wallet.myName());
+    setPasted("");
+    setLink("");
+    setError("");
+    setBusy(false);
+    // Telegram gives the name: the link is made at once.
+    if (mode === "share" && TG) make();
+  }, [request]);
+  const make = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      setLink(await wallet.makeContactLink(TG ? undefined : name));
+    } catch (e) {
+      setError(uiError(e, "Could not make a link"));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const accept = async (text) => {
+    setBusy(true);
+    setError("");
+    try {
+      if (!TG && name.trim()) wallet.setMyName(name);
+      const { name: added, known } = await wallet.acceptContactLink(text);
+      onClose();
+      onNote(known ? `${added} is already a contact` : `Added ${added}: you can pay them once their wallet answers`);
+    } catch (e) {
+      setError(uiError(e, "Could not open that link"));
+      setBusy(false);
+    }
+  };
+  const shareSheet = async () => {
+    try {
+      if (TG) await wallet.shareContactLink(link);
+      else await navigator.share({ text: CONTACT_LINK_TEXT, url: link });
+    } catch {}
+  };
+  const canShare = TG || (!!navigator.share && typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches);
+  const title = mode === "share" ? "Your contact link" : mode === "open" ? "Open a contact link" : inviter ? `${inviter} wants to add you` : "Someone wants to add you";
+  const nameField = !TG && (
+    <FloatingLabelInput label="Your name, as they see it" value={name} onChange={setName} maxLength={64} autoComplete="off" />
+  );
+  return (
+    <Modal open={!!mode} onClose={onClose} title={title}>
+      <div className="flex flex-col gap-3 text-[13.5px]">
+        {mode === "share" && !link && (
+          <>
+            <p>Anyone who opens it in their wallet, in a browser or in Telegram, becomes your contact, for a week from now. Send it in any chat, a group too.</p>
+            {nameField}
+            {!TG && (
+              <PressDepth onClick={make} disabled={busy} className="w-full">
+                {busy ? "Making…" : "Make link"}
+              </PressDepth>
+            )}
+            {TG && busy && <p>Making…</p>}
+          </>
+        )}
+        {mode === "share" && link && (
+          <>
+            <p className="break-all font-mono text-[11.5px]">{link}</p>
+            <div className="flex gap-2">
+              <PressDepth onClick={() => copy(link)} wrapperClassName="flex-1" className="w-full">
+                {status === "copied" ? "Copied" : "Copy"}
+              </PressDepth>
+              {canShare && (
+                <PressDepth onClick={shareSheet} wrapperClassName="flex-1" className="w-full">
+                  Share
+                </PressDepth>
+              )}
+            </div>
+            <p>{TG ? "In a browser it opens the browser wallet; someone with this Telegram wallet pastes it under Open a contact link." : "Someone with the Telegram wallet pastes it there, under Open a contact link."}</p>
+          </>
+        )}
+        {mode === "open" && (
+          <>
+            <FloatingLabelInput label="Contact link" value={pasted} onChange={setPasted} autoComplete="off" />
+            {nameField}
+            <PressDepth onClick={() => accept(pasted)} disabled={busy || !wallet.readContactLink(pasted)} className="w-full">
+              {busy ? "Adding…" : "Add contact"}
+            </PressDepth>
+          </>
+        )}
+        {mode === "accept" && (
+          <>
+            <p>{`Add ${inviter || "them"} as a contact, to pay and ask each other. They see your wallet only as a contact, never your other contacts.`}</p>
+            {nameField}
+            <PressDepth onClick={() => accept(request.link)} disabled={busy} className="w-full">
+              {busy ? "Adding…" : "Add contact"}
+            </PressDepth>
+          </>
+        )}
+        {error && <p className="text-red-600">{error}</p>}
+      </div>
+    </Modal>
+  );
+}
+
+const CONTACT_LINK_TEXT = "Add me as a contact in Shielded Wallet (test coins only):";
+
+// A contact link the page was opened with (outside Telegram): kept for the
+// wallet screen, which asks to accept it, and taken off the address bar.
+const CONTACT_LINK_OPENED = "glass_contact_link_opened";
+if (!XDC && /[#&]contact=/.test(globalThis.location?.hash || "")) {
+  try {
+    sessionStorage.setItem(CONTACT_LINK_OPENED, location.href);
+  } catch {}
+  history.replaceState(null, "", `${location.pathname}${location.search}`);
 }
 
 // Contacts (mini-app): a person button at the wallet's top right corner,
@@ -893,6 +1059,19 @@ function AddContact({ render }) {
 // `askNow`: on Request, a tap on a name asks them for what the page shows
 // (`askStart`: its amount and message), nothing more to fill in; on Activity
 // each name has Pay and Ask.
+// A contact's name, with "New wallet" under it for a week after they paired
+// again under another key.
+const RENEWED_SHOWN_MS = 7 * 24 * 3600 * 1000;
+function ContactName({ contact, className = "" }) {
+  const renewed = contact.renewed && Date.now() - contact.renewed < RENEWED_SHOWN_MS;
+  return (
+    <span className={`flex min-w-0 flex-col ${className}`}>
+      <span className="truncate font-medium">{contact.name}</span>
+      {renewed && <span className="text-[11.5px]">New wallet</span>}
+    </span>
+  );
+}
+
 function ContactsMenu({ contacts, onPay, onAsk, onAsked, askStart = null, askNow = false }) {
   const [open, setOpen] = useState(false);
   const [asking, setAsking] = useState(null);
@@ -928,14 +1107,19 @@ function ContactsMenu({ contacts, onPay, onAsk, onAsked, askStart = null, askNow
           <ul className="max-h-[260px] overflow-y-auto">
             {contacts.map((c) => (
               <li key={c.id} className="border-b border-black last:border-b-0 dark:border-white">
-                {askNow ? (
+                {c.gone || c.waiting ? (
+                  <div className="flex items-center justify-between gap-3 px-1.5 py-2">
+                    <span className="min-w-0 truncate text-[14px] font-medium">{c.name}</span>
+                    <span className="shrink-0 text-[12.5px]">{c.gone ? "Deleted their wallet" : "Waiting for their wallet"}</span>
+                  </div>
+                ) : askNow ? (
                   <PressDepth depth={0} tilt={2} onClick={pick(() => ask(c))} wrapperClassName="w-full" className="h-auto! w-full justify-between! rounded-none! border-0! px-1.5! py-2! text-left text-[14px]!">
-                    <span className="min-w-0 truncate font-medium">{c.name}</span>
+                    <ContactName contact={c} />
                     <span className="shrink-0 text-[12.5px]">{`Ask for ${askStart?.amount ? formatBtc(askStart.amount) : "any amount"}`}</span>
                   </PressDepth>
                 ) : (
                   <div className="flex items-center justify-between gap-3 px-1.5 py-2">
-                    <span className="min-w-0 truncate text-[14px] font-medium">{c.name}</span>
+                    <ContactName contact={c} className="text-[14px]" />
                     <span className="flex shrink-0 items-center gap-1.5">
                       <PressDepth onClick={pick(() => onPay(c))} className="h-8!">
                         Pay
@@ -952,15 +1136,17 @@ function ContactsMenu({ contacts, onPay, onAsk, onAsked, askStart = null, askNow
         ) : (
           <p className="px-1.5 pt-1 pb-2 text-[12.5px]">
             {TG
-              ? "No contacts yet. Add contact opens Telegram's contact picker in the bot's chat; once the person you pick opens their wallet, they appear here."
-              : "No contacts yet. Add contact sends your wallet's card to a chat; once they forward it to their wallet, they appear here."}
+              ? "No contacts yet. Add contact opens Telegram's contact picker; Invite makes a link for any chat, a group too, that works for a week. A contact link reaches wallets outside Telegram. Once someone opens their wallet, they appear here."
+              : XDC
+                ? "No contacts yet. Add contact sends your wallet's card to a chat; once they forward it to their wallet, they appear here."
+                : "No contacts yet. Share a contact link in any chat, or open someone else's: once their wallet answers, they appear here, to pay and ask."}
           </p>
         )}
         <AddContact
-          render={(start) => (
-            <PressDepth onClick={pick(start)} className="mt-1 w-full justify-start! gap-2">
-              <Icon path={ADD_ICON} className="size-[14px]" />
-              Add contact
+          render={(start, label, icon) => (
+            <PressDepth key={label} onClick={pick(start)} className="mt-1 w-full justify-start! gap-2">
+              <Icon path={icon} className="size-[14px]" />
+              {label}
             </PressDepth>
           )}
         />
@@ -1104,6 +1290,13 @@ function SendFlow({ start, balance, price, header, foot, contacts, chatContacts 
     setRecipientError("");
     setRequested(null);
     setStatus("");
+    // A contact link pasted or scanned here: the dialog to add them.
+    if (wallet.readContactLink(value)) {
+      setAddress("");
+      setRecipient(null);
+      showContactLink({ mode: "accept", link: String(value).trim() });
+      return;
+    }
     const link = payLinkRoom(value);
     if (link) {
       setAddress(String(value).trim());
@@ -1152,6 +1345,20 @@ function SendFlow({ start, balance, price, header, foot, contacts, chatContacts 
     if (start.address) resolve(start.address);
   }, []);
 
+  // Telegram: its own QR scanner, over the app; what it read goes in the
+  // field as if pasted.
+  const scanInTelegram = async () => {
+    try {
+      const text = await wallet.scanCode();
+      if (!text) return;
+      setTouched(true);
+      resolve(text.trim());
+    } catch (e) {
+      setTouched(true);
+      setRecipientError(uiError(e, "Could not scan"));
+    }
+  };
+
   // Check the payee on the pad: false, with the reason shown, when it
   // cannot be paid (`together`: with others on one sigil).
   const ready = (together = many) => {
@@ -1162,7 +1369,7 @@ function SendFlow({ start, balance, price, header, foot, contacts, chatContacts 
     }
     if (!recipient) {
       setTouched(true);
-      if (!recipientError) setRecipientError(XDC ? "Select a contact" : "Enter a payment request");
+      if (!recipientError) setRecipientError(TG ? "Enter a payment request or pick a contact" : XDC ? "Select a contact" : "Enter a payment request");
       field.current?.focus();
       return false;
     }
@@ -1238,9 +1445,11 @@ function SendFlow({ start, balance, price, header, foot, contacts, chatContacts 
   // left; with reduced motion they only fade.
   const side = reduced ? 0 : mode === "pad" ? -1 : 1;
   const top =
-    mode === "pad" && XDC ? (
+    mode === "pad" && XDC && !TG ? (
       // The chat wallet has no request box: a payee is a contact picked here,
       // or a request Activity's Pay brought along; the pane shows which.
+      // Telegram's has one (it pays any wallet's request), with Scan by
+      // Telegram's own scanner and its contacts beside it.
       <Slide key="pad" dir={side} className="absolute inset-0 flex items-start justify-end">
         <PayContact contacts={chatContacts} onPick={pickContact} />
       </Slide>
@@ -1282,7 +1491,12 @@ function SendFlow({ start, balance, price, header, foot, contacts, chatContacts 
         />
         <div className="flex gap-1.5 pt-[20px]">
           {XDC ? (
-            <PayContact contacts={chatContacts} onPick={pickContact} />
+            <>
+              <PayContact contacts={chatContacts} onPick={pickContact} />
+              <PressDepth aria-label="Scan QR code" onClick={scanInTelegram} className="h-8! w-8! px-0!">
+                <Icon path={SCAN_ICON} className="size-[16px]" />
+              </PressDepth>
+            </>
           ) : (
             <>
               <ContactPicker
@@ -1292,6 +1506,7 @@ function SendFlow({ start, balance, price, header, foot, contacts, chatContacts 
                   resolve(request);
                 }}
               />
+              {chatContacts.some((c) => !c.gone && !c.waiting) && <PayContact contacts={chatContacts} onPick={pickContact} />}
               <PressDepth aria-label="Scan QR code" onClick={() => setMode("scan")}>
                 <Icon path={SCAN_ICON} className="size-[18px]" />
               </PressDepth>
@@ -1329,7 +1544,7 @@ function SendFlow({ start, balance, price, header, foot, contacts, chatContacts 
             <span className="font-medium">{recipient.contact.name}</span>
           </div>
         )}
-        {XDC && !recipient && (
+        {XDC && !TG && !recipient && (
           <p className="text-[13px]">{recipientError || "Pick a contact at the top right."}</p>
         )}
       </div>
@@ -2512,9 +2727,29 @@ function BackupWords({ intro = false, onIntroDone, onRestore, compact = false, o
   // host sends to Saved Messages the same way, and Restore picks it back
   // from there with the words.
   const [restoring, setRestoring] = useState(false);
+  // Telegram: Delete wallet, behind a hold.
+  const [deleting, setDeleting] = useState(false);
   return (
     <>
       <BackupWordsButton onClick={show} compact={compact} onAbort={onHint} />
+      {TG && (
+        <Modal
+          open={deleting}
+          onClose={() => setDeleting(false)}
+          title="Delete this wallet?"
+          description="It goes from this device and from Telegram's cloud, with its contacts and history. Its coins go with it for good: the 12 words alone don't hold the balance. On another device where you opened it, it stays until you delete it there too."
+          footer={
+            <>
+              <PressDepth onClick={() => setDeleting(false)}>Cancel</PressDepth>
+              <HoldToConfirm onConfirm={() => void wallet.deleteWallet().catch((e) => setNote(uiError(e, "Could not delete the wallet")))} duration={2000} confirmLabel="Deleting…">
+                Hold to delete
+              </HoldToConfirm>
+            </>
+          }
+        >
+          {note && <p className="text-[13px] text-red-600 dark:text-red-400">{note}</p>}
+        </Modal>
+      )}
       <Modal
         open={open}
         onClose={close}
@@ -2544,7 +2779,18 @@ function BackupWords({ intro = false, onIntroDone, onRestore, compact = false, o
               <PressDepth onClick={close}>I saved them</PressDepth>
             </>
           ) : TG ? (
-            <PressDepth onClick={close}>Done</PressDepth>
+            <>
+              <PressDepth
+                onClick={() => {
+                  // The words leave the screen first.
+                  close();
+                  setDeleting(true);
+                }}
+              >
+                Delete wallet
+              </PressDepth>
+              <PressDepth onClick={close}>Done</PressDepth>
+            </>
           ) : BRIDGE ? (
             <>
               <PressDepth onClick={() => say(wallet.saveBackup(), `The backup is in Saved Messages. ${SAVED_NOTE}`)}>Save wallet backup</PressDepth>
@@ -2991,6 +3237,16 @@ function App() {
     clearTimeout(noteTimer.current);
     noteTimer.current = setTimeout(() => setContactsNote(""), 4000);
   };
+  // A contact deleted their wallet, or paired again with a new one.
+  useEffect(
+    () =>
+      wallet.subscribeEvents((e) => {
+        if (e.type === "contact_gone") noteFromContacts(`${e.name} deleted their wallet`);
+        else if (e.type === "contact_renewed") noteFromContacts(`${e.name} has a new wallet`);
+        else if (e.type === "contact_added") noteFromContacts(`${e.name} is now a contact`);
+      }),
+    [],
+  );
 
   useEffect(() => {
     if (XDC) return;
@@ -3020,7 +3276,9 @@ function App() {
       setTransfers((prev) => (JSON.stringify(prev) === JSON.stringify(history) ? prev : history));
       writeCache({ balance: available, transfers: history });
       if (BRIDGE) setBackupAge(await wallet.backupAge());
-      if (XDC) {
+      {
+        // Contacts and their requests: the chat wallet's, and the browser
+        // wallet's courier contacts.
         const same = (next) => (prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
         setChatContacts(same(wallet.contacts()));
         setInbox(same(wallet.inbox()));
@@ -3277,6 +3535,25 @@ function App() {
     };
   }, [screen]);
 
+  // A contact link the page was opened with: asked about once the wallet
+  // is open (after Create, on a first visit).
+  useEffect(() => {
+    if (screen !== "wallet") return;
+    let gone = false;
+    opened.then(() => {
+      if (gone) return;
+      let link = null;
+      try {
+        link = sessionStorage.getItem(CONTACT_LINK_OPENED);
+        sessionStorage.removeItem(CONTACT_LINK_OPENED);
+      } catch {}
+      if (link) showContactLink({ mode: "accept", link });
+    }, () => {});
+    return () => {
+      gone = true;
+    };
+  }, [screen]);
+
   const create = () => {
     opened = prepared ?? wallet.createWallet();
     prepared = null;
@@ -3469,12 +3746,14 @@ function App() {
           </motion.div>
         ) : (
           <motion.div key="wallet" {...FADE}>
+            <ContactLinkHost onNote={noteFromContacts} />
             <WalletFrame
               tab={tab}
               dir={shift}
               onSelect={selectTab}
               cornerLeft={
-                XDC ? (
+                // Not on Telegram's Send, whose request field takes the row.
+                XDC && !(TG && tab === "send") ? (
                   <BackupWords
                     compact
                     intro={firstWords}
@@ -3485,7 +3764,7 @@ function App() {
                 ) : null
               }
               corner={
-                XDC && tab === "activity" ? (
+                tab === "activity" ? (
                   <ContactsMenu
                     contacts={chatContacts}
                     onPay={(c) => openSend("", null, 0, null, c)}
@@ -3535,13 +3814,13 @@ function App() {
                         }
                         history={
                           <AnimatePresence initial={false} mode="wait">
-                            <motion.div key={transfers.length || queued.length || (XDC && (requests.length || inbox.length)) ? "history" : "empty"} {...FADE}>
-                              {transfers.length || queued.length || (XDC && (requests.length || inbox.length)) ? (
+                            <motion.div key={transfers.length || queued.length || (XDC && requests.length) || inbox.length ? "history" : "empty"} {...FADE}>
+                              {transfers.length || queued.length || (XDC && requests.length) || inbox.length ? (
                                 <History
                                   transfers={transfers}
                                   queued={queued}
                                   requests={XDC ? requests : []}
-                                  inbox={XDC ? inbox : []}
+                                  inbox={inbox}
                                   price={price}
                                   contacts={contacts}
                                   onName={updateContact}
@@ -3595,7 +3874,7 @@ function App() {
                         header={sendTop}
                         foot={XDC ? sendFoot : null}
                         contacts={contacts}
-                        chatContacts={XDC ? chatContacts : []}
+                        chatContacts={chatContacts}
                         transfers={XDC ? transfers : []}
                         balance={balance}
                         price={price}

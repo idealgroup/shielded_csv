@@ -11,6 +11,8 @@
 // Directions: "payer", what the payer reads (the payee's request); "payee",
 // what the payee reads (that it was paid).
 
+import { fetchEntry, list, post as postTo } from "./courier-inbox.js";
+
 const network = JSON.parse(document.getElementById("network").textContent);
 const POLL_MS = 1500;
 const encoder = new TextEncoder();
@@ -29,7 +31,7 @@ function key(secret) {
 
 async function mailbox(direction, secret) {
   if (!network.courier) throw new Error("This network has no courier to meet through");
-  return `${network.courier}/${hex(await hash(direction, secret))}`;
+  return hex(await hash(direction, secret));
 }
 
 // Post `message` (JSON) for the side reading `direction`.
@@ -39,12 +41,7 @@ export async function post(secret, direction, message) {
   const body = new Uint8Array(12 + sealed.byteLength);
   body.set(iv);
   body.set(new Uint8Array(sealed), 12);
-  const res = await fetch(await mailbox(direction, secret), {
-    method: "POST",
-    headers: { "Content-Type": "application/octet-stream" },
-    body,
-  });
-  if (!res.ok) throw new Error(`The courier refused the message (${res.status})`);
+  await postTo(network.courier, await mailbox(direction, secret), body);
 }
 
 // Call `onMessage` with each message for `direction`, those already waiting
@@ -53,16 +50,15 @@ export async function post(secret, direction, message) {
 export function watch(secret, direction, onMessage, signal, onError = () => {}) {
   const seen = new Set();
   (async () => {
-    const url = await mailbox(direction, secret);
+    const name = await mailbox(direction, secret);
     const cipher = await key(secret);
     while (!signal.aborted) {
       try {
-        const res = await fetch(url, { signal });
-        const { entries = [] } = res.ok ? await res.json() : {};
+        const entries = await list(network.courier, name).catch((e) => (signal.aborted ? [] : Promise.reject(e)));
         for (const { id } of entries) {
           if (seen.has(id) || signal.aborted) continue;
           seen.add(id);
-          const bytes = new Uint8Array(await (await fetch(`${url}/${id}`, { signal })).arrayBuffer());
+          const bytes = await fetchEntry(network.courier, name, id);
           try {
             const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes.slice(0, 12) }, cipher, bytes.slice(12));
             onMessage(JSON.parse(new TextDecoder().decode(plain)));

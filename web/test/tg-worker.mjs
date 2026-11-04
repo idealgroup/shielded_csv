@@ -61,7 +61,8 @@ globalThis.Window = class Window {
 // tabs; there are none here).
 globalThis.addEventListener = () => {};
 globalThis.removeEventListener = () => {};
-globalThis.location = { origin: "null", href: "webxdc://app/index.html", pathname: "/index.html" };
+// A browser wallet (`workerData.browser`) is a page of its own site.
+globalThis.location = workerData.location ?? { origin: "null", href: "webxdc://app/index.html", pathname: "/index.html" };
 globalThis.document = {
   visibilityState: "visible",
   getElementById: (id) => (id === "network" ? { textContent: JSON.stringify(workerData.network) } : null),
@@ -98,7 +99,7 @@ const cloudCall = (method) => (...args) => {
   cloudCalls.set(id, cb);
   parentPort.postMessage({ t: "cloud", id, method, args });
 };
-globalThis.Telegram = {
+if (!workerData.browser) globalThis.Telegram = {
   WebApp: {
     initData: workerData.initData,
     initDataUnsafe: { user: workerData.user },
@@ -119,6 +120,7 @@ globalThis.Telegram = {
       getItem: cloudCall("getItem"),
       getItems: cloudCall("getItems"),
       removeItems: cloudCall("removeItems"),
+      getKeys: cloudCall("getKeys"),
     },
   },
 };
@@ -146,6 +148,7 @@ parentPort.on("message", async (m) => {
     const result = m.fn === "storageGet" ? local.getItem(m.args[0]) : await wallet[m.fn](...m.args);
     parentPort.postMessage({ t: "result", id: m.id, ok: result === undefined ? null : JSON.parse(JSON.stringify(result, (_, v) => (typeof v === "bigint" ? Number(v) : v))) });
   } catch (e) {
+    if (process.env.DEBUG) console.error(`[${m.fn}] ${e?.stack ?? e}${e?.cause ? ` (cause: ${e.cause?.stack ?? e.cause})` : ""}`);
     parentPort.postMessage({ t: "result", id: m.id, err: String(e?.message ?? e) });
   }
 });

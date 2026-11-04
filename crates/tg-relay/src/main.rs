@@ -8,7 +8,10 @@
 //! - `GET /inbox`: the caller's mailbox; `POST /ack {ids}`: drop handled ones;
 //! - `POST /pick`: Telegram's contact picker, sent to the caller's chat with
 //!   the bot. The person picked goes into the caller's mailbox as
-//!   `{ picked: { id, name } }`.
+//!   `{ picked: { id, name } }`;
+//! - `POST /invite`: an open invite link from the caller (`t.me/<bot>?start=`
+//!   a signed code, good for a week). Whoever starts the bot with it gets the
+//!   caller in their mailbox the same way.
 //!
 //! And a bot on Telegram's long poll: `/start` answers with the Open wallet
 //! button. The bot's token is read from a file or `TG_BOT_TOKEN` and is never
@@ -27,7 +30,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
-use glass_tg_relay::{Caller, Store, notice, parse_addr, verify_init_data};
+use glass_tg_relay::{
+    Caller, INVITE_LIFETIME, Store, make_invite, notice, parse_addr, read_invite, verify_init_data,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -159,17 +164,66 @@ impl Relay {
             }
             return Ok(());
         }
-        if message["text"]
+        if let Some(start) = message["text"]
             .as_str()
-            .is_some_and(|t| t.starts_with("/start"))
+            .and_then(|t| t.strip_prefix("/start"))
         {
+            let code = start.trim();
+            let text = if code.is_empty() {
+                "Your Shielded Wallet, for test coins only. Open it below.".to_owned()
+            } else {
+                self.take_invite(chat, code).await?
+            };
             self.bot(
                 "sendMessage",
-                json!({ "chat_id": chat, "text": "Your Shielded Wallet, for test coins only. Open it below.", "reply_markup": self.open_button() }),
+                json!({ "chat_id": chat, "text": text, "reply_markup": self.open_button() }),
             )
             .await?;
         }
         Ok(())
+    }
+
+    /// Someone started the bot from an invite link: the inviter goes into
+    /// their mailbox as a contact to pair with, as one picked in the
+    /// contact picker does. What to tell them.
+    async fn take_invite(&self, chat: i64, code: &str) -> Result<String> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let Some(inviter) = read_invite(&self.token, code, now) else {
+            return Ok(
+                "This invite has expired. Ask for a new one, or open your wallet below.".to_owned(),
+            );
+        };
+        if inviter == chat {
+            return Ok(
+                "That is your own invite: send it to others. Your wallet is below.".to_owned(),
+            );
+        }
+        // The inviter has used the bot, so it can read their name.
+        let name = self
+            .bot("getChat", json!({ "chat_id": inviter }))
+            .await
+            .map(|c| {
+                [c["first_name"].as_str(), c["last_name"].as_str()]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        self.store.lock().await.push(
+            chat,
+            "bot".into(),
+            String::new(),
+            json!({ "picked": { "id": format!("tg:{inviter}"), "name": name } }),
+        )?;
+        let who = if name.is_empty() {
+            "Your friend".to_owned()
+        } else {
+            name
+        };
+        Ok(format!(
+            "{who} invited you to the Shielded Wallet, for test coins only. Open it below and create your wallet: {who} becomes a contact."
+        ))
     }
 }
 
@@ -317,6 +371,23 @@ async fn ack(
     Ok(Json(json!({ "removed": gone })))
 }
 
+/// An open invite link from the caller, good for INVITE_LIFETIME: anyone
+/// who starts the bot with it gets the caller as a contact.
+async fn invite(State(relay): State<Shared>, headers: HeaderMap) -> Result<Json<Value>, Refused> {
+    let me = caller(&relay, &headers)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    let expires = now + INVITE_LIFETIME;
+    let link = format!(
+        "{}?start={}",
+        relay.bot_link.lock().await,
+        make_invite(&relay.token, me.id, expires)
+    );
+    Ok(Json(json!({ "link": link, "expires": expires })))
+}
+
 async fn pick(State(relay): State<Shared>, headers: HeaderMap) -> Result<Json<Value>, Refused> {
     let me = caller(&relay, &headers)?;
     let keyboard = json!({
@@ -390,6 +461,7 @@ async fn main() -> Result<()> {
         .route("/inbox", get(inbox))
         .route("/ack", post(ack))
         .route("/pick", post(pick))
+        .route("/invite", post(invite))
         .route("/health", get(|| async { "OK" }))
         .layer(cors)
         .with_state(relay);

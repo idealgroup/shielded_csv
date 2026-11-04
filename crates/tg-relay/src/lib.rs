@@ -105,8 +105,65 @@ pub fn notice(kind: &str, name: &str) -> Option<String> {
         "hello" => format!("{who} wants to add you as a contact. Open your wallet to accept."),
         "hello_card" => format!("{who} accepted. Open your wallet to finish adding them."),
         "hello_done" => return None,
+        "gone" => {
+            format!("{who} deleted their wallet. Payments to them stop until they add you again.")
+        }
         _ => "Something new in your wallet.".to_owned(),
     })
+}
+
+/// How long an invite link works.
+pub const INVITE_LIFETIME: u64 = 7 * 24 * 3600;
+
+fn invite_mac(token: &str, inviter: i64, expires: u64) -> String {
+    // A key of its own, derived from the bot's token: only this bot makes
+    // or checks invites, and nothing else is signed under it.
+    let mut key = HmacSha256::new_from_slice(b"shielded-wallet invite").expect("any key length");
+    key.update(token.as_bytes());
+    let mut mac = HmacSha256::new_from_slice(&key.finalize().into_bytes()).expect("any key length");
+    mac.update(format!("{inviter}:{expires}").as_bytes());
+    hex::encode(&mac.finalize().into_bytes()[..8])
+}
+
+/// An open invite from `inviter`, good until `expires` (unix seconds): the
+/// `start` parameter of a `t.me/<bot>?start=` link, so at most 64 of
+/// `A-Za-z0-9_-`. Whoever starts the bot with it gets the inviter as a
+/// contact. `i<inviter>_<expires, base 36>_<signature, 16 hex>`.
+pub fn make_invite(token: &str, inviter: i64, expires: u64) -> String {
+    let mut n = expires;
+    let mut base36 = String::new();
+    loop {
+        base36.insert(0, char::from_digit((n % 36) as u32, 36).expect("a digit"));
+        n /= 36;
+        if n == 0 {
+            break;
+        }
+    }
+    format!(
+        "i{inviter}_{base36}_{}",
+        invite_mac(token, inviter, expires)
+    )
+}
+
+/// The inviter an invite names, if this bot signed it and it has not
+/// expired by `now`.
+pub fn read_invite(token: &str, code: &str, now: u64) -> Option<i64> {
+    let mut parts = code.strip_prefix('i')?.split('_');
+    let (inviter, expires, mac) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || inviter.is_empty() || !inviter.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let inviter: i64 = inviter.parse().ok()?;
+    let expires = u64::from_str_radix(expires, 36).ok()?;
+    let expected = invite_mac(token, inviter, expires);
+    let good = expected.len() == mac.len()
+        && expected
+            .bytes()
+            .zip(mac.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0;
+    (good && now <= expires).then_some(inviter)
 }
 
 /// The account a `tg:<id>` address names.
@@ -282,9 +339,40 @@ mod tests {
         );
         assert_eq!(notice("hello_done", "Alice"), None);
         assert_eq!(
+            notice("gone", "Alice").as_deref(),
+            Some("Alice deleted their wallet. Payments to them stop until they add you again.")
+        );
+        assert_eq!(
             notice("other", "Alice").as_deref(),
             Some("Something new in your wallet.")
         );
+    }
+
+    #[test]
+    fn an_invite_names_its_inviter_until_it_expires_and_cannot_be_forged() {
+        let code = make_invite(TOKEN, 101, 2_000_000_000);
+        assert!(
+            code.len() <= 64
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        );
+        assert_eq!(read_invite(TOKEN, &code, 1_999_999_999), Some(101));
+        assert_eq!(read_invite(TOKEN, &code, 2_000_000_001), None, "expired");
+        assert_eq!(read_invite("999:other", &code, 0), None, "another bot's");
+        let forged = code.replacen("i101_", "i102_", 1);
+        assert_eq!(read_invite(TOKEN, &forged, 0), None, "another inviter");
+        // The same signature on a later expiry.
+        let parts: Vec<&str> = code.split('_').collect();
+        let later = make_invite(TOKEN, 101, 2_100_000_000);
+        let stretched = format!(
+            "{}_{}_{}",
+            parts[0],
+            later.split('_').nth(1).unwrap(),
+            parts[2]
+        );
+        assert_eq!(read_invite(TOKEN, &stretched, 0), None, "a longer life");
+        assert_eq!(read_invite(TOKEN, "hello", 0), None);
     }
 
     #[test]

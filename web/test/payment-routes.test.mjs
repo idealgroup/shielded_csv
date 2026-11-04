@@ -74,7 +74,7 @@ function fixture({ store = new Map(), history = [], mode = "success", walletKey 
     parseRequest: async (to) => requests[to], safeRead: (to) => requests[to],
     chatInbox: () => [], keepInbox() {}, chase() {}, emitWalletEvent() {},
     settleProofs: async () => {}, couriersUsed: () => [], canWork: () => true,
-    paymentRef: (t) => String(t.id), announceByRelay: async () => {},
+    paymentRef: (t) => String(t.id), announceByRelay: async () => {}, refillSpares: async () => {},
     relay: async (...args) => { calls.relay.push(args); },
   });
   vm.runInContext(functions, context);

@@ -65,6 +65,8 @@ const fromBase64 = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0))
 
 let words = "";
 let wordsInsecure = false;
+// Set once the wallet is being deleted: nothing more is written anywhere.
+let forgotten = false;
 let deviceKey = null;
 let lastMirror = null;
 
@@ -121,7 +123,7 @@ function snapshotLocal() {
 
 // The page's storage, sealed, into DeviceStorage when it changed.
 async function mirror() {
-  if (!deviceKey) return;
+  if (!deviceKey || forgotten) return;
   const plain = snapshotLocal();
   if (plain === lastMirror) return;
   const nonce = crypto.getRandomValues(new Uint8Array(12));
@@ -188,6 +190,7 @@ function deliverPush(push, serial) {
 // The mailbox, oldest first: each message once per session, with the
 // sender's wallet key back on it from the contact list.
 async function fetchInbox() {
+  if (forgotten) return;
   const answer = await relayCall("GET", "/inbox");
   for (const item of answer?.items ?? []) {
     if (delivered.has(item.id)) continue;
@@ -245,6 +248,16 @@ export async function call(name, args = {}) {
     case "pick":
       await relayCall("POST", "/pick", {});
       return true;
+    case "invite": {
+      const { link } = await relayCall("POST", "/invite", {});
+      shareLink(link, "Try my Shielded Wallet in Telegram (test coins only). Tap the link and create your wallet: I'll be in your contacts. It works for a week.");
+      return link;
+    }
+    case "scan":
+      return scanQr();
+    case "share":
+      shareLink(String(args.link || ""), String(args.text || ""));
+      return true;
     default:
       throw new Error(`${name} is not part of the Telegram wallet`);
   }
@@ -299,6 +312,7 @@ function deliverSync(payload, serial) {
 }
 
 async function pollSync() {
+  if (forgotten) return;
   const index = await readIndex();
   if (index.length) setSynced();
   for (const entry of index) {
@@ -314,6 +328,7 @@ let syncWrites = Promise.resolve();
 
 export function sendSync(payload, kind = "snap") {
   syncWrites = syncWrites.then(async () => {
+    if (forgotten) return;
     const id = Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(36).padStart(2, "0")).join("").slice(0, 10);
     const text = JSON.stringify(payload);
     const parts = [];
@@ -352,6 +367,34 @@ export function onSynced(listener) {
   return () => syncedListeners.delete(listener);
 }
 
+// ---- Deleting the wallet ----------------------------------------------------
+//
+// Everything this account's wallet left with Telegram and the relay bot: the
+// copies in CloudStorage, the mirror and the words on this device, and the
+// messages waiting in the bot's mailbox. The page's own storage is the wallet
+// module's to clear. Another device keeps what it holds until it deletes too.
+async function forgetWallet() {
+  forgotten = true;
+  await syncWrites;
+  deviceKey = null;
+  words = "";
+  lastMirror = null;
+  try {
+    const items = (await relayCall("GET", "/inbox"))?.items ?? [];
+    if (items.length) await relayCall("POST", "/ack", { ids: items.map((item) => item.id) });
+  } catch {}
+  // Every copy's parts and the index: by listing the keys, and by the index
+  // too (a client without getKeys still names every part there).
+  const listed = await cloud("getKeys").catch(() => []);
+  const indexed = (await readIndex()).flatMap((e) => Array.from({ length: e.n }, (_, i) => `sync_${e.id}_${i}`));
+  const ours = [...new Set([...(Array.isArray(listed) ? listed : []), ...indexed, SYNC_INDEX])].filter((key) => key === SYNC_INDEX || key.startsWith("sync_"));
+  await cloud("removeItems", ours);
+  for (const key of [LOCAL_KEY, WORDS_KEY]) await device("removeItem", key).catch(() => {});
+  await secure("removeItem", WORDS_KEY).catch(() => {});
+  synced = false;
+  seenSync.clear();
+}
+
 // ---- Start ------------------------------------------------------------------
 
 let replay = null;
@@ -380,11 +423,37 @@ export async function boot() {
   });
 }
 
-// The share sheet stands in for "send to a chat": text only.
-function shareText(text) {
-  const url = `https://t.me/share/url?url=${encodeURIComponent(BOT_LINK)}&text=${encodeURIComponent(text)}`;
+// Telegram's QR scanner (Bot API 6.4): the first text read, or "" when the
+// popup is closed without one.
+function scanQr() {
+  return new Promise((resolve, reject) => {
+    if (typeof tg?.showScanQrPopup !== "function") return reject(new Error("This Telegram app cannot scan codes: paste the request instead"));
+    let done = false;
+    const finish = (text) => {
+      if (done) return;
+      done = true;
+      tg.offEvent?.("scanQrPopupClosed", closed);
+      resolve(text);
+    };
+    const closed = () => finish("");
+    tg.onEvent?.("scanQrPopupClosed", closed);
+    tg.showScanQrPopup({ text: "A payment request or a contact link" }, (text) => {
+      finish(String(text || ""));
+      return true;
+    });
+  });
+}
+
+// Telegram's share sheet: a link and a line, into a chat the user picks.
+function shareLink(link, text) {
+  const url = `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(text)}`;
   if (tg?.openTelegramLink) tg.openTelegramLink(url);
   else globalThis.open?.(url, "_blank");
+}
+
+// The share sheet stands in for "send to a chat": text only.
+function shareText(text) {
+  shareLink(BOT_LINK, text);
 }
 
 globalThis.webxdc = {
@@ -425,6 +494,7 @@ globalThis.glassBridge = {
   onSynced,
   replayed,
   walletStored,
+  forgetWallet,
   wordsInsecure: () => wordsInsecure,
   // The mailbox holds only messages not handled yet, whoever handled the
   // rest: a device taking over goes by the handled list alone.
