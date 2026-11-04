@@ -49,9 +49,12 @@ and opening the app on another claims it (the chat wallet's rules).
 **Setting up.** Bot → Start → Open wallet → Create. The words go to
 SecureStorage, the wallet to DeviceStorage, the first copy to CloudStorage.
 
-**Add contact** is one button, opening three ways: Choose from Telegram (the
-picker, below), Invite with a link (below), and Someone not on Telegram (a
-contact link through the courier, below).
+**Add contact** opens Invite with a link, with two: Someone on Telegram (the
+bot's invite, "Inviting people" below: they start the bot, so it notifies
+them) and Someone not on Telegram (a contact link through the courier,
+"Contacts outside Telegram" below). The app no longer offers Telegram's
+contact picker; the pairing below is what both a pick and an invite run, and
+the bot still takes picks.
 
 **Adding a contact.** In the app, Choose from Telegram asks the bot for Telegram's
 contact picker and closes; the bot's chat shows a Choose contact button
@@ -88,7 +91,7 @@ starts the bot with it and creates a wallet, the two pair as through an
 invite. The bot is trusted not to swap the
 one-time keys (an honest-but-curious relay, as the Delta Chat bridge is).
 
-**Inviting people.** Add contact → Invite with a link asks the bot for an open
+**Inviting people.** Add contact → Someone on Telegram asks the bot for an open
 invite link, `t.me/<bot>?start=<code>`, and opens Telegram's share sheet with
 it; it can go to any chat, a group too. The code names the inviter and an
 expiry a week out, signed under a key derived from the bot's token

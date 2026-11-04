@@ -872,8 +872,6 @@ function ContactChooser({ contacts: all, onPick, title, trigger }) {
 // This wallet's invite, to a chat the owner picks, as a card to forward to
 // a wallet: the two bots then pair.
 function sendContactCard() {
-  // Telegram: Telegram's own contact picker, in the bot's chat.
-  if (TG) return void wallet.pickContact().catch(() => {});
   // Pre-minted where the seam has it (the bridge's card is asked for as the
   // wallet opens), so the one click opens the chat picker at once.
   const send = (card) => globalThis.webxdc?.sendToChat?.(card.file ? { text: card.text, file: card.file } : { text: card.text });
@@ -895,19 +893,17 @@ function sendContactCard() {
 // wallet with this one as a contact. `render(start, label, icon)`.
 // Add contact, one button wherever contacts are listed. The Delta Chat app
 // sends its card to a chat; elsewhere it opens the contact dialog
-// (ContactLinkHost): in Telegram, a choice of Telegram's picker, the bot's
-// invite link for any chat, or a link for someone not on Telegram; in the
-// browser, its contact link. Someone else's link opens from where it was
+// (ContactLinkHost) with the contact link, in Telegram and the browser
+// alike. Someone else's link opens from where it was
 // tapped, or pasted into Send's field.
 function AddContact({ render }) {
   if (XDC && !TG) return render(sendContactCard, "Add contact", ADD_ICON);
-  return render(() => showContactLink({ mode: TG ? "add" : "share" }), "Add contact", ADD_ICON);
+  return render(() => showContactLink({ mode: "share" }), "Add contact", ADD_ICON);
 }
 
 // Contact links (client-wallet.js, "Contacts through the courier"): one
 // dialog for the whole app, opened from Add contact and by a link the page
-// was opened with. `add` (Telegram): the ways to add someone; `share`: this
-// wallet's link (outside Telegram, with the name its card gives); `accept`:
+// was opened with. `share`: this wallet's link (outside Telegram, with the name its card gives); `accept`:
 // a link the page came with, or pasted into Send, `{ link }`, to accept
 // (under a name, outside Telegram).
 const contactLinkListeners = new Set();
@@ -938,8 +934,6 @@ function ContactLinkDialog({ request, onClose, onNote }) {
     setLink("");
     setError("");
     setBusy(false);
-    // Telegram gives the name: the link is made at once.
-    if (mode === "share" && TG) make();
   }, [request]);
   const make = async () => {
     setBusy(true);
@@ -972,12 +966,7 @@ function ContactLinkDialog({ request, onClose, onNote }) {
     } catch {}
   };
   const canShare = TG || (!!navigator.share && typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches);
-  const title = mode === "add" ? "Add contact" : mode === "share" ? (TG ? "For someone not on Telegram" : "Your contact link") : inviter ? `${inviter} wants to add you` : "Someone wants to add you";
-  // A way to add someone from the Telegram dialog, closing it first.
-  const then = (fn) => () => {
-    onClose();
-    fn().catch(() => {});
-  };
+  const title = mode === "share" ? "Invite with a link" : inviter ? `${inviter} wants to add you` : "Someone wants to add you";
   // Outside Telegram, a link made in the Telegram wallet: someone who uses
   // that wallet opens it there instead.
   const inTelegram = mode === "accept" && !XDC ? wallet.telegramLinkFor(request.link) : null;
@@ -987,33 +976,34 @@ function ContactLinkDialog({ request, onClose, onNote }) {
   return (
     <Modal open={!!mode} onClose={onClose} title={title}>
       <div className="flex flex-col gap-3 text-[13.5px]">
-        {mode === "add" && (
+        {mode === "share" && !link && TG && (
+          // Telegram: the bot's invite for people on Telegram (they start
+          // the bot, so it can notify them), the contact link for the rest.
           <>
-            <PressDepth onClick={then(() => wallet.pickContact())} className="w-full justify-start! gap-2">
-              <Icon path={PERSON_ICON} className="size-[14px]" />
-              Choose from Telegram
-            </PressDepth>
-            <PressDepth onClick={then(() => wallet.inviteFriends())} className="w-full justify-start! gap-2">
+            <PressDepth
+              onClick={() => {
+                onClose();
+                wallet.inviteFriends().catch(() => {});
+              }}
+              className="w-full justify-start! gap-2"
+            >
               <Icon path={SHARE_ICON} className="size-[14px]" />
-              Invite with a link
+              Someone on Telegram
             </PressDepth>
-            <PressDepth onClick={() => showContactLink({ mode: "share" })} className="w-full justify-start! gap-2">
-              <Icon path={ADD_ICON} className="size-[14px]" />
-              Someone not on Telegram
+            <PressDepth onClick={make} disabled={busy} className="w-full justify-start! gap-2">
+              <Icon path={SHARE_ICON} className="size-[14px]" />
+              {busy ? "Making…" : "Someone not on Telegram"}
             </PressDepth>
-            <p>Invite with a link: for any chat, a group too, good for a week; whoever taps it gets a wallet with you as a contact. Someone not on Telegram gets a link for the browser wallet.</p>
+            <p>Either link works for a week, in any chat, a group too: whoever opens it gets a wallet with you as a contact. On Telegram it opens this wallet, and Telegram tells them when you pay or ask; elsewhere it opens the browser wallet.</p>
           </>
         )}
-        {mode === "share" && !link && (
+        {mode === "share" && !link && !TG && (
           <>
             <p>Anyone who opens it in their wallet, in a browser or in Telegram, becomes your contact, for a week from now. Send it in any chat, a group too.</p>
             {nameField}
-            {!TG && (
-              <PressDepth onClick={make} disabled={busy} className="w-full">
-                {busy ? "Making…" : "Make link"}
-              </PressDepth>
-            )}
-            {TG && busy && <p>Making…</p>}
+            <PressDepth onClick={make} disabled={busy} className="w-full">
+              {busy ? "Making…" : "Make link"}
+            </PressDepth>
           </>
         )}
         {mode === "share" && link && (
@@ -1029,7 +1019,7 @@ function ContactLinkDialog({ request, onClose, onNote }) {
                 </PressDepth>
               )}
             </div>
-            <p>{TG ? "It opens the browser wallet, with you as a contact; someone on Telegram after all can open it here instead." : "It works for a week, a group too. Someone with the Telegram wallet can open it there."}</p>
+            <p>{TG ? "It opens the browser wallet, with you as a contact." : "It works for a week, a group too. Someone with the Telegram wallet can open it there."}</p>
           </>
         )}
         {mode === "accept" && (
@@ -1198,7 +1188,7 @@ function ContactsMenu({ contacts, onPay, onAsk, onAsked, askStart = null, askNow
         ) : (
           <p className="px-1.5 pt-1 pb-2 text-[12.5px]">
             {TG
-              ? "No contacts yet. Add contact chooses someone from Telegram, or makes a link for any chat. Once their wallet answers, they appear here."
+              ? "No contacts yet. Add contact makes an invite link for any chat, a group too. Once they open their wallet, they appear here."
               : XDC
                 ? "No contacts yet. Add contact sends your wallet's card to a chat; once they forward it to their wallet, they appear here."
                 : "No contacts yet. Add contact makes a link to send in any chat; once their wallet answers, they appear here, to pay and ask."}

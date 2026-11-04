@@ -56,6 +56,10 @@ test("closing during publication recovers the persisted transfer's delivery rout
     await Promise.all([payer.open(), payee.open()]);
     await Promise.all([payer.call("createWallet"), payee.call("createWallet")]);
     const request = await payee.call("createRequest", null, null);
+    // The payer's first background cycle, begun as its wallet was made, is
+    // done first: one still waiting on the node when the bridge stalls
+    // would hold the wallet's queue, and the payment behind it.
+    await until(async () => await payer.call("storageGet", "glass_cycled_at"), { timeout: 30000, what: "the payer's first cycle" });
     const oldKeyfile = await payer.call("storageGet", "glass_wallet_keyfile");
 
     bridge.stallFor = payer.addr;
