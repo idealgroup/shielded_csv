@@ -200,7 +200,7 @@ function historyDescription(tx) {
 
 function historyLabel(tx, contacts) {
   if (tx.status === "QUEUED") return "Queued";
-  if (tx.status === "PRECONFIRMED") return "Incoming";
+  if (tx.status === "PRECONFIRMED") return "Announced";
   if (tx.status === "PENDING") return "Pending";
   const recipient = contacts?.[tx.counterparty]?.name;
   if (recipient) return tx.direction === "INCOMING" ? `Received from ${recipient}` : `Paid ${recipient}`;
