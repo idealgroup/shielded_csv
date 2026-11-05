@@ -109,6 +109,10 @@ function ownNullifiers() {
   }
 }
 
+// The state kept when a poll brings nothing new, so nothing re-renders (and
+// no row's layout animation measures) every POLL_MS.
+const unlessSame = (next) => (prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
+
 function useExplorer() {
   const [status, setStatus] = useState(null);
   const [blocks, setBlocks] = useState([]);
@@ -119,13 +123,13 @@ function useExplorer() {
   const poll = useCallback(async () => {
     try {
       const [s, b, p] = await Promise.all([get("/status"), get(`/blocks?limit=${PAGE}`), get("/pending")]);
-      setStatus(s);
+      setStatus(unlessSame(s));
       // Without a publisher here, nothing is pending.
-      setPending(p ?? { queued: [], in_flight: null });
+      setPending(unlessSame(p ?? { queued: [], in_flight: null }));
       // New blocks come in on top; pages already loaded below stay.
       setBlocks((loaded) => {
         const newest = b.length ? b[b.length - 1].height : Infinity;
-        return [...b, ...loaded.filter((block) => block.height < newest)];
+        return unlessSame([...b, ...loaded.filter((block) => block.height < newest)])(loaded);
       });
       setError("");
     } catch (e) {
