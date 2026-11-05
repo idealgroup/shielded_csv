@@ -553,10 +553,6 @@ function keepIssued(requests) {
   sessionStorage.setItem(NEXT_REQUEST_KEY, JSON.stringify({ requests, courier: network.courier, chain: network.chain }));
 }
 
-function issuedRequest() {
-  return issued()[0] ?? null;
-}
-
 async function issueRequest(w) {
   // Under the courier set now, should it have changed while this waited.
   const request = withCourier(await w.new_request(undefined, undefined));
@@ -658,23 +654,19 @@ async function parseRequest(request) {
   return GlassWallet.parse_request(network, String(request || "").trim());
 }
 
-async function payLightningInvoice({ invoice, amount_sats } = {}) {
-  if (!invoice) {
-    throw new Error("invoice is required");
-  }
-  const amount = Number(amount_sats || 0);
-  if (!Number.isSafeInteger(amount) || amount <= 0) {
-    throw new Error("amount_sats is required");
-  }
-  // Published at once; the background cycle ratchets and delivers the proof
-  // — to the request's courier, else as a download — once it is on the ledger.
-  const to = String(invoice).trim();
-  const request = await parseRequest(to);
+// Pay one request. Published at once; the background cycle ratchets and
+// delivers the proof — to the request's courier, else as a download — once it
+// is on the ledger. Returns the payment's id.
+async function pay(request, sats) {
+  if (!request) throw new Error("a payment request is required");
+  const amount = Number(sats || 0);
+  if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("an amount is required");
+  const to = String(request).trim();
+  const parsed = await parseRequest(to);
   const payment = await serialized(() =>
-    requireWallet().pay([{ to, amount, download: !request.courier }], 0),
+    requireWallet().pay([{ to, amount, download: !parsed.courier }], 0),
   );
-  const id = String(payment.ids[0]);
-  return { id, transfer_id: id, status: "PENDING" };
+  return String(payment.ids[0]);
 }
 
 // How many payments the wallet has sent: more after a failed send than
@@ -746,7 +738,7 @@ export {
   initialize,
   parseRequest,
   announce,
-  payLightningInvoice,
+  pay,
   shareProof,
   storedMnemonic,
   subscribeEvents,
