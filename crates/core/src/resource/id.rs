@@ -129,8 +129,15 @@ impl Resource for ID {
 }
 
 /// The 32-byte master entropy of an account, seeding its BIP32 key tree.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(PartialEq, Eq, Clone, Copy)]
 pub struct IDSeed(pub [u8; 32]);
+
+/// Redacted: a seed is never printed.
+impl std::fmt::Debug for IDSeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IDSeed(..)")
+    }
+}
 
 impl IDSeed {
     pub fn random(rng: &mut StdRng) -> Self {
