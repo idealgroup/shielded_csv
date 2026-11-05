@@ -249,6 +249,16 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                     .ttl_hours
                     .map(|hours| hours.saturating_mul(3600))
                     .unwrap_or(defaults.ttl_secs),
+                backup_cap_bytes: file
+                    .courier
+                    .backup_cap_mb
+                    .map(|mb| mb.saturating_mul(1024 * 1024))
+                    .unwrap_or(defaults.backup_cap_bytes),
+                backup_ttl_secs: file
+                    .courier
+                    .backup_ttl_days
+                    .map(|days| days.saturating_mul(24 * 3600))
+                    .unwrap_or(defaults.backup_ttl_secs),
             },
         })
     } else {

@@ -115,6 +115,10 @@ function ownNullifiers() {
 // no row's layout animation measures) every POLL_MS.
 const unlessSame = (next) => (prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
 
+// One DA block can be listed once per ledger root its bundles were accepted
+// under, so a listed block is its DA block and root.
+const blockKey = (block) => `${block.block_hash}:${block.root}`;
+
 function useExplorer() {
   const [status, setStatus] = useState(null);
   const [blocks, setBlocks] = useState([]);
@@ -130,8 +134,8 @@ function useExplorer() {
       setPending(unlessSame(p ?? { queued: [], in_flight: null }));
       // New blocks come in on top; pages already loaded below stay.
       setBlocks((loaded) => {
-        const newest = b.length ? b[b.length - 1].height : Infinity;
-        return unlessSame([...b, ...loaded.filter((block) => block.height < newest)])(loaded);
+        const newest = b.length ? b[b.length - 1].number : Infinity;
+        return unlessSame([...b, ...loaded.filter((block) => block.number < newest)])(loaded);
       });
       setError("");
     } catch (e) {
@@ -151,9 +155,9 @@ function useExplorer() {
     if (loading.current) return;
     loading.current = true;
     try {
-      const before = blocks[blocks.length - 1]?.height;
+      const before = blocks[blocks.length - 1]?.number;
       const page = await get(`/blocks?limit=${PAGE}${before ? `&before=${before}` : ""}`);
-      setBlocks((loaded) => [...loaded, ...page.filter((b) => !loaded.some((l) => l.height === b.height))]);
+      setBlocks((loaded) => [...loaded, ...page.filter((b) => !loaded.some((l) => blockKey(l) === blockKey(b)))]);
       if (page.length < PAGE) setMore(false);
     } catch (e) {
       setError(`The explorer service did not answer (${e.message})`);
@@ -366,8 +370,8 @@ function Landed({ blocks, mine, more, onMore }) {
       <ul className="relative">
         <AnimatePresence initial={false} mode="popLayout">
           {blocks.map((block) => (
-            <Row key={block.height}>
-              <Opener open={open === block.height} onToggle={() => setOpen(open === block.height ? null : block.height)}>
+            <Row key={blockKey(block)}>
+              <Opener open={open === blockKey(block)} onToggle={() => setOpen(open === blockKey(block) ? null : blockKey(block))}>
                 <span className="flex items-baseline justify-between gap-2">
                   <span className="text-[15px] font-semibold tabular-nums">Block {formatDigits(block.number)}</span>
                   <span className="text-[12px] font-medium">{sigils(block.txs.reduce((n, tx) => n + tx.nullifiers.length, 0))}</span>
@@ -375,7 +379,7 @@ function Landed({ blocks, mine, more, onMore }) {
                 <span className="block text-[11.5px] tabular-nums">DA block {formatDigits(block.height)}</span>
               </Opener>
               {block.txs.map((tx) => (
-                <Tx key={tx.txid} txid={tx.txid} nullifiers={tx.nullifiers} mine={mine} open={open === block.height} />
+                <Tx key={tx.txid} txid={tx.txid} nullifiers={tx.nullifiers} mine={mine} open={open === blockKey(block)} />
               ))}
             </Row>
           ))}

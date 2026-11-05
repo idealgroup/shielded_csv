@@ -16,16 +16,16 @@ A Cargo workspace, `crates/*`:
   `Storage`, returning values rather than printing. Builds for wasm32 too;
   this is what the CLI, web and iOS wallets drive.
 - `glass-node` — DA layer, publisher, the axum servers, config, `glass node`.
-- `glass-cli` — the `glass` binary (`glass wallet` lives here) and the e2e
-  tests.
+- `glass-cli` — the `glass` binary (`glass wallet` and `glass faucet` live
+  here) and the e2e tests.
 - `glass-wallet-wasm` — wasm-bindgen bindings (`GlassWallet`) over
   `WalletService` for the browser; `scripts/build-wasm.sh` builds the
   package the web app loads. Empty on native targets.
 
 Outside the workspace, `web/` is the browser wallet app and block explorer:
 static files that load that package, served by a small Node.js static file
-server. Coin proofs, invites and payment links all go through the node's
-courier, and the explorer reads the node's explorer service ([its
+server. Coin proofs, invites, payment links and the wallet's encrypted backup
+all go through the node's courier, and the explorer reads the node's explorer service ([its
 README](../web/README.md)).
 
 The ledger sits in core rather than node because the relation checkers'
