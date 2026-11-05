@@ -33,7 +33,9 @@ use crate::{claim::sigil::Sigil, ledger::StateRoot, vrpc::InclusionResponse};
 /// strictly after it (the sigil cannot have landed at or before a block its
 /// own exclusion evidence already covered).
 fn publication_gap(covered_through: u64, publication_ordinal: u64) -> Option<u64> {
-    publication_ordinal.checked_sub(covered_through + 1)
+    publication_ordinal
+        .checked_sub(covered_through)?
+        .checked_sub(1)
 }
 
 /// Check that `publication` proves `sigil` itself landed under `ledger_state`,
@@ -171,6 +173,28 @@ mod tests {
         assert_eq!(publication_gap(4, 5), Some(0));
         assert_eq!(publication_gap(4, 8), Some(3));
         assert_eq!(publication_gap(4, 4), None);
+        assert_eq!(publication_gap(u64::MAX, 1), None);
+        assert_eq!(publication_gap(u64::MAX, u64::MAX), None);
+        assert_eq!(publication_gap(u64::MAX - 1, u64::MAX), Some(0));
+    }
+
+    #[test]
+    fn rejects_an_overflowing_exclusion_endpoint_with_a_real_publication() {
+        let sigil = crate::testing::sigil(1);
+        let mut vrpc = crate::vrpc::FullVrpc::new(crate::vrpc::VrpcConfig {
+            max_anchor_age: 2,
+            uniqueness_window: 2,
+            retention: 2,
+        });
+        vrpc.ingest_block(1, [crate::testing::bundle(&[sigil])]);
+        let publication = vrpc.inclusion(sigil.nullifier()).unwrap();
+        assert!(matches!(
+            check_publication(&sigil, u64::MAX, &publication, &publication.root, 2),
+            Err(RelationError::Violated(
+                "publication block is not later than the exclusion proof's range"
+            ))
+        ));
+        check_publication(&sigil, 0, &publication, &publication.root, 2).unwrap();
     }
 
     #[test]

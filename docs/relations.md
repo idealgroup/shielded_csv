@@ -15,6 +15,11 @@ the five account transitions (genesis, update ledgerState, ratchet, incoming
 coin, outgoing coin); `exclusion`, `publication` and `coin` hold the
 evidence checks they share.
 
+Publication-gap arithmetic uses checked subtraction throughout: an exclusion
+endpoint at `u64::MAX` is rejected rather than panicking or wrapping in release.
+The full ratchet already derives that endpoint from an authenticated, bounded
+history ordinal; the arithmetic check also protects standalone helper callers.
+
 **The consensus window `B` is a public input to the relations.** `ratchet`
 takes `uniqueness_window`, which `check_exclusion` and
 `check_publication` check the evidence against: the verifier holds it as the
