@@ -224,6 +224,7 @@ function trackReceivedTransfers(transfers, seen) {
     return null;
   }
   const fresh = candidates.find((tx) => !seen.current.has(receiveTransferId(tx)));
+  if (!fresh) return null;
   for (const tx of candidates) seen.current.add(receiveTransferId(tx));
   writeJson(SEEN_INCOMING_TRANSFERS_KEY, [...seen.current].slice(-80));
   return fresh;
@@ -2137,10 +2138,11 @@ function App() {
   const shift = useReducedMotion() ? 0 : dir;
   const [sendStart, setSendStart] = useState({ address: "", room: null, key: 0 });
   const [queued, setQueued] = useState(() => readJson(QUEUED_KEY, []));
+  // Written only on a change: each write wakes every other tab.
   const updateQueued = (change) =>
     setQueued((list) => {
       const next = change(list);
-      writeJson(QUEUED_KEY, next);
+      if (next !== list) writeJson(QUEUED_KEY, next);
       return next;
     });
   const [request, setRequest] = useState("");
@@ -2162,7 +2164,7 @@ function App() {
   const updateRequests = (change) =>
     setRequests((list) => {
       const next = change(list);
-      writeJson(REQUESTS_KEY, next);
+      if (next !== list) writeJson(REQUESTS_KEY, next);
       return next;
     });
   // What each request has received, kept with it: the history the wallet
