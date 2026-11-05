@@ -29,8 +29,8 @@ use glass_wallet::courier::Announcement;
 use glass_wallet::publisher::PublisherStatus;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
-    Binding, Delivered, Destination, Error, Event, Handoff, LedgerStateAdvance, Origin,
-    REQUESTS_KEPT, RatchetOutcome, Recipient, Source,
+    ANNOUNCEMENTS_KEPT, Binding, Delivered, Destination, Error, Event, Handoff, LedgerStateAdvance,
+    Origin, REQUESTS_KEPT, RatchetOutcome, Recipient, Source,
 };
 use glass_wallet::storage::{MemoryStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
@@ -874,6 +874,63 @@ async fn a_preconfirmed_payment_is_announced_to_the_payee() {
     assert_eq!(receipts.received.len(), 1);
     assert_eq!(bob.balance(), Value(3));
     assert_eq!(bob.incoming().count(), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Only the newest [`ANNOUNCEMENTS_KEPT`] announcements are kept: past the
+/// bound, the one pulled first goes. A receipt replayed under other codes
+/// is still listed once.
+#[tokio::test]
+async fn only_the_newest_announcements_are_kept() {
+    let nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    let (mut bob, _) = WalletService::create(
+        Network {
+            courier: Some(url),
+            ..nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+    )
+    .await
+    .unwrap();
+    let address = bob.address();
+    let publisher = PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap());
+    let post = |sigil: u128, coin: u8| {
+        let sigil = glass_core::testing::sigil(sigil);
+        let announcement = Announcement {
+            code: CoinCode {
+                identifier: [coin; 32],
+                recipient: address.0,
+                amount: 1,
+            },
+            sigil,
+            receipt: publisher.receipt(&sigil),
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        courier
+            .post(&address, &wire::encode(&announcement), now)
+            .unwrap();
+    };
+    post(0, 0);
+    post(0, 1);
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.incoming().count(), 1);
+
+    for sigil in 1..=ANNOUNCEMENTS_KEPT as u128 {
+        post(sigil, 100 + sigil as u8);
+    }
+    bob.receive(Origin::Courier).await.unwrap();
+    let incoming: Vec<_> = bob.incoming().collect();
+    assert_eq!(incoming.len(), ANNOUNCEMENTS_KEPT);
+    assert!(
+        incoming
+            .iter()
+            .all(|i| i.nullifier != glass_core::testing::sigil(0).nullifier())
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
