@@ -200,7 +200,7 @@ function historyDescription(tx) {
 function historyLabel(tx, contacts) {
   if (tx.type === "ONCHAIN_DEPOSIT" && tx.status === "PENDING") return "Pending deposit";
   if (tx.status === "QUEUED") return "Queued";
-  if (tx.status === "PRECONFIRMED") return "Incoming";
+  if (tx.status === "PRECONFIRMED") return "Announced";
   if (tx.status === "PENDING") return "Pending";
   const recipient =
     contacts?.[tx.counterparty]?.name ||

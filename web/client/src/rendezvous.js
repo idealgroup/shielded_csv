@@ -61,8 +61,11 @@ export function watch(secret, direction, onMessage, signal, onError = () => {}) 
         const { entries = [] } = res.ok ? await res.json() : {};
         for (const { id } of entries) {
           if (seen.has(id) || signal.aborted) continue;
+          const entry = await fetch(`${url}/${id}`, { signal });
+          // A failed fetch is tried again on the next poll.
+          if (!entry.ok) continue;
+          const bytes = new Uint8Array(await entry.arrayBuffer());
           seen.add(id);
-          const bytes = new Uint8Array(await (await fetch(`${url}/${id}`, { signal })).arrayBuffer());
           try {
             const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes.slice(0, 12) }, cipher, bytes.slice(12));
             onMessage(JSON.parse(new TextDecoder().decode(plain)));
