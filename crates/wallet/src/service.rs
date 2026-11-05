@@ -677,6 +677,8 @@ pub struct Incoming {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Requested {
     pub request: PaymentRequest,
+    /// The request's [`PaymentRequest::signer`], checked once when pulled.
+    pub signer: Option<PublicKey>,
     /// When the courier took the request, in Unix seconds.
     pub posted_at: u64,
 }
@@ -1720,6 +1722,7 @@ impl WalletService {
                             && !self.requests.iter().any(|r| r.request == *request)
                         {
                             self.requests.push(Requested {
+                                signer: request.signer(),
                                 request: *request,
                                 posted_at: entry.posted_at,
                             });

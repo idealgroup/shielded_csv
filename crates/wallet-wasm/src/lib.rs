@@ -767,7 +767,7 @@ impl GlassWallet {
                 Ok(View {
                     request: r.request.encode().map_err(error)?,
                     address: hex::encode(r.request.address.to_bytes()),
-                    signer: r.request.signer().map(|k| hex::encode(k.to_bytes())),
+                    signer: r.signer.map(|k| hex::encode(k.to_bytes())),
                     amount: r.request.amount.map(|a| a.0),
                     memo: r.request.memo.clone(),
                     timestamp: r.posted_at,
