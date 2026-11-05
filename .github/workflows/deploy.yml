@@ -63,7 +63,7 @@ jobs:
                  -e 's#http://127.0.0.1:8110#https://${{ vars.DEPLOY_HOST }}/courier#' \
                  -e 's#http://127.0.0.1:8120#https://${{ vars.DEPLOY_HOST }}/validator#' \
                  -e 's#http://127.0.0.1:8130#https://${{ vars.DEPLOY_HOST }}/explorer-api#' \
-                 -e 's#"chain": "local"#"chain": "test"#' client/network.json
+                 -e 's#"chain": "local"#"chain": "test", "metrics": "https://${{ vars.DEPLOY_HOST }}/metrics"#' client/network.json
           cat client/network.json
           npm run build
           npm prune --omit=dev
@@ -154,6 +154,7 @@ jobs:
           ssh deploy '
             set -e
             install -d -o glasscoins -g glasscoins /opt/glasscoins/app
+            install -d -o glasscoins -g glasscoins /var/lib/glasscoins/app
             rm -rf /opt/glasscoins/app/*
             tar xzf /tmp/app.tar.gz -C /opt/glasscoins/app
             chown -R glasscoins:glasscoins /opt/glasscoins/app
