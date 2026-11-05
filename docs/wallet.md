@@ -337,9 +337,15 @@ fewer saves, every ratchet, coin, address and transfer it records also
 recorded here), or opens under this seed but holds an older format (an older
 version's backup, `WalletError::OlderBackup`); anything else — a copy of the
 wallet that moved on its own way, or a newer format — is
-`Error::BackupConflict`, and the backup is left in place. The CLI warns of a
-failed upload after each command, and the web app shows "Not backed up" with
-the reason until an upload succeeds.
+`Error::BackupConflict`, and the backup is left in place. `precedes` orders
+compatible copies by their saves alone and does not compare the ledger state
+ℓ, so of two copies that diverged only in ways it allows (one moved ℓ up,
+the other saved more often, issuing addresses, say), the one with more saves
+replaces the other's backup though its ℓ is older: the backup's ℓ goes back.
+Nothing is lost: each copy keeps its own keyfile, a stale ℓ is sound, and
+the next ledger state update moves it up again. The CLI warns of a failed
+upload after each command, and the web app shows "Not backed up" with the
+reason until an upload succeeds.
 
 **Restore.** `WalletService::restore` takes the words, fetches the backup
 their key names, decrypts it, and rebuilds the wallet through
