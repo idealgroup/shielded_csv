@@ -129,7 +129,7 @@ pub use crate::history::{Direction, Status, Transfer};
 pub use crate::publisher::PublisherClient;
 
 /// A client wallet: a BIP32 seed plus a real [`AccountState`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Wallet {
     seed: [u8; 32],
     /// Ephemeral rotation counter (see [`Wallet::ephemeral_privkey`]).
@@ -177,6 +177,19 @@ pub struct Wallet {
     /// How many times the wallet has been saved, which orders its backups
     /// ([`Self::count_revision`]).
     revision: u64,
+}
+
+/// Redacted: the seed, its entropy and the state blind are never printed.
+impl std::fmt::Debug for Wallet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Wallet")
+            .field("id_accumulator", &self.id_accumulator)
+            .field("index", &self.index)
+            .field("revision", &self.revision)
+            .field("pending", &self.pending)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The format [`Persisted`] and [`Backup`] are written in.
@@ -1293,8 +1306,11 @@ impl Wallet {
 
     /// Whether this wallet is an earlier state of `later`: the same account,
     /// saved fewer times, with every ratchet, coin, address and transfer it
-    /// records recorded in `later` too. Two copies of one wallet that have
-    /// each moved on are not.
+    /// records recorded in `later` too, and its pending sigil, if any,
+    /// ratcheted on or still pending there. Two copies of one wallet that have
+    /// each moved on are not, nor is a copy that signed a sigil a later-saved
+    /// copy does not know: replacing it would lose the only record of that
+    /// sigil, without which the account can neither ratchet nor sign again.
     pub fn precedes(&self, later: &Wallet) -> bool {
         self.id_accumulator == later.id_accumulator
             && self.revision < later.revision
@@ -1303,6 +1319,9 @@ impl Wallet {
             && later.sent_coins.starts_with(&self.sent_coins)
             && self.addresses_issued <= later.addresses_issued
             && self.history.len() <= later.history.len()
+            && self.pending_sigil().is_none_or(|sigil| {
+                later.ratcheted.contains(&sigil.nullifier()) || later.pending_sigil() == Some(sigil)
+            })
     }
 
     /// The key that names this wallet's backup at a courier and signs its
@@ -1894,6 +1913,50 @@ mod tests {
         );
     }
 
+    /// An earlier copy precedes one saved more often that records all it
+    /// records; copies that each moved on do not, nor does a copy holding a
+    /// pending sigil the later one neither holds nor ratcheted on.
+    #[test]
+    fn an_earlier_copy_precedes_only_a_later_one_that_keeps_its_sigil() {
+        let mut archive = test_archive();
+        let to = wallet(2).address();
+        let mut base = wallet(1);
+        base.mint(Value(5)).unwrap();
+        assert!(!base.precedes(&base), "an equal copy is not earlier");
+
+        let mut addressed = base.clone();
+        addressed.new_address();
+        addressed.count_revision();
+        assert!(base.precedes(&addressed));
+        assert!(!addressed.precedes(&base));
+        // A copy that paid instead, though saved more, is not later.
+        let mut paid = base.clone();
+        paid.send(to, Value(2)).unwrap();
+        paid.count_revision();
+        paid.count_revision();
+        assert!(!addressed.precedes(&paid));
+
+        // A copy that signed the payment's sigil: the copy before it,
+        // saved more often, holds the same coins but not the sigil.
+        let mut signed = paid.clone();
+        let tx = signed.sign().unwrap();
+        signed.count_revision();
+        let mut unsigned = paid.clone();
+        unsigned.count_revision();
+        unsigned.count_revision();
+        assert!(paid.precedes(&signed));
+        assert!(!signed.precedes(&unsigned));
+        // It precedes a copy still holding the sigil, and one ratcheted on it.
+        let mut resent = signed.clone();
+        resent.count_revision();
+        assert!(signed.precedes(&resent));
+        let mut landed = signed.clone();
+        land(&mut landed, &mut archive, 0, &tx);
+        landed.count_revision();
+        assert!(signed.precedes(&landed));
+        assert!(!landed.precedes(&signed));
+    }
+
     /// A backup this seed sealed in a format this wallet does not read is an
     /// older version's when its format number is lower, and no backup this
     /// wallet knows when it is higher.
@@ -1928,7 +1991,8 @@ mod tests {
     }
 
     /// A backup leaves the seed behind: neither it, its entropy, nor any key
-    /// or secret derived from it is in the plaintext.
+    /// or secret derived from it is in the plaintext; nor is the seed in a
+    /// wallet's debug output.
     #[test]
     fn a_backup_holds_no_seed_and_no_private_key() {
         let mut rng: StdRng = rand::make_rng();
@@ -1970,6 +2034,16 @@ mod tests {
                 "the backup holds a secret"
             );
         }
+        // Nor does a wallet's debug output.
+        let debug = format!("{w:?}");
+        for secret in [
+            format!("{:?}", w.seed),
+            format!("{:?}", w.entropy.unwrap()),
+            w.state_blind.to_string(),
+        ] {
+            assert!(!debug.contains(&secret), "the debug output holds a secret");
+        }
+        assert_eq!(format!("{seed:?}"), "IDSeed(..)");
         // The keyfile, by contrast, holds the seed.
         assert!(w.to_keyfile().windows(32).any(|window| window == w.seed));
     }
