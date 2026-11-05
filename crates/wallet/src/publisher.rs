@@ -45,8 +45,8 @@ pub enum ClientError {
 
 impl ClientError {
     /// Whether the publisher answered `409 in-ledger`: the nullifier is
-    /// already spent for the next block. The wallet signs one sigil per key,
-    /// so that is this sigil, landed after an attempt whose answer was lost.
+    /// already spent for the next block: by this sigil, landed after an
+    /// attempt whose answer was lost, or by another copy of the wallet's.
     /// A `409 conflict` is not this: see [`Self::is_conflict`].
     pub fn is_in_ledger(&self) -> bool {
         matches!(self, ClientError::Rejected { status: 409, message } if message.starts_with("in-ledger"))

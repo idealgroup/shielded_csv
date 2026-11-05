@@ -190,8 +190,9 @@ pub struct Finalised {
     pub checks: Option<Checks>,
     /// A sigil signed by an earlier attempt was resent unchanged.
     pub resubmitted: bool,
-    /// The publisher answered `409 in-ledger`: this sigil's nullifier is
-    /// already spent, so a prior attempt whose response was lost has landed.
+    /// The publisher answered `409 in-ledger` and the publication proof
+    /// shows this very sigil: a prior attempt whose response was lost has
+    /// landed.
     pub already_published: bool,
     /// An earlier sigil had gone stale and was proven dead and replaced.
     pub resigned: bool,
@@ -441,6 +442,9 @@ pub enum Error {
     PublisherBacklogged,
     /// The publisher holds a different sigil under this account's key.
     PublisherConflict,
+    /// The ledger holds a different sigil under this account's key: another
+    /// copy of the wallet published first. The pending sigil can never land.
+    SpentByAnotherCopy,
     /// The publisher, validator, vRPC or archive runs another consensus than
     /// the [`Network`]'s.
     OtherConsensus(ConsensusMismatch),
@@ -514,6 +518,12 @@ impl std::fmt::Display for Error {
                 "the publisher holds a different sigil under this account's key — probably \
                  signed by an older copy of this wallet; the account is stuck until the \
                  publisher's operator intervenes"
+            ),
+            Error::SpentByAnotherCopy => write!(
+                f,
+                "the ledger holds a different sigil under this account's key — another copy of \
+                 this wallet published first, so this copy's pending sigil can never land; \
+                 continue from that copy (its keyfile, or its backup)"
             ),
             Error::OtherConsensus(e) => AttestError::OtherConsensus(*e).fmt(f),
             Error::PublisherBacklogged => write!(
@@ -1267,10 +1277,25 @@ impl WalletService {
                     self.wallet.set_receipt(receipt);
                     break (tx, false);
                 }
-                // The nullifier is already spent — the wallet's is the only
-                // sigil it ever signed under it, so this one landed after an
-                // earlier attempt whose answer was lost.
-                Err(e) if e.is_in_ledger() => break (tx, true),
+                // The nullifier is already spent: this sigil landed after
+                // an earlier attempt whose answer was lost — unless another
+                // copy of the wallet signed and published its own under the
+                // key. The publication proof says which.
+                Err(e) if e.is_in_ledger() => {
+                    let proofs = self.proofs()?.ok_or(Error::MissingConfig(
+                        "vrpc, validator and validator_url are required to confirm which sigil \
+                         landed under the account's key",
+                    ))?;
+                    let (publication, _) = Self::verified_inclusion(&proofs, &tx.sigil.nullifier())
+                        .await?
+                        .ok_or(Error::NotOnLedger)?;
+                    if publication.response.commitment != tx.sigil.msg
+                        || publication.response.signature != tx.sigil.sig
+                    {
+                        return Err(Error::SpentByAnotherCopy);
+                    }
+                    break (tx, true);
+                }
                 Err(e) if e.is_backlogged() => return Err(Error::PublisherBacklogged),
                 Err(e) if e.is_conflict() => return Err(Error::PublisherConflict),
                 // The publisher is behind the vRPC that signed the anchor.
