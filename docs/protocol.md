@@ -200,7 +200,7 @@ record `type ‖ length ‖ value` with type and length in Lightning's BigSize
 |---|---|---|
 | 0 | version | `u8`, required, `0` |
 | 2 | address | 32 bytes, required: the payee's diversified address |
-| 3 | courier | UTF-8 `http(s)` URL: where the payer delivers the coin proof |
+| 3 | courier | UTF-8 `http(s)` URL with no userinfo or fragment: where the payer delivers the coin proof |
 | 5 | amount | `u64` big-endian; absent means the payer chooses |
 | 7 | memo | UTF-8 |
 | 9 | key | 32 bytes, an x-only public key: on a contact card, its wallet's contact key; on a request sent to a contact, the key that signed it |
