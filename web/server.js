@@ -27,7 +27,13 @@ const TLS = fs.existsSync(keyPath) && fs.existsSync(certPath);
 // temporary file renamed over the last.
 const MILESTONES = ["wallet_created", "first_coin_received", "first_payment_sent", "backup_restored"];
 const METRICS_FILE = process.env.METRICS_FILE || path.join(process.cwd(), "metrics.json");
-const metrics = fs.existsSync(METRICS_FILE) ? JSON.parse(fs.readFileSync(METRICS_FILE, "utf8")) : {};
+// A missing or unreadable file, or one not holding an object, starts the
+// counts afresh.
+let metrics = {};
+try {
+  const saved = JSON.parse(fs.readFileSync(METRICS_FILE, "utf8"));
+  if (typeof saved === "object" && saved !== null && !Array.isArray(saved)) metrics = saved;
+} catch {}
 
 function count(milestone) {
   const day = new Date().toISOString().slice(0, 10);
