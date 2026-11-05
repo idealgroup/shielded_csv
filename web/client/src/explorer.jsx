@@ -21,6 +21,8 @@ import { ValueFlash } from "./components/interior/value-flash";
 import { Collapse, FADE, IN, Pane, SPRING, Swap } from "./motion.jsx";
 import { TEXT_ACTION, formatDigits } from "./shell.jsx";
 
+const WALLET_ICON = "M200-200v-560 560Zm0 80q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h560q33 0 56.5 23.5T840-760v100h-80v-100H200v560h560v-100h80v100q0 33-23.5 56.5T760-120H200Zm320-160q-33 0-56.5-23.5T440-360v-240q0-33 23.5-56.5T520-680h280q33 0 56.5 23.5T880-600v240q0 33-23.5 56.5T800-280H520Zm280-80v-240H520v240h280Zm-160-60q25 0 42.5-17.5T700-480q0-25-17.5-42.5T640-540q-25 0-42.5 17.5T580-480q0 25 17.5 42.5T640-420Z";
+
 // A PressDepth that reads as text: no border, no depth.
 const GHOST = "h-auto! border-0! px-0! py-0.5!";
 
@@ -236,9 +238,9 @@ function annexParts(bundle, mine) {
         return;
       }
       parts.push(
-        { key: `n-${sigil.nullifier}`, hex: sigil.nullifier, yours: true, title: "Your sigil's nullifier", meaning: "The key your account spent: it can never be spent again." },
-        { key: `c-${sigil.nullifier}`, hex: sigil.commitment, yours: true, title: "Your state commitment", meaning: "Hides your account's new state." },
-        { key: `s-${sigil.nullifier}`, hex: sigil.signature, yours: true, title: "Your sigil's signature", meaning: "Your account's signature with the spent key." },
+        { key: `n-${sigil.nullifier}`, hex: sigil.nullifier, title: "Your sigil's nullifier", meaning: "The key your account spent: it can never be spent again." },
+        { key: `c-${sigil.nullifier}`, hex: sigil.commitment, title: "Your state commitment", meaning: "Hides your account's new state." },
+        { key: `s-${sigil.nullifier}`, hex: sigil.signature, title: "Your sigil's signature", meaning: "Your account's signature with the spent key." },
       );
     });
   });
@@ -272,9 +274,7 @@ function Parts({ parts, trailing }) {
               depth={0}
               tilt={3}
               aria-label={part.title}
-              className={`${GHOST} select-text px-1! font-mono! text-[12px]! ${part.yours ? "bg-black! text-white! dark:bg-white! dark:text-black!" : ""} ${
-                part.key === picked ? "font-bold!" : "font-normal!"
-              }`}
+              className={`${GHOST} select-text px-1! font-mono! text-[12px]! ${part.key === picked ? "font-bold!" : "font-normal!"}`}
             >
               {part.hex ? <Short hex={part.hex} head={part.head ?? 6} tail={part.tail ?? 4} inButton /> : part.text}
             </PressDepth>
@@ -298,7 +298,7 @@ function Parts({ parts, trailing }) {
 // it lands, then, from the annex that carried it, the anchor it was made
 // against, its state commitment and its signature's two halves.
 function sigilParts(nullifier, bundle) {
-  const key = { key: "key", hex: nullifier, yours: true, title: "Your spent key", meaning: "The one-time key your account spent (the nullifier): it can never be spent again." };
+  const key = { key: "key", hex: nullifier, title: "Your spent key", meaning: "The one-time key your account spent (the nullifier): it can never be spent again." };
   if (!bundle) return [key];
   for (const group of bundle.groups) {
     const sigil = group.sigils.find((s) => s.nullifier === nullifier);
@@ -306,9 +306,9 @@ function sigilParts(nullifier, bundle) {
     return [
       { key: "anchor", hex: group.anchor, title: "Anchor", meaning: "The ledger root your sigil was made against." },
       key,
-      { key: "commitment", hex: sigil.commitment, yours: true, title: "Your state commitment", meaning: "Hides your account's new state." },
-      { key: "nonce", hex: sigil.signature.slice(0, 64), yours: true, title: "Signature nonce (R)", meaning: "The first half of the signature: the x-coordinate of its one-time nonce's public point." },
-      { key: "s", hex: sigil.signature.slice(64), yours: true, title: "Signature (s)", meaning: "The second half, which only the spent key could make for this nonce." },
+      { key: "commitment", hex: sigil.commitment, title: "Your state commitment", meaning: "Hides your account's new state." },
+      { key: "nonce", hex: sigil.signature.slice(0, 64), title: "Signature nonce (R)", meaning: "The first half of the signature: the x-coordinate of its one-time nonce's public point." },
+      { key: "s", hex: sigil.signature.slice(64), title: "Signature (s)", meaning: "The second half, which only the spent key could make for this nonce." },
     ];
   }
   return [key];
@@ -587,7 +587,10 @@ function Explorer() {
         </div>
         <div className="mt-3 flex justify-center">
           <PressDepth depth={0} onClick={() => location.assign("/")} className={TEXT_ACTION}>
-            Back to the wallet
+            <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
+              <path d={WALLET_ICON} />
+            </svg>
+            To Wallet
           </PressDepth>
         </div>
       </div>
