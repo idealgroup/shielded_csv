@@ -360,24 +360,16 @@ const freshInvite = invite && !wallet.hasStoredWallet();
 const initialScreen = invite || earlyCreate || wallet.hasStoredWallet() ? "wallet" : "login";
 // A new wallet's balance is known before it exists.
 const cache = freshInvite || earlyCreate ? { balance: wallet.DEMO_STARTING_BALANCE, transfers: [] } : readJson(CACHE_KEY, {});
-if (earlyCreate) {
-  writeJson(CACHE_KEY, cache);
-  writeJson(QUEUED_KEY, []);
-  writeJson(REQUESTS_KEY, []);
-  writeJson(REQUESTED_KEY, []);
-  writeJson(CARD_KEY, null);
-}
 
 // The opened wallet; every call into it waits on this.
 let opened = null;
 let invited = null;
 if (freshInvite) opened = new Promise((resolve, reject) => (invited = { resolve, reject }));
-else if (earlyCreate) opened = wallet.createWallet();
+else if (earlyCreate) opened = wallet.createWallet().then(() => wallet.takeWallet());
 else if (wallet.hasStoredWallet()) opened = wallet.unlockStored();
-if (earlyCreate) opened.then(() => milestone("wallet_created"), () => {});
 // No wallet here yet: one is made in the background as soon as the wasm is
 // in, so Create shows it at once, funded and with a request issued.
-let prepared = initialScreen === "login" ? wallet.createWallet({ ahead: true }) : null;
+let prepared = initialScreen === "login" ? wallet.createWallet() : null;
 prepared?.catch(() => {});
 
 // Icons (Material Symbols)
@@ -2170,10 +2162,9 @@ function useInvite() {
     (async () => {
       try {
         if (freshInvite) {
-          const making = wallet.createWallet();
+          const making = wallet.createWallet().then(() => wallet.takeWallet());
           making.then(invited.resolve, invited.reject);
-          await making;
-          milestone("wallet_created");
+          if (await making) milestone("wallet_created");
         } else {
           await opened;
         }
@@ -2855,26 +2846,38 @@ function App() {
     writeJson(CARD_KEY, null);
   };
 
+  // A wallet Create takes starts afresh once it is known to be the unused
+  // one made here: another tab may have taken this browser's wallet first
+  // (or restored one), and then it opens here with all that tab keeps.
+  const started = (taking) => {
+    opened = taking;
+    taking.then((fresh) => {
+      if (!fresh) return;
+      milestone("wallet_created");
+      writeCache({ balance: wallet.DEMO_STARTING_BALANCE, transfers: [] });
+      forget();
+    }, () => {});
+  };
+  useEffect(() => {
+    if (earlyCreate) started(opened);
+  }, []);
+
   const create = () => {
-    opened = prepared ?? wallet.createWallet();
+    started((prepared ?? wallet.createWallet()).then(() => wallet.takeWallet()));
     prepared = null;
-    wallet.startBackups();
-    opened.then(() => milestone("wallet_created"), () => {});
     seen.current = null;
     setBalance(wallet.DEMO_STARTING_BALANCE);
     setTransfers([]);
-    writeCache({ balance: wallet.DEMO_STARTING_BALANCE, transfers: [] });
-    forget();
     setRequest("");
     setScreen("wallet");
   };
 
   // A wallet restored in place of the one shown: what was shown was that
   // other wallet's, and what it kept here too.
-  const restored = () => {
+  const restored = (replaced) => {
     setBalance(null);
     setTransfers([]);
-    forget();
+    if (replaced) forget();
     setRequest("");
     setScreen("wallet");
   };
@@ -2956,7 +2959,7 @@ function App() {
                 try {
                   opened = wallet.restoreKeyfile(file);
                   await opened;
-                  restored();
+                  restored(true);
                 } catch (e) {
                   throw new Error(uiError(e, "This file is not a wallet"));
                 }
@@ -2964,8 +2967,8 @@ function App() {
               onRestore={async (words) => {
                 try {
                   opened = wallet.initialize(words);
-                  await opened;
-                  restored();
+                  // The words of the wallet stored here open it as it is.
+                  restored((await opened).restored);
                 } catch (e) {
                   throw new Error(uiError(e, "Could not unlock wallet"));
                 }
