@@ -640,6 +640,9 @@ pub struct WalletService {
     /// Whether the wallet may have changed since its backup was uploaded, or
     /// this session has not uploaded it yet.
     backup_due: bool,
+    /// Whether the courier refused the backup as too large since the wallet
+    /// last changed: it is not sealed and sent again until it changes.
+    backup_too_large: bool,
 }
 
 /// A payment its payer announced once the publisher accepted its sigil: the
@@ -799,6 +802,7 @@ impl WalletService {
             // A change saved by an earlier session may not have reached the
             // courier, and each session uploads the backup once to keep it.
             backup_due: true,
+            backup_too_large: false,
         }
     }
 
@@ -1305,6 +1309,9 @@ impl WalletService {
         let Some(url) = self.network.backup.clone() else {
             return Ok(());
         };
+        if self.backup_too_large {
+            return Err(Error::BackupTooLarge);
+        }
         if !self.backup_due {
             return Ok(());
         }
@@ -1338,6 +1345,7 @@ impl WalletService {
                 }
                 Err(courier::ClientError::Rejected { status: 409, .. }) => known = None,
                 Err(courier::ClientError::Rejected { status: 413, .. }) => {
+                    self.backup_too_large = true;
                     return Err(Error::BackupTooLarge);
                 }
                 Err(e) => return Err(e.into()),
@@ -2031,6 +2039,7 @@ impl WalletService {
         self.wallet.count_revision();
         self.storage.save(&self.wallet.to_keyfile()).await?;
         self.backup_due = true;
+        self.backup_too_large = false;
         Ok(())
     }
 }

@@ -1380,16 +1380,17 @@ impl Wallet {
         let Some(backup) = glass_core::wire::decode_exact::<Backup>(&plaintext)
             .filter(|b| b.format == KEYFILE_FORMAT)
         else {
-            // It opened under this seed, so a wallet of this seed sealed it,
-            // in a format this one does not read: an older one, unless its
-            // leading format number is newer.
+            // It opened under this seed, so a wallet of this seed sealed it.
+            // It is an older one only if its leading format number says so;
+            // anything else this wallet does not read is not a backup it can
+            // tell apart from another.
             let format = bincode::serde::decode_from_slice::<u32, _>(
                 &plaintext,
                 bincode::config::standard(),
             );
             return Err(match format {
-                Ok((format, _)) if format > KEYFILE_FORMAT => WalletError::BadBackup,
-                _ => WalletError::OlderBackup,
+                Ok((format, _)) if format < KEYFILE_FORMAT => WalletError::OlderBackup,
+                _ => WalletError::BadBackup,
             });
         };
         Self::build(Persisted {
@@ -1918,6 +1919,11 @@ mod tests {
         assert_eq!(
             w.open_backup(&seal(KEYFILE_FORMAT + 1)),
             Err(WalletError::BadBackup)
+        );
+        assert_eq!(
+            w.open_backup(&seal(KEYFILE_FORMAT)),
+            Err(WalletError::BadBackup),
+            "this format, but not a wallet in it"
         );
     }
 

@@ -300,6 +300,8 @@ coins and ratchets are, but it stays in the backup, since a restored wallet
 is expected to show it. A backup over the limit is refused (`413`,
 `Error::BackupTooLarge`), which the CLI warns of after each command and the
 web app shows as "Not backed up"; the keyfile still holds the whole wallet.
+The service then reports that error without sealing or uploading the backup
+again until the wallet next changes.
 
 **Keys.** From the seed alone, not the accumulator, so the words find the
 backup that holds the accumulator: a backup signing key
@@ -333,7 +335,8 @@ to this wallet or an earlier state of it (`Wallet::precedes`: the same account,
 fewer saves, every ratchet, coin, address and transfer it records also
 recorded here), or opens under this seed but holds an older format (an older
 version's backup, `WalletError::OlderBackup`); anything else — a copy of the
-wallet that moved on its own way, or a newer format — is
+wallet that moved on its own way, a newer format, or a backup of this format
+that does not decode — is
 `Error::BackupConflict`, and the backup is left in place. `precedes` orders
 compatible copies by their saves alone and does not compare the ledger state
 ℓ, so of two copies that diverged only in ways it allows (one moved ℓ up,
