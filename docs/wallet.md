@@ -273,3 +273,45 @@ freshly-random per-finalisation key is a separate, unaddressed divergence. As wi
 everything PCD-shaped here, nothing *enforces* these derivations (`Sigil::verify`
 only checks a signature by whatever key signed); this makes the data flow carry the
 right witnesses for a real circuit.
+
+## Faucet
+
+`glass faucet` (`crates/cli/src/faucet.rs`, `[faucet]` in the config) is a
+wallet run as a service that gets new users their first coins. On its first
+start it creates its keyfile (`<data_dir>/wallet.bin`) and mints `total`
+into it once: unbacked demo issuance, exactly like `wallet mint`, so its coins
+are worth nothing and nothing limits how many a faucet operator creates. It
+then pays `amount` (100 BTC by default) to each social login — GitHub,
+Google or X, whichever have their OAuth client id and secret configured — at
+most once every 24 hours. The limit is keyed on the login (the provider and
+the account's id there), not on the wallet paid.
+
+A claim is the OAuth 2.0 authorization-code flow with PKCE and a `state`
+(the `oauth2` crate), started from the app with a fresh payment request
+naming the network's courier. The faucet keeps each login under way in memory
+(its `state`, the request and the PKCE verifier; ten minutes, at most 10 000)
+and sets the `state` as an HTTP-only cookie, so a callback reaching another
+browser than the one that started the login is refused. It exchanges the
+code, reads the account's stable id from the provider's user info (GitHub
+`id`, Google `sub`, X `data.id`), records the claim, and pays the request with
+`pay` (zero timeout): the payout is preconfirmed and announced to the payee
+before the browser goes back to the app. A background step every five seconds
+publishes payouts a failed submit left behind, ratchets on the sigil once it
+lands and delivers each proof, retrying a delivery that failed. A wallet signs
+one sigil at a time, so a claim arriving while the last payout is still
+landing waits for it, up to two minutes. A claim that pays nothing (the
+faucet holds less than `amount`, or the wait ran out) is taken back.
+
+What the faucet keeps about users is `<data_dir>/claims.json`: the provider,
+the SHA-256 of the account id and the time of the last claim, for the last
+24 hours only, written atomically under a lock like the keyfile. A provider's
+account ids are not secret and the hash is unkeyed, so the file
+pseudonymises rather than anonymises. The faucet pays only requests naming
+its own courier (`[faucet] courier`), since it posts the proof and the
+announcement to whatever courier a request names. The limit holds per login,
+so it is as strong as the providers' account creation: anyone with many
+accounts claims many times. Client secrets come from the config file or the
+environment (`GLASS_FAUCET_<PROVIDER>_SECRET`), never the command line, and
+the faucet logs neither them nor tokens. Its keyfile is an ordinary
+unencrypted wallet: whoever reads it spends what is left.
+

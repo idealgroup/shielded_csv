@@ -2,7 +2,7 @@
 
 One service per config section, each on its own `addr` (defaults: publisher
 `:8080`, vRPC `:8090`, archive `:8100`, courier `:8110`, validator `:8120`,
-explorer `:8130`).
+explorer `:8130`, and `glass faucet`'s own process `:8140`).
 `/status` is JSON; proof endpoints return bincode `*Response` types
 (`crates/core/src/vrpc/mod.rs`, `crates/core/src/archive/mod.rs`) that name the
 root they verify under. The vRPC and archive hold no key and sign nothing: a
@@ -133,3 +133,17 @@ and credits nothing from one.
 The courier may lose or withhold proofs; receivers verify every proof themselves,
 with the same caveat as the rest of this demo: the client-side PCD proof system
 is still stubbed and does not yet enforce account validity cryptographically.
+
+## Faucet
+
+`glass faucet` (`[faucet]`, default port `:8140`), a separate process from
+`glass node`: a wallet of its own that pays a fixed amount (`[faucet] amount`,
+default 100 BTC) to each social login at most once every 24 hours. See
+[the faucet](docs/wallet.md#faucet) for its trust model.
+
+| Route | Returns |
+|---|---|
+| `GET /health` | `OK` |
+| `GET /status` | `{ amount, balance, providers }`: what a claim pays, what the faucet holds, and the logins it offers (`github`, `google`, `x`). |
+| `GET /login/{provider}?request={request}` | Starts a login for a claim paying `request`: `303` to the provider's authorization page (authorization-code flow with PKCE), setting the cookie `glass_faucet_state` to the login's `state` for ten minutes. A request the faucet cannot pay (another network, a courier other than `[faucet] courier`, or an amount other than a claim's) goes back to the app at once with `faucet=request`. `404` for a provider not configured. |
+| `GET /callback/{provider}?code=&state=` | Where the provider sends the browser back. The `state` must be a login started here, not expired or used, and equal the cookie; the code is exchanged for a token, which reads the account's id from the provider's user info; then the claim. Always `303` to `[faucet] app` with `faucet=` the outcome: `paid` (the sigil is accepted; the proof follows through the request's courier once it lands), `claimed` with `next=` the Unix time the login may claim again, `empty`, `busy` (the last payout did not land within two minutes, or too many logins are under way), `expired`, `denied` (the provider reported an error, e.g. the user declined), `request`, or `failed`. |
