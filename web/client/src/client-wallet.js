@@ -448,8 +448,10 @@ async function createFresh() {
   if (hasStoredWallet() && !storedUnreadable) throw new Error("This browser holds a wallet already");
   await ensureReady();
   return serialized(async () => {
-    // Again under the lock, which may have brought another tab's wallet in.
-    if (hasStoredWallet() && !storedUnreadable) throw new Error("This browser holds a wallet already");
+    // Again under the lock, which may have brought another tab's wallet in,
+    // and read afresh: that wallet may have replaced an unreadable one since
+    // this tab looked.
+    if (hasStoredWallet() && storedReadable()) throw new Error("This browser holds a wallet already");
     // Cleared inside the queue: an old wallet's step still in flight cannot
     // save its keyfile back after the clear.
     GlassWallet.clear_keyfile();
@@ -565,6 +567,16 @@ async function createWallet() {
 // A stored keyfile in a format this app cannot read (an older one): it holds
 // nothing this app can spend, so a new wallet may replace it.
 let storedUnreadable = false;
+
+// Whether the stored keyfile parses now.
+function storedReadable() {
+  try {
+    GlassWallet.stored_mnemonic();
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function storedIsUnreadable() {
   return storedUnreadable;
