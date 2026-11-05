@@ -32,7 +32,7 @@ import wasmUrl from "../pkg/glass_wallet_bg.wasm";
 import { CHAT_STARTING_BALANCE, startingBalance } from "./demo.js";
 import { milestone } from "./metrics.js";
 import { parseRequest as readRequest, withChat, withReply } from "../../xdc/bech32m.mjs";
-import { claimId, latestState, openSync, pushDigest, sealSync, syncKey, winnerOf } from "./wallet-sync.js";
+import { claimId, displacedBy, latestState, openSync, pushDigest, sealSync, syncKey, winnerOf } from "./wallet-sync.js";
 import * as courierBox from "./courier-inbox.js";
 
 const network = JSON.parse(document.getElementById("network").textContent);
@@ -2512,14 +2512,21 @@ async function refillSpares(history) {
 
 // Delete (Telegram): the wallet goes from this Telegram account, here and in
 // Telegram's cloud. No more copies or pushes; what is in flight finishes;
-// each contact gets a sealed `gone`; the host clears Telegram's storages and the bot's mailbox; then the
+// each contact gets a sealed `gone`; the host clears Telegram's storages and
+// the bot's mailbox, leaving a `gone` marker for other devices; then the
 // keyfile, its copy for other tabs, and the app's own storage go, and the
 // page starts again at Create. Its coins go with it: the words alone do not
 // hold a balance.
+//
+// A wallet that stepped aside (`displaced`) goes from this device only: the
+// cloud and the mailbox are the account's wallet's. Its contacts are told
+// unless it was deleted on another device, which told them already.
 let deleting = false;
 
 async function deleteWallet() {
   if (!TG) throw new Error("Only the Telegram wallet deletes itself from the app");
+  const local = syncMode === "displaced";
+  const tell = !(local && displaced === "deleted");
   deleting = true;
   stopBackground();
   if (syncTimer) clearTimeout(syncTimer);
@@ -2529,10 +2536,17 @@ async function deleteWallet() {
   await publishing;
   // Each contact is told, sealed under this wallet's key, so their wallet
   // stops paying this one; a contact the bot cannot reach is passed over.
-  for (const [addr, c] of Object.entries(chatContacts())) {
-    if (c?.key && (/^tg:\d+$/.test(addr) || (isCourierContact(addr) && c.inbox))) await relay(addr, null, "gone", {}, c.key).catch(() => {});
+  if (tell) {
+    for (const [addr, c] of Object.entries(chatContacts())) {
+      if (c?.key && (/^tg:\d+$/.test(addr) || (isCourierContact(addr) && c.inbox))) await relay(addr, null, "gone", {}, c.key).catch(() => {});
+    }
   }
-  await bridge.forgetWallet();
+  let gone = null;
+  if (!local) {
+    const key = await currentSyncKey()?.catch(() => null);
+    if (key) gone = await sealSync(key, { t: "gone", v: 1, dev: syncDevice(), at: Date.now() }).catch(() => null);
+  }
+  await bridge.forgetWallet({ local, gone });
   await ensureReady();
   await serialized(async () => {
     GlassWallet.clear_keyfile();
@@ -2796,6 +2810,10 @@ let syncTimer = null;
 let handoverArrived = null;
 let takingOver = null;
 
+// Telegram: why this device's wallet stepped aside (`displaced` mode), as
+// `displacedBy` in wallet-sync.js says: "deleted" or "other".
+let displaced = null;
+
 function setSyncMode(mode) {
   if (syncMode === mode) return;
   syncMode = mode;
@@ -2939,7 +2957,7 @@ function feedPushes() {
 // one, or always as the last state handed to a device taking over.
 function publishSnapshot(extra = {}) {
   publishing = publishing.then(async () => {
-    if (deleting) return;
+    if (deleting || syncMode === "displaced") return;
     const state = currentState();
     if (state === null || (!extra.handover && state === lastSent)) return;
     const key = await currentSyncKey();
@@ -2979,8 +2997,12 @@ function noteChange() {
 
 async function postClaim() {
   const key = await currentSyncKey();
-  const top = winnerOf(await syncEntries(key));
-  const entry = { t: "claim", v: 1, dev: syncDevice(), at: Math.max(Date.now(), (top?.at ?? 0) + 1) };
+  const entries = await syncEntries(key);
+  const top = winnerOf(entries);
+  // After any `gone` marker too: a wallet restored from deleted words holds
+  // it again.
+  const gone = entries.filter((e) => e.t === "gone").map((e) => (Number(e.at) || 0) + 1);
+  const entry = { t: "claim", v: 1, dev: syncDevice(), at: Math.max(Date.now(), (top?.at ?? 0) + 1, ...gone) };
   const payload = await sealSync(key, entry);
   bridge.sendSync(payload, "claim");
   addToLog(payload, entry, 0);
@@ -3072,6 +3094,10 @@ async function takeHold() {
     await bridge.replayed?.();
     const key = await currentSyncKey();
     const entries = await syncEntries(key);
+    // Telegram: the account may have moved on to another wallet, or deleted
+    // this one on another device, while this device was closed.
+    const why = displacement();
+    if (why) return await displace(why);
     const top = winnerOf(entries);
     if (top && top.dev === syncDevice()) {
       myClaim = claimId(top);
@@ -3162,9 +3188,54 @@ function onSyncUpdate(payload, serial) {
       const key = await currentSyncKey();
       if (!key) return;
       if (item.entry === undefined) item.entry = await openSync(key, payload).catch(() => null);
+      if (TG && syncMode !== "none" && syncMode !== "displaced") {
+        await syncEntries(key);
+        const why = displacement();
+        if (why) return await displace(why);
+      }
       if (item.entry) await reactTo(item.entry);
     })
     .catch(() => {});
+}
+
+// Telegram: one Telegram account has one wallet at a time. A device whose
+// wallet is no longer the account's (`displacedBy`) steps aside: no cycle,
+// no copies, and the bot's mailbox left to the account's wallet, which
+// would otherwise lose messages this one cannot open. It shows its wallet,
+// and offers to remove it from this device, or (when another wallet holds
+// the account) to take the account back.
+function displacement() {
+  if (!TG) return null;
+  return displacedBy(syncLog.map((item) => ({ entry: item.entry, kind: item.payload?.k })));
+}
+
+async function displace(why) {
+  displaced = why;
+  if (syncMode === "displaced") return;
+  setSyncMode("displaced");
+  bridge.standAside?.(true);
+  myClaim = null;
+  stopBackground();
+  if (syncTimer) clearTimeout(syncTimer);
+  syncTimer = null;
+  await queue;
+  emitWalletEvent({ type: "wallet_displaced", why });
+}
+
+function walletDisplaced() {
+  return syncMode === "displaced" ? displaced : null;
+}
+
+// Use this wallet here (Telegram, another wallet holding the account): it
+// claims the account again, and the other wallet's devices step aside.
+async function useWalletHere() {
+  if (syncMode !== "displaced" || displaced !== "other") return;
+  displaced = null;
+  bridge.standAside?.(false);
+  await postClaim();
+  // The cloud's copies are the other wallet's: this one writes its own.
+  lastSent = null;
+  await becomeActive();
 }
 
 // A device with no wallet of its own opens the chat's with the 12 words:
@@ -3193,6 +3264,9 @@ async function unlockSynced(words) {
 // and a device that only shows it takes it over first.
 async function activeGate() {
   if (!BRIDGE || syncMode === "active" || !wallet) return;
+  if (syncMode === "displaced") {
+    throw new Error(displaced === "deleted" ? "This wallet was deleted on another device" : "Your Telegram account uses another wallet now");
+  }
   if (syncMode === "follower") void takeOver();
   const end = Date.now() + 20000;
   while (syncMode !== "active") {
@@ -3279,6 +3353,8 @@ export {
   onWalletSynced,
   unlockSynced,
   walletSyncMode,
+  walletDisplaced,
+  useWalletHere,
   takeOver,
   pickContact,
   scanCode,

@@ -2890,7 +2890,11 @@ function BackupWords({ intro = false, onIntroDone, onRestore, compact = false, o
           open={deleting}
           onClose={() => setDeleting(false)}
           title="Delete this wallet?"
-          description="It goes from this device and from Telegram's cloud, with its contacts and history. Its coins go with it for good: the 12 words alone don't hold the balance. On another device where you opened it, it stays until you delete it there too."
+          description={
+            wallet.walletDisplaced?.()
+              ? "Your account's wallet is another one now, so this one goes from this device only, with its contacts and history. Its coins go with it for good: the 12 words alone don't hold the balance."
+              : "It goes from this device and from Telegram's cloud, with its contacts and history. Its coins go with it for good: the 12 words alone don't hold the balance. Another device where you opened it is told, and offers to remove it there too."
+          }
           footer={
             <>
               <PressDepth onClick={() => setDeleting(false)}>Cancel</PressDepth>
@@ -3261,11 +3265,48 @@ function useWalletSynced() {
 
 // Which part this device plays for a wallet on several devices (mini-app):
 // `follower` while another device holds it, `claiming` while this one takes
-// it over.
+// it over, `displaced` (Telegram) when the account has another wallet or
+// deleted this one elsewhere.
 function useSyncMode() {
   const [mode, setMode] = useState(() => wallet.walletSyncMode?.() ?? "active");
   useEffect(() => wallet.subscribeEvents((e) => e.type === "sync_mode" && setMode(e.mode)), []);
   return mode;
+}
+
+// Telegram: a wallet that is not the account's any more (another wallet
+// holds it, or this one was deleted on another device): it stepped aside,
+// and offers to go from this device (and, for another wallet, Use here).
+function DisplacedActions({ why }) {
+  const [removing, setRemoving] = useState(false);
+  const [note, setNote] = useState("");
+  return (
+    <>
+      <span className="flex flex-wrap gap-1.5">
+        {why === "other" && <PressDepth onClick={() => wallet.useWalletHere().catch(() => {})}>Use here</PressDepth>}
+        <PressDepth onClick={() => setRemoving(true)}>Remove from this device</PressDepth>
+      </span>
+      <Modal
+        open={removing}
+        onClose={() => setRemoving(false)}
+        title="Remove this wallet from this device?"
+        description={
+          why === "deleted"
+            ? "It was deleted on another device, so it goes from here too. Your account's cloud and its other wallet stay as they are."
+            : "It goes from this device only; your account's wallet in Telegram's cloud stays as it is. Its coins go with it for good: the 12 words alone don't hold the balance (Use here keeps it instead). Its contacts are told it is gone."
+        }
+        footer={
+          <>
+            <PressDepth onClick={() => setRemoving(false)}>Cancel</PressDepth>
+            <HoldToConfirm onConfirm={() => void wallet.deleteWallet().catch((e) => setNote(uiError(e, "Could not remove the wallet")))} duration={2000} confirmLabel="Removing…">
+              Hold to remove
+            </HoldToConfirm>
+          </>
+        }
+      >
+        {note && <p className="text-[13px] text-red-600 dark:text-red-400">{note}</p>}
+      </Modal>
+    </>
+  );
 }
 
 // Whether the wallet's last copy was too large for an update (mini-app):
@@ -3758,6 +3799,20 @@ function App() {
         description="The wallet grew too large to copy into the chat, so your other devices may show an older state. Save wallet backup keeps a full copy."
         icon={<Icon path={KEY_ICON} className="size-[14px]" />}
         onDismiss={() => setSyncTooLarge(false)}
+      />
+    ),
+    TG && syncMode === "displaced" && (
+      <CollapsibleBanner
+        key="sync-displaced"
+        title={wallet.walletDisplaced() === "deleted" ? "This wallet was deleted on another device" : "Your Telegram account uses another wallet now"}
+        description={
+          wallet.walletDisplaced() === "deleted"
+            ? "It no longer gets payments or messages here. Remove it from this device, then create a wallet or open your account's with its 12 words."
+            : "It was opened on another device after this one. This wallet no longer gets payments or messages here, and its coins stay in it."
+        }
+        icon={<Icon path={KEY_ICON} className="size-[14px]" />}
+        action={<DisplacedActions why={wallet.walletDisplaced()} />}
+        dismissible={false}
       />
     ),
     BRIDGE && syncMode === "claiming" && (

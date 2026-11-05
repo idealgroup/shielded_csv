@@ -448,8 +448,21 @@ test("deleting a wallet leaves nothing of it with Telegram, the bot or the page"
   assert.ok(cloudOf(202).has("sync_index"), "Bob's copy is in the cloud before");
   const before = await storedContact(alice, "tg:202");
   assert.ok(before?.key && before.spare, "Alice holds Bob's key and a request to pay him by");
+  // Bob's phone has the wallet too, and is closed while he deletes it.
+  const phone = new TgApp(bob.user, bob.bundle, bob.network);
+  await phone.open();
+  await phone.call("unlockSynced", bobWords);
+  await phone.close();
   await bob.call("deleteWallet");
-  assert.deepEqual([...cloudOf(202).keys()].filter((k) => k.startsWith("sync")), [], "no copies in the cloud");
+  // In the cloud, only a marker sealed under the old words: it holds no
+  // wallet, so the account starts again at Create.
+  const index = JSON.parse(cloudOf(202).get("sync_index") || "[]");
+  assert.deepEqual(index.map((e) => e.k), ["gone"], "a gone marker in the copies' place");
+  assert.deepEqual(
+    [...cloudOf(202).keys()].filter((k) => k.startsWith("sync_") && k !== "sync_index").sort(),
+    index.flatMap((e) => Array.from({ length: e.n }, (_, i) => `sync_${e.id}_${i}`)).sort(),
+    "no copies in the cloud",
+  );
   await bob.close();
   assert.equal(bob.device.glass_local, undefined, "no mirror on the device");
   assert.equal(bob.device.glass_words, undefined);
@@ -481,4 +494,46 @@ test("deleting a wallet leaves nothing of it with Telegram, the bot or the page"
   const after = await storedContact(alice, "tg:202");
   assert.ok(after.spare && after.spare !== before.spare, "the old wallet's request is gone");
   assert.equal((await contact(bob, "tg:101")).renewed, null, "Alice's wallet is the one Bob knew");
+
+  // The phone opens the deleted wallet: it learns it was deleted, steps
+  // aside (the mailbox is the new wallet's), and goes from the phone alone.
+  await phone.open();
+  try {
+    await phone.call("unlockStored");
+    await until(async () => (await phone.call("walletDisplaced")) === "deleted", { timeout: 20000, what: "the phone to learn its wallet was deleted" });
+    await assert.rejects(phone.call("payTo", "tg:101", 1, ""), /deleted on another device/);
+    const told = fake.sent.filter((m) => m.chat_id === 101 && /deleted their wallet/.test(m.text)).length;
+    const cloudBefore = cloudOf(202).get("sync_index");
+    await phone.call("deleteWallet");
+    await phone.close();
+    await phone.open();
+    assert.equal(await phone.call("hasStoredWallet"), false, "gone from the phone");
+    assert.equal(await phone.call("walletSynced"), true, "the account's new wallet is still in the cloud");
+    assert.equal(cloudOf(202).get("sync_index"), cloudBefore, "the cloud untouched");
+    assert.equal(fake.sent.filter((m) => m.chat_id === 101 && /deleted their wallet/.test(m.text)).length, told, "contacts not told twice");
+    assert.equal(await balance(bob), DEMO, "Bob's new wallet still works");
+
+    // A second wallet on the account (one made before the app refused a
+    // second, say): made on the phone while the cloud looks empty, then
+    // the cloud holds Bob's entries and, after them, its own. Its claim is
+    // the last: Bob's wallet steps aside, and Use here takes it back.
+    const cloud = cloudOf(202);
+    const saved = new Map(cloud);
+    await phone.close();
+    cloud.clear();
+    await phone.open();
+    await phone.call("createWallet");
+    await until(() => cloud.has("sync_index"), { what: "the phone's wallet in the cloud" });
+    await sleep(1500);
+    const theirs = JSON.parse(cloud.get("sync_index"));
+    for (const [k, v] of saved) if (k !== "sync_index") cloud.set(k, v);
+    cloud.set("sync_index", JSON.stringify([...JSON.parse(saved.get("sync_index")), ...theirs]));
+    await until(async () => (await bob.call("walletDisplaced")) === "other", { timeout: 20000, what: "Bob's wallet to step aside" });
+    await assert.rejects(bob.call("payTo", "tg:101", 1, ""), /another wallet/);
+    await bob.call("useWalletHere");
+    assert.equal(await bob.call("walletSyncMode"), "active");
+    await until(async () => (await phone.call("walletDisplaced")) === "other", { timeout: 20000, what: "the phone's wallet to step aside" });
+  } finally {
+    await phone.close();
+  }
 });

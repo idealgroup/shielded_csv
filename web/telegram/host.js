@@ -66,6 +66,10 @@ const fromBase64 = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0))
 let words = "";
 // Set once the wallet is being deleted: nothing more is written anywhere.
 let forgotten = false;
+// Set while this device's wallet is not the account's (another wallet holds
+// it, or this one was deleted on another device): the bot's mailbox is the
+// account's wallet's to read, so it is left alone.
+let aside = false;
 let deviceKey = null;
 let lastMirror = null;
 
@@ -184,7 +188,7 @@ function deliverPush(push, serial) {
 // The mailbox, oldest first: each message once per session, with the
 // sender's wallet key back on it from the contact list.
 async function fetchInbox() {
-  if (forgotten) return;
+  if (forgotten || aside) return;
   const answer = await relayCall("GET", "/inbox");
   for (const item of answer?.items ?? []) {
     if (delivered.has(item.id)) continue;
@@ -262,15 +266,22 @@ export async function call(name, args = {}) {
 // ---- The wallet's copies in CloudStorage ----------------------------------
 //
 // `sync_index`: `[{ id, k, n }]`, oldest first, each entry's JSON split over
-// `sync_<id>_<i>` (4000 characters each). The last few claims and snapshots
-// are kept; older ones are removed.
+// `sync_<id>_<i>` (4000 characters each). `k` is the entry's kind: `claim`,
+// `snap`, or `gone` (a wallet deleted, sealed under its words, so a device
+// still holding it learns of it). The last few of each are kept; older ones
+// are removed. The kind goes with each entry to the wallet module, which
+// cannot open another wallet's entries but can tell their claims apart.
 
 const syncListeners = new Set();
 const earlySync = [];
 const seenSync = new Set();
 const syncedListeners = new Set();
 let synced = false;
-const KEEP = { claim: 4, snap: 3 };
+const KEEP = { claim: 4, snap: 3, gone: 3 };
+const KINDS = Object.keys(KEEP);
+// A wallet's own entries make the cloud hold a wallet; `gone` markers alone
+// do not, so a deleted wallet's account starts again at Create.
+const holdsWallet = (index) => index.some((e) => e.k !== "gone");
 
 async function readIndex() {
   const raw = await cloud("getItem", SYNC_INDEX).catch(() => "");
@@ -310,12 +321,12 @@ function deliverSync(payload, serial) {
 async function pollSync() {
   if (forgotten) return;
   const index = await readIndex();
-  if (index.length) setSynced();
+  if (holdsWallet(index)) setSynced();
   for (const entry of index) {
     if (seenSync.has(entry.id)) continue;
     seenSync.add(entry.id);
     try {
-      deliverSync(await readEntry(entry), seenSync.size);
+      deliverSync({ ...(await readEntry(entry)), k: entry.k }, seenSync.size);
     } catch {}
   }
 }
@@ -325,23 +336,41 @@ let syncWrites = Promise.resolve();
 export function sendSync(payload, kind = "snap") {
   syncWrites = syncWrites.then(async () => {
     if (forgotten) return;
-    const id = Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(36).padStart(2, "0")).join("").slice(0, 10);
-    const text = JSON.stringify(payload);
-    const parts = [];
-    for (let i = 0; i < text.length; i += 4000) parts.push(text.slice(i, i + 4000));
-    for (let i = 0; i < parts.length; i++) await cloud("setItem", `sync_${id}_${i}`, parts[i]);
-    seenSync.add(id);
-    // Read again just before writing, so another device's entry is kept.
-    const index = [...(await readIndex()), { id, k: kind === "claim" ? "claim" : "snap", n: parts.length }];
-    const keep = new Set();
-    for (const k of ["claim", "snap"]) for (const e of index.filter((e) => e.k === k).slice(-KEEP[k])) keep.add(e.id);
-    const dropped = index.filter((e) => !keep.has(e.id));
-    await cloud("setItem", SYNC_INDEX, JSON.stringify(index.filter((e) => keep.has(e.id))));
-    const stale = dropped.flatMap((e) => Array.from({ length: e.n }, (_, i) => `sync_${e.id}_${i}`));
-    if (stale.length) await cloud("removeItems", stale).catch(() => {});
-    setSynced();
+    const { id, n } = await writeParts(payload);
+    await writeIndexed(id, KINDS.includes(kind) ? kind : "snap", n);
+    if (kind !== "gone") setSynced();
   }).catch(() => {});
   return syncWrites;
+}
+
+// One entry's parts written to `sync_<id>_<i>`, then named in the index,
+// which keeps the last few of each kind.
+async function writeParts(payload) {
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(36).padStart(2, "0")).join("").slice(0, 10);
+  const text = JSON.stringify(payload);
+  const parts = [];
+  for (let i = 0; i < text.length; i += 4000) parts.push(text.slice(i, i + 4000));
+  for (let i = 0; i < parts.length; i++) await cloud("setItem", `sync_${id}_${i}`, parts[i]);
+  seenSync.add(id);
+  return { id, n: parts.length };
+}
+
+async function writeIndexed(id, k, n) {
+  // Read again just before writing, so another device's entry is kept.
+  const index = [...(await readIndex()), { id, k, n }];
+  const keep = new Set();
+  for (const kind of KINDS) for (const e of index.filter((e) => e.k === kind).slice(-KEEP[kind])) keep.add(e.id);
+  const dropped = index.filter((e) => !keep.has(e.id));
+  await cloud("setItem", SYNC_INDEX, JSON.stringify(index.filter((e) => keep.has(e.id))));
+  const stale = dropped.flatMap((e) => Array.from({ length: e.n }, (_, i) => `sync_${e.id}_${i}`));
+  if (stale.length) await cloud("removeItems", stale).catch(() => {});
+}
+
+// While this device's wallet is not the account's: the mailbox is left to
+// the wallet that is (and taken up again when this one takes the account).
+function standAside(on) {
+  aside = !!on;
+  if (!aside) fetchInbox().catch(() => {});
 }
 
 export function onSync(listener) {
@@ -368,13 +397,24 @@ export function onSynced(listener) {
 // Everything this account's wallet left with Telegram and the relay bot: the
 // copies in CloudStorage, the mirror and the words on this device, and the
 // messages waiting in the bot's mailbox. The page's own storage is the wallet
-// module's to clear. Another device keeps what it holds until it deletes too.
-async function forgetWallet() {
+// module's to clear. `gone`, sealed under the words, is left in the cloud in
+// the copies' place, so another device still holding the wallet learns it
+// was deleted; earlier `gone` markers stay too.
+//
+// `local`: a wallet that is not the account's (another holds it, or it was
+// deleted on another device) goes from this device only; the cloud and the
+// mailbox are the account's wallet's.
+async function forgetWallet({ local = false, gone = null } = {}) {
   forgotten = true;
   await syncWrites;
   deviceKey = null;
   words = "";
   lastMirror = null;
+  if (local) {
+    for (const key of [LOCAL_KEY, WORDS_KEY]) await device("removeItem", key).catch(() => {});
+    await secure("removeItem", WORDS_KEY).catch(() => {});
+    return;
+  }
   try {
     const items = (await relayCall("GET", "/inbox"))?.items ?? [];
     if (items.length) await relayCall("POST", "/ack", { ids: items.map((item) => item.id) });
@@ -382,9 +422,21 @@ async function forgetWallet() {
   // Every copy's parts and the index: by listing the keys, and by the index
   // too (a client without getKeys still names every part there).
   const listed = await cloud("getKeys").catch(() => []);
-  const indexed = (await readIndex()).flatMap((e) => Array.from({ length: e.n }, (_, i) => `sync_${e.id}_${i}`));
-  const ours = [...new Set([...(Array.isArray(listed) ? listed : []), ...indexed, SYNC_INDEX])].filter((key) => key === SYNC_INDEX || key.startsWith("sync_"));
+  const index = await readIndex();
+  const partsOf = (e) => Array.from({ length: e.n }, (_, i) => `sync_${e.id}_${i}`);
+  const markers = index.filter((e) => e.k === "gone");
+  const kept = new Set(markers.flatMap(partsOf));
+  const ours = [...new Set([...(Array.isArray(listed) ? listed : []), ...index.flatMap(partsOf), SYNC_INDEX])].filter(
+    (key) => (key === SYNC_INDEX || key.startsWith("sync_")) && !kept.has(key),
+  );
   await cloud("removeItems", ours);
+  if (markers.length) await cloud("setItem", SYNC_INDEX, JSON.stringify(markers)).catch(() => {});
+  if (gone) {
+    try {
+      const { id, n } = await writeParts(gone);
+      await writeIndexed(id, "gone", n);
+    } catch {}
+  }
   for (const key of [LOCAL_KEY, WORDS_KEY]) await device("removeItem", key).catch(() => {});
   await secure("removeItem", WORDS_KEY).catch(() => {});
   synced = false;
@@ -491,6 +543,7 @@ globalThis.glassBridge = {
   replayed,
   walletStored,
   forgetWallet,
+  standAside,
   // What a `t.me/<bot>?startapp=` link opened the Mini App with.
   startParam: () => String(tg?.initDataUnsafe?.start_param || ""),
   // The mailbox holds only messages not handled yet, whoever handled the

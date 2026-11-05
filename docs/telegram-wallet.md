@@ -36,13 +36,35 @@ only.
 |---|---|---|
 | The 12 words | SecureStorage, `glass_words` | iOS Keychain, Android Keystore. Where a client has no SecureStorage (Desktop, Web), DeviceStorage. |
 | The wallet and the app's state | localStorage while open, mirrored to DeviceStorage `glass_local` | Encrypted (AES-GCM) under a key derived from the words. The mirror is rewritten after every change and read back before the app starts. |
-| The wallet's copy for other devices and recovery | CloudStorage | The chat wallet's sync entries (claims and snapshots, `web/client/src/wallet-sync.js`), sealed under the words, split into 4096-character values. The last few claims and snapshots are kept. |
+| The wallet's copy for other devices and recovery | CloudStorage | The chat wallet's sync entries (claims and snapshots, `web/client/src/wallet-sync.js`), sealed under the words, split into 4096-character values, named with their kind in `sync_index`. The last few claims and snapshots are kept, and the last few `gone` markers of deleted wallets. |
 | Messages between wallets | The bot's mailbox | Sealed between the two apps; removed once handled. |
 
 CloudStorage is Telegram's per-user, per-bot store on its servers, so the copy
 reaches every device of the account. A new device opens the wallet with the 12
 words, as the chat wallet's second device does; one device works at a time,
 and opening the app on another claims it (the chat wallet's rules).
+
+**One wallet per account.** The account's bot mailbox and cloud copy belong
+to one wallet at a time: the one whose claim was written last. The first
+screen offers Create only while the cloud holds no wallet, but a device can
+still hold another one: the wallet was deleted on another device while this
+one was closed, or it was made before that rule. Such a device steps aside
+(`displaced` sync mode, `displacedBy` in `wallet-sync.js`) as soon as it
+reads the cloud: no cycle, no copies, and no reading of the mailbox, whose
+messages are sealed to the account's wallet and would be lost to one that
+cannot open them. Its wallet stays on screen with a banner:
+
+- **"This wallet was deleted on another device"**: its own `gone` marker is
+  in the cloud, with no claim of its own made after it. Remove from this
+  device clears it here only; its contacts were told when it was deleted.
+- **"Your Telegram account uses another wallet now"**: the last claim in the
+  cloud is another wallet's (which the device can tell, since it cannot open
+  it). Use here claims the account back, and the other wallet's devices step
+  aside in turn; Remove from this device clears it here only and tells its
+  contacts. Its coins stay in it until it is removed.
+
+The wallet module tells unopenable entries apart by the kind the host passes
+with each (`sync_index`'s `k`).
 
 ## Flows
 
@@ -136,10 +158,15 @@ it). Then the host removes everything the
 account's wallet left with Telegram and the bot: the copies in CloudStorage
 (listed by key, and by the index for a client that cannot list), the mirror
 and the words in DeviceStorage and SecureStorage, and the messages waiting in
-the bot's mailbox. Then the keyfile, its copy for other tabs and the app's own
-storage go, and the page reloads at Create. The coins go with it for good:
-the words alone do not hold a balance. A device where the wallet was opened
-keeps its own copy until it is deleted there too. The first screen makes no
+the bot's mailbox. In the copies' place it leaves a `gone` marker
+(`{ t: "gone", dev, at }`, sealed under the words like the copies); markers
+alone hold no wallet, so the account starts again at Create. Then the keyfile,
+its copy for other tabs and the app's own storage go, and the page reloads at
+Create. The coins go with it for good: the words alone do not hold a balance.
+A device where the wallet was opened keeps its own copy until it is removed
+there; the marker tells it, the next time it opens, to step aside and offer
+that (see One wallet per account). The same words restored later claim past
+the marker. The first screen makes no
 wallet in the background in this build: one is made, saved and copied only
 when Create is tapped.
 
@@ -257,4 +284,9 @@ the relay bot running (`crates/tg-relay/README.md`). Open points: the copy in
 CloudStorage is polled every few seconds, so a device taking the wallet over
 waits on that; Telegram Desktop and Web have no SecureStorage, so the words
 sit in DeviceStorage there; the Mini App's code is served
-fresh on every open.
+fresh on every open. With two wallets on one account, messages relayed to the
+one that stepped aside reach the account's wallet, which cannot open them and
+drops them. A device holding a wallet that is open while another device
+deletes it can write a copy back before it reads the marker; the cloud then
+looks as if it holds a wallet (the first screen asks for the 12 words) until
+those copies are pruned.

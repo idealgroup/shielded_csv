@@ -2,7 +2,7 @@
 // holds the wallet, which copy is the newest, push names.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { claimId, latestState, openSync, pushDigest, sealSync, syncKey, winnerOf } from "../client/src/wallet-sync.js";
+import { claimId, displacedBy, latestState, openSync, pushDigest, sealSync, syncKey, winnerOf } from "../client/src/wallet-sync.js";
 
 const WORDS = "abandon ability able about above absent absorb abstract absurd abuse access accident";
 
@@ -50,4 +50,28 @@ test("a push is named by its content", () => {
   const push = { kind: "proof", from_key: "ab", box: "xyz", from: "bob@x", name: "Bob" };
   assert.equal(pushDigest(push), pushDigest(JSON.parse(JSON.stringify(push))));
   assert.notEqual(pushDigest(push), pushDigest({ ...push, box: "xyw" }));
+});
+
+test("a Telegram wallet steps aside when deleted elsewhere or when another wallet claimed the account after it", async () => {
+  const mine = (t, at) => ({ entry: { t, dev: "a", at }, kind: t });
+  const theirs = (kind) => ({ entry: null, kind });
+  assert.equal(displacedBy([]), null);
+  assert.equal(displacedBy([mine("claim", 1), mine("snap", 2)]), null);
+  // Deleted on another device: its marker, and no claim of its own after it.
+  assert.equal(displacedBy([mine("claim", 1), mine("gone", 5)]), "deleted");
+  assert.equal(displacedBy([mine("gone", 5), theirs("claim"), theirs("snap")]), "deleted");
+  // The same words restored afterwards claim past the marker.
+  assert.equal(displacedBy([mine("gone", 5), mine("claim", 6)]), null);
+  // Another wallet claimed the account after this one; another's marker or
+  // snapshot alone does not count.
+  assert.equal(displacedBy([mine("claim", 1), theirs("claim"), theirs("snap")]), "other");
+  assert.equal(displacedBy([theirs("claim"), mine("claim", 9)]), null);
+  assert.equal(displacedBy([theirs("gone"), mine("claim", 1)]), null);
+  assert.equal(displacedBy([mine("claim", 1), theirs("snap")]), null);
+});
+
+test("a gone marker opens like any entry", async () => {
+  const key = await syncKey(WORDS);
+  const gone = { t: "gone", v: 1, dev: "a", at: 7 };
+  assert.deepEqual(await openSync(key, await sealSync(key, gone)), gone);
 });
