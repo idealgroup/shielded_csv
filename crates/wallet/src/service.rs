@@ -405,6 +405,8 @@ pub enum Error {
     /// another copy of the wallet has moved on, or it is another account of
     /// the same words. It is left in place.
     BackupConflict,
+    /// The backup is larger than the courier keeps (`413`).
+    BackupTooLarge,
     /// A keyfile is already in storage.
     WalletExists(String),
     AddressNotIssued {
@@ -480,6 +482,10 @@ impl std::fmt::Display for Error {
                 f,
                 "the backup at the courier is not an older state of this wallet — another copy \
                  of it has moved on — so it was left in place"
+            ),
+            Error::BackupTooLarge => write!(
+                f,
+                "the wallet's backup is larger than the courier keeps; its keyfile still holds it all"
             ),
             Error::WalletExists(at) => write!(f, "a wallet already exists at {at}"),
             Error::AddressNotIssued { index, issued } => write!(
@@ -1291,8 +1297,10 @@ impl WalletService {
     ///
     /// The courier replaces only the backup an upload names by hash. Should
     /// it hold another, the wallet reads it and replaces it, once, only if it
-    /// is this wallet or an earlier state of it ([`Wallet::precedes`]);
-    /// anything else is [`Error::BackupConflict`].
+    /// is this wallet, an earlier state of it ([`Wallet::precedes`]), or a
+    /// backup of this seed in an older format
+    /// ([`WalletError::OlderBackup`]); anything else is
+    /// [`Error::BackupConflict`].
     pub async fn back_up(&mut self) -> Result<(), Error> {
         let Some(url) = self.network.backup.clone() else {
             return Ok(());
@@ -1313,6 +1321,7 @@ impl WalletService {
                         Ok(theirs) if theirs == self.wallet || theirs.precedes(&self.wallet) => {
                             hash_bytes(&held)
                         }
+                        Err(WalletError::OlderBackup) => hash_bytes(&held),
                         _ => return Err(Error::BackupConflict),
                     },
                 },
@@ -1328,6 +1337,9 @@ impl WalletService {
                     return Ok(());
                 }
                 Err(courier::ClientError::Rejected { status: 409, .. }) => known = None,
+                Err(courier::ClientError::Rejected { status: 413, .. }) => {
+                    return Err(Error::BackupTooLarge);
+                }
                 Err(e) => return Err(e.into()),
             }
         }
