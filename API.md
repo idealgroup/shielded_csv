@@ -160,7 +160,7 @@ is still stubbed and does not yet enforce account validity cryptographically.
 
 `glass faucet` (`[faucet]`, default port `:8140`), a separate process from
 `glass node`: a wallet of its own that pays a fixed amount (`[faucet] amount`,
-default 100 BTC) to each social login at most once every 24 hours. See
+default ₿ 100, the amount a new wallet starts with when there is no faucet) to each social login at most once every 24 hours. See
 [the faucet](docs/wallet.md#faucet) for its trust model.
 
 | Route | Returns |
