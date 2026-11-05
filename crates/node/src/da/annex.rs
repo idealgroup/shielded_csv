@@ -62,7 +62,7 @@ const _: () = assert!(96 + 161 * crate::publisher::MAX_BUNDLE_SIGILS <= MAX_DATA
 const KEY_SPEND_WITNESS_WEIGHT: Weight = Weight::from_wu(66);
 
 /// Identifies an annex publication by the transaction that carries it.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AnnexId(pub Txid);
 
 impl core::fmt::Display for AnnexId {
