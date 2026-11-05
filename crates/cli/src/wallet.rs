@@ -64,6 +64,18 @@ pub struct WalletArgs {
     /// is used when `--config` is not given.
     #[arg(long)]
     config: Option<PathBuf>,
+    #[command(flatten)]
+    network: NetworkArgs,
+    /// Path to the wallet keyfile [default: .data/wallet.bin].
+    #[arg(long)]
+    keyfile: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Commands,
+}
+
+/// The services a wallet talks to, over what the config file says.
+#[derive(Args, Debug)]
+pub struct NetworkArgs {
     /// Publisher REST endpoint [default: http://127.0.0.1:8080].
     #[arg(long)]
     publisher: Option<String>,
@@ -99,15 +111,51 @@ pub struct WalletArgs {
     /// request they paid.
     #[arg(long)]
     courier: Option<String>,
-    /// Path to the wallet keyfile [default: .data/wallet.bin].
-    #[arg(long)]
-    keyfile: Option<PathBuf>,
     /// The DA chain's block explorer (e.g. https://mutinynet.com): `history`
     /// links the transactions carrying the sigils.
     #[arg(long)]
     explorer: Option<String>,
-    #[command(subcommand)]
-    command: Commands,
+}
+
+impl NetworkArgs {
+    /// The network: each flag, else the config file (endpoints derive from
+    /// the service sections; see the `config` module), else the built-in
+    /// default.
+    pub fn network(self, file: &Config) -> anyhow::Result<Network> {
+        Ok(Network {
+            publisher: self
+                .publisher
+                .or(file.wallet_publisher())
+                .unwrap_or_else(|| "http://127.0.0.1:8080".into()),
+            vrpc: self.vrpc.or(file.wallet_vrpc()),
+            archive: self.archive.or(file.wallet_archive()),
+            courier: self.courier.or(file.wallet_courier()),
+            chain: match file.da.as_deref() {
+                Some("mutinynet") => Chain::Test,
+                _ => Chain::Local,
+            },
+            validator: self
+                .validator
+                .or(file.validator.pubkey.clone())
+                .map(|key| parse_validator(&key))
+                .transpose()?,
+            publisher_key: self
+                .publisher_key
+                .or(file.publisher.pubkey.clone())
+                .map(|key| parse_key("--publisher-key", &key))
+                .transpose()?,
+            validator_url: self.validator_url.or(file.wallet_validator()),
+            consensus: Consensus::new(
+                self.max_anchor_age
+                    .or(file.max_anchor_age)
+                    .unwrap_or(MAX_ANCHOR_AGE),
+                self.uniqueness_window
+                    .or(file.uniqueness_window)
+                    .unwrap_or(UNIQUENESS_WINDOW),
+            ),
+            explorer: self.explorer.or(file.wallet.explorer.clone()),
+        })
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -234,52 +282,12 @@ pub fn run(args: WalletArgs, matches: &ArgMatches) -> anyhow::Result<()> {
 async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Result<()> {
     let WalletArgs {
         config,
-        publisher,
-        vrpc,
-        validator,
-        validator_url,
-        publisher_key,
-        uniqueness_window,
-        max_anchor_age,
-        archive,
-        courier,
+        network,
         keyfile,
-        explorer,
         command,
     } = args;
-    // Precedence: CLI flag > config file (endpoints derive from the service
-    // sections; see the `config` module) > built-in default.
     let file = Config::load(config.as_deref())?;
-    let network = Network {
-        publisher: publisher
-            .or(file.wallet_publisher())
-            .unwrap_or_else(|| "http://127.0.0.1:8080".into()),
-        vrpc: vrpc.or(file.wallet_vrpc()),
-        archive: archive.or(file.wallet_archive()),
-        courier: courier.or(file.wallet_courier()),
-        chain: match file.da.as_deref() {
-            Some("mutinynet") => Chain::Test,
-            _ => Chain::Local,
-        },
-        validator: validator
-            .or(file.validator.pubkey.clone())
-            .map(|key| parse_validator(&key))
-            .transpose()?,
-        publisher_key: publisher_key
-            .or(file.publisher.pubkey.clone())
-            .map(|key| parse_key("--publisher-key", &key))
-            .transpose()?,
-        validator_url: validator_url.or(file.wallet_validator()),
-        consensus: Consensus::new(
-            max_anchor_age
-                .or(file.max_anchor_age)
-                .unwrap_or(MAX_ANCHOR_AGE),
-            uniqueness_window
-                .or(file.uniqueness_window)
-                .unwrap_or(UNIQUENESS_WINDOW),
-        ),
-        explorer: explorer.or(file.wallet.explorer),
-    };
+    let network = network.network(&file)?;
     let keyfile = keyfile
         .or(file.wallet.keyfile)
         .unwrap_or_else(|| PathBuf::from(".data/wallet.bin"));
