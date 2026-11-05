@@ -224,8 +224,8 @@ that request's address's mailbox, where the contact's wallet finds it
 ([incoming requests](wallet.md#requests-from-contacts)).
 
 **Signed requests.** A wallet's contact key is `H(0x0b ‖ seed)` read as a
-secp256k1 secret key (`IDSeed::contact_key`; tags `0x08`–`0x0a` are
-reserved for the account backup's keys). Its contact card — the request for
+secp256k1 secret key (`IDSeed::contact_key`; tags `0x08`–`0x0a` are the
+[account backup](#account-backups)'s keys and upload message). Its contact card — the request for
 any amount it hands out with its name — carries the key's x-only public key
 as `key`. A request it sends a contact carries the same `key` and a
 BIP340 signature (without auxiliary randomness, so the same request signs the
