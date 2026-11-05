@@ -162,7 +162,7 @@ keyfile without its pending sigil; it holds an exclusive lock on
 `<keyfile>.lock` while open, so two processes cannot save over each other. The
 keyfile is **not encrypted**: the seed and the BIP39 entropy are stored in the
 clear, protected only by file permissions (the keyfile and its temporary file
-are created mode 0600, in a directory set to 0700), and there is no integrity
+are created mode 0600, in a directory created 0700), and there is no integrity
 check beyond the format version. Anyone who can read the file owns the account,
 so back it up to media with the same protection. The browser wallet stores the
 same bytes as hex in the page's `localStorage`, readable by any script on the

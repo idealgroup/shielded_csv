@@ -69,8 +69,11 @@ impl FileStorage {
     /// directory. Fails if another process holds the lock.
     pub fn open(path: impl Into<std::path::PathBuf>) -> std::io::Result<Self> {
         let path = path.into();
+        // Only a directory made here is set to 0700: an existing one, such
+        // as the home directory or /tmp, keeps the mode its owner chose.
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
+            && !parent.exists()
         {
             std::fs::create_dir_all(parent)?;
             #[cfg(unix)]
@@ -214,5 +217,22 @@ mod tests {
         );
         drop(storage);
         FileStorage::open(&path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_directory_it_creates_is_made_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = keyfile("dir-mode");
+        let made = path.parent().unwrap();
+        FileStorage::open(&path).unwrap();
+        let mode = std::fs::metadata(made).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+
+        let existing = made.parent().unwrap();
+        std::fs::set_permissions(existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        FileStorage::open(existing.join("other-keyfile")).unwrap();
+        let mode = std::fs::metadata(existing).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
     }
 }
