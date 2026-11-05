@@ -39,8 +39,11 @@ const REQUESTS_KEY = "glass_requests";
 // The request Request shows, kept across tabs and reloads (its `request`).
 const SHOWN_REQUEST_KEY = "glass_shown_request";
 // Requests sent to this wallet, newest first:
-// `[{ request, address, from, amount, memo, created, paid, dismissed? }]`.
+// `[{ request, address, signer, amount, memo, created, paid }]`.
 const REQUESTED_KEY = "glass_requested";
+// Requests sent to this wallet that the user dismissed (their `request`),
+// newest first.
+const DISMISSED_KEY = "glass_dismissed";
 // Names for addresses: `{ [address hex]: { name?, request? } }`.
 const CONTACTS_KEY = "glass_contacts";
 // This wallet's contact card: `{ request, name }`.
@@ -2539,8 +2542,9 @@ function App() {
   const [requests, setRequests] = useState(() => readJson(REQUESTS_KEY, []));
   useStoredBy(REQUESTS_KEY, setRequests, []);
   // Requests sent to this wallet: kept here as the wallet lists them, which
-  // it does only from the session's courier pulls, and kept dismissed so a
-  // later pull does not bring one back.
+  // it does only from the session's courier pulls (its newest 50, fewer
+  // than kept here), and their dismissals kept apart, so that one a later
+  // pull brings back stays dismissed.
   const [requested, setRequested] = useState(() => readJson(REQUESTED_KEY, []));
   useStoredBy(REQUESTED_KEY, setRequested, []);
   const updateRequested = (change) =>
@@ -2549,7 +2553,15 @@ function App() {
       if (next !== list) writeJson(REQUESTED_KEY, next);
       return next;
     });
-  const shownRequested = requested.filter((entry) => !entry.dismissed);
+  const [dismissed, setDismissed] = useState(() => readJson(DISMISSED_KEY, []));
+  useStoredBy(DISMISSED_KEY, setDismissed, []);
+  const updateDismissed = (change) =>
+    setDismissed((list) => {
+      const next = change(list);
+      if (next !== list) writeJson(DISMISSED_KEY, next);
+      return next;
+    });
+  const shownRequested = requested.filter((entry) => !dismissed.includes(entry.request));
   useStoredBy(QUEUED_KEY, setQueued, []);
   const updateRequests = (change) =>
     setRequests((list) => {
@@ -2839,6 +2851,7 @@ function App() {
     updateQueued(() => []);
     updateRequests(() => []);
     updateRequested(() => []);
+    updateDismissed(() => []);
     writeJson(CARD_KEY, null);
     setRequest("");
     setScreen("wallet");
@@ -2918,6 +2931,7 @@ function App() {
               updateQueued(() => []);
               updateRequests(() => []);
               updateRequested(() => []);
+              updateDismissed(() => []);
               writeJson(CARD_KEY, null);
               setRequest("");
               setScreen("wallet");
@@ -3003,7 +3017,7 @@ function App() {
                                   }}
                                   // The one on show gives way to the any-amount request.
                                   onRemoveRequest={(entry) => updateRequests((list) => list.filter((e) => e.request !== entry.request))}
-                                  onDismissRequested={(entry) => updateRequested((list) => list.map((e) => (e.request === entry.request ? { ...e, dismissed: true } : e)))}
+                                  onDismissRequested={(entry) => updateDismissed((list) => [entry.request, ...list].slice(0, 100))}
                                 />
                               ) : (
                                 <NoTransactions />

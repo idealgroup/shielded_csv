@@ -350,8 +350,9 @@ async function cycle() {
   }
   const couriers = couriersUsed();
   if (couriers.length) {
-    // Payments announced and requests sent to this wallet.
-    const mail = () => step(() => w.incoming().length + w.requests().length);
+    // Payments announced and requests sent to this wallet, the newest
+    // request too, since the wallet keeps only so many.
+    const mail = () => step(() => `${w.incoming().length} ${w.requests().at(-1)?.request}`);
     const before = await mail();
     // One step, so no request is issued while another courier is set.
     await step(async () => {

@@ -683,6 +683,10 @@ pub struct Requested {
     pub posted_at: u64,
 }
 
+/// How many payment requests [`WalletService::requests`] keeps, the newest,
+/// so that requests posted to a mailbox cannot grow the list without end.
+pub const REQUESTS_KEPT: usize = 50;
+
 /// How long [`WalletService::pay`] waits between asks for its sigil.
 const POLL: Duration = Duration::from_secs(5);
 
@@ -878,8 +882,8 @@ impl WalletService {
     }
 
     /// Payment requests posted to this wallet's mailboxes, oldest first:
-    /// what the last courier pulls found, kept for the session (see
-    /// [`Requested`]).
+    /// what the last courier pulls found, the newest [`REQUESTS_KEPT`] kept
+    /// for the session (see [`Requested`]).
     pub fn requests(&self) -> &[Requested] {
         &self.requests
     }
@@ -1726,6 +1730,9 @@ impl WalletService {
                                 request: *request,
                                 posted_at: entry.posted_at,
                             });
+                            if self.requests.len() > REQUESTS_KEPT {
+                                self.requests.remove(0);
+                            }
                         }
                         continue;
                     }

@@ -292,7 +292,7 @@ signed by the wallet's contact key, whose public key
 contact card ([signed requests](protocol.md#payment-requests)). The payer's pull
 lists every issued address, the contact card's included, and keeps each
 request for this wallet's network it finds there
-(`WalletService::requests`, kept for the session like announcements, listed
+(`WalletService::requests`, the newest 50 kept for the session, listed
 once however often or wherever it was posted); `WalletService::has_paid` says
 whether this wallet has paid a request's address, which is the request's own.
 

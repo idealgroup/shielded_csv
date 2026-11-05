@@ -30,7 +30,7 @@ use glass_wallet::publisher::PublisherStatus;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
     Binding, Delivered, Destination, Error, Event, Handoff, LedgerStateAdvance, Origin,
-    RatchetOutcome, Recipient, Source,
+    REQUESTS_KEPT, RatchetOutcome, Recipient, Source,
 };
 use glass_wallet::storage::{MemoryStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
@@ -1044,6 +1044,27 @@ async fn a_request_sent_to_a_contact_is_listed_once_and_marked_paid() {
     );
     alice.receive(Origin::Courier).await.unwrap();
     assert_eq!(alice.requests().len(), 1);
+
+    // Only the newest requests are kept: past the bound, the one pulled
+    // first goes.
+    for amount in 100..100 + REQUESTS_KEPT as u64 {
+        let request = PaymentRequest {
+            amount: Some(Value(amount)),
+            ..request.clone()
+        };
+        bob.send_request(&alice_card, &request).await.unwrap();
+    }
+    alice.receive(Origin::Courier).await.unwrap();
+    let mut amounts: Vec<_> = alice
+        .requests()
+        .iter()
+        .map(|r| r.request.amount.unwrap().0)
+        .collect();
+    amounts.sort();
+    assert_eq!(
+        amounts,
+        (100..100 + REQUESTS_KEPT as u64).collect::<Vec<_>>()
+    );
 
     // Paying it marks it paid.
     assert!(!alice.has_paid(&request.address));
