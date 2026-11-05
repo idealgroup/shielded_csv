@@ -2374,13 +2374,12 @@ function RequestRow({ entry, onShow, onRemove }) {
 }
 
 // A request sent to this wallet, among the history: whom it is from (the
-// contact whose saved card carries the key that signed it, else the name of
-// the address it pays, else that address) and what it asks, with its
-// message. A tap, or Pay, opens Send with it; Paid once this wallet has paid
-// it; the bin dismisses it.
+// contact whose saved card carries the key that signed it, else the address
+// it pays) and what it asks, with its message. A tap, or Pay, opens Send
+// with it; Paid once this wallet has paid it; the bin dismisses it.
 function RequestedRow({ entry, contacts, onPay, onDismiss }) {
   const signer = entry.signer && namedContacts(contacts).find((c) => c.key === entry.signer);
-  const who = signer?.name ?? contacts[entry.address]?.name ?? shortAddress(entry.address);
+  const who = signer?.name ?? shortAddress(entry.address);
   const lines = (
     <>
       <span className="w-full truncate text-[14px] font-medium">
