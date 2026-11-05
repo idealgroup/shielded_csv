@@ -506,7 +506,6 @@ async function getHistory(limit = 20) {
     type: "TRANSFER",
     created: new Date(Number(i.timestamp) * 1000).toISOString(),
     memo: "Preconfirmed",
-    recipient: null,
   }));
   const transfers = history.map((t) => {
     const incoming = t.direction === "received";
@@ -529,7 +528,6 @@ async function getHistory(limit = 20) {
           : t.status === "published" && receipt
             ? "Preconfirmed"
             : null,
-      recipient: null,
     };
   });
   return { transfers: [...announced, ...transfers].slice(0, limit) };
@@ -698,12 +696,6 @@ async function payMany(recipients) {
   return payment.ids.map(String);
 }
 
-async function getSparkAddress() {
-  return serialized(() => requireWallet().address());
-}
-
-function setTransferMeta() {}
-
 function subscribeEvents(listener) {
   if (typeof listener !== "function") return () => {};
   eventSubscribers.add(listener);
@@ -712,13 +704,6 @@ function subscribeEvents(listener) {
   };
 }
 
-// Beyond the app's surface: the pieces a Glass Coins wallet has that
-// Lightning does not.
-function exportKeyfile() {
-  return serialized(() => requireWallet().export_keyfile());
-}
-
-// A confirmed payment's coin proof, handed back for the user to pass on.
 // A sent payment's coin proof as text, without marking it delivered.
 function coinProof(paymentId) {
   return serialized(() => requireWallet().coin_proof(BigInt(paymentId)));
@@ -736,10 +721,6 @@ async function importProof(file) {
   return receive(text);
 }
 
-function mint(amount) {
-  return serialized(() => requireWallet().mint(BigInt(amount)));
-}
-
 ensureReady().catch(() => {});
 
 export {
@@ -754,23 +735,17 @@ export {
   payMany,
   transferCount,
   createWallet,
-  ensureReady,
-  exportKeyfile,
   restoreKeyfile,
   saveKeyfile,
   getBalance,
   getHistory,
-  getSparkAddress,
   hasStoredWallet,
   storedIsUnreadable,
   importProof,
   initialize,
-  mint,
   parseRequest,
   announce,
   payLightningInvoice,
-  receive,
-  setTransferMeta,
   shareProof,
   storedMnemonic,
   subscribeEvents,
