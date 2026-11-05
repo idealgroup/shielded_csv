@@ -379,8 +379,8 @@ named (`409`), the wallet reads it and replaces it, once, only if it decrypts
 to this wallet or an earlier state of it (`Wallet::precedes`: the same account,
 fewer saves, every ratchet, coin, address and transfer it records also
 recorded here, and its pending sigil, if it holds one, ratcheted on here or
-still pending here under the same key, as itself or re-signed at a newer
-anchor once it went stale), or opens under this seed but holds an older format (an older
+still pending here under the same key, as itself or re-signed at another
+anchor; only the ledger tells a re-sign from a diverging copy's own sigil), or opens under this seed but holds an older format (an older
 version's backup, `WalletError::OlderBackup`); anything else — a copy of the
 wallet that moved on its own way, a copy holding a sigil under a key this
 wallet has neither ratcheted on nor signed under (which only that backup may still record, and without which the account
