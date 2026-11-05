@@ -437,7 +437,8 @@ A wallet signs one sigil at a time, so a claim arriving while the last payout
 is still landing waits for it, up to two minutes. The claim is written to
 disk only once its coin is made, so a restart during that wait does not
 count it; a claim that pays nothing (the faucet holds less than `amount`, or
-the wait ran out) is taken back.
+the wait ran out) is taken back. A browser that leaves during the wait does
+not cancel the claim: it runs to the end, paid or taken back.
 
 A login pays the request it was started with, and a user already signed in
 at a provider that remembers their consent passes its login without a page
