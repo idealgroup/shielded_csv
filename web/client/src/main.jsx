@@ -167,7 +167,7 @@ function normalizeScannedPayment(value) {
   // A payment or contact link, from this site or another serving the app.
   if (/^https?:\/\//i.test(raw)) {
     try {
-      const pay = new URL(raw).searchParams.get("pay") ?? contactFromLink(raw)?.request;
+      const pay = linkParam(new URL(raw), "pay") ?? contactFromLink(raw)?.request;
       if (pay) return normalizeScannedPayment(pay);
     } catch {}
   }
@@ -181,9 +181,15 @@ function normalizeScannedPayment(value) {
   return address.trim();
 }
 
+// A link's `key`: in its fragment (`#pay=…`), which never reaches a server,
+// or in its query, as links handed out before carry it.
+function linkParam(url, key) {
+  return new URLSearchParams(url.hash.slice(1)).get(key) ?? url.searchParams.get(key);
+}
+
 function protocolPayload() {
   if (payLinkRoom(location.href)) return location.href;
-  const payload = new URLSearchParams(location.search).get("pay");
+  const payload = linkParam(new URL(location.href), "pay");
   if (!payload) return null;
   try {
     return decodeURIComponent(payload);
@@ -195,15 +201,15 @@ function protocolPayload() {
 // The link Request hands out for `request`: it opens this app's Send with it
 // filled in, in any browser and from a phone's camera.
 function payUrl(request) {
-  return `${location.origin}${location.pathname}?pay=${request}`;
+  return `${location.origin}${location.pathname}#pay=${request}`;
 }
 
-// A contact link, /?contact=<request>,<name>: a name and a payment request
+// A contact link, /#contact=<request>,<name>: a name and a payment request
 // of theirs for any amount, which names an address and its courier, enough
 // to pay them and to send them requests. `{ request, name }`, or null.
 function contactFromLink(value) {
   try {
-    const card = new URL(String(value || "").trim()).searchParams.get("contact");
+    const card = linkParam(new URL(String(value || "").trim()), "contact");
     if (!card) return null;
     const [request, ...name] = card.split(",");
     return { request, name: name.join(",").trim().slice(0, 40) };
@@ -215,16 +221,21 @@ function contactFromLink(value) {
 // The link a contact card hands out: it opens this app, which offers to
 // save the contact, in any browser and from a phone's camera.
 function contactUrl(request, name) {
-  return `${location.origin}${location.pathname}?contact=${request},${encodeURIComponent(name.trim())}`;
+  return `${location.origin}${location.pathname}#contact=${request},${encodeURIComponent(name.trim())}`;
 }
 
+// Take a link's payload out of the address bar, and so out of the history,
+// once it has been read: an invite's or payment link's secret, a request or
+// a contact card.
 function clearProtocolPayload() {
   const url = new URL(location.href);
-  if (!["pay", "pay-link", "contact"].some((key) => url.searchParams.has(key))) return;
-  if (url.searchParams.has("pay-link")) url.hash = "";
-  url.searchParams.delete("pay");
-  url.searchParams.delete("pay-link");
-  url.searchParams.delete("contact");
+  const keys = ["pay", "pay-link", "contact", "invite"];
+  const fragment = new URLSearchParams(url.hash.slice(1));
+  const inFragment = keys.some((key) => fragment.has(key));
+  if (!inFragment && !keys.some((key) => url.searchParams.has(key))) return;
+  // An invite's or payment link's fragment is its secret.
+  if (inFragment || url.searchParams.has("pay-link") || url.searchParams.has("invite")) url.hash = "";
+  for (const key of keys) url.searchParams.delete(key);
   history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
 }
 
@@ -351,6 +362,13 @@ registerProtocolHandler();
 const invite = getOnboardInvite();
 let pendingProtocolPayment = protocolPayload();
 let pendingContact = contactFromLink(location.href);
+// Kept here until a wallet is open to take them.
+clearProtocolPayload();
+// A link to this page that differs only in its fragment (`#pay=…`,
+// `#contact=…`) does not load it again by itself: it is read as it loads.
+addEventListener("hashchange", () => {
+  if (protocolPayload() || contactFromLink(location.href)) location.reload();
+});
 const earlyTap = globalThis.__earlyTap ?? null;
 // Create tapped on the prerendered login: its wallet is on screen already.
 const earlyCreate = earlyTap === "Create new wallet";
@@ -2168,7 +2186,6 @@ function useInvite() {
 
   useEffect(() => {
     if (!invite) return;
-    history.replaceState(null, "", location.pathname);
     const stop = new AbortController();
     (async () => {
       try {
@@ -2716,7 +2733,6 @@ function App() {
     const payment = pendingContact ? "" : normalizeScannedPayment(pendingProtocolPayment);
     const contact = pendingContact;
     pendingProtocolPayment = pendingContact = null;
-    clearProtocolPayload();
     if (payment || contact) openSend(payment, null, 0, null, contact);
   }, [screen, openSend]);
 

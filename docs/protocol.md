@@ -213,9 +213,10 @@ repeated types and trailing bytes are refused — and may run to bech32m's
 1023 characters (no 90-character limit, as in BOLT 11). Links carry it as
 `scsv:<request>`, or `web+scsv:<request>`, the only form a browser lets a site
 register a handler for, and a payer reads either prefix. The web app's copied
-and shared links and QR codes are `https://<site>/?pay=<request>` instead,
-which a first-time visitor or a camera app can open; the web app reads that
-form too, the CLI does not. A payer refuses a
+and shared links and QR codes are `https://<site>/#pay=<request>` instead,
+which a first-time visitor or a camera app can open, and whose request, after
+the `#`, never reaches the site's server; the web app reads that form and the
+`?pay=<request>` one earlier versions handed out, the CLI neither. A payer refuses a
 request for another network, and also accepts a bare 64-hex address as a
 request with no courier, amount or memo. Without a courier the payer hands
 the coin proof over itself. A payee can also send a request to a contact: its
