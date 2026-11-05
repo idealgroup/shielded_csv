@@ -136,8 +136,12 @@ uniqueness never depends on `A`, but two other rules need `A ≤ B`, both tight 
 - **Ratchetability.** The wallet anchors its sigil at the root `t` its exclusion
   evidence ends at. Ingest admits the sigil into block `n` while `n − t ≤ A`;
   the ratchet relation composes evidence and publication only while
-  `n − t ≤ B`. With `A > B` a sigil could land that its wallet can never
-  ratchet.
+  `n − t ≤ B`. With `A > B` a sigil could land too late to ratchet with the
+  evidence its wallet stored, though fresher evidence may still work.
+
+Both upper bounds are inclusive. The publication check rejects `gap ≥ B`, but
+the gap counts only the blocks in between (`gap = n − t − 1`), so `n − t = B`
+passes.
 
 The relations bound the gap between an exclusion range's end and the block a
 sigil lands in by `B`: within `B` blocks the window still covers the gap, so

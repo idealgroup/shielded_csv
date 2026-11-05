@@ -14,7 +14,7 @@
 //! nullifier (nullifiers can legitimately recur once they age out of the
 //! uniqueness window `B`; see [`crate::ledger::sigil_log::SigilLog::find`]);
 //! that it landed strictly after the exclusion evidence's own range; and that
-//! the exclusion evidence is fewer than `B` blocks stale relative to
+//! the exclusion evidence ends at most `B` blocks before
 //! publication, `B` being the consensus window the verifier holds as a
 //! public input.
 //!
@@ -47,7 +47,8 @@ fn publication_gap(covered_through: u64, publication_ordinal: u64) -> Option<u64
 ///   [`InclusionResponse::verify_against_root`]), commitment, and signature
 ///   must all match `sigil`'s own.
 /// - `publication.block.ordinal` must be later than `covered_through`, and by
-///   fewer than `uniqueness_window` blocks — see `publication_gap`. The window
+///   at most `uniqueness_window` blocks: fewer than `B` intervening blocks —
+///   see `publication_gap`. The window
 ///   `B` is a public input: the consensus rule of the ledger this
 ///   publication is on, held by the verifier.
 pub fn check_publication(

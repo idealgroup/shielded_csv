@@ -984,8 +984,8 @@ impl Wallet {
     /// then checks the whole transition, `exclusion` included: the pending
     /// sigil's range, chained to the publication root
     /// ([`Self::pending_exclusion`] with `consistency`, since that range ends
-    /// at the ledger state held), or a later one when the sigil landed `B` or
-    /// more blocks after it ([`RelationError::StaleExclusion`]).
+    /// at the ledger state held), or a later one when the sigil landed more
+    /// than `B` blocks after it ([`RelationError::StaleExclusion`]).
     ///
     /// Returns the coins as they now sit in `finalisedOutgoingCoins` — times
     /// set. Those, not the unfinalised ones [`Self::send`] hands back, are

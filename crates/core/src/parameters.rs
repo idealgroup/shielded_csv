@@ -108,7 +108,8 @@ impl std::error::Error for ConsensusMismatch {}
 /// after a DA reorganisation is refused as spent while `n' - n < B` and as
 /// stale once `n' - a > A`, which covers every `n'` only if `A <= B`. And a
 /// sigil anchored at the root `t` its exclusion evidence ends at is ingested
-/// while `n - t <= A` but ratchetable only while `n - t <= B`.
+/// while `n - t <= A` but ratchetable with that exclusion evidence only
+/// while `n - t <= B`; a later landing may need fresher evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidWindowBounds {
     pub max_anchor_age: u32,
@@ -120,8 +121,9 @@ impl std::fmt::Display for InvalidWindowBounds {
         write!(
             f,
             "maximum anchor age {} and uniqueness window {} must satisfy 1 <= A <= B: with A \
-             above B a bundle scanned again after a DA reorganisation could be accepted twice, \
-             and a sigil could land that its wallet can never ratchet",
+             above B, a bundle scanned again after a DA reorganisation could be accepted \
+             twice, and a sigil could land too late to ratchet with the exclusion evidence \
+             its wallet stored",
             self.max_anchor_age, self.uniqueness_window
         )
     }

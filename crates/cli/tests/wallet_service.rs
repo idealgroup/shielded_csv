@@ -823,9 +823,9 @@ async fn deliver_and_receive_move_proofs_through_the_courier() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A maximum anchor age above the uniqueness window would let a sigil land
-/// that its wallet can never ratchet, and a bundle scanned again after a DA
-/// reorganisation be accepted twice.
+/// With a maximum anchor age above the uniqueness window, a bundle scanned
+/// again after a DA reorganisation could be accepted twice, and a sigil could
+/// land too late to ratchet with the exclusion evidence its wallet stored.
 #[tokio::test]
 async fn a_max_anchor_age_above_the_uniqueness_window_is_refused() {
     let nodes = Nodes::start().await;
