@@ -165,8 +165,13 @@ nullifier, it is never counted in the balance, and once a coin's proof is
 received every announcement of that coin's sigil drops out, a replayed one
 under a made-up code included. A replay that names no coin of the sigil the
 payee ever receives lasts for the session. With the demo
-publisher key, whose secret is public, anyone can sign a receipt. A `409 in-ledger` means the sigil already landed after an
-attempt whose answer was lost, and `publish` proceeds without a receipt; a
+publisher key, whose secret is public, anyone can sign a receipt. A `409 in-ledger` means the key is spent: `publish` fetches
+the publication proof, and when it shows this very sigil (landed after an
+attempt whose answer was lost) proceeds without a receipt; when it shows
+another sigil under the key — another copy of the wallet, such as one restored
+from an older backup, published first — the pending sigil can never land and
+`publish` fails (`Error::SpentByAnotherCopy`); a vRPC that does not serve the
+publication yet leaves the sigil pending (`Error::NotOnLedger`). A
 `409 conflict` (a different sigil under the key, e.g. from an old keyfile) is
 an error. `429 backlogged` leaves the sigil pending, and `pay` resends it
 until its timeout. The subsequent `ratchet` must still match the accepted

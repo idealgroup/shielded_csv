@@ -627,6 +627,57 @@ async fn a_failed_submit_leaves_the_finalisation_pending() {
     assert!(again.resubmitted && !again.already_published);
 }
 
+/// A `409 in-ledger` completes `publish` only when the publication proof
+/// shows the pending sigil itself: a copy whose sigil landed while the
+/// answer was lost is published, but a copy whose own sigil lost the key to
+/// another copy's is told so, and nothing is marked published.
+#[tokio::test]
+async fn an_in_ledger_answer_is_checked_against_the_sigil_that_landed() {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, alice.address());
+    let unsigned = alice.wallet().clone();
+    let reopen = async |network: Network, keyfile: Vec<u8>| {
+        let storage = MemoryStorage::new();
+        storage.save(&keyfile).await.unwrap();
+        WalletService::open(network, ReqwestTransport::shared(), Box::new(storage))
+            .await
+            .unwrap()
+    };
+    // Another copy pays someone else and signs, but its sigil never reaches
+    // the publisher.
+    let mut other = reopen(
+        Network {
+            publisher: "http://127.0.0.1:1".into(),
+            ..nodes.network.clone()
+        },
+        unsigned.to_keyfile(),
+    )
+    .await;
+    other.create_outgoing_coin(&to, Value(2)).await.unwrap();
+    assert!(matches!(other.publish().await, Err(Error::Publisher(_))));
+    let other = other.wallet().clone();
+
+    alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
+    alice.publish().await.unwrap();
+    let published = alice.wallet().clone();
+    nodes.flush_and_scan().await;
+
+    let mut landed = reopen(nodes.network.clone(), published.to_keyfile()).await;
+    let finalised = landed.publish().await.unwrap();
+    assert!(finalised.resubmitted && finalised.already_published);
+    assert_eq!(landed.history()[0].status, Status::Published);
+
+    let mut spent = reopen(nodes.network.clone(), other.to_keyfile()).await;
+    assert!(matches!(
+        spent.publish().await,
+        Err(Error::SpentByAnotherCopy)
+    ));
+    assert!(spent.ratchet_pending());
+    assert_eq!(spent.history()[0].status, Status::Pending);
+}
+
 /// A sigil that never reached the publisher goes stale once its anchor
 /// falls out of the ledger's last `A` roots. `publish` is then told so,
 /// proves the sigil dead from a fresh exclusion range, and signs the same
