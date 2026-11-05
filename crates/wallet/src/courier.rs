@@ -111,13 +111,22 @@ fn digest(s: &str) -> Result<Digest, ClientError> {
         .ok_or(ClientError::Malformed)
 }
 
+/// How much of a refusal's body [`ClientError::Rejected`] keeps: a
+/// courier's own refusals are a line, and a courier is any URL a request
+/// names, so whatever else it answers is not shown whole.
+const REJECTION_CHARS: usize = 200;
+
 fn body(response: Response) -> Result<Vec<u8>, ClientError> {
     if response.is_success() {
         Ok(response.body)
     } else {
         Err(ClientError::Rejected {
             status: response.status,
-            message: String::from_utf8_lossy(&response.body).into_owned(),
+            message: String::from_utf8_lossy(&response.body)
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(REJECTION_CHARS)
+                .collect(),
         })
     }
 }
@@ -307,6 +316,22 @@ mod tests {
                 finalised_index: 1,
             },
         }
+    }
+
+    /// A refusal keeps a short prefix of the body, without control
+    /// characters (a terminal escape, say).
+    #[test]
+    fn a_refusal_keeps_a_short_printable_prefix_of_the_body() {
+        let response = Response {
+            status: 500,
+            body: [b"\x1b[2Jno".as_slice(), &[b'x'; 10_000]].concat(),
+        };
+        let Err(ClientError::Rejected { status, message }) = body(response) else {
+            panic!("a 500 is a refusal");
+        };
+        assert_eq!(status, 500);
+        assert_eq!(message.chars().count(), REJECTION_CHARS);
+        assert!(message.starts_with("[2Jnox"));
     }
 
     fn announcement(coin: &Coin) -> Announcement {

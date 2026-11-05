@@ -7,7 +7,8 @@
 //! tlv       = type ‖ length ‖ value      (type, length: BigSize)
 //! 0 version   u8, required (0)
 //! 2 address   32 bytes, required: the payee's diversified address
-//! 3 courier   UTF-8 http(s) URL: where the payer delivers the coin proof
+//! 3 courier   UTF-8 http(s) URL, no userinfo or fragment: where the payer
+//!             delivers the coin proof
 //! 5 amount    u64 big-endian: absent means the payer chooses
 //! 7 memo      UTF-8
 //! 9 key       32 bytes: an x-only contact key (a card's, or its signer's)
@@ -208,8 +209,15 @@ fn utf8(value: &[u8], what: &'static str) -> Result<String, RequestError> {
     String::from_utf8(value.to_vec()).map_err(|_| RequestError::Malformed(what))
 }
 
+/// Whether `url` is an http(s) URL with no credentials and no fragment: a
+/// courier needs neither, and a payer should not send either on.
 fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+    })
 }
 
 impl PaymentRequest {
@@ -612,6 +620,37 @@ mod tests {
                 Err(RequestError::Malformed("non-minimal BigSize"))
             );
         }
+    }
+
+    #[test]
+    fn a_courier_is_an_http_url_without_credentials_or_fragment() {
+        for courier in [
+            "https://89.167.40.38/courier",
+            "http://127.0.0.1:8080",
+            "http://localhost:3000/c?x=1",
+        ] {
+            assert!(is_http_url(courier), "{courier}");
+        }
+        for courier in [
+            "ftp://x",
+            "javascript:alert(1)",
+            "https://",
+            "http://user:pass@host",
+            "http://user@host/courier",
+            "https://host/courier#x",
+            "https://host/courier#",
+            "https:// host",
+        ] {
+            assert!(!is_http_url(courier), "{courier}");
+        }
+        let request = PaymentRequest {
+            courier: Some("https://user:pass@host".into()),
+            ..PaymentRequest::new(Chain::Test, Address([0xab; 32]))
+        };
+        assert_eq!(
+            request.encode(),
+            Err(RequestError::Malformed("courier is not an http(s) URL"))
+        );
     }
 
     #[test]
