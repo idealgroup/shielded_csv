@@ -1745,7 +1745,7 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onC
         depth={0}
         tilt={3}
         onClick={toggle}
-        aria-label={editing ? "Take this amount" : "Change the amount"}
+        aria-label={`${editing ? "Take this amount" : "Change the amount"}, ${asked ? formatBtc(asked) : "any amount"}`}
         className="h-auto! flex-col! gap-1! border-0! px-3! py-1!"
       >
         <span ref={figure} className="inline-flex whitespace-nowrap text-[44px]">
