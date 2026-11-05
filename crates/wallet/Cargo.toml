@@ -14,6 +14,10 @@ serde.workspace = true
 serde_json.workspace = true
 bincode.workspace = true
 reqwest.workspace = true
+# Not used directly: 1.0.0 is the adapter that has url (under reqwest) accept
+# ASCII hostnames only, which keeps ~100 KB of Unicode tables out of the
+# browser wallet. Proof-service URLs are configured, and ASCII.
+idna_adapter = "=1.0.0"
 futures-util = { version = "0.3", default-features = false }
 bip39.workspace = true
 bech32.workspace = true

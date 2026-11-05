@@ -1,0 +1,25 @@
+@import "tailwindcss";
+
+@source "../index.html";
+
+html {
+    color-scheme: light dark;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior: none;
+    /* Panes differ in height; a scrollbar coming and going would shift the column. */
+    scrollbar-gutter: stable;
+}
+
+/* A pane sliding in starts a little outside the column; it must not make the page scroll sideways. */
+body {
+    overflow-x: clip;
+}
+
+/* A list that scrolls inside its frame without showing a scrollbar. */
+@utility no-scrollbar {
+    scrollbar-width: none;
+    &::-webkit-scrollbar {
+        display: none;
+    }
+}

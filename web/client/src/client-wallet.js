@@ -1,10 +1,11 @@
-// The browser wallet: `globalThis.clientWallet` over the Glass Coins wasm
-// package (client/pkg, built from the glass-wallet-wasm crate). The surface
+// The browser wallet over the Glass Coins wasm package (client/pkg, built
+// from the glass-wallet-wasm crate). The surface
 // is the one the app already speaks — a Lightning-shaped API — mapped onto
 // Glass Coins:
 //
 // - an "invoice" is a payment request (`tscsv1…`, see docs/protocol.md) on a
-//   fresh address, naming this wallet's courier from network.json;
+//   fresh address, naming this wallet's courier from network.json (which
+//   index.html carries inline);
 // - paying it publishes a coin to that address; once the background cycle
 //   sees the payment on the ledger and ratchets on it, `deliver` hands the
 //   coin proof to the courier the request named (or downloads it), and the
@@ -15,16 +16,21 @@
 //
 // Calls into the wasm wallet are serialised: it is single-threaded and a
 // second call while one is in flight would fail.
+//
+// Importing this module starts loading the wasm, so it compiles while the
+// page renders.
 
 import init, { GlassWallet } from "../pkg/glass_wallet.js";
-import jsQR from "jsqr";
+import wasmUrl from "../pkg/glass_wallet_bg.wasm";
+import { DEMO_STARTING_BALANCE } from "./demo.js";
 
-const NETWORK_URL = "/network.json";
+const network = JSON.parse(document.getElementById("network").textContent);
 const BACKGROUND_MS = 4000;
-const DEMO_STARTING_BALANCE = 100;
+// Where the wasm wallet keeps its keyfile (`KEYFILE_KEY` in crates/wallet-wasm).
+const KEYFILE_KEY = "glass_wallet_keyfile";
+const NEXT_REQUEST_KEY = "glass_next_request";
 
 let wallet = null;
-let network = null;
 let ready = null;
 let queue = Promise.resolve();
 let backgroundTimer = null;
@@ -48,14 +54,23 @@ function emitWalletEvent(event) {
   }
 }
 
+// One tab at a time: two tabs on one keyfile could each sign a sigil with the
+// same key. The lock is held while the page is open; one held by a page that
+// is just closing (a reload) gets a moment to go.
+const oneTab = new Promise((resolve, reject) => {
+  if (!navigator.locks) return resolve();
+  const timer = setTimeout(() => reject(new Error("This wallet is open in another tab")), 1500);
+  navigator.locks.request("glass-wallet", () => {
+    clearTimeout(timer);
+    resolve();
+    return new Promise(() => {});
+  });
+});
+oneTab.catch(() => {});
+
 async function ensureReady() {
   if (!ready) {
-    ready = (async () => {
-      await init(new URL("/pkg/glass_wallet_bg.wasm", location.origin));
-      const res = await fetch(NETWORK_URL, { cache: "no-store" });
-      if (!res.ok) throw new Error("network.json is missing");
-      network = await res.json();
-    })().catch((err) => {
+    ready = init({ module_or_path: new URL(wasmUrl, location.origin) }).catch((err) => {
       ready = null;
       throw err;
     });
@@ -75,6 +90,15 @@ function requireWallet() {
     throw new Error("Wallet is locked");
   }
   return wallet;
+}
+
+// Whether this browser holds a wallet, known without the wasm.
+function hasStoredWallet() {
+  try {
+    return localStorage.getItem(KEYFILE_KEY) !== null;
+  } catch {
+    return false;
+  }
 }
 
 // The backup words of the stored wallet, read from its keyfile.
@@ -135,9 +159,12 @@ function stopBackground() {
 
 // One background cycle, in the spec's payment-flow order: ratchet on a
 // publication that landed, move the ledger state up, hand confirmed payments'
-// proofs over — to their courier, else as a download — and credit what this
-// wallet's courier holds. Nothing moves while a publication awaits its
-// ratchet. A failed delivery is not retried; the history shows it.
+// proofs to their couriers, and credit what this wallet's courier holds.
+// Nothing moves while a publication awaits its ratchet. A failed delivery is
+// not retried; the history shows it. A payment with no courier is the user's
+// to hand on, from its history row (`shareProof`): a download from here
+// would need no tap, which browsers block, and it would count as delivered
+// whether or not the file was saved.
 async function cycle() {
   const w = requireWallet();
   // A wallet installed between steps saves to the same storage: each step
@@ -149,22 +176,28 @@ async function cycle() {
       return fn();
     });
   if (await step(() => w.ratchet_pending())) await step(() => w.ratchet());
-  if (await step(() => w.ratchet_pending())) return;
+  if (await step(() => w.ratchet_pending())) {
+    // Tell the payees, once the publisher's receipt is in hand.
+    await step(() => w.announce());
+    return;
+  }
   // Confirmed payments' proofs come from the saved wallet alone, so they are
   // delivered even when the ledger state cannot move up.
   await step(() => w.update_ledger_state()).catch(() => {});
   const history = await step(() => w.history());
-  for (const t of history.filter((t) => t.direction === "sent" && t.status === "confirmed")) {
-    const destination = t.courier ? { courier: t.courier } : "download";
+  for (const t of history.filter((t) => t.direction === "sent" && t.status === "confirmed" && t.courier)) {
     try {
-      const delivered = await step(() => w.deliver(BigInt(t.id), destination));
-      if (delivered.proof) downloadProof(t.id, delivered.proof);
+      await step(() => w.deliver(BigInt(t.id), { courier: t.courier }));
     } catch {
       if (wallet !== w) return;
       emitWalletEvent({ type: "delivery_failed", transfer_id: String(t.id) });
     }
   }
-  if (network.courier) await step(() => w.receive());
+  if (network.courier) {
+    const announced = await step(() => w.incoming().length);
+    await step(() => w.receive());
+    if ((await step(() => w.incoming().length)) !== announced) emitWalletEvent({ type: "incoming_announced" });
+  }
 }
 
 // Save a coin proof as a file the payer hands the payee, who receives it.
@@ -177,23 +210,55 @@ function downloadProof(id, proof) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+const PROOF_PLACEHOLDER_SIZE = 200 * 1024;
+
+// Share a transfer's coin proof as a file, or save it where files cannot be
+// shared. A payment whose courier has the proof shares a ~200 KB placeholder
+// (recursive proofs are stubs); one with no courier shares its real proof,
+// `proof` (fetched ahead with `coinProof`), and counts as delivered once it
+// is shared or saved. The file is made synchronously: share() must run within
+// the tap, before any await, or Safari refuses it.
+const PROOF_PLACEHOLDER_HEADER = "Shielded CSV coin proof for transfer ";
+
+async function shareProof(id, proof = null) {
+  const note = `${PROOF_PLACEHOLDER_HEADER}${id}\nPlaceholder: recursive proofs are stubs, so this file proves nothing.\n`;
+  const content = proof ?? note.padEnd(PROOF_PLACEHOLDER_SIZE, ".");
+  const file = new File([content], `glass-coin-proof-${id}.txt`, { type: "text/plain" });
+  if (!navigator.canShare?.({ files: [file] })) {
+    downloadProof(id, file);
+  } else {
+    try {
+      await navigator.share({ files: [file] });
+    } catch (e) {
+      if (e.name === "AbortError") return;
+      downloadProof(id, file);
+    }
+  }
+  if (proof) await serialized(() => requireWallet().deliver(BigInt(id), "download"));
+}
+
 async function openStored() {
   await ensureReady();
+  await oneTab;
   return serialized(async () => {
     attach(await GlassWallet.open(network));
+    if (!issuedRequest()) await issueRequest(wallet);
   });
 }
 
 async function createFresh() {
   await ensureReady();
+  await oneTab;
   return serialized(async () => {
     // Cleared inside the queue: an old wallet's step still in flight cannot
     // save its keyfile back after the clear.
     GlassWallet.clear_keyfile();
+    localStorage.removeItem(NEXT_REQUEST_KEY);
     const created = await GlassWallet.create(network);
     attach(created.wallet);
     // Demo bootstrap: there is no bridge yet, so a new wallet starts funded.
     if (DEMO_STARTING_BALANCE > 0) await wallet.mint(BigInt(DEMO_STARTING_BALANCE));
+    await issueRequest(wallet);
     return created;
   });
 }
@@ -240,10 +305,22 @@ async function getBalance() {
 }
 
 async function getHistory(limit = 20) {
-  const { history, receipt } = await serialized(() => {
+  const { history, receipt, incoming } = await serialized(() => {
     const w = requireWallet();
-    return { history: w.history(), receipt: w.holds_receipt() };
+    return { history: w.history(), receipt: w.holds_receipt(), incoming: w.incoming() };
   });
+  // Announced by their payers once preconfirmed; not in the balance until
+  // their proofs arrive.
+  const announced = incoming.reverse().map((i) => ({
+    id: `incoming-${i.coin}`,
+    direction: "INCOMING",
+    amount: Number(i.amount),
+    status: "PRECONFIRMED",
+    type: "TRANSFER",
+    created: new Date(Number(i.timestamp) * 1000).toISOString(),
+    memo: "Preconfirmed, not yet in balance",
+    recipient: null,
+  }));
   const transfers = history.map((t) => {
     const incoming = t.direction === "received";
     return {
@@ -251,17 +328,50 @@ async function getHistory(limit = 20) {
       direction: incoming ? "INCOMING" : "OUTGOING",
       amount: Number(t.amount),
       status: ["confirmed", "delivered", "delivery_failed"].includes(t.status) ? "COMPLETED" : "PENDING",
+      courier: t.courier ?? null,
+      counterparty: t.counterparty,
       type: "TRANSFER",
       created: t.timestamp ? new Date(Number(t.timestamp) * 1000).toISOString() : null,
       memo: t.status === "delivery_failed"
         ? "Couldn't reach the recipient's courier"
-        : t.status === "published" && receipt
-          ? "Preconfirmed: the publisher will include it"
-          : null,
+        : t.status === "confirmed" && !t.courier && !incoming
+          ? "Share the proof with the payee"
+          : t.status === "published" && receipt
+            ? "Preconfirmed: the publisher will include it"
+            : null,
       recipient: null,
     };
   });
-  return { transfers: transfers.slice(0, limit) };
+  return { transfers: [...announced, ...transfers].slice(0, limit) };
+}
+
+// The payment request issued ahead, for this network: one is always kept
+// in storage so the Request screen shows it at once, even before the wasm
+// has loaded. Its address is issued and saved in the keyfile like any
+// other, so payments to it are received.
+function issuedRequest() {
+  try {
+    const { request, courier, chain } = JSON.parse(localStorage.getItem(NEXT_REQUEST_KEY));
+    if (courier === network.courier && chain === network.chain) return request;
+  } catch {}
+  return null;
+}
+
+async function issueRequest(w) {
+  const request = await w.new_request(undefined, undefined);
+  localStorage.setItem(
+    NEXT_REQUEST_KEY,
+    JSON.stringify({ request, courier: network.courier, chain: network.chain }),
+  );
+}
+
+// The request issued ahead, handed out once; the next is issued behind it.
+// `null` when none is stored yet: `createLightningInvoice` makes one then.
+function takeIssuedRequest() {
+  const request = issuedRequest();
+  localStorage.removeItem(NEXT_REQUEST_KEY);
+  serialized(() => issueRequest(requireWallet())).catch(() => {});
+  return request;
 }
 
 // A payment request on a fresh diversified address, as an "invoice".
@@ -276,8 +386,17 @@ async function createLightningInvoice({ amount_sats = 0 } = {}) {
 
 // `{ address, courier, amount, memo }` of a request, or a bare address;
 // throws for anything else.
-function parseRequest(request) {
-  return serialized(() => requireWallet().parse_request(String(request || "").trim()));
+// Tell the payees of the pending payment, once the publisher's receipt is
+// in hand. The app calls it after a send has shown, since it waits in the
+// wallet queue for the courier; the background cycle tries again.
+function announce() {
+  return serialized(() => requireWallet().announce()).catch(() => {});
+}
+
+// Outside the wallet queue: a pasted request is read at once, not after the
+// background cycle's network calls.
+async function parseRequest(request) {
+  return GlassWallet.parse_request(network, String(request || "").trim());
 }
 
 async function payLightningInvoice({ invoice, amount_sats } = {}) {
@@ -320,36 +439,51 @@ function exportKeyfile() {
 }
 
 // A confirmed payment's coin proof, handed back for the user to pass on.
+// A sent payment's coin proof as text, without marking it delivered.
 function coinProof(paymentId) {
-  return serialized(() => requireWallet().deliver(BigInt(paymentId), "download"));
+  return serialized(() => requireWallet().coin_proof(BigInt(paymentId)));
 }
 
 function receive(handoff) {
   return serialized(() => requireWallet().receive(String(handoff || "").trim()));
 }
 
+// Credit the coin a payer's proof file carries. A shared placeholder carries
+// none: that coin arrives through the courier.
+async function importProof(file) {
+  const text = await file.text();
+  if (text.startsWith(PROOF_PLACEHOLDER_HEADER)) return { placeholder: true };
+  return receive(text);
+}
+
 function mint(amount) {
   return serialized(() => requireWallet().mint(BigInt(amount)));
 }
 
-// app.js scans QR codes with the global jsQR.
-globalThis.jsQR = jsQR;
+ensureReady().catch(() => {});
 
-globalThis.clientWallet = {
+export {
+  DEMO_STARTING_BALANCE,
   coinProof,
   createLightningInvoice,
   createWallet,
+  ensureReady,
   exportKeyfile,
   getBalance,
   getHistory,
   getSparkAddress,
+  hasStoredWallet,
+  importProof,
   initialize,
   mint,
   parseRequest,
+  announce,
   payLightningInvoice,
   receive,
   setTransferMeta,
+  shareProof,
   storedMnemonic,
   subscribeEvents,
+  takeIssuedRequest,
   unlockStored,
 };

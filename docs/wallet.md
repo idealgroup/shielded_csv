@@ -140,7 +140,22 @@ the pending sigil, and keeps it with the pending sigil (`Pending::receipt`,
 keyfile format 8). The payment is then **preconfirmed**: certain to land, not
 yet in the ledger, and the account makes no other transition until it lands
 and is ratcheted on. Frontends label a published payment preconfirmed only while
-`WalletService::holds_receipt` is true. A `409 in-ledger` means the sigil already landed after an
+`WalletService::holds_receipt` is true. With a receipt in hand,
+`WalletService::announce` posts each payee an announcement — the coin code
+(identifier, payee, amount), the sigil and the receipt — to the courier its
+request named, the mailbox the proof goes to later, so the payee learns of the
+payment before it lands. It is best effort and kept out of `publish`, so a slow
+courier never holds up a payment: `pay` announces when it waits for the sigil,
+the CLI's `publish` after publishing, and a caller of `pay` with a zero timeout
+(the web wallet) calls it itself; each coin is announced once a session. A
+courier pull lists announcements (`WalletService::incoming`, kept for the
+session) whose receipt verifies under the pinned `publisher_key`, and ignores
+the rest. The receipt shows that an accepted sigil stands behind the
+announcement, which makes a fake one cost a real publication, but not that the
+coin is in it — the sigil commits to the payer's state through one blinded
+hash — so an announcement is still the payer's word: it never reaches the
+balance, and it drops out once the coin's proof is received. With the demo
+publisher key, whose secret is public, anyone can sign a receipt. A `409 in-ledger` means the sigil already landed after an
 attempt whose answer was lost, and `publish` proceeds without a receipt; a
 `409 conflict` (a different sigil under the key, e.g. from an old keyfile) is
 an error. `429 backlogged` leaves the sigil pending, and `pay` resends it
@@ -168,7 +183,15 @@ seed, bound accumulator, and counters; pending state and coin witnesses do
 not, and must be preserved. On disk, `FileStorage` writes a temporary file,
 syncs it, and renames it over the keyfile, so a crash cannot leave a truncated
 keyfile without its pending sigil; it holds an exclusive lock on
-`<keyfile>.lock` while open, so two processes cannot save over each other. A mnemonic
+`<keyfile>.lock` while open, so two processes cannot save over each other.
+The keyfile is not encrypted: whoever can read it holds the seed. On disk each
+save creates a fresh file with mode 0600, in a directory made 0700. In the
+browser it is hex in the page's `localStorage`, readable by any script running
+on the app's origin, so one cross-site scripting flaw there would expose the
+seed, and `GlassWallet.stored_mnemonic` reads the words without opening the
+wallet. There is no passphrase encryption yet, which is one reason the wallet
+is for test funds only. A browser wallet holds a Web Lock while its page is
+open, so a second tab refuses to open it, as the lock file does for processes. A mnemonic
 alone is not full wallet recovery. `Wallet::build` reconstructs identity and
 keys, checks coin roots and the finalised watermark, and refuses a pending sigil
 whose pubkey, commitment, or anchor differs from the stored state. This field
@@ -220,7 +243,11 @@ addresses' mailboxes from its own courier — `receive(Origin::Courier)` lists
 every issued address, since a request carries no expiry and a payment may
 arrive on an old one. A payment to a bare address, or a request without a
 courier, goes to a file (`Destination::File`) or the platform's download
-(`Destination::FileDownload`, the web app).
+(`Destination::FileDownload`; in the web app the payer shares it from the
+payment's history row). A payer may also choose a file over the request's
+courier: the payment's `courier` (where it delivers on its own) is then
+empty, and `request_courier` keeps the request's for a later `deliver` that
+names no destination.
 
 **The accumulator is a creation lower bound, not a freshness requirement**, so
 `generate` never needs connectivity. `Wallet::generate_at` binds the best root the

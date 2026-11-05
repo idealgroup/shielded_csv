@@ -11,7 +11,9 @@ const PORT = process.env.PORT || 3000;
 const SESSION_COOKIE = "sid";
 const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 365;
 const ONBOARDING_ROOM_TTL_MS = 5 * 60 * 1000;
-const STATIC_ROOT = path.join(process.cwd(), "client");
+// The built app (npm run build).
+const STATIC_ROOT = path.join(process.cwd(), "dist");
+const ASSETS_ROOT = path.join(STATIC_ROOT, "assets");
 // HTTPS when key.pem/cert.pem exist, plain HTTP otherwise (local development
 // on localhost, which browsers treat as a secure context).
 const keyPath = path.join(process.cwd(), "key.pem");
@@ -104,9 +106,9 @@ function cleanupOnboardingRoom(roomId, notify = null) {
   onboardingRooms.delete(roomId);
 }
 
-function createOnboardingRoom(senderSessionId) {
-  const id = randomToken(12);
-  const secret = randomToken(18);
+// The sender's app makes the room id and secret, so it can show the QR before
+// the room is registered here.
+function createOnboardingRoom(senderSessionId, id, secret) {
   const room = {
     id,
     senderSessionId,
@@ -122,7 +124,7 @@ function createOnboardingRoom(senderSessionId) {
     cleanupOnboardingRoom(id, { type: "error", error: "Onboarding link expired" });
   }, ONBOARDING_ROOM_TTL_MS);
   onboardingRooms.set(id, room);
-  return { room, secret };
+  return room;
 }
 
 function getValidOnboardingRoom(roomId, secret) {
@@ -136,8 +138,10 @@ function getValidOnboardingRoom(roomId, secret) {
   return room;
 }
 
-// Static file serving
-function serveStatic(res, filePath) {
+// Static file serving: hashed files under assets/ are cached for good,
+// everything else is revalidated. A file's .br or .gz sibling (written by the
+// build) is sent instead when the browser accepts it.
+function serveStatic(req, res, filePath) {
   const ext = path.extname(filePath);
   const types = {
     ".html": "text/html",
@@ -148,19 +152,46 @@ function serveStatic(res, filePath) {
     ".ico": "image/x-icon",
     ".wasm": "application/wasm",
   };
-  const content = fs.readFileSync(filePath);
-  const headers = { "Content-Type": types[ext] || "application/octet-stream" };
-  if (ext === ".html" || ext === ".js") {
-    headers["Cache-Control"] = "no-store";
+  const stat = fs.statSync(filePath);
+  const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+  const headers = {
+    "Content-Type": types[ext] || "application/octet-stream",
+    "Cache-Control": filePath.startsWith(ASSETS_ROOT + path.sep) ? "public, max-age=31536000, immutable" : "no-cache",
+    ETag: etag,
+    Vary: "Accept-Encoding",
+  };
+  if (req.headers["if-none-match"] === etag) {
+    res.writeHead(304, headers);
+    return res.end();
+  }
+  let body = filePath;
+  const accepted = req.headers["accept-encoding"] || "";
+  for (const [encoding, suffix] of [["br", ".br"], ["gzip", ".gz"]]) {
+    if (accepted.includes(encoding) && fs.existsSync(filePath + suffix)) {
+      body = filePath + suffix;
+      headers["Content-Encoding"] = encoding;
+      break;
+    }
   }
   res.writeHead(200, headers);
-  res.end(content);
+  fs.createReadStream(body).pipe(res);
 }
 
 // API routes
 const routes = {
   "POST /api/onboard/rooms": async (req, res) => {
-    const { room, secret } = createOnboardingRoom(req.sessionId);
+    // `kind: "request"` is a payment link made by the payee before its wallet
+    // can issue a request: it joins as the receiver and hands its request
+    // over once it has one, and whoever opens the link pays it as the sender.
+    const { room_id, secret, kind } = await readBody(req);
+    const token = /^[A-Za-z0-9_-]{16,64}$/;
+    if (!token.test(room_id || "") || !token.test(secret || "")) {
+      return json(res, 400, { error: "Invalid onboarding room" });
+    }
+    if (onboardingRooms.has(room_id)) {
+      return json(res, 409, { error: "Onboarding room exists" });
+    }
+    const room = createOnboardingRoom(kind === "request" ? null : req.sessionId, room_id, secret);
     json(res, 201, {
       room_id: room.id,
       secret,
@@ -232,7 +263,7 @@ async function route(req, res) {
     return json(res, 403, { error: "Forbidden" });
   }
   if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-    return serveStatic(res, filePath);
+    return serveStatic(req, res, filePath);
   }
 
   json(res, 404, { error: "Not found" });
@@ -248,7 +279,13 @@ async function handleOnboardingJoin(ws, req, msg) {
   }
 
   if (msg.role === "sender") {
-    if (room.senderSessionId !== req.sessionId) {
+    if (room.senderSessionId === null) {
+      if (room.senderSocket && room.senderSocket.readyState === WebSocket.OPEN) {
+        sendWs(ws, { type: "error", error: "This payment link is already being paid" });
+        closeWs(ws, 4004, "sender_exists");
+        return;
+      }
+    } else if (room.senderSessionId !== req.sessionId) {
       sendWs(ws, { type: "error", error: "This onboarding room belongs to another session" });
       closeWs(ws, 4003, "wrong_sender_session");
       return;
@@ -339,7 +376,14 @@ wss.on("connection", (ws, req) => {
     const room = onboardingRooms.get(ws.onboardingRoomId);
     if (!room) return;
     if (room.senderSocket === ws) room.senderSocket = null;
-    if (room.receiverSocket === ws) room.receiverSocket = null;
+    if (room.receiverSocket === ws) {
+      room.receiverSocket = null;
+      // A payment link whose payee left before handing its request over
+      // cannot be paid; its payer is told at once instead of at expiry.
+      if (room.senderSessionId === null && !room.invoice) {
+        cleanupOnboardingRoom(room.id, { type: "error", error: "The payee closed the payment link" });
+      }
+    }
   });
 });
 
