@@ -38,7 +38,7 @@ pub struct Entry {
 pub enum Mail {
     Proof(Box<CoinProof>),
     Announcement(Box<Announcement>),
-    Request(PaymentRequest),
+    Request(Box<PaymentRequest>),
 }
 
 impl Mail {
@@ -53,7 +53,9 @@ impl Mail {
             .or_else(|| wire::decode_exact(bytes).map(|a| Mail::Announcement(Box::new(a))))
             .or_else(|| {
                 let text = std::str::from_utf8(bytes).ok()?;
-                PaymentRequest::decode(text).ok().map(Mail::Request)
+                PaymentRequest::decode(text)
+                    .ok()
+                    .map(|r| Mail::Request(Box::new(r)))
             })
     }
 }
@@ -278,9 +280,10 @@ mod tests {
         PaymentRequest {
             amount: Some(Value(7)),
             memo: Some("lunch".into()),
-            from: Some(Address([4; 32])),
             ..PaymentRequest::new(Chain::Local, Address([5; 32]))
         }
+        .signed(&glass_core::resource::id::IDSeed([4; 32]).contact_key())
+        .unwrap()
     }
 
     #[test]
@@ -298,7 +301,7 @@ mod tests {
         );
         assert_eq!(
             Mail::decode(request.encode().unwrap().as_bytes()),
-            Some(Mail::Request(request.clone()))
+            Some(Mail::Request(Box::new(request.clone())))
         );
         let mut broken = request.encode().unwrap().into_bytes();
         let last = broken.len() - 1;
@@ -353,7 +356,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             client.fetch(&coin.recipient, &asked.id).await.unwrap(),
-            Some(Mail::Request(request()))
+            Some(Mail::Request(Box::new(request())))
         );
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

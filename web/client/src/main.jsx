@@ -932,7 +932,7 @@ function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack })
     if (!name.trim()) return setNameError("Give the contact a name");
     // A contact kept with no request: one of this wallet's own addresses,
     // named in Activity, or a payee whose request was cleared.
-    if (!text && contact.address) return onSave(contact.address, { name: name.trim(), request: undefined });
+    if (!text && contact.address) return onSave(contact.address, { name: name.trim(), request: undefined, key: undefined });
     setBusy(true);
     let parsed;
     try {
@@ -944,7 +944,8 @@ function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack })
     if (!parsed) return;
     const other = parsed.address !== contact.address && contacts[parsed.address]?.name;
     if (other) return setRequestError(`This is ${other}'s request`);
-    onSave(parsed.address, { name: name.trim(), request: text });
+    // The key on a contact card: requests signed by it show under this name.
+    onSave(parsed.address, { name: name.trim(), request: text, key: parsed.key ?? undefined });
   };
   return (
     <form
@@ -1009,7 +1010,9 @@ function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack })
 function MyContact({ onBack }) {
   const [card, setCard] = useState(() => readJson(CARD_KEY, null));
   const [name, setName] = useState(card?.name ?? "");
-  const [link, setLink] = useState("");
+  // The card as handed out, with its courier and contact key.
+  const [shared, setShared] = useState("");
+  const link = shared && contactUrl(shared, name);
   const { copy, status } = useCopyToClipboard();
   const canShare = !!navigator.share && matchMedia("(pointer: coarse)").matches;
   useEffect(() => {
@@ -1024,10 +1027,16 @@ function MyContact({ onBack }) {
   }, [card]);
   useEffect(() => {
     if (!card) return;
-    writeJson(CARD_KEY, { request: card.request, name: name.trim() });
     let live = true;
-    wallet.contactRequest(card.request).then((request) => live && setLink(contactUrl(request, name)), () => {});
+    (async () => {
+      await opened;
+      const request = await wallet.contactRequest(card.request);
+      if (live) setShared(request);
+    })().catch(() => {});
     return () => void (live = false);
+  }, [card]);
+  useEffect(() => {
+    if (card) writeJson(CARD_KEY, { request: card.request, name: name.trim() });
   }, [card, name]);
   return (
     <div className="flex flex-col gap-2">
@@ -1853,8 +1862,9 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onC
 
 // Send the request on show to a contact: posted to the courier the
 // contact's request names, in the mailbox of its address, so their wallet
-// lists it in Activity, payable; it names this wallet's contact card, once
-// there is one, as who asks. Only contacts with a request can be sent one.
+// lists it in Activity, payable; it is signed by the key on this wallet's
+// contact card, so a contact who saved the card sees whom it is from. Only
+// contacts with a request can be sent one.
 function SendToContact({ contacts, request }) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -1866,7 +1876,7 @@ function SendToContact({ contacts, request }) {
     setBusy(true);
     setError("");
     try {
-      await wallet.sendRequest(contact.request, request, readJson(CARD_KEY, null)?.request);
+      await wallet.sendRequest(contact.request, request);
       setSent({ request, name: contact.name });
       setOpen(false);
     } catch (e) {
@@ -2364,11 +2374,13 @@ function RequestRow({ entry, onShow, onRemove }) {
 }
 
 // A request sent to this wallet, among the history: whom it is from (the
-// contact its sender names, else its address) and what it asks, with its
+// contact whose saved card carries the key that signed it, else the name of
+// the address it pays, else that address) and what it asks, with its
 // message. A tap, or Pay, opens Send with it; Paid once this wallet has paid
 // it; the bin dismisses it.
 function RequestedRow({ entry, contacts, onPay, onDismiss }) {
-  const who = contacts[entry.from]?.name ?? contacts[entry.address]?.name ?? shortAddress(entry.from ?? entry.address);
+  const signer = entry.signer && namedContacts(contacts).find((c) => c.key === entry.signer);
+  const who = signer?.name ?? contacts[entry.address]?.name ?? shortAddress(entry.address);
   const lines = (
     <>
       <span className="w-full truncate text-[14px] font-medium">

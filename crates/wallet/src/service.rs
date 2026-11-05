@@ -639,8 +639,9 @@ pub struct Incoming {
 /// mailboxes, asking it to pay: a request for this wallet's network, found
 /// by a courier pull and kept for the session, listed once however often it
 /// was posted. Anyone who has an address of this wallet can post one, and
-/// the courier holds it in plaintext; whom it is from (`from`) is its
-/// sender's word alone.
+/// the courier holds it in plaintext; it names a sender only by its
+/// [`PaymentRequest::signer`], which is a contact's only if it is the key on
+/// that contact's card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Requested {
     pub request: PaymentRequest,
@@ -905,6 +906,16 @@ impl WalletService {
     /// payer hands the proof over itself.
     pub fn set_courier(&mut self, courier: Option<String>) {
         self.network.courier = courier;
+    }
+
+    /// `card`, a request for any amount this wallet hands out as its contact
+    /// card, carrying the public key of [`Wallet::contact_key`], which signs
+    /// the requests [`Self::send_request`] sends.
+    pub fn contact_card(&self, card: PaymentRequest) -> PaymentRequest {
+        PaymentRequest {
+            key: Some(self.wallet.contact_key().derive_pubkey()),
+            ..card
+        }
     }
 
     /// Read what a payer was given to pay: a request for this wallet's
@@ -1257,14 +1268,17 @@ impl WalletService {
     }
 
     /// Ask whoever `to` belongs to — a contact's payment request — to pay
-    /// `request`: post it to the courier `to` names, in the mailbox of
-    /// `to`'s address, which that wallet pulls with the rest of its own.
+    /// `request`, signed by [`Wallet::contact_key`] so that a contact who
+    /// saved this wallet's [card](Self::contact_card) knows it is from it:
+    /// post it to the courier `to` names, in the mailbox of `to`'s address,
+    /// which that wallet pulls with the rest of its own.
     pub async fn send_request(
         &self,
         to: &PaymentRequest,
         request: &PaymentRequest,
     ) -> Result<(), Error> {
         let courier = to.courier.as_ref().ok_or(Error::NoCourier)?;
+        let request = request.signed(&self.wallet.contact_key())?;
         CourierClient::with_transport(courier, self.transport.clone())
             .ask(&to.address, &request.encode()?)
             .await?;
@@ -1572,10 +1586,10 @@ impl WalletService {
                     Ok(Some(Mail::Request(request))) => {
                         self.seen.insert(entry.id);
                         if request.chain == self.network.chain
-                            && !self.requests.iter().any(|r| r.request == request)
+                            && !self.requests.iter().any(|r| r.request == *request)
                         {
                             self.requests.push(Requested {
-                                request,
+                                request: *request,
                                 posted_at: entry.posted_at,
                             });
                         }

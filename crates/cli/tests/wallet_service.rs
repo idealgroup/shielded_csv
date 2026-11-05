@@ -847,17 +847,17 @@ async fn a_request_sent_to_a_contact_is_listed_once_and_marked_paid() {
     let mut bob = open().await;
     alice.mint(Value(10)).await.unwrap();
 
-    // Each one's contact card is an any-amount request; Bob asks Alice
-    // through hers, on an address of his own, naming his card.
+    // Each one's contact card is an any-amount request carrying its contact
+    // key; Bob asks Alice through hers, on an address of his own, signed by
+    // the key on his card.
     let alice_card = alice.new_request(None, None).await.unwrap();
+    let alice_card = alice.contact_card(alice_card);
     let bob_card = bob.new_request(None, None).await.unwrap();
-    let request = PaymentRequest {
-        from: Some(bob_card.address),
-        ..bob
-            .new_request(Some(Value(7)), Some("lunch".into()))
-            .await
-            .unwrap()
-    };
+    let bob_card = bob.contact_card(bob_card);
+    let request = bob
+        .new_request(Some(Value(7)), Some("lunch".into()))
+        .await
+        .unwrap();
 
     // Sent twice, and once to another of Alice's addresses: listed once.
     bob.send_request(&alice_card, &request).await.unwrap();
@@ -895,7 +895,17 @@ async fn a_request_sent_to_a_contact_is_listed_once_and_marked_paid() {
     assert!(receipts.received.is_empty());
     assert_eq!(receipts.rejected, 1);
     assert_eq!(alice.requests().len(), 1);
-    assert_eq!(alice.requests()[0].request, request);
+    let listed = &alice.requests()[0].request;
+    assert_eq!(listed.signer(), bob_card.key);
+    assert!(listed.signer().is_some());
+    assert_eq!(
+        PaymentRequest {
+            key: None,
+            signature: None,
+            ..listed.clone()
+        },
+        request
+    );
     alice.receive(Origin::Courier).await.unwrap();
     assert_eq!(alice.requests().len(), 1);
 
