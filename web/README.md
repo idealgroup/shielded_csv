@@ -76,7 +76,7 @@ cargo run -p glass-cli --bin glass -- node --config config/glass_coins.example.t
 cd web && npm start
 ```
 
-Open http://localhost:3000. `client/network.json` points the wallet at that node and its courier; it is built into `dist/index.html`, so rebuild after editing it. To try Get coins locally, run `glass faucet --config <file>` with a `[faucet]` section (see [the example config](../config/glass_coins.example.toml)) and a provider's OAuth app, or any OAuth provider set through its `auth_url`, `token_url` and `userinfo_url`, and add `"faucet": "<its url>"` to `client/network.json`.
+Open http://localhost:3000. `client/network.json` points the wallet at that node and its courier; it is built into `dist/index.html`, so rebuild after editing it. To try Get coins locally, run `glass faucet --config <file>` with a `[faucet]` section (see [the example config](../config/glass_coins.example.toml)) and a provider's OAuth app, or any OAuth provider set through its `auth_url`, `token_url` and `userinfo_url`, and add `"faucet": "<its url>"` to `client/network.json`. The faucet starts a login only from a page of its own site, so open the app on the faucet's host, http://127.0.0.1:3000 for the example config.
 
 ## Deploy
 

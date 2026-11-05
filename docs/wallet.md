@@ -289,18 +289,37 @@ the account's id there), not on the wallet paid.
 A claim is the OAuth 2.0 authorization-code flow with PKCE and a `state`
 (the `oauth2` crate), started from the app with a fresh payment request
 naming the network's courier. The faucet keeps each login under way in memory
-(its `state`, the request and the PKCE verifier; ten minutes, at most 10 000)
-and sets the `state` as an HTTP-only cookie, so a callback reaching another
-browser than the one that started the login is refused. It exchanges the
-code, reads the account's stable id from the provider's user info (GitHub
-`id`, Google `sub`, X `data.id`), records the claim, and pays the request with
-`pay` (zero timeout): the payout is preconfirmed and announced to the payee
-before the browser goes back to the app. A background step every five seconds
-publishes payouts a failed submit left behind, ratchets on the sigil once it
-lands and delivers each proof, retrying a delivery that failed. A wallet signs
-one sigil at a time, so a claim arriving while the last payout is still
-landing waits for it, up to two minutes. A claim that pays nothing (the
-faucet holds less than `amount`, or the wait ran out) is taken back.
+(its `state`, the request and the PKCE verifier; ten minutes, at most 10 000,
+a new one beyond that dropping the oldest, so a flood of logins cuts others
+short rather than locking everyone out) and sets the `state` as an HTTP-only
+`SameSite=Lax` cookie, `Secure` when `[faucet] url` is https. It exchanges
+the code, reads the account's stable id from the provider's user info (GitHub
+`id`, Google `sub`, X `data.id`), holds the claim in memory, and pays the
+request with `pay` (zero timeout): the payout is preconfirmed and announced
+to the payee before the browser goes back to the app. A background step every
+five seconds publishes payouts a failed submit left behind, ratchets on the
+sigil once it lands and delivers each proof, retrying a delivery that failed.
+A wallet signs one sigil at a time, so a claim arriving while the last payout
+is still landing waits for it, up to two minutes. The claim is written to
+disk only once its coin is made, so a restart during that wait does not
+count it; a claim that pays nothing (the faucet holds less than `amount`, or
+the wait ran out) is taken back.
+
+A login pays the request it was started with, and a user already signed in
+at a provider that remembers their consent passes its login without a page
+to stop at, so two checks keep another site from spending a user's claim on
+its own request. The `state` cookie refuses a callback in another browser
+than the one that started the login: an attacker cannot start a login for
+their request and have a victim finish it. And `/login` refuses a browser
+whose `Sec-Fetch-Site` is anything but `same-origin` or `same-site`, so a
+link or redirect from another site, or a URL pasted into the address bar,
+cannot start one in the victim's browser. Neither helps with a browser that
+sends no `Sec-Fetch-Site` (older than Chrome 76, Firefox 90 or Safari 16.4),
+which is let through, nor with a page on the faucet's own site that starts a
+login for a request not its user's: the faucet never shows which wallet a
+login pays, and trusts the app to start one only with a request of the
+wallet it runs. Locally, `localhost` and `127.0.0.1` are different sites, so
+the app has to be opened on the faucet's host.
 
 What the faucet keeps about users is `<data_dir>/claims.json`: the provider,
 the SHA-256 of the account id and the time of the last claim, for the last

@@ -139,8 +139,9 @@ addr = "127.0.0.1:8140"
 # Public base URL: each provider sends users back to <url>/callback/<provider>,
 # the redirect URI its OAuth app must allow
 url = "http://127.0.0.1:8140"
-# The wallet app, where a claim returns with ?faucet=<outcome>
-app = "http://localhost:3000/"
+# The wallet app, where a claim returns with ?faucet=<outcome>. A login starts
+# only from a page on the faucet's site: localhost and 127.0.0.1 are not one.
+app = "http://127.0.0.1:3000/"
 # The faucet's keyfile (wallet.bin) and its record of claims (claims.json)
 data_dir = ".data/faucet"
 # Minted once into a new faucet wallet: unbacked demo issuance, like
