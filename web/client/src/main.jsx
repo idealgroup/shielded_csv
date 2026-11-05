@@ -1670,8 +1670,8 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
               <CourierMenu
                 courier={courier}
                 label={via(shown) ? hostOf(via(shown)) : "No courier"}
-                onPick={(url) => {
-                  wallet.setCourier(url);
+                onPick={async (url) => {
+                  await wallet.setCourier(url);
                   setCourierState(wallet.courier());
                   showOnly(null);
                   onCourier();
