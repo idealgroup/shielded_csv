@@ -5,6 +5,9 @@
 //! - `POST /{address}` — store bytes, deduplicated by content hash.
 //! - `GET /{address}` — list entries oldest first.
 //! - `GET /{address}/{id}` — fetch the stored bytes.
+//! - `PUT /backup/{key}` — replace the account backup `key` names, signed
+//!   by that key (see [`glass_core::backup`]).
+//! - `GET /backup/{key}` — fetch it.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -20,8 +23,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use glass_core::hash::{Digest, hash_bytes};
-use glass_core::resource::id::Address;
+use glass_core::backup::verify_backup;
+use glass_core::claim::sigil::Signature;
+use glass_core::hash::{Digest, ZERO_DIGEST, hash_bytes};
+use glass_core::resource::id::{Address, PublicKey};
 use serde::Serialize;
 
 use crate::rpc::{OCTET_STREAM, parse_address};
@@ -33,6 +38,14 @@ pub const SWEEP_SECS: u64 = 3600;
 /// Least an entry is charged against the store cap, so tiny bodies cannot
 /// fill the disk with files and mailbox directories.
 pub const ENTRY_FLOOR: u64 = 4096;
+/// Largest account backup a courier keeps.
+pub const MAX_BACKUP_BYTES: usize = 1024 * 1024;
+/// What a backup upload carries before the backup: the hash of the backup
+/// it replaces and the signature.
+const BACKUP_HEADER: usize = 32 + 64;
+/// The directory backups are kept in, beside the mailboxes: not hex, so no
+/// address names it.
+const BACKUPS: &str = "backup";
 
 /// How much the courier holds, and for how long.
 #[derive(Debug, Clone, Copy)]
@@ -86,13 +99,32 @@ impl From<io::Error> for PostError {
     }
 }
 
+/// Why a backup was not stored.
+#[derive(Debug)]
+pub enum BackupError {
+    TooLarge,
+    /// Not signed by the backup's key over what it replaces and holds.
+    BadSignature,
+    /// It replaces a backup other than the one held.
+    NotLatest,
+    StoreFull,
+    Io(io::Error),
+}
+
+impl From<io::Error> for BackupError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
 struct Store {
     dir: PathBuf,
     bytes: u64,
 }
 
-/// Mailboxes on disk: `<dir>/<address>/<posted_at>-<id>.proof`, one lock
-/// around every operation so dedup, caps and expiry stay consistent.
+/// Mailboxes on disk: `<dir>/<address>/<posted_at>-<id>.proof`, and
+/// backups as `<dir>/backup/<key>`, one lock around every operation so
+/// dedup, caps and expiry stay consistent.
 pub struct CourierStore {
     store: Mutex<Store>,
     limits: CourierLimits,
@@ -127,6 +159,14 @@ fn entries(dir: &Path) -> io::Result<Vec<Entry>> {
     }
     entries.sort_by_key(|e| (e.posted_at, e.id));
     Ok(entries)
+}
+
+fn read_if_present(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// What `entry` counts against the store cap.
@@ -173,7 +213,13 @@ impl CourierStore {
                     fs::remove_file(file.path())?;
                 }
             }
-            bytes += entries(&mailbox.path())?.iter().map(charge).sum::<u64>();
+            if mailbox.file_name() == BACKUPS {
+                for backup in fs::read_dir(mailbox.path())? {
+                    bytes += backup?.metadata()?.len().max(ENTRY_FLOOR);
+                }
+            } else {
+                bytes += entries(&mailbox.path())?.iter().map(charge).sum::<u64>();
+            }
         }
         Ok(Self {
             store: Mutex::new(Store { dir, bytes }),
@@ -236,13 +282,65 @@ impl CourierStore {
             .transpose()
     }
 
+    /// Replace the backup `key` names with `backup`, durably, if `signature`
+    /// is `key`'s over it replacing `previous` and `previous` is the hash of
+    /// the backup held ([`ZERO_DIGEST`] when there is none). Backups never
+    /// expire, and count against the store cap.
+    pub fn put_backup(
+        &self,
+        key: &PublicKey,
+        previous: &Digest,
+        signature: &Signature,
+        backup: &[u8],
+    ) -> Result<(), BackupError> {
+        if backup.len() > MAX_BACKUP_BYTES {
+            return Err(BackupError::TooLarge);
+        }
+        if !verify_backup(key, previous, backup, signature) {
+            return Err(BackupError::BadSignature);
+        }
+        let mut store = self.store.lock().unwrap();
+        let dir = store.dir.join(BACKUPS);
+        let name = hex::encode(key.to_bytes());
+        let held = read_if_present(&dir.join(&name))?;
+        if held.as_deref().map_or(ZERO_DIGEST, hash_bytes) != *previous {
+            return Err(BackupError::NotLatest);
+        }
+        let freed = held.map_or(0, |held| (held.len() as u64).max(ENTRY_FLOOR));
+        let charged = (backup.len() as u64).max(ENTRY_FLOOR);
+        if charged
+            > self
+                .limits
+                .store_cap_bytes
+                .saturating_sub(store.bytes - freed)
+        {
+            return Err(BackupError::StoreFull);
+        }
+        fs::create_dir_all(&dir)?;
+        File::open(&store.dir)?.sync_all()?;
+        let tmp = dir.join(format!(".tmp-{name}"));
+        let mut file = File::create(&tmp)?;
+        file.write_all(backup)?;
+        file.sync_all()?;
+        fs::rename(&tmp, dir.join(&name))?;
+        File::open(&dir)?.sync_all()?;
+        store.bytes = store.bytes - freed + charged;
+        Ok(())
+    }
+
+    /// The backup `key` names, if one is held.
+    pub fn backup(&self, key: &PublicKey) -> io::Result<Option<Vec<u8>>> {
+        let store = self.store.lock().unwrap();
+        read_if_present(&store.dir.join(BACKUPS).join(hex::encode(key.to_bytes())))
+    }
+
     /// Remove every expired entry and empty mailbox; returns the entries removed.
     pub fn sweep(&self, now: u64) -> io::Result<usize> {
         let mut store = self.store.lock().unwrap();
         let mut removed = 0;
         for mailbox in fs::read_dir(&store.dir)? {
             let mailbox = mailbox?;
-            if !mailbox.file_type()?.is_dir() {
+            if !mailbox.file_type()?.is_dir() || mailbox.file_name() == BACKUPS {
                 continue;
             }
             removed += expire(&mut store, &mailbox.path(), self.limits.ttl_secs, now)?.1;
@@ -276,6 +374,12 @@ pub fn router(store: Arc<CourierStore>) -> Router {
         .route("/health", get(|| async { "OK" }))
         .route("/{address}", get(list).post(post))
         .route("/{address}/{id}", get(fetch))
+        .route(
+            "/backup/{key}",
+            get(backup)
+                .put(put_backup)
+                .layer(DefaultBodyLimit::max(BACKUP_HEADER + MAX_BACKUP_BYTES)),
+        )
         .with_state(store)
         .layer(DefaultBodyLimit::max(MAX_PROOF_BYTES))
         .layer(crate::rpc::cors())
@@ -400,6 +504,83 @@ async fn fetch(
     }
 }
 
+#[allow(clippy::result_large_err)]
+fn parse_key(s: &str) -> Result<PublicKey, Response> {
+    hex::decode(s)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .and_then(|bytes| PublicKey::from_bytes(bytes).ok())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "key must be 64 hex chars: an x-only public key",
+            )
+                .into_response()
+        })
+}
+
+/// The body is the hash of the backup replaced, the signature, then the
+/// backup.
+async fn put_backup(
+    State(store): State<Arc<CourierStore>>,
+    RoutePath(key): RoutePath<String>,
+    body: Bytes,
+) -> Response {
+    let key = match parse_key(&key) {
+        Ok(key) => key,
+        Err(r) => return r,
+    };
+    let Some((previous, signature)) = body.get(..BACKUP_HEADER).and_then(|header| {
+        let (previous, signature) = header.split_at(32);
+        Some((
+            previous.try_into().ok()?,
+            secp256k1::schnorr::Signature::from_slice(signature).ok()?,
+        ))
+    }) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "the body is a 32-byte hash and a 64-byte signature, then the backup",
+        )
+            .into_response();
+    };
+    let backup = body.slice(BACKUP_HEADER..);
+    match blocking(store, move |s| {
+        s.put_backup(&key, &previous, &Signature(signature), &backup)
+    })
+    .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(BackupError::TooLarge) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(BackupError::BadSignature) => {
+            (StatusCode::FORBIDDEN, "not signed by the backup's key").into_response()
+        }
+        Err(BackupError::NotLatest) => (
+            StatusCode::CONFLICT,
+            "the backup held is not the one this replaces",
+        )
+            .into_response(),
+        Err(BackupError::StoreFull) => {
+            (StatusCode::INSUFFICIENT_STORAGE, "store full").into_response()
+        }
+        Err(BackupError::Io(e)) => io_error(e),
+    }
+}
+
+async fn backup(
+    State(store): State<Arc<CourierStore>>,
+    RoutePath(key): RoutePath<String>,
+) -> Response {
+    let key = match parse_key(&key) {
+        Ok(key) => key,
+        Err(r) => return r,
+    };
+    match blocking(store, move |s| s.backup(&key)).await {
+        Ok(Some(backup)) => ([OCTET_STREAM], backup).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => io_error(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,6 +684,168 @@ mod tests {
             store.post(&Address([2; 32]), b"x", 1),
             Err(PostError::StoreFull)
         ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn signed(seed: u8, previous: &Digest, backup: &[u8]) -> (PublicKey, Signature) {
+        let key = glass_core::resource::id::IDSeed([seed; 32]).backup_key();
+        (
+            key.derive_pubkey(),
+            glass_core::backup::sign_backup(&key, previous, backup),
+        )
+    }
+
+    #[test]
+    fn a_backup_replaces_only_the_one_it_names() {
+        let dir = scratch();
+        let store = CourierStore::open(dir.clone(), CourierLimits::default()).unwrap();
+        let (key, first) = signed(1, &ZERO_DIGEST, b"first");
+        assert_eq!(store.backup(&key).unwrap(), None);
+        store
+            .put_backup(&key, &ZERO_DIGEST, &first, b"first")
+            .unwrap();
+        assert_eq!(store.backup(&key).unwrap().unwrap(), b"first");
+        // Signed by another key, or over other contents.
+        let (_, other) = signed(2, &hash_bytes(b"first"), b"second");
+        assert!(matches!(
+            store.put_backup(&key, &hash_bytes(b"first"), &other, b"second"),
+            Err(BackupError::BadSignature)
+        ));
+        assert!(matches!(
+            store.put_backup(&key, &ZERO_DIGEST, &first, b"forged"),
+            Err(BackupError::BadSignature)
+        ));
+        // A previous hash other than the held backup's.
+        let (_, wrong) = signed(1, &[9; 32], b"second");
+        assert!(matches!(
+            store.put_backup(&key, &[9; 32], &wrong, b"second"),
+            Err(BackupError::NotLatest)
+        ));
+        let (_, second) = signed(1, &hash_bytes(b"first"), b"second");
+        store
+            .put_backup(&key, &hash_bytes(b"first"), &second, b"second")
+            .unwrap();
+        assert_eq!(store.backup(&key).unwrap().unwrap(), b"second");
+        // Neither earlier upload can be replayed over it.
+        assert!(matches!(
+            store.put_backup(&key, &ZERO_DIGEST, &first, b"first"),
+            Err(BackupError::NotLatest)
+        ));
+        assert!(matches!(
+            store.put_backup(&key, &hash_bytes(b"first"), &second, b"second"),
+            Err(BackupError::NotLatest)
+        ));
+        let backups: Vec<_> = fs::read_dir(dir.join(BACKUPS))
+            .unwrap()
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(
+            backups,
+            [hex::encode(key.to_bytes())],
+            "no temporary file left"
+        );
+        // Backups never expire.
+        assert_eq!(store.sweep(u64::MAX).unwrap(), 0);
+        assert_eq!(store.backup(&key).unwrap().unwrap(), b"second");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn backups_are_capped_and_count_against_the_store() {
+        let dir = scratch();
+        let store = CourierStore::open(dir.clone(), limits()).unwrap();
+        let big = vec![0; MAX_BACKUP_BYTES + 1];
+        let (key, signature) = signed(1, &ZERO_DIGEST, &big);
+        assert!(matches!(
+            store.put_backup(&key, &ZERO_DIGEST, &signature, &big),
+            Err(BackupError::TooLarge)
+        ));
+        store.post(&Address([1; 32]), b"proof", 1).unwrap();
+        let (key, signature) = signed(1, &ZERO_DIGEST, b"first");
+        store
+            .put_backup(&key, &ZERO_DIGEST, &signature, b"first")
+            .unwrap();
+        // The store is full, but a backup replaced frees what it held.
+        let (other, signature) = signed(2, &ZERO_DIGEST, b"other");
+        assert!(matches!(
+            store.put_backup(&other, &ZERO_DIGEST, &signature, b"other"),
+            Err(BackupError::StoreFull)
+        ));
+        let (_, signature) = signed(1, &hash_bytes(b"first"), b"second");
+        store
+            .put_backup(&key, &hash_bytes(b"first"), &signature, b"second")
+            .unwrap();
+        // Reopened, the store counts the backup again, and drops an
+        // interrupted one.
+        drop(store);
+        fs::write(dir.join(BACKUPS).join(".tmp-leftover"), b"partial").unwrap();
+        let store = CourierStore::open(dir.clone(), limits()).unwrap();
+        assert!(!dir.join(BACKUPS).join(".tmp-leftover").exists());
+        assert!(matches!(
+            store.post(&Address([2; 32]), b"x", 2),
+            Err(PostError::StoreFull)
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn courier_router_stores_and_serves_backups() {
+        let dir = scratch();
+        let store = Arc::new(CourierStore::open(dir.clone(), CourierLimits::default()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server =
+            tokio::spawn(async move { axum::serve(listener, router(store)).await.unwrap() });
+        let (key, signature) = signed(1, &ZERO_DIGEST, b"backup");
+        let key = hex::encode(key.to_bytes());
+        let body = |previous: &Digest, signature: &Signature, backup: &[u8]| {
+            [&previous[..], &signature.0.serialize(), backup].concat()
+        };
+        let upload = body(&ZERO_DIGEST, &signature, b"backup");
+        tokio::task::spawn_blocking(move || {
+            let request = |method: &str, path: &str, body: &[u8]| {
+                let mut stream = std::net::TcpStream::connect(addr).unwrap();
+                write!(
+                    stream,
+                    "{method} {path} HTTP/1.1\r\nHost: localhost\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                let _ = stream.write_all(body);
+                let mut response = Vec::new();
+                let _ = stream.read_to_end(&mut response);
+                String::from_utf8_lossy(&response).into_owned()
+            };
+            let path = format!("/backup/{key}");
+            let cases: [(&str, &str, Vec<u8>, &str); 7] = [
+                ("GET", &path, vec![], "404"),
+                ("PUT", "/backup/bad", upload.clone(), "400"),
+                ("PUT", &path, vec![0; 95], "400"),
+                ("PUT", &path, [&upload[..], b"!"].concat(), "403"),
+                ("PUT", &path, upload.clone(), "204"),
+                ("PUT", &path, upload.clone(), "409"),
+                (
+                    "PUT",
+                    &path,
+                    vec![0; BACKUP_HEADER + MAX_BACKUP_BYTES + 1],
+                    "413",
+                ),
+            ];
+            for (method, path, body, expected) in cases {
+                let response = request(method, path, &body);
+                assert!(
+                    response.starts_with(&format!("HTTP/1.1 {expected}")),
+                    "{method} {path}: {response}"
+                );
+            }
+            let response = request("GET", &path, &[]);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(response.ends_with("\r\n\r\nbackup"), "{response}");
+        })
+        .await
+        .unwrap();
+        server.abort();
         fs::remove_dir_all(dir).unwrap();
     }
 

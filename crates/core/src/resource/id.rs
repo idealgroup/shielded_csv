@@ -76,6 +76,14 @@ pub(crate) mod tag {
     /// The message a publisher's receipt is over: its key and the sigil it
     /// accepted (`claim::sigil`).
     pub const RECEIPT_MESSAGE: u8 = 0x07;
+    /// [`IDSeed::backup_key`] — the key that signs the account's backup and
+    /// names it at a courier.
+    pub const BACKUP_KEY: u8 = 0x08;
+    /// [`IDSeed::backup_cipher_key`] — the key the backup is encrypted under.
+    pub const BACKUP_CIPHER: u8 = 0x09;
+    /// The message a backup's signature is over: its key, the backup it
+    /// replaces and its own hash (`crate::backup`).
+    pub const BACKUP_MESSAGE: u8 = 0x0a;
 }
 
 /// The account's **identity** — its account id: the ledger accumulator the
@@ -187,6 +195,37 @@ impl IDSeed {
         preimage[0] = tag::ADDRESS_BLIND;
         preimage[1..33].copy_from_slice(&self.0);
         preimage[33..].copy_from_slice(&index.to_le_bytes());
+        hash_bytes(&preimage)
+    }
+
+    /// The key that signs this seed's account backup, whose x-only public
+    /// key names the backup at a courier:
+    ///
+    /// ```text
+    /// backup_key = H(0x08 ‖ seed)
+    /// ```
+    ///
+    /// From the seed alone, not the accumulator, so the words alone find the
+    /// backup that holds the accumulator. A seed has one backup.
+    pub fn backup_key(&self) -> PrivateKey {
+        let mut preimage = [0u8; 33];
+        preimage[0] = tag::BACKUP_KEY;
+        preimage[1..].copy_from_slice(&self.0);
+        PrivateKey(
+            SecretKey::from_slice(&hash_bytes(&preimage))
+                .expect("a digest is a valid secret key with overwhelming probability"),
+        )
+    }
+
+    /// The symmetric key this seed's account backup is encrypted under:
+    ///
+    /// ```text
+    /// backup_cipher_key = H(0x09 ‖ seed)
+    /// ```
+    pub fn backup_cipher_key(&self) -> Digest {
+        let mut preimage = [0u8; 33];
+        preimage[0] = tag::BACKUP_CIPHER;
+        preimage[1..].copy_from_slice(&self.0);
         hash_bytes(&preimage)
     }
 
@@ -376,6 +415,14 @@ mod tests {
         assert_eq!(
             hex(&Address::derive(&identity, &seed.address_blind(0)).0),
             "3d56fc214a8f81732b7d4150dc93e777918f28769f4ec0934ded16c50ef9b501"
+        );
+        assert_eq!(
+            hex(&seed.backup_key().derive_pubkey().to_bytes()),
+            "489aa1ab64f1e3c1b84524299b8b4371848434b4184bbe2be9f4699dd8c21f9e"
+        );
+        assert_eq!(
+            hex(&seed.backup_cipher_key()),
+            "3ed1fca8106d80c93e97c5d5600983dc24515d2c452171b2e6940c3ca27c18ba"
         );
     }
 }
