@@ -110,10 +110,22 @@ refuses a data directory written under other values (exit 65, as above); see
   applying the new one.
 - **B' = `retention` ≥ B** — how many recent nullifier-bearing blocks a node
   keeps in full; the history MMR is always kept whole. What a server can *serve*
-  follows from this. Retention does **not** change the root.
+  follows from this. Retention does **not** change the root, but it cannot fall
+  below `B`: expiry reads each block leaving the window back from the retained
+  blocks. `B' = B` is valid and is what a node without a vRPC or archive
+  runs; each block beyond `B` lets a vRPC rebuild a window one block further
+  back, and only the tip window is servable at `B' = B`. The node refuses a
+  `[vrpc] retention` below `B` at startup. This minimum is local to a node's
+  storage, not a rule peers must agree on.
 
 Nodes, `WalletService` and the CLI refuse at startup a pair outside
-`1 ≤ A ≤ B` (`Consensus::check_bounds`; `A = B` is allowed). Lifetime
+`1 ≤ A ≤ B` (`Consensus::check_bounds`; `A = B` is allowed), and so do the
+ledger's own constructors, together with `retention ≥ B`
+(`LedgerConfig::check_bounds`): `Ledger::new` panics, and `Ledger::open`
+returns `InvalidInput` before reading the data directory. Only test fixtures
+skip the check, through `Ledger::new_for_testing` and its siblings (compiled
+for tests and the `testing` feature), to keep the default `A` with a small `B`
+or to isolate window expiry from anchor freshness. Lifetime
 uniqueness never depends on `A`, but two other rules need `A ≤ B`, both tight at
 `A = B`:
 

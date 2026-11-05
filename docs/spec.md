@@ -216,6 +216,7 @@ A Shielded CSV block corresponds to a DA block containing at least one sigil acc
 * **$A\le B$**: Lifetime uniqueness does not depend on $A$, but two other properties require $A\le B$, and both hold at $A=B$:
   * A sigil accepted in block $n$ with anchor height $a$ and included again in a later block $n'$, as after a DA reorganisation, is refused as spent while $n'-n<B$ and as stale once $n'-a>A$. Since $n-a\ge1$, every $n'>n$ is covered if and only if $A\le B$.
   * A sigil anchored at the root $t$ its exclusion evidence ends at is admissible while $n-t\le A$, and its publication composes with that evidence only while $n-t\le B$. With $A>B$ an admitted sigil could not be ratcheted.
+* **$B'\ge B$ (retention)**: A node-local storage bound, not a consensus parameter. In the retained-block implementation, keeping exactly $B$ blocks suffices to maintain and restore the live uniqueness window. Larger retention permits rebuilding older window snapshots; it does not change sigil acceptance or ledger roots. Historical proof availability depends on retaining each snapshot's whole $B$-block window or storing snapshots separately, so $B'$ retained blocks do not imply $B'$ blocks of historical snapshot availability.
 * $\mathsf{MAX\_MONEY}$: The maximum amount in satoshis that an account's balance can contain.
 * **Amounts**: Unsigned 64-bit integers, additionally constrained to $[0,\mathsf{MAX\_MONEY}]$.
 * **Accumulator lengths and indices**: Unsigned 64-bit integers. Appends must not overflow the length.

@@ -161,7 +161,7 @@ mod tests {
     #[test]
     fn attests_only_roots_the_ledger_has_had() {
         let key = validator_key(5);
-        let mut ledger = Ledger::<Pruned>::new(LedgerConfig::new(4));
+        let mut ledger = Ledger::<Pruned>::new_for_testing(LedgerConfig::new(4));
         ledger.ingest_block(1, [bundle(&[sigil(1)])]);
         let earlier = ledger.root();
         ledger.ingest_block(2, [bundle(&[sigil(2)])]);

@@ -121,7 +121,7 @@ pub fn attested(key: &ValidatorKey, root: StateRoot) -> AttestedRoot {
 /// blocks into it; archival, so it can serve inclusion (publication) proofs
 /// too, not just the window queries a pruned `Vrpc` would.
 pub fn test_vrpc() -> FullVrpc {
-    FullVrpc::new(VrpcConfig {
+    FullVrpc::new_for_testing(VrpcConfig {
         uniqueness_window: 8,
         max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
         retention: 16,

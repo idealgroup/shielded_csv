@@ -55,8 +55,10 @@ pub struct VrpcConfig {
     /// The *consensus* maximum anchor age `A` — the same value every node
     /// runs.
     pub max_anchor_age: u32,
-    /// Retention `B'` (`>= B`): how many nullifier-bearing blocks back the
-    /// vRPC can serve *historical* non-inclusion proofs for.
+    /// Retention `B'` (`>= B`): how many nullifier-bearing block entries to
+    /// retain, independently of consensus. Rebuilding a historical snapshot
+    /// needs its entire `B`-block window; `B' = B` is valid but, after pruning,
+    /// the retained entries alone can rebuild only the current window.
     pub retention: u32,
 }
 
@@ -81,6 +83,16 @@ impl<S: SigilStore> VrpcService<S> {
     /// An in-memory vRPC (loses its window on exit).
     pub fn new(config: VrpcConfig) -> Self {
         Self::with_ledger(config, share(Ledger::new(Self::ledger_config(config))))
+    }
+
+    /// [`Self::new`] without the `A <= B` check on `config`. For tests only;
+    /// see [`Ledger::new_for_testing`].
+    #[cfg(any(test, feature = "testing"))]
+    pub fn new_for_testing(config: VrpcConfig) -> Self {
+        Self::with_ledger(
+            config,
+            share(Ledger::new_for_testing(Self::ledger_config(config))),
+        )
     }
 
     /// A vRPC whose window + scan cursor persist to (and reload from) `dir`, so
@@ -524,7 +536,7 @@ mod tests {
     use crate::testing::{bundle, sigil};
 
     fn vrpc(uniqueness_window: u32, retention: u32) -> Vrpc {
-        Vrpc::new(VrpcConfig {
+        Vrpc::new_for_testing(VrpcConfig {
             uniqueness_window,
             max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
             retention,
@@ -599,7 +611,7 @@ mod tests {
         // A vRPC (B = 2, retention B' = 4) and an archive ingest the same
         // blocks, so a client can use either.
         let mut vrpc = vrpc(2, 4);
-        let mut archive = Archive::new(2);
+        let mut archive = Archive::new_for_testing(2);
         for i in 1..=10u128 {
             vrpc.ingest_block(i as u32, [bundle(&[sigil(i)])]);
             archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
@@ -653,7 +665,7 @@ mod tests {
     fn full_vrpc_serves_window_and_history_from_one_ledger() {
         use crate::archive::ArchiveApi;
 
-        let mut vrpc: FullVrpc = FullVrpc::new(VrpcConfig {
+        let mut vrpc: FullVrpc = FullVrpc::new_for_testing(VrpcConfig {
             uniqueness_window: 2,
             max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
             retention: 4,

@@ -181,7 +181,7 @@ mod tests {
     /// Spin up a real vRPC server on an ephemeral port and return its base
     /// URL.
     async fn spawn_vrpc() -> String {
-        let mut vrpc = Vrpc::new(VrpcConfig {
+        let mut vrpc = Vrpc::new_for_testing(VrpcConfig {
             uniqueness_window: 4,
             max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
             retention: 8,
@@ -242,7 +242,7 @@ mod tests {
     #[tokio::test]
     async fn range_non_inclusion_round_trips_over_http() {
         // A vRPC at several nullifier-bearing blocks (B = 4, ample retention).
-        let mut vrpc = Vrpc::new(VrpcConfig {
+        let mut vrpc = Vrpc::new_for_testing(VrpcConfig {
             uniqueness_window: 4,
             max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
             retention: 64,
@@ -286,7 +286,7 @@ mod tests {
 
         // A vRPC at 3 nullifier-bearing blocks, and a wallet anchored to the
         // root as of block 1.
-        let mut vrpc = Vrpc::new(VrpcConfig {
+        let mut vrpc = Vrpc::new_for_testing(VrpcConfig {
             uniqueness_window: 2,
             max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
             retention: 8,

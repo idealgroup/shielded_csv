@@ -177,7 +177,7 @@ mod tests {
     #[tokio::test]
     async fn attests_a_root_from_the_validators_history_under_the_pinned_key() {
         let key = validator_key(3);
-        let ledger = share(Ledger::<Pruned>::new(LedgerConfig::new(4)));
+        let ledger = share(Ledger::<Pruned>::new_for_testing(LedgerConfig::new(4)));
         ledger
             .lock()
             .unwrap()
@@ -237,7 +237,7 @@ mod tests {
     #[tokio::test]
     async fn a_relayed_signature_by_the_pinned_key_spares_the_validator() {
         let key = validator_key(3);
-        let ledger = share(Ledger::<Pruned>::new(LedgerConfig::new(4)));
+        let ledger = share(Ledger::<Pruned>::new_for_testing(LedgerConfig::new(4)));
         ledger
             .lock()
             .unwrap()
@@ -315,7 +315,7 @@ mod tests {
     async fn an_endpoint_that_is_not_a_validator_is_told_apart() {
         use glass_core::vrpc::{Vrpc, VrpcConfig};
 
-        let vrpc = Vrpc::new(VrpcConfig {
+        let vrpc = Vrpc::new_for_testing(VrpcConfig {
             uniqueness_window: 4,
             max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
             retention: 8,
