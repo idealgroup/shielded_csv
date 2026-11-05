@@ -10,11 +10,13 @@
 //!   the DA txid marker publications carry, the last DA height this node
 //!   scanned, how many blocks `/blocks` lists in all, and whether it runs
 //!   the publisher (and so serves its unconfirmed sigils).
-//! - `GET /blocks?before={height}&limit={n}` — the DA blocks that carried
-//!   accepted publications, newest first: below `before` when given, at
-//!   most `limit` (default 20, at most 100). `[{ number, height, block_hash,
-//!   root, txs: [{ txid, nullifiers }] }]`, `number` the block's place
-//!   among all the blocks listed, 1 the oldest.
+//! - `GET /blocks?before={number}&limit={n}` — the DA blocks that carried
+//!   accepted publications, newest first: numbered below `before` when
+//!   given, at most `limit` (default 20, at most 100). `[{ number, height,
+//!   block_hash, root, txs: [{ txid, nullifiers }] }]`, `number` the block's
+//!   place among all the blocks listed, 1 the oldest. One DA block can be
+//!   listed more than once, one entry per ledger root its bundles were
+//!   accepted under, so pages go by `number`, not `height`.
 //! - `GET /pending` — `{ queued, in_flight }`: the nullifiers the publisher
 //!   accepted, each with a receipt, and has not bundled yet, and the bundle
 //!   it sent and no scanned block holds yet as `{ txids, nullifiers }`
@@ -105,7 +107,8 @@ pub type BundleSource =
     Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send>> + Send + Sync>;
 
 /// The bundles in the publisher's log, by the id of a transaction that
-/// carried one: a handle serialises to its transaction id on Mutinynet.
+/// carried one: the id is read as a DA handle, which on Mutinynet is its
+/// transaction id.
 pub fn bundles_from<D, S>(publisher: SharedPublisher<D, S>) -> BundleSource
 where
     D: NullifierDa + Send + 'static,
@@ -115,11 +118,8 @@ where
     Arc::new(move |txid| {
         let publisher = publisher.clone();
         Box::pin(async move {
-            let txid = serde_json::Value::String(txid).to_string();
-            publisher
-                .lock()
-                .await
-                .bundle_carried_by(|h| serde_json::to_string(h).is_ok_and(|h| h == txid))
+            let handle: D::Handle = serde_json::from_value(serde_json::Value::String(txid)).ok()?;
+            publisher.lock().await.bundle_carried_by(|h| *h == handle)
         })
     })
 }
@@ -186,7 +186,7 @@ async fn status(State(state): State<ExplorerState>) -> impl IntoResponse {
 
 #[derive(Deserialize)]
 struct BlocksQuery {
-    before: Option<u32>,
+    before: Option<usize>,
     limit: Option<usize>,
 }
 
