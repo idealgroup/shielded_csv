@@ -69,18 +69,19 @@ impl FileStorage {
     /// directory. Fails if another process holds the lock.
     pub fn open(path: impl Into<std::path::PathBuf>) -> std::io::Result<Self> {
         let path = path.into();
-        // Only a directory made here is set to 0700: an existing one, such
+        // Every directory made here is created 0700: an existing one, such
         // as the home directory or /tmp, keeps the mode its owner chose.
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
-            && !parent.exists()
         {
-            std::fs::create_dir_all(parent)?;
+            let mut dirs = std::fs::DirBuilder::new();
+            dirs.recursive(true);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+                use std::os::unix::fs::DirBuilderExt;
+                dirs.mode(0o700);
             }
+            dirs.create(parent)?;
         }
         let lock = owner_only()
             .read(true)
@@ -221,18 +222,20 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn only_a_directory_it_creates_is_made_owner_only() {
+    fn only_the_directories_it_creates_are_made_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         let path = keyfile("dir-mode");
         let made = path.parent().unwrap();
+        let outer = made.parent().unwrap();
         FileStorage::open(&path).unwrap();
-        let mode = std::fs::metadata(made).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700);
+        for dir in [made, outer] {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+        }
 
-        let existing = made.parent().unwrap();
-        std::fs::set_permissions(existing, std::fs::Permissions::from_mode(0o755)).unwrap();
-        FileStorage::open(existing.join("other-keyfile")).unwrap();
-        let mode = std::fs::metadata(existing).unwrap().permissions().mode();
+        std::fs::set_permissions(outer, std::fs::Permissions::from_mode(0o755)).unwrap();
+        FileStorage::open(outer.join("other-keyfile")).unwrap();
+        let mode = std::fs::metadata(outer).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o755);
     }
 }
