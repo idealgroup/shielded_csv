@@ -14,10 +14,11 @@
 // - the keyfile (the whole wallet, mnemonic included) is kept by the wasm
 //   wallet itself, in localStorage.
 //
-// Calls into the wasm wallet are serialised: it is single-threaded and a
-// second call while one is in flight would fail. Across tabs, each call
-// holds a Web Lock and starts from the keyfile the last call in any tab
-// saved, so tabs share one wallet and none saves over another's payment.
+// Calls into the wasm wallet are serialised here: the wasm makes its async
+// calls take turns, but a plain call made while one is in flight throws
+// rather than waits. Across tabs, each call holds a Web Lock and starts from
+// the keyfile the last call in any tab saved, so tabs share one wallet and
+// none saves over another's payment.
 //
 // Importing this module starts loading the wasm, so it compiles while the
 // page renders.
@@ -202,9 +203,10 @@ async function storedMnemonic() {
 function load(instance) {
   wallet = instance;
   wallet.set_clock(() => Math.floor(Date.now() / 1000));
-  // Listeners fire inside a wallet call; defer so subscribers can call back
-  // into the wallet.
-  wallet.subscribe((event) => setTimeout(() => forwardEvent(event), 0));
+  // The wasm defers each event to a microtask, which can run while the call
+  // that raised it still holds the wallet: subscribers call back only through
+  // the queue.
+  wallet.subscribe(forwardEvent);
 }
 
 function attach(instance) {
