@@ -289,7 +289,17 @@ receipt, the rotation index, state blind, issued-address counter, history and
 revision — and never the seed, the BIP39 entropy or any private key: the keys,
 salt and address blinds re-derive from the seed and the record
 (`Wallet::seal_backup`; a test checks the plaintext holds none of them). Its
-plaintext is versioned by the keyfile format.
+plaintext is versioned by the keyfile format; a backup in an older format
+does not restore (`WalletError::OlderBackup`), and the next upload replaces
+it.
+
+**Size.** A courier keeps backups up to 1 MiB (`MAX_BACKUP_BYTES`). Each
+payment adds about 200 bytes (its coin, its ratchet, its history row), so
+some 4,000 payments fill it. The history is not needed to resume, only the
+coins and ratchets are, but it stays in the backup, since a restored wallet
+is expected to show it. A backup over the limit is refused (`413`,
+`Error::BackupTooLarge`), which the CLI warns of after each command; the
+keyfile still holds the whole wallet.
 
 **Keys.** From the seed alone, not the accumulator, so the words find the
 backup that holds the accumulator: a backup signing key
@@ -320,8 +330,11 @@ that has not changed. A session first reads the backup the courier holds
 named (`409`), the wallet reads it and replaces it, once, only if it decrypts
 to this wallet or an earlier state of it (`Wallet::precedes`: the same account,
 fewer saves, every ratchet, coin, address and transfer it records also
-recorded here); anything else — a copy of the wallet that moved on its own
-way — is `Error::BackupConflict`, and the backup is left in place.
+recorded here), or opens under this seed but holds an older format (an older
+version's backup, `WalletError::OlderBackup`); anything else — a copy of the
+wallet that moved on its own way, or a newer format — is
+`Error::BackupConflict`, and the backup is left in place. The CLI warns of a
+failed upload after each command.
 
 **Restore.** `WalletService::restore` takes the words, fetches the backup
 their key names, decrypts it, and rebuilds the wallet through

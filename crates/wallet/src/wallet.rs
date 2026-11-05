@@ -1377,9 +1377,21 @@ impl Wallet {
                 },
             )
             .map_err(|_| WalletError::BadBackup)?;
-        let backup = glass_core::wire::decode_exact::<Backup>(&plaintext)
+        let Some(backup) = glass_core::wire::decode_exact::<Backup>(&plaintext)
             .filter(|b| b.format == KEYFILE_FORMAT)
-            .ok_or(WalletError::BadBackup)?;
+        else {
+            // It opened under this seed, so a wallet of this seed sealed it,
+            // in a format this one does not read: an older one, unless its
+            // leading format number is newer.
+            let format = bincode::serde::decode_from_slice::<u32, _>(
+                &plaintext,
+                bincode::config::standard(),
+            );
+            return Err(match format {
+                Ok((format, _)) if format > KEYFILE_FORMAT => WalletError::BadBackup,
+                _ => WalletError::OlderBackup,
+            });
+        };
         Self::build(Persisted {
             format: KEYFILE_FORMAT,
             seed,
@@ -1477,6 +1489,10 @@ pub enum WalletError {
     /// The backup does not decrypt under the seed, or does not hold a
     /// valid wallet.
     BadBackup,
+    /// The backup decrypts under the seed but holds the account in a
+    /// format older than this wallet's: this wallet's, as an older version
+    /// saved it.
+    OlderBackup,
     /// Not 12 valid BIP39 words.
     BadMnemonic,
     /// The string was not a valid coin handoff code.
@@ -1530,6 +1546,10 @@ impl std::fmt::Display for WalletError {
             WalletError::BadBackup => write!(
                 f,
                 "the backup does not open under these words, or is not a valid wallet"
+            ),
+            WalletError::OlderBackup => write!(
+                f,
+                "the backup was made by an older version of the wallet and cannot be restored"
             ),
             WalletError::BadMnemonic => write!(f, "these are not 12 valid backup words"),
             WalletError::BadCoinCode => write!(f, "not a valid coin code"),
@@ -1864,6 +1884,39 @@ mod tests {
         );
         assert_eq!(
             Wallet::from_backup(&words, &backup[..10]),
+            Err(WalletError::BadBackup)
+        );
+    }
+
+    /// A backup this seed sealed in a format this wallet does not read is an
+    /// older version's when its format number is lower, and no backup this
+    /// wallet knows when it is higher.
+    #[test]
+    fn a_backup_in_another_format_is_older_only_when_its_format_is() {
+        let mut rng: StdRng = rand::make_rng();
+        let w = Wallet::generate(&mut rng);
+        let mut seal = |format: u32| {
+            let plaintext =
+                bincode::serde::encode_to_vec((format, [7u8; 32]), bincode::config::standard())
+                    .unwrap();
+            let nonce: [u8; BACKUP_NONCE_BYTES] = rng.random();
+            let sealed = XChaCha20Poly1305::new(&IDSeed(w.seed).backup_cipher_key().into())
+                .encrypt(
+                    &nonce.into(),
+                    Payload {
+                        msg: &plaintext,
+                        aad: &w.backup_key().to_bytes(),
+                    },
+                )
+                .unwrap();
+            [&nonce[..], &sealed].concat()
+        };
+        assert_eq!(
+            w.open_backup(&seal(KEYFILE_FORMAT - 1)),
+            Err(WalletError::OlderBackup)
+        );
+        assert_eq!(
+            w.open_backup(&seal(KEYFILE_FORMAT + 1)),
             Err(WalletError::BadBackup)
         );
     }
