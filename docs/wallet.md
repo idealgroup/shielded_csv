@@ -154,8 +154,8 @@ payment before it lands. It is best effort and kept out of `publish`, so a slow
 courier never holds up a payment: `pay` announces when it waits for the sigil,
 the CLI's `publish` after publishing, and a caller of `pay` with a zero timeout
 (the web wallet) calls it itself; each coin is announced once a session. A
-courier pull lists announcements (`WalletService::incoming`, kept for the
-session) whose receipt verifies under the pinned `publisher_key`, and ignores
+courier pull lists announcements (`WalletService::incoming`, the newest 50
+kept for the session) whose receipt verifies under the pinned `publisher_key`, and ignores
 the rest. The receipt shows that the publisher accepted the sigil, but it
 covers only the publisher and the sigil, not the coin, so anyone who has seen a
 receipt can reuse it under another coin code; the sigil commits to the payer's

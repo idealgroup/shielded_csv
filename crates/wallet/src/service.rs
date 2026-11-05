@@ -697,6 +697,11 @@ pub struct Requested {
 /// so that requests posted to a mailbox cannot grow the list without end.
 pub const REQUESTS_KEPT: usize = 50;
 
+/// How many announced payments [`WalletService::incoming`] keeps, the
+/// newest, so that announcements posted to a mailbox cannot grow the list
+/// without end.
+pub const ANNOUNCEMENTS_KEPT: usize = 50;
+
 /// How long [`WalletService::pay`] waits between asks for its sigil.
 const POLL: Duration = Duration::from_secs(5);
 
@@ -875,15 +880,17 @@ impl WalletService {
     }
 
     /// Payments announced in this wallet's mailboxes and not yet received,
-    /// oldest first: what the last courier pulls found, kept for the
-    /// session, never credited (see [`Incoming`]).
+    /// oldest first: what the last courier pulls found, the newest
+    /// [`ANNOUNCEMENTS_KEPT`] kept for the session, never credited (see
+    /// [`Incoming`]).
     pub fn incoming(&self) -> impl Iterator<Item = &Incoming> {
         let mut listed = Vec::new();
         self.incoming
             .iter()
             .filter(|i| !self.wallet.has_received(&i.code.identifier))
             // One per sigil: a receipt replayed under other codes is still
-            // the one payment.
+            // the one payment. Each is kept, though, so that the coin a
+            // proof credits settles its sigil's.
             .filter(move |i| {
                 let first = !listed.contains(&i.nullifier);
                 listed.push(i.nullifier);
@@ -1742,6 +1749,9 @@ impl WalletService {
                                 nullifier,
                                 posted_at: entry.posted_at,
                             });
+                            if self.incoming.len() > ANNOUNCEMENTS_KEPT {
+                                self.incoming.remove(0);
+                            }
                         }
                         continue;
                     }
