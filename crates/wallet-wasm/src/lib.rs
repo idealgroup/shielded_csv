@@ -109,6 +109,18 @@ impl BrowserStorage {
     fn clear() -> Result<(), StorageError> {
         local_storage()?.remove_item(KEYFILE_KEY).map_err(js_error)
     }
+
+    /// Save `bytes` over the stored wallet, which must be one this version
+    /// cannot read unless `replace` says it may go (the unused wallet the web
+    /// app made ahead): any other may hold coins and pending state.
+    fn replace_sync(bytes: &[u8], replace: bool) -> Result<(), StorageError> {
+        if !replace
+            && matches!(Self::load_sync(), Ok(Some(stored)) if glass_wallet::Wallet::from_keyfile(&stored).is_ok())
+        {
+            return Err("this browser holds a wallet already".into());
+        }
+        Self::save_sync(bytes)
+    }
 }
 
 impl Storage for BrowserStorage {
@@ -605,10 +617,10 @@ impl GlassWallet {
     }
 
     /// Restore the wallet the 12 backup `words` derive from its encrypted
-    /// backup at the network's `backup` courier, replacing any wallet in the
-    /// page's storage only once the backup is found and checked; `open` it
-    /// then.
-    pub async fn restore(network: JsValue, words: String) -> Result<(), JsValue> {
+    /// backup at the network's `backup` courier into the page's storage,
+    /// once the backup is found and checked; `open` it then. A wallet stored
+    /// there is replaced only when `replace` is set or it cannot be read.
+    pub async fn restore(network: JsValue, words: String, replace: bool) -> Result<(), JsValue> {
         console_error_panic_hook::set_once();
         let restored = WalletService::restore(
             parse_network(network)?,
@@ -618,7 +630,7 @@ impl GlassWallet {
         )
         .await
         .map_err(error)?;
-        BrowserStorage::save_sync(&restored.wallet().to_keyfile()).map_err(error)
+        BrowserStorage::replace_sync(&restored.wallet().to_keyfile(), replace).map_err(error)
     }
 
     /// Whether the page's storage holds a wallet.
@@ -643,12 +655,12 @@ impl GlassWallet {
     }
 
     /// Restore a wallet's keyfile bytes into the page's storage (a backup
-    /// import), replacing any wallet there. The bytes are checked to parse
-    /// as a wallet first.
-    pub fn import_keyfile(bytes: Uint8Array) -> Result<(), JsValue> {
+    /// import), replacing a wallet there only as `restore` does. The bytes
+    /// are checked to parse as a wallet first.
+    pub fn import_keyfile(bytes: Uint8Array, replace: bool) -> Result<(), JsValue> {
         let bytes = bytes.to_vec();
         glass_wallet::Wallet::from_keyfile(&bytes).map_err(error)?;
-        BrowserStorage::save_sync(&bytes).map_err(error)
+        BrowserStorage::replace_sync(&bytes, replace).map_err(error)
     }
 
     /// Timestamps for the history come from this clock (unix seconds).

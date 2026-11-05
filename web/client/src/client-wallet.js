@@ -70,7 +70,7 @@ let backgroundTimer = null;
 let backgroundRun = 0;
 const eventSubscribers = new Set();
 // Whether the wallet here is the user's, and so backed up: the one made
-// ahead on the login screen is not until Create takes it (`startBackups`).
+// ahead on the login screen is not until Create takes it (`takeWallet`).
 let backups = false;
 // Why the last backup failed, until one succeeds; null when it did not.
 let backupFailure = null;
@@ -107,13 +107,15 @@ const shared = new Promise((resolve, reject) => {
 });
 shared.catch(() => {});
 
-function sharedKeyfile(write) {
+// A record kept there: the keyfile (`"latest"`) or the mark of an unused
+// wallet (`UNUSED`); `write` puts it, or with `null` deletes it.
+function sharedRecord(key, write) {
   return shared.then(
     (db) =>
       new Promise((resolve, reject) => {
-        const tx = db.transaction("keyfile", write ? "readwrite" : "readonly");
+        const tx = db.transaction("keyfile", write === undefined ? "readonly" : "readwrite");
         const store = tx.objectStore("keyfile");
-        const req = write ? store.put(write, "latest") : store.get("latest");
+        const req = write === undefined ? store.get(key) : write === null ? store.delete(key) : store.put(write, key);
         tx.oncomplete = () => resolve(req.result);
         tx.onerror = () => reject(tx.error);
       }),
@@ -123,11 +125,22 @@ function sharedKeyfile(write) {
 // The keyfile this tab's wallet was opened from or last saved.
 let loaded = null;
 
+// A wallet made here (on the login screen, ahead of Create) is unused until
+// a tab takes it as the user's (`takeWallet`): only then is it backed up, and
+// until then a restore may replace it, as it may no other wallet. The mark
+// is kept beside the shared keyfile, so every tab reads it alike under the
+// lock; where it cannot be read, no wallet is replaced.
+const UNUSED = "unused";
+
+function storedUnused() {
+  return sharedRecord(UNUSED).then(Boolean, () => false);
+}
+
 // Run `fn` holding the wallet's lock, on the latest keyfile: when another
 // tab has saved since, the wallet is opened again from what it saved first.
 function locked(fn) {
   const body = async () => {
-    const latest = await sharedKeyfile().catch(() => undefined);
+    const latest = await sharedRecord("latest").catch(() => undefined);
     let seq = Number(localStorage.getItem(SEQ_KEY)) || 0;
     if (latest && latest.hex !== localStorage.getItem(KEYFILE_KEY)) {
       if (latest.seq > seq) {
@@ -139,7 +152,7 @@ function locked(fn) {
         seq = Math.max(seq, latest.seq) + 1;
         localStorage.setItem(SEQ_KEY, String(seq));
         const hex = localStorage.getItem(KEYFILE_KEY);
-        if (hex !== null) await sharedKeyfile({ hex, seq }).catch(() => {});
+        if (hex !== null) await sharedRecord("latest", { hex, seq }).catch(() => {});
       }
     }
     const before = localStorage.getItem(KEYFILE_KEY);
@@ -161,7 +174,7 @@ function locked(fn) {
         // Counted in localStorage first: should the share fail, the next
         // call finds this keyfile the newer one and shares it then.
         if (now !== before) localStorage.setItem(SEQ_KEY, String((seq += 1)));
-        await sharedKeyfile({ hex: now, seq }).catch(() => {});
+        await sharedRecord("latest", { hex: now, seq }).catch(() => {});
       }
     }
   };
@@ -295,9 +308,17 @@ function backupError() {
   return backupFailure;
 }
 
-// The wallet made ahead is the user's now (Create): back it up.
-function startBackups() {
+// Create, an invite or a page opening the stored wallet takes it as the
+// user's: it is backed up, and no restore replaces it. Whether it was still
+// unused: another tab may have taken this browser's wallet first, or restored
+// another over it, and then that is the wallet open here.
+async function takeWallet() {
   backups = true;
+  return serialized(async () => {
+    const unused = await storedUnused();
+    if (unused) await sharedRecord(UNUSED, null);
+    return unused;
+  });
 }
 
 function stopBackground() {
@@ -438,25 +459,30 @@ async function createFresh() {
     // Demo bootstrap: there is no bridge yet, so a new wallet starts funded.
     if (DEMO_STARTING_BALANCE > 0) await wallet.mint(BigInt(DEMO_STARTING_BALANCE));
     await issueAhead(wallet);
+    await sharedRecord(UNUSED, true).catch(() => {});
     return created;
   });
 }
 
 // Unlock: the stored wallet when its words match, else the wallet the words
-// backed up at the courier.
+// backed up at the courier (`restored`).
 async function initialize(mnemonic) {
   const stored = await storedMnemonic();
   const words = (mnemonic || stored).trim();
   if (!words) {
     throw new Error("mnemonic is required");
   }
-  if (stored && words === stored) {
-    await openStored();
-  } else {
-    await restoreWords(words);
-  }
-  backups = true;
-  return { mnemonic: words };
+  const restored = !(stored && words === stored);
+  if (restored) await restoreWords(words);
+  else await openStored();
+  await takeWallet();
+  return { mnemonic: words, restored };
+}
+
+// A wallet stored here that is not the unused one made here may hold coins
+// and pending payments: a restore refuses to replace it (as the wasm does).
+function refusal(e) {
+  return /holds a wallet already/.test(e.message) ? new Error("This browser holds a wallet already: reload to open it") : e;
 }
 
 // Restore the wallet `words` backed up at the courier, replacing the one in
@@ -465,9 +491,11 @@ async function initialize(mnemonic) {
 async function restoreWords(words) {
   await ensureReady();
   return serialized(async () => {
-    await GlassWallet.restore(network, words).catch((e) => {
-      throw /no backup/.test(e.message) ? new Error("No backup found for these words") : e;
+    const replace = await storedUnused();
+    await GlassWallet.restore(network, words, replace).catch((e) => {
+      throw /no backup/.test(e.message) ? new Error("No backup found for these words") : refusal(e);
     });
+    if (replace) await sharedRecord(UNUSED, null);
     milestone("backup_restored");
     sessionStorage.removeItem(NEXT_REQUEST_KEY);
     attach(await GlassWallet.open(network));
@@ -482,7 +510,13 @@ async function restoreKeyfile(file) {
   const bytes = new Uint8Array(await file.arrayBuffer());
   await ensureReady();
   await serialized(async () => {
-    GlassWallet.import_keyfile(bytes);
+    const replace = await storedUnused();
+    try {
+      GlassWallet.import_keyfile(bytes, replace);
+    } catch (e) {
+      throw refusal(e);
+    }
+    if (replace) await sharedRecord(UNUSED, null);
     sessionStorage.removeItem(NEXT_REQUEST_KEY);
     attach(await GlassWallet.open(network));
     await issueAhead(wallet);
@@ -513,10 +547,9 @@ async function saveKeyfile() {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-// `ahead`: made on the login screen before the user chose it, and not backed
-// up until Create takes it (`startBackups`).
-async function createWallet({ ahead = false } = {}) {
-  if (!ahead) backups = true;
+// A new wallet, unused until Create or an invite takes it (`takeWallet`): on
+// the login screen it is made before the user chooses.
+async function createWallet() {
   await ensureReady();
   try {
     const created = await createFresh();
@@ -543,6 +576,7 @@ async function unlockStored() {
   if (!GlassWallet.exists()) return { unlocked: false };
   try {
     await openStored();
+    await takeWallet();
   } catch (err) {
     if (/keyfile is not a valid wallet/.test(String(err?.message || err))) {
       storedUnreadable = true;
@@ -845,7 +879,7 @@ export {
   sendRequest,
   pay,
   shareProof,
-  startBackups,
+  takeWallet,
   storedMnemonic,
   subscribeEvents,
   takeIssuedRequest,

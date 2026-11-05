@@ -392,7 +392,11 @@ their key names, decrypts it, and rebuilds the wallet through
 `Wallet::build`, as a keyfile is checked: identity, keys and addresses
 re-derive from the seed and the backup's accumulator. The CLI's
 `wallet restore` reads the words from stdin; the web login's "I already have a
-wallet" restores this way and says when there is no backup.
+wallet" restores this way and says when there is no backup. It replaces
+only the unused wallet its login screen made ahead, or a keyfile this version
+cannot read: `GlassWallet.restore` and `import_keyfile` refuse to save over
+any other stored wallet unless the caller says it is that one, and the app
+says so only while no tab has taken that wallet as the user's.
 
 **Trust.** The courier sees the backup's public key and ciphertext, its size,
 and when it changes, so it can tell how often an account changes, but not the
