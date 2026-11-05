@@ -10,6 +10,8 @@
 //! 3 courier   UTF-8 http(s) URL: where the payer delivers the coin proof
 //! 5 amount    u64 big-endian: absent means the payer chooses
 //! 7 memo      UTF-8
+//! 9 key       32 bytes: an x-only contact key (a card's, or its signer's)
+//! 11 signature 64 bytes: BIP340, by `key`, over the request without it
 //! ```
 //!
 //! Types appear in strictly increasing order, at most once each. As in
@@ -19,13 +21,26 @@
 //! duplicate types and trailing bytes are refused. The bech32 90-character
 //! limit does not apply (as in BOLT 11 and Taproot Assets); a request may be
 //! up to bech32m's 1023 characters.
+//!
+//! A contact card carries its wallet's contact key; a request a wallet sends
+//! a contact carries the same key and its signature over [`request_message`]
+//! of the request's bech32m text with no signature record, as [`encode`]
+//! writes it: the network's human-readable part and every field this version
+//! knows, the key included. Unknown odd records are not covered: a payer
+//! re-encodes what it read, so a signature over a stream that carried them
+//! does not verify here.
+//!
+//! [`request_message`]: glass_core::contact::request_message
+//! [`encode`]: PaymentRequest::encode
 
 use std::fmt;
 
 use bech32::primitives::decode::CheckedHrpstring;
 use bech32::{Bech32m, Hrp};
 
-use glass_core::resource::id::Address;
+use glass_core::claim::sigil::Signature;
+use glass_core::contact::{sign_request, verify_request};
+use glass_core::resource::id::{Address, PrivateKey, PublicKey};
 use glass_core::resource::value::Value;
 
 /// The network a request is for, named by its human-readable part.
@@ -66,6 +81,11 @@ pub struct PaymentRequest {
     pub courier: Option<String>,
     pub amount: Option<Value>,
     pub memo: Option<String>,
+    /// On a contact card, the key its wallet signs the requests it sends
+    /// with; on such a request, the key that signed it.
+    pub key: Option<PublicKey>,
+    /// `key`'s signature over the request without it ([`Self::signer`]).
+    pub signature: Option<Signature>,
 }
 
 /// Why a request could not be read or written.
@@ -127,6 +147,8 @@ const TYPE_ADDRESS: u64 = 2;
 const TYPE_COURIER: u64 = 3;
 const TYPE_AMOUNT: u64 = 5;
 const TYPE_MEMO: u64 = 7;
+const TYPE_KEY: u64 = 9;
+const TYPE_SIGNATURE: u64 = 11;
 
 /// Lightning's BigSize: 1 byte below `0xfd`, else a marker and the value
 /// big-endian in 2, 4 or 8 bytes.
@@ -212,7 +234,39 @@ impl PaymentRequest {
             courier: None,
             amount: None,
             memo: None,
+            key: None,
+            signature: None,
         }
+    }
+
+    /// This request signed by `key`, a wallet's contact key: carrying its
+    /// public key and its signature over the request without one.
+    pub fn signed(&self, key: &PrivateKey) -> Result<Self, RequestError> {
+        let unsigned = Self {
+            key: Some(key.derive_pubkey()),
+            signature: None,
+            ..self.clone()
+        };
+        let signature = sign_request(key, unsigned.encode()?.as_bytes());
+        Ok(Self {
+            signature: Some(signature),
+            ..unsigned
+        })
+    }
+
+    /// The key that signed this request: its `key`, when its `signature` by
+    /// that key verifies over the request without it. Whoever made the
+    /// request chose the key, so it names a sender only when it is the key
+    /// on a contact card the payer saved.
+    pub fn signer(&self) -> Option<PublicKey> {
+        let (key, signature) = (self.key?, self.signature?);
+        let unsigned = Self {
+            signature: None,
+            ..self.clone()
+        }
+        .encode()
+        .ok()?;
+        verify_request(&key, unsigned.as_bytes(), &signature).then_some(key)
     }
 
     /// The bech32m string, lowercase.
@@ -231,6 +285,12 @@ impl PaymentRequest {
         }
         if let Some(memo) = &self.memo {
             write_record(&mut data, TYPE_MEMO, memo.as_bytes());
+        }
+        if let Some(key) = self.key {
+            write_record(&mut data, TYPE_KEY, &key.to_bytes());
+        }
+        if let Some(signature) = self.signature {
+            write_record(&mut data, TYPE_SIGNATURE, signature.0.as_ref());
         }
         let hrp = Hrp::parse(self.chain.hrp()).expect("valid human-readable part");
         bech32::encode::<Bech32m>(hrp, &data).map_err(|_| RequestError::TooLong)
@@ -289,6 +349,18 @@ impl PaymentRequest {
                     request.amount = Some(Value(u64::from_be_bytes(bytes)));
                 }
                 TYPE_MEMO => request.memo = Some(utf8(value, "memo is not UTF-8")?),
+                TYPE_KEY => {
+                    let key = <[u8; 32]>::try_from(value)
+                        .ok()
+                        .and_then(|bytes| PublicKey::from_bytes(bytes).ok())
+                        .ok_or(RequestError::Malformed("key is not an x-only public key"))?;
+                    request.key = Some(key);
+                }
+                TYPE_SIGNATURE => {
+                    let signature = secp256k1::schnorr::Signature::from_slice(value)
+                        .map_err(|_| RequestError::Malformed("signature is not 64 bytes"))?;
+                    request.signature = Some(Signature(signature));
+                }
                 kind if kind % 2 == 0 => return Err(RequestError::UnknownRequiredType(kind)),
                 _ => {}
             }
@@ -343,7 +415,13 @@ mod tests {
             courier: Some("https://89.167.40.38/courier".into()),
             amount: Some(Value(21)),
             memo: Some("coffee".into()),
+            key: None,
+            signature: None,
         }
+    }
+
+    fn contact_key(seed: u8) -> PrivateKey {
+        glass_core::resource::id::IDSeed([seed; 32]).contact_key()
     }
 
     /// Re-encode `data` under `hrp` without any checks, to build invalid
@@ -375,13 +453,115 @@ mod tests {
         );
     }
 
+    /// A signed request: `full()`'s encoding above, then the key of seed 7
+    /// and its signature, which is deterministic (BIP340 without auxiliary
+    /// randomness). Computed by this code, so a regression pin only.
+    #[test]
+    fn a_signed_request_is_pinned() {
+        assert_eq!(
+            full().signed(&contact_key(7)).unwrap().encode().unwrap(),
+            "tscsv1qqqsqq3q4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4sx8rgw36\
+             8que69uhnswfwxymrwt35xqhrxwp0vdhh2unfv4eq2zqqqqqqqqqqqq2swpnrdanxvet9pysrnq\
+             s6zlxmll5xlrx4mpnr7mh3xhyryra7qf36zuy98nv29t0c9sctgzuzc0ceymq9zq82xxnhs38g6\
+             8mypqzcqx3l58hm30p05e2uyv4gkgq8jy442v6hkpa3ql3djtweehv9xlzp2d60htpjh7dsx3p8\
+             kq8k27500p"
+        );
+    }
+
     #[test]
     fn requests_round_trip() {
-        for request in [full(), PaymentRequest::new(Chain::Main, Address([7; 32]))] {
+        let card = PaymentRequest {
+            key: Some(contact_key(7).derive_pubkey()),
+            ..full()
+        };
+        for request in [
+            full(),
+            card,
+            full().signed(&contact_key(7)).unwrap(),
+            PaymentRequest::new(Chain::Main, Address([7; 32])),
+        ] {
             let s = request.encode().unwrap();
             assert_eq!(PaymentRequest::decode(&s), Ok(request.clone()));
             assert_eq!(PaymentRequest::decode(&s.to_uppercase()), Ok(request));
         }
+    }
+
+    #[test]
+    fn only_a_valid_signature_names_its_signer() {
+        let bob = contact_key(7);
+        let mallory = contact_key(8);
+        let signed = full().signed(&bob).unwrap();
+        assert_eq!(signed.signer(), Some(bob.derive_pubkey()));
+        // Read back from its text, it still verifies.
+        let read = PaymentRequest::decode(&signed.encode().unwrap()).unwrap();
+        assert_eq!(read.signer(), Some(bob.derive_pubkey()));
+        // Unsigned, or a key with no signature: no signer.
+        assert_eq!(full().signer(), None);
+        let card = PaymentRequest {
+            key: Some(bob.derive_pubkey()),
+            ..full()
+        };
+        assert_eq!(card.signer(), None);
+        // Bob's key on a request someone else signed, or on Bob's request
+        // with another address: no signer.
+        let forged = PaymentRequest {
+            key: Some(bob.derive_pubkey()),
+            ..full().signed(&mallory).unwrap()
+        };
+        assert_eq!(forged.signer(), None);
+        let redirected = PaymentRequest {
+            address: Address([0xcd; 32]),
+            ..signed.clone()
+        };
+        assert_eq!(redirected.signer(), None);
+        for changed in [
+            PaymentRequest {
+                amount: Some(Value(22)),
+                ..signed.clone()
+            },
+            PaymentRequest {
+                chain: Chain::Main,
+                ..signed.clone()
+            },
+            PaymentRequest {
+                courier: None,
+                ..signed.clone()
+            },
+        ] {
+            assert_eq!(changed.signer(), None);
+        }
+        // A request signed by its own key verifies, but as that key's: a
+        // payer names it only when that is the key on a card it saved.
+        let theirs = full().signed(&mallory).unwrap();
+        assert_eq!(theirs.signer(), Some(mallory.derive_pubkey()));
+        assert_ne!(theirs.signer(), card.key);
+    }
+
+    /// The key and signature are odd types above every field before them,
+    /// so a parser that knows only types 0 to 7 skips them and reads the
+    /// request they were added to.
+    #[test]
+    fn older_parsers_skip_the_key_and_signature() {
+        let signed = full().signed(&contact_key(7)).unwrap().encode().unwrap();
+        let data: Vec<u8> = CheckedHrpstring::new::<Bech32m>(&signed)
+            .unwrap()
+            .byte_iter()
+            .collect();
+        let mut rest = data.as_slice();
+        let mut kept = Vec::new();
+        let mut kinds = Vec::new();
+        while !rest.is_empty() {
+            let start = rest;
+            let kind = read_bigsize(&mut rest).unwrap();
+            let len = read_bigsize(&mut rest).unwrap() as usize;
+            rest = &rest[len..];
+            kinds.push(kind);
+            if kind <= TYPE_MEMO {
+                kept.extend_from_slice(&start[..start.len() - rest.len()]);
+            }
+        }
+        assert_eq!(kinds, [0, 2, 3, 5, 7, 9, 11]);
+        assert_eq!(raw("tscsv", &kept), full().encode().unwrap());
     }
 
     #[test]
@@ -466,6 +646,24 @@ mod tests {
                 RequestError::Malformed("courier is not an http(s) URL"),
             ),
             (
+                raw(
+                    "tscsv",
+                    &records(&[(0, &[0]), (2, address), (9, &[0xff; 32])]),
+                ),
+                RequestError::Malformed("key is not an x-only public key"),
+            ),
+            (
+                raw("tscsv", &records(&[(0, &[0]), (2, address), (9, &[2; 31])])),
+                RequestError::Malformed("key is not an x-only public key"),
+            ),
+            (
+                raw(
+                    "tscsv",
+                    &records(&[(0, &[0]), (2, address), (11, &[1; 63])]),
+                ),
+                RequestError::Malformed("signature is not 64 bytes"),
+            ),
+            (
                 raw("tscsv", &[0, 1, 0, 2, 40, 0xab]),
                 RequestError::Malformed("record longer than the request"),
             ),
@@ -490,7 +688,10 @@ mod tests {
             assert_eq!(PaymentRequest::decode(&s), Err(expected), "{s}");
         }
         // An unknown odd type is skipped.
-        let s = raw("tscsv", &records(&[(0, &[0]), (2, address), (9, b"later")]));
+        let s = raw(
+            "tscsv",
+            &records(&[(0, &[0]), (2, address), (13, b"later")]),
+        );
         assert_eq!(
             PaymentRequest::decode(&s),
             Ok(PaymentRequest::new(Chain::Test, Address([0xab; 32])))

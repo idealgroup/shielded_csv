@@ -12,19 +12,21 @@
 //   recipient's cycle pulls its addresses' mailboxes from its courier and
 //   credits what verifies;
 // - the keyfile (the whole wallet, mnemonic included) is kept by the wasm
-//   wallet itself, in localStorage.
+//   wallet itself, in localStorage; the account without the seed is backed
+//   up, encrypted, at the network's courier, so the 12 words alone restore it.
 //
-// Calls into the wasm wallet are serialised: it is single-threaded and a
-// second call while one is in flight would fail. Across tabs, each call
-// holds a Web Lock and starts from the keyfile the last call in any tab
-// saved, so tabs share one wallet and none saves over another's payment.
+// Calls into the wasm wallet are serialised here: the wasm makes its async
+// calls take turns, but a plain call made while one is in flight throws
+// rather than waits. Across tabs, each call holds a Web Lock and starts from
+// the keyfile the last call in any tab saved, so tabs share one wallet and
+// none saves over another's payment.
 //
 // Importing this module starts loading the wasm, so it compiles while the
 // page renders.
 
 import init, { GlassWallet } from "../pkg/glass_wallet.js";
 import wasmUrl from "../pkg/glass_wallet_bg.wasm";
-import { DEMO_STARTING_BALANCE } from "./demo.js";
+import { startingBalance } from "./demo.js";
 import { milestone } from "./metrics.js";
 
 const network = JSON.parse(document.getElementById("network").textContent);
@@ -35,6 +37,12 @@ const network = JSON.parse(document.getElementById("network").textContent);
 const COURIER_KEY = "glass_courier";
 const COURIERS_KEY = "glass_couriers";
 const DEFAULT_COURIER = network.courier ?? null;
+const DEMO_STARTING_BALANCE = startingBalance(network);
+// The faucet new users get coins from, if this network has one.
+const FAUCET = network.faucet ?? null;
+// The account's encrypted backup stays at the network's courier whichever
+// courier the user names: it is where the words alone find it.
+network.backup = DEFAULT_COURIER;
 try {
   const chosen = JSON.parse(localStorage.getItem(COURIER_KEY));
   if (chosen && "courier" in chosen) network.courier = chosen.courier;
@@ -61,6 +69,11 @@ let queue = Promise.resolve();
 let backgroundTimer = null;
 let backgroundRun = 0;
 const eventSubscribers = new Set();
+// Whether the wallet here is the user's, and so backed up: the one made
+// ahead on the login screen is not until Create takes it (`startBackups`).
+let backups = false;
+// Why the last backup failed, until one succeeds; null when it did not.
+let backupFailure = null;
 
 function isLocalDebugOrigin() {
   const host = globalThis.location?.hostname || "";
@@ -203,9 +216,10 @@ async function storedMnemonic() {
 function load(instance) {
   wallet = instance;
   wallet.set_clock(() => Math.floor(Date.now() / 1000));
-  // Listeners fire inside a wallet call; defer so subscribers can call back
-  // into the wallet.
-  wallet.subscribe((event) => setTimeout(() => forwardEvent(event), 0));
+  // The wasm defers each event to a microtask, which can run while the call
+  // that raised it still holds the wallet: subscribers call back only through
+  // the queue.
+  wallet.subscribe(forwardEvent);
 }
 
 function attach(instance) {
@@ -253,12 +267,37 @@ function startBackground() {
     const last = Number(localStorage.getItem(CYCLED_KEY)) || 0;
     if (document.visibilityState === "visible" || Date.now() - last > 3 * BACKGROUND_MS) {
       await cycle().catch(() => {});
+      // Whatever changed since the last cycle, this one's changes included.
+      if (backups) await backUp();
       localStorage.setItem(CYCLED_KEY, String(Date.now()));
     }
     if (run === backgroundRun) backgroundTimer = setTimeout(tick, BACKGROUND_MS);
   };
   tick();
   emitWalletEvent({ type: "stream_connected" });
+}
+
+// Back the wallet up; why it failed is kept (`backupError`) until an upload
+// succeeds.
+async function backUp() {
+  const failure = await serialized(() => requireWallet().back_up()).then(
+    () => null,
+    (e) => String(e?.message || e),
+  );
+  if (failure !== backupFailure) {
+    backupFailure = failure;
+    emitWalletEvent({ type: "backup_changed" });
+  }
+}
+
+// Why the wallet is not backed up, or null.
+function backupError() {
+  return backupFailure;
+}
+
+// The wallet made ahead is the user's now (Create): back it up.
+function startBackups() {
+  backups = true;
 }
 
 function stopBackground() {
@@ -317,7 +356,10 @@ async function cycle() {
   }
   const couriers = couriersUsed();
   if (couriers.length) {
-    const announced = await step(() => w.incoming().length);
+    // Payments announced and requests sent to this wallet, the newest
+    // request too, since the wallet keeps only so many.
+    const mail = () => step(() => `${w.incoming().length} ${w.requests().at(-1)?.request}`);
+    const before = await mail();
     // One step, so no request is issued while another courier is set.
     await step(async () => {
       try {
@@ -329,7 +371,7 @@ async function cycle() {
         w.set_courier(network.courier ?? undefined);
       }
     });
-    if ((await step(() => w.incoming().length)) !== announced) emitWalletEvent({ type: "incoming_announced" });
+    if ((await mail()) !== before) emitWalletEvent({ type: "mail_arrived" });
   }
 }
 
@@ -400,9 +442,8 @@ async function createFresh() {
   });
 }
 
-// Unlock: the stored wallet when its words match, else a fresh wallet from
-// the given words. Only the keys derive from the words — an account's
-// balance lives in its keyfile, so this restores an unused account.
+// Unlock: the stored wallet when its words match, else the wallet the words
+// backed up at the courier.
 async function initialize(mnemonic) {
   const stored = await storedMnemonic();
   const words = (mnemonic || stored).trim();
@@ -411,23 +452,42 @@ async function initialize(mnemonic) {
   }
   if (stored && words === stored) {
     await openStored();
-    return { mnemonic: words };
+  } else {
+    await restoreWords(words);
   }
-  throw new Error("Words alone can't restore a balance yet: use the wallet file");
+  backups = true;
+  return { mnemonic: words };
+}
+
+// Restore the wallet `words` backed up at the courier, replacing the one in
+// this browser — on the login screen, the unused wallet made in the
+// background — once the backup is found.
+async function restoreWords(words) {
+  await ensureReady();
+  return serialized(async () => {
+    await GlassWallet.restore(network, words).catch((e) => {
+      throw /no backup/.test(e.message) ? new Error("No backup found for these words") : e;
+    });
+    milestone("backup_restored");
+    sessionStorage.removeItem(NEXT_REQUEST_KEY);
+    attach(await GlassWallet.open(network));
+    await issueAhead(wallet);
+  });
 }
 
 // Restore a wallet from its saved file (`saveKeyfile`), replacing the one in
 // this browser — on the login screen, the unused wallet made in the
-// background. The words alone cannot restore a balance; the file can.
+// background.
 async function restoreKeyfile(file) {
   const bytes = new Uint8Array(await file.arrayBuffer());
   await ensureReady();
-  return serialized(async () => {
+  await serialized(async () => {
     GlassWallet.import_keyfile(bytes);
     sessionStorage.removeItem(NEXT_REQUEST_KEY);
     attach(await GlassWallet.open(network));
     await issueAhead(wallet);
   });
+  backups = true;
 }
 
 // The wallet as a file to keep somewhere safe: the share sheet where the
@@ -453,7 +513,10 @@ async function saveKeyfile() {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-async function createWallet() {
+// `ahead`: made on the login screen before the user chose it, and not backed
+// up until Create takes it (`startBackups`).
+async function createWallet({ ahead = false } = {}) {
+  if (!ahead) backups = true;
   await ensureReady();
   try {
     const created = await createFresh();
@@ -475,6 +538,7 @@ function storedIsUnreadable() {
 }
 
 async function unlockStored() {
+  backups = true;
   await ensureReady();
   if (!GlassWallet.exists()) return { unlocked: false };
   try {
@@ -495,9 +559,9 @@ async function getBalance() {
 }
 
 async function getHistory(limit = 20) {
-  const { history, receipt, incoming } = await serialized(() => {
+  const { history, receipt, incoming, requests } = await serialized(() => {
     const w = requireWallet();
-    return { history: w.history(), receipt: w.holds_receipt(), incoming: w.incoming() };
+    return { history: w.history(), receipt: w.holds_receipt(), incoming: w.incoming(), requests: w.requests() };
   });
   // Announced by their payers once preconfirmed; not in the balance until
   // their proofs arrive.
@@ -508,7 +572,7 @@ async function getHistory(limit = 20) {
     status: "PRECONFIRMED",
     type: "TRANSFER",
     created: new Date(Number(i.timestamp) * 1000).toISOString(),
-    memo: "Preconfirmed",
+    memo: "Not yet in balance",
   }));
   const transfers = history.map((t) => {
     const incoming = t.direction === "received";
@@ -533,7 +597,17 @@ async function getHistory(limit = 20) {
             : null,
     };
   });
-  return { transfers: [...announced, ...transfers].slice(0, limit) };
+  // Requests sent to this wallet, found in its mailboxes this session.
+  const requested = requests.map((r) => ({
+    request: r.request,
+    address: r.address,
+    signer: r.signer ?? null,
+    amount: r.amount ? Number(r.amount) : null,
+    memo: r.memo ?? "",
+    created: new Date(Number(r.timestamp) * 1000).toISOString(),
+    paid: r.paid,
+  }));
+  return { transfers: [...announced, ...transfers].slice(0, limit), requested };
 }
 
 // Payment requests issued ahead, for this network: a few are kept in this
@@ -594,6 +668,14 @@ async function createLightningInvoice({ amount_sats = 0 } = {}) {
   };
 }
 
+// A request on a fresh address naming this network's own courier, which
+// the faucet pays through, whichever courier is chosen: the wallet always
+// pulls from it.
+async function faucetRequest() {
+  const request = takeIssuedRequest() ?? (await createLightningInvoice()).encoded_invoice;
+  return GlassWallet.with_courier(network, request, DEFAULT_COURIER ?? undefined);
+}
+
 // The courier new requests name (`null`: none), the network's own, and
 // every courier chosen in this browser.
 function courier() {
@@ -613,10 +695,12 @@ function withCourier(request) {
 }
 
 // Name `url` as the courier new requests name, or none (`null`), and
-// remember it. The request issued ahead is rewritten to name it at once,
-// on the same address; the wallet itself takes it up in its queue, behind
-// whatever the background cycle is doing.
-function setCourier(url) {
+// remember it. The requests issued ahead are rewritten to name it at once,
+// on the same addresses, once the wasm has loaded (the menu is live before);
+// the wallet itself takes it up in its queue, behind whatever the background
+// cycle is doing.
+async function setCourier(url) {
+  await ensureReady();
   const chosen = url ? url.replace(/\/+$/, "") : null;
   network.courier = chosen;
   localStorage.setItem(COURIER_KEY, JSON.stringify({ courier: chosen }));
@@ -624,9 +708,7 @@ function setCourier(url) {
   try {
     const { request, requests = [request], chain } = JSON.parse(sessionStorage.getItem(NEXT_REQUEST_KEY));
     if (chain === network.chain) keepIssued(requests.filter(Boolean).map(withCourier));
-  } catch {
-    sessionStorage.removeItem(NEXT_REQUEST_KEY);
-  }
+  } catch {}
   serialized(() => requireWallet().set_courier(chosen ?? undefined)).catch(() => {});
 }
 
@@ -639,6 +721,21 @@ function createRequest(amount, memo) {
   return serialized(async () =>
     withCourier(await requireWallet().new_request(amount ? BigInt(amount) : undefined, memo || undefined)),
   );
+}
+
+// `request` as a contact card hands it out: naming the courier requests name
+// now or, with none, this network's, so requests sent to it arrive, and
+// carrying the key the requests this wallet sends are signed by. Every
+// courier chosen stays pulled from, so one an older card named still is.
+function contactRequest(request) {
+  return serialized(() => requireWallet().contact_card(request, network.courier ?? DEFAULT_COURIER ?? undefined));
+}
+
+// Ask a contact to pay `request`, signed by the key on this wallet's
+// contact card: posted to the courier the contact's request `to` names, in
+// its address's mailbox.
+function sendRequest(to, request) {
+  return serialized(() => requireWallet().send_request(to, request));
 }
 
 // Tell the payees of the pending payment, once the publisher's receipt is
@@ -721,6 +818,8 @@ ensureReady().catch(() => {});
 
 export {
   DEMO_STARTING_BALANCE,
+  FAUCET,
+  backupError,
   coinProof,
   createLightningInvoice,
   createRequest,
@@ -731,6 +830,7 @@ export {
   payMany,
   transferCount,
   createWallet,
+  faucetRequest,
   restoreKeyfile,
   saveKeyfile,
   getBalance,
@@ -741,8 +841,11 @@ export {
   initialize,
   parseRequest,
   announce,
+  contactRequest,
+  sendRequest,
   pay,
   shareProof,
+  startBackups,
   storedMnemonic,
   subscribeEvents,
   takeIssuedRequest,

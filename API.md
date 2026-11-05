@@ -2,7 +2,7 @@
 
 One service per config section, each on its own `addr` (defaults: publisher
 `:8080`, vRPC `:8090`, archive `:8100`, courier `:8110`, validator `:8120`,
-explorer `:8130`).
+explorer `:8130`, and `glass faucet`'s own process `:8140`).
 `/status` is JSON; proof endpoints return bincode `*Response` types
 (`crates/core/src/vrpc/mod.rs`, `crates/core/src/archive/mod.rs`) that name the
 root they verify under. The vRPC and archive hold no key and sign nothing: a
@@ -92,7 +92,7 @@ runs beside `[publisher]`, `[vrpc]` or `[archive]` (`[explorer] enable`,
 |---|---|
 | `GET /health` | `OK` |
 | `GET /status` | `{ marker, scanned_height, shielded_blocks, publisher }`: the DA txid marker publications carry, the last DA height scanned (`null` on the memory DA), how many blocks `/blocks` lists in all, and whether `/pending` has a publisher behind it. |
-| `GET /blocks?before={height}&limit={n}` | The DA blocks that carried accepted publications, newest first, below `before` when given, at most `limit` (default 20, at most 100): `[{ number, height, block_hash, root, txs: [{ txid, nullifiers }] }]`, `number` the block's place among all the blocks listed, 1 the oldest. A bundle a later block carried again (a reorganisation re-landing it, or a copy) is listed only there. |
+| `GET /blocks?before={number}&limit={n}` | The DA blocks that carried accepted publications, newest first, numbered below `before` when given, at most `limit` (default 20, at most 100): `[{ number, height, block_hash, root, txs: [{ txid, nullifiers }] }]`, `number` the block's place among all the blocks listed, 1 the oldest. A bundle a later block carried again (a reorganisation re-landing it, or a copy) is listed only there. A DA block is listed once per ledger root its bundles were accepted under (a block that re-landed bundles after a reorganisation has more than one), so pages go by `number`, not `height`. |
 | `GET /pending` | `{ queued, in_flight }`: the nullifiers the publisher accepted, each with a receipt, and has not bundled yet; and the bundle it sent that no scanned block holds yet, `{ txids, nullifiers }` (`txids` empty until broadcast), or `null`. |
 | `GET /bundle/{txid}` | The Taproot annex a transaction of the co-located publisher's carried, decoded: `{ annex: { prefix, tag }, publisher, signature, groups: [{ anchor, count, sigils: [{ nullifier, commitment, signature }] }], bytes }`, hex throughout, `bytes` the annex's length; `annex.prefix` and `tag` are the constant framing this node publishes with, not read back from the transaction. Read from the publisher's log, so `404` for a transaction it did not send, or without a publisher. |
 | `GET /publication/{nullifier}`, `GET /publications/{root}` | As on the [vRPC](#vrpc). |
@@ -108,6 +108,8 @@ are 64-character hex digests; an entry's id is the hash of its raw body.
 | `POST /{address}` | Octet-stream body; `201` new or `200` already held, JSON `{ id, new }`. `400` bad address or empty body; `413` body over `MAX_PROOF_BYTES`; `507` mailbox or store full; `500` I/O error. |
 | `GET /{address}` | `200`, JSON `{ entries: [{ id, size, posted_at }] }`, oldest first; an unknown mailbox is empty. `400` bad address; `500` I/O error. |
 | `GET /{address}/{id}` | `200` octet-stream bytes or `404` absent/expired. `400` bad address or id; `500` I/O error. |
+| `PUT /backup/{key}` | Octet-stream body: the 32-byte hash of the backup it replaces (all zero for the first), a 64-byte BIP340 signature by `key`, then the backup. `204` stored; `400` bad key or short body; `403` bad signature; `409` the courier holds another backup than the one named; `413` backup over `MAX_BACKUP_BYTES`; `507` backup cap reached; `500` I/O error. |
+| `GET /backup/{key}` | `200` octet-stream backup or `404` none or expired. `400` bad key; `500` I/O error. |
 
 `MAX_PROOF_BYTES` is 512 KiB. Defaults are 64 entries per mailbox, 1 GiB
 store-wide, and a 7-day TTL, configurable through `[courier] mailbox_cap`,
@@ -123,13 +125,47 @@ unpriced, so anyone can fill the store, after which deliveries are refused
 (`507`) until entries expire. A wallet pulling lists every address it has
 issued from one client, so the courier can link them.
 
+It also keeps one account backup per key, for a wallet's encrypted backup
+([wallet](docs/wallet.md#backup-and-restore)). `{key}` is a 64-character hex
+x-only public key. An upload is signed over
+`H(0x0a ‖ key ‖ previous ‖ H(backup))` (`glass_core::backup`), and replaces
+the backup held only when `previous` is the hash (`hash_bytes`) of that
+backup, so a signed upload cannot be replayed once another has replaced it,
+and of two writers only the one that read the latest wins. Replacement is
+atomic (temporary file, sync, rename). `MAX_BACKUP_BYTES` is 1 MiB. Backups
+count against a cap of their own, apart from the mailboxes', so they cannot
+crowd deliveries out: 256 MiB by default (`[courier] backup_cap_mb`), each
+backup at least 4 KiB. A backup expires a year after its last upload
+(`backup_ttl_days`, default 365), checked on access and by the hourly sweep;
+an upload over the backup held, even of the same backup, keeps it another
+year, and once expired it is as though none was held. The courier sees only
+the key and the ciphertext; anyone can read a backup.
+
 Besides proofs, a payer posts an announcement to the payee's mailbox once the
 publisher has accepted its sigil — the payment's coin code (identifier, payee,
 amount), the sigil and the publisher's receipt — so the payee sees the payment
-coming. The wallet tries an entry as a proof first, then as an announcement,
-lists only announcements whose receipt verifies under the pinned publisher key,
-and credits nothing from one.
+coming. A wallet also posts a [payment request](docs/protocol.md#payment-requests),
+as its bech32m text, to a contact's mailbox, asking that contact to pay it.
+The wallet tries an entry as a proof first, then as an announcement, then as a
+payment request; it lists only announcements whose receipt verifies under the
+pinned publisher key, and credits nothing from either. Requests are plaintext
+and anyone holding the address can post one, so a mailbox can be filled with
+requests nobody asked for.
 
 The courier may lose or withhold proofs; receivers verify every proof themselves,
 with the same caveat as the rest of this demo: the client-side PCD proof system
 is still stubbed and does not yet enforce account validity cryptographically.
+
+## Faucet
+
+`glass faucet` (`[faucet]`, default port `:8140`), a separate process from
+`glass node`: a wallet of its own that pays a fixed amount (`[faucet] amount`,
+default 100 BTC) to each social login at most once every 24 hours. See
+[the faucet](docs/wallet.md#faucet) for its trust model.
+
+| Route | Returns |
+|---|---|
+| `GET /health` | `OK` |
+| `GET /status` | `{ amount, balance, providers }`: what a claim pays, what the faucet holds, and the logins it offers (`github`, `google`, `x`). |
+| `GET /login/{provider}?request={request}` | Starts a login for a claim paying `request`: `303` to the provider's authorization page (authorization-code flow with PKCE), setting the cookie `glass_faucet_state` to the login's `state` for ten minutes (`Secure` when `[faucet] url` is https). `403` when the browser's `Sec-Fetch-Site` is present and neither `same-origin` nor `same-site`: a login starts from the app on the faucet's site. A request the faucet cannot pay (another network, a courier other than `[faucet] courier`, or an amount other than a claim's) goes back to the app at once with `faucet=request`. `404` for a provider not configured. |
+| `GET /callback/{provider}?code=&state=` | Where the provider sends the browser back. The `state` must be a login started here, not expired or used, and equal the cookie; the code is exchanged for a token, which reads the account's id from the provider's user info; then the claim. Always `303` to `[faucet] app` with `faucet=` the outcome: `paid` (the sigil is accepted; the proof follows through the request's courier once it lands), `claimed` with `next=` the Unix time the login may claim again, `empty`, `busy` (the last payout did not land within two minutes), `expired` (also a login dropped for newer ones beyond 10 000 under way), `denied` (the provider reported an error, e.g. the user declined), `request`, or `failed`. |

@@ -36,6 +36,10 @@ tower-http = { version = "0.7", features = ["cors"] }
 merkle-cbt = "0.3.2"
 bip39 = "2.2"
 bech32 = "0.11"
+# The faucet's social login (`glass faucet`): the authorization-code flow
+# with PKCE, over the workspace's reqwest.
+oauth2 = { version = "5", default-features = false, features = ["reqwest"] }
+sha2 = "0.10"
 
 # The browser wallet (scripts/build-wasm.sh): built for size, since the page
 # downloads it. wasm32-unknown-unknown has no unwinding, so abort changes

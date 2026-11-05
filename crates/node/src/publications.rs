@@ -219,11 +219,12 @@ impl PublicationIndex {
         })
     }
 
-    /// The recorded blocks, newest first: those below height `before` when
-    /// given, at most `limit`. A transaction is listed where its bundle
-    /// lands now, so one whose sigils a later block carried again (a
-    /// re-land or a copy) is left out, and so is a block left with none.
-    pub fn recent(&self, before: Option<u32>, limit: usize) -> Vec<PublishedBlock> {
+    /// The recorded blocks, newest first: those numbered below `before`
+    /// when given, at most `limit`. Paged by number, not height: a DA block
+    /// can hold several, one per ledger root. A transaction is listed where
+    /// its bundle lands now, so one whose sigils a later block carried again
+    /// (a re-land or a copy) is left out, and so is a block left with none.
+    pub fn recent(&self, before: Option<usize>, limit: usize) -> Vec<PublishedBlock> {
         self.recent_numbered(before, limit)
             .into_iter()
             .map(|(_, block)| block)
@@ -234,7 +235,7 @@ impl PublicationIndex {
     /// blocks it lists, 1 the oldest, counted under the same lock.
     pub fn recent_numbered(
         &self,
-        before: Option<u32>,
+        before: Option<usize>,
         limit: usize,
     ) -> Vec<(usize, PublishedBlock)> {
         let inner = self.0.lock().unwrap();
@@ -242,7 +243,7 @@ impl PublicationIndex {
         let mut listed = Vec::new();
         for b in (0..inner.blocks.len()).filter(|&b| inner.lands(b)) {
             number += 1;
-            if before.is_none_or(|h| inner.blocks[b].height < h) {
+            if before.is_none_or(|before| number < before) {
                 listed.push((number, b));
             }
         }
@@ -373,7 +374,7 @@ mod tests {
         indexed.pop().unwrap()
     }
 
-    /// The explorer's listing: newest first, paged by height, and a
+    /// The explorer's listing: newest first, paged by number, and a
     /// bundle a later block carried again is listed only there.
     #[test]
     fn recent_lists_where_bundles_land_now() {
@@ -393,6 +394,45 @@ mod tests {
         again.block_hash = hex::encode([4u8; 32]);
         index.record(again).unwrap();
         assert_eq!(heights(index.recent(None, 10)), vec![4, 3, 1]);
+    }
+
+    /// One DA block indexed under two roots (bundles re-landed after a
+    /// reorganisation beside one accepted there) is two entries at one
+    /// height: a page boundary between them skips neither.
+    #[test]
+    fn pages_split_blocks_at_one_height() {
+        let index = PublicationIndex::default();
+        index.record(block(1, 0xa1)).unwrap();
+        let payload = [bundle(&[sigil(2)]), bundle(&[sigil(3)])];
+        let siblings = PublishedBlock::scanned(
+            2,
+            [2u8; 32],
+            [2, 3].map(|tx| (format!("{tx:064x}"), payload[tx - 2].as_slice())),
+            |record| {
+                Some(StateRoot(
+                    [if record.nullifier == sigil(2).nullifier() {
+                        0xa1
+                    } else {
+                        0xa2
+                    }; 32],
+                ))
+            },
+        );
+        assert_eq!(siblings.len(), 2);
+        for sibling in siblings {
+            index.record(sibling).unwrap();
+        }
+
+        let numbered = index.recent_numbered(None, 1);
+        assert_eq!(numbered.len(), 1);
+        let (number, newest) = &numbered[0];
+        assert_eq!((*number, newest.height), (3, 2));
+        let rest = index.recent_numbered(Some(*number), 10);
+        assert_eq!(
+            rest.iter().map(|(n, b)| (*n, b.height)).collect::<Vec<_>>(),
+            vec![(2, 2), (1, 1)]
+        );
+        assert_ne!(rest[0].1.root, newest.root);
     }
 
     #[test]
