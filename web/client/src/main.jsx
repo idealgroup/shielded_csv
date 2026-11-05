@@ -1668,7 +1668,7 @@ function SendFlow({ start, balance, price, header, foot, contacts, chatContacts 
       <div className="flex min-h-0 flex-1 flex-col justify-center overflow-hidden">
         {recipient?.address && (
           <Swap id={`${recipient.address}:${recipient.courier}:${recipient.memo}`} className="max-w-full">
-            <RequestDetails request={recipient} />
+            <RequestDetails request={recipient} named={contacts[recipient.address]?.name} chatContacts={chatContacts} />
           </Swap>
         )}
         {recipient?.contact && (
@@ -1818,13 +1818,34 @@ function SendFlow({ start, balance, price, header, foot, contacts, chatContacts 
   );
 }
 
-// What the payment request on Send's pad is, in two lines for the band above
-// the amount: the address it pays (its start and end), then the courier its
-// proof goes to and the payee's message.
-function RequestDetails({ request }) {
-  // The chat wallet has no couriers: proofs travel through the chat.
-  const via = XDC ? "" : request.courier ? hostOf(request.courier) : "No courier";
-  const line = request.memo ? (via ? `${via} · “${request.memo}”` : `“${request.memo}”`) : via;
+// Who a request pays, in words: the contact it names (by the chat address it
+// carries, or a name saved for its address), else what kind of wallet made it.
+function payeeOf(request, named, chatContacts) {
+  const chat = request.chat || "";
+  const tg = /^(\d+)@telegram\.invalid$/.exec(chat);
+  const contact = chat ? chatContacts.find((c) => c.id === (tg ? `tg:${tg[1]}` : chat)) : null;
+  if (contact?.name || named) return contact?.name || named;
+  if (tg) return "a Telegram account";
+  if (chat) return chat;
+  return request.courier ? "a browser wallet" : "a wallet";
+}
+
+// What the payment request on Send's pad is, in the band above the amount.
+// The chat wallets (Telegram's too) have one line there on a phone: who it
+// pays and the payee's message. The browser wallet has two: the address it
+// pays (its start and end), then the courier its proof goes to and the
+// message.
+function RequestDetails({ request, named, chatContacts = [] }) {
+  if (XDC) {
+    return (
+      <div className="flex max-w-full items-baseline gap-1 text-[13px]">
+        <span className="max-w-[16rem] shrink-0 truncate font-medium">{`To ${payeeOf(request, named, chatContacts)}`}</span>
+        {request.memo && <span className="min-w-0 truncate">{`· “${request.memo}”`}</span>}
+      </div>
+    );
+  }
+  const via = request.courier ? hostOf(request.courier) : "No courier";
+  const line = request.memo ? `${via} · “${request.memo}”` : via;
   return (
     <div className="flex max-w-full flex-col items-start gap-0.5 text-[13px]">
       <span className="font-medium tabular-nums">{`${request.address.slice(0, 10)}…${request.address.slice(-10)}`}</span>
