@@ -414,7 +414,8 @@ wallet run as a service that gets new users their first coins. On its first
 start it creates its keyfile (`<data_dir>/wallet.bin`) and mints `total`
 into it once: unbacked demo issuance, exactly like `wallet mint`, so its coins
 are worth nothing and nothing limits how many a faucet operator creates. It
-then pays `amount` (100 BTC by default) to each social login — GitHub,
+then pays `amount` (₿ 100 by default, in the wallet's unit: what a new
+wallet starts with when there is no faucet) to each social login — GitHub,
 Google or X, whichever have their OAuth client id and secret configured — at
 most once every 24 hours. The limit is keyed on the login (the provider and
 the account's id there), not on the wallet paid.

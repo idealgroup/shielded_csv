@@ -386,7 +386,7 @@ impl Faucet {
             Some(bytes) => serde_json::from_slice(&bytes).context("reading the faucet's claims")?,
             None => Claims::default(),
         };
-        let amount = Value(section.amount.unwrap_or(10_000_000_000));
+        let amount = Value(section.amount.unwrap_or(100));
         let names: Vec<_> = providers.iter().map(|p| p.name).collect();
         println!(
             "faucet: balance {}, {} a claim, logins {}",

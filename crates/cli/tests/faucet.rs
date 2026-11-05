@@ -39,7 +39,7 @@ use glass_wallet::{Network, WalletService};
 use glass_cli::faucet::{DAY, Faucet};
 
 const WINDOW: u32 = MAX_ANCHOR_AGE;
-const AMOUNT: u64 = 10_000_000_000;
+const AMOUNT: u64 = 100;
 
 struct Nodes {
     da: MemoryDa,
