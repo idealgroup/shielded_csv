@@ -213,7 +213,7 @@ function historyDescription(tx) {
 
 function historyLabel(tx, contacts) {
   if (tx.status === "QUEUED") return "Queued";
-  if (tx.status === "PRECONFIRMED") return "Incoming";
+  if (tx.status === "PRECONFIRMED") return "Announced";
   if (tx.status === "PENDING") return "Pending";
   const recipient = contacts?.[tx.counterparty]?.name;
   if (recipient) return tx.direction === "INCOMING" ? `Received from ${recipient}` : `Paid ${recipient}`;
@@ -1665,8 +1665,8 @@ function RequestPanel({ request, link, shown, price, header, foot, onCreate, onS
               <CourierMenu
                 courier={courier}
                 label={via(shown) ? hostOf(via(shown)) : "No courier"}
-                onPick={(url) => {
-                  wallet.setCourier(url);
+                onPick={async (url) => {
+                  await wallet.setCourier(url);
                   setCourierState(wallet.courier());
                   showOnly(null);
                   onCourier();

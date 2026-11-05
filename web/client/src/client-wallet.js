@@ -14,10 +14,11 @@
 // - the keyfile (the whole wallet, mnemonic included) is kept by the wasm
 //   wallet itself, in localStorage.
 //
-// Calls into the wasm wallet are serialised: it is single-threaded and a
-// second call while one is in flight would fail. Across tabs, each call
-// holds a Web Lock and starts from the keyfile the last call in any tab
-// saved, so tabs share one wallet and none saves over another's payment.
+// Calls into the wasm wallet are serialised here: the wasm makes its async
+// calls take turns, but a plain call made while one is in flight throws
+// rather than waits. Across tabs, each call holds a Web Lock and starts from
+// the keyfile the last call in any tab saved, so tabs share one wallet and
+// none saves over another's payment.
 //
 // Importing this module starts loading the wasm, so it compiles while the
 // page renders.
@@ -202,9 +203,10 @@ async function storedMnemonic() {
 function load(instance) {
   wallet = instance;
   wallet.set_clock(() => Math.floor(Date.now() / 1000));
-  // Listeners fire inside a wallet call; defer so subscribers can call back
-  // into the wallet.
-  wallet.subscribe((event) => setTimeout(() => forwardEvent(event), 0));
+  // The wasm defers each event to a microtask, which can run while the call
+  // that raised it still holds the wallet: subscribers call back only through
+  // the queue.
+  wallet.subscribe(forwardEvent);
 }
 
 function attach(instance) {
@@ -505,7 +507,7 @@ async function getHistory(limit = 20) {
     status: "PRECONFIRMED",
     type: "TRANSFER",
     created: new Date(Number(i.timestamp) * 1000).toISOString(),
-    memo: "Preconfirmed",
+    memo: "Not yet in balance",
   }));
   const transfers = history.map((t) => {
     const incoming = t.direction === "received";
@@ -610,10 +612,12 @@ function withCourier(request) {
 }
 
 // Name `url` as the courier new requests name, or none (`null`), and
-// remember it. The request issued ahead is rewritten to name it at once,
-// on the same address; the wallet itself takes it up in its queue, behind
-// whatever the background cycle is doing.
-function setCourier(url) {
+// remember it. The requests issued ahead are rewritten to name it at once,
+// on the same addresses, once the wasm has loaded (the menu is live before);
+// the wallet itself takes it up in its queue, behind whatever the background
+// cycle is doing.
+async function setCourier(url) {
+  await ensureReady();
   const chosen = url ? url.replace(/\/+$/, "") : null;
   network.courier = chosen;
   localStorage.setItem(COURIER_KEY, JSON.stringify({ courier: chosen }));
@@ -621,9 +625,7 @@ function setCourier(url) {
   try {
     const { request, requests = [request], chain } = JSON.parse(sessionStorage.getItem(NEXT_REQUEST_KEY));
     if (chain === network.chain) keepIssued(requests.filter(Boolean).map(withCourier));
-  } catch {
-    sessionStorage.removeItem(NEXT_REQUEST_KEY);
-  }
+  } catch {}
   serialized(() => requireWallet().set_courier(chosen ?? undefined)).catch(() => {});
 }
 
