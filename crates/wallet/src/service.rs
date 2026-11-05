@@ -1499,7 +1499,10 @@ impl WalletService {
             .attest_relayed(&probe.response.root, probe.attestation.as_ref())
             .await?;
         let advance = self.advance_ledger_state(proofs, tip.root()).await?;
-        self.persist().await?;
+        // An unchanged root leaves nothing to save, and no new backup due.
+        if advance != LedgerStateAdvance::Unchanged {
+            self.persist().await?;
+        }
         Ok(advance)
     }
 
