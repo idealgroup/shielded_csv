@@ -203,6 +203,7 @@ record `type ‖ length ‖ value` with type and length in Lightning's BigSize
 | 3 | courier | UTF-8 `http(s)` URL: where the payer delivers the coin proof |
 | 5 | amount | `u64` big-endian; absent means the payer chooses |
 | 7 | memo | UTF-8 |
+| 9 | from | 32 bytes: the address of the payee's contact card, on a request it sends a contact; the payee's word alone |
 
 Types appear in strictly increasing order, once each; an unknown even type is
 refused and an unknown odd type skipped, so later versions can add optional
@@ -216,7 +217,10 @@ which a first-time visitor or a camera app can open; the web app reads that
 form too, the CLI does not. A payer refuses a
 request for another network, and also accepts a bare 64-hex address as a
 request with no courier, amount or memo. Without a courier the payer hands
-the coin proof over itself.
+the coin proof over itself. A payee can also send a request to a contact: its
+bech32m text is posted to the courier the contact's own request names, in
+that request's address's mailbox, where the contact's wallet finds it
+([incoming requests](wallet.md#requests-from-contacts)).
 
 ## Hashing
 

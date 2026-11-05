@@ -826,6 +826,95 @@ async fn a_preconfirmed_payment_is_announced_to_the_payee() {
 }
 
 #[tokio::test]
+async fn a_request_sent_to_a_contact_is_listed_once_and_marked_paid() {
+    let nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(url),
+        ..nodes.network.clone()
+    };
+    let open = async || {
+        WalletService::create(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+        )
+        .await
+        .unwrap()
+        .0
+    };
+    let mut alice = open().await;
+    let mut bob = open().await;
+    alice.mint(Value(10)).await.unwrap();
+
+    // Each one's contact card is an any-amount request; Bob asks Alice
+    // through hers, on an address of his own, naming his card.
+    let alice_card = alice.new_request(None, None).await.unwrap();
+    let bob_card = bob.new_request(None, None).await.unwrap();
+    let request = PaymentRequest {
+        from: Some(bob_card.address),
+        ..bob
+            .new_request(Some(Value(7)), Some("lunch".into()))
+            .await
+            .unwrap()
+    };
+
+    // Sent twice, and once to another of Alice's addresses: listed once.
+    bob.send_request(&alice_card, &request).await.unwrap();
+    bob.send_request(&alice_card, &request).await.unwrap();
+    let other = alice.new_request(None, None).await.unwrap();
+    bob.send_request(&other, &request).await.unwrap();
+    assert_eq!(courier.list(&alice_card.address, 0).unwrap().len(), 1);
+    // A request for another network is not listed, and junk is rejected.
+    let foreign = PaymentRequest {
+        chain: Chain::Test,
+        ..request.clone()
+    };
+    bob.send_request(&alice_card, &foreign).await.unwrap();
+    courier
+        .post(
+            &alice_card.address,
+            b"junk",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+    // A contact whose request names no courier cannot be asked.
+    assert!(matches!(
+        bob.send_request(
+            &PaymentRequest::new(Chain::Local, alice_card.address),
+            &request
+        )
+        .await,
+        Err(Error::NoCourier)
+    ));
+
+    let receipts = alice.receive(Origin::Courier).await.unwrap();
+    assert!(receipts.received.is_empty());
+    assert_eq!(receipts.rejected, 1);
+    assert_eq!(alice.requests().len(), 1);
+    assert_eq!(alice.requests()[0].request, request);
+    alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!(alice.requests().len(), 1);
+
+    // Paying it marks it paid.
+    assert!(!alice.has_paid(&request.address));
+    alice
+        .pay(
+            vec![recipient(&request, None, None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert!(alice.has_paid(&request.address));
+    assert!(!alice.has_paid(&bob_card.address));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn deliver_and_receive_move_proofs_through_the_courier() {
     let mut nodes = Nodes::start().await;
     let (url, courier, dir) = nodes.courier_url().await;

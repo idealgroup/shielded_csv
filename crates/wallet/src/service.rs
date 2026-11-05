@@ -440,6 +440,8 @@ pub enum Error {
     BadHandoff,
     /// A payee has no courier and no destination was given for its proof.
     NoDestination,
+    /// A contact's request names no courier to send a request through.
+    NoCourier,
     /// A courier other than the one the payee's request names.
     CourierMismatch {
         requested: String,
@@ -510,6 +512,10 @@ impl std::fmt::Display for Error {
             Error::NoDestination => write!(
                 f,
                 "the payee names no courier: give a courier or a file for its proof"
+            ),
+            Error::NoCourier => write!(
+                f,
+                "the contact's request names no courier to send a request through"
             ),
             Error::CourierMismatch { requested, given } => write!(
                 f,
@@ -603,6 +609,8 @@ pub struct WalletService {
     seen: HashSet<Digest>,
     /// Payments announced in this wallet's mailboxes, not yet received.
     incoming: Vec<Incoming>,
+    /// Payment requests posted to this wallet's mailboxes.
+    requests: Vec<Requested>,
     /// Coins this session has announced to their payees.
     announced: HashSet<[u8; 32]>,
     /// Whether the publisher's consensus has matched the [`Network`]'s,
@@ -624,6 +632,19 @@ pub struct Incoming {
     /// The nullifier of the sigil the announcement's receipt covers.
     pub nullifier: Nullifier,
     /// When the courier took the announcement, in Unix seconds.
+    pub posted_at: u64,
+}
+
+/// A payment request someone posted to one of this wallet's courier
+/// mailboxes, asking it to pay: a request for this wallet's network, found
+/// by a courier pull and kept for the session, listed once however often it
+/// was posted. Anyone who has an address of this wallet can post one, and
+/// the courier holds it in plaintext; whom it is from (`from`) is its
+/// sender's word alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Requested {
+    pub request: PaymentRequest,
+    /// When the courier took the request, in Unix seconds.
     pub posted_at: u64,
 }
 
@@ -696,6 +717,7 @@ impl WalletService {
             listeners: Vec::new(),
             seen: HashSet::new(),
             incoming: Vec::new(),
+            requests: Vec::new(),
             announced: HashSet::new(),
             consensus_checked: false,
         };
@@ -730,6 +752,7 @@ impl WalletService {
             listeners: Vec::new(),
             seen: HashSet::new(),
             incoming: Vec::new(),
+            requests: Vec::new(),
             announced: HashSet::new(),
             consensus_checked: false,
         })
@@ -783,6 +806,22 @@ impl WalletService {
                 listed.push(i.nullifier);
                 first
             })
+    }
+
+    /// Payment requests posted to this wallet's mailboxes, oldest first:
+    /// what the last courier pulls found, kept for the session (see
+    /// [`Requested`]).
+    pub fn requests(&self) -> &[Requested] {
+        &self.requests
+    }
+
+    /// Whether this wallet has sent a payment to `address`: a request on an
+    /// address of its own is paid once it has.
+    pub fn has_paid(&self, address: &Address) -> bool {
+        self.wallet
+            .history()
+            .iter()
+            .any(|t| t.direction == Direction::Sent && t.counterparty == *address)
     }
 
     /// Whether the publisher's receipt for the pending sigil is held: every
@@ -1217,6 +1256,21 @@ impl WalletService {
         }
     }
 
+    /// Ask whoever `to` belongs to — a contact's payment request — to pay
+    /// `request`: post it to the courier `to` names, in the mailbox of
+    /// `to`'s address, which that wallet pulls with the rest of its own.
+    pub async fn send_request(
+        &self,
+        to: &PaymentRequest,
+        request: &PaymentRequest,
+    ) -> Result<(), Error> {
+        let courier = to.courier.as_ref().ok_or(Error::NoCourier)?;
+        CourierClient::with_transport(courier, self.transport.clone())
+            .ask(&to.address, &request.encode()?)
+            .await?;
+        Ok(())
+    }
+
     /// Prove the next nullifier unspent over the whole lifetime of the
     /// wallet's current key — from the account's anchor to the tip — and
     /// move the wallet onto the attested root the range reaches. The range's
@@ -1469,7 +1523,8 @@ impl WalletService {
     }
 
     /// Pull every issued address's mailbox from this wallet's courier and
-    /// credit what verifies. An entry that can never be credited is counted
+    /// credit what verifies; announcements and payment requests found there
+    /// are listed ([`Self::incoming`], [`Self::requests`]). An entry that can never be credited is counted
     /// rejected and not fetched again this session; one whose anchor or time
     /// no proof service can chain yet is counted deferred. A courier that
     /// cannot list a mailbox ends the pull.
@@ -1509,6 +1564,18 @@ impl WalletService {
                             self.incoming.push(Incoming {
                                 code,
                                 nullifier,
+                                posted_at: entry.posted_at,
+                            });
+                        }
+                        continue;
+                    }
+                    Ok(Some(Mail::Request(request))) => {
+                        self.seen.insert(entry.id);
+                        if request.chain == self.network.chain
+                            && !self.requests.iter().any(|r| r.request == request)
+                        {
+                            self.requests.push(Requested {
+                                request,
                                 posted_at: entry.posted_at,
                             });
                         }

@@ -272,3 +272,23 @@ freshly-random per-finalisation key is a separate, unaddressed divergence. As wi
 everything PCD-shaped here, nothing *enforces* these derivations (`Sigil::verify`
 only checks a signature by whatever key signed); this makes the data flow carry the
 right witnesses for a real circuit.
+
+## Requests from contacts
+
+A contact is a name and a payment request of theirs for any amount, which
+names an address and its courier: enough both to pay them and to ask them to
+pay. `WalletService::send_request` posts a request to the courier a
+contact's request names, in the mailbox of its address, as its bech32m text
+(the web app sets the request's `from` to the address of its own contact
+card, so the payer can tell whom it knows the request from). The payer's pull
+lists every issued address, the contact card's included, and keeps each
+request for this wallet's network it finds there
+(`WalletService::requests`, kept for the session like announcements, listed
+once however often or wherever it was posted); `WalletService::has_paid` says
+whether this wallet has paid a request's address, which is the request's own.
+Nothing about a request is checked: anyone who has one of the wallet's
+addresses can post one, the courier holds it in plaintext, and `from` is the
+sender's word alone — anyone who has that contact's card can name it, so a
+request shown as a contact's may be someone else's. Spam and unencrypted
+requests are accepted for now; a request is only ever paid by the user. Like
+the rest of a pull, new requests wait while a finalisation awaits its ratchet.
