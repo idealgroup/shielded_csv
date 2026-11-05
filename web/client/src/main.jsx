@@ -154,6 +154,13 @@ function useStoredBy(key, set, fallback) {
 function normalizeScannedPayment(value) {
   const raw = String(value || "").trim();
   if (!raw) return "";
+  // A payment link, from this site or another serving the app.
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      const pay = new URL(raw).searchParams.get("pay");
+      if (pay) return normalizeScannedPayment(pay);
+    } catch {}
+  }
   if (/^(web\+)?scsv:/i.test(raw)) return raw.replace(/^(web\+)?scsv:/i, "").trim();
   if (raw.toLowerCase().startsWith("lightning:")) return raw.replace(/^lightning:/i, "").trim();
   if (!raw.toLowerCase().startsWith("bitcoin:")) return raw;
@@ -173,6 +180,12 @@ function protocolPayload() {
   } catch {
     return payload;
   }
+}
+
+// The link Request hands out for `request`: it opens this app's Send with it
+// filled in, in any browser and from a phone's camera.
+function payUrl(request) {
+  return `${location.origin}${location.pathname}?pay=${request}`;
 }
 
 function clearProtocolPayload() {
@@ -1491,8 +1504,9 @@ function requestState(entry) {
 // by default) above, taken on Send's number pad, and the message the payer
 // sees in a field over the QR. Share (Copy where the device cannot share)
 // is under it, and above the tab bar Import and the courier the request
-// names (a dropdown); the requests asked are in Activity. Tapping the QR
-// copies, and the link says so.
+// names (a dropdown); the requests asked are in Activity. Copy, Share and the
+// QR give a link that opens Send with the request. Tapping the QR copies,
+// and the link says so.
 // `shown`: the request asked on show, or null for the any-amount one.
 function RequestPanel({ request, link, shown, price, header, foot, onCreate, onShow, onCourier }) {
   const setShown = (entry) => onShow(entry?.request ?? null);
@@ -1501,7 +1515,7 @@ function RequestPanel({ request, link, shown, price, header, foot, onCreate, onS
   const { copy, status } = useCopyToClipboard();
   const share = async () => {
     try {
-      await navigator.share({ text: uri });
+      await navigator.share({ url: uri });
     } catch {}
   };
   // The share sheet on phones and tablets; Copy on a desktop, whose share
@@ -1559,7 +1573,7 @@ function RequestPanel({ request, link, shown, price, header, foot, onCreate, onS
   // None while a new amount or message waits for its request: the one on
   // show no longer asks what the page does, so Copy and Share wait too
   // (dimmed only when there is no request at all, not for that moment).
-  const uri = taking !== null || saying !== null ? "" : current ? `web+scsv:${current}` : link;
+  const uri = taking !== null || saying !== null ? "" : current ? payUrl(current) : link;
   const asked = editing ? amount.sats : (taking ?? shown?.amount ?? 0);
   // The QR as large as the page leaves room for: its width, less the card's
   // frame, and its height, less the message over it and the line under it.
@@ -1687,11 +1701,10 @@ function RequestPanel({ request, link, shown, price, header, foot, onCreate, onS
                   .finally(() => setSaying(null));
               }}
             />
-            {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
             {/* While a new amount or message becomes a request, the placeholder,
                 never the request it replaces. */}
             <QrCanvas
-              text={taking !== null || saying !== null ? "" : current ? `scsv:${current}`.toUpperCase() : link}
+              text={uri}
               onClick={() => uri && copy(uri)}
               label="Copy payment request"
               size={qrSize}
