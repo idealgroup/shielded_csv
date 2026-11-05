@@ -110,6 +110,7 @@ impl Nodes {
                 .await,
             ),
             courier: None,
+            backup: None,
             chain: Chain::Local,
             validator: Some(vpub),
             publisher_key: Some(
@@ -822,6 +823,117 @@ async fn a_preconfirmed_payment_is_announced_to_the_payee() {
     assert_eq!(receipts.received.len(), 1);
     assert_eq!(bob.balance(), Value(3));
     assert_eq!(bob.incoming().count(), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The words alone restore a wallet from its encrypted backup at the
+/// courier, pending sigil and all, and a stale copy of the wallet cannot
+/// overwrite a newer backup.
+#[tokio::test]
+async fn a_wallet_is_restored_from_its_words_and_its_backup() {
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(url.clone()),
+        backup: Some(url),
+        ..nodes.network.clone()
+    };
+    let create = async || {
+        WalletService::create(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+        )
+        .await
+        .unwrap()
+        .0
+    };
+    let restore = async |words: &str| {
+        WalletService::restore(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+            words,
+        )
+        .await
+    };
+    let mut alice = create().await;
+    let mut bob = create().await;
+    let words = alice.wallet().mnemonic().unwrap().to_string();
+    assert!(matches!(restore(&words).await, Err(Error::NoBackup)));
+    alice.mint(Value(10)).await.unwrap();
+    alice.new_address().await.unwrap();
+    let request = bob.new_request(None, None).await.unwrap();
+    alice
+        .pay(
+            vec![recipient(&request, Some(3), None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    alice.back_up().await.unwrap();
+    let key = alice.wallet().backup_key();
+    let held = courier.backup(&key).unwrap().unwrap();
+    // Nothing changed, nothing is uploaded.
+    alice.back_up().await.unwrap();
+    assert_eq!(courier.backup(&key).unwrap().unwrap(), held);
+
+    // Restored from the words: the same account, balance, addresses,
+    // history and pending sigil with its receipt.
+    let mut restored = restore(&words).await.unwrap();
+    assert_eq!(restored.wallet(), alice.wallet());
+    assert_eq!(restored.balance(), Value(7));
+    assert_eq!(restored.wallet().addresses_issued(), 2);
+    assert_eq!(
+        restored.address_at(1).unwrap(),
+        alice.address_at(1).unwrap()
+    );
+    assert_eq!(restored.history(), alice.history());
+    assert!(restored.ratchet_pending());
+    assert!(restored.holds_receipt());
+    assert!(matches!(
+        WalletService::restore(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+            "not twelve words",
+        )
+        .await,
+        Err(Error::Wallet(WalletError::BadMnemonic))
+    ));
+
+    // The restored wallet carries on: its sigil lands, it ratchets on it,
+    // and its backup moves on.
+    nodes.flush_and_scan().await;
+    assert!(matches!(
+        restored.ratchet().await,
+        Ok(RatchetOutcome::Landed(_))
+    ));
+    restored.new_address().await.unwrap();
+    restored.back_up().await.unwrap();
+    assert_ne!(courier.backup(&key).unwrap().unwrap(), held);
+
+    // The copy left behind, moved on its own way, cannot replace that
+    // backup with its own.
+    alice.ratchet().await.unwrap();
+    alice.mint(Value(1)).await.unwrap();
+    assert!(matches!(alice.back_up().await, Err(Error::BackupConflict)));
+    assert_eq!(restore(&words).await.unwrap().wallet(), restored.wallet());
+
+    // A later state, opened afresh, replaces the older backup it finds.
+    let storage = MemoryStorage::new();
+    storage.save(&restored.wallet().to_keyfile()).await.unwrap();
+    let mut reopened = WalletService::open(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    reopened.new_address().await.unwrap();
+    reopened.back_up().await.unwrap();
+    assert_eq!(restore(&words).await.unwrap().wallet(), reopened.wallet());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
