@@ -42,7 +42,6 @@ const SHOWN_REQUEST_KEY = "glass_shown_request";
 const CONTACTS_KEY = "glass_contacts";
 // Payments to send again later: `[{ id, address, amount, created }]`.
 const QUEUED_KEY = "glass_queued";
-const LIGHTNING_MAX_FEE_SATS = 100;
 const WALLET_EVENT_REFRESH_DELAY_MS = 300;
 const WALLET_FALLBACK_POLL_MS = 60000;
 const PRICE_POLL_MS = 60000;
@@ -110,8 +109,8 @@ function uiError(error, fallback = "Something went wrong") {
   return text;
 }
 
-function shortRequest(value) {
-  return value.length > 24 ? `${value.slice(0, 12)}…${value.slice(-8)}` : value;
+function shortAddress(address) {
+  return `${address.slice(0, 10)}…${address.slice(-10)}`;
 }
 
 function isCrypticPaymentString(value) {
@@ -194,19 +193,15 @@ function registerProtocolHandler() {
 // History
 
 function historyDescription(tx) {
-  if (tx.type === "ONCHAIN_DEPOSIT" && tx.status === "PENDING") return "Usually ready in 10-30 min";
   if (tx.memo && !isCrypticPaymentString(tx.memo)) return tx.memo;
   return "";
 }
 
 function historyLabel(tx, contacts) {
-  if (tx.type === "ONCHAIN_DEPOSIT" && tx.status === "PENDING") return "Pending deposit";
   if (tx.status === "QUEUED") return "Queued";
   if (tx.status === "PRECONFIRMED") return "Incoming";
   if (tx.status === "PENDING") return "Pending";
-  const recipient =
-    contacts?.[tx.counterparty]?.name ||
-    (tx.recipient && !isCrypticPaymentString(tx.recipient) ? String(tx.recipient).trim() : "");
+  const recipient = contacts?.[tx.counterparty]?.name;
   if (recipient) return tx.direction === "INCOMING" ? `Received from ${recipient}` : `Paid ${recipient}`;
   return tx.direction === "INCOMING" ? "Received" : "Sent";
 }
@@ -216,7 +211,7 @@ function receiveTransferId(tx) {
 }
 
 function isReceiveCelebrationCandidate(tx) {
-  return tx.direction === "INCOMING" && tx.status !== "PENDING" && tx.type !== "ONCHAIN_DEPOSIT" && Number(tx.amount) > 0;
+  return tx.direction === "INCOMING" && tx.status !== "PENDING" && Number(tx.amount) > 0;
 }
 
 // The first incoming transfer not seen before, if any; the first call only
@@ -639,8 +634,7 @@ function ProofNotReady() {
 
 // A payer's proof file, picked from the device; like Copy, the button says
 // how it went.
-// `asText`: as a text action, for the foot under the tab bar.
-function ImportProof({ asText }) {
+function ImportProof() {
   const [status, setStatus] = useState("");
   const timer = useRef(null);
   useEffect(() => () => clearTimeout(timer.current), []);
@@ -660,20 +654,9 @@ function ImportProof({ asText }) {
     }
   };
   return (
-    <>
-      {asText ? (
-        <TextAction icon={status === "Imported" ? CHECK_ICON : UPLOAD_ICON} onClick={pick}>
-          {status || "Import"}
-        </TextAction>
-      ) : (
-        <PressDepth onClick={pick} aria-label="Import proof" className="min-w-[96px]">
-          <Swap id={status} className="gap-2">
-            <Icon path={status === "Imported" ? CHECK_ICON : UPLOAD_ICON} className="size-[14px]" />
-            {status || "Import"}
-          </Swap>
-        </PressDepth>
-      )}
-    </>
+    <TextAction icon={status === "Imported" ? CHECK_ICON : UPLOAD_ICON} onClick={pick}>
+      {status || "Import"}
+    </TextAction>
   );
 }
 
@@ -1172,7 +1155,7 @@ function RequestDetails({ request }) {
   const via = request.courier ? hostOf(request.courier) : "No courier";
   return (
     <div className="flex max-w-full flex-col items-start gap-0.5 text-[13px]">
-      <span className="font-medium tabular-nums">{`${request.address.slice(0, 10)}…${request.address.slice(-10)}`}</span>
+      <span className="font-medium tabular-nums">{shortAddress(request.address)}</span>
       <span className="max-w-full truncate">{request.memo ? `${via} · “${request.memo}”` : via}</span>
     </div>
   );
@@ -1218,6 +1201,22 @@ function useAmount({ price, initial = 0, limit = () => false, fixed = false }) {
   return { amountStr, inUsd, sats, scope, shake, press, setCurrency, set };
 }
 
+// ₿ or $ for the amount being typed (`useAmount`).
+function CurrencyToggle({ amount, className = "" }) {
+  return (
+    <SegmentedControl
+      label="Currency"
+      options={[
+        { value: "btc", label: "₿" },
+        { value: "usd", label: "$" },
+      ]}
+      value={amount.inUsd ? "usd" : "btc"}
+      onValueChange={(value) => amount.setCurrency(value === "usd")}
+      className={`w-24 ${className}`}
+    />
+  );
+}
+
 // The amount over the number pad: the figure, the line `sub` under it, and
 // the currency toggle with `side` before it.
 function AmountLine({ amount, price, side, sub }) {
@@ -1234,16 +1233,7 @@ function AmountLine({ amount, price, side, sub }) {
       </div>
       {side}
       {price ? (
-        <SegmentedControl
-          label="Currency"
-          options={[
-            { value: "btc", label: "₿" },
-            { value: "usd", label: "$" },
-          ]}
-          value={amount.inUsd ? "usd" : "btc"}
-          onValueChange={(value) => amount.setCurrency(value === "usd")}
-          className="w-24 shrink-0"
-        />
+        <CurrencyToggle amount={amount} className="shrink-0" />
       ) : null}
     </div>
   );
@@ -1278,8 +1268,6 @@ function Keypad({ onPress, onDone, compact }) {
   );
 }
 
-// An amount as it is typed: each character keeps its place, counted from
-// the left, so a digit added at the end pops in and one deleted fades out.
 // interior's streaming-text caret, its blink in CSS (`caret-blink`): what
 // is being typed.
 function TextCaret() {
@@ -1290,6 +1278,8 @@ function TextCaret() {
   );
 }
 
+// An amount as it is typed: each character keeps its place, counted from
+// the left, so a digit added at the end pops in and one deleted fades out.
 function Typed({ text }) {
   return (
     <span className="relative inline-flex whitespace-pre">
@@ -1487,7 +1477,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
         <AnimatePresence initial={false} mode="popLayout">
           {editing ? null : page ? (
             <motion.span key="requests" {...FADE} className="flex w-full items-center justify-between">
-              <ImportProof asText />
+              <ImportProof />
               <TextAction icon={QR_ICON} onClick={() => setPage(0)}>
                 QR
               </TextAction>
@@ -1527,16 +1517,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
           <Slide key="pad" dir={turn} className="mt-auto flex flex-col gap-2">
             {price ? (
               <div className="flex justify-end">
-                <SegmentedControl
-                  label="Currency"
-                  options={[
-                    { value: "btc", label: "₿" },
-                    { value: "usd", label: "$" },
-                  ]}
-                  value={amount.inUsd ? "usd" : "btc"}
-                  onValueChange={(value) => amount.setCurrency(value === "usd")}
-                  className="w-24"
-                />
+                <CurrencyToggle amount={amount} />
               </div>
             ) : null}
             <Keypad onPress={amount.press} onDone={toggle} />
@@ -1609,8 +1590,6 @@ function TextAction({ icon, onClick, disabled, children, label }) {
   );
 }
 
-// A part under the request QR is a small PressDepth with a caret, so it
-// reads as something to change.
 // A part's trigger: a text action with its icon, its text giving way first.
 function PartAction({ icon, label, id, text }) {
   return (
@@ -1701,7 +1680,7 @@ function MessagePart({ value, onDone }) {
   );
 }
 
-// Which courier this wallet's requests name, as a dropdown under the QR:
+// Which courier this wallet's requests name, as a dropdown above the tab bar:
 // this network's, any other added here, or none, when each payer hands the
 // proof over as a file, for Import. Add a courier checks that it answers
 // before it is taken.
@@ -2340,9 +2319,7 @@ function App() {
       before = await wallet.transferCount();
       await wallet.payLightningInvoice({
         invoice: address,
-        max_fee_sats: LIGHTNING_MAX_FEE_SATS,
         amount_sats: amount,
-        prefer_spark: !!room,
       });
       if (room) rendezvous.post(room, "payee", { type: "paid" }).catch(() => {});
       if (resent) updateQueued((list) => list.filter((q) => q.id !== resent));
