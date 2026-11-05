@@ -29,8 +29,8 @@ use glass_wallet::courier::Announcement;
 use glass_wallet::publisher::PublisherStatus;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
-    Binding, Delivered, Destination, Error, Event, Handoff, LedgerStateAdvance, Origin,
-    REQUESTS_KEPT, RatchetOutcome, Recipient, Source,
+    ANNOUNCEMENTS_KEPT, Binding, Delivered, Destination, Error, Event, Handoff, LedgerStateAdvance,
+    Origin, REQUESTS_KEPT, RatchetOutcome, Recipient, Source,
 };
 use glass_wallet::storage::{MemoryStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
@@ -627,6 +627,57 @@ async fn a_failed_submit_leaves_the_finalisation_pending() {
     assert!(again.resubmitted && !again.already_published);
 }
 
+/// A `409 in-ledger` completes `publish` only when the publication proof
+/// shows the pending sigil itself: a copy whose sigil landed while the
+/// answer was lost is published, but a copy whose own sigil lost the key to
+/// another copy's is told so, and nothing is marked published.
+#[tokio::test]
+async fn an_in_ledger_answer_is_checked_against_the_sigil_that_landed() {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, alice.address());
+    let unsigned = alice.wallet().clone();
+    let reopen = async |network: Network, keyfile: Vec<u8>| {
+        let storage = MemoryStorage::new();
+        storage.save(&keyfile).await.unwrap();
+        WalletService::open(network, ReqwestTransport::shared(), Box::new(storage))
+            .await
+            .unwrap()
+    };
+    // Another copy pays someone else and signs, but its sigil never reaches
+    // the publisher.
+    let mut other = reopen(
+        Network {
+            publisher: "http://127.0.0.1:1".into(),
+            ..nodes.network.clone()
+        },
+        unsigned.to_keyfile(),
+    )
+    .await;
+    other.create_outgoing_coin(&to, Value(2)).await.unwrap();
+    assert!(matches!(other.publish().await, Err(Error::Publisher(_))));
+    let other = other.wallet().clone();
+
+    alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
+    alice.publish().await.unwrap();
+    let published = alice.wallet().clone();
+    nodes.flush_and_scan().await;
+
+    let mut landed = reopen(nodes.network.clone(), published.to_keyfile()).await;
+    let finalised = landed.publish().await.unwrap();
+    assert!(finalised.resubmitted && finalised.already_published);
+    assert_eq!(landed.history()[0].status, Status::Published);
+
+    let mut spent = reopen(nodes.network.clone(), other.to_keyfile()).await;
+    assert!(matches!(
+        spent.publish().await,
+        Err(Error::SpentByAnotherCopy)
+    ));
+    assert!(spent.ratchet_pending());
+    assert_eq!(spent.history()[0].status, Status::Pending);
+}
+
 /// A sigil that never reached the publisher goes stale once its anchor
 /// falls out of the ledger's last `A` roots. `publish` is then told so,
 /// proves the sigil dead from a fresh exclusion range, and signs the same
@@ -823,6 +874,63 @@ async fn a_preconfirmed_payment_is_announced_to_the_payee() {
     assert_eq!(receipts.received.len(), 1);
     assert_eq!(bob.balance(), Value(3));
     assert_eq!(bob.incoming().count(), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Only the newest [`ANNOUNCEMENTS_KEPT`] announcements are kept: past the
+/// bound, the one pulled first goes. A receipt replayed under other codes
+/// is still listed once.
+#[tokio::test]
+async fn only_the_newest_announcements_are_kept() {
+    let nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    let (mut bob, _) = WalletService::create(
+        Network {
+            courier: Some(url),
+            ..nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+    )
+    .await
+    .unwrap();
+    let address = bob.address();
+    let publisher = PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap());
+    let post = |sigil: u128, coin: u8| {
+        let sigil = glass_core::testing::sigil(sigil);
+        let announcement = Announcement {
+            code: CoinCode {
+                identifier: [coin; 32],
+                recipient: address.0,
+                amount: 1,
+            },
+            sigil,
+            receipt: publisher.receipt(&sigil),
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        courier
+            .post(&address, &wire::encode(&announcement), now)
+            .unwrap();
+    };
+    post(0, 0);
+    post(0, 1);
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.incoming().count(), 1);
+
+    for sigil in 1..=ANNOUNCEMENTS_KEPT as u128 {
+        post(sigil, 100 + sigil as u8);
+    }
+    bob.receive(Origin::Courier).await.unwrap();
+    let incoming: Vec<_> = bob.incoming().collect();
+    assert_eq!(incoming.len(), ANNOUNCEMENTS_KEPT);
+    assert!(
+        incoming
+            .iter()
+            .all(|i| i.nullifier != glass_core::testing::sigil(0).nullifier())
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
