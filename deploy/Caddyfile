@@ -1,8 +1,8 @@
 # TLS terminator for the demo VPS. Caddy requests a Let's Encrypt certificate
 # for the bare IP address (only issued under the short-lived profile, about
-# six days, renewed automatically) and serves the app and the six node
-# services from one origin, so the HTTPS page can reach them without mixed
-# content. DEPLOY_HOST is substituted by .github/workflows/deploy.yml.
+# six days, renewed automatically) and serves the app, the six node
+# services and the faucet from one origin, so the HTTPS page can reach them
+# without mixed content. DEPLOY_HOST is substituted by .github/workflows/deploy.yml.
 https://DEPLOY_HOST {
 	tls {
 		issuer acme {
@@ -27,6 +27,10 @@ https://DEPLOY_HOST {
 	}
 	handle_path /explorer-api/* {
 		reverse_proxy 127.0.0.1:8130
+	}
+	# glass faucet (glasscoins-faucet.service), when it runs.
+	handle_path /faucet/* {
+		reverse_proxy 127.0.0.1:8140
 	}
 	handle {
 		reverse_proxy 127.0.0.1:3000
