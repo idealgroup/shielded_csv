@@ -65,6 +65,11 @@ let queue = Promise.resolve();
 let backgroundTimer = null;
 let backgroundRun = 0;
 const eventSubscribers = new Set();
+// Whether the wallet here is the user's, and so backed up: the one made
+// ahead on the login screen is not until Create takes it (`startBackups`).
+let backups = false;
+// Why the last backup failed, until one succeeds; null when it did not.
+let backupFailure = null;
 
 function isLocalDebugOrigin() {
   const host = globalThis.location?.hostname || "";
@@ -257,13 +262,36 @@ function startBackground() {
     if (document.visibilityState === "visible" || Date.now() - last > 3 * BACKGROUND_MS) {
       await cycle().catch(() => {});
       // Whatever changed since the last cycle, this one's changes included.
-      await serialized(() => requireWallet().back_up()).catch(() => {});
+      if (backups) await backUp();
       localStorage.setItem(CYCLED_KEY, String(Date.now()));
     }
     if (run === backgroundRun) backgroundTimer = setTimeout(tick, BACKGROUND_MS);
   };
   tick();
   emitWalletEvent({ type: "stream_connected" });
+}
+
+// Back the wallet up; why it failed is kept (`backupError`) until an upload
+// succeeds.
+async function backUp() {
+  const failure = await serialized(() => requireWallet().back_up()).then(
+    () => null,
+    (e) => String(e?.message || e),
+  );
+  if (failure !== backupFailure) {
+    backupFailure = failure;
+    emitWalletEvent({ type: "backup_changed" });
+  }
+}
+
+// Why the wallet is not backed up, or null.
+function backupError() {
+  return backupFailure;
+}
+
+// The wallet made ahead is the user's now (Create): back it up.
+function startBackups() {
+  backups = true;
 }
 
 function stopBackground() {
@@ -415,9 +443,10 @@ async function initialize(mnemonic) {
   }
   if (stored && words === stored) {
     await openStored();
-    return { mnemonic: words };
+  } else {
+    await restoreWords(words);
   }
-  await restoreWords(words);
+  backups = true;
   return { mnemonic: words };
 }
 
@@ -442,12 +471,13 @@ async function restoreWords(words) {
 async function restoreKeyfile(file) {
   const bytes = new Uint8Array(await file.arrayBuffer());
   await ensureReady();
-  return serialized(async () => {
+  await serialized(async () => {
     GlassWallet.import_keyfile(bytes);
     sessionStorage.removeItem(NEXT_REQUEST_KEY);
     attach(await GlassWallet.open(network));
     await issueAhead(wallet);
   });
+  backups = true;
 }
 
 // The wallet as a file to keep somewhere safe: the share sheet where the
@@ -473,7 +503,10 @@ async function saveKeyfile() {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-async function createWallet() {
+// `ahead`: made on the login screen before the user chose it, and not backed
+// up until Create takes it (`startBackups`).
+async function createWallet({ ahead = false } = {}) {
+  if (!ahead) backups = true;
   await ensureReady();
   try {
     const created = await createFresh();
@@ -495,6 +528,7 @@ function storedIsUnreadable() {
 }
 
 async function unlockStored() {
+  backups = true;
   await ensureReady();
   if (!GlassWallet.exists()) return { unlocked: false };
   try {
@@ -741,6 +775,7 @@ ensureReady().catch(() => {});
 
 export {
   DEMO_STARTING_BALANCE,
+  backupError,
   coinProof,
   createLightningInvoice,
   createRequest,
@@ -763,6 +798,7 @@ export {
   announce,
   pay,
   shareProof,
+  startBackups,
   storedMnemonic,
   subscribeEvents,
   takeIssuedRequest,
