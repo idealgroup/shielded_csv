@@ -107,7 +107,8 @@ pub type BundleSource =
     Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send>> + Send + Sync>;
 
 /// The bundles in the publisher's log, by the id of a transaction that
-/// carried one: a handle serialises to its transaction id on Mutinynet.
+/// carried one: the id is read as a DA handle, which on Mutinynet is its
+/// transaction id.
 pub fn bundles_from<D, S>(publisher: SharedPublisher<D, S>) -> BundleSource
 where
     D: NullifierDa + Send + 'static,
@@ -117,11 +118,8 @@ where
     Arc::new(move |txid| {
         let publisher = publisher.clone();
         Box::pin(async move {
-            let txid = serde_json::Value::String(txid).to_string();
-            publisher
-                .lock()
-                .await
-                .bundle_carried_by(|h| serde_json::to_string(h).is_ok_and(|h| h == txid))
+            let handle: D::Handle = serde_json::from_value(serde_json::Value::String(txid)).ok()?;
+            publisher.lock().await.bundle_carried_by(|h| *h == handle)
         })
     })
 }
