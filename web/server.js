@@ -37,7 +37,9 @@ try {
 
 function count(milestone) {
   const day = new Date().toISOString().slice(0, 10);
-  metrics[day] ??= {};
+  // A day not holding an object (a hand-edited file, say) starts afresh.
+  const counts = metrics[day];
+  if (typeof counts !== "object" || counts === null || Array.isArray(counts)) metrics[day] = {};
   metrics[day][milestone] = (metrics[day][milestone] ?? 0) + 1;
   fs.writeFileSync(METRICS_FILE + ".tmp", JSON.stringify(metrics));
   fs.renameSync(METRICS_FILE + ".tmp", METRICS_FILE);
