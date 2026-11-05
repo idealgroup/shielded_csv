@@ -1493,7 +1493,9 @@ function withPayments(entry, transfers) {
   const fresh = transfers.filter((t) => t.direction === "INCOMING" && t.counterparty === entry.address && !(t.id in (entry.payments ?? {})));
   if (!fresh.length) return entry;
   const payments = { ...entry.payments, ...Object.fromEntries(fresh.map((t) => [t.id, Number(t.amount)])) };
-  return { ...entry, payments, paid: Object.values(payments).reduce((sum, amount) => sum + amount, 0) };
+  // An entry kept before payments were kept per transfer may know of more.
+  const sum = Object.values(payments).reduce((total, amount) => total + amount, 0);
+  return { ...entry, payments, paid: Math.max(entry.paid ?? 0, sum) };
 }
 
 function requestState(entry) {
