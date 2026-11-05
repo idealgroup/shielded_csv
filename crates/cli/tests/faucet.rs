@@ -86,6 +86,7 @@ impl Nodes {
                 .await,
             ),
             archive: None,
+            backup: None,
             courier: Some(spawn_router(glass_node::courier::router(courier)).await),
             chain: Chain::Local,
             validator: Some(pinned),
