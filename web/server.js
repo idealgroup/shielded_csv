@@ -69,6 +69,10 @@ function serveStatic(req, res, filePath) {
     "Content-Type": types[ext] || "application/octet-stream",
     "Cache-Control": filePath.startsWith(ASSETS_ROOT + path.sep) ? "public, max-age=31536000, immutable" : "no-cache",
     Vary: "Accept-Encoding",
+    // No site may frame the wallet, to trick taps into it; the pages carry
+    // their script policy themselves (build.mjs).
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "X-Frame-Options": "DENY",
   };
   let body = filePath;
   const accepted = req.headers["accept-encoding"] || "";
