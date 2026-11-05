@@ -378,11 +378,12 @@ that has not changed. A session first reads the backup the courier holds
 named (`409`), the wallet reads it and replaces it, once, only if it decrypts
 to this wallet or an earlier state of it (`Wallet::precedes`: the same account,
 fewer saves, every ratchet, coin, address and transfer it records also
-recorded here, and its pending sigil, if it holds one, ratcheted on or still
-pending here), or opens under this seed but holds an older format (an older
+recorded here, and its pending sigil, if it holds one, ratcheted on here or
+still pending here under the same key, as itself or re-signed at a newer
+anchor once it went stale), or opens under this seed but holds an older format (an older
 version's backup, `WalletError::OlderBackup`); anything else — a copy of the
-wallet that moved on its own way, a copy holding a sigil this wallet does not
-know (which only that backup may still record, and without which the account
+wallet that moved on its own way, a copy holding a sigil under a key this
+wallet has neither ratcheted on nor signed under (which only that backup may still record, and without which the account
 can neither ratchet nor sign again), a newer format, or a backup of this
 format that does not decode — is
 `Error::BackupConflict`, and the backup is left in place. `precedes` orders

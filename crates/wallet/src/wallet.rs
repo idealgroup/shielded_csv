@@ -1307,10 +1307,12 @@ impl Wallet {
     /// Whether this wallet is an earlier state of `later`: the same account,
     /// saved fewer times, with every ratchet, coin, address and transfer it
     /// records recorded in `later` too, and its pending sigil, if any,
-    /// ratcheted on or still pending there. Two copies of one wallet that have
-    /// each moved on are not, nor is a copy that signed a sigil a later-saved
-    /// copy does not know: replacing it would lose the only record of that
-    /// sigil, without which the account can neither ratchet nor sign again.
+    /// ratcheted on there or still pending there under the same key, as
+    /// itself or re-signed at a newer anchor once it went stale. Two copies of
+    /// one wallet that have each moved on are not, nor is a copy that signed a
+    /// sigil under a key a later-saved copy has not signed under: replacing it
+    /// would lose the only record of that sigil, without which the account
+    /// can neither ratchet nor sign again.
     pub fn precedes(&self, later: &Wallet) -> bool {
         self.id_accumulator == later.id_accumulator
             && self.revision < later.revision
@@ -1320,7 +1322,10 @@ impl Wallet {
             && self.addresses_issued <= later.addresses_issued
             && self.history.len() <= later.history.len()
             && self.pending_sigil().is_none_or(|sigil| {
-                later.ratcheted.contains(&sigil.nullifier()) || later.pending_sigil() == Some(sigil)
+                later.ratcheted.contains(&sigil.nullifier())
+                    || later
+                        .pending_sigil()
+                        .is_some_and(|pending| pending.nullifier() == sigil.nullifier())
             })
     }
 
@@ -1951,6 +1956,13 @@ mod tests {
         let mut resent = signed.clone();
         resent.count_revision();
         assert!(signed.precedes(&resent));
+        // And a copy that re-signed it under the same key once its anchor
+        // went stale: another sigil, the same nullifier.
+        let mut resigned = signed.clone();
+        resigned.pending.as_mut().unwrap().sigil.anchor = [7; 32];
+        resigned.count_revision();
+        assert_ne!(resigned.pending_sigil(), signed.pending_sigil());
+        assert!(signed.precedes(&resigned));
         let mut landed = signed.clone();
         land(&mut landed, &mut archive, 0, &tx);
         landed.count_revision();
