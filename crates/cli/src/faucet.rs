@@ -13,9 +13,12 @@
 //! ```
 //!
 //! A login is the OAuth 2.0 authorization-code flow with PKCE (the `oauth2`
-//! crate). The `state` names the login in memory, for ten minutes, and is
-//! also set as a cookie, so a callback in another browser than the one that
-//! started the login is refused (login CSRF). The payment is the wallet's
+//! crate). It starts only from a page of the faucet's own site, as far as
+//! the browser's `Sec-Fetch-Site` tells, so a link elsewhere cannot start
+//! one paying a request of its choice. The `state` names the login in
+//! memory, for ten minutes, and is also set as a cookie, so a callback in
+//! another browser than the one that started the login is refused (login
+//! CSRF). The payment is the wallet's
 //! own `pay`, to the courier the request names, which must be the faucet's
 //! courier; it returns once the publisher has accepted the sigil, and a
 //! background loop ratchets on it and delivers the proof once it lands.
@@ -25,6 +28,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -71,7 +75,7 @@ const WAIT: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_secs(5);
 /// How long a started login stays valid.
 const LOGIN_TTL: Duration = Duration::from_secs(600);
-/// The most logins under way at once.
+/// The most logins under way at once; a new one beyond it drops the oldest.
 const MAX_LOGINS: usize = 10_000;
 /// How long a login waits between claims.
 pub const DAY: u64 = 24 * 60 * 60;
@@ -145,14 +149,21 @@ struct Login {
 struct Logins(HashMap<String, Login>);
 
 impl Logins {
-    /// Keep `login` under `state`; `false` when too many are under way.
-    fn insert(&mut self, state: String, login: Login, now: Instant) -> bool {
+    /// Keep `login` under `state`, dropping the oldest login when too many
+    /// are under way: whoever starts many logins only cuts the others
+    /// short, and does not lock them out.
+    fn insert(&mut self, state: String, login: Login, now: Instant) {
         self.0.retain(|_, login| login.expires > now);
-        if self.0.len() >= MAX_LOGINS {
-            return false;
+        if self.0.len() >= MAX_LOGINS
+            && let Some(oldest) = self
+                .0
+                .iter()
+                .min_by_key(|(_, login)| login.expires)
+                .map(|(state, _)| state.clone())
+        {
+            self.0.remove(&oldest);
         }
         self.0.insert(state, login);
-        true
     }
 
     /// The login under `state`, once, if it has not expired.
@@ -162,9 +173,16 @@ impl Logins {
 }
 
 /// When each login last claimed, in Unix seconds, keyed by the provider and
-/// a hash of the account's id there; only the last day's are kept.
+/// a hash of the account's id there; only the last day's are kept. A claim
+/// still paying is held apart and not written out, so a restart before it
+/// paid does not count it.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Claims(HashMap<String, u64>);
+#[serde(transparent)]
+pub struct Claims {
+    paid: HashMap<String, u64>,
+    #[serde(skip)]
+    paying: HashMap<String, u64>,
+}
 
 impl Claims {
     pub fn key(provider: &str, user: &str) -> String {
@@ -174,20 +192,27 @@ impl Claims {
         )
     }
 
-    /// Record a claim by `key` at `now`, unless it claimed within the last
-    /// day: then the time it may claim again.
+    /// Start a claim by `key` at `now`, unless it claimed within the last
+    /// day or is claiming: then the time it may claim again.
     pub fn claim(&mut self, key: &str, now: u64) -> Result<(), u64> {
-        self.0.retain(|_, last| *last + DAY > now);
-        if let Some(last) = self.0.get(key) {
+        self.paid.retain(|_, last| *last + DAY > now);
+        if let Some(last) = self.paid.get(key).or(self.paying.get(key)) {
             return Err(last + DAY);
         }
-        self.0.insert(key.to_owned(), now);
+        self.paying.insert(key.to_owned(), now);
         Ok(())
+    }
+
+    /// The claim by `key` made a coin: it is recorded, from when it started.
+    pub fn paid(&mut self, key: &str) {
+        if let Some(at) = self.paying.remove(key) {
+            self.paid.insert(key.to_owned(), at);
+        }
     }
 
     /// Take back a claim nothing was paid for.
     pub fn unclaim(&mut self, key: &str) {
-        self.0.remove(key);
+        self.paying.remove(key);
     }
 }
 
@@ -201,11 +226,10 @@ pub enum Outcome {
     Claimed { next: u64 },
     /// The faucet holds less than a claim.
     Empty,
-    /// The last payout did not land in time, or too many logins are under
-    /// way.
+    /// The last payout did not land in time.
     Busy,
-    /// No such login under way here: expired, used, or started in another
-    /// browser.
+    /// No such login under way here: expired, used, cut short by newer
+    /// ones, or started in another browser.
     Expired,
     /// The provider did not sign the user in.
     Denied,
@@ -233,6 +257,9 @@ impl Outcome {
 
 pub struct Faucet {
     wallet: Mutex<WalletService>,
+    /// The wallet's balance after its last payout, for `/status` to read
+    /// without waiting for a payout under way.
+    balance: AtomicU64,
     claims: Mutex<Claims>,
     claims_file: FileStorage,
     logins: std::sync::Mutex<Logins>,
@@ -242,6 +269,8 @@ pub struct Faucet {
     amount: Value,
     courier: String,
     app: Url,
+    /// Whether the faucet is served over https, so its cookie is `Secure`.
+    secure: bool,
 }
 
 #[derive(Deserialize)]
@@ -366,6 +395,7 @@ impl Faucet {
             names.join(", ")
         );
         Ok(Self {
+            balance: AtomicU64::new(wallet.balance().0),
             wallet: Mutex::new(wallet),
             claims: Mutex::new(claims),
             claims_file,
@@ -382,11 +412,18 @@ impl Faucet {
             amount,
             courier,
             app,
+            secure: url.starts_with("https://"),
         })
     }
 
     fn provider(&self, name: &str) -> Option<&Provider> {
         self.providers.iter().find(|p| p.name == name)
+    }
+
+    /// The login cookie, `Secure` when the faucet is served over https.
+    fn cookie(&self, state: &str, max_age: u64) -> String {
+        let secure = if self.secure { " Secure;" } else { "" };
+        format!("{COOKIE}={state}; Path=/; Max-Age={max_age}; HttpOnly;{secure} SameSite=Lax")
     }
 
     /// The app, with the claim's outcome.
@@ -467,27 +504,21 @@ impl Faucet {
     }
 
     /// Pay `request` for the login `key`, unless it claimed within the last
-    /// day. The claim is recorded first, so two at once pay once, and taken
-    /// back if nothing was paid.
+    /// day. The claim is held in memory first, so two at once pay once, and
+    /// recorded once a coin is made, or taken back if none was.
     async fn claim(&self, key: &str, request: PaymentRequest) -> Outcome {
-        {
-            let mut claims = self.claims.lock().await;
-            if let Err(next) = claims.claim(key, now()) {
-                return Outcome::Claimed { next };
-            }
-            if let Err(e) = self.save(&claims).await {
-                eprintln!("faucet: could not record a claim: {e:#}");
-                claims.unclaim(key);
-                return Outcome::Failed;
-            }
+        if let Err(next) = self.claims.lock().await.claim(key, now()) {
+            return Outcome::Claimed { next };
         }
         let (outcome, paid) = self.pay(request).await;
+        let mut claims = self.claims.lock().await;
         if !paid {
-            let mut claims = self.claims.lock().await;
             claims.unclaim(key);
-            if let Err(e) = self.save(&claims).await {
-                eprintln!("faucet: could not take back a claim: {e:#}");
-            }
+            return outcome;
+        }
+        claims.paid(key);
+        if let Err(e) = self.save(&claims).await {
+            eprintln!("faucet: could not record a claim: {e:#}");
         }
         outcome
     }
@@ -516,6 +547,7 @@ impl Faucet {
                 .pay(vec![recipient], Duration::ZERO, tokio::time::sleep)
                 .await;
             let paid = wallet.history().len() > made;
+            self.balance.store(wallet.balance().0, Ordering::Relaxed);
             match result {
                 Ok(_) => {
                     wallet.announce().await;
@@ -548,11 +580,10 @@ impl Faucet {
             .iter()
             .any(|t| t.direction == Direction::Sent && t.status == Status::Pending);
         if unpublished || (wallet.ratchet_pending() && !wallet.holds_receipt()) {
-            if let Err(e) = wallet.publish().await {
-                eprintln!("faucet: publishing payouts: {e}");
-                return;
+            match wallet.publish().await {
+                Ok(_) => wallet.announce().await,
+                Err(e) => eprintln!("faucet: publishing payouts: {e}"),
             }
-            wallet.announce().await;
         }
         if wallet.ratchet_pending()
             && let Err(e) = wallet.ratchet().await
@@ -622,7 +653,7 @@ fn now() -> u64 {
 async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
     Json(StatusBody {
         amount: faucet.amount.0,
-        balance: faucet.wallet.lock().await.balance().0,
+        balance: faucet.balance.load(Ordering::Relaxed),
         providers: faucet.providers.iter().map(|p| p.name).collect(),
     })
 }
@@ -631,8 +662,18 @@ async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
 async fn login(
     State(faucet): State<Arc<Faucet>>,
     Path(provider): Path<String>,
+    headers: HeaderMap,
     Query(query): Query<LoginQuery>,
 ) -> Response {
+    // A user already signed in at the provider may pass its login at once,
+    // so a link on another site would pay its own request with their claim.
+    // A browser too old to send the header is let through.
+    if headers
+        .get("sec-fetch-site")
+        .is_some_and(|site| site != "same-origin" && site != "same-site")
+    {
+        return (StatusCode::FORBIDDEN, "a login starts from the wallet app").into_response();
+    }
     let Some(provider) = faucet.provider(&provider) else {
         return (StatusCode::NOT_FOUND, "no such login").into_response();
     };
@@ -653,18 +694,12 @@ async fn login(
         expires: Instant::now() + LOGIN_TTL,
     };
     let state = state.secret().clone();
-    if !faucet
+    let cookie = faucet.cookie(&state, LOGIN_TTL.as_secs());
+    faucet
         .logins
         .lock()
         .unwrap()
-        .insert(state.clone(), login, Instant::now())
-    {
-        return faucet.back(Outcome::Busy).into_response();
-    }
-    let cookie = format!(
-        "{COOKIE}={state}; Path=/; Max-Age={}; HttpOnly; Secure; SameSite=Lax",
-        LOGIN_TTL.as_secs()
-    );
+        .insert(state, login, Instant::now());
     ([(header::SET_COOKIE, cookie)], Redirect::to(url.as_str())).into_response()
 }
 
@@ -681,7 +716,7 @@ async fn callback(
         .flat_map(|value| value.split(';'))
         .find_map(|pair| pair.trim().strip_prefix(COOKIE)?.strip_prefix('='));
     let outcome = faucet.finish(&provider, cookie, query).await;
-    let clear = format!("{COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax");
+    let clear = faucet.cookie("", 0);
     ([(header::SET_COOKIE, clear)], faucet.back(outcome)).into_response()
 }
 
@@ -694,6 +729,9 @@ mod tests {
         let mut claims = Claims::default();
         let alice = Claims::key("github", "1");
         assert_eq!(claims.claim(&alice, 1_000), Ok(()));
+        // Not again while it pays, nor once it paid.
+        assert_eq!(claims.claim(&alice, 1_001), Err(1_000 + DAY));
+        claims.paid(&alice);
         assert_eq!(claims.claim(&alice, 1_000 + DAY - 1), Err(1_000 + DAY));
         assert_eq!(claims.claim(&alice, 1_000 + DAY), Ok(()));
         // The limit is per provider and account.
@@ -708,6 +746,17 @@ mod tests {
     }
 
     #[test]
+    fn only_paid_claims_are_written_out() {
+        let mut claims = Claims::default();
+        let key = Claims::key("google", "7");
+        claims.claim(&key, 5).unwrap();
+        assert_eq!(serde_json::to_string(&claims).unwrap(), "{}");
+        claims.paid(&key);
+        let kept: Claims = serde_json::from_slice(&serde_json::to_vec(&claims).unwrap()).unwrap();
+        assert_eq!(kept, claims);
+    }
+
+    #[test]
     fn a_claim_taken_back_can_be_made_again() {
         let mut claims = Claims::default();
         let key = Claims::key("x", "42");
@@ -719,13 +768,15 @@ mod tests {
     #[test]
     fn only_the_last_days_claims_are_kept_and_no_account_id() {
         let mut claims = Claims::default();
-        claims.claim(&Claims::key("github", "octocat"), 0).unwrap();
-        claims
-            .claim(&Claims::key("google", "someone"), DAY)
-            .unwrap();
+        let octocat = Claims::key("github", "octocat");
+        claims.claim(&octocat, 0).unwrap();
+        claims.paid(&octocat);
+        let someone = Claims::key("google", "someone");
+        claims.claim(&someone, DAY).unwrap();
+        claims.paid(&someone);
         let kept = serde_json::to_string(&claims).unwrap();
         assert!(!kept.contains("octocat") && !kept.contains("someone"));
-        assert_eq!(claims.0.len(), 1);
+        assert_eq!(claims.paid.len(), 1);
     }
 
     fn login(provider: &'static str, expires: Instant) -> Login {
@@ -741,8 +792,8 @@ mod tests {
     fn a_login_is_taken_once_and_not_after_it_expires() {
         let start = Instant::now();
         let mut logins = Logins::default();
-        assert!(logins.insert("a".into(), login("github", start + LOGIN_TTL), start));
-        assert!(logins.insert("b".into(), login("github", start + LOGIN_TTL), start));
+        logins.insert("a".into(), login("github", start + LOGIN_TTL), start);
+        logins.insert("b".into(), login("github", start + LOGIN_TTL), start);
         assert!(logins.take("unknown", start).is_none());
         assert!(logins.take("a", start).is_some());
         assert!(logins.take("a", start).is_none());
@@ -750,18 +801,21 @@ mod tests {
     }
 
     #[test]
-    fn logins_are_bounded() {
+    fn logins_are_bounded_by_dropping_the_oldest() {
         let start = Instant::now();
         let mut logins = Logins::default();
+        let expires = |i: usize| start + LOGIN_TTL + Duration::from_millis(i as u64);
         for i in 0..MAX_LOGINS {
-            assert!(logins.insert(i.to_string(), login("x", start + LOGIN_TTL), start));
+            logins.insert(i.to_string(), login("x", expires(i)), start);
         }
-        assert!(!logins.insert("one more".into(), login("x", start + LOGIN_TTL), start));
+        logins.insert("one more".into(), login("x", expires(MAX_LOGINS)), start);
+        assert_eq!(logins.0.len(), MAX_LOGINS);
+        assert!(logins.take("0", start).is_none());
+        assert!(logins.take("1", start).is_some());
+        assert!(logins.take("one more", start).is_some());
         // Expired ones make room.
-        assert!(logins.insert(
-            "later".into(),
-            login("x", start + LOGIN_TTL * 2),
-            start + LOGIN_TTL
-        ));
+        let later = start + LOGIN_TTL * 2;
+        logins.insert("later".into(), login("x", later + LOGIN_TTL), later);
+        assert_eq!(logins.0.len(), 1);
     }
 }

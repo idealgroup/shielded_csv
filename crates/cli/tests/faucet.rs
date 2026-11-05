@@ -190,6 +190,7 @@ fn provider_router(provider: Provider) -> Router {
 
 /// The browser: follows the login through the provider by hand, carrying
 /// the faucet's cookie.
+#[derive(Clone)]
 struct Browser {
     http: reqwest::Client,
     faucet: String,
@@ -204,13 +205,15 @@ fn location(response: &reqwest::Response) -> String {
 }
 
 impl Browser {
-    /// Start a login for `request` as `user`; the faucet's cookie and the
-    /// callback the provider sends the browser to.
+    /// Start a login for `request` as `user`, from the app on the faucet's
+    /// own site; the faucet's cookie and the callback the provider sends the
+    /// browser to.
     async fn sign_in(&self, request: &str, user: u64) -> (String, String) {
         let response = self
             .http
             .get(format!("{}/login/github", self.faucet))
             .query(&[("request", request)])
+            .header("sec-fetch-site", "same-origin")
             .send()
             .await
             .unwrap();
@@ -317,20 +320,59 @@ async fn a_login_claims_once_a_day_until_the_faucet_runs_dry() {
         serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"]})
     );
 
-    // Alice claims, and the coins arrive through her courier once the
-    // payout lands.
+    // A login started from another site, or typed in, is refused: it could
+    // pay a request the user never made.
     let mut alice = wallet(&nodes.network).await;
     let to = request(&mut alice).await;
+    for site in ["cross-site", "none"] {
+        let response = browser
+            .http
+            .get(format!("{url}/login/github"))
+            .query(&[("request", &to)])
+            .header("sec-fetch-site", site)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    // Alice claims, and the coins arrive through her courier once the
+    // payout lands.
     assert_eq!(browser.claim(&to, 1).await, "https://app.test/?faucet=paid");
+    // Another login's claim waits for that payout to land, and is not
+    // recorded until it is paid.
+    let mut bob = wallet(&nodes.network).await;
+    let to = request(&mut bob).await;
+    let waiting = tokio::spawn({
+        let (browser, to) = (browser.clone(), to.clone());
+        async move { browser.claim(&to, 2).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(!waiting.is_finished());
+    let claims = std::fs::read_to_string(dir.join("faucet/claims.json")).unwrap();
+    assert_eq!(claims.matches("github:").count(), 1, "{claims}");
     nodes.flush_and_scan().await;
     faucet.settle().await;
     let received = alice.receive(Origin::Courier).await.unwrap();
     assert_eq!(received.received.len(), 1);
     assert_eq!(alice.balance(), Value(AMOUNT));
+    assert_eq!(waiting.await.unwrap(), "https://app.test/?faucet=paid");
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.balance(), Value(AMOUNT));
+    let status: serde_json::Value = browser
+        .http
+        .get(format!("{url}/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["balance"], AMOUNT / 2);
 
     // The same login again, for another wallet, the same day: refused.
-    let mut bob = wallet(&nodes.network).await;
-    let to = request(&mut bob).await;
     let back = browser.claim(&to, 1).await;
     let next: u64 = back
         .strip_prefix("https://app.test/?faucet=claimed&next=")
@@ -344,16 +386,9 @@ async fn a_login_claims_once_a_day_until_the_faucet_runs_dry() {
     assert!(next > now && next <= now + DAY, "{next}");
     let claims = std::fs::read_to_string(dir.join("faucet/claims.json")).unwrap();
     assert!(
-        !claims.contains("someone") && claims.contains("github:"),
+        !claims.contains("someone") && claims.matches("github:").count() == 2,
         "{claims}"
     );
-
-    // Another login, the same request: paid.
-    assert_eq!(browser.claim(&to, 2).await, "https://app.test/?faucet=paid");
-    nodes.flush_and_scan().await;
-    faucet.settle().await;
-    bob.receive(Origin::Courier).await.unwrap();
-    assert_eq!(bob.balance(), Value(AMOUNT));
 
     // A login finished in another browser than the one that started it,
     // with another login's cookie or none, is refused.
