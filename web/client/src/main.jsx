@@ -239,7 +239,7 @@ function historyDescription(tx) {
 
 function historyLabel(tx, contacts) {
   if (tx.status === "QUEUED") return "Queued";
-  if (tx.status === "PRECONFIRMED") return "Incoming";
+  if (tx.status === "PRECONFIRMED") return "Announced";
   if (tx.status === "PENDING") return "Pending";
   const recipient = contacts?.[tx.counterparty]?.name;
   if (recipient) return tx.direction === "INCOMING" ? `Received from ${recipient}` : `Paid ${recipient}`;
@@ -371,7 +371,7 @@ else if (earlyCreate) opened = wallet.createWallet();
 else if (wallet.hasStoredWallet()) opened = wallet.unlockStored();
 // No wallet here yet: one is made in the background as soon as the wasm is
 // in, so Create shows it at once, funded and with a request issued.
-let prepared = initialScreen === "login" ? wallet.createWallet() : null;
+let prepared = initialScreen === "login" ? wallet.createWallet({ ahead: true }) : null;
 prepared?.catch(() => {});
 
 // Icons (Material Symbols)
@@ -1795,8 +1795,8 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onC
               <CourierMenu
                 courier={courier}
                 label={via(shown) ? hostOf(via(shown)) : "No courier"}
-                onPick={(url) => {
-                  wallet.setCourier(url);
+                onPick={async (url) => {
+                  await wallet.setCourier(url);
                   setCourierState(wallet.courier());
                   showOnly(null);
                   onCourier();
@@ -2195,9 +2195,9 @@ function useInvite() {
   return [notice, setNotice];
 }
 
-// The wallet's 12 words, read from its keyfile, in the same grid, and the
-// wallet file: the words alone do not restore a balance yet (it lives in
-// the file), and this browser's storage can be cleared.
+// The wallet's 12 words, read from its keyfile, in the same grid: with the
+// encrypted backup at the courier they restore the wallet. The wallet file
+// restores it without the courier.
 // The words stay in the grid while the modal closes, so it does not
 // collapse as it fades.
 function BackupWords() {
@@ -2218,7 +2218,7 @@ function BackupWords() {
         onClose={() => setOpen(false)}
         initialFocusRef={shown}
         title="Your 12 backup words"
-        description="Save the wallet file too: the words alone don't restore the balance. Anyone with either can spend it."
+        description="These words restore this wallet from its encrypted backup. Anyone with them can spend it."
         footer={
           <>
             <PressDepth onClick={() => wallet.saveKeyfile().catch(() => {})}>Save wallet file</PressDepth>
@@ -2534,6 +2534,7 @@ function App() {
   // Request's foot above the tab bar: its import and history, which Request puts there.
   const [requestFoot, setRequestFoot] = useState(null);
   const [failure, setFailure] = useState(null);
+  const [backupFailure, setBackupFailure] = useState(null);
   const [inviteNotice, setInviteNotice] = useInvite();
   const [contacts, updateContact] = useContacts();
   const [requests, setRequests] = useState(() => readJson(REQUESTS_KEY, []));
@@ -2620,6 +2621,7 @@ function App() {
       // Unchanged history keeps its array, so the rows do not render again.
       setTransfers((prev) => (JSON.stringify(prev) === JSON.stringify(history) ? prev : history));
       writeCache({ balance: available, transfers: history });
+      setBackupFailure(wallet.backupError());
       // A payment being sent again has gone once nothing sent is pending.
       if (!history.some((t) => t.direction === "OUTGOING" && t.status === "PENDING")) setFailure((f) => (f?.resending ? null : f));
       // A payment to the request on screen: show it arriving in Activity.
@@ -2637,7 +2639,12 @@ function App() {
     let cancelled = false;
     let timer = null;
     opened.then(
-      () => !cancelled && refresh(),
+      () => {
+        if (cancelled) return;
+        // Ask the browser not to evict the wallet when it runs short of space.
+        navigator.storage?.persist?.().catch(() => {});
+        refresh();
+      },
       (e) => {
         if (cancelled) return;
         // A wallet stored here stays on screen with the reason and Retry:
@@ -2825,6 +2832,7 @@ function App() {
   const create = () => {
     opened = prepared ?? wallet.createWallet();
     prepared = null;
+    wallet.startBackups();
     seen.current = null;
     setBalance(wallet.DEMO_STARTING_BALANCE);
     setTransfers([]);
@@ -2877,6 +2885,15 @@ function App() {
         dismissLabel="Dismiss"
       />
     ),
+    backupFailure && (
+      <CollapsibleBanner
+        key="backup"
+        title="Not backed up"
+        description={backupFailure}
+        icon={<span className="text-[13px] font-semibold text-red-600 dark:text-red-400">!</span>}
+        dismissible={false}
+      />
+    ),
   ].filter(Boolean);
 
   // The login and the wallet cross-fade, as do the top sections; a pane
@@ -2913,6 +2930,11 @@ function App() {
                 try {
                   opened = wallet.initialize(words);
                   await opened;
+                  // As for a file: what was shown was another wallet's.
+                  setBalance(null);
+                  setTransfers([]);
+                  updateQueued(() => []);
+                  updateRequests(() => []);
                   setRequest("");
                   setScreen("wallet");
                 } catch (e) {

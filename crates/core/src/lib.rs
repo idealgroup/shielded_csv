@@ -37,6 +37,7 @@ pub mod state;
 pub use state::account;
 
 pub mod archive;
+pub mod backup;
 pub mod ledger;
 
 pub mod hash;

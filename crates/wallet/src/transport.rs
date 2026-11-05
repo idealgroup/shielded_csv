@@ -39,7 +39,7 @@ impl Response {
     }
 }
 
-/// HTTP as the wallet uses it: `GET` a URL, `POST` a body to one. A response
+/// HTTP as the wallet uses it: `GET` a URL, `POST` or `PUT` a body to one. A response
 /// body longer than `max_body` bytes fails the request instead of being
 /// buffered; [`UNBOUNDED`] is for the services the wallet is configured with,
 /// whose proofs grow with the history they cover.
@@ -51,6 +51,14 @@ pub trait Transport: MaybeSendSync {
     ) -> BoxFuture<'a, Result<Response, TransportError>>;
 
     fn post<'a>(
+        &'a self,
+        url: &'a str,
+        content_type: &'static str,
+        body: Vec<u8>,
+        max_body: usize,
+    ) -> BoxFuture<'a, Result<Response, TransportError>>;
+
+    fn put<'a>(
         &'a self,
         url: &'a str,
         content_type: &'static str,
@@ -143,6 +151,22 @@ impl Transport for ReqwestTransport {
         Box::pin(Self::complete(
             self.http
                 .post(url)
+                .header("content-type", content_type)
+                .body(body),
+            max_body,
+        ))
+    }
+
+    fn put<'a>(
+        &'a self,
+        url: &'a str,
+        content_type: &'static str,
+        body: Vec<u8>,
+        max_body: usize,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        Box::pin(Self::complete(
+            self.http
+                .put(url)
                 .header("content-type", content_type)
                 .body(body),
             max_body,
