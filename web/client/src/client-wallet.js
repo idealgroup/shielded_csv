@@ -25,6 +25,7 @@
 import init, { GlassWallet } from "../pkg/glass_wallet.js";
 import wasmUrl from "../pkg/glass_wallet_bg.wasm";
 import { DEMO_STARTING_BALANCE } from "./demo.js";
+import { milestone } from "./metrics.js";
 
 const network = JSON.parse(document.getElementById("network").textContent);
 // The courier this wallet's requests name: the network's by default, one
@@ -221,12 +222,14 @@ function forwardEvent(event) {
       incoming: 0,
     });
   } else if (event.type === "coin_received") {
+    milestone("first_coin_received");
     emitWalletEvent({
       type: "transfer_claimed",
       transfer_id: String(event.transfer?.id ?? ""),
       balance_sats: Number(event.transfer?.amount ?? 0),
     });
   } else if (event.type === "payment_confirmed") {
+    milestone("first_payment_sent");
     emitWalletEvent({ type: "payment_confirmed", transfer_id: String(event.transfer?.id ?? "") });
   } else if (event.type === "payment_delivered") {
     emitWalletEvent({ type: "payment_delivered", transfer_id: String(event.transfer?.id ?? "") });

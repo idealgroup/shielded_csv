@@ -1,8 +1,9 @@
-// The web app's server: static files only. The wallet runs in the browser
-// and talks to the node's services itself; invites and payment links meet
-// through the node's courier (client/src/rendezvous.js), so nothing here
-// holds any state, and any static file server that serves dist/ the same way
-// would do.
+// The web app's server: static files, and the anonymous onboarding metrics
+// (client/src/metrics.js). The wallet runs in the browser and talks to the
+// node's services itself; invites and payment links meet through the node's
+// courier (client/src/rendezvous.js), so the metrics' counts are the only
+// state here, and any static file server that serves dist/ the same way would
+// do for the app.
 import dotenv from "dotenv";
 dotenv.config({ path: ".env.local" });
 import http from "node:http";
@@ -19,6 +20,22 @@ const ASSETS_ROOT = path.join(STATIC_ROOT, "assets");
 const keyPath = path.join(process.cwd(), "key.pem");
 const certPath = path.join(process.cwd(), "cert.pem");
 const TLS = fs.existsSync(keyPath) && fs.existsSync(certPath);
+
+// Onboarding metrics: how many wallets reached each milestone, per UTC day
+// (`{ "2026-11-05": { "wallet_created": 3 } }`), and nothing else: no
+// address, header or body is read or kept. Saved whole on every count, to a
+// temporary file renamed over the last.
+const MILESTONES = ["wallet_created", "first_coin_received", "first_payment_sent", "backup_restored"];
+const METRICS_FILE = process.env.METRICS_FILE || path.join(process.cwd(), "metrics.json");
+const metrics = fs.existsSync(METRICS_FILE) ? JSON.parse(fs.readFileSync(METRICS_FILE, "utf8")) : {};
+
+function count(milestone) {
+  const day = new Date().toISOString().slice(0, 10);
+  metrics[day] ??= {};
+  metrics[day][milestone] = (metrics[day][milestone] ?? 0) + 1;
+  fs.writeFileSync(METRICS_FILE + ".tmp", JSON.stringify(metrics));
+  fs.renameSync(METRICS_FILE + ".tmp", METRICS_FILE);
+}
 
 function json(res, status, data) {
   res.writeHead(status, { "Content-Type": "application/json" });
@@ -81,6 +98,14 @@ const handler = async (req, res) => {
 
 async function route(req, res) {
   const requestUrl = new URL(req.url, "http://localhost");
+  if (req.method === "GET" && requestUrl.pathname === "/metrics") return json(res, 200, metrics);
+  if (req.method === "POST" && requestUrl.pathname.startsWith("/metrics/")) {
+    const milestone = requestUrl.pathname.slice("/metrics/".length);
+    if (!MILESTONES.includes(milestone)) return json(res, 404, { error: "Not found" });
+    count(milestone);
+    res.writeHead(204);
+    return res.end();
+  }
   const root = STATIC_ROOT;
   const requestedPath = requestUrl.pathname === "/" ? "/index.html" : decodeURIComponent(requestUrl.pathname);
   const filePath = path.join(root, requestedPath);

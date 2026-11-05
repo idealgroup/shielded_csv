@@ -16,6 +16,7 @@ import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useAnimate, useIsPresent, useReducedMotion } from "motion/react";
 import * as wallet from "./client-wallet.js";
 import * as rendezvous from "./rendezvous.js";
+import { milestone } from "./metrics.js";
 import { QR_QUIET, drawQr, drawn, qrShield } from "./qr-draw.js";
 import { useCopyToClipboard } from "./components/interior/copy-button";
 import { FloatingLabelInput } from "./components/interior/floating-label";
@@ -327,6 +328,7 @@ let invited = null;
 if (freshInvite) opened = new Promise((resolve, reject) => (invited = { resolve, reject }));
 else if (earlyCreate) opened = wallet.createWallet();
 else if (wallet.hasStoredWallet()) opened = wallet.unlockStored();
+if (earlyCreate) opened.then(() => milestone("wallet_created"), () => {});
 // No wallet here yet: one is made in the background as soon as the wasm is
 // in, so Create shows it at once, funded and with a request issued.
 let prepared = initialScreen === "login" ? wallet.createWallet() : null;
@@ -2061,6 +2063,7 @@ function useInvite() {
           const making = wallet.createWallet();
           making.then(invited.resolve, invited.reject);
           await making;
+          milestone("wallet_created");
         } else {
           await opened;
         }
@@ -2594,6 +2597,7 @@ function App() {
   const create = () => {
     opened = prepared ?? wallet.createWallet();
     prepared = null;
+    opened.then(() => milestone("wallet_created"), () => {});
     seen.current = null;
     setBalance(wallet.DEMO_STARTING_BALANCE);
     setTransfers([]);
