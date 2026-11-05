@@ -3,10 +3,12 @@
 //! ```text
 //! glass node   --config glass_coins.toml   # run the services
 //! glass wallet --config glass_coins.toml … # drive an account
+//! glass faucet --config glass_coins.toml   # pay new users
 //! ```
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
+use glass_cli::faucet::FaucetArgs;
 use glass_cli::wallet::WalletArgs;
 use glass_node::cli::NodeArgs;
 
@@ -27,6 +29,8 @@ enum Command {
     Node(NodeArgs),
     /// Drive an account: create it, receive an address, pay, and be paid.
     Wallet(WalletArgs),
+    /// Pay new users from a wallet of its own, once a day per social login.
+    Faucet(FaucetArgs),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -38,6 +42,10 @@ fn main() -> anyhow::Result<()> {
             .enable_all()
             .build()?
             .block_on(glass_node::cli::run(args)),
+        Command::Faucet(args) => tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(glass_cli::faucet::run(args)),
         Command::Wallet(args) => glass_cli::wallet::run(
             args,
             matches
