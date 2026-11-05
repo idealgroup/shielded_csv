@@ -18,6 +18,10 @@ Everything that changes on screen animates, with [Motion](https://motion.dev) as
 
 **Backup.** Hold for backup shows the 12 words and offers Save wallet file: the keyfile, through the share sheet where the device has one, else as a download. The words restore the keys but not yet a balance, which lives in the keyfile, and this browser's storage can be cleared, so the file is the backup that counts. On the login screen, I already have a wallet takes the words or, with From file, a saved wallet file, which replaces the unused wallet made in the background. Anyone with the file can spend the wallet.
 
+## Payment requests as links
+
+Copy, Share and the QR on Request give the request as a link to this app, `https://<site>/?pay=<request>` (this page's origin and path), so any browser, or a phone's camera app, opens it. It opens Send with the request filled in, after Create (or I already have a wallet) for a visitor without one, and leaves the address bar. Send's field (typed, Paste or scanned) and Add contact read such a link, from any site serving the app, as well as a bare request or a `scsv:` or `web+scsv:` link; over https the app also registers itself for `web+scsv:` links. The CLI takes the request itself or a `scsv:` link, not the https one.
+
 ## Invites and payment links
 
 Both meet through the node's courier (`client/src/rendezvous.js`), so the app needs no server of its own for them. A link carries a random secret after the `#`, which never reaches a server: SHA-256 over a tag and the secret names one courier mailbox per direction, and the messages are sealed with AES-GCM under another hash of it, so the courier holds only opaque bytes and only whoever has the link can read or write them. Each side polls its mailbox every 1.5 s; messages wait for the courier's proof lifetime, so neither side has to be online when the other writes.
