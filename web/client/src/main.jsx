@@ -1670,11 +1670,11 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
               <CourierMenu
                 courier={courier}
                 label={via(shown) ? hostOf(via(shown)) : "No courier"}
-                onPick={async (url) => {
-                  await wallet.setCourier(url);
+                onPick={(url) => {
+                  const rewritten = wallet.setCourier(url);
                   setCourierState(wallet.courier());
                   showOnly(null);
-                  onCourier();
+                  rewritten.then(onCourier, () => {});
                 }}
               />
               <span className="flex flex-1 basis-0 justify-end">
