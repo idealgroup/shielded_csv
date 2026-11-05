@@ -631,7 +631,8 @@ pub struct WalletService {
     /// The hash of the backup the backup courier is known to hold, once
     /// known this session.
     backed_up: Option<Digest>,
-    /// Whether the wallet may have changed since its backup was uploaded.
+    /// Whether the wallet may have changed since its backup was uploaded, or
+    /// this session has not uploaded it yet.
     backup_due: bool,
 }
 
@@ -790,7 +791,7 @@ impl WalletService {
             consensus_checked: false,
             backed_up: None,
             // A change saved by an earlier session may not have reached the
-            // courier.
+            // courier, and each session uploads the backup once to keep it.
             backup_due: true,
         }
     }
@@ -1277,20 +1278,21 @@ impl WalletService {
         }
     }
 
-    /// Upload the account's backup to the network's backup courier when the
-    /// wallet has changed since the last upload: everything the keyfile holds
-    /// but the seed, encrypted under a key the seed derives
-    /// ([`Wallet::seal_backup`]), signed by the seed's backup key, and
-    /// replacing the backup held there. Best effort and kept out of the
-    /// payment flows, so a slow courier never holds a payment up: a frontend
-    /// calls it after a change and from its background work, and a failed
-    /// upload is tried again on the next call.
+    /// Upload the account's backup to the network's backup courier once a
+    /// session, and again whenever the wallet has changed since the last
+    /// upload: everything the keyfile holds but the seed, encrypted under a
+    /// key the seed derives ([`Wallet::seal_backup`]), signed by the seed's
+    /// backup key, and replacing the backup held there. A courier keeps a
+    /// backup for a year (by default) after its last upload, so the upload a
+    /// session starts with keeps an unchanged wallet's backup too. Best
+    /// effort and kept out of the payment flows, so a slow courier never
+    /// holds a payment up: a frontend calls it after a change and from its
+    /// background work, and a failed upload is tried again on the next call.
     ///
     /// The courier replaces only the backup an upload names by hash. Should
     /// it hold another, the wallet reads it and replaces it, once, only if it
-    /// is an earlier state of this wallet ([`Wallet::precedes`]); one that is
-    /// this wallet already needs no upload; anything else is
-    /// [`Error::BackupConflict`].
+    /// is this wallet or an earlier state of it ([`Wallet::precedes`]);
+    /// anything else is [`Error::BackupConflict`].
     pub async fn back_up(&mut self) -> Result<(), Error> {
         let Some(url) = self.network.backup.clone() else {
             return Ok(());
@@ -1307,21 +1309,12 @@ impl WalletService {
                 Some(previous) => previous,
                 None => match client.backup(&key).await? {
                     None => ZERO_DIGEST,
-                    Some(held) => {
-                        let theirs = self
-                            .wallet
-                            .open_backup(&held)
-                            .map_err(|_| Error::BackupConflict)?;
-                        if theirs == self.wallet {
-                            self.backed_up = Some(hash_bytes(&held));
-                            self.backup_due = false;
-                            return Ok(());
+                    Some(held) => match self.wallet.open_backup(&held) {
+                        Ok(theirs) if theirs == self.wallet || theirs.precedes(&self.wallet) => {
+                            hash_bytes(&held)
                         }
-                        if !theirs.precedes(&self.wallet) {
-                            return Err(Error::BackupConflict);
-                        }
-                        hash_bytes(&held)
-                    }
+                        _ => return Err(Error::BackupConflict),
+                    },
                 },
             };
             let signature = self.wallet.sign_backup(&previous, &backup);

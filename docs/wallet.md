@@ -301,7 +301,8 @@ seed has one backup.
 24-byte nonce per backup, and the backup's public key as associated data; the
 stored bytes are the nonce and the ciphertext.
 
-**Upload.** Each save counts a revision and marks the backup due.
+**Upload.** Each save counts a revision and marks the backup due, as does
+the start of each session.
 `WalletService::back_up` uploads it to the network's backup courier
 (`Network::backup`; the CLI's courier, the web app's `network.json` courier
 whichever courier the user names) with `PUT /backup/{key}` ([API](../API.md#courier)):
@@ -312,14 +313,15 @@ older signed upload (the backups are public) cannot be replayed over a newer
 one. Like `announce`, `back_up` is best effort and kept out of the payment
 flows, so a slow courier never holds a payment up: the CLI calls it after each
 command, the web app after each background cycle, and a failed upload is tried
-again on the next call. A session first reads the backup the courier holds
+again on the next call. The courier keeps a backup for a year after its last
+upload, so the upload each session starts with keeps the backup of a wallet
+that has not changed. A session first reads the backup the courier holds
 (a new wallet skips this). When the courier holds another backup than the one
 named (`409`), the wallet reads it and replaces it, once, only if it decrypts
-to an earlier state of this wallet (`Wallet::precedes`: the same account,
+to this wallet or an earlier state of it (`Wallet::precedes`: the same account,
 fewer saves, every ratchet, coin, address and transfer it records also
-recorded here); one equal to this wallet needs no upload; anything else — a
-copy of the wallet that moved on its own way — is `Error::BackupConflict`, and
-the backup is left in place.
+recorded here); anything else — a copy of the wallet that moved on its own
+way — is `Error::BackupConflict`, and the backup is left in place.
 
 **Restore.** `WalletService::restore` takes the words, fetches the backup
 their key names, decrypts it, and rebuilds the wallet through
@@ -334,6 +336,9 @@ account, its addresses or its balance. It can withhold or lose a backup, or
 serve an older one it kept. That restores an older state of the account: coins
 received since are missing until their proofs are received again, and once the
 newer state has published a sigil, the older one cannot spend, since its
-next key is already spent and its exclusion check fails. Backups never expire, count against the
-courier's store cap, and are not priced: anyone can fill the store. The web app
-also asks the browser to keep its storage (`navigator.storage.persist()`).
+next key is already spent and its exclusion check fails. Backups are not
+priced, so anyone can fill the courier's backup cap, after which new backups
+are refused (`507`) until some expire; the cap is apart from the mailboxes',
+so this never stops deliveries. A wallet no session opens for a year loses its
+backup; its keyfile, or a saved copy of it, still holds the whole wallet. The
+web app also asks the browser to keep its storage (`navigator.storage.persist()`).

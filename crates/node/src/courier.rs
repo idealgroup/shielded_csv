@@ -43,6 +43,9 @@ pub const MAX_BACKUP_BYTES: usize = 1024 * 1024;
 /// What a backup upload carries before the backup: the hash of the backup
 /// it replaces and the signature.
 const BACKUP_HEADER: usize = 32 + 64;
+/// What a backup is kept behind on disk: the time of its last upload, in
+/// Unix seconds, big-endian.
+const STORED_AT: usize = 8;
 /// The directory backups are kept in, beside the mailboxes: not hex, so no
 /// address names it.
 const BACKUPS: &str = "backup";
@@ -57,6 +60,11 @@ pub struct CourierLimits {
     pub store_cap_bytes: u64,
     /// Seconds an entry is kept after it was posted.
     pub ttl_secs: u64,
+    /// Bytes across every backup, apart from the mailboxes', since anyone
+    /// can make one; each counts at least [`ENTRY_FLOOR`].
+    pub backup_cap_bytes: u64,
+    /// Seconds a backup is kept after its last upload.
+    pub backup_ttl_secs: u64,
 }
 
 impl Default for CourierLimits {
@@ -65,6 +73,8 @@ impl Default for CourierLimits {
             mailbox_cap: 64,
             store_cap_bytes: 1024 * 1024 * 1024,
             ttl_secs: 7 * 24 * 3600,
+            backup_cap_bytes: 256 * 1024 * 1024,
+            backup_ttl_secs: 365 * 24 * 3600,
         }
     }
 }
@@ -119,12 +129,15 @@ impl From<io::Error> for BackupError {
 
 struct Store {
     dir: PathBuf,
+    /// What the mailboxes' entries count against the store cap.
     bytes: u64,
+    /// What the backups count against the backup cap.
+    backup_bytes: u64,
 }
 
 /// Mailboxes on disk: `<dir>/<address>/<posted_at>-<id>.proof`, and
-/// backups as `<dir>/backup/<key>`, one lock around every operation so
-/// dedup, caps and expiry stay consistent.
+/// backups as `<dir>/backup/<key>`, behind the time they were stored, one
+/// lock around every operation so dedup, caps and expiry stay consistent.
 pub struct CourierStore {
     store: Mutex<Store>,
     limits: CourierLimits,
@@ -197,11 +210,29 @@ fn expire(store: &mut Store, dir: &Path, ttl: u64, now: u64) -> io::Result<(Vec<
     Ok((kept, removed))
 }
 
+/// The backup kept at `path`, behind the time it was stored, unless it was
+/// stored `ttl` or longer before `now`: then it is removed.
+fn held_backup(store: &mut Store, path: &Path, ttl: u64, now: u64) -> io::Result<Option<Vec<u8>>> {
+    let Some(held) = read_if_present(path)? else {
+        return Ok(None);
+    };
+    match held.split_first_chunk() {
+        Some((stored_at, _)) if now < u64::from_be_bytes(*stored_at).saturating_add(ttl) => {
+            Ok(Some(held))
+        }
+        _ => {
+            fs::remove_file(path)?;
+            store.backup_bytes -= (held.len() as u64).max(ENTRY_FLOOR);
+            Ok(None)
+        }
+    }
+}
+
 impl CourierStore {
     /// Open the store under `dir`, dropping interrupted writes.
     pub fn open(dir: PathBuf, limits: CourierLimits) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
-        let mut bytes = 0;
+        let (mut bytes, mut backup_bytes) = (0, 0);
         for mailbox in fs::read_dir(&dir)? {
             let mailbox = mailbox?;
             if !mailbox.file_type()?.is_dir() {
@@ -215,14 +246,18 @@ impl CourierStore {
             }
             if mailbox.file_name() == BACKUPS {
                 for backup in fs::read_dir(mailbox.path())? {
-                    bytes += backup?.metadata()?.len().max(ENTRY_FLOOR);
+                    backup_bytes += backup?.metadata()?.len().max(ENTRY_FLOOR);
                 }
             } else {
                 bytes += entries(&mailbox.path())?.iter().map(charge).sum::<u64>();
             }
         }
         Ok(Self {
-            store: Mutex::new(Store { dir, bytes }),
+            store: Mutex::new(Store {
+                dir,
+                bytes,
+                backup_bytes,
+            }),
             limits,
         })
     }
@@ -284,14 +319,16 @@ impl CourierStore {
 
     /// Replace the backup `key` names with `backup`, durably, if `signature`
     /// is `key`'s over it replacing `previous` and `previous` is the hash of
-    /// the backup held ([`ZERO_DIGEST`] when there is none). Backups never
-    /// expire, and count against the store cap.
+    /// the backup held ([`ZERO_DIGEST`] when there is none). A backup
+    /// expires a TTL after its last upload, so its owner keeps it by
+    /// uploading it again, and backups count against a cap of their own.
     pub fn put_backup(
         &self,
         key: &PublicKey,
         previous: &Digest,
         signature: &Signature,
         backup: &[u8],
+        now: u64,
     ) -> Result<(), BackupError> {
         if backup.len() > MAX_BACKUP_BYTES {
             return Err(BackupError::TooLarge);
@@ -302,17 +339,27 @@ impl CourierStore {
         let mut store = self.store.lock().unwrap();
         let dir = store.dir.join(BACKUPS);
         let name = hex::encode(key.to_bytes());
-        let held = read_if_present(&dir.join(&name))?;
-        if held.as_deref().map_or(ZERO_DIGEST, hash_bytes) != *previous {
+        let held = held_backup(
+            &mut store,
+            &dir.join(&name),
+            self.limits.backup_ttl_secs,
+            now,
+        )?;
+        if held
+            .as_deref()
+            .map_or(ZERO_DIGEST, |held| hash_bytes(&held[STORED_AT..]))
+            != *previous
+        {
             return Err(BackupError::NotLatest);
         }
         let freed = held.map_or(0, |held| (held.len() as u64).max(ENTRY_FLOOR));
-        let charged = (backup.len() as u64).max(ENTRY_FLOOR);
+        let stored = [&now.to_be_bytes()[..], backup].concat();
+        let charged = (stored.len() as u64).max(ENTRY_FLOOR);
         if charged
             > self
                 .limits
-                .store_cap_bytes
-                .saturating_sub(store.bytes - freed)
+                .backup_cap_bytes
+                .saturating_sub(store.backup_bytes - freed)
         {
             return Err(BackupError::StoreFull);
         }
@@ -320,27 +367,41 @@ impl CourierStore {
         File::open(&store.dir)?.sync_all()?;
         let tmp = dir.join(format!(".tmp-{name}"));
         let mut file = File::create(&tmp)?;
-        file.write_all(backup)?;
+        file.write_all(&stored)?;
         file.sync_all()?;
         fs::rename(&tmp, dir.join(&name))?;
         File::open(&dir)?.sync_all()?;
-        store.bytes = store.bytes - freed + charged;
+        store.backup_bytes = store.backup_bytes - freed + charged;
         Ok(())
     }
 
-    /// The backup `key` names, if one is held.
-    pub fn backup(&self, key: &PublicKey) -> io::Result<Option<Vec<u8>>> {
-        let store = self.store.lock().unwrap();
-        read_if_present(&store.dir.join(BACKUPS).join(hex::encode(key.to_bytes())))
+    /// The backup `key` names, if one is held and unexpired.
+    pub fn backup(&self, key: &PublicKey, now: u64) -> io::Result<Option<Vec<u8>>> {
+        let mut store = self.store.lock().unwrap();
+        let path = store.dir.join(BACKUPS).join(hex::encode(key.to_bytes()));
+        Ok(
+            held_backup(&mut store, &path, self.limits.backup_ttl_secs, now)?
+                .map(|held| held[STORED_AT..].to_vec()),
+        )
     }
 
-    /// Remove every expired entry and empty mailbox; returns the entries removed.
+    /// Remove every expired entry and backup and every empty mailbox;
+    /// returns the entries and backups removed.
     pub fn sweep(&self, now: u64) -> io::Result<usize> {
         let mut store = self.store.lock().unwrap();
         let mut removed = 0;
         for mailbox in fs::read_dir(&store.dir)? {
             let mailbox = mailbox?;
-            if !mailbox.file_type()?.is_dir() || mailbox.file_name() == BACKUPS {
+            if !mailbox.file_type()?.is_dir() {
+                continue;
+            }
+            if mailbox.file_name() == BACKUPS {
+                for backup in fs::read_dir(mailbox.path())? {
+                    let path = backup?.path();
+                    if held_backup(&mut store, &path, self.limits.backup_ttl_secs, now)?.is_none() {
+                        removed += 1;
+                    }
+                }
                 continue;
             }
             removed += expire(&mut store, &mailbox.path(), self.limits.ttl_secs, now)?.1;
@@ -546,7 +607,7 @@ async fn put_backup(
     };
     let backup = body.slice(BACKUP_HEADER..);
     match blocking(store, move |s| {
-        s.put_backup(&key, &previous, &Signature(signature), &backup)
+        s.put_backup(&key, &previous, &Signature(signature), &backup, now())
     })
     .await
     {
@@ -561,7 +622,7 @@ async fn put_backup(
         )
             .into_response(),
         Err(BackupError::StoreFull) => {
-            (StatusCode::INSUFFICIENT_STORAGE, "store full").into_response()
+            (StatusCode::INSUFFICIENT_STORAGE, "backups full").into_response()
         }
         Err(BackupError::Io(e)) => io_error(e),
     }
@@ -575,7 +636,7 @@ async fn backup(
         Ok(key) => key,
         Err(r) => return r,
     };
-    match blocking(store, move |s| s.backup(&key)).await {
+    match blocking(store, move |s| s.backup(&key, now())).await {
         Ok(Some(backup)) => ([OCTET_STREAM], backup).into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => io_error(e),
@@ -603,6 +664,8 @@ mod tests {
             mailbox_cap: 2,
             store_cap_bytes: 2 * ENTRY_FLOOR,
             ttl_secs: 10,
+            backup_cap_bytes: ENTRY_FLOOR,
+            backup_ttl_secs: 10,
         }
     }
 
@@ -701,39 +764,39 @@ mod tests {
         let dir = scratch();
         let store = CourierStore::open(dir.clone(), CourierLimits::default()).unwrap();
         let (key, first) = signed(1, &ZERO_DIGEST, b"first");
-        assert_eq!(store.backup(&key).unwrap(), None);
+        assert_eq!(store.backup(&key, 1).unwrap(), None);
         store
-            .put_backup(&key, &ZERO_DIGEST, &first, b"first")
+            .put_backup(&key, &ZERO_DIGEST, &first, b"first", 1)
             .unwrap();
-        assert_eq!(store.backup(&key).unwrap().unwrap(), b"first");
+        assert_eq!(store.backup(&key, 1).unwrap().unwrap(), b"first");
         // Signed by another key, or over other contents.
         let (_, other) = signed(2, &hash_bytes(b"first"), b"second");
         assert!(matches!(
-            store.put_backup(&key, &hash_bytes(b"first"), &other, b"second"),
+            store.put_backup(&key, &hash_bytes(b"first"), &other, b"second", 1),
             Err(BackupError::BadSignature)
         ));
         assert!(matches!(
-            store.put_backup(&key, &ZERO_DIGEST, &first, b"forged"),
+            store.put_backup(&key, &ZERO_DIGEST, &first, b"forged", 1),
             Err(BackupError::BadSignature)
         ));
         // A previous hash other than the held backup's.
         let (_, wrong) = signed(1, &[9; 32], b"second");
         assert!(matches!(
-            store.put_backup(&key, &[9; 32], &wrong, b"second"),
+            store.put_backup(&key, &[9; 32], &wrong, b"second", 1),
             Err(BackupError::NotLatest)
         ));
         let (_, second) = signed(1, &hash_bytes(b"first"), b"second");
         store
-            .put_backup(&key, &hash_bytes(b"first"), &second, b"second")
+            .put_backup(&key, &hash_bytes(b"first"), &second, b"second", 1)
             .unwrap();
-        assert_eq!(store.backup(&key).unwrap().unwrap(), b"second");
+        assert_eq!(store.backup(&key, 1).unwrap().unwrap(), b"second");
         // Neither earlier upload can be replayed over it.
         assert!(matches!(
-            store.put_backup(&key, &ZERO_DIGEST, &first, b"first"),
+            store.put_backup(&key, &ZERO_DIGEST, &first, b"first", 1),
             Err(BackupError::NotLatest)
         ));
         assert!(matches!(
-            store.put_backup(&key, &hash_bytes(b"first"), &second, b"second"),
+            store.put_backup(&key, &hash_bytes(b"first"), &second, b"second", 1),
             Err(BackupError::NotLatest)
         ));
         let backups: Vec<_> = fs::read_dir(dir.join(BACKUPS))
@@ -745,39 +808,77 @@ mod tests {
             [hex::encode(key.to_bytes())],
             "no temporary file left"
         );
-        // Backups never expire.
-        assert_eq!(store.sweep(u64::MAX).unwrap(), 0);
-        assert_eq!(store.backup(&key).unwrap().unwrap(), b"second");
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn backups_are_capped_and_count_against_the_store() {
+    fn a_backup_expires_unless_uploaded_again() {
+        let dir = scratch();
+        let store = CourierStore::open(dir.clone(), limits()).unwrap();
+        let (key, first) = signed(1, &ZERO_DIGEST, b"backup");
+        store
+            .put_backup(&key, &ZERO_DIGEST, &first, b"backup", 1)
+            .unwrap();
+        // Uploaded again over itself, it is kept a TTL from then.
+        let (_, again) = signed(1, &hash_bytes(b"backup"), b"backup");
+        store
+            .put_backup(&key, &hash_bytes(b"backup"), &again, b"backup", 10)
+            .unwrap();
+        assert_eq!(store.backup(&key, 19).unwrap().unwrap(), b"backup");
+        assert_eq!(store.backup(&key, 20).unwrap(), None);
+        // Gone, it is replaced only as the first backup, which frees the cap
+        // for it.
+        assert!(matches!(
+            store.put_backup(&key, &hash_bytes(b"backup"), &again, b"backup", 20),
+            Err(BackupError::NotLatest)
+        ));
+        store
+            .put_backup(&key, &ZERO_DIGEST, &first, b"backup", 20)
+            .unwrap();
+        // The sweep removes an expired backup and frees what it held.
+        assert_eq!(store.sweep(30).unwrap(), 1);
+        assert!(fs::read_dir(dir.join(BACKUPS)).unwrap().next().is_none());
+        let (other, signature) = signed(2, &ZERO_DIGEST, b"other");
+        store
+            .put_backup(&other, &ZERO_DIGEST, &signature, b"other", 30)
+            .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn backups_are_capped_apart_from_the_mailboxes() {
         let dir = scratch();
         let store = CourierStore::open(dir.clone(), limits()).unwrap();
         let big = vec![0; MAX_BACKUP_BYTES + 1];
         let (key, signature) = signed(1, &ZERO_DIGEST, &big);
         assert!(matches!(
-            store.put_backup(&key, &ZERO_DIGEST, &signature, &big),
+            store.put_backup(&key, &ZERO_DIGEST, &signature, &big, 1),
             Err(BackupError::TooLarge)
         ));
-        store.post(&Address([1; 32]), b"proof", 1).unwrap();
         let (key, signature) = signed(1, &ZERO_DIGEST, b"first");
         store
-            .put_backup(&key, &ZERO_DIGEST, &signature, b"first")
+            .put_backup(&key, &ZERO_DIGEST, &signature, b"first", 1)
             .unwrap();
-        // The store is full, but a backup replaced frees what it held.
+        // The backups are full, but a backup replaced frees what it held.
         let (other, signature) = signed(2, &ZERO_DIGEST, b"other");
         assert!(matches!(
-            store.put_backup(&other, &ZERO_DIGEST, &signature, b"other"),
+            store.put_backup(&other, &ZERO_DIGEST, &signature, b"other", 1),
             Err(BackupError::StoreFull)
         ));
         let (_, signature) = signed(1, &hash_bytes(b"first"), b"second");
         store
-            .put_backup(&key, &hash_bytes(b"first"), &signature, b"second")
+            .put_backup(&key, &hash_bytes(b"first"), &signature, b"second", 1)
             .unwrap();
-        // Reopened, the store counts the backup again, and drops an
-        // interrupted one.
+        // They leave the mailboxes their whole cap, and the reverse.
+        for i in 0..2 {
+            store.post(&Address([i; 32]), b"proof", 1).unwrap();
+        }
+        let (_, signature) = signed(1, &hash_bytes(b"second"), b"third");
+        store
+            .put_backup(&key, &hash_bytes(b"second"), &signature, b"third", 1)
+            .unwrap();
+        // Reopened, the store counts each again, and drops an interrupted
+        // backup.
         drop(store);
         fs::write(dir.join(BACKUPS).join(".tmp-leftover"), b"partial").unwrap();
         let store = CourierStore::open(dir.clone(), limits()).unwrap();
@@ -785,6 +886,11 @@ mod tests {
         assert!(matches!(
             store.post(&Address([2; 32]), b"x", 2),
             Err(PostError::StoreFull)
+        ));
+        let (_, signature) = signed(2, &ZERO_DIGEST, b"other");
+        assert!(matches!(
+            store.put_backup(&other, &ZERO_DIGEST, &signature, b"other", 2),
+            Err(BackupError::StoreFull)
         ));
         fs::remove_dir_all(dir).unwrap();
     }

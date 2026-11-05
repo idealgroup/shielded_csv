@@ -874,10 +874,17 @@ async fn a_wallet_is_restored_from_its_words_and_its_backup() {
         .unwrap();
     alice.back_up().await.unwrap();
     let key = alice.wallet().backup_key();
-    let held = courier.backup(&key).unwrap().unwrap();
+    let held = || {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        courier.backup(&key, now).unwrap().unwrap()
+    };
+    let first = held();
     // Nothing changed, nothing is uploaded.
     alice.back_up().await.unwrap();
-    assert_eq!(courier.backup(&key).unwrap().unwrap(), held);
+    assert_eq!(held(), first);
 
     // Restored from the words: the same account, balance, addresses,
     // history and pending sigil with its receipt.
@@ -912,7 +919,7 @@ async fn a_wallet_is_restored_from_its_words_and_its_backup() {
     ));
     restored.new_address().await.unwrap();
     restored.back_up().await.unwrap();
-    assert_ne!(courier.backup(&key).unwrap().unwrap(), held);
+    assert_ne!(held(), first);
 
     // The copy left behind, moved on its own way, cannot replace that
     // backup with its own.
@@ -933,6 +940,22 @@ async fn a_wallet_is_restored_from_its_words_and_its_backup() {
     .unwrap();
     reopened.new_address().await.unwrap();
     reopened.back_up().await.unwrap();
+    assert_eq!(restore(&words).await.unwrap().wallet(), reopened.wallet());
+
+    // A session uploads the backup once even when nothing changed, so the
+    // courier keeps it.
+    let before = held();
+    let storage = MemoryStorage::new();
+    storage.save(&reopened.wallet().to_keyfile()).await.unwrap();
+    let mut unchanged = WalletService::open(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    unchanged.back_up().await.unwrap();
+    assert_ne!(held(), before, "uploaded again");
     assert_eq!(restore(&words).await.unwrap().wallet(), reopened.wallet());
     std::fs::remove_dir_all(dir).unwrap();
 }
