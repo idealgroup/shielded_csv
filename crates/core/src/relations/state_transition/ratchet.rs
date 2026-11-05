@@ -439,6 +439,85 @@ mod tests {
         assert_eq!(account.state, claimed);
     }
 
+    /// The latest landing consensus admits, at `A = B`, is still
+    /// ratchetable. The wallet anchors its sigil at the root `t` its stored
+    /// exclusion range ends at; ingest takes the sigil while `n − t <= A`,
+    /// and the publication rule composes the range with the landing while
+    /// `n − t <= B`. Landing at `n − t = A = B` ratchets; one block later
+    /// ingest has already refused the sigil as stale.
+    #[test]
+    fn ratchets_a_sigil_landing_a_equal_to_b_blocks_after_its_range() {
+        let b = 3;
+        let seed = IDSeed([5u8; 32]);
+        let (id, finalised) = crate::testing::genesis_account_at(seed, StateRoot::genesis());
+        let blind = 7u128;
+        // A vRPC at `A = B = b` with one filler block (ordinal 1), the range
+        // from the genesis anchor to it, and the sigil signed against the
+        // range's root, then `fillers` more blocks before the sigil's.
+        let land_after = |fillers: u32| {
+            let mut vrpc = crate::vrpc::FullVrpc::new(crate::vrpc::VrpcConfig {
+                uniqueness_window: b,
+                max_anchor_age: b,
+                retention: 4 * b,
+            });
+            vrpc.ingest_block(
+                1,
+                [crate::testing::bundle(&[crate::testing::sigil(1_000_000)])],
+            );
+            let exclusion = vrpc
+                .range_non_inclusion(
+                    Nullifier::from(finalised.state.pubkey),
+                    &StateRoot::genesis(),
+                )
+                .expect("a real range within retention");
+            let sigil = id
+                .genesis_privkey()
+                .sign_account_state(&finalised.state.commit(blind), exclusion.root.digest());
+            for k in 0..fillers {
+                let now = vrpc.non_inclusion(Nullifier::RESERVED).root;
+                let filler = crate::testing::sigil_anchored(1_000_001 + u128::from(k), now);
+                vrpc.ingest_block(2 + k, [crate::testing::bundle(&[filler])]);
+            }
+            let accepted = vrpc
+                .ingest_block(2 + fillers, [crate::testing::bundle(&[sigil])])
+                .accepted;
+            (vrpc, exclusion, sigil, accepted)
+        };
+
+        // `n − t = A + 1`: never lands, so there is nothing to ratchet.
+        assert_eq!(land_after(b).3, 0);
+
+        // `n − t = A = B`: lands, with a publication gap of `B − 1`.
+        let (vrpc, exclusion, sigil, accepted) = land_after(b - 1);
+        assert_eq!(accepted, 1);
+        let publication = vrpc
+            .inclusion(sigil.nullifier())
+            .expect("sigil was ingested");
+        let covered_through = exclusion.range.tip_ordinal().unwrap();
+        assert_eq!(publication.block.ordinal - covered_through, u64::from(b));
+        let publication_root = publication.root;
+        let claimed = crate::testing::advanced_account_state(
+            &finalised.state,
+            id.ephemeral_privkey(2).derive_pubkey(),
+            publication_root,
+        );
+        let ledger_consistency = vrpc
+            .root_consistency_between(&StateRoot::genesis(), &publication_root)
+            .expect("a proof from the genesis root");
+        let account = ratchet(
+            finalised.clone(),
+            claimed.clone(),
+            blind,
+            sigil,
+            evidence(&vrpc, exclusion, &publication_root),
+            publication,
+            ledger_consistency,
+            b,
+        )
+        .unwrap();
+        assert_eq!(account.state, claimed);
+    }
+
     #[test]
     fn ratchet_shifts_keys_and_finalises_sent_coins() {
         let seed = IDSeed([5u8; 32]);

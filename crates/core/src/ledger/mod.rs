@@ -1756,6 +1756,58 @@ mod tests {
         assert!(!node.anchor_is_fresh(&StateRoot::genesis().digest()));
     }
 
+    /// Scan a bundle into block `n = 1`, anchored one root back (`n − a = 1`,
+    /// the tightest anchor), then scan the same bytes again — as a DA
+    /// reorganisation does — beside a fresh filler in each later block up
+    /// to `n + B`. Before `n + B` the replay is refused as spent. Returns
+    /// whether the replay lands at `n + B`, where its nullifier has left the
+    /// window, and the root after that block. A pair outside `A <= B` needs
+    /// the unchecked constructor.
+    fn replay_at_n_plus_b(max_anchor_age: u32, b: u32, retention: u32) -> (bool, StateRoot) {
+        let config = LedgerConfig {
+            consensus: Consensus::new(max_anchor_age, b),
+            ..LedgerConfig::with_retention(b, retention)
+        };
+        let mut node: Ledger<Pruned> = if config.check_bounds().is_ok() {
+            Ledger::new(config)
+        } else {
+            Ledger::new_for_testing(config)
+        };
+        let anchor = node.root().digest();
+        let replayed = bundle(&[fresh_sigil(1, anchor)]);
+        let nullifier = fresh_sigil(1, anchor).nullifier();
+        assert_eq!(node.ingest_block(1, [replayed.clone()]).accepted, 1);
+        for k in 1..b {
+            // Block `n + k` is still within both bounds: spent, and fresh.
+            assert!(node.nullifier_is_spent(&nullifier));
+            assert!(node.anchor_is_fresh(&anchor));
+            let filler = bundle(&[fresh_sigil(1_000 + u128::from(k), node.root().digest())]);
+            let outcome = node.ingest_block(1 + k, [filler, replayed.clone()]);
+            assert_eq!((outcome.accepted, outcome.rejected), (1, 1));
+        }
+        // Block `n + B`: the first whose window no longer holds block `n`.
+        assert!(!node.nullifier_is_spent(&nullifier));
+        let filler = bundle(&[fresh_sigil(2_000, node.root().digest())]);
+        let outcome = node.ingest_block(1 + b, [filler, replayed]);
+        (outcome.accepted == 2, outcome.root)
+    }
+
+    /// Re-scan idempotence holds at `A = B`: the replay leaves the window in
+    /// the same block its anchor goes stale, whatever the retention. At
+    /// `A = B + 1` the anchor is still fresh there and the bundle lands
+    /// twice, which is why `Consensus::check_bounds` refuses `A > B`.
+    #[test]
+    fn a_rescanned_bundle_never_lands_twice_at_a_equal_to_b() {
+        for b in 1..=3 {
+            let (landed, minimal) = replay_at_n_plus_b(b, b, b);
+            assert!(!landed);
+            let (landed, retained) = replay_at_n_plus_b(b, b, b + 3);
+            assert!(!landed);
+            assert_eq!(minimal, retained);
+            assert!(replay_at_n_plus_b(b + 1, b, b).0);
+        }
+    }
+
     /// The production constructors refuse a config outside
     /// `1 <= A <= B <= retention`: `new` panics, and `open` returns
     /// `InvalidInput` without creating the data directory.

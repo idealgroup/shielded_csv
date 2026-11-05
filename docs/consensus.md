@@ -127,7 +127,9 @@ skip the check, through `Ledger::new_for_testing` and its siblings (compiled
 for tests and the `testing` feature), to keep the default `A` with a small `B`
 or to isolate window expiry from anchor freshness. Lifetime
 uniqueness never depends on `A`, but two other rules need `A ≤ B`, both tight at
-`A = B`:
+`A = B` (tested at that boundary by
+`a_rescanned_bundle_never_lands_twice_at_a_equal_to_b` and
+`ratchets_a_sigil_landing_a_equal_to_b_blocks_after_its_range`):
 
 - **Reorg idempotence.** A bundle from block `n`, anchored at `a`, scanned again
   at `n'` after a DA reorganisation (see below) is refused as spent while
