@@ -2089,9 +2089,9 @@ function useInvite() {
   return [notice, setNotice];
 }
 
-// The wallet's 12 words, read from its keyfile, in the same grid, and the
-// wallet file: the words alone do not restore a balance yet (it lives in
-// the file), and this browser's storage can be cleared.
+// The wallet's 12 words, read from its keyfile, in the same grid: with the
+// encrypted backup at the courier they restore the wallet. The wallet file
+// restores it without the courier.
 // The words stay in the grid while the modal closes, so it does not
 // collapse as it fades.
 function BackupWords() {
@@ -2112,7 +2112,7 @@ function BackupWords() {
         onClose={() => setOpen(false)}
         initialFocusRef={shown}
         title="Your 12 backup words"
-        description="Save the wallet file too: the words alone don't restore the balance. Anyone with either can spend it."
+        description="These words restore this wallet from its encrypted backup. Anyone with them can spend it."
         footer={
           <>
             <PressDepth onClick={() => wallet.saveKeyfile().catch(() => {})}>Save wallet file</PressDepth>
@@ -2408,7 +2408,12 @@ function App() {
     let cancelled = false;
     let timer = null;
     opened.then(
-      () => !cancelled && refresh(),
+      () => {
+        if (cancelled) return;
+        // Ask the browser not to evict the wallet when it runs short of space.
+        navigator.storage?.persist?.().catch(() => {});
+        refresh();
+      },
       (e) => {
         if (cancelled) return;
         // A wallet stored here stays on screen with the reason and Retry:
@@ -2678,6 +2683,11 @@ function App() {
                 try {
                   opened = wallet.initialize(words);
                   await opened;
+                  // As for a file: what was shown was another wallet's.
+                  setBalance(null);
+                  setTransfers([]);
+                  updateQueued(() => []);
+                  updateRequests(() => []);
                   setRequest("");
                   setScreen("wallet");
                 } catch (e) {
