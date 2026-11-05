@@ -152,8 +152,9 @@ data_dir = ".data/faucet"
 # Minted once into a new faucet wallet: unbacked demo issuance, like
 # `wallet mint` (default 2100000000000000, 21 million BTC)
 #total = 2100000000000000
-# Paid per claim (default 10000000000, 100 BTC)
-#amount = 10000000000
+# Paid per claim, in the wallet's unit (default 100: ₿ 100, what a new
+# wallet starts with when there is no faucet)
+#amount = 100
 # The courier a claim's payment request must name, where the faucet delivers;
 # unset: the wallet's courier ([wallet] courier, else [courier] addr)
 #courier = "http://127.0.0.1:8110"
