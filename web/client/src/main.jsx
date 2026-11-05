@@ -35,7 +35,9 @@ import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, TEXT_
 const CACHE_KEY = "glass_app_cache";
 const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
 // Requests made with an amount, newest first:
-// `[{ request, address, amount, memo, created, paid }]`.
+// `[{ request, address, amount, memo, created, paid, payments }]`, where
+// `payments` is what each transfer to it brought, by transfer id, and `paid`
+// their sum.
 const REQUESTS_KEY = "glass_requests";
 // The request Request shows, kept across tabs and reloads (its `request`).
 const SHOWN_REQUEST_KEY = "glass_shown_request";
@@ -1619,12 +1621,13 @@ function Typed({ text }) {
   );
 }
 
-// How much of a request has arrived: it has an address of its own, so the
-// payments received on that address answer it.
-function requestPaid(entry, transfers) {
-  return transfers
-    .filter((t) => t.direction === "INCOMING" && t.counterparty === entry.address)
-    .reduce((sum, t) => sum + Number(t.amount), 0);
+// `entry` with the payments among `transfers` it has not kept yet: it has an
+// address of its own, so the payments received on that address answer it.
+function withPayments(entry, transfers) {
+  const fresh = transfers.filter((t) => t.direction === "INCOMING" && t.counterparty === entry.address && !(t.id in (entry.payments ?? {})));
+  if (!fresh.length) return entry;
+  const payments = { ...entry.payments, ...Object.fromEntries(fresh.map((t) => [t.id, Number(t.amount)])) };
+  return { ...entry, payments, paid: Object.values(payments).reduce((sum, amount) => sum + amount, 0) };
 }
 
 function requestState(entry) {
@@ -1799,11 +1802,11 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onC
               <CourierMenu
                 courier={courier}
                 label={via(shown) ? hostOf(via(shown)) : "No courier"}
-                onPick={async (url) => {
-                  await wallet.setCourier(url);
+                onPick={(url) => {
+                  const rewritten = wallet.setCourier(url);
                   setCourierState(wallet.courier());
                   showOnly(null);
-                  onCourier();
+                  rewritten.then(onCourier, () => {});
                 }}
               />
             </motion.span>
@@ -2579,8 +2582,8 @@ function App() {
   // hands out is the latest twenty transfers, and a request stays paid.
   useEffect(() => {
     updateRequests((list) => {
-      const paid = list.map((entry) => Math.max(entry.paid ?? 0, requestPaid(entry, transfers)));
-      return paid.every((p, i) => p === (list[i].paid ?? 0)) ? list : list.map((entry, i) => ({ ...entry, paid: paid[i] }));
+      const next = list.map((entry) => withPayments(entry, transfers));
+      return next.every((entry, i) => entry === list[i]) ? list : next;
     });
   }, [transfers]);
   // `replaces`: the request on show it was asked from, which leaves the list

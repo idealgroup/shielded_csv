@@ -691,21 +691,22 @@ function withCourier(request) {
 }
 
 // Name `url` as the courier new requests name, or none (`null`), and
-// remember it. The requests issued ahead are rewritten to name it at once,
-// on the same addresses, once the wasm has loaded (the menu is live before);
-// the wallet itself takes it up in its queue, behind whatever the background
-// cycle is doing.
-async function setCourier(url) {
-  await ensureReady();
+// remember it at once. The requests issued ahead are rewritten to name it,
+// on the same addresses, once the wasm has loaded (the menu is live before),
+// which the returned promise waits for; the wallet itself takes it up in its
+// queue, behind whatever the background cycle is doing.
+function setCourier(url) {
   const chosen = url ? url.replace(/\/+$/, "") : null;
   network.courier = chosen;
   localStorage.setItem(COURIER_KEY, JSON.stringify({ courier: chosen }));
   if (chosen) localStorage.setItem(COURIERS_KEY, JSON.stringify(couriersUsed()));
-  try {
-    const { request, requests = [request], chain } = JSON.parse(sessionStorage.getItem(NEXT_REQUEST_KEY));
-    if (chain === network.chain) keepIssued(requests.filter(Boolean).map(withCourier));
-  } catch {}
-  serialized(() => requireWallet().set_courier(chosen ?? undefined)).catch(() => {});
+  return ensureReady().then(() => {
+    try {
+      const { request, requests = [request], chain } = JSON.parse(sessionStorage.getItem(NEXT_REQUEST_KEY));
+      if (chain === network.chain) keepIssued(requests.filter(Boolean).map(withCourier));
+    } catch {}
+    serialized(() => requireWallet().set_courier(chosen ?? undefined)).catch(() => {});
+  });
 }
 
 // A payment request for `amount` (none: any amount), with an optional note the payer sees, on
