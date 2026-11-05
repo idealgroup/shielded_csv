@@ -2845,6 +2845,16 @@ function App() {
     if (early) selectTab(early.value);
   }, []);
 
+  // What this browser kept for another wallet: its queued payments, the
+  // requests it asked and was sent, and its contact card.
+  const forget = () => {
+    updateQueued(() => []);
+    updateRequests(() => []);
+    updateRequested(() => []);
+    updateDismissed(() => []);
+    writeJson(CARD_KEY, null);
+  };
+
   const create = () => {
     opened = prepared ?? wallet.createWallet();
     prepared = null;
@@ -2854,11 +2864,17 @@ function App() {
     setBalance(wallet.DEMO_STARTING_BALANCE);
     setTransfers([]);
     writeCache({ balance: wallet.DEMO_STARTING_BALANCE, transfers: [] });
-    updateQueued(() => []);
-    updateRequests(() => []);
-    updateRequested(() => []);
-    updateDismissed(() => []);
-    writeJson(CARD_KEY, null);
+    forget();
+    setRequest("");
+    setScreen("wallet");
+  };
+
+  // A wallet restored in place of the one shown: what was shown was that
+  // other wallet's, and what it kept here too.
+  const restored = () => {
+    setBalance(null);
+    setTransfers([]);
+    forget();
     setRequest("");
     setScreen("wallet");
   };
@@ -2937,35 +2953,19 @@ function App() {
               restoring={earlyTap === "I already have a wallet"}
               onCreate={create}
               onRestoreFile={async (file) => {
-            try {
-              opened = wallet.restoreKeyfile(file);
-              await opened;
-              // The balance, history, queue and requests shown were another
-              // wallet's.
-              setBalance(null);
-              setTransfers([]);
-              updateQueued(() => []);
-              updateRequests(() => []);
-              updateRequested(() => []);
-              updateDismissed(() => []);
-              writeJson(CARD_KEY, null);
-              setRequest("");
-              setScreen("wallet");
-            } catch (e) {
-              throw new Error(uiError(e, "This file is not a wallet"));
-            }
-          }}
-          onRestore={async (words) => {
+                try {
+                  opened = wallet.restoreKeyfile(file);
+                  await opened;
+                  restored();
+                } catch (e) {
+                  throw new Error(uiError(e, "This file is not a wallet"));
+                }
+              }}
+              onRestore={async (words) => {
                 try {
                   opened = wallet.initialize(words);
                   await opened;
-                  // As for a file: what was shown was another wallet's.
-                  setBalance(null);
-                  setTransfers([]);
-                  updateQueued(() => []);
-                  updateRequests(() => []);
-                  setRequest("");
-                  setScreen("wallet");
+                  restored();
                 } catch (e) {
                   throw new Error(uiError(e, "Could not unlock wallet"));
                 }
