@@ -14,7 +14,7 @@ const SEEN = "glass_push_seen";
 const PENDING = "glass_chat_pending_pushes";
 const proof = (serial) => ({ kind: "proof", box: `box-${serial}`, from_key: "b".repeat(64), from: "bob@test.invalid" });
 
-function fixture({ stored = new Map(), locked = false, open, contacts = {}, answerAsk = async () => {} } = {}) {
+function fixture({ stored = new Map(), locked = false, open, contacts = {}, answerAsk = async () => {}, extra = {} } = {}) {
   const credited = [];
   let wallet = locked ? null : {};
   const fault = { key: null };
@@ -35,6 +35,8 @@ function fixture({ stored = new Map(), locked = false, open, contacts = {}, answ
     emitWalletEvent() {}, keepContacts() {}, sendOwnCard: async () => {},
     takeIn() {}, safeRead: () => null, payLate: async () => false,
     answerAsk, asked: new Map(), canWork: () => true, noteHandled() {}, TG: false,
+    isCourierContact: (addr) => /^c:[0-9a-f]{64}$/.test(String(addr || "")),
+    ...extra,
   });
   vm.runInContext(production, context);
   return {
@@ -191,4 +193,67 @@ test("backup retains staged payloads without serials from the old app", async ()
   await restored.context.handlePush(proof(121), 21);
   assert.deepEqual(restored.credited, ["box-21", "box-121"]);
   assert.equal(restored.pending().length, 0);
+});
+
+// A card sealed to a key this wallet does not hold (the sender tapped a link
+// from an earlier wallet of ours): it still pairs, under the sender's
+// claimed key, and our card goes back to them.
+function pairing(initial = {}, open) {
+  let contacts = { ...initial };
+  const sent = [];
+  const failing = async () => { const e = new Error("bad tag"); e.name = "OperationError"; throw e; };
+  const f = fixture({
+    contacts,
+    open: open || failing,
+    extra: {
+      chatContacts: () => contacts,
+      keepContacts: (all) => { contacts = all; },
+      sendOwnCard: async (addr, contact) => { sent.push([addr, contact.key]); },
+    },
+  });
+  return { ...f, sent, contacts: () => contacts };
+}
+const julioKey = "d".repeat(64);
+const julioCard = (serial, box = "sealed-to-old-key") => ({ kind: "card", box, from_key: julioKey, from: "julio@test.invalid", name: "Julio" });
+
+test("a card that does not open still pairs, unproven, and our card goes back", async () => {
+  const f = pairing();
+  await f.context.handlePush(julioCard(1), 1);
+  const julio = f.contacts()["julio@test.invalid"];
+  assert.equal(julio.name, "Julio");
+  assert.equal(julio.key, julioKey);
+  assert.equal(julio.unproven, true);
+  assert.deepEqual(f.sent, [["julio@test.invalid", julioKey]]);
+  assert.equal(f.pending().length, 0);
+});
+
+test("an unproven key moves no contact to another address", async () => {
+  const f = pairing({ "julio@test.invalid": { name: "Julio", key: julioKey, unproven: true } }, async () => ({ proof: "p" }));
+  await f.context.handlePush({ kind: "proof", box: "b", from_key: julioKey, from: "mallory@test.invalid" }, 2);
+  assert.ok(f.contacts()["julio@test.invalid"], "Julio stays where he is");
+  assert.equal(f.contacts()["mallory@test.invalid"], undefined);
+});
+
+test("a box that opens under the claimed key proves it", async () => {
+  const f = pairing({ "julio@test.invalid": { name: "Julio", key: julioKey, unproven: true } }, async () => ({ proof: "p" }));
+  await f.context.handlePush({ kind: "proof", box: "b", from_key: julioKey, from: "julio@test.invalid" }, 3);
+  assert.equal(f.contacts()["julio@test.invalid"].unproven, false);
+});
+
+test("a known contact's card on a new key gets our card back, once", async () => {
+  const oldKey = "e".repeat(64);
+  const opened = async () => ({ key: julioKey, name: "Julio", addr: "julio@test.invalid" });
+  const f = pairing({ "julio@test.invalid": { name: "Julio", key: oldKey } }, opened);
+  await f.context.handlePush(julioCard(4, "opens"), 4);
+  assert.equal(f.contacts()["julio@test.invalid"].key, julioKey);
+  assert.deepEqual(f.sent, [["julio@test.invalid", julioKey]]);
+  await f.context.handlePush(julioCard(5, "opens"), 5);
+  assert.equal(f.sent.length, 1, "the same key again asks nothing");
+});
+
+test("our own key in a card that does not open pairs nothing", async () => {
+  const f = pairing();
+  await f.context.handlePush({ ...julioCard(6), from_key: "my-key" }, 6);
+  assert.deepEqual(f.contacts(), {});
+  assert.deepEqual(f.sent, []);
 });

@@ -580,6 +580,24 @@ and Create makes a wallet inside the app.
   wallet behind it may be a fresh app on a known key (after `/wallet`, or
   restored from an older backup) with no contacts of its own. Forwarding is
   the one flow: there is no `mailto:` form of the card.
+- **A card outlives the wallet that made it.** A card link, or a card kept
+  in a chat, names the key of the wallet that minted it; the owner may have
+  a newer one since (a fresh app, a fresh group). Two things keep such a
+  card from pairing the reader with nobody:
+  - The bridge hands out the owner's current card. When someone comes
+    through a card's link, or forwards a card, the bridge looks at the
+    owner's newest wallet app (the one a relay would reach) and pushes its
+    latest link's card instead, or a card for the latest key its calls
+    showed (`newest_card`). The saved card goes when it has that key or the
+    bridge knows of nothing newer.
+  - The wallet pairs from a card it cannot open. A sealed card that does
+    not open was sealed to a key this wallet does not hold; the sender's
+    address and key travel in clear beside it, so the sender becomes a
+    contact anyway, marked `unproven`, and the wallet's own card goes back
+    under that key. The sender's wallet sees a known contact on a new key
+    and sends its card again, once; that one opens and brings the spare
+    request. An `unproven` key never moves a contact to another address,
+    and the first box from the sender that opens under it clears the mark.
 - **Starting over means leaving the group.** Deleting a chat is local to a
   phone: the owner stays a member, so the bridge still takes that group
   for their wallet, and a card link they tap next only adds the contact

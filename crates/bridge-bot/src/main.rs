@@ -437,6 +437,7 @@ impl Bridge {
             }
         };
         if let Some(card) = offer {
+            let card = self.current_card(card).await;
             let name = card.name.clone();
             self.push_contact(app, &card).await;
             eprintln!(
@@ -462,6 +463,73 @@ impl Bridge {
             }
         }
         Ok(found)
+    }
+
+    /// The card to hand someone who came through a card's link: the card
+    /// of its owner's newest wallet, which may not be the one that minted
+    /// the link (a link outlives the wallet that made it: the owner took a
+    /// fresh app, or a fresh group). A card for a key no wallet of theirs
+    /// still holds would pair the joiner with nobody. Of the newest app, its
+    /// latest link's card (it carries a spare request), else a card for the
+    /// latest key it showed; the saved card when that is the same key, or
+    /// when the bridge knows nothing newer.
+    async fn current_card(&mut self, saved: Card) -> Card {
+        let Some(owner) = self.owner_by_addr(&saved.addr).await else {
+            return saved;
+        };
+        let Some(app) = self.newest_app(&owner).await else {
+            return saved;
+        };
+        let Ok(updates) = self
+            .ctx
+            .get_webxdc_status_updates(app, StatusUpdateSerial::new(0))
+            .await
+        else {
+            return saved;
+        };
+        let items: Vec<Value> = serde_json::from_str(&updates).unwrap_or_default();
+        let name = saved.name.clone();
+        let (card, swapped) = newest_card(&items, saved, &self.invite);
+        if swapped {
+            eprintln!(
+                "bridge: {name}'s link is from an earlier wallet; their newest one's card goes instead"
+            );
+        }
+        card
+    }
+
+    /// The owner's newest wallet: the latest app in their wallet chat, found
+    /// as relays find it, without making a chat.
+    async fn newest_app(&mut self, owner: &Contact) -> Option<MsgId> {
+        if let Some(home) = self.wallets.get(&owner.id).copied()
+            && self.peer_of(home).await.is_ok_and(|p| p.id == owner.id)
+            && let Ok(Some(app)) = self.find_app(home).await
+        {
+            return Some(app);
+        }
+        let list = Chatlist::try_load(&self.ctx, 0, None, Some(owner.id))
+            .await
+            .ok()?;
+        let mut single = None;
+        for i in 0..list.len() {
+            let chat_id = list.get_chat_id(i).ok()?;
+            let Ok(chat) = Chat::load_from_db(&self.ctx, chat_id).await else {
+                continue;
+            };
+            if !matches!(chat.typ, Chattype::Single | Chattype::Group)
+                || !self.peer_of(chat_id).await.is_ok_and(|p| p.id == owner.id)
+            {
+                continue;
+            }
+            match (chat.typ, self.find_app(chat_id).await.ok().flatten()) {
+                (Chattype::Group, Some(app)) => return Some(app),
+                (Chattype::Single, Some(app)) => {
+                    single.get_or_insert(app);
+                }
+                _ => {}
+            }
+        }
+        single
     }
 
     /// A wallet group of the owner's other than `except`: one with an app,
@@ -552,6 +620,7 @@ impl Bridge {
             app
         };
         if let Some(card) = offer {
+            let card = self.current_card(card).await;
             let name = card.name.clone();
             self.push_contact(app, &card).await;
             eprintln!(
@@ -1228,6 +1297,8 @@ impl Bridge {
                 .await?;
                 return Ok(());
             }
+            // An old card, kept in a chat, may name an earlier wallet.
+            let contact = self.current_card(contact).await;
             self.push_contact(app, &contact).await;
             return Ok(());
         }
@@ -1421,6 +1492,40 @@ fn keys_in(call: &Value) -> Vec<String> {
     keys
 }
 
+/// The card of the wallet behind an app's update stream (`items`, oldest
+/// first), in place of `saved`: its latest link's card for the same owner
+/// (with the spare request it carries), else a card for the latest key its
+/// calls showed. `saved` stays when the stream shows no key or the same
+/// one; the flag says whether it was swapped.
+fn newest_card(items: &[Value], saved: Card, invite: &str) -> (Card, bool) {
+    let calls: Vec<&Value> = items
+        .iter()
+        .rev()
+        .map(|item| &item["payload"])
+        .filter(|p| p.get("req").is_some())
+        .collect();
+    let linked = calls.iter().find_map(|p| {
+        (p["call"].as_str() == Some("link"))
+            .then(|| p["args"][0]["card"].as_str().and_then(parse_card))
+            .flatten()
+            .filter(|c| c.key.is_some() && c.addr.eq_ignore_ascii_case(&saved.addr))
+    });
+    let current = linked.or_else(|| {
+        let key = calls.iter().find_map(|p| keys_in(p).pop())?;
+        Some(Card {
+            name: saved.name.clone(),
+            addr: saved.addr.clone(),
+            key: Some(key),
+            bridge: Some(invite.to_owned()),
+            request: None,
+        })
+    });
+    match current {
+        Some(card) if card.key != saved.key => (card, true),
+        _ => (saved, false),
+    }
+}
+
 /// The address an invite link is for: its `a=` parameter.
 fn invite_addr(invite: &str) -> Option<String> {
     invite
@@ -1555,6 +1660,55 @@ mod tests {
             Some("bridge@nine.testrun.org")
         );
         assert_eq!(invite_addr("https://i.delta.chat/#ABCD&v=3"), None);
+    }
+
+    /// A link minted by an earlier wallet hands out the newest wallet's
+    /// card: its latest link's (with the spare request), else one for the
+    /// latest key it showed. The same key, or no key known, keeps the saved
+    /// card.
+    #[test]
+    fn a_link_hands_out_the_newest_wallets_card() {
+        let mossy = "mossy@nine.testrun.org";
+        let (old, new, newer) = ("aa".repeat(32), "bb".repeat(32), "cc".repeat(32));
+        let line = |key: &str| {
+            card("mossy", mossy, key, INVITE)
+                .lines()
+                .find(|l| l.starts_with(CARD_PREFIX))
+                .expect("card line")
+                .to_owned()
+        };
+        let saved = || parse_card(&line(&old)).expect("old card");
+        let item = |payload: Value| json!({ "serial": 1, "payload": payload });
+        let link = |key: &str| {
+            item(json!({ "req": "x", "call": "link", "args": [{ "card": line(key) }] }))
+        };
+        let relay = |key: &str| {
+            item(
+                json!({ "req": "y", "call": "relay", "args": [{ "to": "z", "payload": { "kind": "card", "from_key": key } }] }),
+            )
+        };
+        let http = item(json!({ "req": "w", "call": "http", "args": [{ "url": "u" }] }));
+        let pushed = item(json!({ "push": { "me": mossy } }));
+
+        // The newest wallet minted a link: its card, whatever came after.
+        let (card, swapped) =
+            newest_card(&[link(&new), http.clone(), pushed.clone()], saved(), INVITE);
+        assert!(swapped);
+        assert_eq!(card.key.as_deref(), Some(new.as_str()));
+        assert_eq!(card.addr, mossy);
+        // No link: a card for the latest key its calls showed.
+        let (card, swapped) = newest_card(&[relay(&new), relay(&newer)], saved(), INVITE);
+        assert!(swapped);
+        assert_eq!(card.key.as_deref(), Some(newer.as_str()));
+        assert_eq!(card.bridge.as_deref(), Some(INVITE));
+        // The same key: the saved card, with its request.
+        let (card, swapped) = newest_card(&[link(&old)], saved(), INVITE);
+        assert!(!swapped);
+        assert_eq!(card, saved());
+        // Nothing known: the saved card.
+        let (card, swapped) = newest_card(&[http, pushed], saved(), INVITE);
+        assert!(!swapped);
+        assert_eq!(card, saved());
     }
 
     /// A person reached through a card or page link shares only their

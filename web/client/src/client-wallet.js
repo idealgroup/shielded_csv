@@ -1693,9 +1693,10 @@ async function onBridgePush(push) {
   const from = String(push.from || "");
   let contact = chatContacts()[from];
   // A known key under a new address: the contact moved (Delta Chat keeps
-  // the key when an address changes); the entry follows them.
+  // the key when an address changes); the entry follows them. A key that is
+  // only claimed (`unproven`, see pairFromUnopenedCard) moves nothing.
   if (!contact && from) {
-    const moved = Object.entries(chatContacts()).find(([, c]) => c.key && c.key === push.from_key);
+    const moved = Object.entries(chatContacts()).find(([, c]) => c.key && !c.unproven && c.key === push.from_key);
     if (moved) {
       const next = { ...chatContacts() };
       delete next[moved[0]];
@@ -1705,15 +1706,23 @@ async function onBridgePush(push) {
       emitWalletEvent({ type: "contacts_changed" });
     }
   }
-  // Invalid ciphertext is discarded so it cannot block later messages.
+  // Invalid ciphertext is discarded so it cannot block later messages; a
+  // card that does not open still pairs (pairFromUnopenedCard).
   let payload;
   try {
     payload = await open(push.from_key, push.kind, push.box);
   } catch (e) {
-    if (["OperationError", "InvalidCharacterError", "SyntaxError", "DataError"].includes(e?.name)) return;
-    throw e;
+    if (!["OperationError", "InvalidCharacterError", "SyntaxError", "DataError"].includes(e?.name)) throw e;
+    if (push.kind === "card") await pairFromUnopenedCard(from, push);
+    return;
   }
   if (!payload || typeof payload !== "object") return;
+  // A box that opens under `from_key` was sealed by whoever holds it: a
+  // claimed key is proven now.
+  if (contact?.unproven && contact.key === push.from_key) {
+    contact = { ...contact, unproven: false };
+    keepContacts({ ...chatContacts(), [from]: contact });
+  }
   // A signed request from someone not yet a contact: trusted on first use
   // under the key that signed it, as a card would be (their bridge is not
   // known until a card comes).
@@ -1744,10 +1753,14 @@ async function onBridgePush(push) {
     const inbox = isCourierContact(addr) ? (inboxOf(payload.inbox) ?? known?.inbox ?? null) : undefined;
     keepContacts({
       ...chatContacts(),
-      [addr]: { ...known, name: known?.named ? known.name : String(payload.name || known?.name || push.name || addr).slice(0, 64), key: payload.key, bridge: payload.bridge || known?.bridge || null, carded: true, spare, ...(inbox !== undefined ? { inbox } : {}) },
+      [addr]: { ...known, name: known?.named ? known.name : String(payload.name || known?.name || push.name || addr).slice(0, 64), key: payload.key, bridge: payload.bridge || known?.bridge || null, carded: true, spare, unproven: false, ...(inbox !== undefined ? { inbox } : {}) },
     });
     emitWalletEvent({ type: "contacts_changed" });
     if (isCourierContact(addr) && !known?.inbox && inbox) emitWalletEvent({ type: "contact_added", addr, name: chatContacts()[addr].name });
+    // A known contact on a new key: a new wallet of theirs, which has no
+    // card of ours (or one locked to their old key). Ours goes back once;
+    // their next card names the key we hold, so this does not repeat.
+    if (!TG && !isCourierContact(addr) && known?.key && known.key !== payload.key) await sendOwnCard(addr, chatContacts()[addr]);
   } else if (push.kind === "pending" && trusted && Number.isSafeInteger(payload.amount) && payload.amount > 0 && typeof payload.ref === "string") {
     // A contact's payment the publisher has promised to publish: shown as
     // incoming until its proof comes, never in the balance.
@@ -1775,6 +1788,33 @@ async function onBridgePush(push) {
     emitWalletEvent({ type: "inbox_changed" });
     emitWalletEvent({ type: "contact_gone", addr: from, name: contact.name || push.name || from });
   }
+}
+
+// A card that does not open here: sealed to a key this wallet does not
+// hold, as when its sender tapped a link from an earlier wallet of this
+// owner's. The sender's address (Delta Chat's, from the bridge) and key
+// travel in clear beside the box, so they become a contact anyway, and our
+// card goes back under that key; their wallet sees our key changed and
+// answers with its own card, which opens here and brings their spare
+// request. Until a box of theirs opens, the key is only claimed
+// (`unproven`): it trusts nothing at another address.
+async function pairFromUnopenedCard(from, push) {
+  if (TG || !from || isCourierContact(from)) return;
+  if (push.from_key === (await serialized(() => requireWallet().message_pubkey()))) return;
+  const known = chatContacts()[from];
+  const sameKey = known?.key === push.from_key;
+  const contact = {
+    ...known,
+    name: (known?.named && known.name) || String(push.name || known?.name || from).slice(0, 64),
+    key: push.from_key,
+    bridge: known?.bridge || null,
+    spare: sameKey ? (known?.spare ?? null) : null,
+    unproven: sameKey ? !!known?.unproven : true,
+    gone: null,
+  };
+  keepContacts({ ...chatContacts(), [from]: contact });
+  emitWalletEvent({ type: "contacts_changed" });
+  await sendOwnCard(from, contact);
 }
 
 // Telegram: two wallets pair through the relay bot without showing it a
