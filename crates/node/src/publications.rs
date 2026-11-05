@@ -147,6 +147,10 @@ struct Inner {
     by_root: HashMap<String, Vec<(usize, usize)>>,
     /// Nullifier hex → (block, tx) indices; the latest publication wins.
     by_nullifier: HashMap<String, (usize, usize)>,
+    /// The blocks that hold a bundle landing there now, in order: block
+    /// `landed[i]` is number `i + 1`. Kept as blocks are inserted, so a
+    /// listing reads only its page.
+    landed: Vec<usize>,
     file: Option<File>,
 }
 
@@ -200,7 +204,7 @@ impl PublicationIndex {
             txid: block.txs[t].txid.clone(),
             height: block.height,
             block_hash: block.block_hash.clone(),
-            number: (0..=b).filter(|&b| inner.lands(b)).count(),
+            number: inner.landed.partition_point(|&landed| landed <= b),
         })
     }
 
@@ -239,19 +243,16 @@ impl PublicationIndex {
         limit: usize,
     ) -> Vec<(usize, PublishedBlock)> {
         let inner = self.0.lock().unwrap();
-        let mut number = 0;
-        let mut listed = Vec::new();
-        for b in (0..inner.blocks.len()).filter(|&b| inner.lands(b)) {
-            number += 1;
-            if before.is_none_or(|before| number < before) {
-                listed.push((number, b));
-            }
-        }
-        listed
-            .into_iter()
+        let end = before.map_or(inner.landed.len(), |before| {
+            before.saturating_sub(1).min(inner.landed.len())
+        });
+        inner.landed[..end]
+            .iter()
+            .enumerate()
             .rev()
             .take(limit)
-            .map(|(number, b)| {
+            .map(|(i, &b)| {
+                let number = i + 1;
                 let block = &inner.blocks[b];
                 let txs = (0..block.txs.len())
                     .filter(|&t| inner.lands_at(b, t))
@@ -271,8 +272,7 @@ impl PublicationIndex {
     /// How many blocks [`recent`](Self::recent) lists in all: the blocks
     /// that carry a bundle landing there now.
     pub fn landed_blocks(&self) -> usize {
-        let inner = self.0.lock().unwrap();
-        (0..inner.blocks.len()).filter(|&b| inner.lands(b)).count()
+        self.0.lock().unwrap().landed.len()
     }
 
     /// The JSON routes over this index, to merge into a service's router.
@@ -303,6 +303,9 @@ impl Inner {
         self.blocks.push(block);
         let block = &self.blocks[b];
         let at_root = self.by_root.entry(block.root.clone()).or_default();
+        // Earlier blocks a bundle here lands again, which may no longer hold
+        // one that lands there.
+        let mut relanded = Vec::new();
         for (t, tx) in block.txs.iter().enumerate() {
             // A bundle is identified by the nullifiers accepted from it under
             // this root: each is accepted once, and every copy of the bundle
@@ -318,8 +321,22 @@ impl Inner {
                 None => at_root.push((b, t)),
             }
             for nullifier in &tx.nullifiers {
-                self.by_nullifier.insert(nullifier.clone(), (b, t));
+                if let Some((earlier, _)) = self.by_nullifier.insert(nullifier.clone(), (b, t))
+                    && earlier < b
+                {
+                    relanded.push(earlier);
+                }
             }
+        }
+        for earlier in relanded {
+            if !self.lands(earlier)
+                && let Ok(at) = self.landed.binary_search(&earlier)
+            {
+                self.landed.remove(at);
+            }
+        }
+        if self.lands(b) {
+            self.landed.push(b);
         }
     }
 }
@@ -515,6 +532,58 @@ mod tests {
             index.publication(&sigil(1).nullifier().0).unwrap().txid,
             format!("{:064x}", 6)
         );
+    }
+
+    /// The numbering a listing reads is kept as blocks are recorded, a
+    /// re-land renumbering the blocks after the one it empties, and a
+    /// reload rebuilds it the same.
+    #[test]
+    fn numbering_follows_re_lands_and_survives_a_reload() {
+        let dir = std::env::temp_dir().join(format!("numbering-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let index = PublicationIndex::open(&dir).unwrap();
+        for height in 1..=3 {
+            index.record(block(height, height as u8)).unwrap();
+        }
+        let mut again = block(2, 2);
+        again.height = 4;
+        index.record(again).unwrap();
+        index.record(block(5, 5)).unwrap();
+        let numbered = |index: &PublicationIndex| {
+            index
+                .recent_numbered(None, 10)
+                .into_iter()
+                .map(|(number, block)| (number, block.height))
+                .collect::<Vec<_>>()
+        };
+        let listed = vec![(4, 5), (3, 4), (2, 3), (1, 1)];
+        assert_eq!(numbered(&index), listed);
+        assert_eq!(index.landed_blocks(), 4);
+        assert_eq!(
+            index.publication(&sigil(2).nullifier().0).unwrap().number,
+            3
+        );
+        drop(index);
+
+        let reloaded = PublicationIndex::open(&dir).unwrap();
+        assert_eq!(numbered(&reloaded), listed);
+        assert_eq!(reloaded.landed_blocks(), 4);
+        assert_eq!(
+            reloaded
+                .recent_numbered(Some(3), 1)
+                .into_iter()
+                .map(|(number, block)| (number, block.height))
+                .collect::<Vec<_>>(),
+            vec![(2, 3)]
+        );
+        assert_eq!(
+            reloaded
+                .publication(&sigil(5).nullifier().0)
+                .unwrap()
+                .number,
+            4
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
