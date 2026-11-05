@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! wallet init                                  # create an account
+//! wallet restore                               # restore it from the 12 words (stdin) and its backup
 //! wallet address [--new｜--index N]             # show a payment request
 //!   (a bech32m `tscsv1…`/`rscsv1…` string naming a receiving address and,
 //!    with --courier configured, the courier to deliver to; --amount and
@@ -31,7 +32,9 @@
 //! `--validator-url`, the one service holding that key.
 //!
 //! The account state (seed, balance, coins, the pending sigil) is persisted
-//! to `--keyfile`, which a command holds locked while it runs.
+//! to `--keyfile`, which a command holds locked while it runs. After a
+//! command that changed it, the account is backed up, encrypted, at the
+//! courier, from where `restore` brings it back from the words alone.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -96,7 +99,7 @@ pub struct WalletArgs {
     archive: Option<String>,
     /// This wallet's courier: named in its payment requests, and where
     /// `receive` pulls from. Payments are delivered to the courier of the
-    /// request they paid.
+    /// request they paid. The account's encrypted backup is kept there too.
     #[arg(long)]
     courier: Option<String>,
     /// Path to the wallet keyfile [default: .data/wallet.bin].
@@ -122,6 +125,9 @@ enum Commands {
     /// ledger's genesis root. Binding a later root only shortens the
     /// lifetime-uniqueness range a first spend has to prove.
     Init,
+    /// Restore an account from its 12 backup words, read from stdin, and
+    /// its encrypted backup at the courier.
+    Restore,
     /// Print a payment request for a receiving address.
     Address {
         /// Issue a *fresh* diversified address instead of printing the first
@@ -250,13 +256,15 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
     // Precedence: CLI flag > config file (endpoints derive from the service
     // sections; see the `config` module) > built-in default.
     let file = Config::load(config.as_deref())?;
+    let courier = courier.or(file.wallet_courier());
     let network = Network {
         publisher: publisher
             .or(file.wallet_publisher())
             .unwrap_or_else(|| "http://127.0.0.1:8080".into()),
         vrpc: vrpc.or(file.wallet_vrpc()),
         archive: archive.or(file.wallet_archive()),
-        courier: courier.or(file.wallet_courier()),
+        backup: courier.clone(),
+        courier,
         chain: match file.da.as_deref() {
             Some("mutinynet") => Chain::Test,
             _ => Chain::Local,
@@ -294,12 +302,14 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
         return Ok(());
     }
     let storage = Box::new(FileStorage::open(&keyfile)?);
-    if let Commands::Init = command {
-        return init(network, storage, &keyfile).await;
-    }
-    let mut wallet = WalletService::open(network, ReqwestTransport::shared(), storage).await?;
-    match command {
-        Commands::Init | Commands::Status => unreachable!("handled above"),
+    let mut wallet = match command {
+        Commands::Init => init(network, storage, &keyfile).await?,
+        Commands::Restore => restore(network, storage, &keyfile).await?,
+        _ => WalletService::open(network, ReqwestTransport::shared(), storage).await?,
+    };
+    let done = match command {
+        Commands::Init | Commands::Restore => Ok(()),
+        Commands::Status => unreachable!("handled above"),
         Commands::Address {
             new,
             index,
@@ -343,17 +353,23 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
                 println!("{mnemonic}");
                 Ok(())
             }
-            None => anyhow::bail!("this wallet was built from a raw seed and has no mnemonic"),
+            None => Err(anyhow::anyhow!(
+                "this wallet was built from a raw seed and has no mnemonic"
+            )),
         },
+    };
+    if let Err(e) = wallet.back_up().await {
+        eprintln!("warning: the wallet's backup was not updated: {e}");
     }
+    done
 }
 
 async fn init(
     network: Network,
     storage: Box<FileStorage>,
     keyfile: &std::path::Path,
-) -> anyhow::Result<()> {
-    let (_, created) = WalletService::create(network, ReqwestTransport::shared(), storage)
+) -> anyhow::Result<WalletService> {
+    let (wallet, created) = WalletService::create(network, ReqwestTransport::shared(), storage)
         .await
         .map_err(|e| match e {
             Error::WalletExists(_) => {
@@ -386,7 +402,29 @@ async fn init(
             )
         }
     }
-    Ok(())
+    Ok(wallet)
+}
+
+/// Restore the account whose 12 words are on stdin from its backup.
+async fn restore(
+    network: Network,
+    storage: Box<FileStorage>,
+    keyfile: &std::path::Path,
+) -> anyhow::Result<WalletService> {
+    let mut words = String::new();
+    std::io::stdin().read_line(&mut words)?;
+    let wallet = WalletService::restore(network, ReqwestTransport::shared(), storage, &words)
+        .await
+        .map_err(|e| match e {
+            Error::WalletExists(_) => {
+                anyhow::anyhow!("keyfile already exists at {}", keyfile.display())
+            }
+            e => e.into(),
+        })?;
+    println!("wallet restored at {}", keyfile.display());
+    println!("  identity: {}", hex::encode(wallet.wallet().identity()));
+    println!("  balance:  {}", wallet.balance().0);
+    Ok(wallet)
 }
 
 /// Print a payment request for the receiving address chosen by
@@ -438,6 +476,9 @@ fn history(wallet: &WalletService) {
         );
         if let Some(link) = wallet.explorer_url(t).or_else(|| t.txid.clone()) {
             println!("{:>3}  {link}", "");
+        }
+        if let Some(courier) = t.courier.as_ref().or(t.request_courier.as_ref()) {
+            println!("{:>3}  courier {courier}", "");
         }
     }
 }
@@ -586,6 +627,7 @@ async fn create_coin(
 
 async fn publish(wallet: &mut WalletService) -> anyhow::Result<()> {
     let published = wallet.publish().await?;
+    wallet.announce().await;
     print_published(&mut std::io::stdout(), &published)?;
     println!("run `ratchet` once it lands; the coins it carries are transferable after that");
     Ok(())
@@ -639,7 +681,7 @@ async fn ratchet(wallet: &mut WalletService) -> anyhow::Result<()> {
                     t.id,
                     t.amount.0,
                     hex::encode(t.counterparty.to_bytes()),
-                    match &t.courier {
+                    match t.courier.as_ref().or(t.request_courier.as_ref()) {
                         Some(_) => format!(" — `deliver {}` sends its proof", t.id),
                         None => format!(" — `deliver {} <file>` for a manual handoff", t.id),
                     }
@@ -684,9 +726,15 @@ async fn deliver(
             Destination::Courier(url.to_string())
         }
         Some(path) => Destination::File(path.into()),
-        None => Destination::Courier(transfer.courier.clone().context(
-            "the payee names no courier: give a courier URL, a file, or `-` for stdout",
-        )?),
+        None => Destination::Courier(
+            transfer
+                .request_courier
+                .clone()
+                .or(transfer.courier.clone())
+                .context(
+                    "the payee names no courier: give a courier URL, a file, or `-` for stdout",
+                )?,
+        ),
     };
     let delivered = wallet.deliver(transfer.id, destination).await?;
     print_delivered(transfer.id, &delivered);
@@ -737,7 +785,13 @@ async fn receive(wallet: &mut WalletService, proof: Option<&str>) -> anyhow::Res
         }
     }
     if pulled {
-        if receipts.received.is_empty() {
+        for incoming in wallet.incoming() {
+            println!(
+                "incoming {} announced by its payer, not yet provable (not in the balance)",
+                incoming.code.amount
+            );
+        }
+        if receipts.received.is_empty() && wallet.incoming().next().is_none() {
             println!("nothing new at the courier");
         }
         if receipts.rejected > 0 {

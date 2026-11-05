@@ -36,3 +36,13 @@ tower-http = { version = "0.7", features = ["cors"] }
 merkle-cbt = "0.3.2"
 bip39 = "2.2"
 bech32 = "0.11"
+
+# The browser wallet (scripts/build-wasm.sh): built for size, since the page
+# downloads it. wasm32-unknown-unknown has no unwinding, so abort changes
+# nothing but the code size.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

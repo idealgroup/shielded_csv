@@ -58,6 +58,8 @@ pub struct Config {
     pub wallet: WalletSection,
     #[serde(default)]
     pub courier: CourierSection,
+    #[serde(default)]
+    pub explorer: ExplorerSection,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -137,6 +139,18 @@ pub struct ValidatorSection {
     pub url: Option<String>,
 }
 
+/// The block explorer's API ([`crate::explorer`]): it serves from the
+/// publication index of a ledger this node keeps, so it runs beside a
+/// publisher, vRPC or archive.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExplorerSection {
+    /// Whether the node runs this service.
+    pub enable: Option<bool>,
+    /// Address the explorer binds its REST API on.
+    pub addr: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CourierSection {
@@ -152,6 +166,10 @@ pub struct CourierSection {
     pub store_cap_mb: Option<u64>,
     /// Hours an entry is kept (default 168).
     pub ttl_hours: Option<u64>,
+    /// Total stored backup bytes in MiB, apart from the entries' (default 256).
+    pub backup_cap_mb: Option<u64>,
+    /// Days a backup is kept after its last upload (default 365).
+    pub backup_ttl_days: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -344,6 +362,8 @@ mod tests {
         assert_eq!(shipped.courier.mailbox_cap, Some(64));
         assert_eq!(shipped.courier.store_cap_mb, Some(1024));
         assert_eq!(shipped.courier.ttl_hours, Some(168));
+        assert_eq!(shipped.courier.backup_cap_mb, Some(256));
+        assert_eq!(shipped.courier.backup_ttl_days, Some(365));
         assert_eq!(
             shipped.wallet_courier().as_deref(),
             Some("http://127.0.0.1:8110")
@@ -413,6 +433,8 @@ mod tests {
         assert!(full.courier.mailbox_cap.is_some());
         assert!(full.courier.store_cap_mb.is_some());
         assert!(full.courier.ttl_hours.is_some());
+        assert!(full.courier.backup_cap_mb.is_some());
+        assert!(full.courier.backup_ttl_days.is_some());
     }
 
     #[test]

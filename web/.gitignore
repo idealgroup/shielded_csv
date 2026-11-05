@@ -6,4 +6,4 @@ key.pem
 cert.pem
 .DS_Store
 client/pkg/
-client/client-wallet.bundle.js
+dist/

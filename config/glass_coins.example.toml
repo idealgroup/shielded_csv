@@ -109,6 +109,18 @@ mailbox_cap = 64
 store_cap_mb = 1024
 # Proof lifetime in hours
 ttl_hours = 168
+# Maximum total stored account backup bytes in MiB, apart from the proofs';
+# each backup counts at least 4 KiB
+backup_cap_mb = 256
+# Account backup lifetime in days after its last upload
+backup_ttl_days = 365
+
+[explorer]
+# Run the block explorer's API (public data only: sigils, blocks, the
+# publisher's unconfirmed sigils); needs [publisher], [vrpc] or [archive]
+enable = true
+# REST API bind address
+addr = "127.0.0.1:8130"
 
 [wallet]
 # Wallet keyfile path

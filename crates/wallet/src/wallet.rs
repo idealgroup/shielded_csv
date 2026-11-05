@@ -96,6 +96,10 @@
 //! records, so it is credited once whatever time it is handed over with.
 
 use bip39::Mnemonic;
+use chacha20poly1305::{
+    KeyInit, XChaCha20Poly1305,
+    aead::{Aead, Payload},
+};
 use rand::{RngExt, rngs::StdRng};
 use serde::{Deserialize, Serialize};
 
@@ -112,7 +116,7 @@ use glass_core::relations::state_transition::{
     incoming_coin::update_incoming_coin_accumulator,
     outgoing_coin::update_outgoing_coin_accumulator, ratchet, update_ledger_state,
 };
-use glass_core::resource::id::{Address, IDSeed, PrivateKey};
+use glass_core::resource::id::{Address, IDSeed, PrivateKey, PublicKey};
 use glass_core::resource::value::Value;
 use glass_core::state::account::account_state::{
     received_coin_absence, received_coins_smt, sent_coin_opening, sent_coins_mmr,
@@ -170,11 +174,17 @@ pub struct Wallet {
     /// coin proof's opening is made. Those below `state.finalised_index`
     /// are finalised.
     sent_coins: Vec<Coin>,
+    /// How many times the wallet has been saved, which orders its backups
+    /// ([`Self::count_revision`]).
+    revision: u64,
 }
 
-/// The keyfile format [`Persisted`] is written in. [`Wallet::from_keyfile`]
-/// refuses any other.
-const KEYFILE_FORMAT: u32 = 8;
+/// The format [`Persisted`] and [`Backup`] are written in.
+/// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+const KEYFILE_FORMAT: u32 = 10;
+
+/// The nonce an encrypted backup starts with (XChaCha20-Poly1305).
+const BACKUP_NONCE_BYTES: usize = 24;
 
 /// A finalisation awaiting its ratchet: the sigil [`Wallet::finalise`]
 /// signed, and the exclusion range it was signed on — the next nullifier
@@ -189,9 +199,32 @@ pub struct Pending {
     pub receipt: Option<Signature>,
 }
 
-/// The persisted form of a wallet: the committed [`AccountState`] plus the
-/// wallet-only material around it. Also the constructor argument for
-/// [`Wallet::build`], so there is one list of fields rather than two.
+/// The persisted form of a wallet: the seed and the account it resumes.
+/// Also the constructor argument for [`Wallet::build`], so there is one list
+/// of fields rather than two.
+#[derive(Serialize, Deserialize)]
+struct Persisted {
+    /// Always [`KEYFILE_FORMAT`].
+    format: u32,
+    seed: [u8; 32],
+    /// The BIP39 entropy the seed derives from.
+    entropy: Option<[u8; 16]>,
+    account: AccountRecord,
+}
+
+/// What a wallet's backup holds, encrypted ([`Wallet::seal_backup`]): the
+/// account without the seed.
+#[derive(Serialize, Deserialize)]
+struct Backup {
+    /// Always [`KEYFILE_FORMAT`].
+    format: u32,
+    account: AccountRecord,
+}
+
+/// The account as the keyfile and the backup both hold it: the committed
+/// [`AccountState`] plus the wallet-only material around it, everything a
+/// wallet resumes from but the seed and its entropy. It holds no private
+/// key.
 ///
 /// The state is stored whole rather than as the handful of fields a reload
 /// cannot re-derive. Every secret in it — the nullifying keys — still
@@ -200,10 +233,9 @@ pub struct Pending {
 /// unchanged; carrying the struct just keeps one field list instead of two as
 /// the state grows its finalisation half.
 #[derive(Serialize, Deserialize)]
-struct Persisted {
-    /// Always [`KEYFILE_FORMAT`].
-    format: u32,
-    seed: [u8; 32],
+struct AccountRecord {
+    /// How many times the wallet has been saved.
+    revision: u64,
     index: u32,
     /// The state-commitment blind (address blinds derive from the seed).
     state_blind: u128,
@@ -223,7 +255,6 @@ struct Persisted {
     pending: Option<Pending>,
     /// The state's validity proof.
     proof: AccountValidityProof,
-    entropy: Option<[u8; 16]>,
     history: Vec<Transfer>,
     /// The plaintext coins behind the state's accumulator roots.
     received_coins: Vec<Coin>,
@@ -291,9 +322,7 @@ impl Wallet {
     /// bytes of the BIP39 seed (empty passphrase).
     fn generate_with(rng: &mut StdRng, entropy: [u8; 16], root: StateRoot) -> Self {
         let (id_accumulator, ledger_state) = (root.digest(), root);
-        let mnemonic = Mnemonic::from_entropy(&entropy).expect("16 bytes of entropy");
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&mnemonic.to_seed("")[..32]);
+        let seed = seed_of(entropy);
         let state = AccountState::genesis(
             IDSeed(seed).identity(&id_accumulator),
             IDSeed(seed)
@@ -309,18 +338,21 @@ impl Wallet {
         Self::build(Persisted {
             format: KEYFILE_FORMAT,
             seed,
-            index: 0,
-            state_blind: rng.random(),
-            state,
-            ratcheted: Vec::new(),
-            id_accumulator,
-            addresses_issued: 1,
-            pending: None,
-            proof,
             entropy: Some(entropy),
-            history: Vec::new(),
-            received_coins: Vec::new(),
-            sent_coins: Vec::new(),
+            account: AccountRecord {
+                revision: 0,
+                index: 0,
+                state_blind: rng.random(),
+                state,
+                ratcheted: Vec::new(),
+                id_accumulator,
+                addresses_issued: 1,
+                pending: None,
+                proof,
+                history: Vec::new(),
+                received_coins: Vec::new(),
+                sent_coins: Vec::new(),
+            },
         })
         .expect("a freshly generated wallet is consistent")
     }
@@ -329,7 +361,14 @@ impl Wallet {
     /// disagree: the last finalisation must be the state's own anchor, since
     /// the coin proofs this wallet issues name the former and the relations
     /// check the latter.
-    fn build(p: Persisted) -> Result<Self, WalletError> {
+    fn build(
+        Persisted {
+            seed,
+            entropy,
+            account: p,
+            ..
+        }: Persisted,
+    ) -> Result<Self, WalletError> {
         // The key rotates exactly once per ratchet, and every ratchet is
         // recorded, so the rotation index is the count of them.
         if p.index as usize != p.ratcheted.len() {
@@ -352,7 +391,7 @@ impl Wallet {
             return Err(WalletError::BadKeyfile);
         }
         let mut wallet = Self {
-            seed: p.seed,
+            seed,
             index: p.index,
             state_blind: p.state_blind,
             id_accumulator: p.id_accumulator,
@@ -360,16 +399,17 @@ impl Wallet {
             addresses_issued: p.addresses_issued.max(1),
             pending: p.pending,
             proof: p.proof,
-            entropy: p.entropy,
+            entropy,
             history: p.history,
             state: p.state,
             received_coins: p.received_coins,
             sent_coins: p.sent_coins,
+            revision: p.revision,
         };
         // The identity and every key in the state are functions of the seed,
         // the ID accumulator and the rotation counter, so re-derive them: a
         // keyfile can then never carry a key that disagrees with its seed.
-        wallet.state.identity = IDSeed(p.seed).identity(&p.id_accumulator);
+        wallet.state.identity = IDSeed(seed).identity(&p.id_accumulator);
         wallet.rotate_keys();
         // A pending sigil is the one `finalise` signed over this very state:
         // by its key, over its commitment, at its ledger state. The ratchet
@@ -463,6 +503,12 @@ impl Wallet {
         (0..self.addresses_issued)
             .map(|index| IDSeed(self.seed).address_blind(index))
             .find(|blind| Address::derive(&self.state.identity, blind) == address)
+    }
+
+    /// The key that signs the payment requests this wallet sends its
+    /// contacts ([`IDSeed::contact_key`]).
+    pub fn contact_key(&self) -> PrivateKey {
+        IDSeed(self.seed).contact_key()
     }
 
     /// The current balance.
@@ -619,6 +665,7 @@ impl Wallet {
             timestamp: None,
             txid: None,
             courier: None,
+            request_courier: None,
         });
         Ok(())
     }
@@ -692,10 +739,12 @@ impl Wallet {
     }
 
     /// Name the courier the most recent transfer's coin proof is delivered
-    /// to: the one its payment request named.
-    pub fn route_last_transfer(&mut self, courier: Option<String>) {
+    /// to, and the one its payment request named (the same unless the payer
+    /// chose another destination).
+    pub fn route_last_transfer(&mut self, courier: Option<String>, requested: Option<String>) {
         if let Some(last) = self.history.last_mut() {
             last.courier = courier;
+            last.request_courier = requested;
         }
     }
 
@@ -922,6 +971,7 @@ impl Wallet {
             timestamp: None,
             txid: None,
             courier: None,
+            request_courier: None,
         });
         Ok(coin)
     }
@@ -1192,11 +1242,9 @@ impl Wallet {
         self.state.commit(self.state_blind)
     }
 
-    /// Serialise for keyfile storage.
-    pub fn to_keyfile(&self) -> Vec<u8> {
-        let persisted = Persisted {
-            format: KEYFILE_FORMAT,
-            seed: self.seed,
+    fn account_record(&self) -> AccountRecord {
+        AccountRecord {
+            revision: self.revision,
             index: self.index,
             state_blind: self.state_blind,
             state: self.state.clone(),
@@ -1205,10 +1253,19 @@ impl Wallet {
             addresses_issued: self.addresses_issued,
             pending: self.pending.clone(),
             proof: self.proof,
-            entropy: self.entropy,
             history: self.history.clone(),
             received_coins: self.received_coins.clone(),
             sent_coins: self.sent_coins.clone(),
+        }
+    }
+
+    /// Serialise for keyfile storage.
+    pub fn to_keyfile(&self) -> Vec<u8> {
+        let persisted = Persisted {
+            format: KEYFILE_FORMAT,
+            seed: self.seed,
+            entropy: self.entropy,
+            account: self.account_record(),
         };
         bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
             .expect("wallet serialises")
@@ -1221,6 +1278,151 @@ impl Wallet {
             .ok_or(WalletError::BadKeyfile)
             .and_then(Self::build)
     }
+
+    /// Count a save: each keyfile saved is a later revision of the wallet,
+    /// so of two backups of one account the later is the one with the
+    /// higher revision.
+    pub(crate) fn count_revision(&mut self) {
+        self.revision += 1;
+    }
+
+    /// How many times the wallet has been saved.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Whether this wallet is an earlier state of `later`: the same account,
+    /// saved fewer times, with every ratchet, coin, address and transfer it
+    /// records recorded in `later` too. Two copies of one wallet that have
+    /// each moved on are not.
+    pub fn precedes(&self, later: &Wallet) -> bool {
+        self.id_accumulator == later.id_accumulator
+            && self.revision < later.revision
+            && later.ratcheted.starts_with(&self.ratcheted)
+            && later.received_coins.starts_with(&self.received_coins)
+            && later.sent_coins.starts_with(&self.sent_coins)
+            && self.addresses_issued <= later.addresses_issued
+            && self.history.len() <= later.history.len()
+    }
+
+    /// The key that names this wallet's backup at a courier and signs its
+    /// uploads; the seed alone derives it.
+    pub fn backup_key(&self) -> PublicKey {
+        IDSeed(self.seed).backup_key().derive_pubkey()
+    }
+
+    /// The key that names the backup of the wallet `mnemonic` derives.
+    pub fn backup_key_for(mnemonic: &Mnemonic) -> Result<PublicKey, WalletError> {
+        Ok(IDSeed(seed_of(entropy_of(mnemonic)?))
+            .backup_key()
+            .derive_pubkey())
+    }
+
+    fn backup_plaintext(&self) -> Vec<u8> {
+        let backup = Backup {
+            format: KEYFILE_FORMAT,
+            account: self.account_record(),
+        };
+        bincode::serde::encode_to_vec(&backup, bincode::config::standard())
+            .expect("wallet serialises")
+    }
+
+    /// This wallet's backup: everything the keyfile holds but the seed and
+    /// its entropy, encrypted with XChaCha20-Poly1305 under the seed's backup
+    /// cipher key, behind a fresh random nonce, with the backup key as
+    /// associated data.
+    pub fn seal_backup(&self, rng: &mut StdRng) -> Vec<u8> {
+        let nonce: [u8; BACKUP_NONCE_BYTES] = rng.random();
+        let sealed = XChaCha20Poly1305::new(&IDSeed(self.seed).backup_cipher_key().into())
+            .encrypt(
+                &nonce.into(),
+                Payload {
+                    msg: &self.backup_plaintext(),
+                    aad: &self.backup_key().to_bytes(),
+                },
+            )
+            .expect("a backup fits the cipher");
+        [&nonce[..], &sealed].concat()
+    }
+
+    /// Sign `backup` as the replacement of the backup hashing to `previous`
+    /// ([`glass_core::backup`]).
+    pub fn sign_backup(&self, previous: &Digest, backup: &[u8]) -> Signature {
+        glass_core::backup::sign_backup(&IDSeed(self.seed).backup_key(), previous, backup)
+    }
+
+    /// Restore the wallet `mnemonic` backed up in `backup`: the account the
+    /// backup holds, with identity, keys and addresses derived from the seed
+    /// and the backup's ID accumulator, checked as a keyfile is.
+    pub fn from_backup(mnemonic: &Mnemonic, backup: &[u8]) -> Result<Self, WalletError> {
+        let entropy = entropy_of(mnemonic)?;
+        Self::restore(seed_of(entropy), Some(entropy), backup)
+    }
+
+    /// The wallet a backup by this wallet's seed holds: an earlier or later
+    /// state of this one, or another account of the same seed.
+    pub fn open_backup(&self, backup: &[u8]) -> Result<Self, WalletError> {
+        Self::restore(self.seed, self.entropy, backup)
+    }
+
+    fn restore(
+        seed: [u8; 32],
+        entropy: Option<[u8; 16]>,
+        backup: &[u8],
+    ) -> Result<Self, WalletError> {
+        let id = IDSeed(seed);
+        let (nonce, sealed) = backup
+            .split_at_checked(BACKUP_NONCE_BYTES)
+            .ok_or(WalletError::BadBackup)?;
+        let plaintext = XChaCha20Poly1305::new(&id.backup_cipher_key().into())
+            .decrypt(
+                nonce.try_into().expect("split at the nonce"),
+                Payload {
+                    msg: sealed,
+                    aad: &id.backup_key().derive_pubkey().to_bytes(),
+                },
+            )
+            .map_err(|_| WalletError::BadBackup)?;
+        let Some(backup) = glass_core::wire::decode_exact::<Backup>(&plaintext)
+            .filter(|b| b.format == KEYFILE_FORMAT)
+        else {
+            // It opened under this seed, so a wallet of this seed sealed it,
+            // in a format this one does not read: an older one, unless its
+            // leading format number is newer.
+            let format = bincode::serde::decode_from_slice::<u32, _>(
+                &plaintext,
+                bincode::config::standard(),
+            );
+            return Err(match format {
+                Ok((format, _)) if format > KEYFILE_FORMAT => WalletError::BadBackup,
+                _ => WalletError::OlderBackup,
+            });
+        };
+        Self::build(Persisted {
+            format: KEYFILE_FORMAT,
+            seed,
+            entropy,
+            account: backup.account,
+        })
+        .map_err(|_| WalletError::BadBackup)
+    }
+}
+
+/// The wallet seed of BIP39 `entropy`: the first 32 bytes of the BIP39
+/// seed (empty passphrase).
+fn seed_of(entropy: [u8; 16]) -> [u8; 32] {
+    let mnemonic = Mnemonic::from_entropy(&entropy).expect("16 bytes of entropy");
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&mnemonic.to_seed("")[..32]);
+    seed
+}
+
+/// The entropy of a 12-word mnemonic.
+fn entropy_of(mnemonic: &Mnemonic) -> Result<[u8; 16], WalletError> {
+    mnemonic
+        .to_entropy()
+        .try_into()
+        .map_err(|_| WalletError::BadMnemonic)
 }
 
 /// A coin code: a sent coin as a single copy-pasteable string (hex of the
@@ -1290,6 +1492,15 @@ impl std::str::FromStr for CoinCode {
 pub enum WalletError {
     /// The keyfile was not a valid serialised wallet.
     BadKeyfile,
+    /// The backup does not decrypt under the seed, or does not hold a
+    /// valid wallet.
+    BadBackup,
+    /// The backup decrypts under the seed but holds the account in a
+    /// format older than this wallet's: this wallet's, as an older version
+    /// saved it.
+    OlderBackup,
+    /// Not 12 valid BIP39 words.
+    BadMnemonic,
     /// The string was not a valid coin handoff code.
     BadCoinCode,
     /// The string was not a valid coin proof.
@@ -1338,6 +1549,15 @@ impl std::fmt::Display for WalletError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             WalletError::BadKeyfile => write!(f, "keyfile is not a valid wallet"),
+            WalletError::BadBackup => write!(
+                f,
+                "the backup does not open under these words, or is not a valid wallet"
+            ),
+            WalletError::OlderBackup => write!(
+                f,
+                "the backup was made by an older version of the wallet and cannot be restored"
+            ),
+            WalletError::BadMnemonic => write!(f, "these are not 12 valid backup words"),
             WalletError::BadCoinCode => write!(f, "not a valid coin code"),
             WalletError::BadCoinProof => write!(f, "not a valid coin proof"),
             WalletError::CoinProofRejected => write!(f, "coin proof does not verify"),
@@ -1557,18 +1777,21 @@ mod tests {
         Wallet::build(Persisted {
             format: KEYFILE_FORMAT,
             seed,
-            index: 0,
-            state_blind,
-            state,
-            id_accumulator: accumulator,
-            ratcheted: Vec::new(),
-            addresses_issued: 1,
-            pending: None,
-            proof,
             entropy: None,
-            history: Vec::new(),
-            received_coins: Vec::new(),
-            sent_coins: Vec::new(),
+            account: AccountRecord {
+                revision: 0,
+                index: 0,
+                state_blind,
+                state,
+                id_accumulator: accumulator,
+                ratcheted: Vec::new(),
+                addresses_issued: 1,
+                pending: None,
+                proof,
+                history: Vec::new(),
+                received_coins: Vec::new(),
+                sent_coins: Vec::new(),
+            },
         })
         .unwrap()
     }
@@ -1629,6 +1852,126 @@ mod tests {
         assert_eq!(got.status, Status::Confirmed);
         assert_eq!(got.nullifier, None);
         assert_eq!(got.amount, Value(1));
+    }
+
+    /// The words alone restore a wallet from its backup, though they cannot
+    /// re-derive the root its ID binds: the backup holds it, with the coins,
+    /// the pending sigil and the counters.
+    #[test]
+    fn a_backup_restores_the_whole_wallet_from_its_words() {
+        let mut rng: StdRng = rand::make_rng();
+        let mut w = Wallet::generate_at(&mut rng, StateRoot([5; 32]));
+        let words = w.mnemonic().unwrap();
+        w.mint(Value(5)).unwrap();
+        w.new_address();
+        w.send(wallet(2).address(), Value(2)).unwrap();
+        w.sign().unwrap();
+        w.count_revision();
+        assert_ne!(
+            Wallet::from_mnemonic(&mut rng, &words, StateRoot::genesis()).identity(),
+            w.identity()
+        );
+
+        let backup = w.seal_backup(&mut rng);
+        assert_ne!(backup, w.seal_backup(&mut rng), "a fresh nonce each time");
+        assert_eq!(Wallet::from_backup(&words, &backup).unwrap(), w);
+        assert_eq!(w.open_backup(&backup).unwrap(), w);
+        // Other words cannot open it, nor can a changed backup be opened.
+        let other = Wallet::generate(&mut rng).mnemonic().unwrap();
+        assert_eq!(
+            Wallet::from_backup(&other, &backup),
+            Err(WalletError::BadBackup)
+        );
+        let mut tampered = backup.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            Wallet::from_backup(&words, &tampered),
+            Err(WalletError::BadBackup)
+        );
+        assert_eq!(
+            Wallet::from_backup(&words, &backup[..10]),
+            Err(WalletError::BadBackup)
+        );
+    }
+
+    /// A backup this seed sealed in a format this wallet does not read is an
+    /// older version's when its format number is lower, and no backup this
+    /// wallet knows when it is higher.
+    #[test]
+    fn a_backup_in_another_format_is_older_only_when_its_format_is() {
+        let mut rng: StdRng = rand::make_rng();
+        let w = Wallet::generate(&mut rng);
+        let mut seal = |format: u32| {
+            let plaintext =
+                bincode::serde::encode_to_vec((format, [7u8; 32]), bincode::config::standard())
+                    .unwrap();
+            let nonce: [u8; BACKUP_NONCE_BYTES] = rng.random();
+            let sealed = XChaCha20Poly1305::new(&IDSeed(w.seed).backup_cipher_key().into())
+                .encrypt(
+                    &nonce.into(),
+                    Payload {
+                        msg: &plaintext,
+                        aad: &w.backup_key().to_bytes(),
+                    },
+                )
+                .unwrap();
+            [&nonce[..], &sealed].concat()
+        };
+        assert_eq!(
+            w.open_backup(&seal(KEYFILE_FORMAT - 1)),
+            Err(WalletError::OlderBackup)
+        );
+        assert_eq!(
+            w.open_backup(&seal(KEYFILE_FORMAT + 1)),
+            Err(WalletError::BadBackup)
+        );
+    }
+
+    /// A backup leaves the seed behind: neither it, its entropy, nor any key
+    /// or secret derived from it is in the plaintext.
+    #[test]
+    fn a_backup_holds_no_seed_and_no_private_key() {
+        let mut rng: StdRng = rand::make_rng();
+        let mut w = Wallet::generate(&mut rng);
+        w.mint(Value(5)).unwrap();
+        let to = wallet(2).address();
+        w.send(to, Value(2)).unwrap();
+        let tx = w.sign().unwrap();
+        land(&mut w, &mut test_archive(), 0, &tx);
+        w.send(to, Value(1)).unwrap();
+        w.sign().unwrap();
+
+        let plaintext = w.backup_plaintext();
+        let seed = IDSeed(w.seed);
+        let mut secrets = vec![
+            w.seed.to_vec(),
+            w.entropy.unwrap().to_vec(),
+            seed.salt().to_vec(),
+            seed.backup_cipher_key().to_vec(),
+            seed.backup_key().0.secret_bytes().to_vec(),
+            seed.master_xpriv(&w.id_accumulator)
+                .private_key
+                .secret_bytes()
+                .to_vec(),
+        ];
+        for index in 0..=w.index + 1 {
+            secrets.push(
+                seed.ephemeral_privkey(&w.id_accumulator, index)
+                    .0
+                    .secret_bytes()
+                    .to_vec(),
+            );
+        }
+        for secret in secrets {
+            assert!(
+                !plaintext
+                    .windows(secret.len())
+                    .any(|window| window == secret),
+                "the backup holds a secret"
+            );
+        }
+        // The keyfile, by contrast, holds the seed.
+        assert!(w.to_keyfile().windows(32).any(|window| window == w.seed));
     }
 
     #[test]
@@ -3068,7 +3411,7 @@ mod tests {
         let mut persisted: Persisted =
             glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
         assert!(Wallet::from_keyfile(&w.to_keyfile()).is_ok());
-        persisted.index = 2;
+        persisted.account.index = 2;
         let tampered = bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
             .expect("serialises");
         assert_eq!(
@@ -3093,7 +3436,7 @@ mod tests {
         let mut persisted: Persisted =
             glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
         assert_eq!(tampered(&persisted), None);
-        persisted.id_accumulator = [7u8; 32];
+        persisted.account.id_accumulator = [7u8; 32];
         assert_eq!(tampered(&persisted), Some(WalletError::BadKeyfile));
 
         // A pending sigil that does not commit to the stored state.
@@ -3104,13 +3447,14 @@ mod tests {
         let mut persisted: Persisted =
             glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
         assert_eq!(tampered(&persisted), None);
-        persisted.state.balance = Value(8);
+        persisted.account.state.balance = Value(8);
         assert_eq!(tampered(&persisted), Some(WalletError::BadKeyfile));
 
         // A pending exclusion range with no tile to end on.
         let mut persisted: Persisted =
             glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
         persisted
+            .account
             .pending
             .as_mut()
             .unwrap()

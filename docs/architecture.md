@@ -22,9 +22,11 @@ A Cargo workspace, `crates/*`:
   `WalletService` for the browser; `scripts/build-wasm.sh` builds the
   package the web app loads. Empty on native targets.
 
-Outside the workspace, `web/` is the browser wallet app: static files that
-load that package, and a small Node.js server for onboarding rendezvous; coin
-proofs go through the node's courier ([its README](../web/README.md)).
+Outside the workspace, `web/` is the browser wallet app and block explorer:
+static files that load that package, served by a small Node.js static file
+server. Coin proofs, invites, payment links and the wallet's encrypted backup
+all go through the node's courier, and the explorer reads the node's explorer service ([its
+README](../web/README.md)).
 
 The ledger sits in core rather than node because the relation checkers'
 tests need a real ledger to produce proofs against, and a dev-dependency

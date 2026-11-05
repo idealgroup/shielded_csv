@@ -57,16 +57,17 @@ jobs:
         working-directory: web
         run: |
           npm ci
-          npm run build:client
-          npm prune --omit=dev
           sed -i -e 's#http://127.0.0.1:8080#https://${{ vars.DEPLOY_HOST }}/publisher#' \
                  -e 's#http://127.0.0.1:8090#https://${{ vars.DEPLOY_HOST }}/vrpc#' \
                  -e 's#http://127.0.0.1:8100#https://${{ vars.DEPLOY_HOST }}/archive#' \
                  -e 's#http://127.0.0.1:8110#https://${{ vars.DEPLOY_HOST }}/courier#' \
                  -e 's#http://127.0.0.1:8120#https://${{ vars.DEPLOY_HOST }}/validator#' \
+                 -e 's#http://127.0.0.1:8130#https://${{ vars.DEPLOY_HOST }}/explorer-api#' \
                  -e 's#"chain": "local"#"chain": "test"#' client/network.json
           cat client/network.json
-          tar czf ../app.tar.gz client server.js package.json package-lock.json node_modules
+          npm run build
+          npm prune --omit=dev
+          tar czf ../app.tar.gz dist server.js package.json package-lock.json node_modules
           sed -i 's#^https://DEPLOY_HOST#https://${{ vars.DEPLOY_HOST }}#' ../deploy/Caddyfile
 
       - name: Set up ssh
