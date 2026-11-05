@@ -68,7 +68,7 @@ jobs:
           npm run build
           npm prune --omit=dev
           tar czf ../app.tar.gz dist server.js package.json package-lock.json node_modules
-          sed -i 's#^https://DEPLOY_HOST#https://${{ vars.DEPLOY_HOST }}#' ../deploy/Caddyfile
+          sed -i 's#https://DEPLOY_HOST#https://${{ vars.DEPLOY_HOST }}#g' ../deploy/Caddyfile ../deploy/glass_coins.toml
 
       - name: Set up ssh
         run: |
