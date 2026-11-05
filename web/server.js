@@ -39,19 +39,14 @@ function serveStatic(req, res, filePath) {
     ".ico": "image/x-icon",
     ".wasm": "application/wasm",
     ".woff2": "font/woff2",
+    ".txt": "text/plain; charset=utf-8",
   };
   const stat = fs.statSync(filePath);
-  const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
   const headers = {
     "Content-Type": types[ext] || "application/octet-stream",
     "Cache-Control": filePath.startsWith(ASSETS_ROOT + path.sep) ? "public, max-age=31536000, immutable" : "no-cache",
-    ETag: etag,
     Vary: "Accept-Encoding",
   };
-  if (req.headers["if-none-match"] === etag) {
-    res.writeHead(304, headers);
-    return res.end();
-  }
   let body = filePath;
   const accepted = req.headers["accept-encoding"] || "";
   for (const [encoding, suffix] of [["br", ".br"], ["gzip", ".gz"]]) {
@@ -60,6 +55,13 @@ function serveStatic(req, res, filePath) {
       headers["Content-Encoding"] = encoding;
       break;
     }
+  }
+  // One tag per encoding: each is a representation of its own.
+  const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}${headers["Content-Encoding"] ? `-${headers["Content-Encoding"]}` : ""}"`;
+  headers.ETag = etag;
+  if (req.headers["if-none-match"] === etag) {
+    res.writeHead(304, headers);
+    return res.end();
   }
   res.writeHead(200, headers);
   fs.createReadStream(body).pipe(res);
