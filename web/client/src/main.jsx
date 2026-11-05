@@ -360,6 +360,7 @@ const LIST_ICON = "M280-600v-80h560v80H280Zm0 160v-80h560v80H280Zm0 160v-80h560v
 const CHEVRON_LEFT_ICON = "M560-240 320-480l240-240 56 56-184 184 184 184-56 56Z";
 const CHEVRON_RIGHT_ICON = "M504-480 320-664l56-56 240 240-240 240-56-56 184-184Z";
 const CLOSE_ICON = "m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z";
+const EDIT_ICON = "M200-200h57l391-391-57-57-391 391v57Zm-80 80v-170l528-527q12-11 26.5-17t30.5-6q16 0 31 6t26 18l55 56q12 11 17.5 26t5.5 30q0 16-5.5 30.5T817-647L290-120H120Zm640-584-56-56 56 56Zm-141 85-28-29 57 57-29-28Z";
 const BACKSPACE_ICON = "m456-320 104-104 104 104 56-56-104-104 104-104-56-56-104 104-104-104-56 56 104 104-104 104 56 56Zm-96 160q-19 0-36-8.5T296-192L80-480l216-288q11-15 28-23.5t36-8.5h440q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H360ZM180-480l180 240h440v-480H360L180-480Zm400 0Z";
 
 // Pieces
@@ -379,16 +380,16 @@ function CopyPress({ value, label = "Copy", disabled, copier }) {
   );
 }
 
-// Small, inside the empty request field: one tap pastes the clipboard. Just
-// the icon where the field is narrowed by the contacts button.
-function PasteButton({ onPaste, compact }) {
+// Small, inside an empty field: one tap pastes the clipboard. Just the icon
+// where the field is narrowed (`compact`); without a frame in a `quiet` one.
+function PasteButton({ onPaste, compact, quiet, label = "Paste payment request" }) {
   const paste = async () => {
     try {
       onPaste(await navigator.clipboard.readText());
     } catch {}
   };
   return (
-    <PressDepth onClick={paste} depth={2} aria-label="Paste payment request" className="h-6! gap-1! px-2! text-[11px]!">
+    <PressDepth onClick={paste} depth={quiet ? 0 : 2} aria-label={label} className={`h-6! gap-1! text-[11px]! ${quiet ? "border-0! px-1.5!" : "px-2!"}`}>
       <Icon path={PASTE_ICON} className="size-[12px]" />
       {!compact && "Paste"}
     </PressDepth>
@@ -1338,13 +1339,13 @@ function requestState(entry) {
   return paid > 0 ? `${formatBtc(paid)} paid` : "Open";
 }
 
-// Request: the QR of a request to pay this wallet, and under it one line of
-// what it asks, each part its own popup: the amount (any by default) on
-// Send's number pad, the message the payer sees, and the courier it names,
-// a dropdown. Share (Copy where the device cannot share) and Requests, the
-// list of those asked, each open or paid, are text under it. Tapping the QR
-// copies, and the link says so.
-function RequestPanel({ request, link, requests, price, header, foot, onCreate, onCourier }) {
+// Request: the QR of a request to pay this wallet, the amount it asks (any
+// by default) above, taken on Send's number pad, and the message the payer
+// sees in a field over the QR. Share (Copy where the device cannot share)
+// is under it; above the tab bar, Import, the courier the request names (a
+// dropdown) and History, the list of those asked, each open or paid.
+// Tapping the QR copies, and the link says so.
+function RequestPanel({ request, link, requests, price, header, foot, onCreate, onRemove, onCourier }) {
   // The QR or the requests asked.
   const [page, setPage] = useState(0);
   // The request asked on show, or null for the any-amount one.
@@ -1370,6 +1371,12 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   // edits made in quick succession leave one request, not one each.
   const made = useRef(undefined);
   const asking = useRef(Promise.resolve());
+  // A request put on show (null: the any-amount one), which the next new
+  // amount or message replaces.
+  const showOnly = (entry) => {
+    made.current = undefined;
+    setShown(entry);
+  };
   const ask = (amount, memo) => {
     const replaces = made.current === undefined ? shown?.request : made.current;
     const run = asking.current.then(async () => {
@@ -1411,18 +1418,19 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   const uri = taking !== null || saying !== null ? "" : current ? `web+scsv:${current}` : link;
   const asked = editing ? amount.sats : (taking ?? shown?.amount ?? 0);
   // The QR as large as the page leaves room for: its width, less the card's
-  // frame, and its height, less the line under it.
+  // frame, and its height, less the message over it and the line under it.
   const qrPage = useRef(null);
   // From the last size fitted, so coming back finds that QR already drawn.
   const [qrSize, setQrSize] = useState(() => fittedQr);
   useLayoutEffect(() => {
-    // Measured again whenever the QR page comes back.
+    // Measured again whenever the QR page comes back; the one leaving for
+    // the requests is not watched.
     const el = qrPage.current;
-    if (!el) return;
+    if (!el || page) return;
     const fit = () => {
       const { width, height } = el.getBoundingClientRect();
       // In steps of 8: an animated resize redraws it a few times, not each frame.
-      fittedQr = Math.max(QR_SIZE * 0.75, Math.floor(Math.min(width - 22, height - 66, 340) / 8) * 8);
+      fittedQr = Math.max(QR_SIZE * 0.75, Math.floor(Math.min(width - 22, height - 104, 340) / 8) * 8);
       setQrSize(fittedQr);
     };
     fit();
@@ -1466,7 +1474,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
                     value={asked}
                     format={formatDigits}
                     label="Requested in ₿"
-                    trailing={editing ? <TextCaret /> : undefined}
+                    trailing={editing ? <TextCaret /> : <Icon path={EDIT_ICON} className="size-[0.36em]" />}
                     className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight"
                   />
                 </>
@@ -1491,7 +1499,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   return (
     <>
     {header && createPortal(top, header)}
-    {/* Above the tab bar: with the QR, its message, its courier and the
+    {/* Above the tab bar: with the QR, Import, its courier and the
         requests; with the requests, Import and the QR. Nothing while the pad
         is open: the amount is taken or left first. */}
     {foot &&
@@ -1506,27 +1514,25 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
             </motion.span>
           ) : (
             <motion.span key="qr" {...FADE} className="flex w-full min-w-0 items-center justify-between gap-1">
-              <MessagePart
-                value={saying ?? shown?.memo ?? ""}
-                onDone={(memo) => {
-                  setSaying(memo);
-                  return ask(taking ?? shown?.amount ?? null, memo).finally(() => setSaying(null));
-                }}
-              />
+              {/* Import and History as wide as each other, so the courier is in the middle. */}
+              <span className="flex flex-1 basis-0 justify-start">
+                <ImportProof />
+              </span>
               <CourierMenu
                 courier={courier}
                 label={via(shown) ? hostOf(via(shown)) : "No courier"}
                 onPick={(url) => {
                   wallet.setCourier(url);
                   setCourierState(wallet.courier());
-                  made.current = undefined;
-                  setShown(null);
+                  showOnly(null);
                   onCourier();
                 }}
               />
-              <TextAction icon={LIST_ICON} onClick={() => setPage(1)}>
-                History
-              </TextAction>
+              <span className="flex flex-1 basis-0 justify-end">
+                <TextAction icon={LIST_ICON} onClick={() => setPage(1)}>
+                  History
+                </TextAction>
+              </span>
             </motion.span>
           )}
         </AnimatePresence>,
@@ -1546,15 +1552,27 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
           </Slide>
         ) : (
         <Slide key="qr" dir={turn} className="flex flex-col items-center gap-2.5">
-          {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
-          {/* While a new amount or message becomes a request, the placeholder,
-              never the request it replaces. */}
-          <QrCanvas
-            text={taking !== null || saying !== null ? "" : current ? `scsv:${current}`.toUpperCase() : link}
-            onClick={() => uri && copy(uri)}
-            label="Copy payment request"
-            size={qrSize}
-          />
+          {/* The message, as wide as the QR card, its left edge on the card's. */}
+          <div className="flex flex-col gap-2.5">
+            <MessageField
+              value={saying ?? shown?.memo ?? ""}
+              onDone={(memo) => {
+                setSaying(memo);
+                ask(taking ?? shown?.amount ?? null, memo)
+                  .catch(() => {})
+                  .finally(() => setSaying(null));
+              }}
+            />
+            {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
+            {/* While a new amount or message becomes a request, the placeholder,
+                never the request it replaces. */}
+            <QrCanvas
+              text={taking !== null || saying !== null ? "" : current ? `scsv:${current}`.toUpperCase() : link}
+              onClick={() => uri && copy(uri)}
+              label="Copy payment request"
+              size={qrSize}
+            />
+          </div>
           <div className="flex items-center whitespace-nowrap text-[12.5px]">
             {canShare && (current || link) ? (
               <TextAction icon={status === "copied" ? CHECK_ICON : SHARE_ICON} onClick={() => uri && share()}>
@@ -1574,9 +1592,13 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
           <RequestList
             requests={requests}
             onPick={(entry) => {
-              made.current = undefined;
-              setShown(entry);
+              showOnly(entry);
               setPage(0);
+            }}
+            onRemove={(entry) => {
+              // The one on show gives way to the any-amount request.
+              if (entry.request === shown?.request) showOnly(null);
+              onRemove(entry);
             }}
           />
         </div>
@@ -1624,81 +1646,57 @@ function PartAction({ icon, label, id, text }) {
   );
 }
 
-// A part of the request above the tab bar, a text action with its icon,
-// that opens its popover upward: the same Popover as the courier's. Closing
-// it, by a tap beside it, the part again or Escape, takes what it holds
-// (`onClose`).
-function LinePart({ label, icon, text, id, open, onOpen, onClose, className = "", initialFocus, children }) {
-  return (
-    <Popover
-      initialFocus={initialFocus}
-      label={label}
-      open={open}
-      onOpenChange={(next) => (next ? onOpen() : onClose())}
-      side="top"
-      align="start"
-      triggerClassName={className}
-      className="w-[300px] p-2.5!"
-      trigger={<PartAction icon={icon} label={label} id={id} text={text} />}
-    >
-      {children}
-    </Popover>
-  );
-}
-
-// The message the payer sees with the request; Enter closes it too.
-// Opening it focuses the field, keyboard and all: iOS raises the keyboard
-// only for a focus within the tap, so the popover is rendered at once
-// (flushSync) and its field focused in the same tap, the field the popover
-// then keeps the focus on (`initialFocus`).
-function MessagePart({ value, onDone }) {
-  const [open, setOpen] = useState(false);
+// The message the payer sees with the request, a quiet field over the QR,
+// its line dashed while empty: Paste while empty, × to clear. Enter, or
+// leaving it, takes what it holds, read from the field itself, which holds
+// a word iOS was still predicting when its keyboard closed; Paste and ×
+// take theirs at once, without leaving the field first.
+function MessageField({ value, onDone }) {
   const [memo, setMemo] = useState(value);
   const input = useRef(null);
-  const shut = useRef(false);
-  // Once per opening, whichever way it closes; the field's own text, which
-  // holds a word iOS was still predicting when its keyboard closed.
-  const close = () => {
-    if (shut.current) return;
-    shut.current = true;
-    setOpen(false);
-    const text = (input.current?.value ?? memo).trim();
-    if (text !== value) onDone(text).catch(() => {});
+  // A request picked from Requests brings its own message.
+  useEffect(() => {
+    if (document.activeElement !== input.current) setMemo(value);
+  }, [value]);
+  const take = (text) => {
+    text = text.trim().slice(0, 60);
+    setMemo(text);
+    if (text !== value) onDone(text);
   };
   return (
-    <LinePart
-      label="Message"
-      icon={MESSAGE_ICON}
-      id={value || "none"}
-      text={value ? `“${value}”` : "Message"}
-      className="min-w-0 max-w-[40%]"
-      initialFocus={input}
-      open={open}
-      onOpen={() => {
-        shut.current = false;
-        flushSync(() => {
-          setMemo(value);
-          setOpen(true);
-        });
-        input.current?.focus({ preventScroll: true });
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        input.current?.blur();
       }}
-      onClose={close}
+      className={`flex h-7 w-0 min-w-full items-center gap-1.5 border-b border-black pl-1 text-[12.5px] focus-within:border-solid dark:border-white ${memo ? "" : "border-dashed"}`}
     >
-      {/* The keyboard's Done (iOS's check) takes the focus away to nothing: that closes it too,
-          unlike leaving the page (another app, a call), which takes the page's focus with it. */}
-      <form
-        onSubmit={(event) => {
-          event.preventDefault();
-          close();
-        }}
-        onBlur={(event) => {
-          if (!event.relatedTarget && document.hasFocus()) close();
-        }}
-        className="flex flex-col gap-1.5"
-      >
-        <FloatingLabelInput label="Message" value={memo} onChange={setMemo} maxLength={60} autoComplete="off" inputRef={input} />
-      </form>
-    </LinePart>
+      <Icon path={MESSAGE_ICON} className="size-[13px] shrink-0" />
+      <input
+        ref={input}
+        value={memo}
+        onChange={(event) => setMemo(event.target.value)}
+        onBlur={() => take(input.current?.value ?? memo)}
+        placeholder="Add a message"
+        aria-label="Message"
+        maxLength={60}
+        autoComplete="off"
+        enterKeyHint="done"
+        className="min-w-0 flex-1 bg-transparent font-semibold outline-none placeholder:font-normal placeholder:text-current placeholder:opacity-50"
+      />
+      {/* Kept from taking the focus, so a tap does not first take the text as it is. */}
+      <span className="flex shrink-0" onMouseDown={(event) => event.preventDefault()}>
+        <Swap id={memo ? "clear" : "paste"}>
+          {memo ? (
+            <PressDepth depth={0} aria-label="Clear message" onClick={() => take("")} className="h-6! w-6! border-0! px-0!">
+              <Icon path={CLOSE_ICON} className="size-[12px]" />
+            </PressDepth>
+          ) : navigator.clipboard?.readText ? (
+            <PasteButton quiet label="Paste message" onPaste={take} />
+          ) : null}
+        </Swap>
+      </span>
+    </form>
   );
 }
 
@@ -1814,20 +1812,21 @@ function hostOf(url) {
   }
 }
 
-// The requests asked with an amount, newest first; tapping one shows its QR.
-function RequestList({ requests, onPick }) {
+// The requests asked with an amount, newest first; tapping one shows its QR,
+// and the bin beside it takes it off the list (a payment to it still arrives).
+function RequestList({ requests, onPick, onRemove }) {
   return (
     <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
       {requests.length ? (
         <ul className="relative">
           <AnimatePresence initial={false} mode="popLayout">
             {requests.map((entry) => (
-              <motion.li key={entry.request} layout="position" {...FADE} transition={SPRING} className="border-b border-black dark:border-white">
+              <motion.li key={entry.request} layout="position" {...FADE} transition={SPRING} className="flex items-start border-b border-black dark:border-white">
                 <PressDepth
                   depth={0}
                   tilt={2}
                   onClick={() => onPick(entry)}
-                  wrapperClassName="w-full"
+                  wrapperClassName="min-w-0 flex-1"
                   className="h-auto! w-full items-start! justify-between! gap-3! rounded-none! border-0! px-3.5! py-3! text-left font-normal!"
                 >
                   <div className="min-w-0">
@@ -1840,6 +1839,9 @@ function RequestList({ requests, onPick }) {
                   <div className="shrink-0 text-[13px] font-medium">
                     <Swap id={requestState(entry)}>{requestState(entry)}</Swap>
                   </div>
+                </PressDepth>
+                <PressDepth depth={0} aria-label="Remove this request" onClick={() => onRemove(entry)} wrapperClassName="mr-1.5 mt-1 shrink-0" className="h-9! w-9! border-0! px-0!">
+                  <Icon path={DELETE_ICON} className="size-[16px]" />
                 </PressDepth>
               </motion.li>
             ))}
@@ -2609,6 +2611,7 @@ function App() {
                         header={requestTop}
                         foot={requestFoot}
                         onCreate={createRequest}
+                        onRemove={(entry) => updateRequests((list) => list.filter((e) => e.request !== entry.request))}
                         onCourier={() => setRequest((shown) => shown && wallet.withCourier(shown))}
                       />
                     )}
