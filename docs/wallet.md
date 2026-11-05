@@ -1,6 +1,7 @@
 # Wallet state and payment lifecycle
 
-Read for account keys, signing retries, recovery, or wallet service changes.
+Read for account keys, signing retries, recovery, backups, or wallet service
+changes.
 See [payment objects](protocol.md) for coin commitments.
 
 `WalletService` (`crates/wallet/src/service.rs`) is the wallet SDK the CLI and
@@ -69,6 +70,11 @@ format** (`crates/core/src/resource/id.rs`, documented side by side there):
 | address | `H(0x04 ‖ identity ‖ blind_i)` | a diversified address |
 | key-schedule master | `H(0x05 ‖ seed ‖ accumulator)` | BIP32 master of every ephemeral key |
 | sigil message | `H(0x06 ‖ cm(σ) ‖ anchor)` | what a sigil's signature is over |
+| backup key | `H(0x08 ‖ seed)` | signs the account's backup; its public key names the backup at the courier |
+| backup cipher key | `H(0x09 ‖ seed)` | encrypts the backup (XChaCha20-Poly1305) |
+| backup message | `H(0x0a ‖ key ‖ previous ‖ H(backup))` | what a backup upload's signature is over ([Backup and restore](#backup-and-restore)) |
+| contact key | `H(0x0b ‖ seed)` | signs the requests sent to contacts; its public key is on the contact card |
+| request message | `H(0x0c ‖ request)` | what a sent request's signature is over ([payment requests](protocol.md#payment-requests)) |
 
 The ephemeral key at rotation index `i` is the BIP32 child `i` of that master
 (`IDSeed::ephemeral_privkey`); the genesis key `P` is child 0. The whole key
@@ -140,7 +146,26 @@ the pending sigil, and keeps it with the pending sigil (`Pending::receipt`,
 keyfile format 8). The payment is then **preconfirmed**: certain to land, not
 yet in the ledger, and the account makes no other transition until it lands
 and is ratcheted on. Frontends label a published payment preconfirmed only while
-`WalletService::holds_receipt` is true. A `409 in-ledger` means the sigil already landed after an
+`WalletService::holds_receipt` is true. With a receipt in hand,
+`WalletService::announce` posts each payee an announcement — the coin code
+(identifier, payee, amount), the sigil and the receipt — to the courier its
+request named, the mailbox the proof goes to later, so the payee learns of the
+payment before it lands. It is best effort and kept out of `publish`, so a slow
+courier never holds up a payment: `pay` announces when it waits for the sigil,
+the CLI's `publish` after publishing, and a caller of `pay` with a zero timeout
+(the web wallet) calls it itself; each coin is announced once a session. A
+courier pull lists announcements (`WalletService::incoming`, kept for the
+session) whose receipt verifies under the pinned `publisher_key`, and ignores
+the rest. The receipt shows that the publisher accepted the sigil, but it
+covers only the publisher and the sigil, not the coin, so anyone who has seen a
+receipt can reuse it under another coin code; the sigil commits to the payer's
+state through one blinded hash, so the coin is not in it either way. An
+announcement is therefore only a hint: the wallet lists at most one per sigil
+nullifier, it is never counted in the balance, and once a coin's proof is
+received every announcement of that coin's sigil drops out, a replayed one
+under a made-up code included. A replay that names no coin of the sigil the
+payee ever receives lasts for the session. With the demo
+publisher key, whose secret is public, anyone can sign a receipt. A `409 in-ledger` means the sigil already landed after an
 attempt whose answer was lost, and `publish` proceeds without a receipt; a
 `409 conflict` (a different sigil under the key, e.g. from an old keyfile) is
 an error. `429 backlogged` leaves the sigil pending, and `pay` resends it
@@ -158,18 +183,33 @@ land in before its anchor goes stale. No other path
 re-signs a state, at any rotation index.
 
 The keyfile (format-versioned; `Wallet::from_keyfile` refuses another
-version) stores the committed `AccountState` whole, plus the wallet-only
-material around it (seed, the BIP39 entropy it derives from, rotation index,
-state blind, ID accumulator, issued-address counter, the pending sigil with
-the exclusion range it was signed on, the account validity proof, the
-transfer history, and the plaintext received and sent coins behind the
-state's accumulator roots). Keys, salt and address blinds re-derive from the
+version) stores the seed, the BIP39 entropy it derives from, and the account
+record: the committed `AccountState` whole, plus the wallet-only material
+around it (rotation index, state blind, ID accumulator, issued-address
+counter, the pending sigil with the exclusion range it was signed on, the
+account validity proof, the transfer history, the plaintext received and sent
+coins behind the state's accumulator roots, and a revision counting the
+saves). Keys, salt and address blinds re-derive from the
 seed, bound accumulator, and counters; pending state and coin witnesses do
 not, and must be preserved. On disk, `FileStorage` writes a temporary file,
 syncs it, and renames it over the keyfile, so a crash cannot leave a truncated
 keyfile without its pending sigil; it holds an exclusive lock on
-`<keyfile>.lock` while open, so two processes cannot save over each other. A mnemonic
-alone is not full wallet recovery. `Wallet::build` reconstructs identity and
+`<keyfile>.lock` while open, so two processes cannot save over each other.
+The keyfile is not encrypted: whoever can read it holds the seed. On disk each
+save creates a fresh file with mode 0600, in a directory made 0700. In the
+browser it is hex in the page's `localStorage`, readable by any script running
+on the app's origin, so one cross-site scripting flaw there would expose the
+seed, and `GlassWallet.stored_mnemonic` reads the words without opening the
+wallet. There is no passphrase encryption yet, which is one reason the wallet
+is for test funds only. (The courier backup, below, is encrypted, but holds
+no seed.) A browser wallet holds a Web Lock for each call into it,
+and a tab first opens the wallet again from a keyfile another tab saved since
+(kept in IndexedDB as well, which every tab reads alike), so tabs share one
+wallet and none saves over another's state, as the lock file ensures for
+processes. The 12 words alone
+restore the wallet only through its backup ([Backup and
+restore](#backup-and-restore)): they cannot re-derive the ID accumulator the
+account binds. `Wallet::build` reconstructs identity and
 keys, checks coin roots and the finalised watermark, and refuses a pending sigil
 whose pubkey, commitment, or anchor differs from the stored state. This field
 check does not itself verify the pending signature. `ratchet` later matches the
@@ -220,7 +260,11 @@ addresses' mailboxes from its own courier — `receive(Origin::Courier)` lists
 every issued address, since a request carries no expiry and a payment may
 arrive on an old one. A payment to a bare address, or a request without a
 courier, goes to a file (`Destination::File`) or the platform's download
-(`Destination::FileDownload`, the web app).
+(`Destination::FileDownload`; in the web app the payer shares it from the
+payment's history row). A payer may also choose a file over the request's
+courier: the payment's `courier` (where it delivers on its own) is then
+empty, and `request_courier` keeps the request's for a later `deliver` that
+names no destination.
 
 **The accumulator is a creation lower bound, not a freshness requirement**, so
 `generate` never needs connectivity. `Wallet::generate_at` binds the best root the
@@ -239,3 +283,192 @@ freshly-random per-finalisation key is a separate, unaddressed divergence. As wi
 everything PCD-shaped here, nothing *enforces* these derivations (`Sigil::verify`
 only checks a signature by whatever key signed); this makes the data flow carry the
 right witnesses for a real circuit.
+
+## Requests from contacts
+
+A contact is a name and a payment request of theirs for any amount, which
+names an address and its courier: enough both to pay them and to ask them to
+pay. `WalletService::send_request` posts a request to the courier a
+contact's request names, in the mailbox of its address, as its bech32m text,
+signed by the wallet's contact key, whose public key
+`WalletService::contact_card` puts on the request it hands out as its
+contact card ([signed requests](protocol.md#payment-requests)). The payer's pull
+lists every issued address, the contact card's included, and keeps each
+request for this wallet's network it finds there
+(`WalletService::requests`, the newest 50 kept for the session, listed
+once however often or wherever it was posted); `WalletService::has_paid` says
+whether this wallet has paid a request's address, which is the request's own.
+
+A request names a contact only by its signature: `PaymentRequest::signer`
+is the key whose signature over it verifies, and the web app shows a
+contact's name only when that is the key on the card saved for that contact.
+This proves the request was made by whoever holds the seed behind that card,
+for the address, amount, courier and memo it shows, so having a contact's card
+(or link) does not let anyone ask in their name. It proves no more than the
+card: whoever handed over a card with their own key under someone else's name
+is that name to this wallet, and a card saved before cards carried a key (or
+a bare request) never names anyone. Nothing else is checked: unsigned
+requests, and requests signed by a key on no saved card, are still listed, by
+the address they pay; anyone who has one of the wallet's addresses can post
+one; and the courier holds every request in plaintext, so it sees who asks
+whom for what — the one key links every request a wallet sends — and can
+withhold or alter a request, though an altered one names no contact.
+A signed request can be posted again by anyone who has it, which only asks
+again for a payment to its signer. Spam and unencrypted requests are accepted
+for now; a request is only ever paid by the user. Like the rest of a pull, new
+requests wait while a finalisation awaits its ratchet.
+
+
+## Backup and restore
+
+The account is backed up, encrypted, at a courier after every change, so the
+12 words alone restore it (`crates/wallet/src/{wallet,service}.rs`,
+`crates/core/src/backup.rs`).
+
+**What it holds.** The backup is the keyfile's account record — the bound ID
+accumulator, the account state and its validity proof, the plaintext coins
+behind the accumulator roots, the pending sigil with its exclusion range and
+receipt, the rotation index, state blind, issued-address counter, history and
+revision — and never the seed, the BIP39 entropy or any private key: the keys,
+salt and address blinds re-derive from the seed and the record
+(`Wallet::seal_backup`; a test checks the plaintext holds none of them). Its
+plaintext is versioned by the keyfile format; a backup in an older format
+does not restore (`WalletError::OlderBackup`), and the next upload replaces
+it.
+
+**Size.** A courier keeps backups up to 1 MiB (`MAX_BACKUP_BYTES`). Each
+payment adds about 200 bytes (its coin, its ratchet, its history row), so
+some 4,000 payments fill it. The history is not needed to resume, only the
+coins and ratchets are, but it stays in the backup, since a restored wallet
+is expected to show it. A backup over the limit is refused (`413`,
+`Error::BackupTooLarge`), which the CLI warns of after each command and the
+web app shows as "Not backed up"; the keyfile still holds the whole wallet.
+
+**Keys.** From the seed alone, not the accumulator, so the words find the
+backup that holds the accumulator: a backup signing key
+`H(0x08 ‖ seed)` (`IDSeed::backup_key`), whose x-only public key names the
+backup, and a cipher key `H(0x09 ‖ seed)` (`IDSeed::backup_cipher_key`). One
+seed has one backup.
+
+**Encryption.** XChaCha20-Poly1305 under the cipher key, a fresh random
+24-byte nonce per backup, and the backup's public key as associated data; the
+stored bytes are the nonce and the ciphertext.
+
+**Upload.** Each save counts a revision and marks the backup due, as does
+the start of each session.
+`WalletService::back_up` uploads it to the network's backup courier
+(`Network::backup`; the CLI's courier, the web app's `network.json` courier
+whichever courier the user names) with `PUT /backup/{key}` ([API](../API.md#courier)):
+the hash of the backup it replaces (all zero for the first), a BIP340
+signature by the backup key over `H(0x0a ‖ key ‖ previous ‖ H(backup))`, and
+the backup. The courier replaces only the backup the upload names, so an
+older signed upload (the backups are public) cannot be replayed over a newer
+one. Like `announce`, `back_up` is best effort and kept out of the payment
+flows, so a slow courier never holds a payment up: the CLI calls it after each
+command, the web app after each background cycle (but not for the wallet its
+login screen makes ahead, until Create takes it), and a failed upload is tried
+again on the next call. The courier keeps a backup for a year after its last
+upload, so the upload each session starts with keeps the backup of a wallet
+that has not changed. A session first reads the backup the courier holds
+(a new wallet skips this). When the courier holds another backup than the one
+named (`409`), the wallet reads it and replaces it, once, only if it decrypts
+to this wallet or an earlier state of it (`Wallet::precedes`: the same account,
+fewer saves, every ratchet, coin, address and transfer it records also
+recorded here), or opens under this seed but holds an older format (an older
+version's backup, `WalletError::OlderBackup`); anything else — a copy of the
+wallet that moved on its own way, or a newer format — is
+`Error::BackupConflict`, and the backup is left in place. `precedes` orders
+compatible copies by their saves alone and does not compare the ledger state
+ℓ, so of two copies that diverged only in ways it allows (one moved ℓ up,
+the other saved more often, issuing addresses, say), the one with more saves
+replaces the other's backup though its ℓ is older: the backup's ℓ goes back.
+Nothing is lost: each copy keeps its own keyfile, a stale ℓ is sound, and
+the next ledger state update moves it up again. The CLI warns of a failed
+upload after each command, and the web app shows "Not backed up" with the
+reason until an upload succeeds.
+
+**Restore.** `WalletService::restore` takes the words, fetches the backup
+their key names, decrypts it, and rebuilds the wallet through
+`Wallet::build`, as a keyfile is checked: identity, keys and addresses
+re-derive from the seed and the backup's accumulator. The CLI's
+`wallet restore` reads the words from stdin; the web login's "I already have a
+wallet" restores this way and says when there is no backup.
+
+**Trust.** The courier sees the backup's public key and ciphertext, its size,
+and when it changes, so it can tell how often an account changes, but not the
+account, its addresses or its balance. It can withhold or lose a backup, or
+serve an older one it kept. That restores an older state of the account: coins
+received since are missing until their proofs are received again, and once the
+newer state has published a sigil, the older one cannot spend, since its
+next key is already spent and its exclusion check fails. Backups are not
+priced, so anyone can fill the courier's backup cap, after which new backups
+are refused (`507`) until some expire; the cap is apart from the mailboxes',
+so this never stops deliveries. A wallet no session opens for a year loses its
+backup; its keyfile, or a saved copy of it, still holds the whole wallet. The
+web app also asks the browser to keep its storage (`navigator.storage.persist()`).
+
+## Faucet
+
+`glass faucet` (`crates/cli/src/faucet.rs`, `[faucet]` in the config) is a
+wallet run as a service that gets new users their first coins. On its first
+start it creates its keyfile (`<data_dir>/wallet.bin`) and mints `total`
+into it once: unbacked demo issuance, exactly like `wallet mint`, so its coins
+are worth nothing and nothing limits how many a faucet operator creates. It
+then pays `amount` (₿ 100 by default, in the wallet's unit: what a new
+wallet starts with when there is no faucet) to each social login — GitHub,
+Google or X, whichever have their OAuth client id and secret configured — at
+most once every 24 hours. The limit is keyed on the login (the provider and
+the account's id there), not on the wallet paid.
+
+A claim is the OAuth 2.0 authorization-code flow with PKCE and a `state`
+(the `oauth2` crate), started from the app with a fresh payment request
+naming the network's courier. The faucet keeps each login under way in memory
+(its `state`, the request and the PKCE verifier; ten minutes, at most 10 000,
+a new one beyond that dropping the oldest, so a flood of logins cuts others
+short rather than locking everyone out) and sets the `state` as an HTTP-only
+`SameSite=Lax` cookie, `Secure` when `[faucet] url` is https. It exchanges
+the code, reads the account's stable id from the provider's user info (GitHub
+`id`, Google `sub`, X `data.id`), holds the claim in memory, and pays the
+request with `pay` (zero timeout): the payout is preconfirmed and announced
+to the payee before the browser goes back to the app. A background step every
+five seconds publishes payouts a failed submit left behind, ratchets on the
+sigil once it lands and delivers each proof, retrying a delivery that failed.
+A wallet signs one sigil at a time, so a claim arriving while the last payout
+is still landing waits for it, up to two minutes. The claim is written to
+disk only once its coin is made, so a restart during that wait does not
+count it; a claim that pays nothing (the faucet holds less than `amount`, or
+the wait ran out) is taken back.
+
+A login pays the request it was started with, and a user already signed in
+at a provider that remembers their consent passes its login without a page
+to stop at, so two checks keep another site from spending a user's claim on
+its own request. The `state` cookie refuses a callback in another browser
+than the one that started the login: an attacker cannot start a login for
+their request and have a victim finish it. And `/login` refuses a browser
+whose `Sec-Fetch-Site` is anything but `same-origin` or `same-site`, so a
+link or redirect from another site, or a URL pasted into the address bar,
+cannot start one in the victim's browser. Neither helps with a browser that
+sends no `Sec-Fetch-Site` (older than Chrome 76, Firefox 90 or Safari 16.4),
+which is let through, nor with a page on the faucet's own site that starts a
+login for a request not its user's: the faucet never shows which wallet a
+login pays, and trusts the app to start one only with a request of the
+wallet it runs. Locally, `localhost` and `127.0.0.1` are different sites, so
+the app has to be opened on the faucet's host.
+
+What the faucet keeps about users is `<data_dir>/claims.json`: the provider,
+the SHA-256 of the account id and the time of the last claim, for the last
+24 hours only, written atomically under a lock like the keyfile. A provider's
+account ids are not secret and the hash is unkeyed, so the file
+pseudonymises rather than anonymises. The faucet pays only requests naming
+its own courier (`[faucet] courier`), since it posts the proof and the
+announcement to whatever courier a request names. The limit holds per login,
+so it is as strong as the providers' account creation: anyone with many
+accounts claims many times. Client secrets come from the config file or the
+environment (`GLASS_FAUCET_<PROVIDER>_SECRET`), never the command line, and
+the faucet logs neither them nor tokens. Its keyfile is an ordinary
+unencrypted wallet: whoever reads it spends what is left. Its wallet keeps no
+[backup](#backup-and-restore) at the courier (the faucet never calls
+`back_up`): the keyfile on the server is the wallet, and a backup, growing by
+a coin, a ratchet and a history row each payout, would pass the courier's
+1 MiB within some 4,000 claims.
+

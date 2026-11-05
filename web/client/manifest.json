@@ -1,9 +1,10 @@
 {
-  "name": "Bitcoin App",
-  "short_name": "Bitcoin App",
-  "description": "The Bitcoin App for beginners",
+  "name": "Shielded CSV",
+  "short_name": "Shielded CSV",
+  "description": "A private wallet for Shielded CSV coins",
   "start_url": "/",
   "display": "standalone",
+  "orientation": "portrait",
   "theme_color": "#424242",
   "background_color": "#424242",
   "icons": [

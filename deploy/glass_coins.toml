@@ -43,3 +43,30 @@ pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 enable = true
 addr = "127.0.0.1:8110"
 data_dir = "/var/lib/glasscoins/node/courier"
+
+[explorer]
+enable = true
+addr = "127.0.0.1:8130"
+
+# The faucet (glasscoins-faucet.service, not started by the deploy job): it
+# reads this file for its wallet's endpoints. .github/workflows/deploy.yml
+# puts the demo host in place of DEPLOY_HOST, as in the Caddyfile; the client
+# secrets are in /etc/glasscoins/faucet.env. Each OAuth app allows the
+# redirect URI https://DEPLOY_HOST/faucet/callback/<provider>.
+[faucet]
+addr = "127.0.0.1:8140"
+url = "https://DEPLOY_HOST/faucet"
+app = "https://DEPLOY_HOST/"
+data_dir = "/var/lib/glasscoins/faucet"
+# The courier the app's requests name, network.json's.
+courier = "https://DEPLOY_HOST/courier"
+
+[faucet.github]
+#client_id = ""
+
+[faucet.google]
+#client_id = ""
+
+[faucet.x]
+#client_id = ""
+
