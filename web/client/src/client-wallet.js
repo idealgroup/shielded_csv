@@ -505,7 +505,7 @@ async function getHistory(limit = 20) {
     status: "PRECONFIRMED",
     type: "TRANSFER",
     created: new Date(Number(i.timestamp) * 1000).toISOString(),
-    memo: "Preconfirmed",
+    memo: "Not yet in balance",
   }));
   const transfers = history.map((t) => {
     const incoming = t.direction === "received";
