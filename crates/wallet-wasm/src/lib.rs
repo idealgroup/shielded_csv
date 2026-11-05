@@ -18,6 +18,7 @@
 //!       }
 //!       await wallet.receive();                     // pull this wallet's courier
 //!     }
+//!     await wallet.back_up();                       // the encrypted backup, if it changed
 //!   } finally {
 //!     setTimeout(tick, 4_000);
 //!   }
@@ -30,7 +31,9 @@
 //! every coin since the last ratchet, `ratchet` takes up its publication
 //! once the sigil's block is scanned, `deliver` hands a confirmed payment's
 //! coin proof to its courier or back for download, and `receive` credits
-//! proofs from this wallet's courier or one handed over. `pay` runs the
+//! proofs from this wallet's courier or one handed over. `back_up` keeps
+//! the account's encrypted backup at the network's `backup` courier current,
+//! and `restore` brings a wallet back from its 12 words. `pay` runs the
 //! sender side for any number of recipients; with a zero timeout it returns
 //! once published and the timer finishes the rest. Nothing else can move
 //! the account while a finalisation awaits its ratchet; `publish` retries a
@@ -45,8 +48,8 @@
 //! calls, rather than call a plain method straight away.
 //!
 //! `network` is
-//! `{ publisher, vrpc, archive?, courier?, chain, validator, validator_url, uniqueness_window,
-//! max_anchor_age }`,
+//! `{ publisher, vrpc, archive?, courier?, backup?, chain, validator, validator_url,
+//! uniqueness_window, max_anchor_age }`,
 //! `chain` one of `"main"`, `"test"`, `"local"`: the network payment requests
 //! are written for (`scsv1…`, `tscsv1…`, `rscsv1…`) and checked against.
 
@@ -71,7 +74,7 @@ use glass_wallet::service::{
     Binding, Checks, Delivered, Destination, Event, Handoff, LedgerStateAdvance, Origin,
     Publication, RatchetOutcome, Ratcheted, Recipient,
 };
-use glass_wallet::storage::{Storage, StorageError};
+use glass_wallet::storage::{MemoryStorage, Storage, StorageError};
 use glass_wallet::transport::{
     BoxFuture, ReqwestTransport, Response, SharedTransport, Transport, TransportError,
 };
@@ -214,6 +217,21 @@ impl Transport for TimeoutTransport {
             max_body,
         )))
     }
+
+    fn put<'a>(
+        &'a self,
+        url: &'a str,
+        content_type: &'static str,
+        body: Vec<u8>,
+        max_body: usize,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        Box::pin(within_deadline(self.0.put(
+            url,
+            content_type,
+            body,
+            max_body,
+        )))
+    }
 }
 
 fn to_js<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
@@ -230,6 +248,8 @@ struct NetworkConfig {
     vrpc: Option<String>,
     archive: Option<String>,
     courier: Option<String>,
+    /// The courier the account's encrypted backup is kept at.
+    backup: Option<String>,
     chain: String,
     validator: Option<String>,
     validator_url: Option<String>,
@@ -270,6 +290,7 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         vrpc: config.vrpc,
         archive: config.archive,
         courier: config.courier,
+        backup: config.backup,
         chain,
         validator,
         publisher_key,
@@ -581,6 +602,23 @@ impl GlassWallet {
         .await
         .map_err(error)?;
         Ok(GlassWallet::new(service))
+    }
+
+    /// Restore the wallet the 12 backup `words` derive from its encrypted
+    /// backup at the network's `backup` courier, replacing any wallet in the
+    /// page's storage only once the backup is found and checked; `open` it
+    /// then.
+    pub async fn restore(network: JsValue, words: String) -> Result<(), JsValue> {
+        console_error_panic_hook::set_once();
+        let restored = WalletService::restore(
+            parse_network(network)?,
+            TimeoutTransport::shared(),
+            Box::new(MemoryStorage::new()),
+            &words,
+        )
+        .await
+        .map_err(error)?;
+        BrowserStorage::save_sync(&restored.wallet().to_keyfile()).map_err(error)
     }
 
     /// Whether the page's storage holds a wallet.
@@ -1096,6 +1134,16 @@ impl GlassWallet {
         let to = service.parse_request(&to).map_err(error)?;
         let request = service.parse_request(&request).map_err(error)?;
         service.send_request(&to, &request).await.map_err(error)
+    }
+
+    /// Upload the wallet's encrypted backup to the network's `backup`
+    /// courier if it changed since the last upload; best effort, tried
+    /// again on the next call when it fails.
+    pub async fn back_up(&self) -> Result<(), JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        service.borrow_mut().back_up().await.map_err(error)
     }
 
     /// Announce the pending sigil's payments to their payees' couriers,

@@ -1,4 +1,5 @@
-//! HTTP client for opaque courier mailboxes; proof decoding belongs to the wallet.
+//! HTTP client for opaque courier mailboxes and account backups; proof
+//! decoding and backup encryption belong to the wallet.
 
 use crate::CoinCode;
 use crate::request::PaymentRequest;
@@ -7,12 +8,12 @@ use crate::transport::{Response, SharedTransport, TransportError};
 use glass_core::claim::sigil::{Sigil, Signature};
 use glass_core::hash::Digest;
 use glass_core::relations::coin::CoinProof;
-use glass_core::resource::id::Address;
+use glass_core::resource::id::{Address, PublicKey};
 use glass_core::wire;
 use serde::{Deserialize, Serialize};
 
 /// Most of a courier's response the wallet reads: twice the largest entry a
-/// courier holds (512 KiB). A payment request names its payee's courier, so
+/// courier holds (512 KiB), and its largest backup. A payment request names its payee's courier, so
 /// this is a peer the wallet did not choose, and it must not be able to make
 /// the wallet buffer an endless body.
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -209,6 +210,47 @@ impl CourierClient {
                 })
             })
             .collect()
+    }
+
+    /// Replace the backup `key` names with `backup`, under `signature` by
+    /// that key over it replacing the backup hashing to `previous`. A
+    /// courier holding another backup answers `409`.
+    pub async fn put_backup(
+        &self,
+        key: &PublicKey,
+        previous: &Digest,
+        signature: &Signature,
+        backup: &[u8],
+    ) -> Result<(), ClientError> {
+        let response = self
+            .http
+            .transport()
+            .put(
+                &self.backup_url(key),
+                "application/octet-stream",
+                [&previous[..], &signature.0.serialize(), backup].concat(),
+                MAX_RESPONSE_BYTES,
+            )
+            .await?;
+        body(response).map(|_| ())
+    }
+
+    /// The backup `key` names; `None` if the courier holds none.
+    pub async fn backup(&self, key: &PublicKey) -> Result<Option<Vec<u8>>, ClientError> {
+        let response = self
+            .http
+            .transport()
+            .get(&self.backup_url(key), MAX_RESPONSE_BYTES)
+            .await?;
+        if response.status == 404 {
+            return Ok(None);
+        }
+        body(response).map(Some)
+    }
+
+    fn backup_url(&self, key: &PublicKey) -> String {
+        self.http
+            .url(&format!("backup/{}", hex::encode(key.to_bytes())))
     }
 
     /// Entry `id`, decoded ([`Mail::decode`]); `None` if absent or expired.
