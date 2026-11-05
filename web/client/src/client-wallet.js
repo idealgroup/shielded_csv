@@ -314,7 +314,9 @@ async function cycle() {
   }
   const couriers = couriersUsed();
   if (couriers.length) {
-    const announced = await step(() => w.incoming().length);
+    // Payments announced and requests sent to this wallet.
+    const mail = () => step(() => w.incoming().length + w.requests().length);
+    const before = await mail();
     // One step, so no request is issued while another courier is set.
     await step(async () => {
       try {
@@ -326,7 +328,7 @@ async function cycle() {
         w.set_courier(network.courier ?? undefined);
       }
     });
-    if ((await step(() => w.incoming().length)) !== announced) emitWalletEvent({ type: "incoming_announced" });
+    if ((await mail()) !== before) emitWalletEvent({ type: "mail_arrived" });
   }
 }
 
@@ -492,9 +494,9 @@ async function getBalance() {
 }
 
 async function getHistory(limit = 20) {
-  const { history, receipt, incoming } = await serialized(() => {
+  const { history, receipt, incoming, requests } = await serialized(() => {
     const w = requireWallet();
-    return { history: w.history(), receipt: w.holds_receipt(), incoming: w.incoming() };
+    return { history: w.history(), receipt: w.holds_receipt(), incoming: w.incoming(), requests: w.requests() };
   });
   // Announced by their payers once preconfirmed; not in the balance until
   // their proofs arrive.
@@ -530,7 +532,17 @@ async function getHistory(limit = 20) {
             : null,
     };
   });
-  return { transfers: [...announced, ...transfers].slice(0, limit) };
+  // Requests sent to this wallet, found in its mailboxes this session.
+  const requested = requests.map((r) => ({
+    request: r.request,
+    address: r.address,
+    from: r.from ?? null,
+    amount: r.amount ? Number(r.amount) : null,
+    memo: r.memo ?? "",
+    created: new Date(Number(r.timestamp) * 1000).toISOString(),
+    paid: r.paid,
+  }));
+  return { transfers: [...announced, ...transfers].slice(0, limit), requested };
 }
 
 // Payment requests issued ahead, for this network: a few are kept in this
@@ -638,6 +650,21 @@ function createRequest(amount, memo) {
   );
 }
 
+// `request` as a contact card hands it out: naming the courier requests name
+// now or, with none, this network's, so requests sent to it arrive. Every
+// courier chosen stays pulled from, so one an older card named still is.
+async function contactRequest(request) {
+  await ensureReady();
+  return GlassWallet.with_courier(network, request, network.courier ?? DEFAULT_COURIER ?? undefined);
+}
+
+// Ask a contact to pay `request`: posted to the courier the contact's
+// request `to` names, in its address's mailbox, naming this wallet's contact
+// card `from` (its request, if it has one) as who asks.
+function sendRequest(to, request, from) {
+  return serialized(() => requireWallet().send_request(to, request, from ?? undefined));
+}
+
 // Tell the payees of the pending payment, once the publisher's receipt is
 // in hand. The app calls it after a send has shown, since it waits in the
 // wallet queue for the courier; the background cycle tries again.
@@ -738,6 +765,8 @@ export {
   initialize,
   parseRequest,
   announce,
+  contactRequest,
+  sendRequest,
   pay,
   shareProof,
   storedMnemonic,
