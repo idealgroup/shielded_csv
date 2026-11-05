@@ -389,7 +389,7 @@ else if (earlyCreate) opened = wallet.createWallet().then(() => wallet.takeWalle
 else if (wallet.hasStoredWallet()) opened = wallet.unlockStored();
 // No wallet here yet: one is made in the background as soon as the wasm is
 // in, so Create shows it at once, funded and with a request issued.
-let prepared = initialScreen === "login" ? wallet.createWallet() : null;
+let prepared = initialScreen === "login" ? wallet.createWallet({ ahead: true }) : null;
 prepared?.catch(() => {});
 
 // Icons (Material Symbols)
@@ -2893,7 +2893,9 @@ function App() {
   }, []);
 
   const create = () => {
-    started((prepared ?? wallet.createWallet()).then(() => wallet.takeWallet()));
+    // Made now when none could be made ahead (a browser without IndexedDB).
+    const making = prepared ? prepared.catch(() => wallet.createWallet()) : wallet.createWallet();
+    started(making.then(() => wallet.takeWallet()));
     prepared = null;
     seen.current = null;
     setBalance(wallet.DEMO_STARTING_BALANCE);

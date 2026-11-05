@@ -441,7 +441,8 @@ async function openStored() {
   });
 }
 
-async function createFresh() {
+// `ahead`: made on the login screen before the user chooses (`createWallet`).
+async function createFresh(ahead) {
   // Clearing the keyfile would lose its balance: a stored wallet is replaced
   // only by a saved file (`restoreKeyfile`), or by a new one when this app
   // cannot read it.
@@ -452,6 +453,12 @@ async function createFresh() {
     // and read afresh: that wallet may have replaced an unreadable one since
     // this tab looked.
     if (hasStoredWallet() && storedReadable()) throw new Error("This browser holds a wallet already");
+    // Marked unused first. One made ahead is made only where the mark is
+    // kept: elsewhere a restore could never replace it, and a reload would
+    // take it as the user's, so there Create makes the wallet instead.
+    await sharedRecord(UNUSED, true).catch((e) => {
+      if (ahead) throw e;
+    });
     // Cleared inside the queue: an old wallet's step still in flight cannot
     // save its keyfile back after the clear.
     GlassWallet.clear_keyfile();
@@ -461,7 +468,6 @@ async function createFresh() {
     // Demo bootstrap: there is no bridge yet, so a new wallet starts funded.
     if (DEMO_STARTING_BALANCE > 0) await wallet.mint(BigInt(DEMO_STARTING_BALANCE));
     await issueAhead(wallet);
-    await sharedRecord(UNUSED, true).catch(() => {});
     return created;
   });
 }
@@ -550,11 +556,11 @@ async function saveKeyfile() {
 }
 
 // A new wallet, unused until Create or an invite takes it (`takeWallet`): on
-// the login screen it is made before the user chooses.
-async function createWallet() {
+// the login screen it is made before the user chooses (`ahead`).
+async function createWallet({ ahead = false } = {}) {
   await ensureReady();
   try {
-    const created = await createFresh();
+    const created = await createFresh(ahead);
     return { mnemonic: created.mnemonic };
   } catch (e) {
     // Another tab made this browser's wallet first: this one opens it.
