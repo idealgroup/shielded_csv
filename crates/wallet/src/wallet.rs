@@ -1293,8 +1293,11 @@ impl Wallet {
 
     /// Whether this wallet is an earlier state of `later`: the same account,
     /// saved fewer times, with every ratchet, coin, address and transfer it
-    /// records recorded in `later` too. Two copies of one wallet that have
-    /// each moved on are not.
+    /// records recorded in `later` too, and its pending sigil, if any,
+    /// ratcheted on or still pending there. Two copies of one wallet that have
+    /// each moved on are not, nor is a copy that signed a sigil a later-saved
+    /// copy does not know: replacing it would lose the only record of that
+    /// sigil, without which the account can neither ratchet nor sign again.
     pub fn precedes(&self, later: &Wallet) -> bool {
         self.id_accumulator == later.id_accumulator
             && self.revision < later.revision
@@ -1303,6 +1306,9 @@ impl Wallet {
             && later.sent_coins.starts_with(&self.sent_coins)
             && self.addresses_issued <= later.addresses_issued
             && self.history.len() <= later.history.len()
+            && self.pending_sigil().is_none_or(|sigil| {
+                later.ratcheted.contains(&sigil.nullifier()) || later.pending_sigil() == Some(sigil)
+            })
     }
 
     /// The key that names this wallet's backup at a courier and signs its
@@ -1892,6 +1898,50 @@ mod tests {
             Wallet::from_backup(&words, &backup[..10]),
             Err(WalletError::BadBackup)
         );
+    }
+
+    /// An earlier copy precedes one saved more often that records all it
+    /// records; copies that each moved on do not, nor does a copy holding a
+    /// pending sigil the later one neither holds nor ratcheted on.
+    #[test]
+    fn an_earlier_copy_precedes_only_a_later_one_that_keeps_its_sigil() {
+        let mut archive = test_archive();
+        let to = wallet(2).address();
+        let mut base = wallet(1);
+        base.mint(Value(5)).unwrap();
+        assert!(!base.precedes(&base), "an equal copy is not earlier");
+
+        let mut addressed = base.clone();
+        addressed.new_address();
+        addressed.count_revision();
+        assert!(base.precedes(&addressed));
+        assert!(!addressed.precedes(&base));
+        // A copy that paid instead, though saved more, is not later.
+        let mut paid = base.clone();
+        paid.send(to, Value(2)).unwrap();
+        paid.count_revision();
+        paid.count_revision();
+        assert!(!addressed.precedes(&paid));
+
+        // A copy that signed the payment's sigil: the copy before it,
+        // saved more often, holds the same coins but not the sigil.
+        let mut signed = paid.clone();
+        let tx = signed.sign().unwrap();
+        signed.count_revision();
+        let mut unsigned = paid.clone();
+        unsigned.count_revision();
+        unsigned.count_revision();
+        assert!(paid.precedes(&signed));
+        assert!(!signed.precedes(&unsigned));
+        // It precedes a copy still holding the sigil, and one ratcheted on it.
+        let mut resent = signed.clone();
+        resent.count_revision();
+        assert!(signed.precedes(&resent));
+        let mut landed = signed.clone();
+        land(&mut landed, &mut archive, 0, &tx);
+        landed.count_revision();
+        assert!(signed.precedes(&landed));
+        assert!(!landed.precedes(&signed));
     }
 
     /// A backup this seed sealed in a format this wallet does not read is an
