@@ -10,11 +10,13 @@
 //!   the DA txid marker publications carry, the last DA height this node
 //!   scanned, how many blocks `/blocks` lists in all, and whether it runs
 //!   the publisher (and so serves its unconfirmed sigils).
-//! - `GET /blocks?before={height}&limit={n}` — the DA blocks that carried
-//!   accepted publications, newest first: below `before` when given, at
-//!   most `limit` (default 20, at most 100). `[{ number, height, block_hash,
-//!   root, txs: [{ txid, nullifiers }] }]`, `number` the block's place
-//!   among all the blocks listed, 1 the oldest.
+//! - `GET /blocks?before={number}&limit={n}` — the DA blocks that carried
+//!   accepted publications, newest first: numbered below `before` when
+//!   given, at most `limit` (default 20, at most 100). `[{ number, height,
+//!   block_hash, root, txs: [{ txid, nullifiers }] }]`, `number` the block's
+//!   place among all the blocks listed, 1 the oldest. One DA block can be
+//!   listed more than once, one entry per ledger root its bundles were
+//!   accepted under, so pages go by `number`, not `height`.
 //! - `GET /pending` — `{ queued, in_flight }`: the nullifiers the publisher
 //!   accepted, each with a receipt, and has not bundled yet, and the bundle
 //!   it sent and no scanned block holds yet as `{ txids, nullifiers }`
@@ -186,7 +188,7 @@ async fn status(State(state): State<ExplorerState>) -> impl IntoResponse {
 
 #[derive(Deserialize)]
 struct BlocksQuery {
-    before: Option<u32>,
+    before: Option<usize>,
     limit: Option<usize>,
 }
 
