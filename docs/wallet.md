@@ -301,8 +301,8 @@ payment adds about 200 bytes (its coin, its ratchet, its history row), so
 some 4,000 payments fill it. The history is not needed to resume, only the
 coins and ratchets are, but it stays in the backup, since a restored wallet
 is expected to show it. A backup over the limit is refused (`413`,
-`Error::BackupTooLarge`), which the CLI warns of after each command; the
-keyfile still holds the whole wallet.
+`Error::BackupTooLarge`), which the CLI warns of after each command and the
+web app shows as "Not backed up"; the keyfile still holds the whole wallet.
 
 **Keys.** From the seed alone, not the accumulator, so the words find the
 backup that holds the accumulator: a backup signing key
@@ -325,7 +325,8 @@ the backup. The courier replaces only the backup the upload names, so an
 older signed upload (the backups are public) cannot be replayed over a newer
 one. Like `announce`, `back_up` is best effort and kept out of the payment
 flows, so a slow courier never holds a payment up: the CLI calls it after each
-command, the web app after each background cycle, and a failed upload is tried
+command, the web app after each background cycle (but not for the wallet its
+login screen makes ahead, until Create takes it), and a failed upload is tried
 again on the next call. The courier keeps a backup for a year after its last
 upload, so the upload each session starts with keeps the backup of a wallet
 that has not changed. A session first reads the backup the courier holds
@@ -337,7 +338,8 @@ recorded here), or opens under this seed but holds an older format (an older
 version's backup, `WalletError::OlderBackup`); anything else — a copy of the
 wallet that moved on its own way, or a newer format — is
 `Error::BackupConflict`, and the backup is left in place. The CLI warns of a
-failed upload after each command.
+failed upload after each command, and the web app shows "Not backed up" with
+the reason until an upload succeeds.
 
 **Restore.** `WalletService::restore` takes the words, fetches the backup
 their key names, decrypts it, and rebuilds the wallet through
