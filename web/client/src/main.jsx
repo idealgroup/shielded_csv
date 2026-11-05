@@ -122,13 +122,14 @@ function isCrypticPaymentString(value) {
 // this browser only. Counterparties keep sharing one long-lived address, so
 // an address stands for a person. A payee's request is remembered when it is
 // paid, so a named payee can be paid again; naming one of this wallet's own
-// addresses names whoever it was given to.
+// addresses names whoever it was given to. A patch of null forgets the address.
 function useContacts() {
   const [contacts, setContacts] = useState(() => readJson(CONTACTS_KEY, {}));
   const update = useCallback(
     (address, patch) =>
       setContacts((all) => {
-        const next = { ...all, [address]: { ...all[address], ...patch } };
+        const { [address]: old, ...rest } = all;
+        const next = patch === null ? rest : { ...all, [address]: { ...old, ...patch } };
         writeJson(CONTACTS_KEY, next);
         return next;
       }),
@@ -746,45 +747,193 @@ function Scanner({ onBack, onResult, onCancel }) {
   );
 }
 
-// The named payees whose requests are remembered, by name.
-function payableContacts(contacts) {
-  return Object.values(contacts)
-    .filter((c) => c.name && c.request)
+// The named contacts, by name, each with the address it is kept under.
+function namedContacts(contacts) {
+  return Object.entries(contacts)
+    .filter(([, c]) => c.name)
+    .map(([address, c]) => ({ ...c, address }))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function hasContacts(contacts) {
-  return payableContacts(contacts).length > 0;
-}
-
-// Send's address book, in a modal like the backup words. It shows only once
-// there is a named payee.
-function ContactPicker({ contacts, onPick }) {
+// Send's address book, in a modal like the backup words: a tap on a contact
+// pays it, its pen edits it, and Add contact takes a name and a payment
+// request typed or pasted. One with no request to pay (named in Activity on
+// one of this wallet's own addresses, or its request cleared) is edited by
+// a tap instead. The list and the form cross-fade.
+function ContactBook({ contacts, onPick, onChange }) {
   const [open, setOpen] = useState(false);
-  const named = payableContacts(contacts);
-  if (!named.length) return null;
+  // The contact being edited, {} for a new one, or null for the list.
+  const [editing, setEditing] = useState(null);
+  const nameField = useRef(null);
+  const named = namedContacts(contacts);
+  // The form's name field focused in the tap that opens it, keyboard and
+  // all: iOS raises the keyboard only for a focus within the tap.
+  const edit = (contact) => {
+    flushSync(() => setEditing(contact));
+    nameField.current?.focus({ preventScroll: true });
+  };
   return (
     <>
-      <PressDepth aria-label="Contacts" onClick={() => setOpen(true)}>
+      <PressDepth
+        aria-label="Contacts"
+        onClick={() => {
+          setEditing(null);
+          setOpen(true);
+        }}
+      >
         <Icon path={PERSON_ICON} className="size-[18px]" />
       </PressDepth>
-      <Modal open={open} onClose={() => setOpen(false)} title="Contacts">
-        <div className="flex flex-col gap-2">
-          {named.map((c) => (
-            <PressDepth
-              key={c.request}
-              onClick={() => {
-                setOpen(false);
-                onPick(c.request);
-              }}
-              className="w-full justify-start!"
-            >
-              {c.name}
-            </PressDepth>
-          ))}
+      {/* Left as it is while it closes, so it fades out whole. */}
+      <Modal open={open} onClose={() => setOpen(false)} title={<Swap id={editing ? (editing.address ? "edit" : "add") : "list"}>{editing ? (editing.address ? "Edit contact" : "Add contact") : "Contacts"}</Swap>}>
+        <div className="relative">
+          <AnimatePresence initial={false} mode="popLayout">
+            {editing ? (
+              <motion.div key="form" {...FADE}>
+                <ContactForm
+                  contact={editing}
+                  contacts={contacts}
+                  nameField={nameField}
+                  onSave={(address, contact) => {
+                    if (editing.address && editing.address !== address) onChange(editing.address, null);
+                    onChange(address, contact);
+                    setEditing(null);
+                  }}
+                  onDelete={() => {
+                    onChange(editing.address, null);
+                    setEditing(null);
+                  }}
+                  onBack={() => setEditing(null)}
+                />
+              </motion.div>
+            ) : (
+              <motion.div key="list" {...FADE} className="flex flex-col gap-2">
+                {named.length ? (
+                  named.map((c) => (
+                    <div key={c.address} className="flex items-center gap-2">
+                      <PressDepth
+                        onClick={() => {
+                          if (!c.request) return edit(c);
+                          setOpen(false);
+                          onPick(c.request);
+                        }}
+                        wrapperClassName="min-w-0 flex-1"
+                        className="h-auto! w-full flex-col! items-start! gap-0! py-1.5! text-left"
+                      >
+                        <span className="w-full truncate text-[14px] font-semibold">{c.name}</span>
+                        <span className="w-full truncate text-[11.5px] font-normal tabular-nums">
+                          {c.request ? shortAddress(c.address) : "No payment request"}
+                        </span>
+                      </PressDepth>
+                      <PressDepth aria-label={`Edit ${c.name}`} onClick={() => edit(c)} className="w-10! px-0!">
+                        <Icon path={EDIT_ICON} className="size-[16px]" />
+                      </PressDepth>
+                    </div>
+                  ))
+                ) : (
+                  <p>No contacts yet. Add one with their payment request, or name a payee in Activity.</p>
+                )}
+                <PressDepth onClick={() => edit({})} wrapperClassName="mt-1 self-end">
+                  <Icon path={ADD_ICON} className="size-[16px]" />
+                  Add contact
+                </PressDepth>
+              </motion.div>
+            )}
+          </AnimatePresence>
         </div>
       </Modal>
     </>
+  );
+}
+
+// A contact's name and the payment request it is paid by, read as Send
+// reads one; the request decides the address the contact is kept under,
+// which must not be another contact's.
+function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack }) {
+  const [name, setName] = useState(contact.name ?? "");
+  const [request, setRequest] = useState(contact.request ?? "");
+  const [nameError, setNameError] = useState("");
+  const [requestError, setRequestError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const save = async () => {
+    const text = normalizeScannedPayment(request);
+    if (!name.trim()) return setNameError("Give the contact a name");
+    // A contact kept with no request: one of this wallet's own addresses,
+    // named in Activity, or a payee whose request was cleared.
+    if (!text && contact.address) return onSave(contact.address, { name: name.trim(), request: undefined });
+    setBusy(true);
+    let parsed;
+    try {
+      parsed = await wallet.parseRequest(text);
+    } catch {
+      setRequestError("Not a payment request");
+    }
+    setBusy(false);
+    if (!parsed) return;
+    const other = parsed.address !== contact.address && contacts[parsed.address]?.name;
+    if (other) return setRequestError(`This is ${other}'s request`);
+    onSave(parsed.address, { name: name.trim(), request: text });
+  };
+  return (
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        save();
+      }}
+      className="flex flex-col gap-1"
+    >
+      <FloatingLabelInput
+        label="Name"
+        value={name}
+        inputRef={nameField}
+        onChange={(value) => {
+          setName(value);
+          setNameError("");
+        }}
+        maxLength={40}
+        autoComplete="off"
+        hint={nameError}
+        invalid={!!nameError}
+      />
+      <FloatingLabelInput
+        label="Payment request"
+        value={request}
+        onChange={(value) => {
+          setRequest(value);
+          setRequestError("");
+        }}
+        autoComplete="off"
+        autoCapitalize="off"
+        autoCorrect="off"
+        spellCheck={false}
+        hint={requestError}
+        invalid={!!requestError}
+        trailing={
+          request ? (
+            <PressDepth depth={2} aria-label="Clear payment request" onClick={() => setRequest("")} className="h-6! w-6! px-0!">
+              <Icon path={CLOSE_ICON} className="size-[12px]" />
+            </PressDepth>
+          ) : (
+            navigator.clipboard?.readText && (
+              <PasteButton
+                onPaste={(text) => {
+                  setRequest(normalizeScannedPayment(text));
+                  setRequestError("");
+                }}
+              />
+            )
+          )
+        }
+      />
+      <div className="flex gap-2 pt-1">
+        <PressDepth type="submit" disabled={busy}>
+          Save
+        </PressDepth>
+        {contact.address && <PressDepth onClick={onDelete}>Delete</PressDepth>}
+        <PressDepth onClick={onBack} wrapperClassName="ml-auto">
+          Back
+        </PressDepth>
+      </div>
+    </form>
   );
 }
 
@@ -805,7 +954,7 @@ function Steps({ items }) {
 // Send: the number pad straight away, with the request it pays in the top
 // section above the tab bar (typed, pasted, scanned, or from a friend who
 // scans an invite), then slide to send.
-function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
+function SendFlow({ start, balance, price, header, contacts, onContact, onSend, onDone }) {
   const reduced = useReducedMotion();
   const [mode, setMode] = useState("pad");
   const [address, setAddress] = useState("");
@@ -1012,7 +1161,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
               <span className="flex items-center gap-1">
                 {!address && navigator.clipboard?.readText && (
                   <PasteButton
-                    compact={hasContacts(contacts) || many}
+                    compact
                     onPaste={(text) => {
                       setTouched(true);
                       resolve(text.trim());
@@ -1030,8 +1179,9 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
           className="min-w-0 flex-1"
         />
         <div className="flex gap-1.5 pt-[20px]">
-          <ContactPicker
+          <ContactBook
             contacts={contacts}
+            onChange={onContact}
             onPick={(request) => {
               setTouched(true);
               resolve(request);
@@ -2620,6 +2770,7 @@ function App() {
                         start={sendStart}
                         header={sendTop}
                         contacts={contacts}
+                        onContact={updateContact}
                         balance={balance}
                         price={price}
                         onSend={send}
