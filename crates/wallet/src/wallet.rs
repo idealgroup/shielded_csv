@@ -129,7 +129,7 @@ pub use crate::history::{Direction, Status, Transfer};
 pub use crate::publisher::PublisherClient;
 
 /// A client wallet: a BIP32 seed plus a real [`AccountState`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Wallet {
     seed: [u8; 32],
     /// Ephemeral rotation counter (see [`Wallet::ephemeral_privkey`]).
@@ -177,6 +177,19 @@ pub struct Wallet {
     /// How many times the wallet has been saved, which orders its backups
     /// ([`Self::count_revision`]).
     revision: u64,
+}
+
+/// Redacted: the seed, its entropy and the state blind are never printed.
+impl std::fmt::Debug for Wallet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Wallet")
+            .field("id_accumulator", &self.id_accumulator)
+            .field("index", &self.index)
+            .field("revision", &self.revision)
+            .field("pending", &self.pending)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The format [`Persisted`] and [`Backup`] are written in.
@@ -1978,7 +1991,8 @@ mod tests {
     }
 
     /// A backup leaves the seed behind: neither it, its entropy, nor any key
-    /// or secret derived from it is in the plaintext.
+    /// or secret derived from it is in the plaintext; nor is the seed in a
+    /// wallet's debug output.
     #[test]
     fn a_backup_holds_no_seed_and_no_private_key() {
         let mut rng: StdRng = rand::make_rng();
@@ -2020,6 +2034,16 @@ mod tests {
                 "the backup holds a secret"
             );
         }
+        // Nor does a wallet's debug output.
+        let debug = format!("{w:?}");
+        for secret in [
+            format!("{:?}", w.seed),
+            format!("{:?}", w.entropy.unwrap()),
+            w.state_blind.to_string(),
+        ] {
+            assert!(!debug.contains(&secret), "the debug output holds a secret");
+        }
+        assert_eq!(format!("{seed:?}"), "IDSeed(..)");
         // The keyfile, by contrast, holds the seed.
         assert!(w.to_keyfile().windows(32).any(|window| window == w.seed));
     }
