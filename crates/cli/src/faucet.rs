@@ -715,7 +715,15 @@ async fn callback(
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .find_map(|pair| pair.trim().strip_prefix(COOKIE)?.strip_prefix('='));
-    let outcome = faucet.finish(&provider, cookie, query).await;
+    // In a task of its own, so a browser that leaves while the claim waits
+    // for a payout does not cancel it halfway, leaving it held as paying
+    // until a restart.
+    let cookie = cookie.map(str::to_owned);
+    let finishing = faucet.clone();
+    let outcome =
+        tokio::spawn(async move { finishing.finish(&provider, cookie.as_deref(), query).await })
+            .await
+            .unwrap_or(Outcome::Failed);
     let clear = faucet.cookie("", 0);
     ([(header::SET_COOKIE, clear)], faucet.back(outcome)).into_response()
 }

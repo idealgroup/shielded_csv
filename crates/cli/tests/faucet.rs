@@ -341,7 +341,8 @@ async fn a_login_claims_once_a_day_until_the_faucet_runs_dry() {
     // payout lands.
     assert_eq!(browser.claim(&to, 1).await, "https://app.test/?faucet=paid");
     // Another login's claim waits for that payout to land, and is not
-    // recorded until it is paid.
+    // recorded until it is paid. Its browser gives up meanwhile, which does
+    // not cancel the claim: it is paid and recorded all the same.
     let mut bob = wallet(&nodes.network).await;
     let to = request(&mut bob).await;
     let waiting = tokio::spawn({
@@ -350,6 +351,7 @@ async fn a_login_claims_once_a_day_until_the_faucet_runs_dry() {
     });
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     assert!(!waiting.is_finished());
+    waiting.abort();
     let claims = std::fs::read_to_string(dir.join("faucet/claims.json")).unwrap();
     assert_eq!(claims.matches("github:").count(), 1, "{claims}");
     nodes.flush_and_scan().await;
@@ -357,7 +359,15 @@ async fn a_login_claims_once_a_day_until_the_faucet_runs_dry() {
     let received = alice.receive(Origin::Courier).await.unwrap();
     assert_eq!(received.received.len(), 1);
     assert_eq!(alice.balance(), Value(AMOUNT));
-    assert_eq!(waiting.await.unwrap(), "https://app.test/?faucet=paid");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let claims = std::fs::read_to_string(dir.join("faucet/claims.json")).unwrap();
+        if claims.matches("github:").count() == 2 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{claims}");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
     nodes.flush_and_scan().await;
     faucet.settle().await;
     bob.receive(Origin::Courier).await.unwrap();
