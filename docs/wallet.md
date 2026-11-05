@@ -69,6 +69,8 @@ format** (`crates/core/src/resource/id.rs`, documented side by side there):
 | address | `H(0x04 ‖ identity ‖ blind_i)` | a diversified address |
 | key-schedule master | `H(0x05 ‖ seed ‖ accumulator)` | BIP32 master of every ephemeral key |
 | sigil message | `H(0x06 ‖ cm(σ) ‖ anchor)` | what a sigil's signature is over |
+| contact key | `H(0x0b ‖ seed)` | signs the requests sent to contacts; its public key is on the contact card |
+| request message | `H(0x0c ‖ request)` | what a sent request's signature is over ([payment requests](protocol.md#payment-requests)) |
 
 The ephemeral key at rotation index `i` is the BIP32 child `i` of that master
 (`IDSeed::ephemeral_privkey`); the genesis key `P` is child 0. The whole key
@@ -278,17 +280,31 @@ right witnesses for a real circuit.
 A contact is a name and a payment request of theirs for any amount, which
 names an address and its courier: enough both to pay them and to ask them to
 pay. `WalletService::send_request` posts a request to the courier a
-contact's request names, in the mailbox of its address, as its bech32m text
-(the web app sets the request's `from` to the address of its own contact
-card, so the payer can tell whom it knows the request from). The payer's pull
+contact's request names, in the mailbox of its address, as its bech32m text,
+signed by the wallet's contact key, whose public key
+`WalletService::contact_card` puts on the request it hands out as its
+contact card ([signed requests](protocol.md#payment-requests)). The payer's pull
 lists every issued address, the contact card's included, and keeps each
 request for this wallet's network it finds there
 (`WalletService::requests`, kept for the session like announcements, listed
 once however often or wherever it was posted); `WalletService::has_paid` says
 whether this wallet has paid a request's address, which is the request's own.
-Nothing about a request is checked: anyone who has one of the wallet's
-addresses can post one, the courier holds it in plaintext, and `from` is the
-sender's word alone — anyone who has that contact's card can name it, so a
-request shown as a contact's may be someone else's. Spam and unencrypted
-requests are accepted for now; a request is only ever paid by the user. Like
-the rest of a pull, new requests wait while a finalisation awaits its ratchet.
+
+A request names a contact only by its signature: `PaymentRequest::signer`
+is the key whose signature over it verifies, and the web app shows a
+contact's name only when that is the key on the card saved for that contact.
+This proves the request was made by whoever holds the seed behind that card,
+for the address, amount, courier and memo it shows, so having a contact's card
+(or link) does not let anyone ask in their name. It proves no more than the
+card: whoever handed over a card with their own key under someone else's name
+is that name to this wallet, and a card saved before cards carried a key (or
+a bare request) never names anyone. Nothing else is checked: unsigned
+requests, and requests signed by a key on no saved card, are still listed, by
+the address they pay; anyone who has one of the wallet's addresses can post
+one; and the courier holds every request in plaintext, so it sees who asks
+whom for what — the one key links every request a wallet sends — and can
+withhold or alter a request, though an altered one names no contact.
+A signed request can be posted again by anyone who has it, which only asks
+again for a payment to its signer. Spam and unencrypted requests are accepted
+for now; a request is only ever paid by the user. Like the rest of a pull, new
+requests wait while a finalisation awaits its ratchet.

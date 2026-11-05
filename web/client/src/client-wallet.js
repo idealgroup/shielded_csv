@@ -536,7 +536,7 @@ async function getHistory(limit = 20) {
   const requested = requests.map((r) => ({
     request: r.request,
     address: r.address,
-    from: r.from ?? null,
+    signer: r.signer ?? null,
     amount: r.amount ? Number(r.amount) : null,
     memo: r.memo ?? "",
     created: new Date(Number(r.timestamp) * 1000).toISOString(),
@@ -651,18 +651,18 @@ function createRequest(amount, memo) {
 }
 
 // `request` as a contact card hands it out: naming the courier requests name
-// now or, with none, this network's, so requests sent to it arrive. Every
+// now or, with none, this network's, so requests sent to it arrive, and
+// carrying the key the requests this wallet sends are signed by. Every
 // courier chosen stays pulled from, so one an older card named still is.
-async function contactRequest(request) {
-  await ensureReady();
-  return GlassWallet.with_courier(network, request, network.courier ?? DEFAULT_COURIER ?? undefined);
+function contactRequest(request) {
+  return serialized(() => requireWallet().contact_card(request, network.courier ?? DEFAULT_COURIER ?? undefined));
 }
 
-// Ask a contact to pay `request`: posted to the courier the contact's
-// request `to` names, in its address's mailbox, naming this wallet's contact
-// card `from` (its request, if it has one) as who asks.
-function sendRequest(to, request, from) {
-  return serialized(() => requireWallet().send_request(to, request, from ?? undefined));
+// Ask a contact to pay `request`, signed by the key on this wallet's
+// contact card: posted to the courier the contact's request `to` names, in
+// its address's mailbox.
+function sendRequest(to, request) {
+  return serialized(() => requireWallet().send_request(to, request));
 }
 
 // Tell the payees of the pending payment, once the publisher's receipt is

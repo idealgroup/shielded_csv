@@ -76,6 +76,13 @@ pub(crate) mod tag {
     /// The message a publisher's receipt is over: its key and the sigil it
     /// accepted (`claim::sigil`).
     pub const RECEIPT_MESSAGE: u8 = 0x07;
+    /// [`IDSeed::contact_key`] — the key that signs the payment requests a
+    /// wallet sends its contacts. (0x08–0x0a are taken by the account
+    /// backup's keys and message on another branch.)
+    pub const CONTACT_KEY: u8 = 0x0b;
+    /// The message a payment request sent to a contact is signed over
+    /// (`crate::contact`).
+    pub const REQUEST_MESSAGE: u8 = 0x0c;
 }
 
 /// The account's **identity** — its account id: the ledger accumulator the
@@ -188,6 +195,25 @@ impl IDSeed {
         preimage[1..33].copy_from_slice(&self.0);
         preimage[33..].copy_from_slice(&index.to_le_bytes());
         hash_bytes(&preimage)
+    }
+
+    /// The key that signs the payment requests this seed's wallet sends its
+    /// contacts, whose x-only public key its contact card carries:
+    ///
+    /// ```text
+    /// contact_key = H(0x0b ‖ seed)
+    /// ```
+    ///
+    /// From the seed alone, so a wallet restored from it signs as before and
+    /// the cards its contacts saved still name it.
+    pub fn contact_key(&self) -> PrivateKey {
+        let mut preimage = [0u8; 33];
+        preimage[0] = tag::CONTACT_KEY;
+        preimage[1..].copy_from_slice(&self.0);
+        PrivateKey(
+            SecretKey::from_slice(&hash_bytes(&preimage))
+                .expect("a digest is a valid secret key with overwhelming probability"),
+        )
     }
 
     /// The account's **genesis** ephemeral (nullifying) private key: the key
@@ -376,6 +402,10 @@ mod tests {
         assert_eq!(
             hex(&Address::derive(&identity, &seed.address_blind(0)).0),
             "3d56fc214a8f81732b7d4150dc93e777918f28769f4ec0934ded16c50ef9b501"
+        );
+        assert_eq!(
+            hex(&seed.contact_key().derive_pubkey().to_bytes()),
+            "39821a17cdbffe86f8cd5d8663f6ef135c8320fbe0263a170853cd8a2adf82c3"
         );
     }
 }

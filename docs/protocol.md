@@ -203,7 +203,8 @@ record `type ‖ length ‖ value` with type and length in Lightning's BigSize
 | 3 | courier | UTF-8 `http(s)` URL: where the payer delivers the coin proof |
 | 5 | amount | `u64` big-endian; absent means the payer chooses |
 | 7 | memo | UTF-8 |
-| 9 | from | 32 bytes: the address of the payee's contact card, on a request it sends a contact; the payee's word alone |
+| 9 | key | 32 bytes, an x-only public key: on a contact card, its wallet's contact key; on a request sent to a contact, the key that signed it |
+| 11 | signature | 64 bytes, BIP340 by `key` over the request without this record |
 
 Types appear in strictly increasing order, once each; an unknown even type is
 refused and an unknown odd type skipped, so later versions can add optional
@@ -221,6 +222,30 @@ the coin proof over itself. A payee can also send a request to a contact: its
 bech32m text is posted to the courier the contact's own request names, in
 that request's address's mailbox, where the contact's wallet finds it
 ([incoming requests](wallet.md#requests-from-contacts)).
+
+**Signed requests.** A wallet's contact key is `H(0x0b ‖ seed)` read as a
+secp256k1 secret key (`IDSeed::contact_key`; tags `0x08`–`0x0a` are
+reserved for the account backup's keys). Its contact card — the request for
+any amount it hands out with its name — carries the key's x-only public key
+as `key`. A request it sends a contact carries the same `key` and a
+BIP340 signature (without auxiliary randomness, so the same request signs the
+same) over
+
+```
+H(0x0c ‖ s)
+```
+
+`s` being the request's bech32m text, lowercase, without the signature
+record: the network's human-readable part and every other field, the key
+included, in their one encoding (`glass_core::contact`,
+`PaymentRequest::signed`; **protocol format**, pinned in tests). A payer
+re-encodes the fields it read to check it (`PaymentRequest::signer`), so
+unknown odd records are not covered, and a signature over a stream that
+carried them does not verify. A valid signature only says the key's holder
+made the request; whose key it is comes from the card the payer saved.
+Both fields are odd, so a parser that predates them skips them and reads
+the request they were added to; the encoding of a request without them is
+unchanged.
 
 ## Hashing
 
