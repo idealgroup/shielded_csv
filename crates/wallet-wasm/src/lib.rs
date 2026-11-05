@@ -703,6 +703,42 @@ impl GlassWallet {
         to_js(&views)
     }
 
+    /// Payment requests posted to this wallet's courier mailboxes, oldest
+    /// first, each once: `[{ request, address, from, amount, memo,
+    /// timestamp, paid }]`, `request` the request to pay, `address` the
+    /// address it pays and `from` the sender's contact address (hex, `null`
+    /// when it names none: its word alone), `paid` whether this wallet has
+    /// paid that address.
+    pub fn requests(&self) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct View {
+            request: String,
+            address: String,
+            from: Option<String>,
+            amount: Option<u64>,
+            memo: Option<String>,
+            timestamp: u64,
+            paid: bool,
+        }
+        let service = self.service()?;
+        let views = service
+            .requests()
+            .iter()
+            .map(|r| {
+                Ok(View {
+                    request: r.request.encode().map_err(error)?,
+                    address: hex::encode(r.request.address.to_bytes()),
+                    from: r.request.from.map(|a| hex::encode(a.to_bytes())),
+                    amount: r.request.amount.map(|a| a.0),
+                    memo: r.request.memo.clone(),
+                    timestamp: r.posted_at,
+                    paid: service.has_paid(&r.request.address),
+                })
+            })
+            .collect::<Result<Vec<_>, JsValue>>()?;
+        to_js(&views)
+    }
+
     /// Whether the publisher's receipt for the pending sigil is held, which
     /// makes a `published` transfer preconfirmed.
     pub fn holds_receipt(&self) -> Result<bool, JsValue> {
@@ -1029,6 +1065,29 @@ impl GlassWallet {
         let service = self.service.clone();
         let delivered = service.borrow_mut().deliver(payment, destination).await;
         to_js(&DeliveredView::new(payment, Ok(delivered.map_err(error)?)))
+    }
+
+    /// Ask whoever `to` belongs to — a contact's payment request — to pay
+    /// `request`, naming the address of this wallet's contact card `from`
+    /// (a request of its own) as who asks: posted to the courier `to`
+    /// names, in the mailbox of its address.
+    pub async fn send_request(
+        &self,
+        to: String,
+        request: String,
+        from: Option<String>,
+    ) -> Result<(), JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let service = service.borrow();
+        let to = service.parse_request(&to).map_err(error)?;
+        let mut request = service.parse_request(&request).map_err(error)?;
+        request.from = from
+            .map(|card| service.parse_request(&card).map(|card| card.address))
+            .transpose()
+            .map_err(error)?;
+        service.send_request(&to, &request).await.map_err(error)
     }
 
     /// Announce the pending sigil's payments to their payees' couriers,

@@ -10,6 +10,7 @@
 //! 3 courier   UTF-8 http(s) URL: where the payer delivers the coin proof
 //! 5 amount    u64 big-endian: absent means the payer chooses
 //! 7 memo      UTF-8
+//! 9 from      32 bytes: the payee's contact address, on its word alone
 //! ```
 //!
 //! Types appear in strictly increasing order, at most once each. As in
@@ -66,6 +67,10 @@ pub struct PaymentRequest {
     pub courier: Option<String>,
     pub amount: Option<Value>,
     pub memo: Option<String>,
+    /// The address of the payee's contact card, set on a request it sends
+    /// a contact, so the payer can tell whom it knows the request from.
+    /// The payee's word alone: anyone who has that card can name it.
+    pub from: Option<Address>,
 }
 
 /// Why a request could not be read or written.
@@ -127,6 +132,7 @@ const TYPE_ADDRESS: u64 = 2;
 const TYPE_COURIER: u64 = 3;
 const TYPE_AMOUNT: u64 = 5;
 const TYPE_MEMO: u64 = 7;
+const TYPE_FROM: u64 = 9;
 
 /// Lightning's BigSize: 1 byte below `0xfd`, else a marker and the value
 /// big-endian in 2, 4 or 8 bytes.
@@ -212,6 +218,7 @@ impl PaymentRequest {
             courier: None,
             amount: None,
             memo: None,
+            from: None,
         }
     }
 
@@ -231,6 +238,9 @@ impl PaymentRequest {
         }
         if let Some(memo) = &self.memo {
             write_record(&mut data, TYPE_MEMO, memo.as_bytes());
+        }
+        if let Some(from) = self.from {
+            write_record(&mut data, TYPE_FROM, &from.0);
         }
         let hrp = Hrp::parse(self.chain.hrp()).expect("valid human-readable part");
         bech32::encode::<Bech32m>(hrp, &data).map_err(|_| RequestError::TooLong)
@@ -289,6 +299,12 @@ impl PaymentRequest {
                     request.amount = Some(Value(u64::from_be_bytes(bytes)));
                 }
                 TYPE_MEMO => request.memo = Some(utf8(value, "memo is not UTF-8")?),
+                TYPE_FROM => {
+                    let bytes: [u8; 32] = value
+                        .try_into()
+                        .map_err(|_| RequestError::Malformed("from is not 32 bytes"))?;
+                    request.from = Some(Address(bytes));
+                }
                 kind if kind % 2 == 0 => return Err(RequestError::UnknownRequiredType(kind)),
                 _ => {}
             }
@@ -343,6 +359,7 @@ mod tests {
             courier: Some("https://89.167.40.38/courier".into()),
             amount: Some(Value(21)),
             memo: Some("coffee".into()),
+            from: None,
         }
     }
 
@@ -377,7 +394,15 @@ mod tests {
 
     #[test]
     fn requests_round_trip() {
-        for request in [full(), PaymentRequest::new(Chain::Main, Address([7; 32]))] {
+        let from = PaymentRequest {
+            from: Some(Address([0xcd; 32])),
+            ..full()
+        };
+        for request in [
+            full(),
+            from,
+            PaymentRequest::new(Chain::Main, Address([7; 32])),
+        ] {
             let s = request.encode().unwrap();
             assert_eq!(PaymentRequest::decode(&s), Ok(request.clone()));
             assert_eq!(PaymentRequest::decode(&s.to_uppercase()), Ok(request));
@@ -490,7 +515,10 @@ mod tests {
             assert_eq!(PaymentRequest::decode(&s), Err(expected), "{s}");
         }
         // An unknown odd type is skipped.
-        let s = raw("tscsv", &records(&[(0, &[0]), (2, address), (9, b"later")]));
+        let s = raw(
+            "tscsv",
+            &records(&[(0, &[0]), (2, address), (11, b"later")]),
+        );
         assert_eq!(
             PaymentRequest::decode(&s),
             Ok(PaymentRequest::new(Chain::Test, Address([0xab; 32])))
