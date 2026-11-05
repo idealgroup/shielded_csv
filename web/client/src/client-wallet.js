@@ -642,8 +642,6 @@ function createRequest(amount, memo) {
   );
 }
 
-// `{ address, courier, amount, memo }` of a request, or a bare address;
-// throws for anything else.
 // Tell the payees of the pending payment, once the publisher's receipt is
 // in hand. The app calls it after a send has shown, since it waits in the
 // wallet queue for the courier; the background cycle tries again.
@@ -651,9 +649,12 @@ function announce() {
   return serialized(() => requireWallet().announce()).catch(() => {});
 }
 
-// Outside the wallet queue: a pasted request is read at once, not after the
-// background cycle's network calls.
+// `{ address, courier, amount, memo }` of a request, or a bare address;
+// throws for anything else. Outside the wallet queue: a pasted request is
+// read at once, not after the background cycle's network calls, and needs
+// only the wasm, not an open wallet.
 async function parseRequest(request) {
+  await ensureReady();
   return GlassWallet.parse_request(network, String(request || "").trim());
 }
 

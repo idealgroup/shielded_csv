@@ -270,12 +270,14 @@ function offerPaymentLink() {
   return `${location.origin}/?pay-link#${encodeURIComponent(secret)}`;
 }
 
-// The request behind a payment link, once its payee has posted it.
+// The request behind a payment link, once its payee has posted it. Its
+// `stop()` ends the watch, for a link given up on: that one never settles.
 const PAY_LINK_WAIT_MS = 10 * 60 * 1000;
 function awaitPaymentLink({ secret }) {
-  return new Promise((resolve, reject) => {
-    const stop = new AbortController();
-    const timer = setTimeout(() => {
+  const stop = new AbortController();
+  let timer;
+  const arriving = new Promise((resolve, reject) => {
+    timer = setTimeout(() => {
       stop.abort();
       reject(new Error("The payee has not answered this payment link"));
     }, PAY_LINK_WAIT_MS);
@@ -291,6 +293,11 @@ function awaitPaymentLink({ secret }) {
       stop.signal,
     );
   });
+  arriving.stop = () => {
+    clearTimeout(timer);
+    stop.abort();
+  };
+  return arriving;
 }
 
 // Boot, before the first render: a stored wallet starts opening now.
@@ -700,7 +707,13 @@ function Scanner({ onBack, onResult, onCancel }) {
               const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
               value = jsQR(frame.data, frame.width, frame.height, { inversionAttempts: "attemptBoth" })?.data ?? null;
             }
-            if (value && !stopped) result.current(value);
+            // Once: the scanner stays mounted while it slides away.
+            if (value && !stopped) {
+              stopped = true;
+              clearInterval(timer);
+              stream.getTracks().forEach((t) => t.stop());
+              result.current(value);
+            }
           } catch {
             // A frame that cannot be read yet; the next one is tried.
           } finally {
@@ -801,8 +814,14 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
   const [recipientError, setRecipientError] = useState("");
   const [touched, setTouched] = useState(false);
   const [room, setRoom] = useState(start.room);
-  // A payment link's request, while it is on its way.
+  // A payment link's request, while it is on its way; one given up on, or
+  // left behind when Send closes, stops being watched for.
   const pending = useRef(null);
+  const dropPending = () => {
+    pending.current?.stop();
+    pending.current = null;
+  };
+  useEffect(() => () => pending.current?.stop(), []);
   const reads = useRef(0);
   const field = useRef(null);
   const [status, setStatus] = useState("");
@@ -833,7 +852,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
   // Read what was typed, pasted or scanned: a payment link or a request.
   const resolve = async (value) => {
     const read = ++reads.current;
-    pending.current = null;
+    dropPending();
     setRecipientError("");
     setRequested(null);
     setStatus("");
@@ -863,7 +882,6 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
     setRecipient(null);
     if (!normalized) return;
     try {
-      await opened;
       const request = await wallet.parseRequest(normalized);
       if (read !== reads.current) return;
       // A request naming its amount fixes it; the slide still confirms.
@@ -921,7 +939,7 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
     setPayments(list);
     setAt(i);
     reads.current += 1;
-    pending.current = null;
+    dropPending();
     setTouched(false);
     setRecipientError("");
     setStatus("");
@@ -955,7 +973,10 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
   const confirm = () => {
     if (!many) {
       if (!ready()) return false;
-      onSend({ address: recipient.link ? pending.current : address, amount: sats, room, queued: start.queued });
+      // The send waits for a link's request itself, so Send closing no longer stops it.
+      const to = recipient.link ? pending.current : address;
+      pending.current = null;
+      onSend({ address: to, amount: sats, room, queued: start.queued });
       setSent(true);
       return true;
     }
