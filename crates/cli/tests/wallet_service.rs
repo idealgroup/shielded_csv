@@ -669,6 +669,18 @@ async fn an_in_ledger_answer_is_checked_against_the_sigil_that_landed() {
     assert!(finalised.resubmitted && finalised.already_published);
     assert_eq!(landed.history()[0].status, Status::Published);
 
+    // The proof's root must be one the pinned validator attests: a vRPC's
+    // word alone that another sigil landed does not condemn this one.
+    let mut doubted = reopen(
+        Network {
+            validator: Some(ValidatorKey::new(SecretKey::from_slice(&[6u8; 32]).unwrap()).public()),
+            ..nodes.network.clone()
+        },
+        other.to_keyfile(),
+    )
+    .await;
+    let refused = doubted.publish().await;
+    assert!(matches!(refused, Err(Error::UntrustedRoot)), "{refused:?}");
     let mut spent = reopen(nodes.network.clone(), other.to_keyfile()).await;
     assert!(matches!(
         spent.publish().await,

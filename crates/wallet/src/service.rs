@@ -1158,7 +1158,10 @@ impl WalletService {
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
         let published = loop {
             match self.publish().await {
-                Err(Error::PublisherBacklogged) if waited < timeout => {
+                // Backlogged, or the key landed and the vRPC does not serve
+                // its publication yet: the sigil stays pending, and is sent
+                // again after a pause.
+                Err(Error::PublisherBacklogged | Error::NotOnLedger) if waited < timeout => {
                     let step = POLL.min(timeout - waited);
                     sleep(step).await;
                     waited += step;
@@ -1291,7 +1294,8 @@ impl WalletService {
                 // The nullifier is already spent: this sigil landed after
                 // an earlier attempt whose answer was lost — unless another
                 // copy of the wallet signed and published its own under the
-                // key. The publication proof says which.
+                // key. The publication proof says which, under a root the
+                // validator attests.
                 Err(e) if e.is_in_ledger() => {
                     let proofs = self.proofs()?.ok_or(Error::MissingConfig(
                         "vrpc, validator and validator_url are required to confirm which sigil \
@@ -1300,6 +1304,13 @@ impl WalletService {
                     let (publication, _) = Self::verified_inclusion(&proofs, &tx.sigil.nullifier())
                         .await?
                         .ok_or(Error::NotOnLedger)?;
+                    proofs
+                        .validator
+                        .attest_relayed(
+                            &publication.response.root,
+                            publication.attestation.as_ref(),
+                        )
+                        .await?;
                     if publication.response.commitment != tx.sigil.msg
                         || publication.response.signature != tx.sigil.sig
                     {
