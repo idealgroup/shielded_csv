@@ -911,7 +911,8 @@ function ContactBook({ contacts, offer, onOffered, onPick, onChange }) {
 
 // A contact's name and the payment request it is paid by, read as Send
 // reads one; the request decides the address the contact is kept under,
-// which must not be another contact's.
+// which must not be another contact's, nor may the name (a link could
+// otherwise bring in a second "Alice" paying someone else).
 function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack }) {
   const [name, setName] = useState(contact.name ?? "");
   const [request, setRequest] = useState(contact.request ?? "");
@@ -925,12 +926,21 @@ function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack })
     setRequest(card ? card.request : value);
     setRequestError("");
   };
+  // Whether another contact than the one at `address` has this name.
+  const taken = (address) =>
+    Object.entries(contacts).some(
+      ([other, c]) => other !== address && other !== contact.address && c.name?.trim().toLowerCase() === name.trim().toLowerCase(),
+    );
   const save = async () => {
     const text = normalizeScannedPayment(request);
     if (!name.trim()) return setNameError("Give the contact a name");
+    const clash = () => setNameError(`Another contact is called ${name.trim()}`);
     // A contact kept with no request: one of this wallet's own addresses,
     // named in Activity, or a payee whose request was cleared.
-    if (!text && contact.address) return onSave(contact.address, { name: name.trim(), request: undefined, key: undefined });
+    if (!text && contact.address) {
+      if (taken(contact.address)) return clash();
+      return onSave(contact.address, { name: name.trim(), request: undefined, key: undefined });
+    }
     setBusy(true);
     let parsed;
     try {
@@ -942,6 +952,7 @@ function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack })
     if (!parsed) return;
     const other = parsed.address !== contact.address && contacts[parsed.address]?.name;
     if (other) return setRequestError(`This is ${other}'s request`);
+    if (taken(parsed.address)) return clash();
     // The key on a contact card: requests signed by it show under this name.
     onSave(parsed.address, { name: name.trim(), request: text, key: parsed.key ?? undefined });
   };
