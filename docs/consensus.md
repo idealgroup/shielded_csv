@@ -115,7 +115,9 @@ refuses a data directory written under other values (exit 65, as above); see
   pruning, that deque alone can rebuild only the current window; older
   snapshots need additional retained blocks or a separate snapshot store.
   This storage minimum is local to the implementation, not a consensus rule
-  that peers must agree on.
+  that peers must agree on. Lowering retention takes effect when the store is
+  reopened, including before any new block is accepted. The next checkpoint
+  records the dropped prefix; reopening before that checkpoint trims it again.
 
 Nodes, `WalletService` and the CLI refuse at startup a pair outside
 `1 ≤ A ≤ B` (`Consensus::check_bounds`; `A = B` is allowed). Lifetime
@@ -136,6 +138,14 @@ Both upper bounds are inclusive. The publication check's strict `gap < B`
 counts only intervening blocks (`gap = n − t − 1`), so it permits `n − t = B`.
 At `A = B`, a sigil first accepted at `j` with anchor `a ≤ j − 1` is already
 stale when its nullifier first expires at `j + B`, since `j + B − a ≥ B + 1`.
+
+The public ledger constructors enforce the same bounds: `Ledger::new` panics
+on invalid configuration, and `Ledger::open` returns `InvalidInput` before
+accessing the data directory. Both enforce `retention ≥ B` too. The
+`*_for_testing` constructors, compiled only for tests or the `testing` feature,
+allow fixtures with `A > B` to isolate expiry from anchor freshness; production
+callers must use the validated constructors. `LedgerConfig::new(B)` preserves
+the default `A`, so a smaller `B` also requires explicitly setting a valid `A`.
 
 The relations bound the gap between an exclusion range's end and the block a
 sigil lands in by `B`: within `B` blocks the window still covers the gap, so
@@ -189,6 +199,13 @@ The consensus travels with every root a wallet relies on and every status:
 
 A wallet's version is always the build's `CONSENSUS_VERSION`; its `A` and `B`
 come from its configuration.
+
+Version 2 rejects invalid ledger configurations at construction and makes the
+publication-gap subtraction reject overflowing endpoints in every build mode.
+Valid `A`, `B` and publication boundaries are unchanged, as are hash preimages
+and wire/store layouts. Under the versioning policy for relation changes, older
+versioned data directories are refused and re-synced, and peers on version 1
+must upgrade before exchanging attestations or proofs with version 2.
 
 ### DA reorganisations: the ledger never rolls back
 

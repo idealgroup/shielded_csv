@@ -295,12 +295,12 @@ mod tests {
     #[should_panic(expected = "exclusion proof does not verify under its own root")]
     fn a_second_genesis_state_of_one_identity_cannot_finalise() {
         let uniqueness_window = 2;
-        let mut vrpc = crate::vrpc::FullVrpc::new(crate::vrpc::VrpcConfig {
+        let mut vrpc = crate::vrpc::FullVrpc::new_for_testing(crate::vrpc::VrpcConfig {
             uniqueness_window,
             max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
             retention: 3,
         });
-        let mut archive = crate::archive::Archive::new(uniqueness_window);
+        let mut archive = crate::archive::Archive::new_for_testing(uniqueness_window);
         let root_now = |v: &crate::vrpc::FullVrpc| v.non_inclusion(Nullifier::RESERVED).root;
 
         let seed = IDSeed([5u8; 32]);

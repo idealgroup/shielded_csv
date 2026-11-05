@@ -112,6 +112,8 @@ pub struct LedgerConfig {
 
 impl LedgerConfig {
     /// A consensus-only config: retain exactly the window.
+    /// This preserves the default `A`; when choosing `B < MAX_ANCHOR_AGE`,
+    /// also set `consensus` to a valid pair before constructing the ledger.
     ///
     /// # Panics
     /// If `uniqueness_window == 0` (a degenerate window; the SMT/expiry and range
@@ -499,7 +501,27 @@ pub struct Ledger<I: SigilStore> {
 }
 
 impl<I: SigilStore> Ledger<I> {
+    /// Construct a ledger, rejecting invalid consensus or retention bounds.
+    ///
+    /// # Panics
+    /// If `1 <= A <= B <= retention` does not hold.
     pub fn new(config: LedgerConfig) -> Self {
+        config
+            .consensus
+            .check_bounds()
+            .expect("invalid consensus bounds");
+        Self::new_inner(config)
+    }
+
+    /// Fixture-only construction for tests isolating window expiry from
+    /// anchor freshness with `A > B`. Never use for a running network.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn new_for_testing(config: LedgerConfig) -> Self {
+        Self::new_inner(config)
+    }
+
+    fn new_inner(config: LedgerConfig) -> Self {
+        assert!(config.consensus.uniqueness_window > 0, "B must be positive");
         assert!(
             config.retention >= config.consensus.uniqueness_window,
             "retention must cover at least the consensus window"
@@ -549,11 +571,32 @@ impl<I: SigilStore> Ledger<I> {
     /// and rebuilding the sliding window. Later [`Ledger::commit_block`]
     /// calls checkpoint back to `dir`. Reused by any service that owns a full
     /// node (the publisher today, a standalone full-node binary later).
+    /// Invalid consensus or retention bounds return `InvalidInput` before
+    /// accessing the directory. A smaller retention takes effect immediately
+    /// on reopen; its dropped prefix is persisted at the next checkpoint.
     pub fn open(config: LedgerConfig, dir: PathBuf) -> io::Result<Self> {
-        assert!(
-            config.retention >= config.consensus.uniqueness_window,
-            "retention must cover at least the consensus window"
-        );
+        config
+            .consensus
+            .check_bounds()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        Self::open_inner(config, dir)
+    }
+
+    /// Disk-backed counterpart of [`Self::new_for_testing`].
+    #[cfg(any(test, feature = "testing"))]
+    pub fn open_for_testing(config: LedgerConfig, dir: PathBuf) -> io::Result<Self> {
+        Self::open_inner(config, dir)
+    }
+
+    fn open_inner(config: LedgerConfig, dir: PathBuf) -> io::Result<Self> {
+        if config.consensus.uniqueness_window == 0
+            || config.retention < config.consensus.uniqueness_window
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "retention must cover a positive consensus window",
+            ));
+        }
         let mut sidecar = Sidecar::load(&dir)?;
         if let Some(saved) = sidecar.consensus
             && let Err(mismatch) = config.consensus.same_as(&saved)
@@ -606,7 +649,11 @@ impl<I: SigilStore> Ledger<I> {
         let (history_leaves, history_nodes) = sidecar.history_counts.unwrap_or((0, 0));
         window.truncate_history(history_leaves, history_nodes);
         sigils.restore(sidecar.sigils.take(), history_leaves)?;
-        let (block_log, blocks) = BlockLog::open(&dir, sidecar.block_log, history_leaves)?;
+        let (block_log, mut blocks) = BlockLog::open(&dir, sidecar.block_log, history_leaves)?;
+        // Retention may shrink across restarts. Trim before reconstructing
+        // the live window; the next checkpoint records the dropped prefix.
+        let excess = blocks.len().saturating_sub(config.retention as usize);
+        blocks.drain(..excess);
         // Only the last `uniqueness_window` retained entries are live in the SMT;
         // older retained entries are history for rebuilding past windows.
         let expired_prefix = blocks
@@ -1382,7 +1429,102 @@ mod tests {
     }
 
     fn archival_test_node(uniqueness_window: u32) -> Ledger<Archival> {
-        Ledger::new(LedgerConfig::new(uniqueness_window))
+        Ledger::new_for_testing(LedgerConfig::new(uniqueness_window))
+    }
+
+    #[test]
+    fn production_constructors_reject_invalid_bounds_before_touching_disk() {
+        let dir = std::env::temp_dir().join("scsv_invalid_bounds_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        for (a, b, retention) in [(0, 1, 1), (0, 0, 0), (1, 0, 1), (3, 2, 2), (1, 2, 1)] {
+            let config = LedgerConfig {
+                consensus: Consensus::new(a, b),
+                retention,
+                ..LedgerConfig::new(1)
+            };
+            assert!(std::panic::catch_unwind(|| Ledger::<Pruned>::new(config)).is_err());
+            let Err(error) = Ledger::<Pruned>::open(config, dir.clone()) else {
+                panic!("invalid bounds must be rejected");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(
+                !dir.exists(),
+                "invalid configuration must not create a store"
+            );
+        }
+        let config = LedgerConfig {
+            consensus: Consensus::new(1, 1),
+            ..LedgerConfig::new(1)
+        };
+        assert_eq!(Ledger::<Pruned>::new(config).root(), StateRoot::genesis());
+        assert_eq!(
+            Ledger::<Pruned>::open(config, dir.clone()).unwrap().root(),
+            StateRoot::genesis()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn smaller_retention_applies_on_open_and_survives_an_empty_checkpoint() {
+        let dir = std::env::temp_dir().join("scsv_shrinking_retention_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let large = LedgerConfig {
+            consensus: Consensus::new(2, 2),
+            ..LedgerConfig::with_retention(2, 8)
+        };
+        let small = LedgerConfig {
+            retention: 2,
+            ..large
+        };
+        let mut expected = Ledger::<Pruned>::new(small);
+        {
+            let mut disk = Ledger::<Pruned>::open(large, dir.clone()).unwrap();
+            for height in 1..=6 {
+                let payload = bundle(&[crate::testing::sigil_anchored(
+                    u128::from(height),
+                    disk.root(),
+                )]);
+                disk.commit_block(height, [height as u8; 32], [payload.clone()])
+                    .unwrap();
+                expected.ingest_block(height, [payload]);
+            }
+        }
+        // Reopening without a checkpoint (as after a crash) must trim again.
+        for _ in 0..2 {
+            let disk = Ledger::<Pruned>::open(small, dir.clone()).unwrap();
+            assert_same_ledger(&disk, &expected);
+            assert_eq!(disk.blocks.len(), 2);
+            assert_eq!(disk.expired_prefix, 0);
+            assert!(
+                disk.recent_nullifier_inclusion(&sigil(1).nullifier())
+                    .is_none()
+            );
+        }
+        {
+            let mut disk = Ledger::<Pruned>::open(small, dir.clone()).unwrap();
+            disk.commit_block(SCAN_TRAIL_LEN as u32, [7; 32], Vec::<Vec<u8>>::new())
+                .unwrap();
+        }
+        // Increasing retention again must not resurrect the discarded prefix.
+        let mut disk = Ledger::<Pruned>::open(large, dir.clone()).unwrap();
+        assert_same_ledger(&disk, &expected);
+        assert_eq!(disk.blocks.len(), 2);
+        let payload = bundle(&[
+            crate::testing::sigil_anchored(1, disk.root()),
+            crate::testing::sigil_anchored(6, disk.root()),
+        ]);
+        let actual = disk
+            .commit_block(SCAN_TRAIL_LEN as u32 + 1, [8; 32], [payload.clone()])
+            .unwrap();
+        let expected = expected.ingest_block(SCAN_TRAIL_LEN as u32 + 1, [payload]);
+        assert_eq!((actual.accepted, actual.rejected), (1, 1));
+        assert_eq!(actual.root, expected.root);
+        drop(disk);
+        assert_eq!(
+            Ledger::<Pruned>::open(small, dir.clone()).unwrap().root(),
+            expected.root
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The tip history leaf carries the *live* window SMT root: the leaf is
@@ -1494,7 +1636,7 @@ mod tests {
         use crate::claim::sigil::encode_bundle;
         use crate::testing::{publisher_key, test_publisher};
 
-        let mut node = Ledger::<Archival>::new(LedgerConfig {
+        let mut node = Ledger::<Archival>::new_for_testing(LedgerConfig {
             publisher: Some(test_publisher().public()),
             ..LedgerConfig::new(4)
         });
@@ -1648,7 +1790,7 @@ mod tests {
     /// the first, which is the finalisation.
     #[test]
     fn inclusion_lookups_serve_the_first_landing_of_a_recurring_nullifier() {
-        let mut node = Ledger::<Archival>::new(LedgerConfig::with_retention(2, 8));
+        let mut node = Ledger::<Archival>::new_for_testing(LedgerConfig::with_retention(2, 8));
         node.ingest_block(1, [block(&[5])]);
         node.ingest_block(2, [block(&[6])]);
         // Block 3 is `1 + B`: the same nullifier is admitted again.
@@ -1695,7 +1837,7 @@ mod tests {
 
     #[test]
     fn a_configured_max_anchor_age_bounds_anchor_freshness() {
-        let mut node: Ledger<Archival> = Ledger::new(LedgerConfig {
+        let mut node: Ledger<Archival> = Ledger::new_for_testing(LedgerConfig {
             consensus: Consensus::new(3, 8),
             ..LedgerConfig::new(8)
         });
@@ -1774,7 +1916,7 @@ mod tests {
     /// A ledger with unbounded retention (so every historical window is
     /// rebuildable), like an archive.
     fn archival_node(uniqueness_window: u32) -> Ledger<Archival> {
-        Ledger::new(LedgerConfig::unbounded_retention(uniqueness_window))
+        Ledger::new_for_testing(LedgerConfig::unbounded_retention(uniqueness_window))
     }
 
     #[test]
@@ -1882,7 +2024,8 @@ mod tests {
     #[test]
     fn range_within_the_tip_window_is_a_single_tip_tile() {
         // B = 3, ten blocks: ordinals 0..=9, grid {2, 5, 8}, tip 9.
-        let mut node: Ledger<Archival> = Ledger::new(LedgerConfig::with_retention(3, 8));
+        let mut node: Ledger<Archival> =
+            Ledger::new_for_testing(LedgerConfig::with_retention(3, 8));
         for i in 1..=10u128 {
             node.ingest_block(i as u32, [block(&[i])]);
         }
@@ -1977,7 +2120,7 @@ mod tests {
         // A pruned node (retention just past the window) cannot reach back to an
         // old anchor: the first hop's window is gone, so it returns None and a
         // client must fall back to an archive.
-        let mut pruned = Ledger::<Archival>::new(LedgerConfig::with_retention(2, 4));
+        let mut pruned = Ledger::<Archival>::new_for_testing(LedgerConfig::with_retention(2, 4));
         let mut archive = archival_node(2);
         for i in 1..=10u128 {
             pruned.ingest_block(i as u32, [block(&[i])]);
@@ -2098,7 +2241,7 @@ mod tests {
         let config = LedgerConfig::new(4);
 
         let roots = {
-            let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+            let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
             assert_eq!(
                 node.history_leaf_count_of(&StateRoot::genesis().digest()),
                 Some(1)
@@ -2116,7 +2259,7 @@ mod tests {
             roots
         };
 
-        let node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        let node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
         for (i, root) in roots.iter().enumerate() {
             assert_eq!(node.history_leaf_count_of(root), Some(i as u64 + 2));
         }
@@ -2175,7 +2318,7 @@ mod tests {
             block_hash: [height as u8; 32],
         });
         let root = {
-            let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+            let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
             node.start_trail(&start).unwrap();
             node.start_trail(&[Cursor {
                 height: 50,
@@ -2202,12 +2345,12 @@ mod tests {
 
         // Blocks that accepted nothing checkpoint the trail only every
         // `SCAN_TRAIL_LEN` heights: the reopened trail ends at height 25.
-        let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
         assert_eq!(node.cursor().unwrap().height, 25);
         node.rewind_trail(20).unwrap();
         assert_eq!(node.cursor().unwrap().height, 20);
         assert_eq!(node.root(), root);
-        let reopened = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        let reopened = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
         assert_eq!(reopened.cursor().unwrap().height, 20);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2236,7 +2379,7 @@ mod tests {
         let dir = std::env::temp_dir().join("scsv_consensus_parameters_test");
         let _ = std::fs::remove_dir_all(&dir);
         let config = LedgerConfig::new(4);
-        Ledger::<Archival>::open(config, dir.clone())
+        Ledger::<Archival>::open_for_testing(config, dir.clone())
             .unwrap()
             .commit_block(1, [1u8; 32], [block(&[1])])
             .unwrap();
@@ -2261,12 +2404,12 @@ mod tests {
                 ..config
             },
         ] {
-            let Err(err) = Ledger::<Archival>::open(other, dir.clone()) else {
+            let Err(err) = Ledger::<Archival>::open_for_testing(other, dir.clone()) else {
                 panic!("reopening under another consensus must fail");
             };
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
-        assert!(Ledger::<Archival>::open(config, dir.clone()).is_ok());
+        assert!(Ledger::<Archival>::open_for_testing(config, dir.clone()).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2281,7 +2424,7 @@ mod tests {
             publisher: Some(test_publisher().public()),
             ..LedgerConfig::new(4)
         };
-        Ledger::<Archival>::open(pinned, dir.clone())
+        Ledger::<Archival>::open_for_testing(pinned, dir.clone())
             .unwrap()
             .commit_block(1, [1u8; 32], [block(&[1])])
             .unwrap();
@@ -2292,12 +2435,12 @@ mod tests {
             },
             LedgerConfig::new(4),
         ] {
-            let Err(err) = Ledger::<Archival>::open(other, dir.clone()) else {
+            let Err(err) = Ledger::<Archival>::open_for_testing(other, dir.clone()) else {
                 panic!("reopening under another publisher must fail");
             };
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
-        assert!(Ledger::<Archival>::open(pinned, dir.clone()).is_ok());
+        assert!(Ledger::<Archival>::open_for_testing(pinned, dir.clone()).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2308,7 +2451,7 @@ mod tests {
         let config = LedgerConfig::new(4);
 
         let (root, cursor) = {
-            let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+            let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
             node.commit_block(1, [1u8; 32], [block(&[1, 2])]).unwrap();
             node.commit_block(2, [2u8; 32], [block(&[3])]).unwrap();
             assert!(node.window().is_spent(&sigil(1).nullifier()));
@@ -2317,7 +2460,7 @@ mod tests {
 
         // Reopen from disk: spent nullifiers, the cursor, and the MMR/SMT roots
         // all survive.
-        let node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        let node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
         assert!(node.window().is_spent(&sigil(1).nullifier()));
         assert!(node.window().is_spent(&sigil(3).nullifier()));
         assert!(!node.window().is_spent(&sigil(99).nullifier()));
@@ -2354,7 +2497,7 @@ mod tests {
     /// on which node shape it happened to ask.
     #[test]
     fn pruned_and_full_shapes_sign_identical_roots() {
-        let mut pruned = Ledger::<Pruned>::new(LedgerConfig::new(2));
+        let mut pruned = Ledger::<Pruned>::new_for_testing(LedgerConfig::new(2));
         let mut full = archival_test_node(2);
         // Enough blocks to slide the window (B = 2), so expiry is covered too.
         for (height, indices) in [(1, vec![1, 2]), (2, vec![3]), (4, vec![4, 5]), (7, vec![6])] {
@@ -2378,12 +2521,12 @@ mod tests {
         let config = LedgerConfig::new(4);
 
         {
-            let mut archival = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+            let mut archival = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
             archival
                 .commit_block(1, [1u8; 32], [block(&[1, 2])])
                 .unwrap();
         }
-        let Err(err) = Ledger::<Pruned>::open(config, dir.clone()) else {
+        let Err(err) = Ledger::<Pruned>::open_for_testing(config, dir.clone()) else {
             panic!("reopening an archival directory as pruned must fail");
         };
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -2391,10 +2534,11 @@ mod tests {
         let pruned_dir = std::env::temp_dir().join("scsv_ledger_shape_swap_test_pruned");
         let _ = std::fs::remove_dir_all(&pruned_dir);
         {
-            let mut pruned = Ledger::<Pruned>::open(config, pruned_dir.clone()).unwrap();
+            let mut pruned =
+                Ledger::<Pruned>::open_for_testing(config, pruned_dir.clone()).unwrap();
             pruned.commit_block(1, [1u8; 32], [block(&[1, 2])]).unwrap();
         }
-        let Err(err) = Ledger::<Archival>::open(config, pruned_dir.clone()) else {
+        let Err(err) = Ledger::<Archival>::open_for_testing(config, pruned_dir.clone()) else {
             panic!("reopening a pruned directory as archival must fail");
         };
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -2414,7 +2558,7 @@ mod tests {
 
         let mut full = archival_test_node(4);
         let root = {
-            let mut node = Ledger::<Pruned>::open(config, dir.clone()).unwrap();
+            let mut node = Ledger::<Pruned>::open_for_testing(config, dir.clone()).unwrap();
             node.commit_block(1, [1u8; 32], [block(&[1, 2])]).unwrap();
             node.commit_block(2, [2u8; 32], [block(&[3])]).unwrap();
             node.root()
@@ -2423,7 +2567,7 @@ mod tests {
         full.ingest_block(2, [block(&[3])]);
         assert_eq!(root, full.root());
 
-        let mut node = Ledger::<Pruned>::open(config, dir.clone()).unwrap();
+        let mut node = Ledger::<Pruned>::open_for_testing(config, dir.clone()).unwrap();
         assert_eq!(node.root(), root);
         node.commit_block(3, [3u8; 32], [block(&[4])]).unwrap();
         full.ingest_block(3, [block(&[4])]);
@@ -2446,7 +2590,7 @@ mod tests {
             ..LedgerConfig::new(2)
         };
 
-        let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
         for i in 1..=6u128 {
             node.commit_block(i as u32, [i as u8; 32], [block(&[i])])
                 .unwrap();
@@ -2461,7 +2605,7 @@ mod tests {
 
         // Without the disk store (a vRPC-shaped config) the same retention
         // cannot reach that far back.
-        let mut mem = Ledger::<Archival>::new(LedgerConfig::new(2));
+        let mut mem = Ledger::<Archival>::new_for_testing(LedgerConfig::new(2));
         for i in 1..=6u128 {
             mem.ingest_block(i as u32, [block(&[i])]);
         }
@@ -2473,7 +2617,7 @@ mod tests {
         // A reopened node (empty RAM cache) serves the same range from disk,
         // and a nullifier spent mid-range still fails verification.
         drop(node);
-        let node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        let node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
         let range = node
             .range_non_inclusion(&fresh, &StateRoot::genesis(), &node.root())
             .unwrap();
@@ -2495,16 +2639,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         {
-            let mut node = Ledger::<Archival>::open(LedgerConfig::new(4), dir.clone()).unwrap();
+            let mut node =
+                Ledger::<Archival>::open_for_testing(LedgerConfig::new(4), dir.clone()).unwrap();
             node.commit_block(1, [1u8; 32], [block(&[1])]).unwrap();
         }
 
-        let Err(err) = Ledger::<Archival>::open(LedgerConfig::new(5), dir.clone()) else {
+        let Err(err) = Ledger::<Archival>::open_for_testing(LedgerConfig::new(5), dir.clone())
+        else {
             panic!("opening under a changed B must fail");
         };
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         // Retention may change freely; only B is consensus-critical.
-        Ledger::<Archival>::open(LedgerConfig::with_retention(4, 16), dir.clone()).unwrap();
+        Ledger::<Archival>::open_for_testing(LedgerConfig::with_retention(4, 16), dir.clone())
+            .unwrap();
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2517,7 +2664,7 @@ mod tests {
 
         // Commit block 1 (checkpointed).
         let root_after_1 = {
-            let mut ledger = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+            let mut ledger = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
             ledger.commit_block(1, [1u8; 32], [block(&[1])]).unwrap();
             ledger.root()
         };
@@ -2525,7 +2672,7 @@ mod tests {
         // Simulate a crash: ingest block 2 into the MMR files WITHOUT
         // checkpointing (ingest_block does not update the sidecar).
         {
-            let mut ledger = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+            let mut ledger = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
             ledger.ingest_block(2, [block(&[2])]);
         }
 
@@ -2533,7 +2680,7 @@ mod tests {
         // MMR/SMT roots match the checkpointed 1-block state — and the sigil
         // log rolled back with the history leaves rather than keeping a block
         // the tree no longer commits to.
-        let mut reopened = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        let mut reopened = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
         assert_eq!(reopened.root(), root_after_1);
         assert_eq!(reopened.sigils().log().len(), 1);
         assert_eq!(reopened.sigils().log().blocks(), 2);
@@ -2546,7 +2693,7 @@ mod tests {
         // Re-ingesting block 2 now yields a clean 2-block state — no double
         // append (which would diverge the MMR root).
         reopened.commit_block(2, [2u8; 32], [block(&[2])]).unwrap();
-        let mut clean = Ledger::<Archival>::new(config);
+        let mut clean = Ledger::<Archival>::new_for_testing(config);
         clean.ingest_block(1, [block(&[1])]);
         clean.ingest_block(2, [block(&[2])]);
         assert_eq!(reopened.root(), clean.root());
@@ -2565,18 +2712,21 @@ mod tests {
         // Ingest block 1 into the MMR/history files WITHOUT ever checkpointing
         // (no sidecar is written) — i.e. a crash before the first save.
         {
-            let mut ledger = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+            let mut ledger = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
             ledger.ingest_block(1, [block(&[1])]);
         }
 
         // Reopen: with no sidecar, the un-checkpointed appends are discarded,
         // so the node resumes from an empty ledger and re-scans block 1 once.
-        let mut reopened = Ledger::<Archival>::open(config, dir.clone()).unwrap();
-        assert_eq!(reopened.root(), Ledger::<Archival>::new(config).root());
+        let mut reopened = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
+        assert_eq!(
+            reopened.root(),
+            Ledger::<Archival>::new_for_testing(config).root()
+        );
         assert_eq!(reopened.cursor(), None);
 
         reopened.commit_block(1, [1u8; 32], [block(&[1])]).unwrap();
-        let mut clean = Ledger::<Archival>::new(config);
+        let mut clean = Ledger::<Archival>::new_for_testing(config);
         clean.ingest_block(1, [block(&[1])]);
         assert_eq!(reopened.root(), clean.root());
 
@@ -2592,7 +2742,7 @@ mod tests {
         // A sidecar that is not this format — an old layout or garbage.
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(SIDECAR_FILE), [0xde, 0xad, 0xbe, 0xef]).unwrap();
-        let Err(err) = Ledger::<Archival>::open(config, dir.clone()) else {
+        let Err(err) = Ledger::<Archival>::open_for_testing(config, dir.clone()) else {
             panic!("opening a foreign-format sidecar must fail");
         };
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -2601,13 +2751,13 @@ mod tests {
         // A current sidecar whose version field was bumped is refused too.
         let _ = std::fs::remove_dir_all(&dir);
         {
-            let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+            let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
             node.commit_block(1, [1u8; 32], [block(&[1])]).unwrap();
         }
         let mut sidecar = Sidecar::load(&dir).unwrap();
         sidecar.format += 1;
         sidecar.save(&dir).unwrap();
-        assert!(Ledger::<Archival>::open(config, dir.clone()).is_err());
+        assert!(Ledger::<Archival>::open_for_testing(config, dir.clone()).is_err());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2687,31 +2837,31 @@ mod tests {
         let len = || std::fs::metadata(&log).unwrap().len();
 
         let (root_after_1, len_after_1) = {
-            let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+            let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
             node.commit_block(1, [1u8; 32], [block(&[1])]).unwrap();
             (node.root(), len())
         };
         // Crash: block 2's entry is appended and synced, the sidecar never
         // saved.
         {
-            let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+            let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
             node.ingest_block(2, [block(&[2])]);
             assert_eq!(sync_block_log(&mut node), None);
             assert!(len() > len_after_1);
         }
 
-        let mut reopened = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        let mut reopened = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
         assert_eq!(len(), len_after_1);
         assert_eq!(reopened.root(), root_after_1);
         assert_eq!(reopened.blocks.len(), 2);
         reopened.commit_block(2, [2u8; 32], [block(&[2])]).unwrap();
-        let mut clean = Ledger::<Archival>::new(config);
+        let mut clean = Ledger::<Archival>::new_for_testing(config);
         clean.ingest_block(1, [block(&[1])]);
         clean.ingest_block(2, [block(&[2])]);
         assert_same_ledger(&reopened, &clean);
         drop(reopened);
         assert_same_ledger(
-            &Ledger::<Archival>::open(config, dir.clone()).unwrap(),
+            &Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap(),
             &clean,
         );
 
@@ -2722,7 +2872,7 @@ mod tests {
             .unwrap()
             .set_len(len() - 1)
             .unwrap();
-        let Err(err) = Ledger::<Archival>::open(config, dir.clone()) else {
+        let Err(err) = Ledger::<Archival>::open_for_testing(config, dir.clone()) else {
             panic!("a block log shorter than its checkpoint must be refused");
         };
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -2738,20 +2888,23 @@ mod tests {
         let dir = std::env::temp_dir().join("scsv_block_log_expiry_test");
         let _ = std::fs::remove_dir_all(&dir);
         let config = LedgerConfig::with_retention(2, 3);
-        let mut mem = Ledger::<Pruned>::new(config);
+        let mut mem = Ledger::<Pruned>::new_for_testing(config);
         for height in 1..=20u32 {
             let payloads = match height % 4 {
                 0 => vec![],
                 1 => vec![block(&[height as u128, 100 + height as u128])],
                 _ => vec![block(&[height as u128])],
             };
-            let mut node = Ledger::<Pruned>::open(config, dir.clone()).unwrap();
+            let mut node = Ledger::<Pruned>::open_for_testing(config, dir.clone()).unwrap();
             node.commit_block(height, [height as u8; 32], payloads.clone())
                 .unwrap();
             mem.ingest_block(height, payloads);
             assert_same_ledger(&node, &mem);
             drop(node);
-            assert_same_ledger(&Ledger::<Pruned>::open(config, dir.clone()).unwrap(), &mem);
+            assert_same_ledger(
+                &Ledger::<Pruned>::open_for_testing(config, dir.clone()).unwrap(),
+                &mem,
+            );
             assert_eq!(block_logs(&dir).len(), 1);
         }
         assert_ne!(block_logs(&dir), ["blocks.0.log"], "the log was rewritten");
@@ -2763,9 +2916,11 @@ mod tests {
     /// then outweighs the two retained, so its checkpoint rewrites the log.
     fn ledger_before_a_rewrite(dir: &Path) -> Ledger<Archival> {
         let _ = std::fs::remove_dir_all(dir);
-        let mut node =
-            Ledger::<Archival>::open(LedgerConfig::with_retention(2, 2), dir.to_path_buf())
-                .unwrap();
+        let mut node = Ledger::<Archival>::open_for_testing(
+            LedgerConfig::with_retention(2, 2),
+            dir.to_path_buf(),
+        )
+        .unwrap();
         for height in 1..=3u32 {
             node.commit_block(height, [height as u8; 32], [block(&[height as u128])])
                 .unwrap();
@@ -2776,7 +2931,7 @@ mod tests {
 
     /// The in-memory ledger after blocks `1..=last`, at B = 2, retention 2.
     fn clean_ledger(last: u32) -> Ledger<Archival> {
-        let mut node = Ledger::<Archival>::new(LedgerConfig::with_retention(2, 2));
+        let mut node = Ledger::<Archival>::new_for_testing(LedgerConfig::with_retention(2, 2));
         for height in 1..=last {
             node.ingest_block(height, [block(&[height as u128])]);
         }
@@ -2796,14 +2951,14 @@ mod tests {
         drop(ledger_before_a_rewrite(&dir));
         assert_eq!(block_logs(&dir), ["blocks.0.log"]);
         std::fs::write(dir.join("blocks.1.log"), [0xaa; 10]).unwrap();
-        let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
         assert_eq!(block_logs(&dir), ["blocks.0.log"]);
         assert_same_ledger(&node, &clean_ledger(3));
         node.commit_block(4, [4u8; 32], [block(&[4])]).unwrap();
         assert_eq!(block_logs(&dir), ["blocks.1.log"]);
         drop(node);
         assert_same_ledger(
-            &Ledger::<Archival>::open(config, dir.clone()).unwrap(),
+            &Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap(),
             &clean_ledger(4),
         );
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2814,14 +2969,14 @@ mod tests {
         assert_eq!(sync_block_log(&mut node), Some(dir.join("blocks.0.log")));
         drop(node);
         assert_eq!(block_logs(&dir), ["blocks.0.log", "blocks.1.log"]);
-        let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
         assert_eq!(block_logs(&dir), ["blocks.0.log"]);
         assert_same_ledger(&node, &clean_ledger(3));
         node.commit_block(4, [4u8; 32], [block(&[4])]).unwrap();
         node.commit_block(5, [5u8; 32], [block(&[5])]).unwrap();
         drop(node);
         assert_same_ledger(
-            &Ledger::<Archival>::open(config, dir.clone()).unwrap(),
+            &Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap(),
             &clean_ledger(5),
         );
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2833,13 +2988,13 @@ mod tests {
         node.sidecar().save(&dir).unwrap();
         drop(node);
         assert_eq!(block_logs(&dir), ["blocks.0.log", "blocks.1.log"]);
-        let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
         assert_eq!(block_logs(&dir), ["blocks.1.log"]);
         assert_same_ledger(&node, &clean_ledger(4));
         node.commit_block(5, [5u8; 32], [block(&[5])]).unwrap();
         drop(node);
         assert_same_ledger(
-            &Ledger::<Archival>::open(config, dir.clone()).unwrap(),
+            &Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap(),
             &clean_ledger(5),
         );
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2856,7 +3011,7 @@ mod tests {
         let mut mem = archival_node(2);
         let mut sidecar_len = Vec::new();
         for height in 1..=40u32 {
-            let mut node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+            let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
             node.commit_block(height, [height as u8; 32], [block(&[height as u128])])
                 .unwrap();
             mem.ingest_block(height, [block(&[height as u128])]);
@@ -2865,7 +3020,7 @@ mod tests {
         assert_eq!(block_logs(&dir), ["blocks.0.log"]);
         assert_eq!(sidecar_len[29], sidecar_len[39]);
 
-        let node = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        let node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
         assert_same_ledger(&node, &mem);
         assert_eq!(node.blocks.len(), 41);
         let fresh = sigil(999).nullifier();

@@ -76,6 +76,11 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 
 ## Deliberate differences and unresolved work
 
+Consensus version 2 validates ledger configuration at the library boundary and
+rejects overflowing publication-gap endpoints. These are executable validation
+checks; they do not supply the missing recursive PCD. See the
+[compatibility notes](consensus.md#consensus-version).
+
 | Topic | Current implementation | Spec / next decision |
 | --- | --- | --- |
 | Ephemeral keys | BIP32 children derived from `(seed, ID accumulator, index)`, the genesis key included | Spec requests freshly sampled keys; retain this difference explicitly until key generation is changed |

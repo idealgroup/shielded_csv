@@ -41,6 +41,14 @@ impl Archive {
         Self::with_config(LedgerConfig::unbounded_retention(uniqueness_window))
     }
 
+    /// Fixture-only archive allowing `A > B` to isolate window behavior.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn new_for_testing(uniqueness_window: u32) -> Self {
+        Self {
+            ledger: Ledger::new_for_testing(LedgerConfig::unbounded_retention(uniqueness_window)),
+        }
+    }
+
     /// An in-memory archive over `config`, which should retain all history
     /// ([`LedgerConfig::unbounded_retention`]).
     pub fn with_config(config: LedgerConfig) -> Self {
@@ -254,7 +262,7 @@ mod tests {
     use crate::testing::{bundle, sigil};
 
     fn archive() -> Archive {
-        Archive::new(4)
+        Archive::new_for_testing(4)
     }
 
     #[test]
@@ -263,7 +271,7 @@ mod tests {
         // second time, so the archive's root matches a full node's (the
         // archive IS a full-state node — it rejects via its own SMT).
         let mut archive = archive(); // B = 4
-        let mut full = crate::ledger::Ledger::<crate::ledger::Archival>::new(
+        let mut full = crate::ledger::Ledger::<crate::ledger::Archival>::new_for_testing(
             crate::ledger::LedgerConfig::new(4),
         );
 

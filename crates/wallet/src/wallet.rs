@@ -1533,7 +1533,7 @@ mod tests {
     }
 
     fn test_archive() -> glass_core::archive::Archive {
-        glass_core::archive::Archive::new(8)
+        glass_core::archive::Archive::new_for_testing(8)
     }
 
     /// A genesis wallet on `seed`, bound to `accumulator`. `build` re-derives
@@ -2362,7 +2362,7 @@ mod tests {
         use glass_core::testing::{bundle, sigil};
 
         const B: u32 = 2;
-        let mut archive = Archive::new(B);
+        let mut archive = Archive::new_for_testing(B);
         let mut roots = Vec::new();
         for i in 1..=4u128 {
             archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
@@ -2419,7 +2419,7 @@ mod tests {
         use glass_core::ledger::{Archival, Ledger, LedgerConfig};
         use glass_core::testing::{bundle, sigil};
 
-        let mut ledger = Ledger::<Archival>::new(LedgerConfig::new(4));
+        let mut ledger = Ledger::<Archival>::new_for_testing(LedgerConfig::new(4));
         ledger.ingest_block(1, [bundle(&[sigil(1)])]);
         let (root1, leaves1) = (ledger.root(), ledger.history_leaf_count());
 
@@ -2495,7 +2495,7 @@ mod tests {
 
         // A tiny window, so the range has to cover uniqueness beyond it.
         const B: u32 = 2;
-        let mut archive = Archive::new(B);
+        let mut archive = Archive::new_for_testing(B);
         for i in 1..=3u128 {
             archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }
@@ -2611,7 +2611,7 @@ mod tests {
         use glass_core::testing::{bundle, sigil};
 
         const B: u32 = 2;
-        let mut archive = Archive::new(B);
+        let mut archive = Archive::new_for_testing(B);
         archive.ingest_block(1, [bundle(&[sigil(1)])]);
 
         let anchor = archive.ledger().root();
@@ -2736,7 +2736,7 @@ mod tests {
         use glass_core::testing::{bundle, sigil};
 
         const B: u32 = 2;
-        let mut archive = Archive::new(B);
+        let mut archive = Archive::new_for_testing(B);
 
         // Two filler blocks, then the spend lands in block 3 (ordinal 2).
         archive.ingest_block(1, [bundle(&[sigil(1)])]);
@@ -2822,7 +2822,7 @@ mod tests {
         use glass_core::archive::Archive;
         use glass_core::testing::{bundle, sigil};
 
-        let mut archive = Archive::new(2);
+        let mut archive = Archive::new_for_testing(2);
         let (mut alice, bob) = (wallet(1), wallet(2));
         alice.mint(Value(10)).unwrap();
         let (_coin, tx) = pay(&mut alice, bob.address(), Value(3));
@@ -2865,7 +2865,7 @@ mod tests {
         use glass_core::archive::Archive;
         use glass_core::testing::bundle;
 
-        let mut archive = Archive::new(2);
+        let mut archive = Archive::new_for_testing(2);
         let (mut alice, mut bob) = (wallet(1), wallet(2));
         alice.mint(Value(10)).unwrap();
 
@@ -3011,7 +3011,7 @@ mod tests {
         use glass_core::relations::state_transition::{RelationProof, ratchet::RatchetProof};
         use glass_core::testing::{bundle, sigil};
 
-        let mut archive = Archive::new(2);
+        let mut archive = Archive::new_for_testing(2);
         let (mut alice, bob) = (wallet(1), wallet(2));
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
@@ -3217,7 +3217,7 @@ mod tests {
         use glass_core::archive::Archive;
         use glass_core::testing::{bundle, sigil};
 
-        let mut archive = Archive::new(2);
+        let mut archive = Archive::new_for_testing(2);
         archive.ingest_block(1, [bundle(&[sigil(1)])]);
         let root1 = archive.ledger().root();
         let (mut alice, mut bob) = (wallet(1), wallet(2));
@@ -3298,7 +3298,7 @@ mod tests {
         use glass_core::archive::Archive;
         use glass_core::testing::{bundle, sigil};
 
-        let mut archive = Archive::new(2);
+        let mut archive = Archive::new_for_testing(2);
         archive.ingest_block(1, [bundle(&[sigil(1)])]);
         let root1 = archive.ledger().root();
         let (mut alice, mut bob, mut carol) = (wallet(1), wallet(2), wallet(3));
@@ -3365,7 +3365,7 @@ mod tests {
         use glass_core::archive::Archive;
         use glass_core::testing::{bundle, sigil};
 
-        let mut archive = Archive::new(2);
+        let mut archive = Archive::new_for_testing(2);
         let (mut alice, mut bob) = (wallet(1), wallet(2));
         alice.mint(Value(10)).unwrap();
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
@@ -3468,7 +3468,7 @@ mod tests {
         use glass_core::testing::{bundle, sigil};
 
         // A ledger produces the roots + consistency proofs a client chains on.
-        let mut ledger = Ledger::<Archival>::new(LedgerConfig::new(4));
+        let mut ledger = Ledger::<Archival>::new_for_testing(LedgerConfig::new(4));
         ledger.ingest_block(1, [bundle(&[sigil(1)])]);
         let root1 = ledger.root();
         let leaves1 = ledger.history_leaf_count();

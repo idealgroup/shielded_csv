@@ -85,6 +85,15 @@ impl<S: SigilStore> VrpcService<S> {
         Self::with_ledger(config, share(Ledger::new(Self::ledger_config(config))))
     }
 
+    /// Fixture-only service allowing `A > B` to isolate window behavior.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn new_for_testing(config: VrpcConfig) -> Self {
+        Self::with_ledger(
+            config,
+            share(Ledger::new_for_testing(Self::ledger_config(config))),
+        )
+    }
+
     /// A vRPC whose window + scan cursor persist to (and reload from) `dir`, so
     /// it resumes after a restart. The SMT itself is rebuilt from the retained
     /// window on open.
@@ -526,7 +535,7 @@ mod tests {
     use crate::testing::{bundle, sigil};
 
     fn vrpc(uniqueness_window: u32, retention: u32) -> Vrpc {
-        Vrpc::new(VrpcConfig {
+        Vrpc::new_for_testing(VrpcConfig {
             uniqueness_window,
             max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
             retention,
@@ -601,7 +610,7 @@ mod tests {
         // A vRPC (B = 2, retention B' = 4) and an archive ingest the same
         // blocks, so a client can use either.
         let mut vrpc = vrpc(2, 4);
-        let mut archive = Archive::new(2);
+        let mut archive = Archive::new_for_testing(2);
         for i in 1..=10u128 {
             vrpc.ingest_block(i as u32, [bundle(&[sigil(i)])]);
             archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
@@ -655,7 +664,7 @@ mod tests {
     fn full_vrpc_serves_window_and_history_from_one_ledger() {
         use crate::archive::ArchiveApi;
 
-        let mut vrpc: FullVrpc = FullVrpc::new(VrpcConfig {
+        let mut vrpc: FullVrpc = FullVrpc::new_for_testing(VrpcConfig {
             uniqueness_window: 2,
             max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
             retention: 4,

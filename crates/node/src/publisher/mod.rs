@@ -1107,7 +1107,7 @@ mod tests {
                     da,
                     PublisherConfig {
                         max_bundle_size: 3,
-                        uniqueness_window: 8,
+                        uniqueness_window: 200,
                         max_anchor_age: MAX_ANCHOR_AGE,
                     },
                     glass_core::testing::test_publisher(),

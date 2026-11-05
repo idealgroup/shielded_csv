@@ -192,7 +192,7 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
     // Retention well past B, so the vRPC alone can tile the whole range.
     let mut vrpc = Vrpc::new(VrpcConfig {
         uniqueness_window: B,
-        max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+        max_anchor_age: 2,
         retention: 64,
     });
     let mut publisher = Publisher::new(
@@ -200,7 +200,7 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
         PublisherConfig {
             max_bundle_size: 1,
             uniqueness_window: B,
-            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            max_anchor_age: 2,
         },
         PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
     );
@@ -330,16 +330,19 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     // quickly; the vRPC retains B'=4 and the archive keeps everything.
     let mut vrpc = Vrpc::new(VrpcConfig {
         uniqueness_window: 2,
-        max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+        max_anchor_age: 2,
         retention: 4,
     });
-    let mut archive = Archive::new(2);
+    let mut archive = Archive::with_config(glass_core::ledger::LedgerConfig {
+        consensus: glass_core::parameters::Consensus::new(2, 2),
+        ..glass_core::ledger::LedgerConfig::unbounded_retention(2)
+    });
     let mut publisher = Publisher::new(
         da.clone(),
         PublisherConfig {
             max_bundle_size: 4,
             uniqueness_window: 2,
-            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            max_anchor_age: 2,
         },
         PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
     );
@@ -386,6 +389,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     for _ in 0..2 {
         let mut w = Wallet::generate(&mut rng);
         w.mint(Value(2)).unwrap();
+        anchor(&mut w, &vrpc, tip(&vrpc));
         let (_c, t) = pay(&mut w, Wallet::generate(&mut rng).address(), Value(1));
         assert!(publisher.submit(t.sigil).is_ok());
         publisher.flush().await.unwrap();
@@ -411,6 +415,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     for _ in 0..2 {
         let mut w = Wallet::generate(&mut rng);
         w.mint(Value(2)).unwrap();
+        anchor(&mut w, &vrpc, tip(&vrpc));
         let (_c, t) = pay(&mut w, Wallet::generate(&mut rng).address(), Value(1));
         assert!(publisher.submit(t.sigil).is_ok());
         publisher.flush().await.unwrap();
