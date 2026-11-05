@@ -1593,6 +1593,46 @@ mod tests {
     }
 
     #[test]
+    fn equal_windows_reject_replay_at_expiry_independently_of_retention() {
+        for b in [1, 2, 3] {
+            let config = LedgerConfig {
+                consensus: Consensus::new(b, b),
+                ..LedgerConfig::new(b)
+            };
+            config.consensus.check_bounds().unwrap();
+            let mut minimal = Ledger::<Pruned>::new(config);
+            let mut retained = Ledger::<Pruned>::new(LedgerConfig {
+                retention: b + 3,
+                ..config
+            });
+            let original = sigil(1);
+            for ordinal in 1..=b {
+                let payload = block(&[u128::from(ordinal)]);
+                let left = minimal.ingest_block(ordinal, [payload.clone()]);
+                let right = retained.ingest_block(ordinal, [payload]);
+                assert_eq!((left.accepted, left.rejected), (1, 0));
+                assert_eq!((right.accepted, right.rejected), (1, 0));
+                assert_eq!(left.root, right.root);
+            }
+
+            // At j + B the original nullifier is eligible again, but the
+            // byte-identical sigil's anchor is stale even when A = B.
+            // Include a fresh sigil so this candidate really advances history.
+            for node in [&minimal, &retained] {
+                assert!(!node.nullifier_is_spent(&original.nullifier()));
+                assert!(!node.anchor_is_fresh(&original.anchor));
+            }
+            let fresh = crate::testing::sigil_anchored(99, minimal.root());
+            let payload = bundle(&[original, fresh]);
+            let left = minimal.ingest_block(b + 1, [payload.clone()]);
+            let right = retained.ingest_block(b + 1, [payload]);
+            assert_eq!((left.accepted, left.rejected), (1, 1));
+            assert_eq!((right.accepted, right.rejected), (1, 1));
+            assert_eq!(left.root, right.root);
+        }
+    }
+
+    #[test]
     fn duplicates_within_one_block_are_rejected() {
         let mut node = archival_test_node(2);
         let outcome = node.ingest_block(1, [block(&[5]), block(&[5])]);

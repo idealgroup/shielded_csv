@@ -8,8 +8,9 @@ Read for relation or witness changes alongside the corresponding section of the
 The spec's relations as executable checkers. Each takes the witnesses a prover
 would present — the claimed output state included — and constrains them against
 each other, returning the first violated constraint as a `RelationError`
-(`StaleExclusion` when the sigil landed `B` or more blocks after its exclusion
-range, which fresher evidence can fix; `Violated` naming any other), so a
+(`StaleExclusion` when the sigil landed more than `B` blocks after the last
+block its exclusion range covered, which fresher evidence can fix; `Violated`
+naming any other), so a
 wallet can run them on its own transitions. `state_transition` holds
 the five account transitions (genesis, update ledgerState, ratchet, incoming
 coin, outgoing coin); `exclusion`, `publication` and `coin` hold the

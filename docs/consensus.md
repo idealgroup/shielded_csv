@@ -110,7 +110,12 @@ refuses a data directory written under other values (exit 65, as above); see
   applying the new one.
 - **B' = `retention` ≥ B** — how many recent nullifier-bearing blocks a node
   keeps in full; the history MMR is always kept whole. What a server can *serve*
-  follows from this. Retention does **not** change the root.
+  follows from this. Retention does **not** change the root. Equality is valid:
+  `B' = B` keeps everything needed for live-window expiry and restart. After
+  pruning, that deque alone can rebuild only the current window; older
+  snapshots need additional retained blocks or a separate snapshot store.
+  This storage minimum is local to the implementation, not a consensus rule
+  that peers must agree on.
 
 Nodes, `WalletService` and the CLI refuse at startup a pair outside
 `1 ≤ A ≤ B` (`Consensus::check_bounds`; `A = B` is allowed). Lifetime
@@ -124,8 +129,13 @@ uniqueness never depends on `A`, but two other rules need `A ≤ B`, both tight 
 - **Ratchetability.** The wallet anchors its sigil at the root `t` its exclusion
   evidence ends at. Ingest admits the sigil into block `n` while `n − t ≤ A`;
   the ratchet relation composes evidence and publication only while
-  `n − t ≤ B`. With `A > B` a sigil could land that its wallet can never
-  ratchet.
+  `n − t ≤ B`. With `A > B` a sigil could land that the wallet cannot
+  ratchet with its stored exclusion evidence; fresher evidence may repair it.
+
+Both upper bounds are inclusive. The publication check's strict `gap < B`
+counts only intervening blocks (`gap = n − t − 1`), so it permits `n − t = B`.
+At `A = B`, a sigil first accepted at `j` with anchor `a ≤ j − 1` is already
+stale when its nullifier first expires at `j + B`, since `j + B − a ≥ B + 1`.
 
 The relations bound the gap between an exclusion range's end and the block a
 sigil lands in by `B`: within `B` blocks the window still covers the gap, so

@@ -55,8 +55,10 @@ pub struct VrpcConfig {
     /// The *consensus* maximum anchor age `A` — the same value every node
     /// runs.
     pub max_anchor_age: u32,
-    /// Retention `B'` (`>= B`): how many nullifier-bearing blocks back the
-    /// vRPC can serve *historical* non-inclusion proofs for.
+    /// Retention `B'` (`>= B`): how many nullifier-bearing block entries to
+    /// retain, independently of consensus. Rebuilding a historical snapshot
+    /// needs its entire `B`-block window; `B' = B` is valid but, after pruning,
+    /// the retained entries alone can rebuild only the current window.
     pub retention: u32,
 }
 
