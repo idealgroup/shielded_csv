@@ -1033,6 +1033,7 @@ async fn a_request_sent_to_a_contact_is_listed_once_and_marked_paid() {
     let listed = &alice.requests()[0].request;
     assert_eq!(listed.signer(), bob_card.key);
     assert!(listed.signer().is_some());
+    assert_eq!(alice.requests()[0].signer, listed.signer());
     assert_eq!(
         PaymentRequest {
             key: None,
