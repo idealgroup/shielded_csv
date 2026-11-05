@@ -15,6 +15,9 @@
 //! [`WalletService::update_ledger_state`] moves the trusted ledger state up
 //! to the attested tip (Update ledger state). [`WalletService::pay`] runs the
 //! whole sender side for any number of recipients on one sigil.
+//! [`WalletService::back_up`] keeps the account's encrypted backup at a
+//! courier current, and [`WalletService::restore`] brings it back from the
+//! 12 words alone.
 //!
 //! Each transition runs the spec relation that checks it, and the wallet
 //! keeps the account validity proof the relation returns; the recursive
@@ -44,7 +47,7 @@ use crate::vrpc::VrpcClient;
 use crate::{CoinCode, CoinProof, Direction, Transfer, Wallet, WalletError};
 use glass_core::account::BalanceError;
 use glass_core::claim::sigil::{Nullifier, verify_receipt};
-use glass_core::hash::Digest;
+use glass_core::hash::{Digest, ZERO_DIGEST, hash_bytes};
 use glass_core::ledger::{StateRoot, mmr::MmrConsistencyProof};
 use glass_core::parameters::{Consensus, ConsensusMismatch, InvalidWindowBounds};
 use glass_core::relations::exclusion::ExclusionEvidence;
@@ -75,6 +78,11 @@ pub struct Network {
     /// [`WalletService::receive`] pulls from. Payments are delivered to the
     /// courier of the request they paid, not this one.
     pub courier: Option<String>,
+    /// The courier the account's encrypted backup is kept at
+    /// ([`WalletService::back_up`]), and restored from by the words alone
+    /// ([`WalletService::restore`]): the network's own, which unlike
+    /// `courier` the user does not choose. `None` keeps no backup.
+    pub backup: Option<String>,
     /// The network payment requests are written for and checked against.
     pub chain: Chain,
     /// The validator whose signed roots proofs are pinned to.
@@ -391,6 +399,12 @@ pub enum Error {
     WindowBounds(InvalidWindowBounds),
     /// No keyfile in storage.
     NoWallet(String),
+    /// The backup courier holds no backup for these words.
+    NoBackup,
+    /// The backup the courier holds is not an older state of this account:
+    /// another copy of the wallet has moved on, or it is another account of
+    /// the same words. It is left in place.
+    BackupConflict,
     /// A keyfile is already in storage.
     WalletExists(String),
     AddressNotIssued {
@@ -461,6 +475,12 @@ impl std::fmt::Display for Error {
             Error::Balance(e) => e.fmt(f),
             Error::WindowBounds(e) => e.fmt(f),
             Error::NoWallet(at) => write!(f, "no wallet at {at} (run `init` first)"),
+            Error::NoBackup => write!(f, "no backup of a wallet with these words"),
+            Error::BackupConflict => write!(
+                f,
+                "the backup at the courier is not an older state of this wallet — another copy \
+                 of it has moved on — so it was left in place"
+            ),
             Error::WalletExists(at) => write!(f, "a wallet already exists at {at}"),
             Error::AddressNotIssued { index, issued } => write!(
                 f,
@@ -608,6 +628,11 @@ pub struct WalletService {
     /// Whether the publisher's consensus has matched the [`Network`]'s,
     /// which [`Self::publish`] checks once.
     consensus_checked: bool,
+    /// The hash of the backup the backup courier is known to hold, once
+    /// known this session.
+    backed_up: Option<Digest>,
+    /// Whether the wallet may have changed since its backup was uploaded.
+    backup_due: bool,
 }
 
 /// A payment its payer announced once the publisher accepted its sigil: the
@@ -687,18 +712,9 @@ impl WalletService {
             Ok(root) => (Wallet::generate_at(&mut rng, root), Binding::Root { root }),
             Err(reason) => (Wallet::generate(&mut rng), Binding::Offline { reason }),
         };
-        let service = Self {
-            wallet,
-            network,
-            transport,
-            storage,
-            clock: default_clock(),
-            listeners: Vec::new(),
-            seen: HashSet::new(),
-            incoming: Vec::new(),
-            announced: HashSet::new(),
-            consensus_checked: false,
-        };
+        let mut service = Self::new(wallet, network, transport, storage);
+        // A fresh seed has no backup yet.
+        service.backed_up = Some(ZERO_DIGEST);
         service.persist().await?;
         let created = Created {
             address: service.wallet.address(),
@@ -721,7 +737,47 @@ impl WalletService {
             .await?
             .ok_or_else(|| Error::NoWallet(storage.describe()))?;
         let wallet = Wallet::from_keyfile(&bytes)?;
-        Ok(Self {
+        Ok(Self::new(wallet, network, transport, storage))
+    }
+
+    /// Restore into `storage`, which must be empty, the wallet the 12 backup
+    /// `words` derive from its backup at the network's backup courier: the account
+    /// as last backed up, checked as a keyfile is, with identity, keys and
+    /// addresses derived from the words and the root the backup holds.
+    pub async fn restore(
+        network: Network,
+        transport: SharedTransport,
+        storage: Box<dyn Storage>,
+        words: &str,
+    ) -> Result<Self, Error> {
+        network.consensus.check_bounds()?;
+        let mnemonic = &bip39::Mnemonic::parse_in(bip39::Language::English, words.trim())
+            .map_err(|_| WalletError::BadMnemonic)?;
+        if storage.load().await?.is_some() {
+            return Err(Error::WalletExists(storage.describe()));
+        }
+        let url = network.backup.clone().ok_or(Error::MissingConfig(
+            "a backup courier is required to restore a wallet from its words",
+        ))?;
+        let backup = CourierClient::with_transport(&url, transport.clone())
+            .backup(&Wallet::backup_key_for(mnemonic)?)
+            .await?
+            .ok_or(Error::NoBackup)?;
+        let wallet = Wallet::from_backup(mnemonic, &backup)?;
+        let mut service = Self::new(wallet, network, transport, storage);
+        service.storage.save(&service.wallet.to_keyfile()).await?;
+        service.backed_up = Some(hash_bytes(&backup));
+        service.backup_due = false;
+        Ok(service)
+    }
+
+    fn new(
+        wallet: Wallet,
+        network: Network,
+        transport: SharedTransport,
+        storage: Box<dyn Storage>,
+    ) -> Self {
+        Self {
             wallet,
             network,
             transport,
@@ -732,7 +788,11 @@ impl WalletService {
             incoming: Vec::new(),
             announced: HashSet::new(),
             consensus_checked: false,
-        })
+            backed_up: None,
+            // A change saved by an earlier session may not have reached the
+            // courier.
+            backup_due: true,
+        }
     }
 
     /// Supply the clock transfers are timestamped with (unix seconds).
@@ -1215,6 +1275,70 @@ impl WalletService {
                 self.announced.insert(code.identifier);
             }
         }
+    }
+
+    /// Upload the account's backup to the network's backup courier when the
+    /// wallet has changed since the last upload: everything the keyfile holds
+    /// but the seed, encrypted under a key the seed derives
+    /// ([`Wallet::seal_backup`]), signed by the seed's backup key, and
+    /// replacing the backup held there. Best effort and kept out of the
+    /// payment flows, so a slow courier never holds a payment up: a frontend
+    /// calls it after a change and from its background work, and a failed
+    /// upload is tried again on the next call.
+    ///
+    /// The courier replaces only the backup an upload names by hash. Should
+    /// it hold another, the wallet reads it and replaces it, once, only if it
+    /// is an earlier state of this wallet ([`Wallet::precedes`]); one that is
+    /// this wallet already needs no upload; anything else is
+    /// [`Error::BackupConflict`].
+    pub async fn back_up(&mut self) -> Result<(), Error> {
+        let Some(url) = self.network.backup.clone() else {
+            return Ok(());
+        };
+        if !self.backup_due {
+            return Ok(());
+        }
+        let client = CourierClient::with_transport(&url, self.transport.clone());
+        let key = self.wallet.backup_key();
+        let backup = self.wallet.seal_backup(&mut rand::make_rng());
+        let mut known = self.backed_up;
+        for _ in 0..2 {
+            let previous = match known {
+                Some(previous) => previous,
+                None => match client.backup(&key).await? {
+                    None => ZERO_DIGEST,
+                    Some(held) => {
+                        let theirs = self
+                            .wallet
+                            .open_backup(&held)
+                            .map_err(|_| Error::BackupConflict)?;
+                        if theirs == self.wallet {
+                            self.backed_up = Some(hash_bytes(&held));
+                            self.backup_due = false;
+                            return Ok(());
+                        }
+                        if !theirs.precedes(&self.wallet) {
+                            return Err(Error::BackupConflict);
+                        }
+                        hash_bytes(&held)
+                    }
+                },
+            };
+            let signature = self.wallet.sign_backup(&previous, &backup);
+            match client
+                .put_backup(&key, &previous, &signature, &backup)
+                .await
+            {
+                Ok(()) => {
+                    self.backed_up = Some(hash_bytes(&backup));
+                    self.backup_due = false;
+                    return Ok(());
+                }
+                Err(courier::ClientError::Rejected { status: 409, .. }) => known = None,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(Error::BackupConflict)
     }
 
     /// Prove the next nullifier unspent over the whole lifetime of the
@@ -1894,8 +2018,12 @@ impl WalletService {
         }
     }
 
-    async fn persist(&self) -> Result<(), Error> {
-        Ok(self.storage.save(&self.wallet.to_keyfile()).await?)
+    /// Save the wallet, as its next revision, and mark its backup due.
+    async fn persist(&mut self) -> Result<(), Error> {
+        self.wallet.count_revision();
+        self.storage.save(&self.wallet.to_keyfile()).await?;
+        self.backup_due = true;
+        Ok(())
     }
 }
 

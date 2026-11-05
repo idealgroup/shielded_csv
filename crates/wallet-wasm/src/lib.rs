@@ -45,8 +45,8 @@
 //! calls, rather than call a plain method straight away.
 //!
 //! `network` is
-//! `{ publisher, vrpc, archive?, courier?, chain, validator, validator_url, uniqueness_window,
-//! max_anchor_age }`,
+//! `{ publisher, vrpc, archive?, courier?, backup?, chain, validator, validator_url,
+//! uniqueness_window, max_anchor_age }`,
 //! `chain` one of `"main"`, `"test"`, `"local"`: the network payment requests
 //! are written for (`scsv1…`, `tscsv1…`, `rscsv1…`) and checked against.
 
@@ -214,6 +214,21 @@ impl Transport for TimeoutTransport {
             max_body,
         )))
     }
+
+    fn put<'a>(
+        &'a self,
+        url: &'a str,
+        content_type: &'static str,
+        body: Vec<u8>,
+        max_body: usize,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        Box::pin(within_deadline(self.0.put(
+            url,
+            content_type,
+            body,
+            max_body,
+        )))
+    }
 }
 
 fn to_js<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
@@ -230,6 +245,8 @@ struct NetworkConfig {
     vrpc: Option<String>,
     archive: Option<String>,
     courier: Option<String>,
+    /// The courier the account's encrypted backup is kept at.
+    backup: Option<String>,
     chain: String,
     validator: Option<String>,
     validator_url: Option<String>,
@@ -270,6 +287,7 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         vrpc: config.vrpc,
         archive: config.archive,
         courier: config.courier,
+        backup: config.backup,
         chain,
         validator,
         publisher_key,
