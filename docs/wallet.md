@@ -505,6 +505,9 @@ arrives while none is, else as the last payout lands. So a burst of sign-ups
 costs one sigil per landing, not one each. Claims are not reserved for: if
 they leave the faucet unable to pay one welcome, the queue is dropped
 unpaid, as is a batch whose payment failed before it made a coin; and the
-queue is in memory only, so a restart drops what it held. A faucet with
-welcomes needs no login provider.
+queue is in memory only, so a restart drops what it held. Each welcome grows
+the faucet's keyfile as a claim does (a coin and a history row, and a
+ratchet per sigil), so a courier backup of it, which the faucet does not
+keep, would pass the courier's 1 MiB within some 4,000 payouts, welcomes
+and claims alike. A faucet with welcomes needs no login provider.
 
