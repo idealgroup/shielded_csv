@@ -29,7 +29,7 @@ import { SlideToConfirm } from "./components/interior/slide-to-confirm";
 import { ValueFlash } from "./components/interior/value-flash";
 import { MnemonicInput } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
-import { CAPTCHA, askCreate, solve } from "./captcha.js";
+import { CAPTCHA, GATED, askCreate, solve, welcome } from "./captcha.js";
 import { GetCoins, useFaucetResult } from "./faucet.jsx";
 import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
 import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, formatDigits, pickFile, useFit } from "./shell.jsx";
@@ -258,9 +258,9 @@ function historyDescription(tx) {
 
 function historyLabel(tx, contacts) {
   if (tx.status === "QUEUED") return "Queued";
-  if (tx.status === "PRECONFIRMED") return "Announced";
-  if (tx.status === "PENDING") return "Pending";
   const recipient = contacts?.[tx.counterparty]?.name;
+  if (tx.status === "PRECONFIRMED") return recipient ? `Announced from ${recipient}` : "Announced";
+  if (tx.status === "PENDING") return "Pending";
   if (recipient) return tx.direction === "INCOMING" ? `Received from ${recipient}` : `Paid ${recipient}`;
   return tx.direction === "INCOMING" ? "Received" : "Sent";
 }
@@ -374,16 +374,17 @@ addEventListener("hashchange", () => {
 });
 const earlyTap = globalThis.__earlyTap ?? null;
 // Create tapped on the prerendered login: its wallet is on screen already,
-// unless the wallet server may ask for a captcha first (captcha.js). Then
-// the login takes the tap.
-const earlyCreate = earlyTap === "Create new wallet" && !CAPTCHA;
+// unless the wallet server may have to let it be made first (`GATED`,
+// captcha.js). Then the login takes the tap.
+const earlyCreate = earlyTap === "Create new wallet" && !GATED;
 // An invite makes a new wallet here, unless there is one already: then the
-// payment comes to that wallet rather than replacing it. With a captcha, an
-// invite's wallet is not minted coins: the sender's payment is what it gets.
+// payment comes to that wallet rather than replacing it. Where Create waits
+// for the server, an invite's wallet is not minted coins: the sender's
+// payment is what it gets.
 const freshInvite = invite && !wallet.hasStoredWallet();
 const initialScreen = invite || earlyCreate || wallet.hasStoredWallet() ? "wallet" : "login";
 // A new wallet's balance is known before it exists.
-const cache = freshInvite || earlyCreate ? { balance: CAPTCHA && freshInvite ? 0 : wallet.DEMO_STARTING_BALANCE, transfers: [] } : readJson(CACHE_KEY, {});
+const cache = freshInvite || earlyCreate ? { balance: GATED && freshInvite ? 0 : wallet.DEMO_STARTING_BALANCE, transfers: [] } : readJson(CACHE_KEY, {});
 
 // The opened wallet; every call into it waits on this.
 let opened = null;
@@ -392,11 +393,18 @@ if (freshInvite) opened = new Promise((resolve, reject) => (invited = { resolve,
 else if (earlyCreate) opened = wallet.createWallet().then(() => wallet.takeWallet());
 else if (wallet.hasStoredWallet()) opened = wallet.unlockStored();
 // No wallet here yet: one is made in the background as soon as the wasm is
-// in, so Create shows it at once, funded and with a request issued. With a
-// captcha, Create makes it once the wallet server lets it, so that no coins
-// are minted before.
-let prepared = initialScreen === "login" && !CAPTCHA ? wallet.createWallet({ ahead: true }) : null;
+// in, so Create shows it at once, funded and with a request issued. Where
+// Create waits for the server, it makes the wallet once the server lets it,
+// so that no coins are minted before.
+let prepared = initialScreen === "login" && !GATED ? wallet.createWallet({ ahead: true }) : null;
 prepared?.catch(() => {});
+
+// A wallet just made asks the wallet server for the faucet's welcome
+// (captcha.js), paying the request the faucet pays: best effort, as Get
+// coins stays.
+function claimWelcome() {
+  if (wallet.FAUCET && CAPTCHA) wallet.faucetRequest().then(welcome).catch(() => {});
+}
 
 // Icons (Material Symbols)
 
@@ -1653,7 +1661,9 @@ function Typed({ text }) {
 // `entry` with the payments among `transfers` it has not kept yet: it has an
 // address of its own, so the payments received on that address answer it.
 function withPayments(entry, transfers) {
-  const fresh = transfers.filter((t) => t.direction === "INCOMING" && t.counterparty === entry.address && !(t.id in (entry.payments ?? {})));
+  const fresh = transfers.filter(
+    (t) => t.direction === "INCOMING" && t.status !== "PRECONFIRMED" && t.counterparty === entry.address && !(t.id in (entry.payments ?? {})),
+  );
   if (!fresh.length) return entry;
   const payments = { ...entry.payments, ...Object.fromEntries(fresh.map((t) => [t.id, Number(t.amount)])) };
   // An entry kept before payments were kept per transfer may know of more.
@@ -2201,9 +2211,12 @@ function useInvite() {
     (async () => {
       try {
         if (freshInvite) {
-          const making = wallet.createWallet({ mint: !CAPTCHA }).then(() => wallet.takeWallet());
+          const making = wallet.createWallet({ mint: !GATED }).then(() => wallet.takeWallet());
           making.then(invited.resolve, invited.reject);
-          if (await making) milestone("wallet_created");
+          if (await making) {
+            milestone("wallet_created");
+            claimWelcome();
+          }
         } else {
           await opened;
         }
@@ -2726,6 +2739,23 @@ function App() {
     };
   }, [screen, refresh]);
 
+  // The faucet in Contacts, under the address of this wallet's that it pays
+  // (`faucetRequest`): named Faucet while no contact is kept there, in place
+  // of the one another wallet here had it pay.
+  useEffect(() => {
+    if (screen !== "wallet" || !wallet.FAUCET) return;
+    opened
+      .then(() => wallet.faucetRequest())
+      .then((request) => wallet.parseRequest(request))
+      .then(({ address }) => {
+        const kept = readJson(CONTACTS_KEY, {});
+        if (kept[address]) return;
+        for (const [other, contact] of Object.entries(kept)) if (contact.faucet) updateContact(other, null);
+        updateContact(address, { name: "Faucet", faucet: true });
+      })
+      .catch(() => {});
+  }, [screen]);
+
   // Panes slide in from the side of the tab they belong to.
   const showTab = useCallback((next) => {
     const order = (value) => TABS.findIndex((t) => t.value === value);
@@ -2892,6 +2922,7 @@ function App() {
     taking.then((fresh) => {
       if (!fresh) return;
       milestone("wallet_created");
+      claimWelcome();
       writeCache({ balance: wallet.DEMO_STARTING_BALANCE, transfers: [] });
       forget();
     }, () => {});
@@ -2902,12 +2933,12 @@ function App() {
 
   // The challenge to solve when the wallet server asks for a captcha (Login).
   const create = async (solved) => {
-    if (CAPTCHA) {
+    if (GATED) {
       const challenge = await askCreate(solved);
       if (challenge) return challenge;
     }
     // Made now when none could be made ahead (a browser without IndexedDB,
-    // or with a captcha).
+    // or where Create waits for the server).
     const making = prepared ? prepared.catch(() => wallet.createWallet()) : wallet.createWallet();
     started(making.then(() => wallet.takeWallet()));
     prepared = null;
@@ -3000,7 +3031,7 @@ function App() {
             <Login
               error={loginError}
               restoring={earlyTap === "I already have a wallet"}
-              createNow={earlyTap === "Create new wallet" && !!CAPTCHA}
+              createNow={earlyTap === "Create new wallet" && GATED}
               onCreate={create}
               onSolve={solve}
               onRestoreFile={async (file) => {

@@ -622,6 +622,7 @@ async function getHistory(limit = 20) {
     id: `incoming-${i.coin}`,
     direction: "INCOMING",
     amount: Number(i.amount),
+    counterparty: i.address,
     status: "PRECONFIRMED",
     type: "TRANSFER",
     created: new Date(Number(i.timestamp) * 1000).toISOString(),
@@ -721,11 +722,29 @@ async function createLightningInvoice({ amount_sats = 0 } = {}) {
   };
 }
 
-// A request on a fresh address naming this network's own courier, which
-// the faucet pays through, whichever courier is chosen: the wallet always
-// pulls from it.
-async function faucetRequest() {
-  const request = takeIssuedRequest() ?? (await createLightningInvoice()).encoded_invoice;
+// The request the faucet pays, its welcome and Get coins alike: on one
+// address of this wallet's, kept in this browser, so that all the faucet
+// pays shows under one contact (main.jsx names it). A fresh one when the
+// kept one is not this wallet's (another has replaced it). It names this
+// network's own courier, which the faucet pays through, whichever courier
+// is chosen: the wallet always pulls from it.
+const FAUCET_REQUEST_KEY = "glass_faucet_request";
+// The call under way: two at once would each take an address.
+let faucetRequesting = null;
+
+function faucetRequest() {
+  faucetRequesting ??= keptFaucetRequest().finally(() => (faucetRequesting = null));
+  return faucetRequesting;
+}
+
+async function keptFaucetRequest() {
+  let request = localStorage.getItem(FAUCET_REQUEST_KEY);
+  // A kept request for another network does not parse.
+  const address = request && (await parseRequest(request).catch(() => null))?.address;
+  if (!address || !(await serialized(() => requireWallet().addresses())).includes(address)) {
+    request = takeIssuedRequest() ?? (await createLightningInvoice()).encoded_invoice;
+    localStorage.setItem(FAUCET_REQUEST_KEY, request);
+  }
   return GlassWallet.with_courier(network, request, DEFAULT_COURIER ?? undefined);
 }
 
