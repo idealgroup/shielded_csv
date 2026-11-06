@@ -26,9 +26,12 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   the wallet cannot ratchet one landing more than `B` blocks after its stored
   range. See [consensus](consensus.md#system-parameters-and-the-two-windows).
 - Publisher bundles authenticate attribution, and ingest accepts only the
-  configured publisher's bundles. The annex
-  DA implementation can publish to Mutinynet. A local test pass does not prove
-  a live-chain publication.
+  configured publisher's bundles. The Bitcoin
+  DA implementation can publish to Mutinynet, in the annex or in a commit-reveal
+  witness (`da_publish`), and reads both; only the witness carrier is relayed
+  by Bitcoin Core. The witness carrier is covered by offline tests; its chain
+  round trip (`regtest_rpc_round_trip`, ignored by default) needs a local
+  bitcoind. A local test pass does not prove a live-chain publication.
 
 ## Missing security and functionality
 

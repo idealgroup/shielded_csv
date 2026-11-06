@@ -37,7 +37,7 @@ flowchart LR
     Wallet --> Core[glass-core: states, relations, ledger]
     Wallet -- HTTP --> Node[glass-node: publisher, vRPC, archive]
     Node --> Core
-    Node -- bundles --> DA[Memory DA / Bitcoin Taproot annex]
+    Node -- bundles --> DA[Memory DA / Bitcoin annex or witness]
 ```
 
 The browser and iOS applications are consumers of the wallet library; the
@@ -72,7 +72,7 @@ style. The ledger takes the most capable shape any enabled role needs:
   — its **protocol identity**, which signs the bundles it publishes — but **no
   root-signing key**: the `ValidatorKey` that attests roots for clients lives on the
   validator role alone. Three distinct keys are in play: the DA *funding* key (`secret`,
-  signs the Bitcoin tx — pure plumbing), the publisher identity
+  signs the Bitcoin txs — pure plumbing), the publisher identity
   (`[publisher] secret`), and the validator's root-signing key
   (`[validator] secret`).
 - **vRPC** (`crates/core/src/vrpc`, HTTP in `crates/node/src/vrpc.rs`) — serves non-inclusion / inclusion /
@@ -106,5 +106,9 @@ HTTP endpoints for these services are listed in [API.md](../API.md).
 Config: one `glass_coins.toml`, CLI > file > default, `deny_unknown_fields`. See
 the [example config](../config/glass_coins.example.toml) and
 [Mutinynet config](../config/mutinynet.toml).
+On a Bitcoin DA, `da_publish` chooses where the publisher writes its bundles:
+the Taproot annex (`annex`, the default; Mutinynet relays it, Bitcoin Core does
+not) or a commit-reveal witness (`witness`). Every node reads both
+([protocol formats](protocol.md#what-a-client-posts)).
 The Mutinynet config references a **test-only** key that must only ever be funded
 on Mutinynet.

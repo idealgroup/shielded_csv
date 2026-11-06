@@ -47,6 +47,32 @@ grouped; "5c04" carried an anchor per sigil, "5c03" a stored Schnorr challenge,
 "5c02" was the SHA-256-hashed v2), so scanners of
 different versions never see each other's publications.
 
+On Bitcoin a bundle travels in one of two **carriers**
+(`crates/node/src/da/{annex,envelope}.rs`), chosen per node by `da_publish`:
+
+- `annex` (the default): the input-0 Taproot annex of one key-path spend,
+  `0x50 ‖ 0x00 ‖ bundle`. Mutinynet relays it; Bitcoin Core does not relay a
+  transaction with an annex.
+- `witness`: a commit-reveal pair. The commit pays to a Taproot output whose
+  only leaf is the envelope `<key> OP_CHECKSIG OP_FALSE OP_IF "glass" <bundle>
+  OP_ENDIF`, the bundle split into pushes of at most 520 bytes (none when
+  empty), with the DA funding key as both `<key>` and internal key. The reveal
+  spends it by script path, so the leaf script in its input-0 witness carries
+  the bundle. The publisher broadcasts both at once, the reveal spending the
+  unconfirmed commit output; the commit holds only the reveal's fee and a dust
+  output and returns the rest as change, so a reveal that never relays strands
+  only that output.
+
+Either way the transaction carrying the bundle — the annex transaction, or the
+reveal — is the one whose `nSequence` is ground to the marker, and the one the
+DA handle (`AnnexId`, named for the first carrier) and the publication index
+name. A scanner reads input 0 of every marker transaction: the annex if it has
+the framing above, else the leaf script if it is exactly the envelope (any
+32-byte key). It extracts the same bundle bytes from either, and everything
+after — the order of bundles within a block, ingest, the publication index — is
+unchanged by which carrier brought them. A node reads both carriers whatever it
+publishes in.
+
 The payload inside a bundle is a **sigil**: an **account-state transition**
 (`crates/core/src/claim/sigil/mod.rs`). It carries the **nullifier** of the state it spends —
 the old ephemeral x-only pubkey `P` — a **commitment to the account state being

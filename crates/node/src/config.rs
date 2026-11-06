@@ -46,6 +46,9 @@ pub struct Config {
     /// txid marker prefix (hex); empty disables it. Nodes record it with
     /// their ledger and refuse a data directory written under another.
     pub marker: Option<String>,
+    /// Where the publisher puts its bundles on a Bitcoin DA: `annex` (the
+    /// default) or `witness` (a commit-reveal pair). Every node reads both.
+    pub da_publish: Option<String>,
     #[serde(default)]
     pub publisher: PublisherSection,
     #[serde(default)]
@@ -387,6 +390,7 @@ mod tests {
         assert!(full.max_anchor_age.is_some());
         assert!(full.secret.is_some());
         assert!(full.marker.is_some());
+        assert!(full.da_publish.is_some());
         assert!(full.validator.pubkey.is_some());
         assert!(full.validator.secret.is_some());
         assert!(full.publisher.enable.is_some());
