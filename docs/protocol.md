@@ -73,6 +73,21 @@ after — the order of bundles within a block, ingest, the publication index —
 unchanged by which carrier brought them. A node reads both carriers whatever it
 publishes in.
 
+Reading the witness carrier is an ingest-rule change, so it bumped
+`CONSENSUS_VERSION` from 1 to 2 (`crates/core/src/parameters.rs`); the marker
+stays "5c05", since the bundle encoding and the annex framing are unchanged
+and every annex publication is just as valid under version 2. A version-1 node
+and a version-2 node scanning the same marker diverge from the first block in
+which the pinned publisher's bundle reaches the chain only in a reveal, or in a
+reveal earlier than in an annex — which anyone can arrange by copying a signed
+bundle into an envelope. The version makes that divergence refused rather than
+silent ([consensus](consensus.md#consensus-version)): a node refuses a data
+directory written under version 1 (exit 65), wallets refuse a validator root,
+proof or publisher on the other version, and nodes relay no signature across
+it. The protocol has no users yet, so a re-sync is the whole migration; a
+re-synced node starts scanning at the DA tip, as every fresh node does, so the
+ledger history it built under version 1 is not rebuilt.
+
 The payload inside a bundle is a **sigil**: an **account-state transition**
 (`crates/core/src/claim/sigil/mod.rs`). It carries the **nullifier** of the state it spends —
 the old ephemeral x-only pubkey `P` — a **commitment to the account state being

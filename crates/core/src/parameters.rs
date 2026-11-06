@@ -18,7 +18,7 @@ pub const MAX_ANCHOR_AGE: u32 = 100;
 pub const UNIQUENESS_WINDOW: u32 = 10000;
 
 /// The version of the consensus rules this build runs.
-pub const CONSENSUS_VERSION: u32 = 1;
+pub const CONSENSUS_VERSION: u32 = 2;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);
