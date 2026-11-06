@@ -138,8 +138,9 @@ keyfile = ".data/wallet.bin"
 #explorer = "https://mutinynet.com"
 
 # The faucet (`glass faucet`): a wallet of its own that pays each social login
-# `amount` at most once every 24 hours. Its wallet talks to the services above
-# as `glass wallet` does. Not part of `glass node`.
+# `amount` at most once every 24 hours, and, with `welcome_addr`, each new web
+# wallet the app's server asks it to welcome. Its wallet talks to the services
+# above as `glass wallet` does. Not part of `glass node`.
 [faucet]
 # REST API bind address
 addr = "127.0.0.1:8140"
@@ -159,6 +160,14 @@ data_dir = ".data/faucet"
 # The courier a claim's payment request must name, where the faucet delivers;
 # unset: the wallet's courier ([wallet] courier, else [courier] addr)
 #courier = "http://127.0.0.1:8110"
+# Where the faucet takes welcomes (POST /welcome), apart from addr: a loopback
+# address only, since anyone who reaches it is paid. The wallet app's server
+# (web/server.js, FAUCET_WELCOME_URL=http://127.0.0.1:8141/welcome) asks it
+# for each wallet its captcha lets be made. Unset: no welcomes. A faucet with
+# welcomes needs no login provider.
+#welcome_addr = "127.0.0.1:8141"
+# Paid per welcome (default 5: ₿ 5)
+#welcome_amount = 5
 
 # A login is offered once its client id and secret are set. The secret may
 # come from the environment instead (GLASS_FAUCET_GITHUB_SECRET, ..._GOOGLE_...,
