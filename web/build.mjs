@@ -20,20 +20,29 @@ const EXPLORER_ENTRY = "client/src/explorer.jsx";
 fs.rmSync(DIST, { recursive: true, force: true });
 fs.mkdirSync(ASSETS, { recursive: true });
 
-// The QR worker (client/src/qr-worker.js), a script of its own that the app
-// starts by URL.
-const worker = await esbuild.build({
-  entryPoints: ["client/src/qr-worker.js"],
-  bundle: true,
-  format: "iife",
-  platform: "browser",
-  target: "es2022",
-  minify: true,
-  outdir: ASSETS,
-  entryNames: "[name]-[hash]",
-  metafile: true,
-});
-const QR_WORKER_URL = "/" + path.relative(DIST, Object.keys(worker.metafile.outputs)[0]).split(path.sep).join("/");
+// The workers, scripts of their own that the app starts by URL: the QR
+// worker (client/src/qr-worker.js), and the captcha's, which carries
+// altcha-lib's MIT notice.
+async function buildWorker(entry, banner) {
+  const worker = await esbuild.build({
+    entryPoints: [entry],
+    bundle: true,
+    format: "iife",
+    platform: "browser",
+    target: "es2022",
+    minify: true,
+    outdir: ASSETS,
+    entryNames: "[name]-[hash]",
+    banner: banner && { js: `/*! altcha-lib\n${banner}*/` },
+    metafile: true,
+  });
+  return "/" + path.relative(DIST, Object.keys(worker.metafile.outputs)[0]).split(path.sep).join("/");
+}
+const QR_WORKER_URL = await buildWorker("client/src/qr-worker.js");
+const CAPTCHA_WORKER_URL = await buildWorker(
+  "client/src/captcha-worker.js",
+  fs.readFileSync("node_modules/altcha-lib/LICENSE.txt", "utf8"),
+);
 
 const { metafile } = await esbuild.build({
   entryPoints: [ENTRY, EXPLORER_ENTRY],
@@ -50,7 +59,11 @@ const { metafile } = await esbuild.build({
   entryNames: "[name]-[hash]",
   chunkNames: "[name]-[hash]",
   assetNames: "[name]-[hash]",
-  define: { "process.env.NODE_ENV": '"production"', QR_WORKER_URL: JSON.stringify(QR_WORKER_URL) },
+  define: {
+    "process.env.NODE_ENV": '"production"',
+    QR_WORKER_URL: JSON.stringify(QR_WORKER_URL),
+    CAPTCHA_WORKER_URL: JSON.stringify(CAPTCHA_WORKER_URL),
+  },
   // The interior components carry Next.js's "use client"; a bundle has no use for it.
   logOverride: { "module-level-directive": "silent" },
   metafile: true,

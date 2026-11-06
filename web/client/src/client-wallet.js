@@ -442,7 +442,7 @@ async function openStored() {
 }
 
 // `ahead`: made on the login screen before the user chooses (`createWallet`).
-async function createFresh(ahead) {
+async function createFresh(ahead, mint) {
   // Clearing the keyfile would lose its balance: a stored wallet is replaced
   // only by a saved file (`restoreKeyfile`), or by a new one when this app
   // cannot read it.
@@ -466,7 +466,7 @@ async function createFresh(ahead) {
     const created = await GlassWallet.create(network);
     attach(created.wallet);
     // Demo bootstrap: there is no bridge yet, so a new wallet starts funded.
-    if (DEMO_STARTING_BALANCE > 0) await wallet.mint(BigInt(DEMO_STARTING_BALANCE));
+    if (mint && DEMO_STARTING_BALANCE > 0) await wallet.mint(BigInt(DEMO_STARTING_BALANCE));
     await issueAhead(wallet);
     return created;
   });
@@ -556,11 +556,12 @@ async function saveKeyfile() {
 }
 
 // A new wallet, unused until Create or an invite takes it (`takeWallet`): on
-// the login screen it is made before the user chooses (`ahead`).
-async function createWallet({ ahead = false } = {}) {
+// the login screen it is made before the user chooses (`ahead`). `mint`:
+// whether it gets the starting coins.
+async function createWallet({ ahead = false, mint = true } = {}) {
   await ensureReady();
   try {
-    const created = await createFresh(ahead);
+    const created = await createFresh(ahead, mint);
     return { mnemonic: created.mnemonic };
   } catch (e) {
     // Another tab made this browser's wallet first: this one opens it.

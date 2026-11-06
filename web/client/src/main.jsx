@@ -29,6 +29,7 @@ import { SlideToConfirm } from "./components/interior/slide-to-confirm";
 import { ValueFlash } from "./components/interior/value-flash";
 import { MnemonicInput } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
+import { CAPTCHA, askCreate, solve } from "./captcha.js";
 import { GetCoins, useFaucetResult } from "./faucet.jsx";
 import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
 import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, formatDigits, pickFile, useFit } from "./shell.jsx";
@@ -372,14 +373,17 @@ addEventListener("hashchange", () => {
   if (protocolPayload() || contactFromLink(location.href)) location.reload();
 });
 const earlyTap = globalThis.__earlyTap ?? null;
-// Create tapped on the prerendered login: its wallet is on screen already.
-const earlyCreate = earlyTap === "Create new wallet";
+// Create tapped on the prerendered login: its wallet is on screen already,
+// unless the wallet server may ask for a captcha first (captcha.js). Then
+// the login takes the tap.
+const earlyCreate = earlyTap === "Create new wallet" && !CAPTCHA;
 // An invite makes a new wallet here, unless there is one already: then the
-// payment comes to that wallet rather than replacing it.
+// payment comes to that wallet rather than replacing it. With a captcha, an
+// invite's wallet is not minted coins: the sender's payment is what it gets.
 const freshInvite = invite && !wallet.hasStoredWallet();
 const initialScreen = invite || earlyCreate || wallet.hasStoredWallet() ? "wallet" : "login";
 // A new wallet's balance is known before it exists.
-const cache = freshInvite || earlyCreate ? { balance: wallet.DEMO_STARTING_BALANCE, transfers: [] } : readJson(CACHE_KEY, {});
+const cache = freshInvite || earlyCreate ? { balance: CAPTCHA && freshInvite ? 0 : wallet.DEMO_STARTING_BALANCE, transfers: [] } : readJson(CACHE_KEY, {});
 
 // The opened wallet; every call into it waits on this.
 let opened = null;
@@ -388,8 +392,10 @@ if (freshInvite) opened = new Promise((resolve, reject) => (invited = { resolve,
 else if (earlyCreate) opened = wallet.createWallet().then(() => wallet.takeWallet());
 else if (wallet.hasStoredWallet()) opened = wallet.unlockStored();
 // No wallet here yet: one is made in the background as soon as the wasm is
-// in, so Create shows it at once, funded and with a request issued.
-let prepared = initialScreen === "login" ? wallet.createWallet({ ahead: true }) : null;
+// in, so Create shows it at once, funded and with a request issued. With a
+// captcha, Create makes it once the wallet server lets it, so that no coins
+// are minted before.
+let prepared = initialScreen === "login" && !CAPTCHA ? wallet.createWallet({ ahead: true }) : null;
 prepared?.catch(() => {});
 
 // Icons (Material Symbols)
@@ -2195,7 +2201,7 @@ function useInvite() {
     (async () => {
       try {
         if (freshInvite) {
-          const making = wallet.createWallet().then(() => wallet.takeWallet());
+          const making = wallet.createWallet({ mint: !CAPTCHA }).then(() => wallet.takeWallet());
           making.then(invited.resolve, invited.reject);
           if (await making) milestone("wallet_created");
         } else {
@@ -2894,8 +2900,14 @@ function App() {
     if (earlyCreate) started(opened);
   }, []);
 
-  const create = () => {
-    // Made now when none could be made ahead (a browser without IndexedDB).
+  // The challenge to solve when the wallet server asks for a captcha (Login).
+  const create = async (solved) => {
+    if (CAPTCHA) {
+      const challenge = await askCreate(solved);
+      if (challenge) return challenge;
+    }
+    // Made now when none could be made ahead (a browser without IndexedDB,
+    // or with a captcha).
     const making = prepared ? prepared.catch(() => wallet.createWallet()) : wallet.createWallet();
     started(making.then(() => wallet.takeWallet()));
     prepared = null;
@@ -2988,7 +3000,9 @@ function App() {
             <Login
               error={loginError}
               restoring={earlyTap === "I already have a wallet"}
+              createNow={earlyTap === "Create new wallet" && !!CAPTCHA}
               onCreate={create}
+              onSolve={solve}
               onRestoreFile={async (file) => {
                 try {
                   opened = wallet.restoreKeyfile(file);
