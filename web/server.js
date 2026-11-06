@@ -1,11 +1,15 @@
-// The web app's server: static files, and the anonymous onboarding metrics
-// (client/src/metrics.js). The wallet runs in the browser and talks to the
+// The web app's server: static files, the anonymous onboarding metrics
+// (client/src/metrics.js) and the captcha on wallet creation
+// (client/src/captcha.js). The wallet runs in the browser and talks to the
 // node's services itself; invites and payment links meet through the node's
-// courier (client/src/rendezvous.js), so the metrics' counts are the only
-// state here, and any static file server that serves dist/ the same way would
-// do for the app.
+// courier (client/src/rendezvous.js), so the metrics' counts and the day's
+// wallet creations are the only state here, and any static file server that
+// serves dist/ the same way would do for the app without either.
 import dotenv from "dotenv";
 dotenv.config({ path: ".env.local" });
+import { CappedMap, createChallenge, randomInt, verifySolution } from "altcha-lib";
+import { deriveKey } from "altcha-lib/algorithms/pbkdf2";
+import crypto from "node:crypto";
 import http from "node:http";
 import https from "node:https";
 import fs from "node:fs";
@@ -72,6 +76,82 @@ function save() {
 
 for (const signal of ["SIGTERM", "SIGINT"]) {
   process.on(signal, () => save().then(() => process.exit(0)));
+}
+
+// Wallet creations: without a faucet, a new wallet mints its starting coins
+// in the browser, so the first FREE_CREATES a client makes in a UTC day are
+// free and each one after needs an ALTCHA proof-of-work captcha solved. Kept
+// in memory by a keyed hash of the client's address (the key is made at
+// start and never stored), never the address itself, for at most
+// MAX_CREATORS clients a day; any client beyond those needs the captcha.
+const FREE_CREATES = 3;
+const MAX_CREATORS = 100_000;
+const ADDRESS_KEY = crypto.randomBytes(32);
+// Signs the challenges. Without CAPTCHA_HMAC_KEY a key is made at start, and
+// a challenge handed out before a restart no longer verifies.
+const CAPTCHA_KEY = process.env.CAPTCHA_HMAC_KEY || crypto.randomBytes(32).toString("hex");
+let creators = { day: "", counts: new Map() };
+// The challenges solved, by nonce, so none counts twice. A challenge expires
+// after ten minutes; beyond 10 000 the oldest are forgotten.
+const solved = new CappedMap({ maxSize: 10_000 });
+
+// The client's address. Behind Caddy, on this host, it is the address Caddy
+// puts last in X-Forwarded-For; any other peer could set the header itself.
+function clientAddress(req) {
+  const peer = req.socket.remoteAddress;
+  const forwarded = req.headers["x-forwarded-for"];
+  const local = peer === "127.0.0.1" || peer === "::1" || peer === "::ffff:127.0.0.1";
+  return local && forwarded ? forwarded.split(",").at(-1).trim() : peer;
+}
+
+// A JSON body of at most 8 KiB, or null.
+async function readJson(req) {
+  let body = "";
+  for await (const chunk of req) {
+    body += chunk;
+    if (body.length > 8192) return null;
+  }
+  try {
+    return JSON.parse(body);
+  } catch {
+    return null;
+  }
+}
+
+// Whether `payload` (`{ challenge, solution }`) solves a challenge signed
+// here that has not expired and was not solved before.
+async function solvedOnce(payload) {
+  if (!payload?.challenge || !payload.solution) return false;
+  const { verified } = await verifySolution({
+    challenge: payload.challenge,
+    solution: payload.solution,
+    deriveKey,
+    hmacSignatureSecret: CAPTCHA_KEY,
+  }).catch(() => ({ verified: false }));
+  return verified && solved.setIfAbsent(payload.challenge.parameters.nonce, true);
+}
+
+// `POST /create`: `{}` when the wallet may be made, else `{ challenge }` to
+// solve and send back as `{ challenge, solution }`.
+async function create(req, res) {
+  const day = new Date().toISOString().slice(0, 10);
+  if (creators.day !== day) creators = { day, counts: new Map() };
+  const client = crypto.createHmac("sha256", ADDRESS_KEY).update(clientAddress(req)).digest("base64");
+  const made = creators.counts.get(client) ?? 0;
+  if (made < FREE_CREATES && (made > 0 || creators.counts.size < MAX_CREATORS)) {
+    creators.counts.set(client, made + 1);
+  } else if (!(await solvedOnce(await readJson(req)))) {
+    const challenge = await createChallenge({
+      algorithm: "PBKDF2/SHA-256",
+      cost: 1000,
+      counter: randomInt(4000, 2000),
+      deriveKey,
+      expiresAt: new Date(Date.now() + 600_000),
+      hmacSignatureSecret: CAPTCHA_KEY,
+    });
+    return json(res, 200, { challenge });
+  }
+  json(res, 200, {});
 }
 
 function json(res, status, data) {
@@ -147,6 +227,7 @@ async function route(req, res) {
     res.writeHead(204);
     return res.end();
   }
+  if (req.method === "POST" && requestUrl.pathname === "/create") return create(req, res);
   const root = STATIC_ROOT;
   const requestedPath = requestUrl.pathname === "/" ? "/index.html" : decodeURIComponent(requestUrl.pathname);
   const filePath = path.join(root, requestedPath);
