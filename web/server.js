@@ -134,6 +134,9 @@ async function solvedOnce(payload) {
 // `POST /create`: `{}` when the wallet may be made, else `{ challenge }` to
 // solve and send back as `{ challenge, solution }`.
 async function create(req, res) {
+  // A JSON body needs a CORS preflight, which this server never grants, so
+  // another site cannot spend a visitor's free creates.
+  if (req.headers["content-type"] !== "application/json") return json(res, 415, {});
   const day = new Date().toISOString().slice(0, 10);
   if (creators.day !== day) creators = { day, counts: new Map() };
   const client = crypto.createHmac("sha256", ADDRESS_KEY).update(clientAddress(req)).digest("base64");

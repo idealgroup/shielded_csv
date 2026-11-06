@@ -15,7 +15,7 @@ export const CAPTCHA = network.faucet ? null : (network.captcha ?? null);
 export async function askCreate(solved) {
   let answer;
   try {
-    const res = await fetch(CAPTCHA, { method: "POST", body: JSON.stringify(solved ?? {}) });
+    const res = await fetch(CAPTCHA, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(solved ?? {}) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     answer = await res.json();
   } catch {
