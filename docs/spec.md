@@ -3,7 +3,7 @@
 *Authored by: https://ideal.group/*
 *Last revised: 6 Nov 2026*
 
-Shielded CSV is a private payments protocol designed for maximum throughput and minimal latency. It moves state-transition proofs and their validation to the client, resulting in lightweight consensus. Double-spending is prevented through publication of a **sigil**: an object that nullifies the previous committed account state and commits to a new account state on-chain. BTC enters the system through L1 deposits: for each block, consensus finalises a public deposit account whose outgoing coins are that block’s deposits, and the owner of each deposit’s address receives its coin like any other.
+Shielded CSV is a private payments protocol designed for maximum throughput and minimal latency. It moves state-transition proofs and their validation to the client, resulting in lightweight consensus. Double-spending is prevented through publication of a **sigil**: an object that nullifies the previous committed account state and commits to a new account state on-chain. BTC enters the system through L1 deposits: for each L1 block with deposits, consensus finalises a public deposit account whose outgoing coins are that block’s deposits, and the owner of each deposit’s address receives its coin like any other.
 
 This document outlines the key concepts, data structures, relations, and architecture of a minimum viable version of Shielded CSV, instantiated as a metaprotocol on Bitcoin. It treats cryptographic primitives, including zk-SNARKs, as black boxes.
 
@@ -115,44 +115,57 @@ A deposit has two roles, which may be the same party: the **depositor**, who pay
 
 1. The recipient hands the depositor a 32-byte address, through an invoice or otherwise.
 2. The depositor broadcasts a transaction with an output paying $\mathsf{BRIDGE\_SCRIPT}$ and an $\mathsf{OP\_RETURN}$ output carrying that address.
-3. The transaction confirms in DA block $n$, at Shielded CSV height $h$. From the ledger root $\ell$ at height $h-1$ and the block’s deposit outputs, consensus builds the deposit account state $\Sigma_{\mathsf{dep}}$ and places its deposit sigil first in the leaf for $h$. The validator signs a ledger root $\ell_{\mathsf{pub}}$ covering that leaf.
+3. The transaction confirms in L1 block $n$, whose deposits enter the ledger in the L2 block at height $h$ (see L2 blocks and sequencing). From the ledger root $\ell$ at height $h-1$ and the block’s deposit outputs, consensus builds the deposit account state $\Sigma_{\mathsf{dep}}$ and places its deposit sigil first in the leaf for $h$. The validator signs a ledger root $\ell_{\mathsf{pub}}$ covering that leaf.
 4. Someone rebuilds $\Sigma_{\mathsf{dep}}$ from $\ell$ and the block’s deposit outputs, obtains the deposit sigil’s publication proof from any full node or vRPC, and constructs the deposit coin proof for the coin.
 5. The recipient’s account verifies the coin proof and credits the coin using $\mathsf{Receive}$.
 
-Step 4 uses only public data, so the recipient, the depositor, or a vRPC may perform it; the recipient needs only the coin proof, or only the outpoint, from which it can build the proof itself. Beyond L1 confirmation, the only latency is the validator signing the root, which it does for every block regardless.
+Step 4 uses only public data, so the recipient, the depositor, or a vRPC may perform it; the recipient needs only the coin proof, or only the outpoint, from which it can build the proof itself. Beyond the L1 confirmation, the only latency is the deposit entering an L2 block and the validator signing its root, which it does for every block regardless.
 
 A deposit may pay any address, including one of an existing account. The recipient retains nothing beyond its seed: it recovers a deposit from L1 data and the address opening.
 
 $\Sigma_{\mathsf{dep}}$ is a function of public data, so a deposit sigil is publicly auditable: any party with an L1 view recomputes $\mathsf{cm}(\Sigma_{\mathsf{dep}})$ for a block and compares it with the sigil consensus inserted. A validator that credits a deposit L1 does not contain, inflates one, or omits one is caught by every full node, in the same way as one that accepts an invalid sigil. Anyone can also check that the total value of all deposit sigils does not exceed the total ever paid to $\mathsf{BRIDGE\_SCRIPT}$.
 
+### L2 blocks and sequencing
+
+The Shielded CSV ledger advances in **L2 blocks**, also called Shielded CSV blocks. Bitcoin, the L1, advances in L1 blocks, produced by its miners at an average interval $T_{\mathsf{L1}}$ of about ten minutes. The **L2 block time** $T_{\mathsf{L2}}$ is the minimum interval between L2 blocks; blocks may be further apart. It depends on who orders sigils into L2 blocks, the **sequencer**, which a deployment fixes through its **sequencing mode**:
+
+* **L1 sequencing.** The L1 block producers are the sequencer: an L2 block is the set of sigils accepted from one DA block. An L2 block cannot be produced faster than the DA blocks it is derived from, so $T_{\mathsf{L2}}\ge T_{\mathsf{L1}}$. The validator does not order anything; it signs roots that every full node derives from L1.
+* **Validator sequencing.** The validator is the sequencer: it orders sigils into L2 blocks no faster than one per $T_{\mathsf{L2}}$, signs each block’s root, and posts the block to the DA layer itself. Ordering and posting sigils is what the publisher does under L1 sequencing, so the publisher role converges with the validator role: senders still submit to the publisher, which runs with the validator, but the validator posts every block. $T_{\mathsf{L2}}$ is a parameter of the deployment and may be shorter than $T_{\mathsf{L1}}$.
+
+An L2 block time shorter than the L1 block time is therefore possible only when the L2 validator is distinct from the L1 block producers.
+
+An L2 block’s **L1 confirmation height** is the height of the L1 block that carries it, where it and its sigils get their first L1 confirmation (see Confirmations). Under L1 sequencing it is also the block’s height: an L2 block is derived from the L1 block that carries it. Under validator sequencing the two are unrelated: the ledger’s clock is its own block count, so a block’s height is its ordinal, and the validator posts blocks after making them, several at a time, in a **batch**, one DA payload holding consecutive L2 blocks, each with its height, its sigils and its signed root. Nothing in this mode ties an L2 block to the L1 state it was made against; deposits and forced inclusion under validator sequencing, which need such a tie, are future work.
+
+**Trust.** Under validator sequencing an L2 block exists before L1 carries it, and until the batch lands, the validator is its only source: full nodes can verify the signature on its root but not the root, and nothing public prevents the validator from signing two different blocks at the same height. In that window, which the validator alone can lengthen, the protocol trusts the validator for the availability and uniqueness of the blocks it has signed: it may withhold a signed block (payments confirmed on it stay invisible to everyone else), sign two blocks at one height (orphaning every wallet that ratcheted on the losing one), or stop (nothing confirms until it returns). L1 sequencing has none of this: L1 orders every sigil before the validator signs anything, so a publisher can delay a sigil but cannot show different ledgers to different parties. Carrying the block on L1 in a batch makes its contents and order public, and two signed roots at the same height are transferable evidence of equivocation. This version defines no penalty for withholding or equivocation (see Future work).
 ### Confirmations
 
 A payment passes through three kinds of confirmation, each a statement about the sigil that finalises it:
 
-1. **Preconfirmation.** The publisher has promised that consensus will accept the sigil (see Preconfirmations).
+1. **Preconfirmation.** The party that decides the sigil’s inclusion has promised that consensus will accept it: the publisher under L1 sequencing, the validator under validator sequencing (see Preconfirmations).
 2. **L2 confirmation.** A publication proof places the sigil under a ledger root the validator has signed, or under a prefix of one.
 3. **L1 confirmations.** The sigil has $k$ L1 confirmations when the DA transaction carrying it has $k$ confirmations on Bitcoin.
 
-The first L1 confirmation precedes the L2 confirmation, since the validator signs a root only after the DA block carrying the sigil exists.
+Under validator sequencing they occur in this order. Under L1 sequencing the first L1 confirmation precedes the L2 confirmation, since the validator signs a root only after the DA block carrying the sigil exists.
 
-For a light client, L2 confirmation is what makes a sigil final: every root the validator signs extends the roots it signed before, so a sigil under a signed root stays in every later one. This rests on the validator safety assumptions (see Validator). Further L1 confirmations measure how deeply Bitcoin has buried the sigil’s data; they become the finality condition once chain-state proofs replace the trusted validator (see Future work).
+For a light client, L2 confirmation is what makes a sigil final: every root the validator signs extends the roots it signed before, so a sigil under a signed root stays in every later one. This rests on the validator safety assumptions (see Validator). L1 confirmations make the sigil’s block publicly checkable by full nodes; they become the finality condition once chain-state proofs replace the trusted validator (see Future work).
 
-Confirmation is a property of the sigil, not of the account. An L2-confirmed sigil finalises the account only through $\mathsf{Ratchet}$, which additionally requires an exclusion proof that no earlier publication of the same key exists. A publication proof, and so $\mathsf{Ratchet}$, depends only on L2 confirmation, which already follows the first L1 confirmation; neither the relations nor the wallet count further L1 confirmations.
+Confirmation is a property of the sigil, not of the account. An L2-confirmed sigil finalises the account only through $\mathsf{Ratchet}$, which additionally requires an exclusion proof that no earlier publication of the same key exists. A publication proof, and so $\mathsf{Ratchet}$, depends only on L2 confirmation. Under L1 sequencing that already follows the first L1 confirmation; under validator sequencing it needs none. Neither the relations nor the wallet count L1 confirmations.
 
 ### Preconfirmations
 
-A sigil is **preconfirmed** when the publisher has admitted it and answered with a publisher receipt: the publisher’s signature over the sigil, promising that consensus will accept it. A preconfirmation gives the sender low-latency assurance that a payment will land, before the DA block carrying it exists.
+A sigil is **preconfirmed** when the party that decides its inclusion has admitted it and answered with a receipt: its signature over the sigil, promising that consensus will accept it. Under L1 sequencing that party is the publisher; under validator sequencing it is the validator. A preconfirmation gives the sender low-latency assurance that a payment will land, before the L2 block carrying it exists.
 
 1. The sender signs its sigil, records it as its account’s single live sigil, and submits it to the publisher.
-2. The publisher checks that the sigil would be accepted by consensus in the next Shielded CSV block: a valid signature, an anchor admissible for that block, and a nullifier that is neither in the uniqueness window nor in a different sigil the publisher has already admitted. It durably records the sigil and answers with a receipt.
-3. The sender verifies the receipt against the publisher key it pins, and against its exact live sigil, and stores it with that sigil. The payment is now preconfirmed.
-4. The publisher bundles the sigil, signs the bundle, and submits it to the DA layer. If the DA layer loses the bundle, for example through a reorganisation, the publisher submits the same bundle again.
+2. Under validator sequencing, the publisher submits the sigil to the validator it runs with.
+3. The admitting party, the publisher under L1 sequencing and the validator under validator sequencing, checks that the sigil would be accepted by consensus in the next L2 block: a valid signature, an anchor admissible for that block, and a nullifier that is neither in the uniqueness window nor in a different sigil it has already admitted. It durably records the sigil and signs a receipt, which the publisher returns to the sender.
+4. The sender verifies the receipt against its exact live sigil and the key it pins for receipts: the publisher key under L1 sequencing, the validator key it already pins for ledger roots under validator sequencing. It stores the receipt with the sigil. The payment is now preconfirmed.
+5. Under validator sequencing, the validator orders the sigil into its next L2 block, signs the block’s root, and posts the block to the DA layer. Under L1 sequencing, the publisher bundles the sigil and submits the bundle to the DA layer. If the DA layer loses a block or bundle, for example through a reorganisation, whoever posted it posts the same bytes again.
 
-The publisher can keep this promise because the L1 block producers only decide when its bundles land, and it controls every condition consensus applies to a bundled sigil: it checks each one at admission, keeps at most one bundle in flight, and refuses a sigil whose anchor would become inadmissible before the bundles ahead of it land. It needs no validator to do so, so the publisher may be a separate party from the validator.
+Under validator sequencing, the validator can keep this promise on its own: it decides the contents of every L2 block and checks each condition consensus applies at admission. Under L1 sequencing, the publisher keeps it: the L1 block producers only decide when its bundles land, and it controls every condition consensus applies to a bundled sigil. It checks each one at admission, keeps at most one bundle in flight, and refuses a sigil whose anchor would become inadmissible before the bundles ahead of it land. It needs no validator to do so, so under L1 sequencing the publisher may be a separate party from the validator.
 
 A preconfirmation is a promise, not evidence. It never substitutes for the publication and exclusion proofs that $\mathsf{Ratchet}$ verifies, and the account makes no further transition until the sigil is published and ratcheted on. The recipient of a coin learns nothing from it: a coin becomes receivable only once its sender’s state is finalised.
 
-A preconfirmation is attributable, and its deadline is implicit in the sigil. Consensus can accept a sigil with anchor height $a$ only in blocks $n$ with $1\le n-a\le A$, so once the ledger passes height $a+A$ without it, the promise is broken. The receipt, a signed root at height $a+A$, and an SMT exclusion proof showing the nullifier absent from blocks $(a,a+A]$, or a publication proof placing a different sigil under it there, together form transferable evidence that the publisher broke its promise; each ledger leaf also commits to the publisher that bundled its sigil. Since $A\le B$, the single SMT snapshot at height $a+A$ covers that whole range. This version defines no penalty for such evidence (see Future work).
+A preconfirmation is attributable, and its deadline is implicit in the sigil. Consensus can accept a sigil with anchor height $a$ only in blocks $n$ with $1\le n-a\le A$, so once the ledger passes height $a+A$ without it, the promise is broken. The receipt, a signed root at height $a+A$, and an SMT exclusion proof showing the nullifier absent from blocks $(a,a+A]$, or a publication proof placing a different sigil under it there, together form transferable evidence that the party that signed the receipt broke its promise. Since $A\le B$, the single SMT snapshot at height $a+A$ covers that whole range. This version defines no penalty for such evidence (see Future work).
 
 ## Architecture
 
@@ -163,7 +176,7 @@ A preconfirmation is attributable, and its deadline is implicit in the sigil. Co
 | Shielded CSV consensus | Validate sigils, enforce the recent uniqueness window, insert deposit sigils, and maintain the ledger accumulator |
 | Multisig bridge       | Hold BTC deposited to $\mathsf{BRIDGE\_SCRIPT}$ and handle withdrawals                     |
 | L1 Bitcoin            | Hold the native BTC backing asset and carry deposit transactions                           |
-| DA layer              | Carry published sigil bundles; L1 Bitcoin is also the DA layer, and the initial demo uses Mutinynet |
+| DA layer              | Carry published sigil bundles, or under validator sequencing the validator’s L2 blocks; L1 Bitcoin is also the DA layer, and the initial demo uses Mutinynet |
 
 ### Unpermissioned nodes
 #### Light client
@@ -176,9 +189,11 @@ A full node reads the DA layer and independently enforces the Shielded CSV conse
 
 * signature verification;
 * sigil anchor admissibility;
-* deterministic processing of candidate sigils;
+* processing of candidate sigils in the order consensus fixes for the sequencing mode;
 * nullifier uniqueness within the $B$-block window; and
 * deposit extraction, recomputing each block’s deposit sigil directly from the L1 block.
+
+Under validator sequencing, it applies the L2 blocks the DA layer carries in batches, in height order, checks each against the validator’s signed root for that height, and ignores bundles. It cannot check an L2 block that L1 does not yet carry.
 
 It maintains the ledger accumulator and recent validation state. Historical proof-serving data may be pruned.
 
@@ -195,18 +210,24 @@ An archival node retains historical sigils and the data required to serve older 
 #### Validator
 The validator enforces the consensus rules and signs ledger MMR roots.
 
-Light clients relying on these signatures trust the validator to enforce the rules, construct the accumulator correctly, and not equivocate. These are safety assumptions in addition to the liveness assumption of non-censorship.
+Under validator sequencing it admits the sigils the publisher it runs with submits to it, and answers each admitted sigil with a validator receipt, which preconfirms it (see Preconfirmations). It retains admitted sigils durably. Receipts do not replace the publication and exclusion evidence required by the account relations.
+
+Under validator sequencing it is also the sequencer: it orders admitted sigils into a block, at most one block per $T_{\mathsf{L2}}$, signs the block’s root, and posts the blocks to the DA layer in batches, in height order, posting again a batch the DA layer loses. Each posted block carries its height and its sigils in order. Ledger leaves still bind a publisher key to each sigil: the key of the publisher the validator runs with.
+
+Light clients relying on these signatures trust the validator to enforce the rules, construct the accumulator correctly, and not equivocate. Under validator sequencing they also trust it to post every block it signs to the DA layer. These are safety assumptions in addition to the liveness assumption of non-censorship.
 
 The signed roots also commit to deposit sigils. Full nodes recompute each deposit sigil from L1, so a validator that invents or omits a deposit is detected in the same way as one that accepts an invalid sigil. Light clients take deposit sigils from the signed root, which is the existing safety assumption.
 
 
 #### Publisher
 
-The publisher collects sigils into bundles, signs the bundles, and submits them to the DA layer.
+The publisher receives sigils from senders and returns their receipts (see Preconfirmations).
 
-It admits the sigils senders submit to it only if consensus would accept them in the next block, and answers each admitted sigil with a publisher receipt, which preconfirms it (see Preconfirmations). It retains admitted sigils and its published bundles durably, and resubmits a bundle the DA layer loses. Receipts do not replace the publication and exclusion evidence required by the account relations.
+Under L1 sequencing it admits each sigil itself, only if consensus would accept it in the next block, and answers with a publisher receipt. It collects admitted sigils into bundles, signs the bundles, and submits them to the DA layer. It retains admitted sigils and its published bundles durably, and resubmits a bundle the DA layer loses. It may be a separate party from the validator.
 
-The publisher may be a separate party from the validator. In the initial iteration they are the same party.
+Under validator sequencing it posts nothing: the validator, as sequencer, posts each L2 block itself. The publisher’s role then converges with the validator’s. It always runs together with a validator, submits each sigil to it, and returns the validator’s receipt. The two keep distinct keys: the publisher key is what ledger leaves attribute sigils to, and the validator key signs ledger roots and receipts.
+
+In the initial iteration, the publisher and validator are the same party.
 
 ### Wallet
 The wallet is the client-side implementation of the account relations. It holds the plaintext account state and keys, and follows these rules, which are not enforced by any circuit.
@@ -236,21 +257,28 @@ An unsuccessful publication does not itself execute an account transition. A suc
 Historical exclusion, rather than the signing policy, prevents a later publication under the same key from being accepted as another valid finalisation.
 
 #### Confirmations
-The wallet pins the publisher key of the network it uses. On submission, it accepts a publisher receipt only if the receipt verifies under that key and over its exact live sigil, and keeps the receipt with that sigil. It reports a payment as preconfirmed only while it holds such a receipt. A sigil found already in the ledger, after an earlier submission whose answer was lost, has no receipt and is not reported as preconfirmed.
+The wallet pins the key that signs receipts on its network: the publisher key under L1 sequencing, the validator key it pins for ledger roots under validator sequencing. On submission, it accepts a receipt only if the receipt verifies under that key and over its exact live sigil, and keeps the receipt with that sigil. It reports a payment as preconfirmed only while it holds such a receipt. A sigil found already in the ledger, after an earlier submission whose answer was lost, has no receipt and is not reported as preconfirmed.
 
 It reports a payment as L2-confirmed once a publication proof for its sigil verifies under an authenticated ledger root. That is earlier than the payment’s finalisation, which also requires the exclusion proof $\mathsf{Ratchet}$ verifies.
 
 ## System parameters
-A Shielded CSV block corresponds to a DA block containing at least one sigil accepted under the Shielded CSV consensus rules. A DA block with at least one deposit output always qualifies, since consensus inserts its deposit sigil. DA blocks containing no accepted sigil do not advance Shielded CSV height.
+A Shielded CSV block, or L2 block, is defined by the sequencing mode (see L2 blocks and sequencing):
 
-* $\mathsf{BRIDGE\_SCRIPT}$: The L1 output script that receives deposits. Consensus turns every deposit output paying it into a deposit coin, as described under deposit coins.
+* **L1 sequencing.** An L2 block corresponds to a DA block containing at least one sigil accepted under the Shielded CSV consensus rules. A DA block with at least one deposit output always qualifies, since consensus inserts its deposit sigil. DA blocks containing no accepted sigil do not advance Shielded CSV height.
+* **Validator sequencing.** An L2 block is a block the validator produces and signs, containing at least one accepted sigil. The validator produces no empty block.
+
+Either way, an L2 block carries the deposits of at most one L1 block.
+
+* **Sequencing mode**: L1 sequencing or validator sequencing, fixed per deployment as a consensus parameter.
+* **$T_{\mathsf{L1}}$**: The L1 block time, about 600 seconds on Bitcoin. It is a property of the L1, not a protocol choice.
+* **$T_{\mathsf{L2}}$**: The L2 block time. Under L1 sequencing it is not a parameter: an L2 block follows each DA block that contains an accepted sigil, so $T_{\mathsf{L2}}\ge T_{\mathsf{L1}}$. Under validator sequencing it is the minimum interval between L2 blocks, a deployment parameter that may be shorter than $T_{\mathsf{L1}}$; blocks may be further apart, and the validator produces none while it has nothing to include. $A$ and $B$ are counted in L2 blocks, so their shortest duration in time is $A\cdot T_{\mathsf{L2}}$ and $B\cdot T_{\mathsf{L2}}$: shortening $T_{\mathsf{L2}}$ shortens both windows unless $A$ and $B$ grow with it.* $\mathsf{BRIDGE\_SCRIPT}$: The L1 output script that receives deposits. Consensus turns every deposit output paying it into a deposit coin, as described under deposit coins.
 * **$A\ge1$ (`MAX_ANCHOR_AGE`)**: The maximum anchor age, in Shielded CSV blocks. A sigil published in block $n$, with anchor at height $a$, is admissible only if its anchor is a ledger prefix and:
   $$
   1\le n-a\le A.
   $$
 * **$B\ge1$ (`UNIQUENESS_WINDOW`)**: The nullifier uniqueness window, in Shielded CSV blocks: a nullifier accepted in block $j$ is refused in blocks $(j, j+B)$ and admissible again from block $j+B$.
 * **$A\le B$**: Lifetime uniqueness does not depend on $A$, but two other properties require $A\le B$, and both hold at $A=B$:
-  * A sigil accepted in block $n$ with anchor height $a$ and included again in a later block $n'$, as after a DA reorganisation, is refused as spent while $n'-n<B$ and as stale once $n'-a>A$. Since $n-a\ge1$, every $n'>n$ is covered if and only if $A\le B$.
+  * A sigil accepted in block $n$ with anchor height $a$ and included again in a later block $n'$, as after a DA reorganisation under L1 sequencing, is refused as spent while $n'-n<B$ and as stale once $n'-a>A$. Since $n-a\ge1$, every $n'>n$ is covered if and only if $A\le B$.
   * A sigil anchored at the root $t$ its exclusion evidence ends at is admissible while $n-t\le A$, and its publication composes with that evidence only while $n-t\le B$. With $A>B$ an admitted sigil could require fresher exclusion evidence before it can be ratcheted. The bound guarantees that the original evidence remains usable through the last admissible publication block; it does not assert that a later publication is permanently unratchetable.
 * **$B'\ge B$ (retention)**: A node-local storage bound, not a consensus parameter. In the retained-block implementation, keeping exactly $B$ blocks suffices to maintain and restore the live uniqueness window. Larger retention permits rebuilding older window snapshots; it does not change sigil acceptance or ledger roots. Historical proof availability depends on retaining each snapshot's whole $B$-block window or storing snapshots separately, so $B'$ retained blocks do not imply $B'$ blocks of historical snapshot availability.
 * $\mathsf{MAX\_MONEY}$: The maximum amount in satoshis that an account's balance can contain.
@@ -334,10 +362,10 @@ $$
 =(\mathsf{H}(\mathsf{txid},\mathsf{vout}),\ \mathsf{value},\ \mathsf{address}),
 $$
 
-using a domain-separated hash, so that distinct outpoints give distinct tags. Its $\mathsf{coinID}$ is $\mathsf{H}_{\mathsf{dep}}(\mathsf{coinTag})$. The deposit coins of a DA block are ordered by (transaction index, $\mathsf{vout}$).
+using a domain-separated hash, so that distinct outpoints give distinct tags. Its $\mathsf{coinID}$ is $\mathsf{H}_{\mathsf{dep}}(\mathsf{coinTag})$. The deposit coins of an L1 block are ordered by (transaction index, $\mathsf{vout}$).
 
 #### Deposit account
-For a DA block with at least one deposit output, confirming at Shielded CSV height $h$, let $\ell$ be the ledger root at height $h-1$. The block’s **deposit account state** $\Sigma_{\mathsf{dep}}$ is a function of $\ell$ and the block’s deposit outputs alone:
+For an L1 block with at least one deposit output, whose deposits enter the ledger in the L2 block at height $h$, let $\ell$ be the ledger root at height $h-1$. That L2 block is the one derived from the L1 block; deposits are defined under L1 sequencing only (see Future work). The block’s **deposit account state** $\Sigma_{\mathsf{dep}}$ is a function of $\ell$ and the block’s deposit outputs alone:
 
 * $\mathsf{pubkey}:=\mathsf{nullifier}:=P_{\mathsf{dep}}(\ell)$, a nothing-up-my-sleeve point obtained by a standard hash-to-curve of $\ell$ under a protocol domain separator, so that no party can know its discrete logarithm. Nobody can therefore sign for the deposit account. The key is computed from $\ell$, by consensus and inside the coin proof alike; it is never a free witness. The account is never ratcheted, so its $\mathsf{nullifier}$ is unused.
 * $\mathsf{id}:=\mathsf{H}(\ell,P_{\mathsf{dep}}(\ell),\mathsf{salt}_{\mathsf{dep}})$, where $\mathsf{salt}_{\mathsf{dep}}$ is a protocol constant.
@@ -357,19 +385,19 @@ $$
 as the first accepted sigil of block $h$. It carries no signature: consensus produces it from the L1 block instead of accepting it from a publisher, and every full node recomputes it. Its anchor is the root at height $h-1$, so it satisfies the anchor-age rule, and its nullifier is specific to $\ell$, so it never collides within the uniqueness window. Consensus accepts no other sigil with a deposit key as nullifier, and none can exist, since no signature can be produced for it.
 
 #### Ledger
-The ledger is an append-only sequence of Shielded CSV blocks. Each block contains the accepted sigils of one DA block, led by its deposit sigil if the block has deposit outputs, and enforces nullifier uniqueness over the $B$-block window defined below.
+The ledger is an append-only sequence of Shielded CSV blocks. Each block contains its accepted sigils, led by a deposit sigil if it carries the deposits of an L1 block, and enforces nullifier uniqueness over the $B$-block window defined below. Under L1 sequencing, a block’s sigils are those accepted from one DA block; under validator sequencing, those the validator ordered into it.
 
 #### Sigil bundle
 A sigil bundle contains sigils annotated with the address of the publisher that submitted them to the DA layer.
 
-#### Publisher receipt
-A publisher receipt for a sigil $\xi$ is a BIP340 signature by the publisher key $Q$ over
+#### Receipt
+A receipt for a sigil $\xi$ is a BIP340 signature by the receipt key $K$ over
 
 $$
-\mathsf{H}_{\mathsf{rcpt}}(Q,\ \xi.\mathsf{nullifier},\ \xi.\mathsf{cm},\ \xi.\mathsf{anchor},\ \xi.\mathsf{sig}),
+\mathsf{H}_{\mathsf{rcpt}}(K,\ \xi.\mathsf{nullifier},\ \xi.\mathsf{cm},\ \xi.\mathsf{anchor},\ \xi.\mathsf{sig}),
 $$
 
-with a protocol-specific domain separator. The publisher signs bundles with the same key, so the separator must differ from the bundle signature’s: a receipt can never be read as a signed bundle, nor a signed bundle as a receipt. Binding $Q$ prevents a receipt from being attributed to another publisher. The message binds no network identifier, so each network must use a distinct publisher key.
+with a protocol-specific domain separator. $K$ is the publisher key under L1 sequencing and the validator key under validator sequencing. The same key also signs bundles or ledger roots, so the separator must differ from both: a receipt can never be read as a signed bundle or a signed root, nor either as a receipt. Binding $K$ prevents a receipt from being attributed to another signer. The message binds no network identifier, so each network must use a distinct receipt key.
 
 #### Sigil
 A sigil $\xi$ commits to an account state $\Sigma$ and contains:
@@ -416,7 +444,7 @@ $$
 ).
 $$
 
-* $\mathsf{daBlockHeight}$ is the height of the DA block carrying the accepted sigils.
+* $\mathsf{daBlockHeight}$ is the block’s height. Under L1 sequencing, it is the height of the DA block carrying the accepted sigils, so it increases, not necessarily by one, from one L2 block to the next. Under validator sequencing, it is the block’s ordinal (see L2 blocks and sequencing).
 * $\mathsf{smtRoot}$ commits to the set of nullifiers in the most recent $B$ Shielded CSV blocks.
 * $\mathsf{sigilRoot}$ commits to the ordered list of accepted sigils in the current block, the deposit sigil first.
 
@@ -473,7 +501,7 @@ The SMT at height $n$ contains nullifiers from blocks $(n-B,n].$
 
 When validating a sigil in block $n$, consensus rejects its nullifier if it appears in a prior block in that interval or in an earlier accepted sigil in block $n$.
 
-Within a DA block, candidate sigils are processed in a deterministic order. Only accepted sigils enter $\mathsf{sigilRoot}$ and the nullifier set.
+Under L1 sequencing, candidate sigils within a DA block are processed in a deterministic order. Under validator sequencing, the deposit sigil comes first, then the sigils in the order the validator’s L2 block lists them. Only accepted sigils enter $\mathsf{sigilRoot}$ and the nullifier set.
 
 Consensus accepts a sigil from a bundle only with a valid signature. The only unsigned sigil in any block is the deposit sigil, which consensus constructs from the L1 block itself and never takes from a bundle; a bundled sigil whose nullifier is a deposit key is rejected like any other unsigned one.
 
@@ -683,7 +711,7 @@ A publication proof authenticates:
 1. the exact sigil as a leaf of a block’s $\mathsf{sigilRoot}$; and
 2. that block’s MMR leaf as the newest leaf under $\ell_{\mathsf{pub}}$.
 
-A sigil has one as soon as it is L2-confirmed, under a root the validator signed (see Confirmations). That requires the DA block carrying the sigil, but further L1 confirmations add nothing to it.
+A sigil has one as soon as it is L2-confirmed, under a root the validator signed (see Confirmations). Under L1 sequencing that requires the DA block carrying the sigil. Under validator sequencing it needs nothing from L1, since the validator signs the root before it posts the block. Either way, further L1 confirmations add nothing to it.
 
 A lookup intended to finalise an account specifies both its publication key and its account anchor. The service returns the first publication at or after that anchor.
 
@@ -719,7 +747,7 @@ Since only $\mathsf{Ratchet}$ advances $\mathsf{finalisedIndex}$, every coin acc
 
 **b) Deposit coin.**
 
-Private inputs: ledger root $\ell$, the deposit outputs of one DA block in order, index $i$, publication ledger root $\ell_{\mathsf{pub}}$, and publication proof $\Pi_{\mathsf{pub}}$.
+Private inputs: ledger root $\ell$, the deposit outputs of one L1 block in order, index $i$, publication ledger root $\ell_{\mathsf{pub}}$, and publication proof $\Pi_{\mathsf{pub}}$.
 
 Constraints:
 
@@ -743,6 +771,8 @@ No account-validity proof and no exclusion proof are involved. The sigil’s nul
 * Formal verification, including Lean.
 * Atomic swaps, payment channels, and timelocks.
 * Penalising broken preconfirmations, e.g. via Bitcoin staking
+* Penalising a validator that signs two L2 blocks at the same height, or withholds a signed L2 block from the DA layer
+* Deposits and forced inclusion under validator sequencing. Both need each L2 block to name the L1 height it was built against (an *L1 origin*, never decreasing and below the block’s L1 confirmation height), with advancing it an obligation: the block that advances it past an L1 block must take in that block’s deposits and any sigils posted directly to it, in L1 order, and a consensus bound on how far the origin may trail L1. This also needs a rule that stops the validator from letting a forced sigil’s anchor go stale by producing L2 blocks faster than it advances the origin.
 * Reduce onchain footprint of sigils: 
 	- Add half aggregation
 	- Add compact anchors

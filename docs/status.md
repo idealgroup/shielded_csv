@@ -62,6 +62,13 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   best chain: a separately scanning node can diverge after a reorganisation,
   and rebuilding the ledger from the DA chain alone is not supported. Account
   rollback/migration across ledger forks remains future work.
+- **Only L1 sequencing is implemented.** The ledger builds one block per DA
+  block with an accepted sigil, so the L2 block time is at least the L1 block
+  time. The spec's validator sequencing (the validator orders and signs L2
+  blocks first and posts each to the DA layer afterwards, with an
+  L1 reference height governing deposits, and receipts signed by the
+  validator rather than the publisher) has no implementation, and there is no
+  sequencing-mode or `T_L2` setting.
 - **Validator trust remains.** Wallets pin the validator key and authenticate
   roots outside the relations. Only the validator role holds that key: vRPCs
   and archives are keyless and anyone can run one, but every root a wallet
