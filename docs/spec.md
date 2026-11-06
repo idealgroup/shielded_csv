@@ -1,7 +1,7 @@
 # Shielded CSV protocol specification
 
 *Authored by: https://ideal.group/*
-*Last revised: 24 Oct 2026*
+*Last revised: 6 Nov 2026*
 
 Shielded CSV is a private payments protocol designed for maximum throughput and minimal latency. It moves state-transition proofs and their validation to the client, resulting in lightweight consensus. Double-spending is prevented through publication of a **sigil**: an object that nullifies the previous committed account state and commits to a new account state on-chain. BTC enters the system through L1 deposits: for each block, consensus finalises a public deposit account whose outgoing coins are that block’s deposits, and the owner of each deposit’s address receives its coin like any other.
 
@@ -125,6 +125,35 @@ A deposit may pay any address, including one of an existing account. The recipie
 
 $\Sigma_{\mathsf{dep}}$ is a function of public data, so a deposit sigil is publicly auditable: any party with an L1 view recomputes $\mathsf{cm}(\Sigma_{\mathsf{dep}})$ for a block and compares it with the sigil consensus inserted. A validator that credits a deposit L1 does not contain, inflates one, or omits one is caught by every full node, in the same way as one that accepts an invalid sigil. Anyone can also check that the total value of all deposit sigils does not exceed the total ever paid to $\mathsf{BRIDGE\_SCRIPT}$.
 
+### Confirmations
+
+A payment passes through three kinds of confirmation, each a statement about the sigil that finalises it:
+
+1. **Preconfirmation.** The publisher has promised that consensus will accept the sigil (see Preconfirmations).
+2. **L2 confirmation.** A publication proof places the sigil under a ledger root the validator has signed, or under a prefix of one.
+3. **L1 confirmations.** The sigil has $k$ L1 confirmations when the DA transaction carrying it has $k$ confirmations on Bitcoin.
+
+The first L1 confirmation precedes the L2 confirmation, since the validator signs a root only after the DA block carrying the sigil exists.
+
+For a light client, L2 confirmation is what makes a sigil final: every root the validator signs extends the roots it signed before, so a sigil under a signed root stays in every later one. This rests on the validator safety assumptions (see Validator). Further L1 confirmations measure how deeply Bitcoin has buried the sigil’s data; they become the finality condition once chain-state proofs replace the trusted validator (see Future work).
+
+Confirmation is a property of the sigil, not of the account. An L2-confirmed sigil finalises the account only through $\mathsf{Ratchet}$, which additionally requires an exclusion proof that no earlier publication of the same key exists. A publication proof, and so $\mathsf{Ratchet}$, depends only on L2 confirmation, which already follows the first L1 confirmation; neither the relations nor the wallet count further L1 confirmations.
+
+### Preconfirmations
+
+A sigil is **preconfirmed** when the publisher has admitted it and answered with a publisher receipt: the publisher’s signature over the sigil, promising that consensus will accept it. A preconfirmation gives the sender low-latency assurance that a payment will land, before the DA block carrying it exists.
+
+1. The sender signs its sigil, records it as its account’s single live sigil, and submits it to the publisher.
+2. The publisher checks that the sigil would be accepted by consensus in the next Shielded CSV block: a valid signature, an anchor admissible for that block, and a nullifier that is neither in the uniqueness window nor in a different sigil the publisher has already admitted. It durably records the sigil and answers with a receipt.
+3. The sender verifies the receipt against the publisher key it pins, and against its exact live sigil, and stores it with that sigil. The payment is now preconfirmed.
+4. The publisher bundles the sigil, signs the bundle, and submits it to the DA layer. If the DA layer loses the bundle, for example through a reorganisation, the publisher submits the same bundle again.
+
+The publisher can keep this promise because the L1 block producers only decide when its bundles land, and it controls every condition consensus applies to a bundled sigil: it checks each one at admission, keeps at most one bundle in flight, and refuses a sigil whose anchor would become inadmissible before the bundles ahead of it land. It needs no validator to do so, so the publisher may be a separate party from the validator.
+
+A preconfirmation is a promise, not evidence. It never substitutes for the publication and exclusion proofs that $\mathsf{Ratchet}$ verifies, and the account makes no further transition until the sigil is published and ratcheted on. The recipient of a coin learns nothing from it: a coin becomes receivable only once its sender’s state is finalised.
+
+A preconfirmation is attributable, and its deadline is implicit in the sigil. Consensus can accept a sigil with anchor height $a$ only in blocks $n$ with $1\le n-a\le A$, so once the ledger passes height $a+A$ without it, the promise is broken. The receipt, a signed root at height $a+A$, and an SMT exclusion proof showing the nullifier absent from blocks $(a,a+A]$, or a publication proof placing a different sigil under it there, together form transferable evidence that the publisher broke its promise; each ledger leaf also commits to the publisher that bundled its sigil. Since $A\le B$, the single SMT snapshot at height $a+A$ covers that whole range. This version defines no penalty for such evidence (see Future work).
+
 ## Architecture
 
 ### Consensus layers
@@ -175,7 +204,9 @@ The signed roots also commit to deposit sigils. Full nodes recompute each deposi
 
 The publisher collects sigils into bundles, signs the bundles, and submits them to the DA layer.
 
-In the initial iteration, the publisher and validator are the same party. Publisher signatures may provide preconfirmations, but do not replace the publication and exclusion evidence required by the account relations.
+It admits the sigils senders submit to it only if consensus would accept them in the next block, and answers each admitted sigil with a publisher receipt, which preconfirms it (see Preconfirmations). It retains admitted sigils and its published bundles durably, and resubmits a bundle the DA layer loses. Receipts do not replace the publication and exclusion evidence required by the account relations.
+
+The publisher may be a separate party from the validator. In the initial iteration they are the same party.
 
 ### Wallet
 The wallet is the client-side implementation of the account relations. It holds the plaintext account state and keys, and follows these rules, which are not enforced by any circuit.
@@ -203,6 +234,11 @@ The client then discards the old candidate and signs the current state.
 An unsuccessful publication does not itself execute an account transition. A successfully published candidate must be applied to its exact committed state.
 
 Historical exclusion, rather than the signing policy, prevents a later publication under the same key from being accepted as another valid finalisation.
+
+#### Confirmations
+The wallet pins the publisher key of the network it uses. On submission, it accepts a publisher receipt only if the receipt verifies under that key and over its exact live sigil, and keeps the receipt with that sigil. It reports a payment as preconfirmed only while it holds such a receipt. A sigil found already in the ledger, after an earlier submission whose answer was lost, has no receipt and is not reported as preconfirmed.
+
+It reports a payment as L2-confirmed once a publication proof for its sigil verifies under an authenticated ledger root. That is earlier than the payment’s finalisation, which also requires the exclusion proof $\mathsf{Ratchet}$ verifies.
 
 ## System parameters
 A Shielded CSV block corresponds to a DA block containing at least one sigil accepted under the Shielded CSV consensus rules. A DA block with at least one deposit output always qualifies, since consensus inserts its deposit sigil. DA blocks containing no accepted sigil do not advance Shielded CSV height.
@@ -325,6 +361,15 @@ The ledger is an append-only sequence of Shielded CSV blocks. Each block contain
 
 #### Sigil bundle
 A sigil bundle contains sigils annotated with the address of the publisher that submitted them to the DA layer.
+
+#### Publisher receipt
+A publisher receipt for a sigil $\xi$ is a BIP340 signature by the publisher key $Q$ over
+
+$$
+\mathsf{H}_{\mathsf{rcpt}}(Q,\ \xi.\mathsf{nullifier},\ \xi.\mathsf{cm},\ \xi.\mathsf{anchor},\ \xi.\mathsf{sig}),
+$$
+
+with a protocol-specific domain separator. The publisher signs bundles with the same key, so the separator must differ from the bundle signature’s: a receipt can never be read as a signed bundle, nor a signed bundle as a receipt. Binding $Q$ prevents a receipt from being attributed to another publisher. The message binds no network identifier, so each network must use a distinct publisher key.
 
 #### Sigil
 A sigil $\xi$ commits to an account state $\Sigma$ and contains:
@@ -638,6 +683,8 @@ A publication proof authenticates:
 1. the exact sigil as a leaf of a block’s $\mathsf{sigilRoot}$; and
 2. that block’s MMR leaf as the newest leaf under $\ell_{\mathsf{pub}}$.
 
+A sigil has one as soon as it is L2-confirmed, under a root the validator signed (see Confirmations). That requires the DA block carrying the sigil, but further L1 confirmations add nothing to it.
+
 A lookup intended to finalise an account specifies both its publication key and its account anchor. The service returns the first publication at or after that anchor.
 
 Service behaviour is not trusted: the client verifies publication and exclusion proofs. Returning a later publication cannot bypass $\mathsf{verifySigil}$.
@@ -695,7 +742,7 @@ No account-validity proof and no exclusion proof are involved. The sigil’s nul
 * BTC-collateralised flatcoins and a BitVM Argo bridge.
 * Formal verification, including Lean.
 * Atomic swaps, payment channels, and timelocks.
-* Pre-confirmations via Bitcoin staking
+* Penalising broken preconfirmations, e.g. via Bitcoin staking
 * Reduce onchain footprint of sigils: 
 	- Add half aggregation
 	- Add compact anchors
