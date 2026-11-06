@@ -646,9 +646,11 @@ async function getHistory(limit = 20) {
         ? "Not delivered"
         : t.status === "confirmed" && !t.courier && !incoming
           ? "Share the proof"
-          : t.status === "published" && receipt
-            ? "Preconfirmed"
-            : null,
+          : t.status === "l2_confirmed"
+            ? "L2 confirmed"
+            : t.status === "published" && receipt
+              ? "Preconfirmed"
+              : null,
     };
   });
   // Requests sent to this wallet, found in its mailboxes this session.

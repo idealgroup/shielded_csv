@@ -146,7 +146,12 @@ the pending sigil, and keeps it with the pending sigil (`Pending::receipt`,
 keyfile format 8). The payment is then **preconfirmed**: certain to land, not
 yet in the ledger, and the account makes no other transition until it lands
 and is ratcheted on. Frontends label a published payment preconfirmed only while
-`WalletService::holds_receipt` is true. With a receipt in hand,
+`WalletService::holds_receipt` is true. `ratchet` marks the payments
+`L2Confirmed`, and persists them, as soon as the sigil's publication proof
+verifies under a validator-attested root, before it fetches the consistency
+proof and runs the ratchet relation; they become `Confirmed` when the ratchet
+completes. A ratchet that fails after that point leaves them `L2Confirmed`,
+and the next `ratchet` finishes the job. With a receipt in hand,
 `WalletService::announce` posts each payee an announcement — the coin code
 (identifier, payee, amount), the sigil and the receipt — to the courier its
 request named, the mailbox the proof goes to later, so the payee learns of the

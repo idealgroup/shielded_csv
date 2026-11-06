@@ -17,8 +17,11 @@ pub enum Direction {
 /// credited only against a verified proof. A sent payment starts `Pending`
 /// (the coin is in `sentCoins`, its finalisation not yet accepted by the
 /// publisher), becomes `Published` once the publisher holds the sigil that
-/// finalises it, and `Confirmed` once the account has ratcheted on that
-/// sigil's publication — the coin is timed and provable from then on.
+/// finalises it, `L2Confirmed` once a publication proof for that sigil
+/// verifies under a validator-attested root, and `Confirmed` once the
+/// account has ratcheted on that publication — the coin is timed and
+/// provable from then on. The ratchet runs right after the publication
+/// verifies, so `L2Confirmed` lasts only while the ratchet cannot complete.
 /// A sent, confirmed payment becomes `Delivered` once its proof is handed
 /// over — to a courier, a file or the platform's download — or
 /// `DeliveryFailed` when a courier delivery failed. Nothing retries a failed
@@ -30,6 +33,8 @@ pub enum Status {
     Confirmed,
     Delivered,
     DeliveryFailed,
+    /// Last, so the other variants keep their persisted encodings.
+    L2Confirmed,
 }
 
 /// One transfer. A sent record carries everything `deliver` needs, so
@@ -96,6 +101,8 @@ mod tests {
         assert_eq!(glass_core::wire::encode(&Status::Pending), vec![0]);
         assert_eq!(glass_core::wire::encode(&Status::Published), vec![1]);
         assert_eq!(glass_core::wire::encode(&Status::Confirmed), vec![2]);
+        assert_eq!(glass_core::wire::encode(&Status::DeliveryFailed), vec![4]);
+        assert_eq!(glass_core::wire::encode(&Status::L2Confirmed), vec![5]);
         assert_eq!(
             glass_core::wire::decode_exact::<Status>(&[2]),
             Some(Status::Confirmed)

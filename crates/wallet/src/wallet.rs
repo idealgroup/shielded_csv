@@ -692,7 +692,10 @@ impl Wallet {
     pub fn unconfirmed_payments(&self) -> impl Iterator<Item = &Transfer> {
         self.history.iter().filter(|t| {
             t.direction == Direction::Sent
-                && matches!(t.status, Status::Pending | Status::Published)
+                && matches!(
+                    t.status,
+                    Status::Pending | Status::Published | Status::L2Confirmed
+                )
         })
     }
 
@@ -783,6 +786,27 @@ impl Wallet {
     /// payment it finalises is published.
     pub fn mark_published(&mut self, nullifier: &Nullifier) {
         self.set_status(nullifier, Status::Published);
+    }
+
+    /// Record that a publication proof for the pending sigil `nullifier`
+    /// exposes verified under a validator-attested root: every payment it
+    /// finalises is L2-confirmed, though not yet ratcheted on. True when
+    /// that changed a status.
+    pub fn mark_l2_confirmed(&mut self, nullifier: &Nullifier) -> bool {
+        if self.pending_sigil().map(Sigil::nullifier) != Some(*nullifier) {
+            return false;
+        }
+        let mut changed = false;
+        for t in &mut self.history {
+            if t.direction == Direction::Sent
+                && t.nullifier == Some(*nullifier)
+                && matches!(t.status, Status::Pending | Status::Published)
+            {
+                t.status = Status::L2Confirmed;
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn set_status(&mut self, nullifier: &Nullifier, status: Status) {
@@ -1865,6 +1889,16 @@ mod tests {
         w.send(to, Value(2)).unwrap();
         w.send(to, Value(1)).unwrap();
         let tx = w.sign().unwrap();
+        w.mark_published(&tx.sigil.nullifier());
+        // A verified publication L2-confirms the pending sigil's payments,
+        // and only that sigil's; they stay unconfirmed until the ratchet.
+        assert!(!w.mark_l2_confirmed(&wallet(3).next_nullifier()));
+        assert!(w.history().iter().all(|t| t.status == Status::Published));
+        assert!(w.mark_l2_confirmed(&tx.sigil.nullifier()));
+        assert!(!w.mark_l2_confirmed(&tx.sigil.nullifier()));
+        assert!(w.history().iter().all(|t| t.status == Status::L2Confirmed));
+        assert_eq!(w.unconfirmed_payments().count(), 2);
+        assert_eq!(Wallet::from_keyfile(&w.to_keyfile()).unwrap(), w);
         land(&mut w, &mut archive, 0, &tx);
         assert!(w.history().iter().all(|t| t.status == Status::Confirmed));
         assert_eq!(w.unconfirmed_payments().count(), 0);

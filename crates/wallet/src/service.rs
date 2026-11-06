@@ -1643,6 +1643,11 @@ impl WalletService {
             .validator
             .attest_relayed(&publication.response.root, publication.attestation.as_ref())
             .await?;
+        // The sigil is under a root the pinned validator attested: its
+        // payments are L2-confirmed. Kept even if the ratchet below fails.
+        if self.wallet.mark_l2_confirmed(&nullifier) {
+            self.persist().await?;
+        }
         let published_at = attested.root();
         let consistency = self.consistency_to(proofs, published_at).await?;
         // The pending range ends at the ledger state held, so the proof that

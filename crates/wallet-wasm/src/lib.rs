@@ -353,6 +353,7 @@ impl From<&Transfer> for TransferView {
             status: match t.status {
                 Status::Pending => "pending",
                 Status::Published => "published",
+                Status::L2Confirmed => "l2_confirmed",
                 Status::Confirmed => "confirmed",
                 Status::Delivered => "delivered",
                 Status::DeliveryFailed => "delivery_failed",
