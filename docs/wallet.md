@@ -495,13 +495,16 @@ the request as a claim's (this network, its own courier, no other amount)
 and queues it, answering at once; it limits nothing else, and cannot tell
 the app from a script: the server's limit (three wallets a day per client
 address, then a proof-of-work captcha) is the only one, and it is a speed
-bump. The queue holds at most 1,000; beyond that, or when the faucet holds
-less than a welcome, it refuses. The background step pays the queue, up to
-100 payees on one sigil (`pay` takes many recipients; each gets its own coin
-and announcement) whenever no payout is landing and no claim is waiting
-(claims go first): at once when a welcome arrives while none is, else as the
-last payout lands. So a burst of sign-ups costs one sigil per landing, not
-one each. A batch that made no coin (the faucet ran short) leaves the queue
-unpaid, and the queue is in memory only: a restart drops what it held. A
-faucet with welcomes needs no login provider.
+bump. The queue holds at most 1,000; beyond that it refuses, and also when
+the faucet holds less than this welcome and every one queued before it, so
+a `202` reserves its coins. The background step pays the queue, up to 100
+payees on one sigil and no more than the faucet holds (`pay` takes many
+recipients; each gets its own coin and announcement), whenever no payout is
+landing and no claim is waiting (claims go first): at once when a welcome
+arrives while none is, else as the last payout lands. So a burst of sign-ups
+costs one sigil per landing, not one each. Claims are not reserved for: if
+they leave the faucet unable to pay one welcome, the queue is dropped
+unpaid, as is a batch whose payment failed before it made a coin; and the
+queue is in memory only, so a restart drops what it held. A faucet with
+welcomes needs no login provider.
 

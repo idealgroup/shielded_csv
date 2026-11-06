@@ -176,4 +176,4 @@ above, for the wallet app's server on the same host:
 
 | Route | Returns |
 |---|---|
-| `POST /welcome` | Body `{ "request": "<payment request>" }`. `202 { "queued": n }` once the welcome is queued (`n` the queue's length), paid `[faucet] welcome_amount` (default ₿ 5) in a later batch, many payees on one sigil; announced to the payee once the publisher accepts it. `400 { "error": "request" }` for a request the faucet cannot pay (as `/login`'s), `503 { "error": "empty" }` when the faucet holds less than a welcome, `503 { "error": "full" }` with 1,000 queued. |
+| `POST /welcome` | Body `{ "request": "<payment request>" }`. `202 { "queued": n }` once the welcome is queued (`n` the queue's length), paid `[faucet] welcome_amount` (default ₿ 5) in a later batch, many payees on one sigil; announced to the payee once the publisher accepts it. `400 { "error": "request" }` for a request the faucet cannot pay (as `/login`'s), `503 { "error": "empty" }` when the faucet holds less than this welcome and every one queued before it (a `202` reserves its coins), `503 { "error": "full" }` with 1,000 queued. |

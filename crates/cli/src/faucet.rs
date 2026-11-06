@@ -467,6 +467,10 @@ impl Faucet {
         };
         let amount = Value(section.amount.unwrap_or(100));
         let welcome_amount = Value(section.welcome_amount.unwrap_or(5));
+        anyhow::ensure!(
+            welcome_amount.0 > 0,
+            "[faucet] welcome_amount must be above 0"
+        );
         let names: Vec<_> = providers.iter().map(|p| p.name).collect();
         println!(
             "faucet: balance {}, {} a claim, logins {}, {}",
@@ -672,17 +676,24 @@ impl Faucet {
         }
     }
 
-    /// Queue a welcome paying `request`; how many are queued with it.
+    /// Queue a welcome paying `request`, if the faucet holds enough for it
+    /// and every welcome queued before it; how many are queued with it.
     pub fn queue_welcome(&self, request: &str) -> Result<usize, Unwelcome> {
         let request = self
             .payable(request, self.welcome_amount)
             .ok_or(Unwelcome::Request)?;
-        if self.balance.load(Ordering::Relaxed) < self.welcome_amount.0 {
-            return Err(Unwelcome::Empty);
-        }
+        // Under the queue's lock, which a batch paid holds while it takes
+        // its welcomes off the queue and their coins off the balance.
         let mut welcomes = self.welcomes.lock().unwrap();
         if welcomes.len() >= MAX_WELCOMES {
             return Err(Unwelcome::Full);
+        }
+        let reserved = self
+            .welcome_amount
+            .0
+            .saturating_mul(welcomes.len() as u64 + 1);
+        if self.balance.load(Ordering::Relaxed) < reserved {
+            return Err(Unwelcome::Empty);
         }
         welcomes.push_back(request);
         let queued = welcomes.len();
@@ -691,28 +702,38 @@ impl Faucet {
         Ok(queued)
     }
 
-    /// Pay the welcomes queued, up to [`WELCOME_BATCH`] on one sigil, unless
-    /// the last payout is still landing or a claim waits to pay: then they
-    /// wait for the next call. Those paid leave the queue, as do those that
-    /// made no coin (the faucet holds too little, or the payment failed
-    /// before any coin was made).
+    /// Pay the welcomes queued, up to [`WELCOME_BATCH`] on one sigil and no
+    /// more than the faucet holds, unless the last payout is still landing
+    /// or a claim waits to pay: then they wait for the next call. Those paid
+    /// leave the queue, as do those that made no coin (the payment failed
+    /// before any coin was made), and all of them once the faucet cannot pay
+    /// one (claims took what they had reserved).
     pub async fn pay_welcomes(&self) {
         let mut wallet = self.wallet.lock().await;
         if wallet.ratchet_pending() || self.claiming.load(Ordering::Relaxed) > 0 {
             return;
         }
-        let recipients: Vec<_> = self
-            .welcomes
-            .lock()
-            .unwrap()
-            .iter()
-            .take(WELCOME_BATCH)
-            .map(|to| Recipient {
-                to: to.clone(),
-                amount: Some(self.welcome_amount),
-                destination: None,
-            })
-            .collect();
+        let affordable =
+            usize::try_from(wallet.balance().0 / self.welcome_amount.0).unwrap_or(usize::MAX);
+        let recipients: Vec<_> = {
+            let mut welcomes = self.welcomes.lock().unwrap();
+            if affordable == 0 && !welcomes.is_empty() {
+                eprintln!(
+                    "faucet: too few coins left; {} welcomes dropped",
+                    welcomes.len()
+                );
+                welcomes.clear();
+            }
+            welcomes
+                .iter()
+                .take(WELCOME_BATCH.min(affordable))
+                .map(|to| Recipient {
+                    to: to.clone(),
+                    amount: Some(self.welcome_amount),
+                    destination: None,
+                })
+                .collect()
+        };
         if recipients.is_empty() {
             return;
         }
@@ -721,8 +742,11 @@ impl Faucet {
         let result = wallet
             .pay(recipients, Duration::ZERO, tokio::time::sleep)
             .await;
-        self.balance.store(wallet.balance().0, Ordering::Relaxed);
-        self.welcomes.lock().unwrap().drain(..count);
+        {
+            let mut welcomes = self.welcomes.lock().unwrap();
+            welcomes.drain(..count);
+            self.balance.store(wallet.balance().0, Ordering::Relaxed);
+        }
         match result {
             Ok(_) => {
                 println!("faucet: welcomed {count} on one sigil");

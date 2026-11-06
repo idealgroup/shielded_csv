@@ -540,10 +540,21 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
         let announced: Vec<_> = new.incoming().map(|i| i.code.amount).collect();
         assert_eq!(announced, [WELCOME]);
     }
-    // A fourth while that sigil lands waits for it.
+    // A fourth while that sigil lands waits for it. A 202 reserves a
+    // welcome's coins: with one and a half welcomes left, a fifth is
+    // refused rather than queued and dropped with the fourth.
     let mut late = wallet(&nodes.network).await;
     let (status, _) = welcome(&welcomes, &request(&mut late).await).await;
     assert_eq!(status, StatusCode::ACCEPTED);
+    let mut fifth = wallet(&nodes.network).await;
+    let (status, body) = welcome(&welcomes, &request(&mut fifth).await).await;
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": "empty" })
+        )
+    );
     faucet.pay_welcomes().await;
     nodes.flush_and_scan().await;
     faucet.settle().await;
@@ -597,10 +608,10 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
         )
     );
 
-    // The queue is bounded.
+    // The queue is bounded, however much the faucet holds.
     let full = Faucet::open(
         nodes.network.clone(),
-        &section("127.0.0.1:0", "full", WELCOME),
+        &section("127.0.0.1:0", "full", WELCOME * 2 * MAX_WELCOMES as u64),
     )
     .await
     .unwrap();
