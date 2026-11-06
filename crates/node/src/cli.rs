@@ -305,6 +305,9 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         validator_url: file.validator.url,
         courier,
     };
+    if let Some(vrpc) = &settings.vrpc {
+        check_retention(vrpc.retention, uniqueness_window)?;
+    }
 
     if settings.publisher.is_none() && settings.vrpc.is_none() && settings.archive.is_none() {
         if settings.validator.is_some() {
@@ -507,6 +510,20 @@ impl<D: NullifierDa> Clone for Services<D> {
 /// `data_dir` (`[archive]` > `[vrpc]` > `[publisher]`).
 // Later (maintainer): one node-level shared data dir for all services, so an
 // enabled-later role can reuse existing state and resync only what it lacks.
+/// Require the vRPC's retention `B'` to cover the uniqueness window `B`. A
+/// ledger expires each block from the window by reading it back from the
+/// retained blocks, so it never keeps fewer than `B`; a smaller configured
+/// `B'` would only be raised to `B` behind the operator's back.
+fn check_retention(retention: u32, uniqueness_window: u32) -> anyhow::Result<()> {
+    if retention < uniqueness_window {
+        anyhow::bail!(
+            "[vrpc] retention {retention} is below the uniqueness window {uniqueness_window}: a \
+             node keeps at least the window's blocks, so retention must be >= uniqueness_window"
+        );
+    }
+    Ok(())
+}
+
 fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<Services<D>> {
     let attests = settings.validator.is_some();
     let (p_cfg, v_cfg, a_cfg) = (
@@ -1160,6 +1177,14 @@ async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use glass_core::testing::{bundle, sigil, sigil_anchored, test_publisher};
+
+    #[test]
+    fn retention_may_reach_but_not_fall_below_the_window() {
+        assert!(check_retention(200, 200).is_ok());
+        assert!(check_retention(400, 200).is_ok());
+        let refused = check_retention(199, 200).unwrap_err().to_string();
+        assert!(refused.contains("retention 199 is below the uniqueness window 200"));
+    }
 
     /// A vRPC-only node over an in-memory DA, scanning in the background.
     async fn scanning_node(da: &MemoryDa) -> Services<MemoryDa> {

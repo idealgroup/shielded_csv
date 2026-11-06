@@ -225,7 +225,7 @@ mod tests {
     #[test]
     fn a_consistency_proof_is_served_by_root() {
         let key = validator_key(5);
-        let mut vrpc = crate::vrpc::FullVrpc::new(crate::vrpc::VrpcConfig {
+        let mut vrpc = crate::vrpc::FullVrpc::new_for_testing(crate::vrpc::VrpcConfig {
             uniqueness_window: 4,
             max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
             retention: 8,
@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn the_anchor_is_attested_by_a_signed_root_that_contains_it() {
         let key = validator_key(5);
-        let mut vrpc = crate::vrpc::FullVrpc::new(crate::vrpc::VrpcConfig {
+        let mut vrpc = crate::vrpc::FullVrpc::new_for_testing(crate::vrpc::VrpcConfig {
             uniqueness_window: 4,
             max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
             retention: 8,

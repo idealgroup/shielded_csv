@@ -158,7 +158,7 @@ mod tests {
     /// Spin up a real archive server on an ephemeral port and return its base
     /// URL.
     async fn spawn_archive() -> String {
-        let mut archive = Archive::new(4);
+        let mut archive = Archive::new_for_testing(4);
         archive.ingest_block(1, [bundle(&[sigil(1)])]);
 
         spawn_router(server::router(
@@ -188,7 +188,7 @@ mod tests {
     #[tokio::test]
     async fn range_non_inclusion_round_trips_over_http() {
         // An archive at ten nullifier-bearing blocks (B = 2, retains all).
-        let mut archive = Archive::new(2);
+        let mut archive = Archive::new_for_testing(2);
         for i in 1..=10u128 {
             archive.ingest_block(i as u32, [bundle(&[sigil(i)])]);
         }

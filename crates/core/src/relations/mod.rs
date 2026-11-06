@@ -16,7 +16,7 @@ pub mod state_transition;
 /// A relation's constraint does not hold for the witnesses it was given.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RelationError {
-    /// The sigil landed `B` or more blocks after the last block its exclusion
+    /// The sigil landed more than `B` blocks after the last block its exclusion
     /// evidence covered. Evidence ending at a later root, closer to where the
     /// sigil landed, can still compose with the publication.
     StaleExclusion,
