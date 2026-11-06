@@ -116,6 +116,7 @@ pub fn router<A: ArchiveApi + Send + 'static>(
             attestations,
         })
         .merge(index.router())
+        .layer(crate::rpc::timeout())
         .layer(crate::rpc::cors())
 }
 

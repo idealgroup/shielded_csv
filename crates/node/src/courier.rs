@@ -278,6 +278,7 @@ pub fn router(store: Arc<CourierStore>) -> Router {
         .route("/{address}/{id}", get(fetch))
         .with_state(store)
         .layer(DefaultBodyLimit::max(MAX_PROOF_BYTES))
+        .layer(crate::rpc::timeout())
         .layer(crate::rpc::cors())
 }
 

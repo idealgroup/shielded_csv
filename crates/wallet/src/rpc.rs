@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, de::DeserializeOwned};
 
-use crate::transport::{ReqwestTransport, SharedTransport, TransportError, UNBOUNDED};
+use crate::transport::{ReqwestTransport, SharedTransport, TransportError};
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::StateRoot;
 use glass_core::parameters::{Consensus, ConsensusMismatch};
@@ -68,6 +68,10 @@ pub struct BlockPublications {
     pub txids: Vec<String>,
 }
 
+/// The most a proof service may answer with. Range proofs grow with the gap
+/// they cover, but no gap a wallet asks for comes near this.
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
 /// A thin HTTP client for a proof RPC endpoint: the transport, the base URL,
 /// and the shared decode logic.
 #[derive(Clone)]
@@ -109,7 +113,10 @@ impl HttpClient {
     }
 
     async fn get_bytes(&self, path: &str) -> Result<Vec<u8>, ClientError> {
-        let res = self.transport.get(&self.url(path), UNBOUNDED).await?;
+        let res = self
+            .transport
+            .get(&self.url(path), MAX_RESPONSE_BYTES)
+            .await?;
         if !res.is_success() {
             return Err(ClientError::Status(res.status));
         }

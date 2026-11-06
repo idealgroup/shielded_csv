@@ -168,8 +168,14 @@ seed, bound accumulator, and counters; pending state and coin witnesses do
 not, and must be preserved. On disk, `FileStorage` writes a temporary file,
 syncs it, and renames it over the keyfile, so a crash cannot leave a truncated
 keyfile without its pending sigil; it holds an exclusive lock on
-`<keyfile>.lock` while open, so two processes cannot save over each other. A mnemonic
-alone is not full wallet recovery. `Wallet::build` reconstructs identity and
+`<keyfile>.lock` while open, so two processes cannot save over each other. The
+keyfile is **not encrypted**: the seed and the BIP39 entropy are stored in the
+clear, protected only by file permissions (the keyfile and its temporary file
+are created mode 0600, in directories created 0700), and there is no integrity
+check beyond the format version. Anyone who can read the file owns the account,
+so back it up to media with the same protection. The browser wallet stores the
+same bytes as hex in the page's `localStorage`, readable by any script on the
+origin. A mnemonic alone is not full wallet recovery. `Wallet::build` reconstructs identity and
 keys, checks coin roots and the finalised watermark, and refuses a pending sigil
 whose pubkey, commitment, or anchor differs from the stored state. This field
 check does not itself verify the pending signature. `ratchet` later matches the

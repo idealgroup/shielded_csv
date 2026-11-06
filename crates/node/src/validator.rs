@@ -240,6 +240,7 @@ pub fn router(key: ValidatorKey, ledger: ValidatorLedger) -> Router {
         .route("/status", get(status))
         .route("/root/{root}", get(root))
         .with_state(Arc::new((key, ledger)))
+        .layer(crate::rpc::timeout())
         .layer(crate::rpc::cors())
 }
 

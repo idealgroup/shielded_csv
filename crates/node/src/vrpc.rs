@@ -126,6 +126,7 @@ where
         )
         .with_state(VrpcState { vrpc, attestations })
         .merge(index.router())
+        .layer(crate::rpc::timeout())
         .layer(crate::rpc::cors())
 }
 

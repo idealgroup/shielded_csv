@@ -41,8 +41,7 @@ impl Response {
 
 /// HTTP as the wallet uses it: `GET` a URL, `POST` a body to one. A response
 /// body longer than `max_body` bytes fails the request instead of being
-/// buffered; [`UNBOUNDED`] is for the services the wallet is configured with,
-/// whose proofs grow with the history they cover.
+/// buffered, so a misbehaving service cannot exhaust the wallet's memory.
 pub trait Transport: MaybeSendSync {
     fn get<'a>(
         &'a self,
@@ -58,9 +57,6 @@ pub trait Transport: MaybeSendSync {
         max_body: usize,
     ) -> BoxFuture<'a, Result<Response, TransportError>>;
 }
-
-/// No limit on a response body.
-pub const UNBOUNDED: usize = usize::MAX;
 
 /// A shared transport handle, as the wallet's clients hold it.
 pub type SharedTransport = Arc<dyn Transport>;
