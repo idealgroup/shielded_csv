@@ -60,6 +60,9 @@ app = "https://DEPLOY_HOST/"
 data_dir = "/var/lib/glasscoins/faucet"
 # The courier the app's requests name, network.json's.
 courier = "https://DEPLOY_HOST/courier"
+# Welcomes, ₿ 5 each, for the wallets the app's server lets be made
+# (FAUCET_WELCOME_URL in glasscoins-app.service); loopback only, not proxied.
+welcome_addr = "127.0.0.1:8141"
 
 [faucet.github]
 #client_id = ""

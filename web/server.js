@@ -1,7 +1,8 @@
 // The web app's server: static files, the anonymous onboarding metrics
 // (client/src/metrics.js) and the captcha on wallet creation
-// (client/src/captcha.js). The wallet runs in the browser and talks to the
-// node's services itself; invites and payment links meet through the node's
+// (client/src/captcha.js), which, with a faucet, decides which new wallets
+// it welcomes. The wallet runs in the browser and talks to the node's
+// services itself; invites and payment links meet through the node's
 // courier (client/src/rendezvous.js), so the metrics' counts and the day's
 // wallet creations are the only state here, and any static file server that
 // serves dist/ the same way would do for the app without either.
@@ -78,12 +79,13 @@ for (const signal of ["SIGTERM", "SIGINT"]) {
   process.on(signal, () => save().then(() => process.exit(0)));
 }
 
-// Wallet creations: without a faucet, a new wallet mints its starting coins
-// in the browser, so the first FREE_CREATES a client makes in a UTC day are
-// free and each one after needs an ALTCHA proof-of-work captcha solved. Kept
-// in memory by a keyed hash of the client's address (the key is made at
-// start and never stored), never the address itself, for at most
-// MAX_CREATORS clients a day; any client beyond those needs the captcha.
+// Wallet creations: a new wallet starts with coins, minted in the browser
+// or, with a faucet, paid by it, so the first FREE_CREATES a client makes in
+// a UTC day are free and each one after needs an ALTCHA proof-of-work
+// captcha solved. Kept in memory by a keyed hash of the client's address
+// (the key is made at start and never stored), never the address itself,
+// for at most MAX_CREATORS clients a day; any client beyond those needs the
+// captcha.
 const FREE_CREATES = 3;
 const MAX_CREATORS = 100_000;
 const ADDRESS_KEY = crypto.randomBytes(32);
@@ -94,6 +96,9 @@ let creators = { day: "", counts: new Map() };
 // The challenges solved, by nonce, so none counts twice. A challenge expires
 // after ten minutes; beyond 10 000 the oldest are forgotten.
 const solved = new CappedMap({ maxSize: 10_000 });
+// The faucet's welcome listener (`glass faucet`, [faucet] welcome_addr), on
+// this host: it pays each new wallet let through a welcome.
+const WELCOME_URL = process.env.FAUCET_WELCOME_URL;
 
 // The client's address. Behind Caddy, on this host, it is the address Caddy
 // puts last in X-Forwarded-For; any other peer could set the header itself.
@@ -131,19 +136,39 @@ async function solvedOnce(payload) {
   return verified && solved.setIfAbsent(payload.challenge.parameters.nonce, true);
 }
 
-// `POST /create`: `{}` when the wallet may be made, else `{ challenge }` to
-// solve and send back as `{ challenge, solution }`.
+// Have the faucet welcome a new wallet, paying `request`: whether it queued
+// the welcome.
+async function welcome(request) {
+  if (!WELCOME_URL || typeof request !== "string") return false;
+  try {
+    const res = await fetch(WELCOME_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ request }),
+      signal: AbortSignal.timeout(5000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+// `POST /create` with `{ request }`, the new wallet's request for the
+// faucet's welcome where there is a faucet: `{ welcome }` when the wallet
+// may be made, `welcome` whether the faucet queued its welcome, else
+// `{ challenge }` to solve and send back as `{ challenge, solution, request }`.
 async function create(req, res) {
   // A JSON body needs a CORS preflight, which this server never grants, so
   // another site cannot spend a visitor's free creates.
   if (req.headers["content-type"] !== "application/json") return json(res, 415, {});
+  const body = await readJson(req);
   const day = new Date().toISOString().slice(0, 10);
   if (creators.day !== day) creators = { day, counts: new Map() };
   const client = crypto.createHmac("sha256", ADDRESS_KEY).update(clientAddress(req)).digest("base64");
   const made = creators.counts.get(client) ?? 0;
   if (made < FREE_CREATES && (made > 0 || creators.counts.size < MAX_CREATORS)) {
     creators.counts.set(client, made + 1);
-  } else if (!(await solvedOnce(await readJson(req)))) {
+  } else if (!(await solvedOnce(body))) {
     const challenge = await createChallenge({
       algorithm: "PBKDF2/SHA-256",
       cost: 1000,
@@ -154,7 +179,7 @@ async function create(req, res) {
     });
     return json(res, 200, { challenge });
   }
-  json(res, 200, {});
+  json(res, 200, { welcome: await welcome(body?.request) });
 }
 
 function json(res, status, data) {

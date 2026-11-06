@@ -1,5 +1,5 @@
 [Unit]
-Description=Glass Coins faucet (pays each social login once a day)
+Description=Glass Coins faucet (pays each social login once a day, and new web wallets)
 After=network-online.target glasscoins-node.service
 Wants=network-online.target
 
