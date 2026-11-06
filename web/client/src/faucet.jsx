@@ -59,7 +59,9 @@ export function GetCoins({ request }) {
               ? "Asking the faucet…"
               : empty
                 ? "The faucet is empty"
-                : `Sign in to get ${formatBtc(status.amount)}, once a day per account`)}
+                : !status.providers.length
+                  ? "This faucet has no sign-in: new wallets get their coins as they are made"
+                  : `Sign in to get ${formatBtc(status.amount)}, once a day per account`)}
         </p>
         {status &&
           !empty &&
