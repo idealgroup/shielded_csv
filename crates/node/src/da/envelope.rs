@@ -84,7 +84,8 @@ pub(super) fn payload(script: &Script) -> Option<Vec<u8>> {
             Instruction::Op(_) => return None,
         }
     }
-    next().is_none().then_some(data)
+    // Nothing may follow, not even bytes that do not parse.
+    instructions.next().is_none().then_some(data)
 }
 
 #[cfg(test)]
@@ -192,5 +193,9 @@ mod tests {
             .into_script();
         assert_eq!(payload(&plain), None);
         assert_eq!(payload(Script::new()), None);
+        // The envelope followed by a truncated push.
+        let mut trailing = ours.to_bytes();
+        trailing.push(0x4c);
+        assert_eq!(payload(&ScriptBuf::from_bytes(trailing)), None);
     }
 }
