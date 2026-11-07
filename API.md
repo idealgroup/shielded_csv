@@ -1,7 +1,8 @@
 # HTTP API
 
 One service per config section, each on its own `addr` (defaults: publisher
-`:8080`, vRPC `:8090`, archive `:8100`, courier `:8110`, validator `:8120`).
+`:8080`, vRPC `:8090`, archive `:8100`, courier `:8110`, validator `:8120`,
+explorer `:8130`).
 `/status` is JSON; proof endpoints return bincode `*Response` types
 (`crates/core/src/vrpc/mod.rs`, `crates/core/src/archive/mod.rs`) that name the
 root they verify under. The vRPC and archive hold no key and sign nothing: a
@@ -75,6 +76,25 @@ reads the ledger of the node it runs in.
 | `GET /health` | `OK` |
 | `GET /status` | `{ validator }`: the x-only public key clients pin. |
 | `GET /root/{root}` | `RootAttestation { signed, consensus, marker }`: the `SignedRoot` over exactly `{root}`, if this node's ledger has had it: its tip or any earlier root, with the ledger's `Consensus` and DA marker. `404` otherwise: the validator is behind the node that served the proof, or that node's root is not the ledger's. A signature states that the root was in the validator's history, not that it is the tip. A wallet refuses an attestation made under another consensus (it ignores `marker`); a node relaying signatures from `[validator] url` relays none made under another consensus or marker than its own. |
+
+## Explorer
+
+What the web app's block explorer (`/explorer`) shows, on default port
+`:8130`, all of it public: sigils by nullifier, the DA blocks and transactions
+that carried them, and the sigils the co-located publisher accepted that no
+scanned block holds yet. A sigil is an ephemeral key, a hiding commitment, an
+anchor and a signature, so nothing here names an amount, an address or an
+account. It serves the publication index of a ledger the node keeps, so it
+runs beside `[publisher]`, `[vrpc]` or `[archive]` (`[explorer] enable`,
+`addr`); the publisher's queue only when the node runs the publisher.
+
+| Route | Returns |
+|---|---|
+| `GET /health` | `OK` |
+| `GET /status` | `{ marker, scanned_height, publisher }`: the DA txid marker publications carry, the last DA height scanned (`null` on the memory DA), and whether `/pending` has a publisher behind it. |
+| `GET /blocks?before={height}&limit={n}` | The DA blocks that carried accepted publications, newest first, below `before` when given, at most `limit` (default 20, at most 100): `[{ height, block_hash, root, txs: [{ txid, nullifiers }] }]`. A bundle a later block carried again (a reorganisation re-landing it, or a copy) is listed only there. |
+| `GET /pending` | `{ queued, in_flight }`: the nullifiers the publisher accepted, each with a receipt, and has not bundled yet; and the bundle it sent that no scanned block holds yet, `{ txids, nullifiers }` (`txids` empty until broadcast), or `null`. |
+| `GET /publication/{nullifier}`, `GET /publications/{root}` | As on the [vRPC](#vrpc). |
 
 ## Courier
 

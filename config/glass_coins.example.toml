@@ -112,6 +112,13 @@ store_cap_mb = 1024
 # Proof lifetime in hours
 ttl_hours = 168
 
+[explorer]
+# Run the block explorer's API (public data only: sigils, blocks, the
+# publisher's unconfirmed sigils); needs [publisher], [vrpc] or [archive]
+enable = true
+# REST API bind address
+addr = "127.0.0.1:8130"
+
 [wallet]
 # Wallet keyfile path
 keyfile = ".data/wallet.bin"

@@ -21,7 +21,7 @@
         // invite opens straight into the wallet, so it is hidden before the
         // first paint.
         try {
-            if (localStorage.getItem("glass_wallet_keyfile") !== null || /[?&]onboard=/.test(location.search)) {
+            if (localStorage.getItem("glass_wallet_keyfile") !== null || /[?&]invite(&|$)/.test(location.search)) {
                 document.documentElement.classList.add("returning");
             }
         } catch (e) {}

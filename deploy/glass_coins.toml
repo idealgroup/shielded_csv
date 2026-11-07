@@ -43,3 +43,7 @@ pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 enable = true
 addr = "127.0.0.1:8110"
 data_dir = "/var/lib/glasscoins/node/courier"
+
+[explorer]
+enable = true
+addr = "127.0.0.1:8130"

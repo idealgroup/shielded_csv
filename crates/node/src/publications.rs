@@ -215,6 +215,39 @@ impl PublicationIndex {
         })
     }
 
+    /// The recorded blocks, newest first: those below height `before` when
+    /// given, at most `limit`. A transaction is listed where its bundle
+    /// lands now, so one whose sigils a later block carried again (a
+    /// re-land or a copy) is left out, and so is a block left with none.
+    pub fn recent(&self, before: Option<u32>, limit: usize) -> Vec<PublishedBlock> {
+        let inner = self.0.lock().unwrap();
+        inner
+            .blocks
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, block)| before.is_none_or(|h| block.height < h))
+            .filter_map(|(b, block)| {
+                let txs: Vec<PublishedTx> = block
+                    .txs
+                    .iter()
+                    .enumerate()
+                    .filter(|(t, tx)| {
+                        tx.nullifiers
+                            .iter()
+                            .all(|n| inner.by_nullifier.get(n) == Some(&(b, *t)))
+                    })
+                    .map(|(_, tx)| tx.clone())
+                    .collect();
+                (!txs.is_empty()).then(|| PublishedBlock {
+                    txs,
+                    ..block.clone()
+                })
+            })
+            .take(limit)
+            .collect()
+    }
+
     /// The JSON routes over this index, to merge into a service's router.
     pub fn router(&self) -> Router {
         Router::new()
@@ -299,6 +332,28 @@ mod tests {
             |_| Some(StateRoot([root; 32])),
         );
         indexed.pop().unwrap()
+    }
+
+    /// The explorer's listing: newest first, paged by height, and a
+    /// bundle a later block carried again is listed only there.
+    #[test]
+    fn recent_lists_where_bundles_land_now() {
+        let index = PublicationIndex::default();
+        for height in 1..=3 {
+            index.record(block(height, height as u8)).unwrap();
+        }
+        let heights =
+            |blocks: Vec<PublishedBlock>| blocks.iter().map(|b| b.height).collect::<Vec<_>>();
+        assert_eq!(heights(index.recent(None, 10)), vec![3, 2, 1]);
+        assert_eq!(heights(index.recent(None, 2)), vec![3, 2]);
+        assert_eq!(heights(index.recent(Some(3), 10)), vec![2, 1]);
+
+        // Block 2's bundle re-landed at height 4: listed there, not at 2.
+        let mut again = block(2, 2);
+        again.height = 4;
+        again.block_hash = hex::encode([4u8; 32]);
+        index.record(again).unwrap();
+        assert_eq!(heights(index.recent(None, 10)), vec![4, 3, 1]);
     }
 
     #[test]
