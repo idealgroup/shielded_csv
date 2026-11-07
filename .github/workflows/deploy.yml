@@ -17,6 +17,13 @@
 # Mutinynet key the publisher pays its DA transactions with) and the
 # DEPLOY_HOST / DEPLOY_HOST_KEY variables (the host's address and its
 # ssh-keyscan line). The runner needs Nix for the wallet's wasm32 C toolchain.
+#
+# The repository has more than one self-hosted runner. This job runs only on
+# the one labelled `zerosync` (a label set on that runner in the repository's
+# Actions settings), so every deploy of this host is built on the same
+# machine: builds from two machines differ byte for byte, and the node is
+# restarted whenever its binary differs from the one installed. The
+# chat-demo branch's deploy runs on its own runner, labelled `chat-demo`.
 name: Deploy
 
 on:
@@ -33,7 +40,7 @@ env:
 
 jobs:
   deploy:
-    runs-on: self-hosted
+    runs-on: [self-hosted, zerosync]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
