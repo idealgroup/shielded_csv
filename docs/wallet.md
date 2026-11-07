@@ -139,9 +139,12 @@ exclusion range has no tiles, since the ratchet reads the range's last tile.
 (`crates/wallet/src/service.rs`). A failed submit leaves the account pending on that
 sigil, and the next `publish` resends it unchanged; the publisher accepts the
 same sigil again. Accepting answers with a **receipt**: the publisher's
-signature over the sigil (`receipt_message`), promising it will be ingested.
-`publish` requires the pinned publisher key (`Network::publisher_key`,
-`[publisher] pubkey`, `--publisher-key`), verifies the receipt against it and
+signature over the sigil (`receipt_message`), promising it will be ingested,
+or under validator sequencing the validator's. `publish` requires the pinned
+key that signs receipts on the network's mode: the publisher key
+(`Network::publisher_key`, `[publisher] pubkey`, `--publisher-key`) under L1
+sequencing, the validator key (`Network::validator`) under validator
+sequencing (`Network::consensus`, `sequencing`, `--sequencing`). It verifies the receipt against it and
 the pending sigil, and keeps it with the pending sigil (`Pending::receipt`,
 keyfile format 8). The payment is then **preconfirmed**: certain to land, not
 yet in the ledger, and the account makes no other transition until it lands
@@ -160,9 +163,11 @@ courier never holds up a payment: `pay` announces when it waits for the sigil,
 the CLI's `publish` after publishing, and a caller of `pay` with a zero timeout
 (the web wallet) calls it itself; each coin is announced once a session. A
 courier pull lists announcements (`WalletService::incoming`, the newest 50
-kept for the session) whose receipt verifies under the pinned `publisher_key`, and ignores
-the rest. The receipt shows that the publisher accepted the sigil, but it
-covers only the publisher and the sigil, not the coin, so anyone who has seen a
+kept for the session) whose receipt verifies under the receipt key
+(`Network::receipt_key`: the pinned `publisher_key` under L1 sequencing, the
+validator under validator sequencing), and ignores the rest. The receipt shows
+that the sigil was preconfirmed, but it covers only the signer and the sigil,
+not the coin, so anyone who has seen a
 receipt can reuse it under another coin code; the sigil commits to the payer's
 state through one blinded hash, so the coin is not in it either way. An
 announcement is therefore only a hint: the wallet lists at most one per sigil

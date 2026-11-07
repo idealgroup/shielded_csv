@@ -49,7 +49,7 @@ use glass_core::account::BalanceError;
 use glass_core::claim::sigil::{Nullifier, verify_receipt};
 use glass_core::hash::{Digest, ZERO_DIGEST, hash_bytes};
 use glass_core::ledger::{StateRoot, mmr::MmrConsistencyProof};
-use glass_core::parameters::{Consensus, ConsensusMismatch, InvalidWindowBounds};
+use glass_core::parameters::{Consensus, ConsensusMismatch, InvalidWindowBounds, Sequencing};
 use glass_core::relations::exclusion::ExclusionEvidence;
 use glass_core::resource::{
     id::{Address, PublicKey},
@@ -85,10 +85,12 @@ pub struct Network {
     pub backup: Option<String>,
     /// The network payment requests are written for and checked against.
     pub chain: Chain,
-    /// The validator whose signed roots proofs are pinned to.
+    /// The validator whose signed roots proofs are pinned to; under
+    /// validator sequencing also the key receipts are checked against
+    /// ([`Self::receipt_key`]).
     pub validator: Option<XOnlyPublicKey>,
-    /// The permissioned publisher, whose receipts `publish` verifies; required
-    /// to publish.
+    /// The permissioned publisher, whose receipts are checked under L1
+    /// sequencing ([`Self::receipt_key`]), where it is required to publish.
     pub publisher_key: Option<XOnlyPublicKey>,
     /// Validator REST endpoint: the only service that has to hold that
     /// validator's key.
@@ -101,6 +103,19 @@ pub struct Network {
     /// The block explorer of the DA chain, e.g. [`MUTINYNET_EXPLORER`], for
     /// [`WalletService::explorer_url`]; `None` links nothing.
     pub explorer: Option<String>,
+}
+
+impl Network {
+    /// The key receipts are signed under: whoever orders sigils signs them,
+    /// the publisher under L1 sequencing and the validator under validator
+    /// sequencing. `publish` checks its own receipt against it, and a courier
+    /// pull an announcement's.
+    pub fn receipt_key(&self) -> Option<XOnlyPublicKey> {
+        match self.consensus.sequencing {
+            Sequencing::L1 => self.publisher_key,
+            Sequencing::Validator => self.validator,
+        }
+    }
 }
 
 /// The Mutinynet block explorer, for [`Network::explorer`].
@@ -663,11 +678,11 @@ pub struct WalletService {
     backup_too_large: bool,
 }
 
-/// A payment its payer announced once the publisher accepted its sigil: the
-/// coin code of an [`Announcement`] found in one of this wallet's courier
-/// mailboxes, whose receipt the pinned publisher key verified. The receipt
-/// does not show the coin is in the sigil, and covers only the publisher and
-/// the sigil, so one receipt can be replayed under any coin: this is the
+/// A payment its payer announced once its sigil was preconfirmed: the coin
+/// code of an [`Announcement`] found in one of this wallet's courier
+/// mailboxes, whose receipt verified under [`Network::receipt_key`]. The
+/// receipt does not show the coin is in the sigil, and covers only the signer
+/// and the sigil, so one receipt can be replayed under any coin: this is the
 /// payer's word, listed at most once per sigil, never credited, until its
 /// coin proof arrives and [`WalletService::receive`] credits the coin, which
 /// drops every announcement of that sigil.
@@ -705,10 +720,23 @@ pub const REQUESTS_KEPT: usize = 50;
 /// without end.
 pub const ANNOUNCEMENTS_KEPT: usize = 50;
 
-/// How long [`WalletService::pay`] waits between asks for its sigil.
+/// How long [`WalletService::pay`] waits between asks for its sigil under L1
+/// sequencing, where a block takes a DA block.
 const POLL: Duration = Duration::from_secs(5);
 
+/// [`POLL`] under validator sequencing, where a block takes seconds.
+const POLL_VALIDATOR_SEQUENCED: Duration = Duration::from_secs(1);
+
 impl WalletService {
+    /// How long [`Self::pay`] waits between asks for its sigil on this
+    /// network.
+    fn poll(&self) -> Duration {
+        match self.network.consensus.sequencing {
+            Sequencing::L1 => POLL,
+            Sequencing::Validator => POLL_VALIDATOR_SEQUENCED,
+        }
+    }
+
     /// Create a new wallet in `storage`, which must be empty.
     ///
     /// The ID binds the best root the device can get: a vRPC root the
@@ -918,7 +946,7 @@ impl WalletService {
             .any(|t| t.direction == Direction::Sent && t.counterparty == *address)
     }
 
-    /// Whether the publisher's receipt for the pending sigil is held: every
+    /// Whether the receipt for the pending sigil is held: every
     /// `Published` transfer belongs to that sigil, so they are preconfirmed
     /// exactly when it is. A sigil found already in the ledger has none.
     pub fn holds_receipt(&self) -> bool {
@@ -1162,7 +1190,7 @@ impl WalletService {
                 // its publication yet: the sigil stays pending, and is sent
                 // again after a pause.
                 Err(Error::PublisherBacklogged | Error::NotOnLedger) if waited < timeout => {
-                    let step = POLL.min(timeout - waited);
+                    let step = self.poll().min(timeout - waited);
                     sleep(step).await;
                     waited += step;
                 }
@@ -1214,7 +1242,7 @@ impl WalletService {
             if *waited >= timeout {
                 return Ok(None);
             }
-            let step = POLL.min(timeout - *waited);
+            let step = self.poll().min(timeout - *waited);
             sleep(step).await;
             *waited += step;
         }
@@ -1240,8 +1268,19 @@ impl WalletService {
     pub async fn publish(&mut self) -> Result<Finalised, Error> {
         let publisher =
             PublisherClient::with_transport(&self.network.publisher, self.transport.clone());
-        let publisher_key = self.network.publisher_key.ok_or(Error::MissingConfig(
-            "publisher_key is required to publish: the publisher's receipt is checked against it",
+        // Whoever orders the sigil signs its receipt: the publisher under L1
+        // sequencing, the validator under validator sequencing.
+        let receipt_key = self.network.receipt_key().ok_or(Error::MissingConfig(
+            match self.network.consensus.sequencing {
+                Sequencing::L1 => {
+                    "publisher_key is required to publish: the publisher's receipt is \
+                     checked against it"
+                }
+                Sequencing::Validator => {
+                    "validator is required to publish: under validator sequencing the \
+                     validator's receipt is checked against it"
+                }
+            },
         ))?;
         let mut resigned = false;
         let mut resubmitted = false;
@@ -1274,18 +1313,19 @@ impl WalletService {
                         version: status.consensus_version,
                         max_anchor_age: status.max_anchor_age,
                         uniqueness_window: status.uniqueness_window,
+                        sequencing: status.sequencing,
                     })
                     .map_err(Error::OtherConsensus)?;
                 self.consensus_checked = true;
             }
             match publisher.submit(&tx).await {
-                // The receipt: the publisher's promise that this sigil will
-                // be ingested.
+                // The receipt: the promise that consensus will accept this
+                // sigil, which preconfirms it.
                 Ok(receipt) => {
-                    if !verify_receipt(&PublicKey(publisher_key), &tx.sigil, &receipt) {
+                    if !verify_receipt(&PublicKey(receipt_key), &tx.sigil, &receipt) {
                         return Err(Error::InvalidProof(
-                            "the publisher's receipt does not verify for this sigil under the \
-                             pinned publisher key",
+                            "the receipt does not verify for this sigil under the pinned key \
+                             that signs receipts",
                         ));
                     }
                     self.wallet.set_receipt(receipt);
@@ -1762,7 +1802,7 @@ impl WalletService {
                         let nullifier = sigil.nullifier();
                         let receipted = self
                             .network
-                            .publisher_key
+                            .receipt_key()
                             .is_some_and(|key| verify_receipt(&PublicKey(key), &sigil, &receipt));
                         if receipted
                             && code.recipient == address.0

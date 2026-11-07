@@ -40,6 +40,11 @@ pub struct Config {
     /// protocol parameter like `B`, at most `B`. Unset means the protocol's
     /// [`A`](glass_core::parameters::MAX_ANCHOR_AGE).
     pub max_anchor_age: Option<u32>,
+    /// The sequencing mode, a consensus parameter like `A` and `B`: `l1`
+    /// (the default: one ledger block per DA block) or `validator` (the
+    /// validator orders sigils into ledger blocks itself and posts them to
+    /// the DA layer afterwards).
+    pub sequencing: Option<String>,
     /// Funded secret key (hex) for the DA layer (publishing and scanner
     /// construction).
     pub secret: Option<String>,
@@ -139,6 +144,10 @@ pub struct ValidatorSection {
     /// Only for a node that does not run the validator: one that does signs
     /// in-process.
     pub url: Option<String>,
+    /// Under validator sequencing, the minimum time between ledger blocks
+    /// `T_L2`, in milliseconds; default 2000. Local to the validator: no
+    /// other node can check it.
+    pub block_time_ms: Option<u64>,
 }
 
 /// The block explorer's API ([`crate::explorer`]): it serves from the
@@ -447,6 +456,8 @@ mod tests {
         assert!(shipped.publisher.secret.is_none());
         // No login, so no secret, is configured.
         assert!(shipped.faucet.github.client_id.is_none());
+        // L1 sequencing unless a deployment chooses otherwise.
+        assert!(shipped.sequencing.is_none());
 
         // With every commented option uncommented: the whole option surface
         // is documented and still parses.
@@ -465,6 +476,8 @@ mod tests {
         assert!(full.da.is_some());
         assert!(full.uniqueness_window.is_some());
         assert!(full.max_anchor_age.is_some());
+        assert_eq!(full.sequencing.as_deref(), Some("validator"));
+        assert!(full.validator.block_time_ms.is_some());
         assert!(full.secret.is_some());
         assert!(full.marker.is_some());
         assert!(full.validator.pubkey.is_some());

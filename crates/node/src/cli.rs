@@ -57,6 +57,7 @@ use glass_core::ledger::{
     StateRoot, share,
 };
 use glass_core::parameters::Consensus;
+use glass_core::parameters::Sequencing;
 use glass_core::resource::id::PublicKey;
 use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{FullVrpc, Vrpc, VrpcConfig};
@@ -91,6 +92,10 @@ pub struct NodeArgs {
     /// fixed demo key.
     #[arg(long)]
     validator_secret: Option<String>,
+    /// Sequencing mode: `l1` (default) or `validator`. A protocol parameter
+    /// — identical on every node.
+    #[arg(long)]
+    sequencing: Option<String>,
 }
 
 /// Everything resolved from CLI + config + defaults.
@@ -100,6 +105,9 @@ struct Settings {
     consensus: Consensus,
     /// The one publisher whose bundles the ledger accepts.
     publisher_key: PublicKey,
+    /// Under validator sequencing, the validator whose signed roots carried
+    /// blocks must reproduce.
+    validator_pubkey: Option<secp256k1::XOnlyPublicKey>,
     secret: Option<String>,
     /// The DA txid marker (hex), persisted with the ledger.
     marker: &'static str,
@@ -122,6 +130,9 @@ struct PublisherSettings {
     data_dir: Option<std::path::PathBuf>,
     /// The identity this publisher signs its DA bundles with.
     key: PublisherKey,
+    /// Under validator sequencing, the co-located validator's key, which
+    /// signs receipts and blocks, and the minimum time between blocks.
+    sequencing: Option<(ValidatorKey, Duration)>,
 }
 
 struct VrpcSettings {
@@ -273,13 +284,42 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         .max_anchor_age
         .or(file.max_anchor_age)
         .unwrap_or(glass_core::parameters::MAX_ANCHOR_AGE);
-    let consensus = Consensus::new(max_anchor_age, uniqueness_window);
+    let sequencing: Sequencing = match opts.sequencing.or(file.sequencing) {
+        Some(name) => name.parse().map_err(|e: String| anyhow::anyhow!(e))?,
+        None => Sequencing::L1,
+    };
+    let consensus = Consensus::new(max_anchor_age, uniqueness_window).with_sequencing(sequencing);
     consensus.check_bounds()?;
+    let validator_enabled = file.validator.enable.unwrap_or(false);
+    let validator_pubkey = match sequencing {
+        Sequencing::L1 => None,
+        Sequencing::Validator => {
+            if file.publisher.enable.unwrap_or(false) && !validator_enabled {
+                anyhow::bail!(
+                    "under validator sequencing the validator orders the sigils the publisher \
+                     admits and signs their receipts, so a node that publishes must also run the \
+                     validator — set `enable = true` in the [validator] section"
+                );
+            }
+            Some(if validator_enabled {
+                ValidatorKey::new(validator_secret).public()
+            } else {
+                let hex = file.validator.pubkey.as_deref().context(
+                    "[validator] pubkey is required under validator sequencing on a node that \
+                     does not run the validator: carried blocks count only if it signed them",
+                )?;
+                secp256k1::XOnlyPublicKey::from_str(hex)
+                    .context("parsing [validator] pubkey as an x-only key")?
+            })
+        }
+    };
+    let block_time = Duration::from_millis(file.validator.block_time_ms.unwrap_or(2000).max(1));
 
     let settings = Settings {
         da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
         consensus,
         publisher_key,
+        validator_pubkey,
         secret: opts.secret.or(file.secret),
         marker: opts.marker.or(file.marker).unwrap_or_default().leak(),
         publisher: file
@@ -295,6 +335,8 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                 interval: file.publisher.interval.unwrap_or(2),
                 data_dir: file.publisher.data_dir,
                 key: PublisherKey::new(publisher_secret),
+                sequencing: (sequencing == Sequencing::Validator)
+                    .then(|| (ValidatorKey::new(validator_secret), block_time)),
             }),
         vrpc: file.vrpc.enable.unwrap_or(false).then(|| VrpcSettings {
             addr: file.vrpc.addr.unwrap_or_else(|| "127.0.0.1:8090".into()),
@@ -611,8 +653,10 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     let ledger_config = match a_cfg {
         Some(a) => archive_config(settings, a),
         None => LedgerConfig {
+            consensus: settings.consensus,
             marker: settings.marker,
             publisher: Some(settings.publisher_key),
+            validator: settings.validator_pubkey,
             ..Vrpc::ledger_config(vrpc_config)
         },
     };
@@ -706,6 +750,9 @@ fn open_publisher<D: NullifierDa, S: SigilStore>(
     data_dir: &Option<PathBuf>,
 ) -> anyhow::Result<SharedPublisher<D, S>> {
     let mut publisher = Publisher::with_ledger(da, config, settings.key.clone(), ledger);
+    if let Some((key, _)) = &settings.sequencing {
+        publisher = publisher.sequencing_with(key.clone());
+    }
     if let Some(dir) = data_dir {
         publisher
             .persist(dir)
@@ -722,6 +769,7 @@ fn archive_config(settings: &Settings, archive: &ArchiveSettings) -> LedgerConfi
         consensus: settings.consensus,
         marker: settings.marker,
         publisher: Some(settings.publisher_key),
+        validator: settings.validator_pubkey,
         ..LedgerConfig::unbounded_retention(settings.consensus.uniqueness_window)
     }
 }
@@ -1138,6 +1186,32 @@ async fn join_servers(mut set: JoinSet<std::io::Result<()>>) -> anyhow::Result<(
     }
 }
 
+/// Under validator sequencing, spawn the loop that sequences the
+/// publisher's queue into a ledger block every minimum block time; a no-op
+/// under L1 sequencing.
+fn spawn_sequencing_loop<D, S>(publisher: SharedPublisher<D, S>, settings: &PublisherSettings)
+where
+    D: NullifierDa + Send + 'static,
+    D::Handle: Send + Sync,
+    S: glass_core::ledger::SigilStore + Send + 'static,
+{
+    let Some((_, block_time)) = settings.sequencing else {
+        return;
+    };
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(block_time).await;
+            if let Some(block) = publisher.lock().await.sequence() {
+                println!(
+                    "sequenced block {} with {} sigils",
+                    block.ordinal,
+                    block.sigils.len()
+                );
+            }
+        }
+    });
+}
+
 /// Spawn the publisher's periodic flush loop.
 fn spawn_flush_loop<D, S>(publisher: SharedPublisher<D, S>, da: D, interval: u64)
 where
@@ -1169,14 +1243,14 @@ where
     for (bid, bytes, handles) in watched {
         if !crate::publisher::known(da, &handles).await? {
             let handle = da.publish(&bytes).await?;
-            println!("republished a bundle the DA layer lost: {handle:?}");
+            println!("republished a payload the DA layer lost: {handle:?}");
             publisher.lock().await.broadcast(bid, handle);
         }
     }
     let next = publisher.lock().await.next_bundle();
     if let Some((bid, bytes)) = next {
         let handle = da.publish(&bytes).await?;
-        println!("published a bundle to the DA layer: {handle:?}");
+        println!("published to the DA layer: {handle:?}");
         publisher.lock().await.broadcast(bid, handle);
     }
     Ok(())
@@ -1191,8 +1265,14 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
 
     if let (Some(handle), Some(cfg)) = (&services.publisher, &settings.publisher) {
         match handle {
-            PubHandle::Pruned(p) => spawn_flush_loop(p.clone(), da.clone(), cfg.interval),
-            PubHandle::Full(p) => spawn_flush_loop(p.clone(), da.clone(), cfg.interval),
+            PubHandle::Pruned(p) => {
+                spawn_sequencing_loop(p.clone(), cfg);
+                spawn_flush_loop(p.clone(), da.clone(), cfg.interval)
+            }
+            PubHandle::Full(p) => {
+                spawn_sequencing_loop(p.clone(), cfg);
+                spawn_flush_loop(p.clone(), da.clone(), cfg.interval)
+            }
         }
     }
     spawn_scan(services.clone(), da);
@@ -1226,8 +1306,14 @@ async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
     }
     if let (Some(handle), Some(cfg)) = (&services.publisher, &settings.publisher) {
         match handle {
-            PubHandle::Pruned(p) => spawn_flush_loop(p.clone(), da, cfg.interval),
-            PubHandle::Full(p) => spawn_flush_loop(p.clone(), da, cfg.interval),
+            PubHandle::Pruned(p) => {
+                spawn_sequencing_loop(p.clone(), cfg);
+                spawn_flush_loop(p.clone(), da, cfg.interval)
+            }
+            PubHandle::Full(p) => {
+                spawn_sequencing_loop(p.clone(), cfg);
+                spawn_flush_loop(p.clone(), da, cfg.interval)
+            }
         }
     }
     spawn_scan(services.clone(), da);
@@ -1242,6 +1328,112 @@ mod tests {
     use super::*;
     use glass_core::testing::{bundle, sigil, sigil_anchored, test_publisher};
 
+    /// Under validator sequencing the validator orders what the publisher
+    /// admits, so a node that publishes must run it; and a node that does
+    /// not run it must name it, to check carried blocks against.
+    #[tokio::test]
+    async fn validator_sequencing_needs_the_validator_named_or_running() {
+        let run_with = |config: &str, name: &str| {
+            let path =
+                std::env::temp_dir().join(format!("glass-node-{name}-{}.toml", std::process::id()));
+            std::fs::write(&path, config).unwrap();
+            let args = NodeArgs {
+                config: Some(path.clone()),
+                da: None,
+                uniqueness_window: None,
+                max_anchor_age: None,
+                secret: None,
+                marker: None,
+                validator_secret: None,
+                sequencing: None,
+            };
+            async move {
+                let refused = run(args).await.unwrap_err().to_string();
+                std::fs::remove_file(&path).unwrap();
+                refused
+            }
+        };
+        let publisher_alone = run_with(
+            "sequencing = \"validator\"\n[publisher]\nenable = true\n",
+            "publisher-alone",
+        )
+        .await;
+        assert!(
+            publisher_alone.contains("must also run the validator"),
+            "{publisher_alone}"
+        );
+        let unnamed = run_with(
+            "sequencing = \"validator\"\n[publisher]\npubkey = \"466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27\"\n[vrpc]\nenable = true\n",
+            "vrpc-unnamed",
+        )
+        .await;
+        assert!(
+            unnamed.contains("[validator] pubkey is required"),
+            "{unnamed}"
+        );
+        let unknown = run_with(
+            "sequencing = \"l2\"\n[publisher]\nenable = true\n",
+            "unknown-mode",
+        )
+        .await;
+        assert!(unknown.contains("sequencing must be"), "{unknown}");
+    }
+
+    /// Under validator sequencing, a block is in the validator's ledger and
+    /// signable the moment it is sequenced, before any DA block; a node that
+    /// only scans rebuilds the same root once the batch lands.
+    #[tokio::test]
+    async fn a_scanning_node_replays_the_validator_s_batches() {
+        use crate::publisher::{Publisher, PublisherConfig};
+        use glass_core::testing::test_validator;
+        let consensus = Consensus::new(100, 200).with_sequencing(Sequencing::Validator);
+        let validator = test_validator();
+        let da = MemoryDa::default();
+        let follower = scanning_node_under(&da, consensus, Some(validator.public())).await;
+
+        let ledger =
+            glass_core::ledger::share(Ledger::<glass_core::ledger::Pruned>::new(LedgerConfig {
+                consensus,
+                publisher: Some(test_publisher().public()),
+                validator: Some(validator.public()),
+                ..LedgerConfig::new(200)
+            }));
+        let mut publisher = Publisher::with_ledger(
+            da.clone(),
+            PublisherConfig {
+                max_bundle_size: 8,
+                uniqueness_window: 200,
+                max_anchor_age: 100,
+            },
+            test_publisher(),
+            ledger.clone(),
+        )
+        .sequencing_with(validator.clone());
+        let receipt = publisher.submit(sigil(1)).unwrap();
+        assert!(glass_core::claim::sigil::verify_receipt(
+            &glass_core::resource::id::PublicKey(validator.public()),
+            &sigil(1),
+            &receipt
+        ));
+        publisher.submit(sigil(2)).unwrap();
+        let block = publisher.sequence().expect("a block");
+        assert_eq!(block.sigils.len(), 2);
+        let signed = ledger.lock().unwrap().root();
+        assert_eq!(block.root, signed);
+        assert!(validator.attest(&ledger.lock().unwrap(), &signed).is_some());
+        let before = da.tip_height().await.unwrap();
+        assert_eq!(before, None, "nothing posted yet");
+
+        publisher.submit(sigil(3)).unwrap();
+        publisher.sequence().expect("a second block");
+        let sent = publisher.flush().await.unwrap();
+        assert_eq!(sent.len(), 1, "one batch holds both blocks");
+        assert_eq!(publisher.flush().await.unwrap().len(), 0, "one in flight");
+        let height = da.tip_height().await.unwrap().expect("the batch's block");
+        scanned(&follower, &da, height).await;
+        assert_eq!(root(&follower), ledger.lock().unwrap().root());
+    }
+
     #[test]
     fn retention_may_reach_but_not_fall_below_the_window() {
         assert!(check_retention(200, 200).is_ok());
@@ -1252,10 +1444,20 @@ mod tests {
 
     /// A vRPC-only node over an in-memory DA, scanning in the background.
     async fn scanning_node(da: &MemoryDa) -> Services<MemoryDa> {
+        scanning_node_under(da, Consensus::new(100, 200), None).await
+    }
+
+    /// [`scanning_node`] under `consensus`, pinning `validator`.
+    async fn scanning_node_under(
+        da: &MemoryDa,
+        consensus: Consensus,
+        validator: Option<secp256k1::XOnlyPublicKey>,
+    ) -> Services<MemoryDa> {
         let settings = Settings {
             da: "memory".into(),
-            consensus: Consensus::new(100, 200),
+            consensus,
             publisher_key: test_publisher().public(),
+            validator_pubkey: validator,
             secret: None,
             marker: "",
             publisher: None,

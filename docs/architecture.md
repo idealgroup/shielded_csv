@@ -53,7 +53,10 @@ binding empty; see [target validation](../CONTRIBUTING.md#browser-target).
 toggle roles (`[publisher] enable = true`, `[vrpc]`, `[archive]`, `[validator]`), bitcoin.conf
 style. The ledger takes the most capable shape any enabled role needs:
 
-- **Publisher** (`crates/node/src/publisher`) — accepts client transactions, enforces uniqueness
+- **Publisher** (`crates/node/src/publisher`) — under validator sequencing it also sequences
+  its queue into ledger blocks the validator signs and posts them in batches
+  (see [sequencing modes](consensus.md#sequencing-modes)); the paragraph below
+  is the default L1 sequencing. Accepts client transactions, enforces uniqueness
   and anchor freshness (a sigil no block would take is refused at submit),
   bundles sigils to DA, and commits scanned blocks into its ledger view. A sigil
   it accepts is certain to be ingested, and its answer is a signed receipt

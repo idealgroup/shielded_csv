@@ -207,7 +207,8 @@ const BACKUP_NONCE_BYTES: usize = 24;
 pub struct Pending {
     pub sigil: Sigil,
     pub exclusion: RangeNonInclusionResponse,
-    /// The publisher's receipt for the sigil, once it accepted it: its
+    /// The receipt for the sigil, once it was admitted (the publisher's under
+    /// L1 sequencing, the validator's under validator sequencing): its
     /// promise that the sigil will be ingested.
     pub receipt: Option<Signature>,
 }
@@ -903,12 +904,12 @@ impl Wallet {
         self.pending.as_ref().map(|pending| &pending.sigil)
     }
 
-    /// The publisher's receipt for the pending sigil, if it accepted it.
+    /// The receipt for the pending sigil, if it was admitted.
     pub fn pending_receipt(&self) -> Option<&Signature> {
         self.pending.as_ref()?.receipt.as_ref()
     }
 
-    /// Keep the publisher's receipt for the pending sigil; the caller has
+    /// Keep the receipt for the pending sigil; the caller has
     /// verified it.
     pub fn set_receipt(&mut self, receipt: Signature) {
         if let Some(pending) = &mut self.pending {

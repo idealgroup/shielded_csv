@@ -49,7 +49,7 @@
 //!
 //! `network` is
 //! `{ publisher, vrpc, archive?, courier?, backup?, chain, validator, validator_url,
-//! uniqueness_window, max_anchor_age }`,
+//! uniqueness_window, max_anchor_age, sequencing? }`,
 //! `chain` one of `"main"`, `"test"`, `"local"`: the network payment requests
 //! are written for (`scsv1…`, `tscsv1…`, `rscsv1…`) and checked against.
 
@@ -269,6 +269,8 @@ struct NetworkConfig {
     publisher_key: Option<String>,
     uniqueness_window: u32,
     max_anchor_age: u32,
+    /// The sequencing mode, `"l1"` (the default) or `"validator"`.
+    sequencing: Option<String>,
     /// The DA chain's block explorer, e.g. `https://mutinynet.com`.
     explorer: Option<String>,
 }
@@ -291,6 +293,10 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
                 .map_err(|_| error("publisher_key is not a valid x-only public key"))
         })
         .transpose()?;
+    let sequencing = match config.sequencing.as_deref() {
+        Some(name) => name.parse().map_err(|e: String| error(e))?,
+        None => glass_core::parameters::Sequencing::L1,
+    };
     let chain = match config.chain.as_str() {
         "main" => Chain::Main,
         "test" => Chain::Test,
@@ -310,7 +316,8 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         consensus: glass_core::parameters::Consensus::new(
             config.max_anchor_age,
             config.uniqueness_window,
-        ),
+        )
+        .with_sequencing(sequencing),
         explorer: config.explorer,
     })
 }

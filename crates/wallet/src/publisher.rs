@@ -29,6 +29,10 @@ pub struct PublisherStatus {
     pub uniqueness_window: u32,
     /// The publisher's maximum anchor age `A`, in nullifier-bearing blocks.
     pub max_anchor_age: u32,
+    /// The publisher's sequencing mode; absent from a node that predates
+    /// it, which runs L1 sequencing.
+    #[serde(default)]
+    pub sequencing: glass_core::parameters::Sequencing,
 }
 
 /// Errors talking to a publisher.
@@ -117,8 +121,10 @@ impl PublisherClient {
     }
 
     /// Submit a transaction to the publisher's `POST /tx` endpoint, returning
-    /// its receipt: the publisher's signature promising the sigil will be
-    /// ingested. The caller verifies it against the pinned publisher key.
+    /// its receipt: a signature promising the sigil will be ingested, by the
+    /// publisher under L1 sequencing and the validator under validator
+    /// sequencing. The caller verifies it against
+    /// [`Network::receipt_key`](crate::service::Network::receipt_key).
     pub async fn submit(&self, tx: &Transaction) -> Result<Signature, ClientError> {
         let res = self
             .http

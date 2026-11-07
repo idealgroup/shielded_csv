@@ -13,8 +13,10 @@
 use secp256k1::{Keypair, Message, SECP256K1, SecretKey, XOnlyPublicKey, schnorr};
 use serde::{Deserialize, Serialize};
 
+use crate::claim::sigil::{Sigil, Signature, receipt_message};
 use crate::ledger::{Ledger, SigilStore, StateRoot};
 use crate::parameters::Consensus;
+use crate::resource::id::PublicKey;
 
 /// The BIP340 message a validator signs to attest `root`.
 fn signing_message(root: &StateRoot) -> Message {
@@ -50,6 +52,24 @@ impl ValidatorKey {
         ledger
             .history_leaf_count_of(&root.digest())
             .map(|_| self.sign(*root))
+    }
+
+    /// Sign the receipt that preconfirms `sigil` under validator sequencing:
+    /// the promise that consensus will accept it. The caller signs only a
+    /// sigil it has admitted, one it checked would be accepted in the next
+    /// block. Verified with [`verify_receipt`](crate::claim::sigil::verify_receipt)
+    /// against this key.
+    ///
+    /// The same key signs roots, so a receipt must never pass for a signed
+    /// root. A root signature is over the root digest itself, which is the
+    /// all-zero digest, a `hash_pair` peak bag, or the `hash_bytes` of a
+    /// 32-byte history leaf; a receipt is over the `hash_bytes` of a 193-byte
+    /// preimage ([`receipt_message`]). `hash_bytes` absorbs a tag distinct
+    /// from `hash_pair`'s and the input length, so the two can only coincide
+    /// through a hash collision.
+    pub fn receipt(&self, sigil: &Sigil) -> Signature {
+        let validator = PublicKey(self.public());
+        Signature(SECP256K1.sign_schnorr_no_aux_rand(&receipt_message(&validator, sigil), &self.0))
     }
 
     /// Sign `root`, producing a [`SignedRoot`] a client can trust out-of-band.
@@ -158,6 +178,39 @@ mod tests {
     /// A validator attests any root its ledger has had, the tip or an
     /// earlier one, and no other; the attestation is of that root alone and
     /// by that key alone.
+    /// A validator signs roots and receipts with one key: a receipt does not
+    /// verify as a signature over the root its sigil is anchored at, nor
+    /// that root's signature as a receipt, and only this key's receipt
+    /// verifies.
+    #[test]
+    fn a_receipt_is_not_a_signed_root_nor_the_reverse() {
+        use crate::claim::sigil::verify_receipt;
+        let key = validator_key(1);
+        let validator = PublicKey(key.public());
+        let receipt = key.receipt(&sigil(1));
+        assert!(verify_receipt(&validator, &sigil(1), &receipt));
+        assert!(!verify_receipt(&validator, &sigil(2), &receipt));
+        assert!(!verify_receipt(
+            &PublicKey(validator_key(2).public()),
+            &sigil(1),
+            &receipt
+        ));
+        let root = StateRoot(sigil(1).anchor);
+        let signed = key.sign(root);
+        assert!(signed.verify());
+        let posing = SignedRoot {
+            root,
+            validator: key.public(),
+            signature: receipt.0,
+        };
+        assert!(!posing.verify());
+        assert!(!verify_receipt(
+            &validator,
+            &sigil(1),
+            &Signature(signed.signature)
+        ));
+    }
+
     #[test]
     fn attests_only_roots_the_ledger_has_had() {
         let key = validator_key(5);

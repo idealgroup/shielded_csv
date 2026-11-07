@@ -40,6 +40,7 @@
 //! and quiet periods never leave the window stale.
 
 pub mod accumulator;
+pub mod batch;
 mod block_log;
 pub mod block_tree;
 pub mod mmr;
@@ -49,24 +50,28 @@ mod snapshots;
 pub mod state;
 mod store;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::claim::sigil::Nullifier;
+use crate::claim::sigil::Sigil;
 use crate::claim::sigil::{Bundle, decode_bundle};
 use crate::hash::Digest;
 use crate::ledger::accumulator::{Accumulator, InclusionAccumulator, NonInclusionAccumulator};
+use crate::ledger::batch::{Batch, L2Block};
 use crate::ledger::block_log::{BlockLog, BlockLogCheckpoint};
 use crate::ledger::block_tree::BlockTreeProof;
 use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof, MmrInclusionProof};
 use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::smt::{CompiledNonInclusionProof, SmtAccumulator, key_of};
 use crate::ledger::snapshots::{ProofContext, SnapshotCache, SnapshotStore, prove_range};
-use crate::parameters::{Consensus, InvalidWindowBounds, MAX_ANCHOR_AGE};
+use crate::parameters::{Consensus, InvalidWindowBounds, MAX_ANCHOR_AGE, Sequencing};
 use crate::resource::id::PublicKey;
+use crate::validator::ValidatorKey;
+use secp256k1::XOnlyPublicKey;
 
 pub use crate::ledger::state::{Archival, Pruned, SigilCheckpoint, SigilStore, WindowState};
 
@@ -108,6 +113,10 @@ pub struct LedgerConfig {
     /// a bundle signed by any other key is rejected whole. `None` accepts
     /// every validly signed bundle, which only tests rely on.
     pub publisher: Option<PublicKey>,
+    /// The validator whose signed roots a carried block must reproduce,
+    /// under [`Sequencing::Validator`]; a ledger that sequences blocks
+    /// itself signs with this key. Unused under L1 sequencing.
+    pub validator: Option<XOnlyPublicKey>,
 }
 
 impl LedgerConfig {
@@ -126,6 +135,7 @@ impl LedgerConfig {
             retention: uniqueness_window,
             persist_snapshots: false,
             publisher: None,
+            validator: None,
         }
     }
 
@@ -142,6 +152,7 @@ impl LedgerConfig {
             retention: retention.max(uniqueness_window),
             persist_snapshots: false,
             publisher: None,
+            validator: None,
         }
     }
 
@@ -256,6 +267,11 @@ pub struct BlockOutcome {
     /// signature was checked under the key it names.
     pub publishers: Vec<PublicKey>,
     pub root: StateRoot,
+    /// Under validator sequencing, a carried block the validator signed but
+    /// that breaks the rules or does not reproduce its signed root. The
+    /// ledger has already applied part of it in memory, so the caller must
+    /// not checkpoint: [`Ledger::commit_block`] returns an error instead.
+    pub violation: Option<String>,
 }
 
 /// The history MMR leaf for one nullifier-bearing block:
@@ -371,7 +387,7 @@ const SIDECAR_FILE: &str = "state.bin";
 /// The sidecar's on-disk format version. [`Sidecar::load`] refuses any other
 /// value, so a data directory written by an incompatible version fails with a
 /// clear error instead of a decode artifact.
-const SIDECAR_FORMAT: u32 = 12;
+const SIDECAR_FORMAT: u32 = 13;
 
 /// One retained nullifier-bearing block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,6 +447,9 @@ struct Sidecar {
     /// blocks the configured one would never accept; [`Ledger::open`] rejects
     /// a mismatch. Meaningful only once `consensus` is set.
     publisher: Option<PublicKey>,
+    /// The pinned validator this checkpoint was written under
+    /// ([`LedgerConfig::validator`]); [`Ledger::open`] rejects a mismatch.
+    validator: Option<XOnlyPublicKey>,
 }
 
 impl Default for Sidecar {
@@ -445,6 +464,7 @@ impl Default for Sidecar {
             consensus: None,
             marker: String::new(),
             publisher: None,
+            validator: None,
         }
     }
 }
@@ -545,6 +565,10 @@ pub struct Ledger<I: SigilStore> {
     /// Write-once grid snapshot files (see [`SnapshotStore`]); `None` for an
     /// in-memory node.
     snapshot_store: Option<SnapshotStore>,
+    /// Under validator sequencing, carried blocks scanned ahead of the next
+    /// ordinal, held until the gap fills. In memory only: a restart rescans
+    /// from the trail, which re-presents them.
+    pending_blocks: BTreeMap<u64, L2Block>,
 }
 
 impl<I: SigilStore> Ledger<I> {
@@ -589,6 +613,7 @@ impl<I: SigilStore> Ledger<I> {
             block_log: None,
             snapshots: std::sync::Mutex::default(),
             snapshot_store: None,
+            pending_blocks: BTreeMap::new(),
         };
         ledger.seed_genesis();
         ledger
@@ -683,6 +708,17 @@ impl<I: SigilStore> Ledger<I> {
                 ),
             ));
         }
+        if sidecar.consensus.is_some() && sidecar.validator != config.validator {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "ledger at {} was checkpointed under another pinned validator than the one \
+                     configured; the history would keep blocks the configured validator never \
+                     signed — re-sync into a fresh directory",
+                    dir.display(),
+                ),
+            ));
+        }
         let mut window = WindowState::open(&dir)?;
         let mut sigils = I::open(&dir)?;
         // Crash-consistency: roll the accumulators back to the last checkpoint
@@ -722,6 +758,7 @@ impl<I: SigilStore> Ledger<I> {
             dir: Some(dir),
             block_log: Some(block_log),
             snapshots: std::sync::Mutex::default(),
+            pending_blocks: BTreeMap::new(),
         };
         // A directory with no checkpoint yet starts its history here.
         ledger.seed_genesis();
@@ -781,6 +818,12 @@ impl<I: SigilStore> Ledger<I> {
         payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> io::Result<BlockOutcome> {
         let outcome = self.ingest_block(height, payloads);
+        if let Some(violation) = &outcome.violation {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                violation.clone(),
+            ));
+        }
         self.persist_grid_snapshot()?;
         self.trail.push_back(Cursor { height, block_hash });
         if self.trail.len() > SCAN_TRAIL_LEN {
@@ -853,6 +896,7 @@ impl<I: SigilStore> Ledger<I> {
             consensus: Some(self.config.consensus),
             marker: self.config.marker.to_string(),
             publisher: self.config.publisher,
+            validator: self.config.validator,
         }
     }
 
@@ -967,8 +1011,10 @@ impl<I: SigilStore> Ledger<I> {
     /// Validate and ingest one DA block's publications.
     ///
     /// `payloads` are the recovered annex payloads of the block (e.g.
-    /// `Publication::data` from the Mutinynet scanner), each a bundle of
-    /// wire-encoded sigils.
+    /// `Publication::data` from the Mutinynet scanner). Under L1 sequencing
+    /// each is a bundle of wire-encoded sigils, and the accepted ones form
+    /// one ledger block. Under validator sequencing each is a [`Batch`] of
+    /// validator-sequenced blocks, replayed by [`Self::apply_block`].
     ///
     /// The scan loop presents every DA block, with or without publications,
     /// and heights may skip in direct callers. Only blocks that contribute at least one accepted
@@ -983,95 +1029,295 @@ impl<I: SigilStore> Ledger<I> {
         height: u32,
         payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> BlockOutcome {
-        let mut accepted: Vec<SigilRecord> = Vec::new();
-        let mut nullifiers: Vec<Nullifier> = Vec::new();
-        let mut seen: HashSet<Nullifier> = HashSet::new();
-        let mut publishers: Vec<PublicKey> = Vec::new();
-        let mut rejected = 0usize;
-        // Computed once per block, against the history as it stood entering
-        // this block.
-        let fresh_anchors = self.fresh_anchors();
-        let leaving = self.leaving_window();
+        if self.config.consensus.sequencing == Sequencing::Validator {
+            return self.ingest_batches(height, payloads);
+        }
+        let mut candidates: Vec<(Sigil, PublicKey)> = Vec::new();
+        let mut malformed = 0usize;
         for payload in payloads {
             // An unsigned, mis-signed, or malformed bundle is rejected whole —
             // its sigils are never attributable, so none of them are accepted.
             let Some(bundle) = parse_bundle(payload.as_ref(), self.config.publisher.as_ref())
             else {
-                rejected += 1;
+                malformed += 1;
                 continue;
             };
-            for sigil in &bundle.sigils {
-                let nullifier = sigil.nullifier();
-                // The all-zero nullifier is reserved for absent accumulator
-                // leaves and can never be spent.
-                let valid = nullifier != Nullifier::RESERVED
-                    && sigil.verify(&sigil.sig)
-                    && (leaving.contains(&nullifier) || !self.window.is_spent(&nullifier))
-                    && !seen.contains(&nullifier)
-                    && fresh_anchors.contains(&sigil.anchor);
-                if valid {
-                    seen.insert(nullifier);
-                    nullifiers.push(nullifier);
-                    accepted.push(SigilRecord::of(sigil, bundle.publisher));
-                    if !publishers.contains(&bundle.publisher) {
-                        publishers.push(bundle.publisher);
-                    }
-                } else {
-                    rejected += 1;
-                }
-            }
+            candidates.extend(
+                bundle
+                    .sigils
+                    .into_iter()
+                    .map(|sigil| (sigil, bundle.publisher)),
+            );
         }
-
-        let accepted_count = accepted.len();
-        // Only blocks that contributed a nullifier occupy a window slot, so
-        // empty or fully rejected blocks never advance the window. The block
-        // leaving the window is expired before this block's nullifiers are
-        // applied: a nullifier accepted here exactly `B` blocks after its
-        // last occurrence must survive that occurrence's expiry.
-        if !nullifiers.is_empty() {
-            // The block's sigil tree: one leaf per accepted sigil, in order.
-            let leaves: Vec<Digest> = accepted.iter().map(SigilRecord::inclusion_leaf).collect();
-            let sigil_root = block_tree::root(&leaves);
-            self.blocks.push_back(BlockEntry {
-                height,
-                sigil_root,
-                // Final only after expiry below; patched before the leaf is
-                // recorded.
-                smt_root: crate::hash::ZERO_DIGEST,
-                records: accepted.clone(),
-            });
-            // Consensus expiry: entries sliding past B leave the SMT (but stay
-            // retained in the deque, marked by `expired_prefix`).
-            while self.blocks.len() - self.expired_prefix
-                > self.config.consensus.uniqueness_window as usize
-            {
-                let expired = self.blocks[self.expired_prefix].nullifiers();
-                self.window.expire(&expired);
-                self.expired_prefix += 1;
-            }
-            self.window.apply(&nullifiers);
-            // Retention: drop history-only entries beyond `retention`.
-            while self.blocks.len() > self.config.retention as usize {
-                self.blocks.pop_front().expect("blocks is non-empty");
-                self.expired_prefix -= 1;
-            }
-            // The post-expiry SMT root: the block's history-leaf snapshot.
-            let smt_root = self.window.smt().get_root();
-            self.blocks.back_mut().expect("just pushed").smt_root = smt_root;
-            self.window.record_history(height, &sigil_root);
-            self.sigils.append_block(height, &smt_root, &accepted);
+        let accepted = self.accept(&candidates);
+        let accepted_count = accepted.records.len();
+        if accepted_count > 0 {
+            self.append_block(height, accepted.records);
         }
         self.last_height = Some(height);
 
         BlockOutcome {
             height,
             accepted: accepted_count,
-            rejected,
-            publishers,
+            rejected: malformed + accepted.rejected,
+            publishers: accepted.publishers,
             root: self.root(),
+            violation: None,
+        }
+    }
+
+    /// The candidates the next block would accept, in order, under the
+    /// consensus rules: a valid signature, a nullifier neither reserved,
+    /// spent in the window nor repeated in this block, and a fresh anchor.
+    /// Computed against the history as it stands entering the block.
+    fn accept(&self, candidates: &[(Sigil, PublicKey)]) -> Accepted {
+        let fresh_anchors = self.fresh_anchors();
+        let leaving = self.leaving_window();
+        let mut seen: HashSet<Nullifier> = HashSet::new();
+        let mut accepted = Accepted::default();
+        for (sigil, publisher) in candidates {
+            let nullifier = sigil.nullifier();
+            // The all-zero nullifier is reserved for absent accumulator
+            // leaves and can never be spent.
+            let valid = nullifier != Nullifier::RESERVED
+                && sigil.verify(&sigil.sig)
+                && (leaving.contains(&nullifier) || !self.window.is_spent(&nullifier))
+                && !seen.contains(&nullifier)
+                && fresh_anchors.contains(&sigil.anchor);
+            if valid {
+                seen.insert(nullifier);
+                accepted.records.push(SigilRecord::of(sigil, *publisher));
+                accepted.sigils.push(*sigil);
+                if !accepted.publishers.contains(publisher) {
+                    accepted.publishers.push(*publisher);
+                }
+            } else {
+                accepted.rejected += 1;
+            }
+        }
+        accepted
+    }
+
+    /// Append one nullifier-bearing block of accepted `records`, its history
+    /// leaf at `height`. The block leaving the window is expired before this
+    /// block's nullifiers are applied: a nullifier accepted here exactly `B`
+    /// blocks after its last occurrence must survive that occurrence's
+    /// expiry.
+    fn append_block(&mut self, height: u32, records: Vec<SigilRecord>) {
+        debug_assert!(!records.is_empty(), "only nullifier-bearing blocks append");
+        let nullifiers: Vec<Nullifier> = records.iter().map(|record| record.nullifier).collect();
+        // The block's sigil tree: one leaf per accepted sigil, in order.
+        let leaves: Vec<Digest> = records.iter().map(SigilRecord::inclusion_leaf).collect();
+        let sigil_root = block_tree::root(&leaves);
+        self.blocks.push_back(BlockEntry {
+            height,
+            sigil_root,
+            // Final only after expiry below; patched before the leaf is
+            // recorded.
+            smt_root: crate::hash::ZERO_DIGEST,
+            records: records.clone(),
+        });
+        // Consensus expiry: entries sliding past B leave the SMT (but stay
+        // retained in the deque, marked by `expired_prefix`).
+        while self.blocks.len() - self.expired_prefix
+            > self.config.consensus.uniqueness_window as usize
+        {
+            let expired = self.blocks[self.expired_prefix].nullifiers();
+            self.window.expire(&expired);
+            self.expired_prefix += 1;
+        }
+        self.window.apply(&nullifiers);
+        // Retention: drop history-only entries beyond `retention`.
+        while self.blocks.len() > self.config.retention as usize {
+            self.blocks.pop_front().expect("blocks is non-empty");
+            self.expired_prefix -= 1;
+        }
+        // The post-expiry SMT root: the block's history-leaf snapshot.
+        let smt_root = self.window.smt().get_root();
+        self.blocks.back_mut().expect("just pushed").smt_root = smt_root;
+        self.window.record_history(height, &sigil_root);
+        self.sigils.append_block(height, &smt_root, &records);
+    }
+
+    /// Under validator sequencing, order `sigils` from `publisher` into the
+    /// next ledger block and sign its root with `key`: the validator's side
+    /// of [`Self::apply_block`]. The sigils the rules accept, in order, form
+    /// the block; `None` if none does. The block's height, the height
+    /// component of its history leaf, is its ordinal: under this mode the
+    /// ledger's clock is its own block count, not the DA layer's.
+    ///
+    /// The block is appended in memory only. The caller records it durably
+    /// and then [`checkpoint`](Self::checkpoint)s while still holding the
+    /// ledger, so no service shows a root that a crash could take back.
+    ///
+    /// # Panics
+    /// Under L1 sequencing, or if `key` is not the pinned validator.
+    pub fn sequence_block(
+        &mut self,
+        publisher: PublicKey,
+        sigils: &[Sigil],
+        key: &ValidatorKey,
+    ) -> Option<L2Block> {
+        assert_eq!(
+            self.config.consensus.sequencing,
+            Sequencing::Validator,
+            "only a validator-sequenced ledger sequences blocks"
+        );
+        assert_eq!(
+            self.config.validator,
+            Some(key.public()),
+            "blocks are signed by the pinned validator"
+        );
+        let candidates: Vec<(Sigil, PublicKey)> =
+            sigils.iter().map(|sigil| (*sigil, publisher)).collect();
+        let accepted = self.accept(&candidates);
+        if accepted.records.is_empty() {
+            return None;
+        }
+        let ordinal = self.history_leaf_count();
+        self.append_block(block_height(ordinal), accepted.records);
+        let root = self.root();
+        Some(L2Block {
+            ordinal,
+            publisher,
+            sigils: accepted.sigils,
+            root,
+            signature: key.sign(root).signature,
+        })
+    }
+
+    /// Under validator sequencing, append the validator-sequenced `block`,
+    /// which must be the next one. It counts only if the pinned validator
+    /// signed its root, its publisher is the pinned one, the rules accept
+    /// every sigil in it, and
+    /// appending it reproduces the signed root.
+    ///
+    /// The checks that need no state change run first. A block that passes
+    /// them but does not reproduce its root is appended all the same, and
+    /// the error says so: the validator signed a root the rules do not
+    /// produce, and the caller must not checkpoint.
+    pub fn apply_block(&mut self, block: &L2Block) -> Result<(), BlockViolation> {
+        let refuse = |why: &str| BlockViolation::Refused(format!("block {}: {why}", block.ordinal));
+        if block.ordinal != self.history_leaf_count() {
+            return Err(refuse("not the next block"));
+        }
+        let Some(validator) = self.config.validator else {
+            return Err(refuse("no validator is pinned to check it against"));
+        };
+        if block.signed_root(&validator).is_none() {
+            return Err(refuse("its root is not signed by the pinned validator"));
+        }
+        if self
+            .config
+            .publisher
+            .is_some_and(|pinned| pinned != block.publisher)
+        {
+            return Err(refuse("it names another publisher than the pinned one"));
+        }
+        let candidates: Vec<(Sigil, PublicKey)> = block
+            .sigils
+            .iter()
+            .map(|sigil| (*sigil, block.publisher))
+            .collect();
+        let accepted = self.accept(&candidates);
+        if accepted.rejected > 0 || accepted.records.is_empty() {
+            return Err(refuse("the rules reject a sigil in it"));
+        }
+        self.append_block(block_height(block.ordinal), accepted.records);
+        if self.root() != block.root {
+            return Err(BlockViolation::WrongRoot(format!(
+                "block {}: the validator signed a root the rules do not produce",
+                block.ordinal
+            )));
+        }
+        Ok(())
+    }
+
+    /// [`Self::ingest_block`] under validator sequencing: replay every block
+    /// the batches in `payloads` hold, in ordinal order. A block already
+    /// held is skipped, one ahead of the next is kept until the gap fills,
+    /// and a payload that is not a batch, or a block that
+    /// [`Self::apply_block`] refuses, is counted rejected.
+    fn ingest_batches(
+        &mut self,
+        height: u32,
+        payloads: impl IntoIterator<Item = impl AsRef<[u8]>>,
+    ) -> BlockOutcome {
+        let mut outcome = BlockOutcome {
+            height,
+            accepted: 0,
+            rejected: 0,
+            publishers: Vec::new(),
+            root: self.root(),
+            violation: None,
+        };
+        for payload in payloads {
+            let Some(batch) = Batch::decode(payload.as_ref()) else {
+                outcome.rejected += 1;
+                continue;
+            };
+            for block in batch.blocks {
+                if block.ordinal >= self.history_leaf_count() {
+                    self.pending_blocks.entry(block.ordinal).or_insert(block);
+                }
+            }
+            while let Some(block) = self.pending_blocks.remove(&self.history_leaf_count()) {
+                match self.apply_block(&block) {
+                    Ok(()) => {
+                        outcome.accepted += block.sigils.len();
+                        if !outcome.publishers.contains(&block.publisher) {
+                            outcome.publishers.push(block.publisher);
+                        }
+                    }
+                    Err(BlockViolation::Refused(_)) => outcome.rejected += block.sigils.len(),
+                    Err(BlockViolation::WrongRoot(why)) => {
+                        outcome.violation = Some(why);
+                        return outcome;
+                    }
+                }
+            }
+        }
+        self.last_height = Some(height);
+        outcome.root = self.root();
+        outcome
+    }
+}
+
+/// The candidates a block accepts: see [`Ledger::accept`].
+#[derive(Default)]
+struct Accepted {
+    records: Vec<SigilRecord>,
+    sigils: Vec<Sigil>,
+    publishers: Vec<PublicKey>,
+    rejected: usize,
+}
+
+/// Under validator sequencing a block's height is its ordinal, which the
+/// history leaf stores as a `u32` height like a DA height under L1
+/// sequencing. The ledger would take more than 4 billion blocks to overflow.
+fn block_height(ordinal: u64) -> u32 {
+    u32::try_from(ordinal).expect("block ordinals fit the history leaf's height")
+}
+
+/// Why [`Ledger::apply_block`] did not take a validator-sequenced block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockViolation {
+    /// Refused before anything changed.
+    Refused(String),
+    /// Appended, but the validator's signed root is not the one the rules
+    /// produce: the ledger must not be checkpointed.
+    WrongRoot(String),
+}
+
+impl std::fmt::Display for BlockViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BlockViolation::Refused(why) | BlockViolation::WrongRoot(why) => f.write_str(why),
         }
     }
 }
+
+impl std::error::Error for BlockViolation {}
 
 /// A historical non-inclusion proof: `nullifier` was absent from the
 /// consensus window *as of* the nullifier-bearing block in `block`. The
@@ -2434,6 +2680,152 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
         assert!(Ledger::<Archival>::open_for_testing(pinned, dir.clone()).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A validator-sequenced ledger pinned to the test validator and
+    /// publisher, with a window of `B`.
+    fn sequenced_config(uniqueness_window: u32) -> LedgerConfig {
+        use crate::testing::{test_publisher, test_validator};
+        LedgerConfig {
+            consensus: Consensus::new(MAX_ANCHOR_AGE.min(uniqueness_window), uniqueness_window)
+                .with_sequencing(Sequencing::Validator),
+            publisher: Some(test_publisher().public()),
+            validator: Some(test_validator().public()),
+            ..LedgerConfig::new(uniqueness_window)
+        }
+    }
+
+    /// Sequence `sigils` into the validator's ledger, returning the block.
+    fn sequence(node: &mut Ledger<Archival>, sigils: &[crate::claim::sigil::Sigil]) -> L2Block {
+        use crate::testing::{test_publisher, test_validator};
+        node.sequence_block(test_publisher().public(), sigils, &test_validator())
+            .expect("an admissible block")
+    }
+
+    /// The validator's blocks, posted in batches, rebuild the same ledger on
+    /// a node that only scans: every root it signed is reproduced, a batch
+    /// re-presenting held blocks changes nothing, and a block arriving
+    /// ahead of its predecessor waits for it.
+    #[test]
+    fn carried_blocks_replay_to_the_validator_s_roots() {
+        let mut validator = Ledger::<Archival>::new_for_testing(sequenced_config(8));
+        let first = sequence(&mut validator, &[sigil(1), sigil(2)]);
+        let second = sequence(&mut validator, &[sigil(3)]);
+        let third = sequence(&mut validator, &[sigil(4)]);
+        assert_eq!((first.ordinal, second.ordinal, third.ordinal), (1, 2, 3));
+        // Sequencing signs at once; it does not move the DA scan.
+        assert_eq!(validator.last_height(), None);
+        assert_eq!(third.root, validator.root());
+
+        let mut follower = Ledger::<Archival>::new_for_testing(sequenced_config(8));
+        let later = Batch {
+            blocks: vec![third.clone()],
+        }
+        .encode();
+        let outcome = follower.ingest_block(5, [later]);
+        assert_eq!((outcome.accepted, outcome.rejected), (0, 0));
+        assert_eq!(
+            follower.history_leaf_count(),
+            1,
+            "block 3 waits for 1 and 2"
+        );
+        let earlier = Batch {
+            blocks: vec![first.clone(), second.clone()],
+        }
+        .encode();
+        let outcome = follower.ingest_block(6, [earlier.clone()]);
+        assert_eq!(outcome.accepted, 4);
+        assert_eq!(outcome.violation, None);
+        assert_eq!(follower.root(), validator.root());
+        assert_eq!(follower.root_after(1), Some(first.root));
+        // Bundles mean nothing under validator sequencing, and a batch
+        // seen again is a no-op.
+        let outcome = follower.ingest_block(7, [earlier, block(&[9])]);
+        assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
+        assert_eq!(follower.root(), validator.root());
+    }
+
+    /// A carried block counts only if the pinned validator signed it, its
+    /// publisher is the pinned one, and the rules accept all of it; a signed root the rules do not produce is
+    /// a violation the scan must not checkpoint.
+    #[test]
+    fn a_carried_block_must_follow_the_rules_and_its_signature() {
+        use crate::testing::{publisher_key, validator_key};
+        let mut validator = Ledger::<Archival>::new_for_testing(sequenced_config(8));
+        let good = sequence(&mut validator, &[sigil(1)]);
+        let resign = |mut block: L2Block, key: &ValidatorKey| {
+            block.signature = key.sign(block.root).signature;
+            block
+        };
+        let follower = || Ledger::<Archival>::new_for_testing(sequenced_config(8));
+        let refused = |block: &L2Block| {
+            let mut node = follower();
+            matches!(node.apply_block(block), Err(BlockViolation::Refused(_)))
+                && node.history_leaf_count() == 1
+        };
+        assert!(refused(&resign(good.clone(), &validator_key(6))));
+        assert!(refused(&L2Block {
+            publisher: publisher_key(9).public(),
+            ..good.clone()
+        }));
+        assert!(refused(&L2Block {
+            sigils: vec![sigil(1), sigil(1)],
+            ..good.clone()
+        }));
+        assert!(refused(&L2Block {
+            ordinal: 2,
+            ..good.clone()
+        }));
+        let mut node = follower();
+        node.apply_block(&good).unwrap();
+        // A validly signed root the rules do not produce.
+        let wrong = resign(
+            L2Block {
+                root: StateRoot([7; 32]),
+                ..good.clone()
+            },
+            &crate::testing::test_validator(),
+        );
+        let outcome = follower().ingest_block(
+            1,
+            [Batch {
+                blocks: vec![wrong],
+            }
+            .encode()],
+        );
+        assert!(outcome.violation.is_some());
+    }
+
+    /// The sequencing mode and the pinned validator are part of a data
+    /// directory's identity.
+    #[test]
+    fn reopening_under_another_mode_or_validator_is_refused() {
+        use crate::testing::validator_key;
+        let dir = std::env::temp_dir().join("scsv_sequencing_pin_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = sequenced_config(4);
+        let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
+        sequence(&mut node, &[sigil(1)]);
+        node.checkpoint().unwrap();
+        drop(node);
+        for other in [
+            LedgerConfig {
+                validator: Some(validator_key(6).public()),
+                ..config
+            },
+            LedgerConfig {
+                consensus: config.consensus.with_sequencing(Sequencing::L1),
+                ..config
+            },
+        ] {
+            let Err(err) = Ledger::<Archival>::open_for_testing(other, dir.clone()) else {
+                panic!("reopening under another mode or validator must fail");
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+        let reopened = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
+        assert_eq!(reopened.history_leaf_count(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -54,6 +54,8 @@ struct StatusResponse {
     pending: usize,
     uniqueness_window: u32,
     max_anchor_age: u32,
+    /// The sequencing mode: `"l1"` or `"validator"`.
+    sequencing: &'static str,
     marker: &'static str,
 }
 
@@ -104,6 +106,7 @@ where
         pending: publisher.pending(),
         uniqueness_window: config.consensus.uniqueness_window,
         max_anchor_age: config.consensus.max_anchor_age,
+        sequencing: config.consensus.sequencing.name(),
         marker: config.marker,
     })
 }

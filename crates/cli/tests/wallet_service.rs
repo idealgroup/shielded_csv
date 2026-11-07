@@ -1605,6 +1605,7 @@ async fn stub_publisher(
                     pending: 0,
                     uniqueness_window: consensus.uniqueness_window,
                     max_anchor_age: consensus.max_anchor_age,
+                    sequencing: consensus.sequencing,
                 })
             }),
         )
@@ -1776,4 +1777,145 @@ async fn pay_resends_a_backlogged_sigil_until_its_timeout() {
     assert!(matches!(paid, Err(Error::PublisherBacklogged)));
     assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > 1, "resent");
     assert!(alice.ratchet_pending());
+}
+
+/// Under validator sequencing the validator signs the receipt, and a payment
+/// confirms as soon as the validator sequences its block: the wallet ratchets
+/// on a validator-signed root before any batch reaches the DA layer. The
+/// batch is posted afterwards.
+#[tokio::test]
+async fn pays_under_validator_sequencing_before_anything_is_posted() {
+    use glass_core::ledger::{Archival, Ledger, LedgerConfig, share};
+    use glass_core::parameters::Sequencing;
+    use glass_core::vrpc::FullVrpc;
+
+    let consensus = CONSENSUS.with_sequencing(Sequencing::Validator);
+    let da = MemoryDa::default();
+    let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
+    let publisher_key = PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap());
+    // One node: publisher, vRPC, archive and validator over one ledger.
+    let ledger = share(Ledger::<Archival>::new(LedgerConfig {
+        consensus,
+        publisher: Some(publisher_key.public()),
+        validator: Some(validator.public()),
+        ..LedgerConfig::unbounded_retention(B)
+    }));
+    let publisher = Arc::new(Mutex::new(
+        Publisher::with_ledger(
+            da.clone(),
+            PublisherConfig {
+                max_bundle_size: 4,
+                uniqueness_window: B,
+                max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            },
+            publisher_key,
+            ledger.clone(),
+        )
+        .sequencing_with(validator.clone()),
+    ));
+    let node = Arc::new(Mutex::new(FullVrpc::with_ledger(
+        VrpcConfig {
+            uniqueness_window: B,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            retention: B,
+        },
+        ledger.clone(),
+    )));
+    let index = PublicationIndex::default();
+    let validators_ledger = ValidatorLedger::Full(ledger.clone());
+    let attestations = || Attestations::local(validator.clone(), validators_ledger.clone());
+    let network = Network {
+        publisher: spawn_router(glass_node::publisher::server::router(publisher.clone())).await,
+        vrpc: Some(
+            spawn_router(glass_node::vrpc::router(
+                node.clone(),
+                index.clone(),
+                attestations(),
+            ))
+            .await,
+        ),
+        archive: Some(
+            spawn_router(glass_node::archive::router(
+                node.clone(),
+                index.clone(),
+                attestations(),
+            ))
+            .await,
+        ),
+        courier: None,
+        backup: None,
+        chain: Chain::Local,
+        validator: Some(validator.public()),
+        // Nothing the publisher signs is needed under validator sequencing.
+        publisher_key: None,
+        validator_url: Some(
+            spawn_router(glass_node::validator::router(
+                validator.clone(),
+                validators_ledger.clone(),
+            ))
+            .await,
+        ),
+        consensus,
+        explorer: None,
+    };
+    let wallet = || async {
+        WalletService::create(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+        )
+        .await
+        .unwrap()
+        .0
+    };
+    let mut alice = wallet().await;
+    let mut bob = wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, bob.new_address().await.unwrap());
+
+    // Published: the validator's receipt preconfirms it.
+    alice.create_outgoing_coin(&to, Value(3)).await.unwrap();
+    alice.publish().await.unwrap();
+    assert!(alice.holds_receipt());
+    assert_eq!(alice.history()[0].status, Status::Published);
+
+    // Each wait is one tick of the validator's sequencing loop.
+    let sequencer = publisher.clone();
+    let paid = alice
+        .pay(
+            vec![recipient(&to, Some(2), Some(Destination::FileDownload))],
+            Duration::from_secs(60),
+            |_| {
+                let publisher = sequencer.clone();
+                async move {
+                    publisher.lock().await.sequence();
+                }
+            },
+        )
+        .await
+        .unwrap();
+    // The first payment's sigil and then this one's, each ratcheted on.
+    assert_eq!(paid.ratcheted.as_ref().unwrap().confirmed.len(), 1);
+    assert!(
+        alice
+            .history()
+            .iter()
+            .all(|t| matches!(t.status, Status::Confirmed | Status::Delivered))
+    );
+    assert_eq!(
+        da.tip_height().await.unwrap(),
+        None,
+        "confirmed on L2 with nothing posted to the DA layer"
+    );
+    let Some((_, Ok(Delivered::Download(proof)))) = paid.deliveries.into_iter().next() else {
+        panic!("the payment's proof is handed back");
+    };
+    bob.receive(Origin::Handoff(Handoff::Proof(proof)))
+        .await
+        .unwrap();
+    assert_eq!(bob.balance(), Value(2));
+
+    // The blocks go to the DA layer afterwards, in one batch.
+    assert_eq!(publisher.lock().await.flush().await.unwrap().len(), 1);
+    assert!(da.tip_height().await.unwrap().is_some());
 }

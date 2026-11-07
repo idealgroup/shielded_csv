@@ -157,13 +157,52 @@ anchor — the ratchetability bound above. There is no
 rangeless case: an account bound to the genesis root ranges from the genesis
 leaf, like any other account from its anchor's newest leaf.
 
+### Sequencing modes
+
+`Consensus` also carries the network's `Sequencing` mode
+(`crates/core/src/parameters.rs`), set per deployment by `sequencing` in the
+config:
+
+- **L1 sequencing** (`l1`, the default) is everything above: a ledger block is
+  the sigils accepted from one DA block's bundles, and the publisher signs
+  receipts.
+- **Validator sequencing** (`validator`): the validator orders admitted sigils
+  into ledger blocks itself. `Publisher::sequence`, run every
+  `[validator] block_time_ms`, calls `Ledger::sequence_block`, which applies the
+  ingest rules to the front of the queue, appends the accepted sigils as the
+  next block, whose height (the history leaf's height component, so the leaf
+  format is unchanged) is its ordinal rather than a DA height, and signs the
+  root. The publisher logs the whole block (`Sequenced` in
+  `bundles.jsonl`) and the ledger checkpoints it while the ledger is held, so
+  no co-located service shows a root a crash could take back; on restart a
+  logged block the ledger lacks is applied again. The receipt is the
+  validator's (`ValidatorKey::receipt`), so a node that publishes must run the
+  validator.
+
+  Blocks reach the DA layer afterwards in **batches**
+  (`crates/core/src/ledger/batch.rs`): each flush posts every block not yet
+  posted as one payload, with one batch in flight at a time, so about one
+  per DA block; a lost batch is posted again byte for byte. Under this mode
+  `Ledger::ingest_block` reads payloads as batches and ignores bundles. It
+  replays blocks in ordinal order (`Ledger::apply_block`), holding one that
+  arrives ahead of a gap, skipping one it already has, and refusing one whose
+  root the pinned validator (`LedgerConfig::validator`, `[validator] pubkey`)
+  did not sign, whose publisher is not the pinned one, or that holds a sigil
+  the rules reject. A signed block
+  that does not reproduce its signed root is a violation: `commit_block`
+  returns an error without checkpointing, and the node stops. The validator
+  scans its own batches back as blocks it already holds.
+
+The mode and the pinned validator are part of a data directory's identity,
+like the consensus and the publisher.
+
 ### Consensus version
 
 A network is identified by its `Consensus` (`crates/core/src/parameters.rs`):
 `CONSENSUS_VERSION`, which any change to a hash preimage, wire or persistence
-format, ingest rule or relation bumps, together with its `A` and `B`. Two parties
-agree on which sigils the ledger accepts, and so on every root, only if all
-three match. On chain, networks are already kept apart by the DA txid marker
+format, ingest rule or relation bumps, together with its `A`, `B` and
+sequencing mode. Two parties agree on which sigils the ledger accepts, and so
+on every root, only if all four match. On chain, networks are already kept apart by the DA txid marker
 (`marker`): a node scans only transactions whose txid starts with it, so the
 ledger and its roots do not commit to the consensus. The marker is node-only
 DA identity: nodes scanning different markers see different transactions and

@@ -31,9 +31,11 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::rpc::parse_nullifier;
-use glass_core::claim::sigil::decode_bundle;
+use glass_core::claim::sigil::{Sigil, decode_bundle};
 use glass_core::ledger::StateRoot;
+use glass_core::ledger::batch::Batch;
 use glass_core::ledger::sigil_log::SigilRecord;
+use glass_core::resource::id::PublicKey;
 
 /// Basename of the JSON-lines file the index persists to.
 pub const INDEX_FILE: &str = "publications.jsonl";
@@ -78,11 +80,33 @@ impl PublishedBlock {
     ) -> Vec<Self> {
         let mut blocks: Vec<Self> = Vec::new();
         for (txid, payload) in publications {
-            let Some(bundle) = decode_bundle(payload).filter(|bundle| bundle.verify()) else {
-                continue;
-            };
-            for sigil in &bundle.sigils {
-                let Some(root) = accepted_root(&SigilRecord::of(sigil, bundle.publisher)) else {
+            // A bundle under L1 sequencing; under validator sequencing a
+            // batch, whose blocks' sigils the ledger accepted when the
+            // validator sequenced them.
+            let sigils: Vec<(Sigil, PublicKey)> =
+                match decode_bundle(payload).filter(|bundle| bundle.verify()) {
+                    Some(bundle) => bundle
+                        .sigils
+                        .into_iter()
+                        .map(|sigil| (sigil, bundle.publisher))
+                        .collect(),
+                    None => match Batch::decode(payload) {
+                        Some(batch) => batch
+                            .blocks
+                            .into_iter()
+                            .flat_map(|block| {
+                                let publisher = block.publisher;
+                                block
+                                    .sigils
+                                    .into_iter()
+                                    .map(move |sigil| (sigil, publisher))
+                            })
+                            .collect(),
+                        None => continue,
+                    },
+                };
+            for (sigil, publisher) in &sigils {
+                let Some(root) = accepted_root(&SigilRecord::of(sigil, *publisher)) else {
                     continue;
                 };
                 let root = hex::encode(root.digest());

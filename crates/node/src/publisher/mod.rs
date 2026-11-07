@@ -25,6 +25,19 @@
 //!   byte. The ledger never rolls back, and a bundle ingested a second time
 //!   changes nothing.
 //!
+//! # Validator sequencing
+//!
+//! Under [`Sequencing::Validator`] the node's validator is the sequencer,
+//! and the publisher runs its side. It admits sigils as above but answers
+//! with the validator's receipt ([`ValidatorKey::receipt`]).
+//! [`Publisher::sequence`], run every minimum block time, orders the queue
+//! into the next ledger block and signs its root, so every co-located
+//! service serves it at once. The block is logged in full before the ledger
+//! checkpoints it, so a crash in between replays it on restart. Flushing then
+//! posts every block not yet posted in one [`Batch`], with one batch in
+//! flight at a time: about one per DA block. A batch the DA layer loses is
+//! posted again, byte for byte, like a bundle.
+//!
 //! The flow is queue → bundle → publish: [`Publisher::submit`] queues;
 //! [`Publisher::next_bundle`] signs the next bundle once the previous one has
 //! been ingested; [`Publisher::flush`] (or the node's flush loop) republishes
@@ -41,11 +54,14 @@ use glass_core::claim::sigil::{
     Nullifier, PublisherKey, Sigil, Signature, decode_bundle, encode_bundle,
 };
 use glass_core::hash::{Digest, hash_bytes};
+use glass_core::ledger::batch::{Batch, L2Block};
 use glass_core::ledger::{
     BlockOutcome, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, SigilStore, share,
 };
 use glass_core::parameters::Consensus;
+use glass_core::parameters::Sequencing;
 use glass_core::resource::id::PublicKey;
+use glass_core::validator::ValidatorKey;
 
 pub mod server;
 
@@ -54,6 +70,16 @@ pub mod server;
 /// header when its anchor differs from its neighbour's, so the worst case is
 /// 161 bytes each.
 pub const MAX_BUNDLE_SIGILS: usize = 2000;
+
+/// The most bytes one batch takes under validator sequencing: what always
+/// fits one DA payload. A block of [`MAX_BUNDLE_SIGILS`] fits on its own.
+pub const MAX_BATCH_BYTES: usize = 360_000;
+
+const _: () = assert!(
+    3 + glass_core::ledger::batch::BLOCK_OVERHEAD
+        + MAX_BUNDLE_SIGILS * glass_core::claim::sigil::SIGIL_BYTES
+        <= MAX_BATCH_BYTES
+);
 
 /// Basename of the queue file in the publisher's data directory.
 const QUEUE_FILE: &str = "queue.bin";
@@ -143,7 +169,11 @@ struct Published<H> {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 enum Event<H> {
-    /// A bundle was signed: the bundle in flight until `Ingested`.
+    /// Under validator sequencing, a block was sequenced and signed: logged
+    /// before the ledger checkpoints it.
+    Sequenced { block: String },
+    /// A bundle was signed (under validator sequencing, a batch was
+    /// built): the payload in flight until `Ingested`.
     Published { bytes: String },
     /// A transaction carrying it was sent.
     Broadcast { bid: String, handle: H },
@@ -167,6 +197,14 @@ pub struct Publisher<D: NullifierDa, S: SigilStore = Pruned> {
     da: D,
     /// The identity this publisher signs its bundles with.
     key: PublisherKey,
+    /// Who orders sigils into ledger blocks: the ledger's consensus mode.
+    sequencing: Sequencing,
+    /// Under validator sequencing, the co-located validator's key, which
+    /// signs receipts and blocks ([`Self::sequencing_with`]).
+    validator_key: Option<ValidatorKey>,
+    /// Under validator sequencing, blocks sequenced but in no batch yet,
+    /// oldest first.
+    unposted: Vec<L2Block>,
     /// Sigils accepted but not yet in a bundle, in acceptance order.
     queue: Vec<Sigil>,
     /// Every bundle published, oldest first.
@@ -229,15 +267,40 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             config.max_bundle_size > 0,
             "bundles must hold at least one sigil"
         );
+        let sequencing = validator.lock().unwrap().config().consensus.sequencing;
         Self {
             config,
             da,
             key,
+            sequencing,
+            validator_key: None,
+            unposted: Vec::new(),
             queue: Vec::new(),
             published: Vec::new(),
             dir: None,
             validator,
         }
+    }
+
+    /// Under validator sequencing, the co-located validator's key, which
+    /// signs this publisher's receipts and the blocks it sequences. Set it
+    /// before [`Self::persist`], which may replay logged blocks.
+    ///
+    /// # Panics
+    /// Under L1 sequencing, or if `key` is not the ledger's pinned validator.
+    pub fn sequencing_with(mut self, key: ValidatorKey) -> Self {
+        assert_eq!(
+            self.sequencing,
+            Sequencing::Validator,
+            "only validator sequencing signs with the validator key"
+        );
+        assert_eq!(
+            self.validator.lock().unwrap().config().validator,
+            Some(key.public()),
+            "the validator key is the ledger's pinned validator"
+        );
+        self.validator_key = Some(key);
+        self
     }
 
     /// Keep the queue and the publication log in `dir` from now on, first
@@ -282,6 +345,9 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             Err(e) => return Err(e),
         }
         self.dir = Some(dir.to_path_buf());
+        if self.sequencing == Sequencing::Validator {
+            return self.recover_sequenced();
+        }
         // The log notes a bundle ingested just before the ledger checkpoints
         // the block, so after a crash in between it is ahead of the ledger;
         // and a crash after the checkpoint but before the note leaves it
@@ -319,6 +385,39 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         Ok(())
     }
 
+    /// Under validator sequencing, after a restart: a block logged but not
+    /// yet checkpointed by the ledger is applied again, and the queue loses
+    /// the sigils a logged block already holds. Whether a batch landed is
+    /// the log's to say, so nothing else is reconciled.
+    fn recover_sequenced(&mut self) -> io::Result<()> {
+        let shared = self.validator.clone();
+        let mut ledger = shared.lock().unwrap();
+        let mut applied = false;
+        for block in &self.unposted {
+            if block.ordinal == ledger.history_leaf_count() {
+                ledger
+                    .apply_block(block)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                applied = true;
+            }
+        }
+        if applied {
+            ledger.checkpoint()?;
+        }
+        drop(ledger);
+        let sequenced: Vec<Sigil> = self
+            .unposted
+            .iter()
+            .flat_map(|block| block.sigils.iter().copied())
+            .collect();
+        let before = self.queue.len();
+        self.queue.retain(|sigil| !sequenced.contains(sigil));
+        if self.queue.len() != before {
+            self.save_queue();
+        }
+        Ok(())
+    }
+
     /// Apply a log event to the in-memory record.
     fn apply(&mut self, event: Event<D::Handle>) {
         fn find<'a, H>(
@@ -329,8 +428,17 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             published.iter_mut().rev().find(|p| p.bid[..] == bid[..])
         }
         match event {
+            Event::Sequenced { block } => {
+                let bytes = hex::decode(block).expect("the log holds hex blocks");
+                self.unposted
+                    .push(L2Block::decode(&bytes).expect("the log holds this validator's blocks"));
+            }
             Event::Published { bytes } => {
                 let bytes = hex::decode(bytes).expect("the log holds hex bundles");
+                if let Some(batch) = Batch::decode(&bytes) {
+                    let last = batch.blocks.last().expect("a batch holds a block").ordinal;
+                    self.unposted.retain(|block| block.ordinal > last);
+                }
                 self.published.push(Published {
                     bid: hash_bytes(&bytes),
                     bytes,
@@ -464,6 +572,11 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     }
 
     fn in_flight_sigils(&self) -> Option<Vec<Sigil>> {
+        // Under validator sequencing a batch's sigils are in the ledger
+        // already, so the ledger answers for them.
+        if self.sequencing == Sequencing::Validator {
+            return None;
+        }
         let in_flight = self.in_flight()?;
         Some(
             decode_bundle(&in_flight.bytes)
@@ -495,7 +608,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             .find(|held| held.nullifier() == nullifier)
         {
             return if *held == sigil {
-                Ok(self.key.receipt(&sigil))
+                Ok(self.receipt(&sigil))
             } else {
                 Err(SubmitError::Conflict)
             };
@@ -518,9 +631,11 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         // The bundles ingested before this sigil's: the one in flight, then
         // one per full `max_bundle_size` of the queue ahead of it. Each adds
         // at most one ledger block, and nothing else adds any, so the anchor
-        // must stay among the last `A` roots that many blocks on.
-        let ahead = u64::from(self.in_flight().is_some())
-            + (self.queue.len() / self.config.max_bundle_size) as u64;
+        // must stay among the last `A` roots that many blocks on. Under
+        // validator sequencing nothing in flight is still to land: only the
+        // blocks sequenced from the queue ahead of it count.
+        let in_flight = self.sequencing == Sequencing::L1 && self.in_flight().is_some();
+        let ahead = u64::from(in_flight) + (self.queue.len() / self.config.max_bundle_size) as u64;
         let age = validator.history_leaf_count() - anchor;
         if ahead + age > u64::from(self.config.max_anchor_age) - 1 {
             return Err(SubmitError::Backlogged);
@@ -528,7 +643,60 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         drop(validator);
         self.queue.push(sigil);
         self.save_queue();
-        Ok(self.key.receipt(&sigil))
+        Ok(self.receipt(&sigil))
+    }
+
+    /// The receipt for an admitted `sigil`: signed by the publisher under L1
+    /// sequencing, by the validator under validator sequencing.
+    fn receipt(&self, sigil: &Sigil) -> Signature {
+        match &self.validator_key {
+            Some(key) => key.receipt(sigil),
+            None => self.key.receipt(sigil),
+        }
+    }
+
+    /// The key a receipt from this publisher verifies under.
+    pub fn receipt_pubkey(&self) -> PublicKey {
+        match &self.validator_key {
+            Some(key) => PublicKey(key.public()),
+            None => self.key.public(),
+        }
+    }
+
+    /// Under validator sequencing, order the front of the queue, up to
+    /// `max_bundle_size` sigils, into the next ledger block and sign its
+    /// root: what the node runs every minimum block time. The block is
+    /// logged, then checkpointed, while the ledger is held, so no service
+    /// shows its root before a restart could replay it. Sigils the rules
+    /// now refuse are dropped; `None` if the queue was empty or nothing in
+    /// it is still admissible.
+    ///
+    /// # Panics
+    /// Without the validator key ([`Self::sequencing_with`]).
+    pub fn sequence(&mut self) -> Option<L2Block> {
+        let key = self
+            .validator_key
+            .clone()
+            .expect("validator sequencing needs the validator key");
+        if self.queue.is_empty() {
+            return None;
+        }
+        let take = self.queue.len().min(self.config.max_bundle_size);
+        let shared = self.validator.clone();
+        let mut ledger = shared.lock().unwrap();
+        let block = ledger.sequence_block(self.key.public(), &self.queue[..take], &key);
+        if let Some(block) = &block {
+            self.record(Event::Sequenced {
+                block: hex::encode(block.encode()),
+            });
+            if let Err(e) = ledger.checkpoint() {
+                fatal("checkpointing a sequenced block", e);
+            }
+        }
+        drop(ledger);
+        self.queue.drain(..take);
+        self.save_queue();
+        block
     }
 
     /// Republish whatever the DA layer lost, then publish the next bundle if
@@ -587,6 +755,9 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// published, returning its bid and bytes. `None` while the previous
     /// bundle is not yet ingested, or when the queue is empty.
     pub fn next_bundle(&mut self) -> Option<(Digest, Vec<u8>)> {
+        if self.sequencing == Sequencing::Validator {
+            return self.next_batch();
+        }
         if self.in_flight().is_some() || self.queue.is_empty() {
             return None;
         }
@@ -598,6 +769,28 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         });
         self.queue.drain(..take);
         self.save_queue();
+        Some((hash_bytes(&bytes), bytes))
+    }
+
+    /// Under validator sequencing, the next batch: every sequenced block
+    /// not posted yet, as many as fit [`MAX_BATCH_BYTES`], once nothing is
+    /// in flight. Logged before it is returned, like a bundle.
+    fn next_batch(&mut self) -> Option<(Digest, Vec<u8>)> {
+        if self.in_flight().is_some() || self.unposted.is_empty() {
+            return None;
+        }
+        let mut blocks: Vec<L2Block> = Vec::new();
+        for block in &self.unposted {
+            blocks.push(block.clone());
+            if Batch::encoded_len(&blocks) > MAX_BATCH_BYTES && blocks.len() > 1 {
+                blocks.pop();
+                break;
+            }
+        }
+        let bytes = Batch { blocks }.encode();
+        self.record(Event::Published {
+            bytes: hex::encode(&bytes),
+        });
         Some((hash_bytes(&bytes), bytes))
     }
 
@@ -942,6 +1135,67 @@ mod tests {
         scan(&mut publisher, 0);
         assert_eq!(publisher.flush().await.unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A validator-sequencing publisher over a ledger in `ledger_dir` and
+    /// its log in `log_dir`.
+    fn sequencing_publisher(
+        da: &MemoryDa,
+        ledger_dir: &Path,
+        log_dir: &Path,
+    ) -> Publisher<MemoryDa> {
+        use glass_core::ledger::LedgerConfig;
+        use glass_core::parameters::Consensus;
+        use glass_core::testing::{test_publisher, test_validator};
+        let ledger = Ledger::open(
+            LedgerConfig {
+                consensus: Consensus::new(MAX_ANCHOR_AGE, 200)
+                    .with_sequencing(Sequencing::Validator),
+                publisher: Some(test_publisher().public()),
+                validator: Some(test_validator().public()),
+                ..LedgerConfig::new(200)
+            },
+            ledger_dir.to_path_buf(),
+        )
+        .unwrap();
+        let mut publisher =
+            Publisher::with_ledger(da.clone(), config(8), test_publisher(), share(ledger))
+                .sequencing_with(test_validator());
+        publisher.persist(log_dir).unwrap();
+        publisher
+    }
+
+    /// Under validator sequencing a block is logged in full before the
+    /// ledger checkpoints it: a ledger that lost the block (as after a crash
+    /// between the two) gets it back from the log on restart, and the queue
+    /// no longer holds its sigils. Blocks not yet posted are posted after
+    /// the restart.
+    #[tokio::test]
+    async fn a_sequenced_block_survives_a_restart() {
+        let base = std::env::temp_dir().join(format!("glass-sequencing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (log, ledger_dir, lost) = (base.join("log"), base.join("ledger"), base.join("lost"));
+        let da = MemoryDa::default();
+        let root = {
+            let mut publisher = sequencing_publisher(&da, &ledger_dir, &log);
+            publisher.submit(sigil(1)).unwrap();
+            publisher.submit(sigil(2)).unwrap();
+            let block = publisher.sequence().unwrap();
+            assert_eq!(publisher.pending(), 0);
+            block.root
+        };
+        // Reopened over a ledger that never checkpointed the block.
+        let publisher = sequencing_publisher(&da, &lost, &log);
+        assert_eq!(publisher.validator().lock().unwrap().root(), root);
+        assert_eq!(publisher.pending(), 0);
+        drop(publisher);
+        // Reopened over the ledger that has it: nothing to replay, and the
+        // block, never posted, goes out in a batch.
+        let mut publisher = sequencing_publisher(&da, &ledger_dir, &log);
+        assert_eq!(publisher.validator().lock().unwrap().root(), root);
+        assert_eq!(publisher.flush().await.unwrap().len(), 1);
+        assert!(publisher.flush().await.unwrap().is_empty(), "in flight");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// The bound refuses exactly what could not land in time: every one of
