@@ -218,6 +218,24 @@ request for another network, and also accepts a bare 64-hex address as a
 request with no courier, amount or memo. Without a courier the payer hands
 the coin proof over itself.
 
+## Account backups
+
+A wallet's encrypted backup at a courier ([wallet](wallet.md#backup-and-restore))
+uses three more tags, all hashed with `hash_bytes` from the seed alone or
+over the upload (`IDSeed::{backup_key, backup_cipher_key}`,
+`glass_core::backup`; pinned in tests):
+
+```
+backup key        = H(0x08 ‖ seed)                          // its x-only key names the backup
+backup cipher key = H(0x09 ‖ seed)
+upload message    = H(0x0a ‖ key ‖ previous ‖ H(backup))    // 1 + 3 × 32 bytes, signed BIP340
+```
+
+The stored backup is a 24-byte nonce and the XChaCha20-Poly1305 ciphertext,
+with the key as associated data, of the bincode `{ format, account }`: the
+keyfile format and the keyfile's account record, without the seed or its
+entropy. No node or relation reads any of it.
+
 ## Hashing
 
 - **Hashing is MORPS Keccak everywhere** — `crates/core/src/hash.rs` (`hash_bytes` /

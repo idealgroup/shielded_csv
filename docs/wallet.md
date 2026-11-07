@@ -1,6 +1,7 @@
 # Wallet state and payment lifecycle
 
-Read for account keys, signing retries, recovery, or wallet service changes.
+Read for account keys, signing retries, recovery, backups, or wallet service
+changes.
 See [payment objects](protocol.md) for coin commitments.
 
 `WalletService` (`crates/wallet/src/service.rs`) is the wallet SDK the CLI and
@@ -177,12 +178,13 @@ land in before its anchor goes stale. No other path
 re-signs a state, at any rotation index.
 
 The keyfile (format-versioned; `Wallet::from_keyfile` refuses another
-version) stores the committed `AccountState` whole, plus the wallet-only
-material around it (seed, the BIP39 entropy it derives from, rotation index,
-state blind, ID accumulator, issued-address counter, the pending sigil with
-the exclusion range it was signed on, the account validity proof, the
-transfer history, and the plaintext received and sent coins behind the
-state's accumulator roots). Keys, salt and address blinds re-derive from the
+version) stores the seed, the BIP39 entropy it derives from, and the account
+record: the committed `AccountState` whole, plus the wallet-only material
+around it (rotation index, state blind, ID accumulator, issued-address
+counter, the pending sigil with the exclusion range it was signed on, the
+account validity proof, the transfer history, the plaintext received and sent
+coins behind the state's accumulator roots, and a revision counting the
+saves). Keys, salt and address blinds re-derive from the
 seed, bound accumulator, and counters; pending state and coin witnesses do
 not, and must be preserved. On disk, `FileStorage` writes a temporary file,
 syncs it, and renames it over the keyfile, so a crash cannot leave a truncated
@@ -194,11 +196,12 @@ are created mode 0600, in directories created 0700), and there is no integrity
 check beyond the format version. Anyone who can read the file owns the account,
 so back it up to media with the same protection. The browser wallet stores the
 same bytes as hex in the page's `localStorage`, readable by any script on the
-origin. A browser wallet holds a Web Lock for each call into it, and a tab first
+origin. (The courier backup, below, is encrypted, but holds no seed.) A browser wallet holds a Web Lock for each call into it, and a tab first
 opens the wallet again from a keyfile another tab saved since (kept in IndexedDB
 as well, which every tab reads alike), so tabs share one wallet and none saves
-over another's state, as the lock file ensures for processes. A mnemonic alone
-is not full wallet recovery. `Wallet::build` reconstructs identity and
+over another's state, as the lock file ensures for processes. The 12 words alone restore the wallet only through its backup
+([Backup and restore](#backup-and-restore)): they cannot re-derive the ID
+accumulator the account binds. `Wallet::build` reconstructs identity and
 keys, checks coin roots and the finalised watermark, and refuses a pending sigil
 whose pubkey, commitment, or anchor differs from the stored state. This field
 check does not itself verify the pending signature. `ratchet` later matches the
@@ -272,3 +275,94 @@ freshly-random per-finalisation key is a separate, unaddressed divergence. As wi
 everything PCD-shaped here, nothing *enforces* these derivations (`Sigil::verify`
 only checks a signature by whatever key signed); this makes the data flow carry the
 right witnesses for a real circuit.
+
+## Backup and restore
+
+The account is backed up, encrypted, at a courier after every change, so the
+12 words alone restore it (`crates/wallet/src/{wallet,service}.rs`,
+`crates/core/src/backup.rs`).
+
+**What it holds.** The backup is the keyfile's account record — the bound ID
+accumulator, the account state and its validity proof, the plaintext coins
+behind the accumulator roots, the pending sigil with its exclusion range and
+receipt, the rotation index, state blind, issued-address counter, history and
+revision — and never the seed, the BIP39 entropy or any private key: the keys,
+salt and address blinds re-derive from the seed and the record
+(`Wallet::seal_backup`; a test checks the plaintext holds none of them). Its
+plaintext is versioned by the keyfile format; a backup in an older format
+does not restore (`WalletError::OlderBackup`), and the next upload replaces
+it.
+
+**Size.** A courier keeps backups up to 1 MiB (`MAX_BACKUP_BYTES`). Each
+payment adds about 200 bytes (its coin, its ratchet, its history row), so
+some 4,000 payments fill it. The history is not needed to resume, only the
+coins and ratchets are, but it stays in the backup, since a restored wallet
+is expected to show it. A backup over the limit is refused (`413`,
+`Error::BackupTooLarge`), which the CLI warns of after each command and the
+web app shows as "Not backed up"; the keyfile still holds the whole wallet.
+The service then reports that error without sealing or uploading the backup
+again until the wallet next changes.
+
+**Keys.** From the seed alone, not the accumulator, so the words find the
+backup that holds the accumulator: a backup signing key
+`H(0x08 ‖ seed)` (`IDSeed::backup_key`), whose x-only public key names the
+backup, and a cipher key `H(0x09 ‖ seed)` (`IDSeed::backup_cipher_key`). One
+seed has one backup.
+
+**Encryption.** XChaCha20-Poly1305 under the cipher key, a fresh random
+24-byte nonce per backup, and the backup's public key as associated data; the
+stored bytes are the nonce and the ciphertext.
+
+**Upload.** Each save counts a revision and marks the backup due, as does
+the start of each session.
+`WalletService::back_up` uploads it to the network's backup courier
+(`Network::backup`; the CLI's courier, the web app's `network.json` courier
+whichever courier the user names) with `PUT /backup/{key}` ([API](../API.md#courier)):
+the hash of the backup it replaces (all zero for the first), a BIP340
+signature by the backup key over `H(0x0a ‖ key ‖ previous ‖ H(backup))`, and
+the backup. The courier replaces only the backup the upload names, so an
+older signed upload (the backups are public) cannot be replayed over a newer
+one. Like `announce`, `back_up` is best effort and kept out of the payment
+flows, so a slow courier never holds a payment up: the CLI calls it after each
+command, the web app after each background cycle (but not for the wallet its
+login screen makes ahead, until Create takes it), and a failed upload is tried
+again on the next call. The courier keeps a backup for a year after its last
+upload, so the upload each session starts with keeps the backup of a wallet
+that has not changed. A session first reads the backup the courier holds
+(a new wallet skips this). When the courier holds another backup than the one
+named (`409`), the wallet reads it and replaces it, once, only if it decrypts
+to this wallet or an earlier state of it (`Wallet::precedes`: the same account,
+fewer saves, every ratchet, coin, address and transfer it records also
+recorded here), or opens under this seed but holds an older format (an older
+version's backup, `WalletError::OlderBackup`); anything else — a copy of the
+wallet that moved on its own way, a newer format, or a backup of this format
+that does not decode — is
+`Error::BackupConflict`, and the backup is left in place. `precedes` orders
+compatible copies by their saves alone and does not compare the ledger state
+ℓ, so of two copies that diverged only in ways it allows (one moved ℓ up,
+the other saved more often, issuing addresses, say), the one with more saves
+replaces the other's backup though its ℓ is older: the backup's ℓ goes back.
+Nothing is lost: each copy keeps its own keyfile, a stale ℓ is sound, and
+the next ledger state update moves it up again. The CLI warns of a failed
+upload after each command, and the web app shows "Not backed up" with the
+reason until an upload succeeds.
+
+**Restore.** `WalletService::restore` takes the words, fetches the backup
+their key names, decrypts it, and rebuilds the wallet through
+`Wallet::build`, as a keyfile is checked: identity, keys and addresses
+re-derive from the seed and the backup's accumulator. The CLI's
+`wallet restore` reads the words from stdin; the web login's "I already have a
+wallet" restores this way and says when there is no backup.
+
+**Trust.** The courier sees the backup's public key and ciphertext, its size,
+and when it changes, so it can tell how often an account changes, but not the
+account, its addresses or its balance. It can withhold or lose a backup, or
+serve an older one it kept. That restores an older state of the account: coins
+received since are missing until their proofs are received again, and once the
+newer state has published a sigil, the older one cannot spend, since its
+next key is already spent and its exclusion check fails. Backups are not
+priced, so anyone can fill the courier's backup cap, after which new backups
+are refused (`507`) until some expire; the cap is apart from the mailboxes',
+so this never stops deliveries. A wallet no session opens for a year loses its
+backup; its keyfile, or a saved copy of it, still holds the whole wallet. The
+web app also asks the browser to keep its storage (`navigator.storage.persist()`).

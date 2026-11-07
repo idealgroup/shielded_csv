@@ -108,6 +108,8 @@ are 64-character hex digests; an entry's id is the hash of its raw body.
 | `POST /{address}` | Octet-stream body; `201` new or `200` already held, JSON `{ id, new }`. `400` bad address or empty body; `413` body over `MAX_PROOF_BYTES`; `507` mailbox or store full; `500` I/O error. |
 | `GET /{address}` | `200`, JSON `{ entries: [{ id, size, posted_at }] }`, oldest first; an unknown mailbox is empty. `400` bad address; `500` I/O error. |
 | `GET /{address}/{id}` | `200` octet-stream bytes or `404` absent/expired. `400` bad address or id; `500` I/O error. |
+| `PUT /backup/{key}` | Octet-stream body: the 32-byte hash of the backup it replaces (all zero for the first), a 64-byte BIP340 signature by `key`, then the backup. `204` stored; `400` bad key or short body; `403` bad signature; `409` the courier holds another backup than the one named; `413` backup over `MAX_BACKUP_BYTES`; `507` backup cap reached; `500` I/O error. |
+| `GET /backup/{key}` | `200` octet-stream backup or `404` none or expired. `400` bad key; `500` I/O error. |
 
 `MAX_PROOF_BYTES` is 512 KiB. Defaults are 64 entries per mailbox, 1 GiB
 store-wide, and a 7-day TTL, configurable through `[courier] mailbox_cap`,
@@ -122,6 +124,22 @@ Hand each payer its own address (`wallet address --new`). Posting is open and
 unpriced, so anyone can fill the store, after which deliveries are refused
 (`507`) until entries expire. A wallet pulling lists every address it has
 issued from one client, so the courier can link them.
+
+It also keeps one account backup per key, for a wallet's encrypted backup
+([wallet](docs/wallet.md#backup-and-restore)). `{key}` is a 64-character hex
+x-only public key. An upload is signed over
+`H(0x0a ‖ key ‖ previous ‖ H(backup))` (`glass_core::backup`), and replaces
+the backup held only when `previous` is the hash (`hash_bytes`) of that
+backup, so a signed upload cannot be replayed once another has replaced it,
+and of two writers only the one that read the latest wins. Replacement is
+atomic (temporary file, sync, rename). `MAX_BACKUP_BYTES` is 1 MiB. Backups
+count against a cap of their own, apart from the mailboxes', so they cannot
+crowd deliveries out: 256 MiB by default (`[courier] backup_cap_mb`), each
+backup at least 4 KiB. A backup expires a year after its last upload
+(`backup_ttl_days`, default 365), checked on access and by the hourly sweep;
+an upload over the backup held, even of the same backup, keeps it another
+year, and once expired it is as though none was held. The courier sees only
+the key and the ciphertext; anyone can read a backup.
 
 Besides proofs, a payer posts an announcement to the payee's mailbox once the
 publisher has accepted its sigil — the payment's coin code (identifier, payee,

@@ -12,7 +12,8 @@
 //   recipient's cycle pulls its addresses' mailboxes from its courier and
 //   credits what verifies;
 // - the keyfile (the whole wallet, mnemonic included) is kept by the wasm
-//   wallet itself, in localStorage.
+//   wallet itself, in localStorage; the account without the seed is backed
+//   up, encrypted, at the network's courier, so the 12 words alone restore it.
 //
 // Calls into the wasm wallet are serialised here: the wasm makes its async
 // calls take turns, but a plain call made while one is in flight throws
@@ -35,6 +36,9 @@ const network = JSON.parse(document.getElementById("network").textContent);
 const COURIER_KEY = "glass_courier";
 const COURIERS_KEY = "glass_couriers";
 const DEFAULT_COURIER = network.courier ?? null;
+// The account's encrypted backup stays at the network's courier whichever
+// courier the user names: it is where the words alone find it.
+network.backup = DEFAULT_COURIER;
 try {
   const chosen = JSON.parse(localStorage.getItem(COURIER_KEY));
   if (chosen && "courier" in chosen) network.courier = chosen.courier;
@@ -61,6 +65,11 @@ let queue = Promise.resolve();
 let backgroundTimer = null;
 let backgroundRun = 0;
 const eventSubscribers = new Set();
+// Whether the wallet here is the user's, and so backed up: the one made
+// ahead on the login screen is not until Create takes it (`startBackups`).
+let backups = false;
+// Why the last backup failed, until one succeeds; null when it did not.
+let backupFailure = null;
 
 function isLocalDebugOrigin() {
   const host = globalThis.location?.hostname || "";
@@ -252,12 +261,37 @@ function startBackground() {
     const last = Number(localStorage.getItem(CYCLED_KEY)) || 0;
     if (document.visibilityState === "visible" || Date.now() - last > 3 * BACKGROUND_MS) {
       await cycle().catch(() => {});
+      // Whatever changed since the last cycle, this one's changes included.
+      if (backups) await backUp();
       localStorage.setItem(CYCLED_KEY, String(Date.now()));
     }
     if (run === backgroundRun) backgroundTimer = setTimeout(tick, BACKGROUND_MS);
   };
   tick();
   emitWalletEvent({ type: "stream_connected" });
+}
+
+// Back the wallet up; why it failed is kept (`backupError`) until an upload
+// succeeds.
+async function backUp() {
+  const failure = await serialized(() => requireWallet().back_up()).then(
+    () => null,
+    (e) => String(e?.message || e),
+  );
+  if (failure !== backupFailure) {
+    backupFailure = failure;
+    emitWalletEvent({ type: "backup_changed" });
+  }
+}
+
+// Why the wallet is not backed up, or null.
+function backupError() {
+  return backupFailure;
+}
+
+// The wallet made ahead is the user's now (Create): back it up.
+function startBackups() {
+  backups = true;
 }
 
 function stopBackground() {
@@ -399,9 +433,8 @@ async function createFresh() {
   });
 }
 
-// Unlock: the stored wallet when its words match, else a fresh wallet from
-// the given words. Only the keys derive from the words — an account's
-// balance lives in its keyfile, so this restores an unused account.
+// Unlock: the stored wallet when its words match, else the wallet the words
+// backed up at the courier.
 async function initialize(mnemonic) {
   const stored = await storedMnemonic();
   const words = (mnemonic || stored).trim();
@@ -410,23 +443,41 @@ async function initialize(mnemonic) {
   }
   if (stored && words === stored) {
     await openStored();
-    return { mnemonic: words };
+  } else {
+    await restoreWords(words);
   }
-  throw new Error("Words alone can't restore a balance yet: use the wallet file");
+  backups = true;
+  return { mnemonic: words };
+}
+
+// Restore the wallet `words` backed up at the courier, replacing the one in
+// this browser — on the login screen, the unused wallet made in the
+// background — once the backup is found.
+async function restoreWords(words) {
+  await ensureReady();
+  return serialized(async () => {
+    await GlassWallet.restore(network, words).catch((e) => {
+      throw /no backup/.test(e.message) ? new Error("No backup found for these words") : e;
+    });
+    sessionStorage.removeItem(NEXT_REQUEST_KEY);
+    attach(await GlassWallet.open(network));
+    await issueAhead(wallet);
+  });
 }
 
 // Restore a wallet from its saved file (`saveKeyfile`), replacing the one in
 // this browser — on the login screen, the unused wallet made in the
-// background. The words alone cannot restore a balance; the file can.
+// background.
 async function restoreKeyfile(file) {
   const bytes = new Uint8Array(await file.arrayBuffer());
   await ensureReady();
-  return serialized(async () => {
+  await serialized(async () => {
     GlassWallet.import_keyfile(bytes);
     sessionStorage.removeItem(NEXT_REQUEST_KEY);
     attach(await GlassWallet.open(network));
     await issueAhead(wallet);
   });
+  backups = true;
 }
 
 // The wallet as a file to keep somewhere safe: the share sheet where the
@@ -452,7 +503,10 @@ async function saveKeyfile() {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-async function createWallet() {
+// `ahead`: made on the login screen before the user chose it, and not backed
+// up until Create takes it (`startBackups`).
+async function createWallet({ ahead = false } = {}) {
+  if (!ahead) backups = true;
   await ensureReady();
   try {
     const created = await createFresh();
@@ -474,6 +528,7 @@ function storedIsUnreadable() {
 }
 
 async function unlockStored() {
+  backups = true;
   await ensureReady();
   if (!GlassWallet.exists()) return { unlocked: false };
   try {
@@ -721,6 +776,7 @@ ensureReady().catch(() => {});
 
 export {
   DEMO_STARTING_BALANCE,
+  backupError,
   coinProof,
   createLightningInvoice,
   createRequest,
@@ -743,6 +799,7 @@ export {
   announce,
   pay,
   shareProof,
+  startBackups,
   storedMnemonic,
   subscribeEvents,
   takeIssuedRequest,
