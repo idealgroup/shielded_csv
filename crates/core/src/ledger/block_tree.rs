@@ -54,7 +54,7 @@ pub struct BlockTreeProof {
 impl BlockTreeProof {
     /// The leaf's index in the tree's heap-ordered node array.
     fn node_index(&self) -> Option<u32> {
-        (self.index < self.leaf_count).then(|| self.leaf_count - 1 + self.index)
+        (self.index < self.leaf_count).then(|| (self.leaf_count - 1).checked_add(self.index))?
     }
 }
 

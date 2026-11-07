@@ -53,6 +53,8 @@ cd web && npm start
 
 Open http://localhost:3000. `client/network.json` points the wallet at that node and its courier; it is built into `dist/index.html`, so rebuild after editing it.
 
+The wallet keeps its keyfile, seed included, as hex in the page's `localStorage`, unencrypted. Any script that runs on the origin can read it, and clearing site data deletes the account. See [the wallet docs](../docs/wallet.md) for what the keyfile holds and why a mnemonic alone does not restore it.
+
 ## Deploy
 
 [The deploy workflow](../.github/workflows/deploy.yml) builds the app with the node and rolls both out to the demo host; units and Caddyfile are in [`deploy/`](../deploy).

@@ -34,7 +34,8 @@ enable = true
 # the DA funding `secret` and from `[validator] secret`. Unset uses the public
 # demo key, which anyone with the repository can sign with: the node then pins a
 # publisher that is not permissioned, and warns at startup.
-#secret = "3333333333333333333333333333333333333333333333333333333333333333"
+# (Uncommented, this is the demo key itself; `pubkey` below is its public key.)
+#secret = "2222222222222222222222222222222222222222222222222222222222222222"
 # The publisher's public key (hex, x-only): the one publisher whose bundles the
 # ledger accepts. Required on a node that does not publish; derived from
 # `secret` on one that does, which refuses a mismatch. Wallets check the
@@ -58,7 +59,8 @@ enable = true
 # REST API bind address
 addr = "127.0.0.1:8090"
 # Retention B': how many recent nullifier-bearing blocks the vRPC keeps in full,
-# which bounds how far back it can serve proofs; at least B, typically 2 * B
+# which bounds how far back it can serve proofs; at least B (the node refuses
+# less), typically 2 * B
 retention = 400
 # State directory; leave unset with da = "memory" (see [publisher])
 #data_dir = ".data/vrpc"

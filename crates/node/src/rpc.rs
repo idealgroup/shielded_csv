@@ -5,6 +5,7 @@
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use tower_http::cors::CorsLayer;
+use tower_http::timeout::TimeoutLayer;
 
 /// Bincode content-type for the binary proof/root endpoints.
 pub const OCTET_STREAM: (header::HeaderName, &str) =
@@ -47,4 +48,13 @@ fn parse_hex32(s: &str, what: &str) -> Result<[u8; 32], Response> {
 /// router allows cross-origin `GET`/`POST` with any headers.
 pub fn cors() -> CorsLayer {
     CorsLayer::permissive()
+}
+
+/// The longest a request may take end to end before it is answered with
+/// `503`. Every router applies it, so a client that trickles its request or
+/// never reads its response cannot hold a connection open indefinitely.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub fn timeout() -> TimeoutLayer {
+    TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, REQUEST_TIMEOUT)
 }
