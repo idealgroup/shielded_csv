@@ -60,7 +60,12 @@ pub struct Transfer {
     /// For a sent payment, the courier its proof goes to — the one its
     /// request named, or the payer's choice for a bare address. `None` for a
     /// received coin, or a payment whose proof the sender hands over itself.
+    /// What delivers on its own: every confirmed payment with one goes there.
     pub courier: Option<String>,
+    /// For a sent payment, the courier its payment request named, kept even
+    /// when the payer chose a file instead: the default for a `deliver` that
+    /// names no destination. Nothing delivers to it on its own.
+    pub request_courier: Option<String>,
 }
 
 impl Transfer {

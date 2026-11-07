@@ -439,6 +439,9 @@ fn history(wallet: &WalletService) {
         if let Some(link) = wallet.explorer_url(t).or_else(|| t.txid.clone()) {
             println!("{:>3}  {link}", "");
         }
+        if let Some(courier) = t.courier.as_ref().or(t.request_courier.as_ref()) {
+            println!("{:>3}  courier {courier}", "");
+        }
     }
 }
 
@@ -586,6 +589,7 @@ async fn create_coin(
 
 async fn publish(wallet: &mut WalletService) -> anyhow::Result<()> {
     let published = wallet.publish().await?;
+    wallet.announce().await;
     print_published(&mut std::io::stdout(), &published)?;
     println!("run `ratchet` once it lands; the coins it carries are transferable after that");
     Ok(())
@@ -639,7 +643,7 @@ async fn ratchet(wallet: &mut WalletService) -> anyhow::Result<()> {
                     t.id,
                     t.amount.0,
                     hex::encode(t.counterparty.to_bytes()),
-                    match &t.courier {
+                    match t.courier.as_ref().or(t.request_courier.as_ref()) {
                         Some(_) => format!(" — `deliver {}` sends its proof", t.id),
                         None => format!(" — `deliver {} <file>` for a manual handoff", t.id),
                     }
@@ -684,9 +688,15 @@ async fn deliver(
             Destination::Courier(url.to_string())
         }
         Some(path) => Destination::File(path.into()),
-        None => Destination::Courier(transfer.courier.clone().context(
-            "the payee names no courier: give a courier URL, a file, or `-` for stdout",
-        )?),
+        None => Destination::Courier(
+            transfer
+                .request_courier
+                .clone()
+                .or(transfer.courier.clone())
+                .context(
+                    "the payee names no courier: give a courier URL, a file, or `-` for stdout",
+                )?,
+        ),
     };
     let delivered = wallet.deliver(transfer.id, destination).await?;
     print_delivered(transfer.id, &delivered);
@@ -737,7 +747,13 @@ async fn receive(wallet: &mut WalletService, proof: Option<&str>) -> anyhow::Res
         }
     }
     if pulled {
-        if receipts.received.is_empty() {
+        for incoming in wallet.incoming() {
+            println!(
+                "incoming {} announced by its payer, not yet provable (not in the balance)",
+                incoming.code.amount
+            );
+        }
+        if receipts.received.is_empty() && wallet.incoming().next().is_none() {
             println!("nothing new at the courier");
         }
         if receipts.rejected > 0 {

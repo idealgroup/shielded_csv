@@ -17,6 +17,7 @@ use glass_core::parameters::{
 use glass_core::resource::value::Value;
 use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{Vrpc, VrpcConfig};
+use glass_core::wire;
 use glass_node::courier::{CourierLimits, CourierStore};
 use glass_node::da::memory::MemoryDa;
 use glass_node::da::{NullifierDa, NullifierScanner};
@@ -24,6 +25,7 @@ use glass_node::publications::{PublicationIndex, PublishedBlock};
 use glass_node::publisher::{Publisher, PublisherConfig};
 use glass_node::testing::spawn_router;
 use glass_node::validator::{Attestations, ValidatorLedger};
+use glass_wallet::courier::Announcement;
 use glass_wallet::publisher::PublisherStatus;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
@@ -32,7 +34,7 @@ use glass_wallet::service::{
 };
 use glass_wallet::storage::{MemoryStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
-use glass_wallet::{Direction, Network, Status, WalletError, WalletService};
+use glass_wallet::{CoinCode, Direction, Network, Status, WalletError, WalletService};
 
 /// The consensus window every node runs: the smallest window a
 /// network may configure, the maximum anchor age `A`.
@@ -711,6 +713,96 @@ async fn an_empty_store_has_no_wallet() {
 }
 
 #[tokio::test]
+async fn a_preconfirmed_payment_is_announced_to_the_payee() {
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(url),
+        ..nodes.network.clone()
+    };
+    let open = async || {
+        WalletService::create(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+        )
+        .await
+        .unwrap()
+        .0
+    };
+    let mut alice = open().await;
+    let mut bob = open().await;
+    alice.mint(Value(10)).await.unwrap();
+    let request = bob.new_request(None, None).await.unwrap();
+
+    // Accepted by the publisher. A payment that does not wait leaves the
+    // announcement to its caller; then the payee's mailbox holds it, once
+    // however often it is asked for.
+    alice
+        .pay(
+            vec![recipient(&request, Some(3), None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert!(alice.holds_receipt());
+    assert!(courier.list(&request.address, 0).unwrap().is_empty());
+    alice.announce().await;
+    alice.announce().await;
+    assert_eq!(courier.list(&request.address, 0).unwrap().len(), 1);
+
+    // An announcement whose receipt is not the pinned publisher's is ignored.
+    let sigil = *alice.wallet().pending_sigil().unwrap();
+    let forged = Announcement {
+        code: CoinCode {
+            identifier: [9; 32],
+            recipient: request.address.0,
+            amount: 99,
+        },
+        sigil,
+        receipt: PublisherKey::new(SecretKey::from_slice(&[0x44; 32]).unwrap()).receipt(&sigil),
+    };
+    courier
+        .post(
+            &request.address,
+            &wire::encode(&forged),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+
+    // A pull lists the payment as announced, credited with nothing.
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert!(receipts.received.is_empty());
+    assert_eq!(receipts.rejected, 0);
+    let incoming: Vec<_> = bob.incoming().cloned().collect();
+    assert_eq!(incoming.len(), 1);
+    assert_eq!(incoming[0].code, alice.history()[0].coin_code());
+    assert_eq!(bob.balance(), Value(0));
+
+    // Once the sigil lands the proof follows; the coin is credited and the
+    // announcement is gone.
+    nodes.flush_and_scan().await;
+    assert!(matches!(
+        alice.ratchet().await,
+        Ok(RatchetOutcome::Landed(_))
+    ));
+    let courier_url = alice.history()[0].courier.clone().unwrap();
+    alice
+        .deliver(0, Destination::Courier(courier_url))
+        .await
+        .unwrap();
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.received.len(), 1);
+    assert_eq!(bob.balance(), Value(3));
+    assert_eq!(bob.incoming().count(), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn deliver_and_receive_move_proofs_through_the_courier() {
     let mut nodes = Nodes::start().await;
     let (url, courier, dir) = nodes.courier_url().await;
@@ -998,6 +1090,30 @@ async fn pay_waits_for_a_validator_that_is_behind() {
         .unwrap();
     assert!(paid.ratcheted.is_some());
     assert_eq!(alice.history()[0].status, Status::Delivered);
+}
+
+/// A payer who chooses a file over the request's courier keeps that
+/// courier on the payment as the default for a later `deliver`, while
+/// nothing delivers there on its own.
+#[tokio::test]
+async fn a_file_chosen_payment_keeps_the_requests_courier() {
+    let nodes = Nodes::start().await;
+    let (mut alice, _) = nodes.wallet().await;
+    let (bob, _) = nodes.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    let mut to = PaymentRequest::new(Chain::Local, bob.address());
+    to.courier = Some("http://127.0.0.1:9/".into());
+    alice
+        .pay(
+            vec![recipient(&to, Some(3), Some(Destination::FileDownload))],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    let sent = &alice.history()[0];
+    assert_eq!(sent.courier, None);
+    assert_eq!(sent.request_courier, to.courier);
 }
 
 /// A courier that does not take a proof marks the payment

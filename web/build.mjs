@@ -1,0 +1,114 @@
+// Build the web app into dist/: one bundle of the app and the wasm wallet
+// glue, the wasm, and an index.html that preloads them and carries the
+// Tailwind stylesheet and client/network.json inline. Files under
+// dist/assets/ are named by their content hash, so the server lets browsers
+// keep them for good; every text and wasm file also gets .br and .gz siblings
+// for the server to send instead.
+import * as esbuild from "esbuild";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import zlib from "node:zlib";
+
+const DIST = "dist";
+const ASSETS = path.join(DIST, "assets");
+const ENTRY = "client/src/main.jsx";
+
+fs.rmSync(DIST, { recursive: true, force: true });
+fs.mkdirSync(ASSETS, { recursive: true });
+
+const { metafile } = await esbuild.build({
+  entryPoints: [ENTRY],
+  bundle: true,
+  splitting: true,
+  format: "esm",
+  platform: "browser",
+  target: "es2022",
+  minify: true,
+  jsx: "automatic",
+  loader: { ".wasm": "file" },
+  outdir: ASSETS,
+  publicPath: "/assets",
+  entryNames: "[name]-[hash]",
+  chunkNames: "[name]-[hash]",
+  assetNames: "[name]-[hash]",
+  define: { "process.env.NODE_ENV": '"production"' },
+  // The interior components carry Next.js's "use client"; a bundle has no use for it.
+  logOverride: { "module-level-directive": "silent" },
+  metafile: true,
+});
+const outputs = Object.entries(metafile.outputs);
+const url = (file) => "/" + path.relative(DIST, file).split(path.sep).join("/");
+const [entryFile, entry] = outputs.find(([, out]) => out.entryPoint === ENTRY);
+const js = url(entryFile);
+const modulepreload = [entryFile, ...entry.imports.filter((i) => i.kind === "import-statement").map((i) => i.path)]
+  .map((file) => `<link rel="modulepreload" href="${url(file)}">`)
+  .join("\n    ");
+const wasm = url(outputs.find(([file]) => file.endsWith(".wasm"))[0]);
+
+const cssTmp = path.join(DIST, "app.css");
+execFileSync(path.join("node_modules", ".bin", "tailwindcss"), ["-i", "client/src/styles.css", "-o", cssTmp, "--minify"], {
+  stdio: "inherit",
+});
+// Inlined: the first paint then needs no request beyond index.html.
+const css = fs.readFileSync(cssTmp, "utf8");
+fs.rmSync(cssTmp);
+
+// The login screen as static HTML, shown by a first visit before any script.
+const prerenderFile = path.join(DIST, "prerender.mjs");
+await esbuild.build({
+  stdin: {
+    contents: [
+      'import { renderToString } from "react-dom/server";',
+      'import { Login } from "./login.jsx";',
+      'import { NewWalletShell } from "./shell.jsx";',
+      'import { DEMO_STARTING_BALANCE } from "./demo.js";',
+      "export const login = renderToString(<Login onCreate={() => {}} onRestore={async () => {}} />);",
+      "export const walletShell = renderToString(<NewWalletShell balance={DEMO_STARTING_BALANCE} />);",
+    ].join("\n"),
+    resolveDir: "client/src",
+    loader: "jsx",
+  },
+  bundle: true,
+  format: "esm",
+  platform: "node",
+  packages: "external",
+  jsx: "automatic",
+  outfile: prerenderFile,
+  define: { "process.env.NODE_ENV": '"production"' },
+  logOverride: { "module-level-directive": "silent" },
+});
+const { login: prerendered, walletShell } = await import(path.resolve(prerenderFile));
+fs.rmSync(prerenderFile);
+
+const network = JSON.stringify(JSON.parse(fs.readFileSync("client/network.json", "utf8"))).replace(/</g, "\\u003c");
+const html = fs
+  .readFileSync("client/index.html", "utf8")
+  .replace("{{css}}", () => css)
+  .replaceAll("{{js}}", js)
+  .replace("{{modulepreload}}", modulepreload)
+  .replaceAll("{{wasm}}", wasm)
+  .replace("{{network}}", network)
+  .replace("{{prerendered}}", prerendered)
+  .replace("{{walletShell}}", walletShell);
+fs.writeFileSync(path.join(DIST, "index.html"), html);
+
+for (const file of ["manifest.json", "network.json"]) {
+  fs.copyFileSync(path.join("client", file), path.join(DIST, file));
+}
+fs.cpSync("client/images", path.join(DIST, "images"), { recursive: true });
+
+for (const file of fs.readdirSync(DIST, { recursive: true })) {
+  const full = path.join(DIST, file);
+  if (!/\.(html|js|css|json|wasm)$/.test(file)) continue;
+  const content = fs.readFileSync(full);
+  fs.writeFileSync(full + ".br", zlib.brotliCompressSync(content, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 } }));
+  fs.writeFileSync(full + ".gz", zlib.gzipSync(content, { level: 9 }));
+}
+
+for (const file of fs.readdirSync(ASSETS)) {
+  if (!/\.(br|gz)$/.test(file)) {
+    const size = (name) => (fs.statSync(path.join(ASSETS, name)).size / 1024).toFixed(0).padStart(6);
+    console.log(`${file.padEnd(36)} ${size(file)} KiB, brotli ${size(file + ".br")} KiB`);
+  }
+}

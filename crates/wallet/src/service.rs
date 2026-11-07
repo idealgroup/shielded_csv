@@ -33,7 +33,7 @@ use std::time::Duration;
 use secp256k1::XOnlyPublicKey;
 
 use crate::archive::ArchiveClient;
-use crate::courier::{self, CourierClient};
+use crate::courier::{self, Announcement, CourierClient, Mail};
 use crate::publisher::{self, PublisherClient, PublisherStatus};
 use crate::request::{Chain, PaymentRequest, RequestError};
 use crate::rpc;
@@ -601,9 +601,26 @@ pub struct WalletService {
     clock: Option<Clock>,
     listeners: Vec<Listener>,
     seen: HashSet<Digest>,
+    /// Payments announced in this wallet's mailboxes, not yet received.
+    incoming: Vec<Incoming>,
+    /// Coins this session has announced to their payees.
+    announced: HashSet<[u8; 32]>,
     /// Whether the publisher's consensus has matched the [`Network`]'s,
     /// which [`Self::publish`] checks once.
     consensus_checked: bool,
+}
+
+/// A payment its payer announced once the publisher accepted its sigil: the
+/// coin code of an [`Announcement`] found in one of this wallet's courier
+/// mailboxes, whose receipt the pinned publisher key verified. The receipt
+/// does not show the coin is in the sigil, so this is the payer's word,
+/// never credited, until the coin proof arrives and
+/// [`WalletService::receive`] credits the coin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Incoming {
+    pub code: CoinCode,
+    /// When the courier took the announcement, in Unix seconds.
+    pub posted_at: u64,
 }
 
 /// How long [`WalletService::pay`] waits between asks for its sigil.
@@ -674,6 +691,8 @@ impl WalletService {
             clock: default_clock(),
             listeners: Vec::new(),
             seen: HashSet::new(),
+            incoming: Vec::new(),
+            announced: HashSet::new(),
             consensus_checked: false,
         };
         service.persist().await?;
@@ -706,6 +725,8 @@ impl WalletService {
             clock: default_clock(),
             listeners: Vec::new(),
             seen: HashSet::new(),
+            incoming: Vec::new(),
+            announced: HashSet::new(),
             consensus_checked: false,
         })
     }
@@ -741,6 +762,15 @@ impl WalletService {
     /// The transfer history, oldest first.
     pub fn history(&self) -> &[Transfer] {
         self.wallet.history()
+    }
+
+    /// Payments announced in this wallet's mailboxes and not yet received,
+    /// oldest first: what the last courier pulls found, kept for the
+    /// session, never credited (see [`Incoming`]).
+    pub fn incoming(&self) -> impl Iterator<Item = &Incoming> {
+        self.incoming
+            .iter()
+            .filter(|i| !self.wallet.has_received(&i.code.identifier))
     }
 
     /// Whether the publisher's receipt for the pending sigil is held: every
@@ -853,7 +883,7 @@ impl WalletService {
         to: &PaymentRequest,
         amount: Value,
     ) -> Result<Sent, Error> {
-        let code = self.create_coin(to.address, amount, to.courier.clone())?;
+        let code = self.create_coin(to.address, amount, to.courier.clone(), to.courier.clone())?;
         self.persist().await?;
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
         Ok(Sent {
@@ -863,17 +893,19 @@ impl WalletService {
         })
     }
 
-    /// The coin, in memory only, its proof routed to `courier`.
+    /// The coin, in memory only, its proof routed to `courier`; `requested`
+    /// is the courier its payment request named.
     fn create_coin(
         &mut self,
         to: Address,
         amount: Value,
         courier: Option<String>,
+        requested: Option<String>,
     ) -> Result<CoinCode, Error> {
         let coin = self.wallet.send(to, amount)?;
         let now = self.now();
         self.wallet.stamp_last_transfer(now);
-        self.wallet.route_last_transfer(courier);
+        self.wallet.route_last_transfer(courier, requested);
         Ok(CoinCode::new(&coin))
     }
 
@@ -947,7 +979,12 @@ impl WalletService {
                 Destination::Courier(url) => Some(url.clone()),
                 _ => None,
             };
-            if let Err(e) = self.create_coin(recipient.to.address, *amount, courier) {
+            if let Err(e) = self.create_coin(
+                recipient.to.address,
+                *amount,
+                courier,
+                recipient.to.courier.clone(),
+            ) {
                 self.wallet = snapshot;
                 return Err(e);
             }
@@ -966,9 +1003,12 @@ impl WalletService {
             }
         };
 
+        // A caller that does not wait announces from its own background
+        // work (the web wallet's cycle), so the payment returns at once.
         let ratcheted = if timeout.is_zero() {
             None
         } else {
+            self.announce().await;
             self.ratchet_until(timeout, &mut waited, &mut sleep).await?
         };
         if ratcheted.is_some() {
@@ -1118,6 +1158,42 @@ impl WalletService {
             already_published,
             resigned,
         })
+    }
+
+    /// Tell each payee of the pending sigil, through its courier, that a
+    /// payment is on its way: an [`Announcement`] with the publisher's
+    /// receipt, so only once the publisher has accepted the sigil. Best
+    /// effort — the proof follows to the same mailbox once the sigil lands —
+    /// and kept out of [`Self::publish`], so a slow courier never holds up a
+    /// payment; each coin is announced once a session, and one that failed
+    /// is tried again on the next call.
+    pub async fn announce(&mut self) {
+        let (Some(sigil), Some(receipt)) = (
+            self.wallet.pending_sigil().copied(),
+            self.wallet.pending_receipt().copied(),
+        ) else {
+            return;
+        };
+        let due: Vec<_> = self
+            .wallet
+            .unconfirmed_payments()
+            .filter_map(|t| Some((t.courier.clone()?, t.coin_code())))
+            .filter(|(_, code)| !self.announced.contains(&code.identifier))
+            .collect();
+        for (courier, code) in due {
+            let announcement = Announcement {
+                code,
+                sigil,
+                receipt,
+            };
+            if CourierClient::with_transport(&courier, self.transport.clone())
+                .announce(&announcement)
+                .await
+                .is_ok()
+            {
+                self.announced.insert(code.identifier);
+            }
+        }
     }
 
     /// Prove the next nullifier unspent over the whole lifetime of the
@@ -1393,11 +1469,37 @@ impl WalletService {
                 }
                 let outcome = match client.fetch(&address, &entry.id).await {
                     Ok(None) => continue,
-                    Ok(Some(proof)) if self.wallet.has_received(&proof.coin.identifier) => {
+                    Ok(Some(Mail::Announcement(announcement))) => {
+                        self.seen.insert(entry.id);
+                        let Announcement {
+                            code,
+                            sigil,
+                            receipt,
+                        } = *announcement;
+                        let receipted = self
+                            .network
+                            .publisher_key
+                            .is_some_and(|key| verify_receipt(&PublicKey(key), &sigil, &receipt));
+                        if receipted
+                            && code.recipient == address.0
+                            && !self.incoming.iter().any(|i| i.code == code)
+                        {
+                            self.incoming.push(Incoming {
+                                code,
+                                posted_at: entry.posted_at,
+                            });
+                        }
+                        continue;
+                    }
+                    Ok(Some(Mail::Proof(proof)))
+                        if self.wallet.has_received(&proof.coin.identifier) =>
+                    {
                         self.seen.insert(entry.id);
                         continue;
                     }
-                    Ok(Some(proof)) => self.receive_handoff(Handoff::Proof(Box::new(proof))).await,
+                    Ok(Some(Mail::Proof(proof))) => {
+                        self.receive_handoff(Handoff::Proof(proof)).await
+                    }
                     Err(e) => Err(Error::Courier(e)),
                 };
                 match outcome {
