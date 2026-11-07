@@ -40,8 +40,16 @@ const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
 const REQUESTS_KEY = "glass_requests";
 // The request Request shows, kept across tabs and reloads (its `request`).
 const SHOWN_REQUEST_KEY = "glass_shown_request";
+// Requests sent to this wallet, newest first:
+// `[{ request, address, signer, amount, memo, created, paid }]`.
+const REQUESTED_KEY = "glass_requested";
+// Requests sent to this wallet that the user dismissed (their `request`),
+// newest first.
+const DISMISSED_KEY = "glass_dismissed";
 // Names for addresses: `{ [address hex]: { name?, request? } }`.
 const CONTACTS_KEY = "glass_contacts";
+// This wallet's contact card: `{ request, name }`.
+const CARD_KEY = "glass_contact_card";
 // Payments to send again later: `[{ id, address, amount, created }]`.
 const QUEUED_KEY = "glass_queued";
 const WALLET_EVENT_REFRESH_DELAY_MS = 300;
@@ -156,10 +164,10 @@ function useStoredBy(key, set, fallback) {
 function normalizeScannedPayment(value) {
   const raw = String(value || "").trim();
   if (!raw) return "";
-  // A payment link, from this site or another serving the app.
+  // A payment or contact link, from this site or another serving the app.
   if (/^https?:\/\//i.test(raw)) {
     try {
-      const pay = new URL(raw).searchParams.get("pay");
+      const pay = new URL(raw).searchParams.get("pay") ?? contactFromLink(raw)?.request;
       if (pay) return normalizeScannedPayment(pay);
     } catch {}
   }
@@ -190,12 +198,33 @@ function payUrl(request) {
   return `${location.origin}${location.pathname}?pay=${request}`;
 }
 
+// A contact link, /?contact=<request>,<name>: a name and a payment request
+// of theirs for any amount, which names an address and its courier, enough
+// to pay them and to send them requests. `{ request, name }`, or null.
+function contactFromLink(value) {
+  try {
+    const card = new URL(String(value || "").trim()).searchParams.get("contact");
+    if (!card) return null;
+    const [request, ...name] = card.split(",");
+    return { request, name: name.join(",").trim().slice(0, 40) };
+  } catch {
+    return null;
+  }
+}
+
+// The link a contact card hands out: it opens this app, which offers to
+// save the contact, in any browser and from a phone's camera.
+function contactUrl(request, name) {
+  return `${location.origin}${location.pathname}?contact=${request},${encodeURIComponent(name.trim())}`;
+}
+
 function clearProtocolPayload() {
   const url = new URL(location.href);
-  if (!url.searchParams.has("pay") && !url.searchParams.has("pay-link")) return;
+  if (!["pay", "pay-link", "contact"].some((key) => url.searchParams.has(key))) return;
   if (url.searchParams.has("pay-link")) url.hash = "";
   url.searchParams.delete("pay");
   url.searchParams.delete("pay-link");
+  url.searchParams.delete("contact");
   history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
 }
 
@@ -321,6 +350,7 @@ function awaitPaymentLink({ secret }) {
 registerProtocolHandler();
 const invite = getOnboardInvite();
 let pendingProtocolPayment = protocolPayload();
+let pendingContact = contactFromLink(location.href);
 const earlyTap = globalThis.__earlyTap ?? null;
 // Create tapped on the prerendered login: its wallet is on screen already.
 const earlyCreate = earlyTap === "Create new wallet";
@@ -334,6 +364,8 @@ if (earlyCreate) {
   writeJson(CACHE_KEY, cache);
   writeJson(QUEUED_KEY, []);
   writeJson(REQUESTS_KEY, []);
+  writeJson(REQUESTED_KEY, []);
+  writeJson(CARD_KEY, null);
 }
 
 // The opened wallet; every call into it waits on this.
@@ -772,13 +804,24 @@ function namedContacts(contacts) {
 // pays it, its pen edits it, and Add contact takes a name and a payment
 // request typed or pasted. One with no request to pay (named in Activity on
 // one of this wallet's own addresses, or its request cleared) is edited by
-// a tap instead. The list and the form cross-fade.
-function ContactBook({ contacts, onPick, onChange }) {
+// a tap instead. Share my contact shows this wallet's own contact card. A
+// contact link opened, scanned or pasted (`offer`) opens the form with it
+// filled in, once (`onOffered`). The list and the views cross-fade.
+function ContactBook({ contacts, offer, onOffered, onPick, onChange }) {
   const [open, setOpen] = useState(false);
   // The contact being edited, {} for a new one, or null for the list.
   const [editing, setEditing] = useState(null);
+  const [sharing, setSharing] = useState(false);
   const nameField = useRef(null);
   const named = namedContacts(contacts);
+  useEffect(() => {
+    if (!offer) return;
+    setSharing(false);
+    setEditing(offer);
+    setOpen(true);
+    onOffered();
+  }, [offer]);
+  const view = editing ? (editing.address ? "edit" : "add") : sharing ? "card" : "list";
   // The form's name field focused in the tap that opens it, keyboard and
   // all: iOS raises the keyboard only for a focus within the tap.
   const edit = (contact) => {
@@ -791,16 +834,25 @@ function ContactBook({ contacts, onPick, onChange }) {
         aria-label="Contacts"
         onClick={() => {
           setEditing(null);
+          setSharing(false);
           setOpen(true);
         }}
       >
         <Icon path={PERSON_ICON} className="size-[18px]" />
       </PressDepth>
       {/* Left as it is while it closes, so it fades out whole. */}
-      <Modal open={open} onClose={() => setOpen(false)} title={<Swap id={editing ? (editing.address ? "edit" : "add") : "list"}>{editing ? (editing.address ? "Edit contact" : "Add contact") : "Contacts"}</Swap>}>
+      <Modal
+        open={open}
+        onClose={() => setOpen(false)}
+        title={<Swap id={view}>{{ edit: "Edit contact", add: "Add contact", card: "Share my contact", list: "Contacts" }[view]}</Swap>}
+      >
         <div className="relative">
           <AnimatePresence initial={false} mode="popLayout">
-            {editing ? (
+            {sharing && !editing ? (
+              <motion.div key="card" {...FADE}>
+                <MyContact onBack={() => setSharing(false)} />
+              </motion.div>
+            ) : editing ? (
               <motion.div key="form" {...FADE}>
                 <ContactForm
                   contact={editing}
@@ -843,12 +895,18 @@ function ContactBook({ contacts, onPick, onChange }) {
                     </div>
                   ))
                 ) : (
-                  <p>No contacts yet. Add one with their payment request, or name a payee in Activity.</p>
+                  <p>No contacts yet. Add one with their contact link or payment request, or name a payee in Activity.</p>
                 )}
-                <PressDepth onClick={() => edit({})} wrapperClassName="mt-1 self-end">
-                  <Icon path={ADD_ICON} className="size-[16px]" />
-                  Add contact
-                </PressDepth>
+                <div className="mt-1 flex justify-between gap-2">
+                  <PressDepth onClick={() => setSharing(true)}>
+                    <Icon path={SHARE_ICON} className="size-[16px]" />
+                    Share my contact
+                  </PressDepth>
+                  <PressDepth onClick={() => edit({})}>
+                    <Icon path={ADD_ICON} className="size-[16px]" />
+                    Add contact
+                  </PressDepth>
+                </div>
               </motion.div>
             )}
           </AnimatePresence>
@@ -867,12 +925,19 @@ function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack })
   const [nameError, setNameError] = useState("");
   const [requestError, setRequestError] = useState("");
   const [busy, setBusy] = useState(false);
+  // A contact link brings its name too, unless one is typed already.
+  const take = (value) => {
+    const card = contactFromLink(value);
+    if (card?.name && !name.trim()) setName(card.name);
+    setRequest(card ? card.request : value);
+    setRequestError("");
+  };
   const save = async () => {
     const text = normalizeScannedPayment(request);
     if (!name.trim()) return setNameError("Give the contact a name");
     // A contact kept with no request: one of this wallet's own addresses,
     // named in Activity, or a payee whose request was cleared.
-    if (!text && contact.address) return onSave(contact.address, { name: name.trim(), request: undefined });
+    if (!text && contact.address) return onSave(contact.address, { name: name.trim(), request: undefined, key: undefined });
     setBusy(true);
     let parsed;
     try {
@@ -884,7 +949,8 @@ function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack })
     if (!parsed) return;
     const other = parsed.address !== contact.address && contacts[parsed.address]?.name;
     if (other) return setRequestError(`This is ${other}'s request`);
-    onSave(parsed.address, { name: name.trim(), request: text });
+    // The key on a contact card: requests signed by it show under this name.
+    onSave(parsed.address, { name: name.trim(), request: text, key: parsed.key ?? undefined });
   };
   return (
     <form
@@ -908,12 +974,9 @@ function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack })
         invalid={!!nameError}
       />
       <FloatingLabelInput
-        label="Payment request"
+        label="Contact link or payment request"
         value={request}
-        onChange={(value) => {
-          setRequest(value);
-          setRequestError("");
-        }}
+        onChange={take}
         autoComplete="off"
         autoCapitalize="off"
         autoCorrect="off"
@@ -927,12 +990,7 @@ function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack })
             </PressDepth>
           ) : (
             navigator.clipboard?.readText && (
-              <PasteButton
-                onPaste={(text) => {
-                  setRequest(normalizeScannedPayment(text));
-                  setRequestError("");
-                }}
-              />
+              <PasteButton onPaste={(text) => take(contactFromLink(text) ? text : normalizeScannedPayment(text))} />
             )
           )
         }
@@ -947,6 +1005,75 @@ function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack })
         </PressDepth>
       </div>
     </form>
+  );
+}
+
+// This wallet's contact card as a link to this app, for any messenger, and
+// its QR: the name given here and a request for any amount, on an address
+// of its own that this wallet keeps pulling. The card is kept in this
+// browser (`CARD_KEY`), so a link forwarded on keeps reaching this wallet.
+function MyContact({ onBack }) {
+  const [card, setCard] = useState(() => readJson(CARD_KEY, null));
+  const [name, setName] = useState(card?.name ?? "");
+  // The card as handed out, with its courier and contact key.
+  const [shared, setShared] = useState("");
+  const link = shared && contactUrl(shared, name);
+  const { copy, status } = useCopyToClipboard();
+  const canShare = !!navigator.share && matchMedia("(pointer: coarse)").matches;
+  useEffect(() => {
+    if (card) return;
+    let live = true;
+    (async () => {
+      await opened;
+      const request = await wallet.createRequest(0, "");
+      if (live) setCard({ request });
+    })().catch(() => {});
+    return () => void (live = false);
+  }, [card]);
+  useEffect(() => {
+    if (!card) return;
+    let live = true;
+    (async () => {
+      await opened;
+      const request = await wallet.contactRequest(card.request);
+      if (live) setShared(request);
+    })().catch(() => {});
+    return () => void (live = false);
+  }, [card]);
+  useEffect(() => {
+    if (card) writeJson(CARD_KEY, { request: card.request, name: name.trim() });
+  }, [card, name]);
+  return (
+    <div className="flex flex-col gap-2">
+      <FloatingLabelInput
+        label="Your name"
+        value={name}
+        onChange={setName}
+        maxLength={40}
+        autoComplete="off"
+      />
+      <div className="flex flex-col items-center gap-2.5 pt-1">
+        <QrCanvas text={link} onClick={() => link && copy(link)} label="Copy contact link" size={200} />
+        <div className="flex items-center whitespace-nowrap text-[12.5px]">
+          {canShare ? (
+            <TextAction
+              icon={SHARE_ICON}
+              disabled={!link}
+              onClick={() => navigator.share({ url: link }).catch(() => {})}
+            >
+              Share
+            </TextAction>
+          ) : (
+            <TextAction icon={status === "copied" ? CHECK_ICON : COPY_ICON} onClick={() => link && copy(link)} disabled={!link}>
+              {status === "copied" ? "Copied" : "Copy"}
+            </TextAction>
+          )}
+        </div>
+      </div>
+      <PressDepth onClick={onBack} wrapperClassName="self-end">
+        Back
+      </PressDepth>
+    </div>
   );
 }
 
@@ -977,6 +1104,8 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
   const [recipientError, setRecipientError] = useState("");
   const [touched, setTouched] = useState(false);
   const [room, setRoom] = useState(start.room);
+  // A contact link opened, scanned or pasted, offered to the contacts to save.
+  const [offer, setOffer] = useState(start.contact ?? null);
   // A payment link's request, while it is on its way; one given up on, or
   // left behind when Send closes, stops being watched for.
   const pending = useRef(null);
@@ -1040,6 +1169,8 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
       );
       return;
     }
+    const card = contactFromLink(value);
+    if (card) setOffer(card);
     const normalized = normalizeScannedPayment(value);
     setAddress(normalized);
     setRecipient(null);
@@ -1194,6 +1325,8 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
         <div className="flex gap-1.5 pt-[20px]">
           <ContactBook
             contacts={contacts}
+            offer={offer}
+            onOffered={() => setOffer(null)}
             onChange={onContact}
             onPick={(request) => {
               setTouched(true);
@@ -1511,9 +1644,9 @@ function requestState(entry) {
 // is under it, and above the tab bar Import and the courier the request
 // names (a dropdown); the requests asked are in Activity. Copy, Share and the
 // QR give a link that opens Send with the request. Tapping the QR copies,
-// and the link says so.
+// and the link says so. Send to sends it to a contact.
 // `shown`: the request asked on show, or null for the any-amount one.
-function RequestPanel({ request, link, shown, price, header, foot, onCreate, onShow, onCourier }) {
+function RequestPanel({ request, link, shown, contacts, price, header, foot, onCreate, onShow, onCourier }) {
   const setShown = (entry) => onShow(entry?.request ?? null);
   const [courier, setCourierState] = useState(() => wallet.courier());
   const current = shown ? shown.request : request;
@@ -1715,7 +1848,8 @@ function RequestPanel({ request, link, shown, price, header, foot, onCreate, onS
               size={qrSize}
             />
           </div>
-          <div className="flex items-center whitespace-nowrap text-[12.5px]">
+          <div className="flex items-center gap-4 whitespace-nowrap text-[12.5px]">
+            <SendToContact contacts={contacts} request={uri ? current : ""} />
             {canShare && (current || link) ? (
               <TextAction icon={status === "copied" ? CHECK_ICON : SHARE_ICON} onClick={() => uri && share()}>
                 {status === "copied" ? "Copied" : "Share"}
@@ -1731,6 +1865,65 @@ function RequestPanel({ request, link, shown, price, header, foot, onCreate, onS
       </AnimatePresence>
     </div>
     </>
+  );
+}
+
+// Send the request on show to a contact: posted to the courier the
+// contact's request names, in the mailbox of its address, so their wallet
+// lists it in Activity, payable; it is signed by the key on this wallet's
+// contact card, so a contact who saved the card sees whom it is from. Only
+// contacts with a request can be sent one.
+function SendToContact({ contacts, request }) {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  // Whom the request on show went to last.
+  const [sent, setSent] = useState(null);
+  const reachable = namedContacts(contacts).filter((c) => c.request);
+  const send = async (contact) => {
+    setBusy(true);
+    setError("");
+    try {
+      await wallet.sendRequest(contact.request, request);
+      setSent({ request, name: contact.name });
+      setOpen(false);
+    } catch (e) {
+      setError(uiError(e, `Could not send it to ${contact.name}`));
+    }
+    setBusy(false);
+  };
+  const done = sent?.request === request ? `Sent to ${sent.name}` : "";
+  return (
+    <Popover
+      label="Send this request to a contact"
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next && !!request);
+        setError("");
+      }}
+      side="top"
+      align="center"
+      triggerClassName="min-w-0"
+      className="w-[248px] p-2!"
+      trigger={
+        <TextAction icon={done ? CHECK_ICON : PERSON_ICON} disabled={!request}>
+          {done || "Send to"}
+        </TextAction>
+      }
+    >
+      <div className="flex flex-col gap-1.5">
+        {reachable.length ? (
+          reachable.map((c) => (
+            <PressDepth key={c.address} onClick={() => send(c)} disabled={busy} wrapperClassName="w-full" className="h-auto! w-full justify-start! py-2! text-left">
+              <span className="truncate text-[13.5px] font-medium">{c.name}</span>
+            </PressDepth>
+          ))
+        ) : (
+          <p className="text-[12.5px] leading-snug">No contacts yet: add one in Send's contacts with their contact link.</p>
+        )}
+        {error && <p className="text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
+      </div>
+    </Popover>
   );
 }
 
@@ -2188,9 +2381,59 @@ function RequestRow({ entry, onShow, onRemove }) {
   );
 }
 
+// A request sent to this wallet, among the history: whom it is from (the
+// contact whose saved card carries the key that signed it, else the address
+// it pays) and what it asks, with its message. A tap, or Pay, opens Send
+// with it; Paid once this wallet has paid it; the bin dismisses it.
+function RequestedRow({ entry, contacts, onPay, onDismiss }) {
+  const signer = entry.signer && namedContacts(contacts).find((c) => c.key === entry.signer);
+  const who = signer?.name ?? shortAddress(entry.address);
+  const lines = (
+    <>
+      <span className="w-full truncate text-[14px] font-medium">
+        {who} requests {entry.amount ? formatBtc(entry.amount) : "a payment"}
+      </span>
+      {entry.memo && <span className="w-full truncate text-[12px]">{entry.memo}</span>}
+      <span className="text-[12px]">{timeAgo(entry.created)}</span>
+    </>
+  );
+  return (
+    <>
+      {entry.paid ? (
+        <div className="flex min-w-0 flex-1 flex-col">{lines}</div>
+      ) : (
+        <PressDepth
+          depth={0}
+          onClick={onPay}
+          aria-label="Pay this request"
+          wrapperClassName="min-w-0 flex-1"
+          className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
+        >
+          {lines}
+        </PressDepth>
+      )}
+      <div className="flex shrink-0 items-center gap-3">
+        <PressDepth aria-label="Dismiss this request" onClick={onDismiss} className="h-8! w-8! px-0!">
+          <Icon path={DELETE_ICON} className="size-[14px]" />
+        </PressDepth>
+        <Swap id={entry.paid ? "paid" : "pay"}>
+          {entry.paid ? (
+            <span className="text-[12px]">Paid</span>
+          ) : (
+            <PressDepth onClick={onPay} className="h-8!">
+              Pay
+            </PressDepth>
+          )}
+        </Swap>
+      </div>
+    </>
+  );
+}
+
 // Queued payments first, newest first, then the wallet's history with the
-// requests asked among it by time (the transfers kept in their order).
-function History({ transfers, queued, requests, price, contacts, onName, onPay, onResend, onRemove, onShowRequest, onRemoveRequest }) {
+// requests asked and sent to this wallet among it by time (the transfers
+// kept in their order).
+function History({ transfers, queued, requests, requested, price, contacts, onName, onPay, onResend, onRemove, onShowRequest, onRemoveRequest, onDismissRequested }) {
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -2200,9 +2443,12 @@ function History({ transfers, queued, requests, price, contacts, onName, onPay, 
     queued: q,
   }));
   const rows = [...transfers];
-  for (const entry of requests) {
-    const at = rows.findIndex((t) => t.created && t.created < entry.created);
-    rows.splice(at < 0 ? rows.length : at, 0, { id: entry.request, created: entry.created, asked: entry });
+  for (const row of [
+    ...requests.map((entry) => ({ id: entry.request, created: entry.created, asked: entry })),
+    ...requested.map((entry) => ({ id: `from-${entry.request}`, created: entry.created, requested: entry })),
+  ]) {
+    const at = rows.findIndex((t) => t.created && t.created < row.created);
+    rows.splice(at < 0 ? rows.length : at, 0, row);
   }
   const landing = transfers.some((t) => t.direction === "OUTGOING" && t.status === "PENDING");
   return (
@@ -2224,6 +2470,8 @@ function History({ transfers, queued, requests, price, contacts, onName, onPay, 
               >
                 {tx.asked ? (
                   <RequestRow entry={tx.asked} onShow={() => onShowRequest(tx.asked)} onRemove={() => onRemoveRequest(tx.asked)} />
+                ) : tx.requested ? (
+                  <RequestedRow entry={tx.requested} contacts={contacts} onPay={() => onPay(tx.requested.request)} onDismiss={() => onDismissRequested(tx.requested)} />
                 ) : (
                   <>
                     <div className="min-w-0">
@@ -2298,6 +2546,27 @@ function App() {
   const [contacts, updateContact] = useContacts();
   const [requests, setRequests] = useState(() => readJson(REQUESTS_KEY, []));
   useStoredBy(REQUESTS_KEY, setRequests, []);
+  // Requests sent to this wallet: kept here as the wallet lists them, which
+  // it does only from the session's courier pulls (its newest 50, fewer
+  // than kept here), and their dismissals kept apart, so that one a later
+  // pull brings back stays dismissed.
+  const [requested, setRequested] = useState(() => readJson(REQUESTED_KEY, []));
+  useStoredBy(REQUESTED_KEY, setRequested, []);
+  const updateRequested = (change) =>
+    setRequested((list) => {
+      const next = change(list);
+      if (next !== list) writeJson(REQUESTED_KEY, next);
+      return next;
+    });
+  const [dismissed, setDismissed] = useState(() => readJson(DISMISSED_KEY, []));
+  useStoredBy(DISMISSED_KEY, setDismissed, []);
+  const updateDismissed = (change) =>
+    setDismissed((list) => {
+      const next = change(list);
+      if (next !== list) writeJson(DISMISSED_KEY, next);
+      return next;
+    });
+  const shownRequested = requested.filter((entry) => !dismissed.includes(entry.request));
   useStoredBy(QUEUED_KEY, setQueued, []);
   const updateRequests = (change) =>
     setRequests((list) => {
@@ -2355,7 +2624,14 @@ function App() {
     try {
       await opened;
       const { available } = await wallet.getBalance();
-      const history = (await wallet.getHistory(20)).transfers;
+      const { transfers: history, requested: asking } = await wallet.getHistory(20);
+      // New requests first; one this wallet has paid stays paid.
+      updateRequested((list) => {
+        const fresh = asking.filter((r) => !list.some((e) => e.request === r.request)).reverse();
+        const paid = list.map((e) => e.paid || asking.some((r) => r.request === e.request && r.paid));
+        if (!fresh.length && paid.every((p, i) => p === list[i].paid)) return list;
+        return [...fresh, ...list.map((e, i) => ({ ...e, paid: paid[i] }))].slice(0, 100);
+      });
       setBalance(available);
       setBalanceRead(true);
       // Unchanged history keeps its array, so the rows do not render again.
@@ -2426,18 +2702,20 @@ function App() {
     setView((prev) => ({ tab: next, dir: order(next) < order(prev.tab) ? -1 : 1 }));
   }, []);
 
-  // `amount` and `queued` (its id) when a queued payment is sent again.
-  const openSend = useCallback((address = "", room = null, amount = 0, queued = null) => {
-    setSendStart((prev) => ({ address, room, amount, queued, key: prev.key + 1 }));
+  // `amount` and `queued` (its id) when a queued payment is sent again;
+  // `contact`, a contact link's, to offer to save.
+  const openSend = useCallback((address = "", room = null, amount = 0, queued = null, contact = null) => {
+    setSendStart((prev) => ({ address, room, amount, queued, contact, key: prev.key + 1 }));
     showTab("send");
   }, [showTab]);
 
   useEffect(() => {
-    if (screen !== "wallet" || !pendingProtocolPayment) return;
-    const payment = normalizeScannedPayment(pendingProtocolPayment);
-    pendingProtocolPayment = null;
+    if (screen !== "wallet" || !(pendingProtocolPayment || pendingContact)) return;
+    const payment = pendingContact ? "" : normalizeScannedPayment(pendingProtocolPayment);
+    const contact = pendingContact;
+    pendingProtocolPayment = pendingContact = null;
     clearProtocolPayload();
-    if (payment) openSend(payment);
+    if (payment || contact) openSend(payment, null, 0, null, contact);
   }, [screen, openSend]);
 
   const openRequest = () => {
@@ -2577,6 +2855,9 @@ function App() {
     writeCache({ balance: wallet.DEMO_STARTING_BALANCE, transfers: [] });
     updateQueued(() => []);
     updateRequests(() => []);
+    updateRequested(() => []);
+    updateDismissed(() => []);
+    writeJson(CARD_KEY, null);
     setRequest("");
     setScreen("wallet");
   };
@@ -2654,6 +2935,9 @@ function App() {
               setTransfers([]);
               updateQueued(() => []);
               updateRequests(() => []);
+              updateRequested(() => []);
+              updateDismissed(() => []);
+              writeJson(CARD_KEY, null);
               setRequest("");
               setScreen("wallet");
             } catch (e) {
@@ -2719,12 +3003,13 @@ function App() {
                         }
                         history={
                           <AnimatePresence initial={false} mode="wait">
-                            <motion.div key={transfers.length || queued.length || requests.length ? "history" : "empty"} {...FADE}>
-                              {transfers.length || queued.length || requests.length ? (
+                            <motion.div key={transfers.length || queued.length || requests.length || shownRequested.length ? "history" : "empty"} {...FADE}>
+                              {transfers.length || queued.length || requests.length || shownRequested.length ? (
                                 <History
                                   transfers={transfers}
                                   queued={queued}
                                   requests={requests}
+                                  requested={shownRequested}
                                   price={price}
                                   contacts={contacts}
                                   onName={updateContact}
@@ -2737,6 +3022,7 @@ function App() {
                                   }}
                                   // The one on show gives way to the any-amount request.
                                   onRemoveRequest={(entry) => updateRequests((list) => list.filter((e) => e.request !== entry.request))}
+                                  onDismissRequested={(entry) => updateDismissed((list) => [entry.request, ...list].slice(0, 100))}
                                 />
                               ) : (
                                 <NoTransactions />
@@ -2751,6 +3037,7 @@ function App() {
                         request={request}
                         link={requestLink}
                         shown={requests.find((entry) => entry.request === shownRequest) ?? null}
+                        contacts={contacts}
                         price={price}
                         header={requestTop}
                         foot={requestFoot}

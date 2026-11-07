@@ -741,6 +741,43 @@ impl GlassWallet {
         to_js(&views)
     }
 
+    /// Payment requests posted to this wallet's courier mailboxes, oldest
+    /// first, each once: `[{ request, address, signer, amount, memo,
+    /// timestamp, paid }]`, `request` the request to pay, `address` the
+    /// address it pays, `signer` the contact key whose signature on it
+    /// verifies (hex, `null` for none): its sender's only if it is the key
+    /// on that sender's saved contact card. `paid` whether this wallet has
+    /// paid that address.
+    pub fn requests(&self) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct View {
+            request: String,
+            address: String,
+            signer: Option<String>,
+            amount: Option<u64>,
+            memo: Option<String>,
+            timestamp: u64,
+            paid: bool,
+        }
+        let service = self.service()?;
+        let views = service
+            .requests()
+            .iter()
+            .map(|r| {
+                Ok(View {
+                    request: r.request.encode().map_err(error)?,
+                    address: hex::encode(r.request.address.to_bytes()),
+                    signer: r.signer.map(|k| hex::encode(k.to_bytes())),
+                    amount: r.request.amount.map(|a| a.0),
+                    memo: r.request.memo.clone(),
+                    timestamp: r.posted_at,
+                    paid: service.has_paid(&r.request.address),
+                })
+            })
+            .collect::<Result<Vec<_>, JsValue>>()?;
+        to_js(&views)
+    }
+
     /// Whether the publisher's receipt for the pending sigil is held, which
     /// makes a `published` transfer preconfirmed.
     pub fn holds_receipt(&self) -> Result<bool, JsValue> {
@@ -798,8 +835,9 @@ impl GlassWallet {
     }
 
     /// Read a payment request for `network`, or a bare 64-hex address:
-    /// `{ address, courier, amount, memo }`. Static, so reading one never
-    /// waits for the wallet's own calls.
+    /// `{ address, courier, amount, memo, key }`, `key` the contact key a
+    /// contact card carries (hex, `null` for none). Static, so reading one
+    /// never waits for the wallet's own calls.
     pub fn parse_request(network: JsValue, request: String) -> Result<JsValue, JsValue> {
         let request =
             PaymentRequest::parse(&request, parse_network(network)?.chain).map_err(error)?;
@@ -809,12 +847,14 @@ impl GlassWallet {
             courier: Option<String>,
             amount: Option<u64>,
             memo: Option<String>,
+            key: Option<String>,
         }
         to_js(&View {
             address: hex::encode(request.address.to_bytes()),
             courier: request.courier,
             amount: request.amount.map(|a| a.0),
             memo: request.memo,
+            key: request.key.map(|k| hex::encode(k.to_bytes())),
         })
     }
 
@@ -846,6 +886,20 @@ impl GlassWallet {
             PaymentRequest::parse(&request, parse_network(network)?.chain).map_err(error)?;
         request.courier = courier;
         request.encode().map_err(error)
+    }
+
+    /// `request` as this wallet's contact card: naming `courier`
+    /// (`undefined` for none) and carrying the key the requests
+    /// `send_request` sends are signed by.
+    pub fn contact_card(
+        &self,
+        request: String,
+        courier: Option<String>,
+    ) -> Result<String, JsValue> {
+        let service = self.service()?;
+        let mut card = service.parse_request(&request).map_err(error)?;
+        card.courier = courier;
+        service.contact_card(card).encode().map_err(error)
     }
 
     /// Credit the balance out of thin air (demo bootstrap). Returns the new balance.
@@ -1067,6 +1121,19 @@ impl GlassWallet {
         let service = self.service.clone();
         let delivered = service.borrow_mut().deliver(payment, destination).await;
         to_js(&DeliveredView::new(payment, Ok(delivered.map_err(error)?)))
+    }
+
+    /// Ask whoever `to` belongs to — a contact's payment request — to pay
+    /// `request`, signed by this wallet's contact key: posted to the courier
+    /// `to` names, in the mailbox of its address.
+    pub async fn send_request(&self, to: String, request: String) -> Result<(), JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let service = service.borrow();
+        let to = service.parse_request(&to).map_err(error)?;
+        let request = service.parse_request(&request).map_err(error)?;
+        service.send_request(&to, &request).await.map_err(error)
     }
 
     /// Upload the wallet's encrypted backup to the network's `backup`

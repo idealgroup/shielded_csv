@@ -505,6 +505,12 @@ impl Wallet {
             .find(|blind| Address::derive(&self.state.identity, blind) == address)
     }
 
+    /// The key that signs the payment requests this wallet sends its
+    /// contacts ([`IDSeed::contact_key`]).
+    pub fn contact_key(&self) -> PrivateKey {
+        IDSeed(self.seed).contact_key()
+    }
+
     /// The current balance.
     pub fn balance(&self) -> Value {
         self.state.balance

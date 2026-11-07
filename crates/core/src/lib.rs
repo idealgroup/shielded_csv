@@ -31,6 +31,8 @@ pub mod resource;
 
 pub mod claim;
 
+pub mod contact;
+
 pub mod state;
 pub use state::account;
 

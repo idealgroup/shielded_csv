@@ -30,7 +30,7 @@ use glass_wallet::publisher::PublisherStatus;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
     Binding, Delivered, Destination, Error, Event, Handoff, LedgerStateAdvance, Origin,
-    RatchetOutcome, Recipient, Source,
+    REQUESTS_KEPT, RatchetOutcome, Recipient, Source,
 };
 use glass_wallet::storage::{MemoryStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
@@ -957,6 +957,127 @@ async fn a_wallet_is_restored_from_its_words_and_its_backup() {
     unchanged.back_up().await.unwrap();
     assert_ne!(held(), before, "uploaded again");
     assert_eq!(restore(&words).await.unwrap().wallet(), reopened.wallet());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_request_sent_to_a_contact_is_listed_once_and_marked_paid() {
+    let nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(url),
+        ..nodes.network.clone()
+    };
+    let open = async || {
+        WalletService::create(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+        )
+        .await
+        .unwrap()
+        .0
+    };
+    let mut alice = open().await;
+    let mut bob = open().await;
+    alice.mint(Value(10)).await.unwrap();
+
+    // Each one's contact card is an any-amount request carrying its contact
+    // key; Bob asks Alice through hers, on an address of his own, signed by
+    // the key on his card.
+    let alice_card = alice.new_request(None, None).await.unwrap();
+    let alice_card = alice.contact_card(alice_card);
+    let bob_card = bob.new_request(None, None).await.unwrap();
+    let bob_card = bob.contact_card(bob_card);
+    let request = bob
+        .new_request(Some(Value(7)), Some("lunch".into()))
+        .await
+        .unwrap();
+
+    // Sent twice, and once to another of Alice's addresses: listed once.
+    bob.send_request(&alice_card, &request).await.unwrap();
+    bob.send_request(&alice_card, &request).await.unwrap();
+    let other = alice.new_request(None, None).await.unwrap();
+    bob.send_request(&other, &request).await.unwrap();
+    assert_eq!(courier.list(&alice_card.address, 0).unwrap().len(), 1);
+    // A request for another network is not listed, and junk is rejected.
+    let foreign = PaymentRequest {
+        chain: Chain::Test,
+        ..request.clone()
+    };
+    bob.send_request(&alice_card, &foreign).await.unwrap();
+    courier
+        .post(
+            &alice_card.address,
+            b"junk",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+    // A contact whose request names no courier cannot be asked.
+    assert!(matches!(
+        bob.send_request(
+            &PaymentRequest::new(Chain::Local, alice_card.address),
+            &request
+        )
+        .await,
+        Err(Error::NoCourier)
+    ));
+
+    let receipts = alice.receive(Origin::Courier).await.unwrap();
+    assert!(receipts.received.is_empty());
+    assert_eq!(receipts.rejected, 1);
+    assert_eq!(alice.requests().len(), 1);
+    let listed = &alice.requests()[0].request;
+    assert_eq!(listed.signer(), bob_card.key);
+    assert!(listed.signer().is_some());
+    assert_eq!(alice.requests()[0].signer, listed.signer());
+    assert_eq!(
+        PaymentRequest {
+            key: None,
+            signature: None,
+            ..listed.clone()
+        },
+        request
+    );
+    alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!(alice.requests().len(), 1);
+
+    // Only the newest requests are kept: past the bound, the one pulled
+    // first goes.
+    for amount in 100..100 + REQUESTS_KEPT as u64 {
+        let request = PaymentRequest {
+            amount: Some(Value(amount)),
+            ..request.clone()
+        };
+        bob.send_request(&alice_card, &request).await.unwrap();
+    }
+    alice.receive(Origin::Courier).await.unwrap();
+    let mut amounts: Vec<_> = alice
+        .requests()
+        .iter()
+        .map(|r| r.request.amount.unwrap().0)
+        .collect();
+    amounts.sort();
+    assert_eq!(
+        amounts,
+        (100..100 + REQUESTS_KEPT as u64).collect::<Vec<_>>()
+    );
+
+    // Paying it marks it paid.
+    assert!(!alice.has_paid(&request.address));
+    alice
+        .pay(
+            vec![recipient(&request, None, None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert!(alice.has_paid(&request.address));
+    assert!(!alice.has_paid(&bob_card.address));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

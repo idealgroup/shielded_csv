@@ -144,9 +144,13 @@ the key and the ciphertext; anyone can read a backup.
 Besides proofs, a payer posts an announcement to the payee's mailbox once the
 publisher has accepted its sigil — the payment's coin code (identifier, payee,
 amount), the sigil and the publisher's receipt — so the payee sees the payment
-coming. The wallet tries an entry as a proof first, then as an announcement,
-lists only announcements whose receipt verifies under the pinned publisher key,
-and credits nothing from one.
+coming. A wallet also posts a [payment request](docs/protocol.md#payment-requests),
+as its bech32m text, to a contact's mailbox, asking that contact to pay it.
+The wallet tries an entry as a proof first, then as an announcement, then as a
+payment request; it lists only announcements whose receipt verifies under the
+pinned publisher key, and credits nothing from either. Requests are plaintext
+and anyone holding the address can post one, so a mailbox can be filled with
+requests nobody asked for.
 
 The courier may lose or withhold proofs; receivers verify every proof themselves,
 with the same caveat as the rest of this demo: the client-side PCD proof system
