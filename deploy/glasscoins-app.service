@@ -9,6 +9,8 @@ Group=glasscoins
 WorkingDirectory=/opt/glasscoins/app
 Environment=PORT=3000
 Environment=HOST=127.0.0.1
+# Kept outside the app directory, which every deploy replaces.
+Environment=METRICS_FILE=/var/lib/glasscoins/app/metrics.json
 ExecStart=/usr/bin/node server.js
 Restart=always
 RestartSec=2
