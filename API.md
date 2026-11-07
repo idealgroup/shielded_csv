@@ -160,8 +160,9 @@ is still stubbed and does not yet enforce account validity cryptographically.
 
 `glass faucet` (`[faucet]`, default port `:8140`), a separate process from
 `glass node`: a wallet of its own that pays a fixed amount (`[faucet] amount`,
-default ₿ 100) to each social login at most once every 24 hours. See
-[the faucet](docs/wallet.md#faucet) for its trust model.
+default ₿ 100) to each social login at most once every 24 hours, and, with
+`[faucet] welcome_addr`, each new web wallet the app's server asks it to
+welcome. See [the faucet](docs/wallet.md#faucet) for its trust model.
 
 | Route | Returns |
 |---|---|
@@ -169,3 +170,10 @@ default ₿ 100) to each social login at most once every 24 hours. See
 | `GET /status` | `{ amount, balance, providers }`: what a claim pays, what the faucet holds, and the logins it offers (`github`, `google`, `x`). |
 | `GET /login/{provider}?request={request}` | Starts a login for a claim paying `request`: `303` to the provider's authorization page (authorization-code flow with PKCE), setting the cookie `glass_faucet_state` to the login's `state` for ten minutes (`Secure` when `[faucet] url` is https). `403` when the browser's `Sec-Fetch-Site` is present and neither `same-origin` nor `same-site`: a login starts from the app on the faucet's site. A request the faucet cannot pay (another network, a courier other than `[faucet] courier`, or an amount other than a claim's) goes back to the app at once with `faucet=request`. `404` for a provider not configured. |
 | `GET /callback/{provider}?code=&state=` | Where the provider sends the browser back. The `state` must be a login started here, not expired or used, and equal the cookie; the code is exchanged for a token, which reads the account's id from the provider's user info; then the claim. Always `303` to `[faucet] app` with `faucet=` the outcome: `paid` (the sigil is accepted; the proof follows through the request's courier once it lands), `claimed` with `next=` the Unix time the login may claim again, `empty`, `busy` (the last payout did not land within two minutes), `expired` (also a login dropped for newer ones beyond 10 000 under way), `denied` (the provider reported an error, e.g. the user declined), `request`, or `failed`. |
+
+On `[faucet] welcome_addr` only, a loopback address apart from the public API
+above, for the wallet app's server on the same host:
+
+| Route | Returns |
+|---|---|
+| `POST /welcome` | Body `{ "request": "<payment request>" }`. `202 { "queued": n }` once the welcome is queued (`n` the queue's length), paid `[faucet] welcome_amount` (default ₿ 5) in a later batch, many payees on one sigil; announced to the payee once the publisher accepts it. `400 { "error": "request" }` for a request the faucet cannot pay (as `/login`'s), `503 { "error": "empty" }` when the faucet holds less than this welcome and every one queued before it (a `202` reserves its coins), `503 { "error": "full" }` with 1,000 queued. |

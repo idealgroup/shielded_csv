@@ -24,18 +24,32 @@
 //! background loop ratchets on it and delivers the proof once it lands.
 //! Since a wallet signs one sigil at a time, a claim made while the last
 //! payout is still landing waits for it.
+//!
+//! With `[faucet] welcome_addr`, the faucet also welcomes new wallets, on a
+//! listener of its own that binds only a loopback address, for the wallet
+//! app's server on the same host (web/server.js) and nothing public:
+//!
+//! ```text
+//! POST /welcome { request }           202 once queued, to be paid welcome_amount
+//! ```
+//!
+//! The server asks only for a wallet its captcha let be made; the faucet
+//! cannot tell who made it, and limits nothing itself beyond the queue's
+//! length. Welcomes are paid in batches, many payees on one sigil, each
+//! time no payout is landing and no claim is waiting.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Args;
 use oauth2::basic::BasicClient;
@@ -46,7 +60,7 @@ use oauth2::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use glass_core::account::BalanceError;
 use glass_core::resource::value::Value;
@@ -79,6 +93,10 @@ const LOGIN_TTL: Duration = Duration::from_secs(600);
 const MAX_LOGINS: usize = 10_000;
 /// How long a login waits between claims.
 pub const DAY: u64 = 24 * 60 * 60;
+/// The most welcomes queued; beyond them the faucet refuses more.
+pub const MAX_WELCOMES: usize = 1_000;
+/// The most welcomes paid on one sigil.
+pub const WELCOME_BATCH: usize = 100;
 const COOKIE: &str = "glass_faucet_state";
 
 /// A provider's own endpoints and what the faucet asks of it: `user_id` is
@@ -255,6 +273,18 @@ impl Outcome {
     }
 }
 
+/// Why a welcome was not queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unwelcome {
+    /// Not a payment request for this network, naming the faucet's courier
+    /// and no other amount than a welcome's.
+    Request,
+    /// The faucet holds less than a welcome.
+    Empty,
+    /// [`MAX_WELCOMES`] are queued already.
+    Full,
+}
+
 pub struct Faucet {
     wallet: Mutex<WalletService>,
     /// The wallet's balance after its last payout, for `/status` to read
@@ -267,6 +297,14 @@ pub struct Faucet {
     http: reqwest::Client,
     chain: Chain,
     amount: Value,
+    /// Welcomes queued, to be paid `welcome_amount` each by
+    /// [`Self::pay_welcomes`], which `welcomed` wakes.
+    welcomes: std::sync::Mutex<VecDeque<PaymentRequest>>,
+    welcomed: Notify,
+    welcome_amount: Value,
+    welcome_addr: Option<SocketAddr>,
+    /// Claims waiting to pay: welcomes give way to them.
+    claiming: AtomicUsize,
     courier: String,
     app: Url,
     /// Whether the faucet is served over https, so its cookie is `Secure`.
@@ -285,6 +323,11 @@ struct CallbackQuery {
     error: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct WelcomeBody {
+    request: String,
+}
+
 #[derive(Serialize)]
 struct StatusBody {
     amount: u64,
@@ -298,11 +341,27 @@ pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
     let faucet = Arc::new(Faucet::open(network, &file.faucet).await?);
     let settling = faucet.clone();
     tokio::spawn(async move {
+        let mut poll = tokio::time::interval(POLL);
         loop {
-            settling.settle().await;
-            tokio::time::sleep(POLL).await;
+            tokio::select! {
+                _ = poll.tick() => settling.settle().await,
+                () = settling.welcomed.notified() => {}
+            }
+            settling.pay_welcomes().await;
         }
     });
+    if let Some(addr) = faucet.welcome_addr {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("binding the faucet's welcomes to {addr}"))?;
+        println!("faucet welcomes on http://{addr}");
+        let router = welcome_router(faucet.clone());
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, router).await {
+                eprintln!("faucet: the welcome listener stopped: {e}");
+            }
+        });
+    }
     let addr = file.faucet.addr.as_deref().unwrap_or("127.0.0.1:8140");
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -319,6 +378,14 @@ pub fn router(faucet: Arc<Faucet>) -> Router {
         .route("/login/{provider}", get(login))
         .route("/callback/{provider}", get(callback))
         .layer(glass_node::rpc::cors())
+        .with_state(faucet)
+}
+
+/// The welcome listener's routes, apart from [`router`]'s, which a proxy
+/// serves publicly.
+pub fn welcome_router(faucet: Arc<Faucet>) -> Router {
+    Router::new()
+        .route("/welcome", post(welcome))
         .with_state(faucet)
 }
 
@@ -350,10 +417,22 @@ impl Faucet {
                 providers.push(provider);
             }
         }
+        let welcome_addr = match &section.welcome_addr {
+            Some(addr) => {
+                let addr: SocketAddr = addr.parse().context("parsing [faucet] welcome_addr")?;
+                anyhow::ensure!(
+                    addr.ip().is_loopback(),
+                    "[faucet] welcome_addr must be a loopback address: anyone who reaches it \
+                     is paid"
+                );
+                Some(addr)
+            }
+            None => None,
+        };
         anyhow::ensure!(
-            !providers.is_empty(),
+            !providers.is_empty() || welcome_addr.is_some(),
             "no login provider is configured: set client_id and client_secret in [faucet.github], \
-             [faucet.google] or [faucet.x]"
+             [faucet.google] or [faucet.x], or welcome_addr"
         );
 
         let dir = section
@@ -387,12 +466,25 @@ impl Faucet {
             None => Claims::default(),
         };
         let amount = Value(section.amount.unwrap_or(100));
+        let welcome_amount = Value(section.welcome_amount.unwrap_or(5));
+        anyhow::ensure!(
+            welcome_amount.0 > 0,
+            "[faucet] welcome_amount must be above 0"
+        );
         let names: Vec<_> = providers.iter().map(|p| p.name).collect();
         println!(
-            "faucet: balance {}, {} a claim, logins {}",
+            "faucet: balance {}, {} a claim, logins {}, {}",
             wallet.balance().0,
             amount.0,
-            names.join(", ")
+            if names.is_empty() {
+                "none".into()
+            } else {
+                names.join(", ")
+            },
+            match welcome_addr {
+                Some(_) => format!("{} a welcome", welcome_amount.0),
+                None => "no welcomes".into(),
+            }
         );
         Ok(Self {
             balance: AtomicU64::new(wallet.balance().0),
@@ -410,6 +502,11 @@ impl Faucet {
                 .build()?,
             chain,
             amount,
+            welcomes: Default::default(),
+            welcomed: Notify::new(),
+            welcome_amount,
+            welcome_addr,
+            claiming: AtomicUsize::new(0),
             courier,
             app,
             secure: url.starts_with("https://"),
@@ -436,11 +533,12 @@ impl Faucet {
         Redirect::to(url.as_str())
     }
 
-    /// The payment request a claim pays, if the faucet can pay it.
-    fn payable(&self, request: &str) -> Option<PaymentRequest> {
+    /// The payment request a claim or welcome pays, if the faucet can pay
+    /// it `amount`.
+    fn payable(&self, request: &str, amount: Value) -> Option<PaymentRequest> {
         let request = PaymentRequest::parse(request, self.chain).ok()?;
         (request.courier.as_deref() == Some(&self.courier)
-            && request.amount_to_pay(Some(self.amount)).is_ok())
+            && request.amount_to_pay(Some(amount)).is_ok())
         .then_some(request)
     }
 
@@ -534,6 +632,13 @@ impl Faucet {
     /// with whether a coin was made, which the wallet then publishes, now
     /// or later ([`Self::settle`]).
     async fn pay(&self, request: PaymentRequest) -> (Outcome, bool) {
+        self.claiming.fetch_add(1, Ordering::Relaxed);
+        let outcome = self.pay_claim(request).await;
+        self.claiming.fetch_sub(1, Ordering::Relaxed);
+        outcome
+    }
+
+    async fn pay_claim(&self, request: PaymentRequest) -> (Outcome, bool) {
         let deadline = Instant::now() + WAIT;
         loop {
             let mut wallet = self.wallet.lock().await;
@@ -568,6 +673,89 @@ impl Faucet {
             }
             drop(wallet);
             tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// Queue a welcome paying `request`, if the faucet holds enough for it
+    /// and every welcome queued before it; how many are queued with it.
+    pub fn queue_welcome(&self, request: &str) -> Result<usize, Unwelcome> {
+        let request = self
+            .payable(request, self.welcome_amount)
+            .ok_or(Unwelcome::Request)?;
+        // Under the queue's lock, which a batch paid holds while it takes
+        // its welcomes off the queue and their coins off the balance.
+        let mut welcomes = self.welcomes.lock().unwrap();
+        if welcomes.len() >= MAX_WELCOMES {
+            return Err(Unwelcome::Full);
+        }
+        let reserved = self
+            .welcome_amount
+            .0
+            .saturating_mul(welcomes.len() as u64 + 1);
+        if self.balance.load(Ordering::Relaxed) < reserved {
+            return Err(Unwelcome::Empty);
+        }
+        welcomes.push_back(request);
+        let queued = welcomes.len();
+        drop(welcomes);
+        self.welcomed.notify_one();
+        Ok(queued)
+    }
+
+    /// Pay the welcomes queued, up to [`WELCOME_BATCH`] on one sigil and no
+    /// more than the faucet holds, unless the last payout is still landing
+    /// or a claim waits to pay: then they wait for the next call. Those paid
+    /// leave the queue, as do those that made no coin (the payment failed
+    /// before any coin was made), and all of them once the faucet cannot pay
+    /// one (claims took what they had reserved).
+    pub async fn pay_welcomes(&self) {
+        let mut wallet = self.wallet.lock().await;
+        if wallet.ratchet_pending() || self.claiming.load(Ordering::Relaxed) > 0 {
+            return;
+        }
+        let affordable =
+            usize::try_from(wallet.balance().0 / self.welcome_amount.0).unwrap_or(usize::MAX);
+        let recipients: Vec<_> = {
+            let mut welcomes = self.welcomes.lock().unwrap();
+            if affordable == 0 && !welcomes.is_empty() {
+                eprintln!(
+                    "faucet: too few coins left; {} welcomes dropped",
+                    welcomes.len()
+                );
+                welcomes.clear();
+            }
+            welcomes
+                .iter()
+                .take(WELCOME_BATCH.min(affordable))
+                .map(|to| Recipient {
+                    to: to.clone(),
+                    amount: Some(self.welcome_amount),
+                    destination: None,
+                })
+                .collect()
+        };
+        if recipients.is_empty() {
+            return;
+        }
+        let count = recipients.len();
+        let made = wallet.history().len();
+        let result = wallet
+            .pay(recipients, Duration::ZERO, tokio::time::sleep)
+            .await;
+        {
+            let mut welcomes = self.welcomes.lock().unwrap();
+            welcomes.drain(..count);
+            self.balance.store(wallet.balance().0, Ordering::Relaxed);
+        }
+        match result {
+            Ok(_) => {
+                println!("faucet: welcomed {count} on one sigil");
+                wallet.announce().await;
+            }
+            Err(e) if wallet.history().len() > made => {
+                eprintln!("faucet: publishing {count} welcomes: {e}");
+            }
+            Err(e) => eprintln!("faucet: {count} welcomes not paid: {e}"),
         }
     }
 
@@ -677,7 +865,7 @@ async fn login(
     let Some(provider) = faucet.provider(&provider) else {
         return (StatusCode::NOT_FOUND, "no such login").into_response();
     };
-    let Some(request) = faucet.payable(&query.request) else {
+    let Some(request) = faucet.payable(&query.request, faucet.amount) else {
         return faucet.back(Outcome::Request).into_response();
     };
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
@@ -701,6 +889,23 @@ async fn login(
         .unwrap()
         .insert(state, login, Instant::now());
     ([(header::SET_COOKIE, cookie)], Redirect::to(url.as_str())).into_response()
+}
+
+/// Queue a welcome for the wallet app's server.
+async fn welcome(State(faucet): State<Arc<Faucet>>, Json(body): Json<WelcomeBody>) -> Response {
+    let (status, error) = match faucet.queue_welcome(&body.request) {
+        Ok(queued) => {
+            return (
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({ "queued": queued })),
+            )
+                .into_response();
+        }
+        Err(Unwelcome::Request) => (StatusCode::BAD_REQUEST, "request"),
+        Err(Unwelcome::Empty) => (StatusCode::SERVICE_UNAVAILABLE, "empty"),
+        Err(Unwelcome::Full) => (StatusCode::SERVICE_UNAVAILABLE, "full"),
+    };
+    (status, Json(serde_json::json!({ "error": error }))).into_response()
 }
 
 async fn callback(

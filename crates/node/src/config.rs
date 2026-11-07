@@ -195,7 +195,8 @@ pub struct WalletSection {
 }
 
 /// The faucet (`glass faucet`): a wallet of its own, run as a service, that
-/// pays each social login a fixed amount once a day. Its wallet talks to the
+/// pays each social login a fixed amount once a day, and each new web wallet
+/// the app's server asks it to welcome. Its wallet talks to the
 /// services `[wallet]` and the service sections name, as `glass wallet` does.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -213,6 +214,12 @@ pub struct FaucetSection {
     pub total: Option<u64>,
     /// What each claim is paid.
     pub amount: Option<u64>,
+    /// Loopback address the faucet takes welcomes on, apart from its public
+    /// API: the wallet app's server asks it to pay each new wallet it lets
+    /// be made. Unset: no welcomes.
+    pub welcome_addr: Option<String>,
+    /// What each welcome pays.
+    pub welcome_amount: Option<u64>,
     /// The courier a claim's payment request must name, where the faucet
     /// delivers; defaults to the wallet's courier.
     pub courier: Option<String>,

@@ -1,5 +1,6 @@
 //! The faucet end to end: a login at a mock OAuth provider, the claim paid
-//! into a wallet through its courier, and the once-a-day limit, over a
+//! into a wallet through its courier, and the once-a-day limit; and the
+//! welcomes the wallet app's server asks for, paid in batches; over a
 //! publisher, a vRPC, a validator and a courier on local ports sharing one
 //! in-memory DA. The test drives the scan loop and the faucet's background
 //! step by hand.
@@ -36,7 +37,7 @@ use glass_wallet::storage::MemoryStorage;
 use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{Network, WalletService};
 
-use glass_cli::faucet::{DAY, Faucet};
+use glass_cli::faucet::{DAY, Faucet, MAX_WELCOMES, Unwelcome};
 
 const WINDOW: u32 = MAX_ANCHOR_AGE;
 const AMOUNT: u64 = 100;
@@ -450,6 +451,175 @@ async fn a_login_claims_once_a_day_until_the_faucet_runs_dry() {
             .unwrap();
         assert_eq!(location(&response), "https://app.test/?faucet=request");
     }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+const WELCOME: u64 = 5;
+
+/// POST a welcome for `request` to the listener at `url`: its status and
+/// body.
+async fn welcome(url: &str, request: &str) -> (StatusCode, serde_json::Value) {
+    let response = reqwest::Client::new()
+        .post(format!("{url}/welcome"))
+        .json(&serde_json::json!({ "request": request }))
+        .send()
+        .await
+        .unwrap();
+    let status = StatusCode::from_u16(response.status().as_u16()).unwrap();
+    (status, response.json().await.unwrap_or_default())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn welcomes_queue_on_loopback_and_go_out_together() {
+    let dir = std::env::temp_dir().join(format!("glass-welcome-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut nodes = Nodes::spawn(&dir).await;
+    let section = |welcome_addr: &str, data_dir: &str, total: u64| FaucetSection {
+        url: Some("http://127.0.0.1:1".into()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join(data_dir)),
+        total: Some(total),
+        welcome_addr: Some(welcome_addr.into()),
+        welcome_amount: Some(WELCOME),
+        ..Default::default()
+    };
+
+    // Anyone who reaches the welcome listener is paid, so it binds nothing
+    // but a loopback address.
+    for addr in ["0.0.0.0:8141", "[::]:8141", "192.0.2.1:8141"] {
+        let refused = Faucet::open(nodes.network.clone(), &section(addr, "faucet", 0)).await;
+        let error = format!("{:#}", refused.err().expect(addr));
+        assert!(error.contains("loopback"), "{error}");
+    }
+
+    // Four welcomes and a half; no login is needed with welcomes on.
+    let faucet = Arc::new(
+        Faucet::open(
+            nodes.network.clone(),
+            &section("127.0.0.1:0", "faucet", WELCOME * 9 / 2),
+        )
+        .await
+        .unwrap(),
+    );
+    let public = spawn_router(glass_cli::faucet::router(faucet.clone())).await;
+    let welcomes = spawn_router(glass_cli::faucet::welcome_router(faucet.clone())).await;
+    // The public API, which Caddy proxies, takes no welcome.
+    let (status, _) = welcome(&public, "anything").await;
+    assert!(
+        status.is_client_error() && status != StatusCode::BAD_REQUEST,
+        "{status}"
+    );
+
+    // Three wallets are welcomed at once: the faucet answers as soon as each
+    // is queued, and pays them all on one sigil.
+    let mut wallets = Vec::new();
+    for queued in 1..=3 {
+        let mut new = wallet(&nodes.network).await;
+        let (status, body) = welcome(&welcomes, &request(&mut new).await).await;
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::ACCEPTED,
+                serde_json::json!({ "queued": queued })
+            )
+        );
+        wallets.push(new);
+    }
+    faucet.pay_welcomes().await;
+    // Each payee sees its welcome announced before the sigil lands.
+    for new in &mut wallets {
+        assert!(
+            new.receive(Origin::Courier)
+                .await
+                .unwrap()
+                .received
+                .is_empty()
+        );
+        let announced: Vec<_> = new.incoming().map(|i| i.code.amount).collect();
+        assert_eq!(announced, [WELCOME]);
+    }
+    // A fourth while that sigil lands waits for it. A 202 reserves a
+    // welcome's coins: with one and a half welcomes left, a fifth is
+    // refused rather than queued and dropped with the fourth.
+    let mut late = wallet(&nodes.network).await;
+    let (status, _) = welcome(&welcomes, &request(&mut late).await).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let mut fifth = wallet(&nodes.network).await;
+    let (status, body) = welcome(&welcomes, &request(&mut fifth).await).await;
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": "empty" })
+        )
+    );
+    faucet.pay_welcomes().await;
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+    for new in &mut wallets {
+        assert_eq!(
+            new.receive(Origin::Courier).await.unwrap().received.len(),
+            1
+        );
+        assert_eq!(new.balance(), Value(WELCOME));
+    }
+    assert!(
+        late.receive(Origin::Courier)
+            .await
+            .unwrap()
+            .received
+            .is_empty()
+    );
+    faucet.pay_welcomes().await;
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+    assert_eq!(
+        late.receive(Origin::Courier).await.unwrap().received.len(),
+        1
+    );
+    assert_eq!(late.balance(), Value(WELCOME));
+
+    // A request naming another courier, or another amount, is refused; so
+    // is any once the faucet holds less than a welcome.
+    let mut elsewhere = late.new_request(None, None).await.unwrap();
+    elsewhere.courier = Some("http://127.0.0.1:1".into());
+    let other_amount = late
+        .new_request(Some(Value(WELCOME + 1)), None)
+        .await
+        .unwrap();
+    for request in [elsewhere, other_amount] {
+        let (status, body) = welcome(&welcomes, &request.encode().unwrap()).await;
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "request" })
+            )
+        );
+    }
+    let (status, body) = welcome(&welcomes, &request(&mut late).await).await;
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": "empty" })
+        )
+    );
+
+    // The queue is bounded, however much the faucet holds.
+    let full = Faucet::open(
+        nodes.network.clone(),
+        &section("127.0.0.1:0", "full", WELCOME * 2 * MAX_WELCOMES as u64),
+    )
+    .await
+    .unwrap();
+    let to = request(&mut late).await;
+    for _ in 0..MAX_WELCOMES {
+        full.queue_welcome(&to).unwrap();
+    }
+    assert_eq!(full.queue_welcome(&to), Err(Unwelcome::Full));
 
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);

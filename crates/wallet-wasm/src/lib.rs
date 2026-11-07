@@ -730,14 +730,16 @@ impl GlassWallet {
 
     /// Payments their payers announced in this wallet's courier mailboxes,
     /// with a receipt from the pinned publisher, and not yet received,
-    /// oldest first: `[{ coin, amount, timestamp }]`, `coin` the coin
-    /// identifier in hex. The payer's word only — the receipt does not show
+    /// oldest first: `[{ coin, address, amount, timestamp }]`, `coin` the
+    /// coin identifier and `address` this wallet's address it pays, in hex.
+    /// The payer's word only — the receipt does not show
     /// the coin is in the sigil — never in the balance, until `receive`
     /// credits the coin from its proof.
     pub fn incoming(&self) -> Result<JsValue, JsValue> {
         #[derive(Serialize)]
         struct View {
             coin: String,
+            address: String,
             amount: u64,
             timestamp: u64,
         }
@@ -746,6 +748,7 @@ impl GlassWallet {
             .incoming()
             .map(|i| View {
                 coin: hex::encode(i.code.identifier),
+                address: hex::encode(i.code.recipient),
                 amount: i.code.amount,
                 timestamp: i.posted_at,
             })
