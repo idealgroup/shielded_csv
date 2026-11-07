@@ -19,6 +19,21 @@ const EXPLORER_ENTRY = "client/src/explorer.jsx";
 fs.rmSync(DIST, { recursive: true, force: true });
 fs.mkdirSync(ASSETS, { recursive: true });
 
+// The QR worker (client/src/qr-worker.js), a script of its own that the app
+// starts by URL.
+const worker = await esbuild.build({
+  entryPoints: ["client/src/qr-worker.js"],
+  bundle: true,
+  format: "iife",
+  platform: "browser",
+  target: "es2022",
+  minify: true,
+  outdir: ASSETS,
+  entryNames: "[name]-[hash]",
+  metafile: true,
+});
+const QR_WORKER_URL = "/" + path.relative(DIST, Object.keys(worker.metafile.outputs)[0]).split(path.sep).join("/");
+
 const { metafile } = await esbuild.build({
   entryPoints: [ENTRY, EXPLORER_ENTRY],
   bundle: true,
@@ -34,7 +49,7 @@ const { metafile } = await esbuild.build({
   entryNames: "[name]-[hash]",
   chunkNames: "[name]-[hash]",
   assetNames: "[name]-[hash]",
-  define: { "process.env.NODE_ENV": '"production"' },
+  define: { "process.env.NODE_ENV": '"production"', QR_WORKER_URL: JSON.stringify(QR_WORKER_URL) },
   // The interior components carry Next.js's "use client"; a bundle has no use for it.
   logOverride: { "module-level-directive": "silent" },
   metafile: true,
@@ -114,6 +129,7 @@ for (const file of ["manifest.json", "network.json"]) {
   fs.copyFileSync(path.join("client", file), path.join(DIST, file));
 }
 fs.cpSync("client/images", path.join(DIST, "images"), { recursive: true });
+fs.cpSync("client/fonts", path.join(DIST, "fonts"), { recursive: true });
 
 for (const file of fs.readdirSync(DIST, { recursive: true })) {
   const full = path.join(DIST, file);

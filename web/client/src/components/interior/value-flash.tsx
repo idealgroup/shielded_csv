@@ -100,6 +100,11 @@ export type ValueFlashProps = {
   hold?: number;
   announceAfter?: number;
   className?: string;
+  // Shown in the arrow's slot instead of the arrow, e.g. a caret while the
+  // value is being typed; `trailingClassName` sizes the slot for it in
+  // place of the arrow's 1em square.
+  trailing?: React.ReactNode;
+  trailingClassName?: string;
 };
 
 export function ValueFlash({
@@ -109,6 +114,8 @@ export function ValueFlash({
   hold = 900,
   announceAfter = 700,
   className = "",
+  trailing,
+  trailingClassName,
 }: ValueFlashProps) {
   const { direction, flashing, changeId } = useValueFlash(value, { hold });
   const reduced = useReducedMotion();
@@ -149,7 +156,13 @@ export function ValueFlash({
         />
       ) : null}
 
-      <span aria-hidden className="relative inline-grid overflow-x-visible overflow-y-clip">
+      {/* Room above and below for the roll (given back by the margins), faded
+          out at its edges rather than cut: a tight line box sliced the
+          rolling digits. */}
+      <span
+        aria-hidden
+        className="relative -my-[0.22em] inline-grid overflow-x-visible overflow-y-clip py-[0.22em] [mask-image:linear-gradient(to_bottom,transparent,black_0.2em,black_calc(100%-0.2em),transparent)]"
+      >
         <AnimatePresence initial={false} mode="popLayout">
           <motion.span
             key={changeId}
@@ -180,8 +193,8 @@ export function ValueFlash({
           </motion.span>
         </AnimatePresence>
       </span>
-      <span aria-hidden className="relative grid size-[1em] place-items-center">
-        <AnimatePresence initial={false}>
+      <span aria-hidden className={`relative grid place-items-center ${trailingClassName ?? "size-[1em]"}`}>
+        {trailing ?? <AnimatePresence initial={false}>
           {flashing && direction ? (
             <motion.svg
               key={`${changeId}-${direction}`}
@@ -208,7 +221,7 @@ export function ValueFlash({
               {GLYPH[direction]}
             </motion.svg>
           ) : null}
-        </AnimatePresence>
+        </AnimatePresence>}
       </span>
       <span className="sr-only" aria-live="polite">
         {label ? `${label}: ${settled}` : settled}

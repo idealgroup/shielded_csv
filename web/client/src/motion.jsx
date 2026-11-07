@@ -25,7 +25,7 @@ export function Swap({ id, className = "", children }) {
   return (
     <span className={`relative inline-flex ${className}`}>
       <AnimatePresence initial={false} mode="popLayout">
-        <motion.span key={id} {...FADE} className="inline-flex items-center gap-[inherit]">
+        <motion.span key={id} {...FADE} className="inline-flex min-w-0 max-w-full items-center gap-[inherit]">
           {children}
         </motion.span>
       </AnimatePresence>
@@ -34,7 +34,7 @@ export function Swap({ id, className = "", children }) {
 }
 
 // A section that opens to its height as it appears and closes as it goes,
-// so what is below it moves rather than jumps.
+// so what is below it moves rather than jumps; Motion measures the height.
 export function Collapse({ children }) {
   return (
     <motion.div
@@ -43,32 +43,47 @@ export function Collapse({ children }) {
       exit={{ height: 0, opacity: 0, transition: { height: SPRING, opacity: OUT } }}
       style={{ overflow: "hidden" }}
     >
-      {children}
+      {/* flow-root: a child's margin counts in the height, not past it. */}
+      <div className="flow-root">{children}</div>
     </motion.div>
   );
 }
 
-// A tab's pane. A leaving pane takes no taps.
-const PANE = {
-  enter: (dir) => ({ opacity: 0, x: dir * 24 }),
-  shown: { opacity: 1, x: 0, transition: { x: SPRING, opacity: IN } },
-  gone: (dir) => ({ opacity: 0, x: dir * -12, transition: OUT }),
+// One view giving way to the next, as a swipe: the new one comes in from
+// the side of `dir` (1 from the right, -1 from the left) as the old one goes
+// out the other, on the snap carousel's spring, both fading a little. Its
+// AnimatePresence takes `custom={dir}` and mode="popLayout", so the old one
+// leaves with the newest direction and out of the layout. Only the part
+// that changes slides; its frame clips it. A leaving view takes no taps.
+const SLIDE = {
+  enter: (dir) => ({ opacity: 0, x: `${dir * 100}%` }),
+  shown: { opacity: 1, x: 0, transition: { x: SPRING, opacity: { duration: 0.22 } } },
+  gone: (dir) => ({ opacity: 0, x: `${dir * -100}%`, transition: { x: SPRING, opacity: { duration: 0.22 } } }),
 };
 
-export function Pane({ ref, dir, children }) {
+export function Slide({ ref, dir, className = "", children }) {
   const present = useIsPresent();
   return (
     <motion.div
       ref={ref}
       custom={dir}
-      variants={PANE}
+      variants={SLIDE}
       initial="enter"
       animate="shown"
       exit="gone"
       inert={!present}
-      className="relative flex min-h-0 flex-1 flex-col overflow-y-auto"
+      className={className}
     >
       {children}
     </motion.div>
+  );
+}
+
+// A tab's pane.
+export function Pane({ ref, dir, children }) {
+  return (
+    <Slide ref={ref} dir={dir} className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto">
+      {children}
+    </Slide>
   );
 }

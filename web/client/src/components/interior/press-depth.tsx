@@ -145,7 +145,10 @@ export type PressDepthProps = {
   type?: "button" | "submit" | "reset";
   onClick?: React.MouseEventHandler<HTMLButtonElement>;
   className?: string;
+  // On the button itself, so it can take a width (`w-full`).
+  wrapperClassName?: string;
   "aria-label"?: string;
+  "aria-expanded"?: boolean;
 };
 
 export function PressDepth({
@@ -156,7 +159,9 @@ export function PressDepth({
   type = "button",
   onClick,
   className = "",
+  wrapperClassName = "",
   "aria-label": ariaLabel,
+  "aria-expanded": ariaExpanded,
 }: PressDepthProps) {
   const reduced = useReducedMotion();
   const { pressed, origin, ref, bind } = usePressDepth({ disabled });
@@ -169,6 +174,7 @@ export function PressDepth({
       type={type}
       disabled={disabled}
       aria-label={ariaLabel}
+      aria-expanded={ariaExpanded}
       data-pressed={pressed ? "" : undefined}
       onClick={onClick}
       style={{
@@ -176,14 +182,17 @@ export function PressDepth({
         touchAction: "manipulation",
         WebkitTapHighlightColor: "transparent",
       }}
-      className="group relative inline-flex select-none rounded-[9px] align-middle outline-none disabled:opacity-50"
+      className={`group relative inline-flex select-none rounded-[9px] align-middle outline-none disabled:opacity-50 ${wrapperClassName}`}
       {...bind}
     >
-      <span
-        aria-hidden
-        style={{ top: depth }}
-        className="absolute inset-x-0 bottom-0 rounded-[9px] bg-black dark:bg-white"
-      />
+      {/* Without depth, nothing under the face: an edge would show at its corners. */}
+      {depth > 0 && (
+        <span
+          aria-hidden
+          style={{ top: depth }}
+          className="absolute inset-x-0 bottom-0 rounded-[9px] bg-black dark:bg-white"
+        />
+      )}
       <motion.span
         initial={false}
         animate={{
@@ -195,13 +204,15 @@ export function PressDepth({
         style={{ transformPerspective: 340 }}
         className={`relative inline-flex h-9 items-center justify-center gap-2 rounded-[9px] border border-black bg-white px-3.5 text-[13px] font-medium text-black group-focus-visible:ring-2 group-focus-visible:ring-black dark:border-white dark:bg-black dark:text-white dark:group-focus-visible:ring-white ${className}`}
       >
-        <motion.span
-          aria-hidden
-          initial={false}
-          animate={{ opacity: pressed ? 0 : 1 }}
-          transition={reduced ? { duration: 0 } : PRESS}
-          className="pointer-events-none absolute inset-0 rounded-[9px] shadow-[inset_0_1.5px_0_rgba(255,255,255,0.95),inset_0_-1px_0_rgba(28,25,23,0.06)] dark:shadow-[inset_0_1.5px_0_rgba(255,255,255,0.09)]"
-        />
+        {depth > 0 && (
+          <motion.span
+            aria-hidden
+            initial={false}
+            animate={{ opacity: pressed ? 0 : 1 }}
+            transition={reduced ? { duration: 0 } : PRESS}
+            className="pointer-events-none absolute inset-0 rounded-[9px] shadow-[inset_0_1.5px_0_rgba(255,255,255,0.95),inset_0_-1px_0_rgba(28,25,23,0.06)] dark:shadow-[inset_0_1.5px_0_rgba(255,255,255,0.09)]"
+          />
+        )}
         {children}
       </motion.span>
     </button>

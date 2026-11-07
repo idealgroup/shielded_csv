@@ -774,17 +774,40 @@ async fn a_preconfirmed_payment_is_announced_to_the_payee() {
         )
         .unwrap();
 
+    // The receipt does not bind the coin: it replayed under another coin code
+    // is still one payment for that sigil, whichever the courier hands over
+    // first.
+    let replayed = Announcement {
+        code: CoinCode {
+            identifier: [8; 32],
+            recipient: request.address.0,
+            amount: 77,
+        },
+        sigil,
+        receipt: *alice.wallet().pending_receipt().unwrap(),
+    };
+    courier
+        .post(
+            &request.address,
+            &wire::encode(&replayed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+
     // A pull lists the payment as announced, credited with nothing.
     let receipts = bob.receive(Origin::Courier).await.unwrap();
     assert!(receipts.received.is_empty());
     assert_eq!(receipts.rejected, 0);
     let incoming: Vec<_> = bob.incoming().cloned().collect();
     assert_eq!(incoming.len(), 1);
-    assert_eq!(incoming[0].code, alice.history()[0].coin_code());
+    assert_eq!(incoming[0].nullifier, sigil.nullifier());
     assert_eq!(bob.balance(), Value(0));
 
     // Once the sigil lands the proof follows; the coin is credited and the
-    // announcement is gone.
+    // announcements of its sigil are gone, the replayed one included.
     nodes.flush_and_scan().await;
     assert!(matches!(
         alice.ratchet().await,
@@ -1090,6 +1113,19 @@ async fn pay_waits_for_a_validator_that_is_behind() {
         .unwrap();
     assert!(paid.ratcheted.is_some());
     assert_eq!(alice.history()[0].status, Status::Delivered);
+}
+
+/// The courier a wallet names can change, or go: new requests name the one
+/// set, or none for a hand-over.
+#[tokio::test]
+async fn requests_name_the_courier_set() {
+    let nodes = Nodes::start().await;
+    let (mut alice, _) = nodes.wallet().await;
+    alice.set_courier(Some("http://127.0.0.1:9/".into()));
+    let request = alice.new_request(None, None).await.unwrap();
+    assert_eq!(request.courier.as_deref(), Some("http://127.0.0.1:9/"));
+    alice.set_courier(None);
+    assert_eq!(alice.new_request(None, None).await.unwrap().courier, None);
 }
 
 /// A payer who chooses a file over the request's courier keeps that

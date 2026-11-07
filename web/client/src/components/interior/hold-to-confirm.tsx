@@ -15,7 +15,7 @@ const FACE = { type: "spring", stiffness: 260, damping: 34, mass: 0.8 } as const
 export type HoldPhase = "idle" | "holding" | "releasing" | "committed";
 
 export type UseHoldToConfirmOptions = {
-  onConfirm: () => void;
+  onConfirm: () => void | boolean;
   onAbort?: () => void;
   duration?: number;
   steps?: number;
@@ -68,14 +68,20 @@ export function useHoldToConfirm({
   const commit = useCallback(() => {
     cancelAnimationFrame(raf.current);
     raf.current = 0;
-    elapsed.current = duration;
     down.current = false;
     origin.current = null;
-    setStep(steps);
+    // Out of "holding" before onConfirm runs: one that moves the focus
+    // releases the hold, which must not commit again.
     move("committed");
+    // An onConfirm that answers false did not go through: back to idle.
+    if (confirm.current() === false) {
+      reset();
+      return;
+    }
+    elapsed.current = duration;
+    setStep(steps);
     if (haptic) navigator.vibrate?.(14);
-    confirm.current();
-  }, [duration, steps, haptic, move]);
+  }, [duration, steps, haptic, move, reset]);
 
   const begin = useCallback(
     (point?: { x: number; y: number }) => {
@@ -219,7 +225,7 @@ export function useHoldToConfirm({
 }
 
 export type HoldToConfirmProps = {
-  onConfirm: () => void;
+  onConfirm: () => void | boolean;
   children: React.ReactNode;
   onAbort?: () => void;
   confirmLabel?: string;

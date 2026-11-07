@@ -40,7 +40,9 @@
 //! it. A plain call (`balance`, `history`, …) made while an async call is in
 //! flight throws "the wallet is busy" rather than waiting, so schedule the
 //! next timer tick after the previous one resolves. Event listeners run as
-//! microtasks, after the call that raised the event has let go.
+//! microtasks, which can run while the call that raised the event is still in
+//! progress and holds the wallet, so a listener should defer, or use the async
+//! calls, rather than call a plain method straight away.
 //!
 //! `network` is
 //! `{ publisher, vrpc, archive?, courier?, chain, validator, validator_url, uniqueness_window,
@@ -627,9 +629,10 @@ impl GlassWallet {
     /// `balance_update`, `payment_confirmed` (with `transfer` and `proof`,
     /// the handoff for `transfer.counterparty`), `payment_delivered` (with
     /// `transfer`, once its proof reached the request's courier),
-    /// `coin_received`, `ledger_state_updated`. The listener runs after the
-    /// call that caused the event has let go of the wallet's state, as a
-    /// microtask, so it can call back in.
+    /// `coin_received`, `ledger_state_updated`. The listener runs as a
+    /// microtask, which can be while the call that caused the event is still
+    /// in progress and holds the wallet, so it should defer, or use the async
+    /// calls, rather than call a plain method straight away.
     pub fn subscribe(&self, listener: Function) -> Result<(), JsValue> {
         self.service_mut()?.subscribe(Box::new(move |event| {
             if let Ok(value) = to_js(&EventView::from(event)) {
@@ -731,6 +734,13 @@ impl GlassWallet {
         Ok(hex::encode(address.to_bytes()))
     }
 
+    /// Name another courier as this wallet's (`undefined` for none): the
+    /// courier new requests name and `receive` pulls from.
+    pub fn set_courier(&self, courier: Option<String>) -> Result<(), JsValue> {
+        self.service_mut()?.set_courier(courier);
+        Ok(())
+    }
+
     /// A payment request (`tscsv1…`) on a fresh address, naming this
     /// wallet's courier and, if given, an amount and a memo.
     pub async fn new_request(
@@ -768,6 +778,36 @@ impl GlassWallet {
             amount: request.amount.map(|a| a.0),
             memo: request.memo,
         })
+    }
+
+    /// `request` asking `amount` (`undefined`: any amount) with `memo`
+    /// instead, the rest kept: the same address and courier. Static, so a
+    /// request issued ahead takes an amount or a message at once.
+    pub fn with_terms(
+        network: JsValue,
+        request: String,
+        amount: Option<u64>,
+        memo: Option<String>,
+    ) -> Result<String, JsValue> {
+        let mut request =
+            PaymentRequest::parse(&request, parse_network(network)?.chain).map_err(error)?;
+        request.amount = amount.map(Value);
+        request.memo = memo;
+        request.encode().map_err(error)
+    }
+
+    /// `request` naming `courier` instead (`undefined` for none), the rest
+    /// kept: the same address, so a payment to either is this wallet's.
+    /// Static, so changing the courier never waits for the wallet's calls.
+    pub fn with_courier(
+        network: JsValue,
+        request: String,
+        courier: Option<String>,
+    ) -> Result<String, JsValue> {
+        let mut request =
+            PaymentRequest::parse(&request, parse_network(network)?.chain).map_err(error)?;
+        request.courier = courier;
+        request.encode().map_err(error)
     }
 
     /// Credit the balance out of thin air (demo bootstrap). Returns the new balance.

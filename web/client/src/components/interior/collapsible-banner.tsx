@@ -199,7 +199,7 @@ export function CollapsibleBanner({
           <div className="flex items-center gap-2.5 p-2.5">
             <span
               aria-hidden="true"
-              className="grid size-[26px] shrink-0 place-items-center rounded-[7px] bg-white text-black shadow-[inset_0_1px_2px_rgba(28,25,23,0.06)] dark:bg-black dark:text-white dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.4)]"
+              className="grid size-[26px] shrink-0 place-items-center rounded-[7px] text-black dark:text-white"
             >
               {icon ?? NOTICE_GLYPH}
             </span>
@@ -215,7 +215,7 @@ export function CollapsibleBanner({
                 }}
                 aria-expanded={open}
                 aria-controls={bodyId}
-                className="group flex min-w-0 flex-1 items-center gap-2 rounded-[7px] text-left outline-none focus-visible:bg-transparent focus-visible:shadow-[inset_0_0_0_1px_#4568FF] dark:focus-visible:bg-transparent dark:focus-visible:shadow-[inset_0_0_0_1px_#93B0FF]"
+                className="group flex min-w-0 flex-1 items-center gap-2 rounded-[7px] text-left outline-none focus-visible:bg-transparent focus-visible:shadow-[inset_0_0_0_1px_#000000] dark:focus-visible:bg-transparent dark:focus-visible:shadow-[inset_0_0_0_1px_#ffffff]"
               >
                 <span
                   id={titleId}
@@ -247,7 +247,7 @@ export function CollapsibleBanner({
                 type="button"
                 onClick={dismiss}
                 aria-label={dismissLabel}
-                className="grid size-[26px] shrink-0 place-items-center rounded-[7px] text-black transition-colors duration-150 hover:bg-transparent hover:text-black focus-visible:outline-none focus-visible:bg-transparent focus-visible:shadow-[inset_0_0_0_1px_#4568FF] dark:text-white dark:hover:bg-transparent dark:hover:text-white dark:focus-visible:bg-transparent dark:focus-visible:shadow-[inset_0_0_0_1px_#93B0FF]"
+                className="grid size-[26px] shrink-0 place-items-center rounded-[7px] text-black transition-colors duration-150 hover:bg-transparent hover:text-black focus-visible:outline-none focus-visible:bg-transparent focus-visible:shadow-[inset_0_0_0_1px_#000000] dark:text-white dark:hover:bg-transparent dark:hover:text-white dark:focus-visible:bg-transparent dark:focus-visible:shadow-[inset_0_0_0_1px_#ffffff]"
               >
                 {CLOSE}
               </button>

@@ -9,14 +9,22 @@
 // the wallet keeps its sent payments' nullifiers with its cached history,
 // on this device only.
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from "motion/react";
+import { CopyButton, useCopyToClipboard } from "./components/interior/copy-button";
+import { Popover } from "./components/interior/popover";
 import { PressDepth } from "./components/interior/press-depth";
+import { Tooltip, TooltipGroup } from "./components/interior/tooltip-group";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { ValueFlash } from "./components/interior/value-flash";
-import { FADE, IN, Pane, SPRING, Swap } from "./motion.jsx";
-import { formatDigits } from "./shell.jsx";
+import { Collapse, FADE, IN, Pane, SPRING, Swap } from "./motion.jsx";
+import { TEXT_ACTION, formatDigits } from "./shell.jsx";
+
+const WALLET_ICON = "M200-200v-560 560Zm0 80q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h560q33 0 56.5 23.5T840-760v100h-80v-100H200v560h560v-100h80v100q0 33-23.5 56.5T760-120H200Zm320-160q-33 0-56.5-23.5T440-360v-240q0-33 23.5-56.5T520-680h280q33 0 56.5 23.5T880-600v240q0 33-23.5 56.5T800-280H520Zm280-80v-240H520v240h280Zm-160-60q25 0 42.5-17.5T700-480q0-25-17.5-42.5T640-540q-25 0-42.5 17.5T580-480q0 25 17.5 42.5T640-420Z";
+
+// A PressDepth that reads as text: no border, no depth.
+const GHOST = "h-auto! border-0! px-0! py-0.5!";
 
 const network = JSON.parse(document.getElementById("network").textContent);
 const API = network.explorer_api;
@@ -41,9 +49,56 @@ function sigils(n) {
   return `${n} ${n === 1 ? "sigil" : "sigils"}`;
 }
 
-function short(hex) {
-  return `${hex.slice(0, 8)}…${hex.slice(-6)}`;
+// A long hex value as its two ends, the whole of it in a hint and for a
+// screen reader; tapping it copies it (Copied shows in its place), and copying a selection that takes in
+// any of it copies the whole value (`copyWhole`). `inButton`: shown inside a
+// button, which takes the tap itself.
+function Short({ hex, head = 8, tail = 6, inButton = false }) {
+  const { copy, status } = useCopyToClipboard();
+  const text = (
+    <span data-full={hex} className="font-mono">
+      <span className="sr-only">{hex}</span>
+      <span aria-hidden>
+        {hex.slice(0, head)}…{tail ? hex.slice(-tail) : ""}
+      </span>
+    </span>
+  );
+  return (
+    <Tooltip label={<span className="block max-w-[260px] whitespace-normal break-all font-mono">{hex}</span>} contentClassName="max-w-[280px]!">
+      {inButton ? (
+        text
+      ) : (
+        <span className="inline-flex">
+          <PressDepth depth={0} tilt={2} onClick={() => copy(hex)} aria-label={`Copy ${hex}`} className={`${GHOST} font-mono! text-[1em]! font-normal!`}>
+            <Swap id={status === "copied" ? "copied" : "value"}>{status === "copied" ? <span className="font-sans font-semibold">Copied</span> : text}</Swap>
+          </PressDepth>
+        </span>
+      )}
+    </Tooltip>
+  );
 }
+
+// The copy of a selection, each shortened value in it written out whole.
+function copyWhole(event) {
+  const selection = getSelection();
+  if (!selection?.rangeCount) return;
+  const range = selection.getRangeAt(0);
+  const within = (range.commonAncestorContainer.nodeType === 1 ? range.commonAncestorContainer : range.commonAncestorContainer.parentElement)?.closest("[data-full]");
+  const copy = document.createElement("div");
+  copy.append(range.cloneContents());
+  const shorts = copy.querySelectorAll("[data-full]");
+  if (!within && !shorts.length) return;
+  for (const el of shorts) el.textContent = el.dataset.full;
+  copy.querySelectorAll("[role=tooltip]").forEach((el) => el.remove());
+  // Laid out off screen for a moment, so its text keeps its line breaks.
+  copy.style.cssText = "position:fixed;left:-9999px;top:0;width:480px";
+  document.body.append(copy);
+  const text = within ? within.dataset.full : copy.innerText;
+  copy.remove();
+  event.clipboardData.setData("text/plain", text);
+  event.preventDefault();
+}
+document.addEventListener("copy", copyWhole);
 
 // The nullifiers of the sigils this browser's wallet signed: one per
 // finalisation, shared by the payments it carried.
@@ -56,6 +111,14 @@ function ownNullifiers() {
   }
 }
 
+// The state kept when a poll brings nothing new, so nothing re-renders (and
+// no row's layout animation measures) every POLL_MS.
+const unlessSame = (next) => (prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
+
+// One DA block can be listed once per ledger root its bundles were accepted
+// under, so a listed block is its DA block and root.
+const blockKey = (block) => `${block.block_hash}:${block.root}`;
+
 function useExplorer() {
   const [status, setStatus] = useState(null);
   const [blocks, setBlocks] = useState([]);
@@ -66,12 +129,13 @@ function useExplorer() {
   const poll = useCallback(async () => {
     try {
       const [s, b, p] = await Promise.all([get("/status"), get(`/blocks?limit=${PAGE}`), get("/pending")]);
-      setStatus(s);
-      setPending(p);
+      setStatus(unlessSame(s));
+      // Without a publisher here, nothing is pending.
+      setPending(unlessSame(p ?? { queued: [], in_flight: null }));
       // New blocks come in on top; pages already loaded below stay.
       setBlocks((loaded) => {
-        const newest = b.length ? b[b.length - 1].height : Infinity;
-        return [...b, ...loaded.filter((block) => block.height < newest)];
+        const newest = b.length ? b[b.length - 1].number : Infinity;
+        return unlessSame([...b, ...loaded.filter((block) => block.number < newest)])(loaded);
       });
       setError("");
     } catch (e) {
@@ -85,34 +149,60 @@ function useExplorer() {
     return () => clearInterval(timer);
   }, [poll]);
 
+  // One page at a time.
+  const loading = useRef(false);
   const loadMore = async () => {
-    const before = blocks[blocks.length - 1]?.height;
-    const page = await get(`/blocks?limit=${PAGE}${before ? `&before=${before}` : ""}`);
-    setBlocks((loaded) => [...loaded, ...page.filter((b) => !loaded.some((l) => l.height === b.height))]);
-    if (page.length < PAGE) setMore(false);
+    if (loading.current) return;
+    loading.current = true;
+    try {
+      const before = blocks[blocks.length - 1]?.number;
+      const page = await get(`/blocks?limit=${PAGE}${before ? `&before=${before}` : ""}`);
+      setBlocks((loaded) => [...loaded, ...page.filter((b) => !loaded.some((l) => blockKey(l) === blockKey(b)))]);
+      if (page.length < PAGE) setMore(false);
+    } catch (e) {
+      setError(`The explorer service did not answer (${e.message})`);
+    } finally {
+      loading.current = false;
+    }
   };
 
   return { status, blocks, pending, error, more, loadMore };
 }
 
+// The whole transaction id, which wraps: it is what a reader compares. As a
+// link to the DA chain's explorer it ends in a small arrow.
 function TxLink({ txid }) {
-  const text = `tx ${short(txid)}`;
+  const text = <span className="break-all font-mono">{txid}</span>;
   return DA_EXPLORER ? (
-    <a href={`${DA_EXPLORER}/tx/${txid}`} target="_blank" rel="noreferrer" className="underline-offset-2 hover:underline">
-      {text}
-    </a>
+    <PressDepth
+      depth={0}
+      tilt={2}
+      onClick={() => window.open(`${DA_EXPLORER}/tx/${txid}`, "_blank", "noreferrer")}
+      aria-label={`Transaction ${txid}, on the DA chain's explorer`}
+      wrapperClassName="max-w-full"
+      className={`${GHOST} justify-start! text-left text-[12px]! font-medium!`}
+    >
+      {/* The arrow keeps to the id's last characters, never alone on a line. */}
+      <span className="break-all font-mono">
+        {txid.slice(0, -4)}
+        <span className="whitespace-nowrap">
+          {txid.slice(-4)}
+          <svg viewBox="0 0 12 12" aria-hidden="true" className="ml-1 inline-block size-[10px] align-baseline" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M3.5 8.5 8.5 3.5M4.5 3.5h4v4" />
+          </svg>
+        </span>
+      </span>
+    </PressDepth>
   ) : (
-    <span>{text}</span>
+    text
   );
 }
 
-function Sigil({ nullifier, yours }) {
-  return (
-    <div className="flex items-center justify-between gap-2 font-mono text-[12.5px]">
-      <span title={nullifier}>{short(nullifier)}</span>
-      {yours && <span className="rounded-[6px] border border-current px-1.5 font-sans text-[11px] font-medium">Yours</span>}
-    </div>
-  );
+// How many of `nullifiers` this wallet signed, if any.
+function YoursMark({ nullifiers, mine }) {
+  const count = nullifiers.filter((n) => mine.has(n)).length;
+  if (!count) return null;
+  return <span className="text-[12px] font-semibold">{nullifiers.length === 1 ? "Yours" : `${count} yours`}</span>;
 }
 
 // A framed list that scrolls inside, like the wallet's history.
@@ -132,29 +222,164 @@ function Row({ children }) {
   );
 }
 
+
+// The annex as its parts, in order: each a token to tap, with what it is.
+// Another account's sigil shows its first bytes; this browser's own are
+// shown field by field.
+function annexParts(bundle, mine) {
+  const parts = [
+    { key: "prefix", text: bundle.annex.prefix, title: "Annex prefix", meaning: "Marks a Taproot annex (BIP 341)." },
+    { key: "tag", text: bundle.annex.tag, title: "Data tag", meaning: "Application data, which Bitcoin ignores." },
+    { key: "publisher", hex: bundle.publisher, title: "Publisher key", meaning: "The publisher that signed this bundle." },
+    { key: "signature", hex: bundle.signature, title: "Bundle signature", meaning: "The publisher's signature over the whole bundle." },
+  ];
+  bundle.groups.forEach((group, g) => {
+    parts.push({ key: `anchor-${g}`, hex: group.anchor, title: "Anchor", meaning: "The ledger root these sigils were made against." });
+    parts.push({ key: `count-${g}`, text: group.count.toString(16).padStart(2, "0"), title: "Sigil count", meaning: "How many sigils share this anchor." });
+    group.sigils.forEach((sigil) => {
+      if (!mine.has(sigil.nullifier)) {
+        parts.push({ key: `o-${sigil.nullifier}`, hex: sigil.nullifier + sigil.commitment + sigil.signature, head: 6, tail: 0, title: "Another account's sigil", meaning: "Its key, state commitment and signature: nothing in them says whose it is." });
+        return;
+      }
+      parts.push(
+        { key: `n-${sigil.nullifier}`, hex: sigil.nullifier, title: "Your sigil's nullifier", meaning: "The key your account spent: it can never be spent again." },
+        { key: `c-${sigil.nullifier}`, hex: sigil.commitment, title: "Your state commitment", meaning: "Hides your account's new state." },
+        { key: `s-${sigil.nullifier}`, hex: sigil.signature, title: "Your sigil's signature", meaning: "Your account's signature with the spent key." },
+      );
+    });
+  });
+  return parts;
+}
+
+// A transaction's Taproot annex as the node that published it holds it,
+// or null when it does not.
+function Annex({ bundle, mine }) {
+  if (bundle === null) return <p className="mt-2.5 text-[12px]">Annex not held by this node</p>;
+  return <Parts parts={annexParts(bundle, mine)} trailing={`${bundle.bytes} bytes`} />;
+}
+
+// Parts of public data as tappable tokens, each detail the wallet's popover,
+// anchored at it: it opens at once and moves nothing around it.
+function Parts({ parts, trailing }) {
+  const [picked, setPicked] = useState(null);
+  return (
+    <div className="mt-2.5 flex flex-wrap gap-x-1 gap-y-1 font-mono text-[12px]">
+      {parts.map((part) => (
+        <Popover
+          key={part.key}
+          label={part.title}
+          open={picked === part.key}
+          onOpenChange={(next) => setPicked(next ? part.key : null)}
+          side="bottom"
+          align="center"
+          className="w-[250px] p-2.5! font-sans"
+          trigger={
+            <PressDepth
+              depth={0}
+              tilt={3}
+              aria-label={part.title}
+              className={`${GHOST} select-text px-1! font-mono! text-[12px]! ${part.key === picked ? "font-bold!" : "font-normal!"}`}
+            >
+              {part.hex ? <Short hex={part.hex} head={part.head ?? 6} tail={part.tail ?? 4} inButton /> : part.text}
+            </PressDepth>
+          }
+        >
+          <div className="flex flex-col gap-1 text-[12px]">
+            <div className="flex min-h-7 items-center justify-between gap-2">
+              <span className="text-[13px] font-medium">{part.title}</span>
+              {part.hex && <CopyButton value={part.hex} className="h-7! px-2! text-[12px]!" />}
+            </div>
+            <span>{part.meaning}</span>
+          </div>
+        </Popover>
+      ))}
+      {trailing && <span className="self-center pl-1 font-sans text-[11.5px] tabular-nums">{trailing}</span>}
+    </div>
+  );
+}
+
+// One of this wallet's sigils as its parts: the key it spends, alone until
+// it lands, then, from the annex that carried it, the anchor it was made
+// against, its state commitment and its signature's two halves.
+function sigilParts(nullifier, bundle) {
+  const key = { key: "key", hex: nullifier, title: "Your spent key", meaning: "The one-time key your account spent (the nullifier): it can never be spent again." };
+  if (!bundle) return [key];
+  for (const group of bundle.groups) {
+    const sigil = group.sigils.find((s) => s.nullifier === nullifier);
+    if (!sigil) continue;
+    return [
+      { key: "anchor", hex: group.anchor, title: "Anchor", meaning: "The ledger root your sigil was made against." },
+      key,
+      { key: "commitment", hex: sigil.commitment, title: "Your state commitment", meaning: "Hides your account's new state." },
+      { key: "nonce", hex: sigil.signature.slice(0, 64), title: "Signature nonce (R)", meaning: "The first half of the signature: the x-coordinate of its one-time nonce's public point." },
+      { key: "s", hex: sigil.signature.slice(64), title: "Signature (s)", meaning: "The second half, which only the spent key could make for this nonce." },
+    ];
+  }
+  return [key];
+}
+
+// One transaction: its id, whether it carries one of this wallet's sigils,
+// and, while `open`, its annex, read when first opened so it opens once,
+// whole. The space above the annex is its own margin, inside the section
+// that opens and closes, so closing ends without a jump.
+function Tx({ txid, nullifiers, mine, open }) {
+  const [bundle, setBundle] = useState(undefined);
+  useEffect(() => {
+    if (!open || bundle !== undefined) return;
+    // Not held is null; a failed read stays unread, so opening again retries.
+    get(`/bundle/${txid}`).then(setBundle, () => {});
+  }, [open]);
+  return (
+    <div className="mt-1.5 flex flex-col">
+      <div className="flex items-start justify-between gap-3 text-[12px]">
+        <TxLink txid={txid} />
+        <YoursMark nullifiers={nullifiers} mine={mine} />
+      </div>
+      <AnimatePresence initial={false}>
+        {open && bundle !== undefined && (
+          <Collapse key="annex">
+            <Annex bundle={bundle} mine={mine} />
+          </Collapse>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+// A row's head that opens its transactions' annexes, with interior's
+// accordion chevron turning to say so.
+function Opener({ open, onToggle, children }) {
+  return (
+    <PressDepth depth={0} tilt={2} onClick={onToggle} aria-expanded={open} wrapperClassName="w-full" className={`${GHOST} w-full items-start! justify-between! gap-3! text-left font-normal!`}>
+      <span className="min-w-0 flex-1">{children}</span>
+      <motion.svg width="13" height="13" viewBox="0 0 256 256" fill="none" aria-hidden="true" className="mt-1 shrink-0" initial={false} animate={{ rotate: open ? 180 : 0 }} transition={SPRING}>
+        <path d="M208 96l-80 80-80-80" stroke="currentColor" strokeWidth="16" strokeLinecap="round" strokeLinejoin="round" />
+      </motion.svg>
+    </PressDepth>
+  );
+}
+
+// The Shielded CSV blocks (those whose transactions carried sigils), newest
+// first, numbered among themselves, each with its DA height beside it.
+// Tapping a block opens its annex and closes the one open before.
 function Landed({ blocks, mine, more, onMore }) {
+  const [open, setOpen] = useState(null);
   if (!blocks.length) return <Frame><Empty>No sigils have landed yet</Empty></Frame>;
   return (
     <Frame>
       <ul className="relative">
         <AnimatePresence initial={false} mode="popLayout">
           {blocks.map((block) => (
-            <Row key={block.height}>
-              <div className="flex items-baseline justify-between">
-                <span className="text-[14px] font-medium tabular-nums">Block {formatDigits(block.height)}</span>
-                <span className="text-[12px]">
-                  {sigils(block.txs.reduce((n, tx) => n + tx.nullifiers.length, 0))}
+            <Row key={blockKey(block)}>
+              <Opener open={open === blockKey(block)} onToggle={() => setOpen(open === blockKey(block) ? null : blockKey(block))}>
+                <span className="flex items-baseline justify-between gap-2">
+                  <span className="text-[15px] font-semibold tabular-nums">Block {formatDigits(block.number)}</span>
+                  <span className="text-[12px] font-medium">{sigils(block.txs.reduce((n, tx) => n + tx.nullifiers.length, 0))}</span>
                 </span>
-              </div>
+                <span className="block text-[11.5px] tabular-nums">DA block {formatDigits(block.height)}</span>
+              </Opener>
               {block.txs.map((tx) => (
-                <div key={tx.txid} className="mt-1.5 flex flex-col gap-0.5">
-                  <div className="text-[12px]">
-                    <TxLink txid={tx.txid} />
-                  </div>
-                  {tx.nullifiers.map((n) => (
-                    <Sigil key={n} nullifier={n} yours={mine.has(n)} />
-                  ))}
-                </div>
+                <Tx key={tx.txid} txid={tx.txid} nullifiers={tx.nullifiers} mine={mine} open={open === blockKey(block)} />
               ))}
             </Row>
           ))}
@@ -171,8 +396,9 @@ function Landed({ blocks, mine, more, onMore }) {
 
 function Pending({ pending, mine }) {
   const { queued, in_flight } = pending;
+  const [open, setOpen] = useState(false);
   if (!queued.length && !in_flight) {
-    return <Frame><Empty>Nothing on its way: every sigil the publisher accepted has landed</Empty></Frame>;
+    return <Frame><Empty>Nothing pending</Empty></Frame>;
   }
   return (
     <Frame>
@@ -180,19 +406,27 @@ function Pending({ pending, mine }) {
         <AnimatePresence initial={false} mode="popLayout">
           {in_flight && (
             <Row key={`mempool-${in_flight.nullifiers.join()}`}>
-              <div className="flex items-baseline justify-between">
-                <span className="text-[14px] font-medium">{in_flight.txids.length ? "In the mempool" : "Being sent"}</span>
-                <span className="text-[12px]">{sigils(in_flight.nullifiers.length)}</span>
-              </div>
+              {in_flight.txids.length ? (
+                <Opener open={open} onToggle={() => setOpen(!open)}>
+                  <span className="flex items-baseline justify-between gap-2">
+                    <span className="text-[14px] font-medium">In the mempool</span>
+                    <span className="text-[12px]">{sigils(in_flight.nullifiers.length)}</span>
+                  </span>
+                </Opener>
+              ) : (
+                <div className="flex items-baseline justify-between">
+                  <span className="text-[14px] font-medium">Being sent</span>
+                  <span className="text-[12px]">{sigils(in_flight.nullifiers.length)}</span>
+                </div>
+              )}
               <div className="mt-1.5 flex flex-col gap-0.5">
-                {in_flight.txids.map((txid) => (
-                  <div key={txid} className="text-[12px]">
-                    <TxLink txid={txid} />
-                  </div>
-                ))}
-                {in_flight.nullifiers.map((n) => (
-                  <Sigil key={n} nullifier={n} yours={mine.has(n)} />
-                ))}
+                {in_flight.txids.length ? (
+                  in_flight.txids.map((txid, i) => (
+                    <Tx key={txid} txid={txid} nullifiers={i === 0 ? in_flight.nullifiers : []} mine={mine} open={open} />
+                  ))
+                ) : (
+                  <YoursMark nullifiers={in_flight.nullifiers} mine={mine} />
+                )}
               </div>
             </Row>
           )}
@@ -202,12 +436,7 @@ function Pending({ pending, mine }) {
                 <span className="text-[14px] font-medium">Preconfirmed</span>
                 <span className="text-[12px]">{sigils(queued.length)}</span>
               </div>
-              <p className="text-[12px]">Accepted with a receipt, waiting for the next bundle</p>
-              <div className="mt-1.5 flex flex-col gap-0.5">
-                {queued.map((n) => (
-                  <Sigil key={n} nullifier={n} yours={mine.has(n)} />
-                ))}
-              </div>
+              <YoursMark nullifiers={queued} mine={mine} />
             </Row>
           )}
         </AnimatePresence>
@@ -217,53 +446,85 @@ function Pending({ pending, mine }) {
 }
 
 // Where each of this wallet's sigils stands: in the publisher's queue or
-// mempool, else wherever the publication index found it.
-function Yours({ mine, pending, focus }) {
+// mempool, or in a block this page loaded, all of which every viewer gets
+// alike. Only a sigil in none of them is looked up, once, in the
+// publication index, and that lookup does tell the service the nullifier.
+function Yours({ mine, blocks, pending, focus }) {
   const [found, setFound] = useState({});
+  // The row open (the one the wallet linked to, at first), and the annexes
+  // read for them, by transaction.
+  const [open, setOpen] = useState(focus || null);
+  const [bundles, setBundles] = useState({});
+  const asked = useRef(new Set());
   const queued = new Set(pending.queued);
   const flying = new Set(pending.in_flight?.nullifiers ?? []);
   const list = [...mine];
+  const loaded = useMemo(() => {
+    const at = {};
+    for (const block of blocks) for (const tx of block.txs) for (const n of tx.nullifiers) at[n] = { height: block.height, number: block.number, txid: tx.txid };
+    return at;
+  }, [blocks]);
+  const where = (n) => loaded[n] ?? found[n];
+  // Each is asked once, so its answer is kept whenever it comes.
   useEffect(() => {
-    let cancelled = false;
     (async () => {
       for (const n of list) {
-        if (found[n]) continue;
+        if (where(n) || queued.has(n) || flying.has(n) || asked.current.has(n)) continue;
+        asked.current.add(n);
         const location = await get(`/publication/${n}`).catch(() => null);
-        if (!cancelled && location) setFound((all) => ({ ...all, [n]: location }));
+        if (location) setFound((all) => ({ ...all, [n]: location }));
       }
     })();
-    return () => {
-      cancelled = true;
-    };
-  }, [list.join(), pending]);
+  }, [list.join(), loaded, pending]);
+  const state = (n) =>
+    where(n) ? (where(n).number ? `Block ${formatDigits(where(n).number)}` : `DA block ${formatDigits(where(n).height)}`) : flying.has(n) ? "In the mempool" : queued.has(n) ? "Preconfirmed" : "Not landed yet";
+  const txid = open ? where(open)?.txid : undefined;
+  useEffect(() => {
+    if (!txid || txid in bundles) return;
+    get(`/bundle/${txid}`).then((read) => setBundles((all) => ({ ...all, [txid]: read })), () => {});
+  }, [txid]);
+  // Landed, it opens once its annex is read; on its way, at once with its
+  // key, and stays open as it lands, its parts filling in.
+  const shownBare = useRef(new Set());
+  const ready = (n) => {
+    if (!where(n)) shownBare.current.add(n);
+    return shownBare.current.has(n) || where(n).txid in bundles;
+  };
   if (!list.length) {
     return (
       <Frame>
-        <Empty>No sigils from this browser's wallet yet. Its sigils show here once it has sent a payment.</Empty>
+        <Empty>No sigils from this wallet yet</Empty>
       </Frame>
     );
   }
-  const state = (n) =>
-    found[n] ? `Block ${formatDigits(found[n].height)}` : flying.has(n) ? "In the mempool" : queued.has(n) ? "Preconfirmed" : "Not landed yet";
   return (
     <Frame>
       <ul className="relative">
         <AnimatePresence initial={false} mode="popLayout">
           {list.map((n) => (
             <Row key={n}>
-              <div className={`flex items-baseline justify-between ${n === focus ? "font-semibold" : ""}`}>
-                <span className="font-mono text-[12.5px]" title={n}>
-                  {short(n)}
+              <Opener open={open === n} onToggle={() => setOpen(open === n ? null : n)}>
+                <span className={`flex items-baseline justify-between gap-2 ${n === focus ? "font-semibold" : ""}`}>
+                  <span className="text-[12.5px]">
+                    <Short hex={n} inButton />
+                  </span>
+                  <span className="text-[13px] font-medium">
+                    <Swap id={state(n)}>{state(n)}</Swap>
+                  </span>
                 </span>
-                <span className="text-[13px] font-medium">
-                  <Swap id={state(n)}>{state(n)}</Swap>
-                </span>
-              </div>
-              {found[n] && (
-                <div className="text-[12px]">
-                  <TxLink txid={found[n].txid} />
+              </Opener>
+              {where(n) && (
+                <div className="mt-1 text-[12px]">
+                  <TxLink txid={where(n).txid} />
                 </div>
               )}
+              <AnimatePresence initial={false}>
+                {open === n && ready(n) && (
+                  <Collapse key="sigil">
+                    <Parts parts={sigilParts(n, where(n) && bundles[where(n).txid])} />
+                  </Collapse>
+                )}
+              </AnimatePresence>
             </Row>
           ))}
         </AnimatePresence>
@@ -276,7 +537,13 @@ function Explorer() {
   const { status, blocks, pending, error, more, loadMore } = useExplorer();
   const mine = useMemo(() => new Set(ownNullifiers()), [blocks, pending]);
   // A wallet links here as /explorer#<nullifier>: open on its sigil.
-  const focus = decodeURIComponent(location.hash.slice(1));
+  const focus = useMemo(() => {
+    try {
+      return decodeURIComponent(location.hash.slice(1));
+    } catch {
+      return "";
+    }
+  }, []);
   const [{ tab, dir }, setView] = useState({ tab: focus ? "yours" : "landed", dir: 1 });
   const shift = useReducedMotion() ? 0 : dir;
   const select = (next) => {
@@ -289,32 +556,46 @@ function Explorer() {
     <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
       <div className="flex h-full max-h-[620px] min-h-0 flex-col">
         <section className="flex h-[92px] shrink-0 flex-col items-center justify-center gap-1 pb-4">
+          {/* The Shielded CSV blocks, then every DA block scanned (heights count
+              from 0). "Blocks" stands where ValueFlash's arrow would, so the
+              number and the word are centred together. */}
           <motion.div initial={false} animate={{ opacity: status ? 1 : 0 }} transition={IN} className="flex items-baseline text-[34px] leading-none">
-            <ValueFlash value={status?.scanned_height ?? blocks[0]?.height ?? 0} format={formatDigits} label="Last scanned block" className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
+            <ValueFlash
+              value={status?.shielded_blocks ?? 0}
+              format={formatDigits}
+              label="Shielded CSV blocks"
+              trailing={<span className="text-[15px] font-medium">{status?.shielded_blocks === 1 ? "Block" : "Blocks"}</span>}
+              trailingClassName="self-end pb-[0.12em]"
+              className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight"
+            />
           </motion.div>
-          <div className="h-5 text-[13px]">
+          <div className="h-5 text-[13px] tabular-nums">
             <Swap id={error || "ok"}>
-              {error ||
-                `Last block scanned${status?.marker ? ` · marker ${status.marker}` : ""}${waiting ? ` · ${waiting} on the way` : ""}`}
+              {error || [status?.scanned_height != null && `${formatDigits(status.scanned_height + 1)} DA ${status.scanned_height === 0 ? "block" : "blocks"}`, waiting && `${waiting} pending`].filter(Boolean).join(" · ")}
             </Swap>
           </div>
         </section>
         <div className="py-3">
           <SegmentedControl label="Explorer" options={TABS} value={tab} onValueChange={select} className="w-full" />
         </div>
-        <div className="relative flex min-h-0 flex-1 flex-col">
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
           <AnimatePresence initial={false} mode="popLayout" custom={shift}>
             <Pane key={tab} dir={shift}>
-              {tab === "landed" && <Landed blocks={blocks} mine={mine} more={more && blocks.length >= PAGE} onMore={loadMore} />}
+              {tab === "landed" && (
+                <Landed blocks={blocks} mine={mine} more={more && blocks.length >= PAGE} onMore={loadMore} />
+              )}
               {tab === "pending" && <Pending pending={pending} mine={mine} />}
-              {tab === "yours" && <Yours mine={mine} pending={pending} focus={focus} />}
+              {tab === "yours" && <Yours mine={mine} blocks={blocks} pending={pending} focus={focus} />}
             </Pane>
           </AnimatePresence>
         </div>
         <div className="mt-3 flex justify-center">
-          <a href="/" className="text-[13px] underline-offset-2 hover:underline">
-            Back to the wallet
-          </a>
+          <PressDepth depth={0} onClick={() => location.assign("/")} className={TEXT_ACTION}>
+            <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
+              <path d={WALLET_ICON} />
+            </svg>
+            To Wallet
+          </PressDepth>
         </div>
       </div>
     </main>
@@ -323,6 +604,8 @@ function Explorer() {
 
 createRoot(document.getElementById("root")).render(
   <MotionConfig reducedMotion="user">
-    <Explorer />
+    <TooltipGroup>
+      <Explorer />
+    </TooltipGroup>
   </MotionConfig>,
 );

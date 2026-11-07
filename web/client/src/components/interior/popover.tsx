@@ -9,6 +9,7 @@ import {
   useState,
 } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { createPortal } from "react-dom";
 
 const EASE = [0.23, 1, 0.32, 1] as const;
 const CROSSFADE = { type: "spring", stiffness: 260, damping: 34, mass: 0.8 } as const;
@@ -117,10 +118,14 @@ export function usePopover<A extends HTMLElement = HTMLElement>({
     const a = anchor.getBoundingClientRect();
     const b = boundary?.current?.getBoundingClientRect() ?? null;
     const vw = document.documentElement.clientWidth;
-    const vh = document.documentElement.clientHeight;
+    // The part of the page in view: a phone's keyboard covers the bottom of
+    // the layout viewport, which only the visual viewport leaves out.
+    const view = window.visualViewport;
+    const viewTop = view ? view.offsetTop : 0;
+    const vh = view ? view.offsetTop + view.height : document.documentElement.clientHeight;
 
     const left = b ? Math.max(padding, b.left + padding) : padding;
-    const top = b ? Math.max(padding, b.top + padding) : padding;
+    const top = b ? Math.max(viewTop + padding, b.top + padding) : viewTop + padding;
     const right = b ? Math.min(vw - padding, b.right - padding) : vw - padding;
     const bottom = b ? Math.min(vh - padding, b.bottom - padding) : vh - padding;
 
@@ -216,17 +221,39 @@ export function usePopover<A extends HTMLElement = HTMLElement>({
       });
     };
 
+    // What is around the anchor can move without a scroll or a resize (a
+    // section opening above it, a row added to its list): follow the anchor
+    // each frame, placing the panel again only when the anchor has moved.
+    let following = 0;
+    let at = "";
+    const follow = () => {
+      const r = anchorRef.current?.getBoundingClientRect();
+      const now = r ? `${r.left},${r.top},${r.width},${r.height}` : "";
+      if (now !== at) {
+        at = now;
+        update();
+      }
+      following = requestAnimationFrame(follow);
+    };
+    following = requestAnimationFrame(follow);
+
     const observer = new ResizeObserver(schedule);
     if (anchorRef.current) observer.observe(anchorRef.current);
     if (contentRef.current) observer.observe(contentRef.current);
     window.addEventListener("scroll", schedule, true);
     window.addEventListener("resize", schedule);
+    // A phone's keyboard moves the visual viewport, not the window.
+    window.visualViewport?.addEventListener("resize", schedule);
+    window.visualViewport?.addEventListener("scroll", schedule);
 
     return () => {
       cancelAnimationFrame(frame);
+      cancelAnimationFrame(following);
       observer.disconnect();
       window.removeEventListener("scroll", schedule, true);
       window.removeEventListener("resize", schedule);
+      window.visualViewport?.removeEventListener("resize", schedule);
+      window.visualViewport?.removeEventListener("scroll", schedule);
     };
   }, [open, update]);
 
@@ -248,6 +275,8 @@ export type PopoverProps = {
   boundary?: React.RefObject<HTMLElement | null>;
   triggerClassName?: string;
   className?: string;
+  // Focused when it opens instead of the panel, e.g. a field to type in.
+  initialFocus?: React.RefObject<HTMLElement | null>;
 };
 
 export function Popover({
@@ -265,6 +294,7 @@ export function Popover({
   boundary,
   triggerClassName = "",
   className = "",
+  initialFocus,
 }: PopoverProps) {
   const [uncontrolled, setUncontrolled] = useState(defaultOpen);
   const open = controlled ?? uncontrolled;
@@ -296,8 +326,8 @@ export function Popover({
 
   useEffect(() => {
     if (!open) return;
-    panelRef.current?.focus({ preventScroll: true });
-  }, [open, panelRef]);
+    (initialFocus?.current ?? panelRef.current)?.focus({ preventScroll: true });
+  }, [open, panelRef, initialFocus]);
 
   useEffect(() => {
     if (!open) return;
@@ -312,15 +342,22 @@ export function Popover({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.stopPropagation();
-      anchorRef.current?.focus({ preventScroll: true });
+      // Back to the trigger's own button when it brings one.
+      (anchorRef.current?.querySelector<HTMLElement>("button") ?? anchorRef.current)?.focus({ preventScroll: true });
       setOpen(false);
     };
 
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("keydown", onKeyDown, true);
+    // Its anchor scrolled or pushed out of sight: nothing to point at.
+    const seen = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) setOpen(false);
+    });
+    if (anchorRef.current) seen.observe(anchorRef.current);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown, true);
+      seen.disconnect();
     };
   }, [open, setOpen, anchorRef, panelRef]);
 
@@ -336,6 +373,9 @@ export function Popover({
       >
         {trigger}
       </span>
+      {/* In the body: under a moved or scrolled ancestor, "fixed" would be
+          that ancestor's, not the viewport's. */}
+      {createPortal(
       <AnimatePresence>
         {open ? (
           <div
@@ -388,7 +428,9 @@ export function Popover({
             </motion.div>
           </div>
         ) : null}
-      </AnimatePresence>
+      </AnimatePresence>,
+      document.body,
+      )}
     </>
   );
 }

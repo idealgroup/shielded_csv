@@ -14,8 +14,11 @@
 // - the keyfile (the whole wallet, mnemonic included) is kept by the wasm
 //   wallet itself, in localStorage.
 //
-// Calls into the wasm wallet are serialised: it is single-threaded and a
-// second call while one is in flight would fail.
+// Calls into the wasm wallet are serialised here: the wasm makes its async
+// calls take turns, but a plain call made while one is in flight throws
+// rather than waits. Across tabs, each call holds a Web Lock and starts from
+// the keyfile the last call in any tab saved, so tabs share one wallet and
+// none saves over another's payment.
 //
 // Importing this module starts loading the wasm, so it compiles while the
 // page renders.
@@ -25,10 +28,32 @@ import wasmUrl from "../pkg/glass_wallet_bg.wasm";
 import { DEMO_STARTING_BALANCE } from "./demo.js";
 
 const network = JSON.parse(document.getElementById("network").textContent);
+// The courier this wallet's requests name: the network's by default, one
+// the user set, or none (`null`), when payers hand proofs over by file.
+// Kept as `{ courier }`; every courier set is kept too, since a payment to
+// a request issued earlier is delivered to the courier that request named.
+const COURIER_KEY = "glass_courier";
+const COURIERS_KEY = "glass_couriers";
+const DEFAULT_COURIER = network.courier ?? null;
+try {
+  const chosen = JSON.parse(localStorage.getItem(COURIER_KEY));
+  if (chosen && "courier" in chosen) network.courier = chosen.courier;
+} catch {}
+
+function couriersUsed() {
+  let used = [];
+  try {
+    used = JSON.parse(localStorage.getItem(COURIERS_KEY)) ?? [];
+  } catch {}
+  return [...new Set([network.courier, DEFAULT_COURIER, ...used].filter(Boolean))];
+}
 const BACKGROUND_MS = 4000;
 // Where the wasm wallet keeps its keyfile (`KEYFILE_KEY` in crates/wallet-wasm).
 const KEYFILE_KEY = "glass_wallet_keyfile";
+// Per tab (sessionStorage): two tabs taking from one shared list could hand
+// out one address twice. The list an older version kept for all tabs goes.
 const NEXT_REQUEST_KEY = "glass_next_request";
+localStorage.removeItem(NEXT_REQUEST_KEY);
 
 let wallet = null;
 let ready = null;
@@ -54,19 +79,86 @@ function emitWalletEvent(event) {
   }
 }
 
-// One tab at a time: two tabs on one keyfile could each sign a sigil with the
-// same key. The lock is held while the page is open; one held by a page that
-// is just closing (a reload) gets a moment to go.
-const oneTab = new Promise((resolve, reject) => {
-  if (!navigator.locks) return resolve();
-  const timer = setTimeout(() => reject(new Error("This wallet is open in another tab")), 1500);
-  navigator.locks.request("glass-wallet", () => {
-    clearTimeout(timer);
-    resolve();
-    return new Promise(() => {});
-  });
+// The keyfile the last wallet call in any tab saved, kept in IndexedDB
+// with a count of saves (`seq`): a tab can read another's localStorage
+// write late, but an IndexedDB read sees every transaction committed
+// before it. The count is in localStorage too (`SEQ_KEY`), so a keyfile the
+// wasm saved there in a call that never finished (its tab closed) is told
+// from one another tab has moved on from.
+const SEQ_KEY = "glass_keyfile_seq";
+const shared = new Promise((resolve, reject) => {
+  const open = indexedDB.open("glass-wallet", 1);
+  open.onupgradeneeded = () => open.result.createObjectStore("keyfile");
+  open.onsuccess = () => resolve(open.result);
+  open.onerror = () => reject(open.error);
 });
-oneTab.catch(() => {});
+shared.catch(() => {});
+
+function sharedKeyfile(write) {
+  return shared.then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        const tx = db.transaction("keyfile", write ? "readwrite" : "readonly");
+        const store = tx.objectStore("keyfile");
+        const req = write ? store.put(write, "latest") : store.get("latest");
+        tx.oncomplete = () => resolve(req.result);
+        tx.onerror = () => reject(tx.error);
+      }),
+  );
+}
+
+// The keyfile this tab's wallet was opened from or last saved.
+let loaded = null;
+
+// Run `fn` holding the wallet's lock, on the latest keyfile: when another
+// tab has saved since, the wallet is opened again from what it saved first.
+function locked(fn) {
+  const body = async () => {
+    const latest = await sharedKeyfile().catch(() => undefined);
+    let seq = Number(localStorage.getItem(SEQ_KEY)) || 0;
+    if (latest && latest.hex !== localStorage.getItem(KEYFILE_KEY)) {
+      if (latest.seq > seq) {
+        // Another tab saved since this one's localStorage last heard.
+        localStorage.setItem(KEYFILE_KEY, latest.hex);
+        localStorage.setItem(SEQ_KEY, String((seq = latest.seq)));
+      } else {
+        // Saved here by a call that did not get to share it: still the newest.
+        seq = Math.max(seq, latest.seq) + 1;
+        localStorage.setItem(SEQ_KEY, String(seq));
+        const hex = localStorage.getItem(KEYFILE_KEY);
+        if (hex !== null) await sharedKeyfile({ hex, seq }).catch(() => {});
+      }
+    }
+    const before = localStorage.getItem(KEYFILE_KEY);
+    if (wallet && before !== loaded) {
+      const previous = wallet;
+      load(await GlassWallet.open(network));
+      previous.free();
+      emitWalletEvent({ type: "wallet_reloaded" });
+    }
+    loaded = before;
+    try {
+      return await fn();
+    } finally {
+      const now = localStorage.getItem(KEYFILE_KEY);
+      loaded = now;
+      // A wallet cleared and not made again is not shared: it would leave
+      // the other tabs nothing to open.
+      if (now !== null && (now !== before || !latest)) {
+        // Counted in localStorage first: should the share fail, the next
+        // call finds this keyfile the newer one and shares it then.
+        if (now !== before) localStorage.setItem(SEQ_KEY, String((seq += 1)));
+        await sharedKeyfile({ hex: now, seq }).catch(() => {});
+      }
+    }
+  };
+  return navigator.locks ? navigator.locks.request("glass-wallet", body) : body();
+}
+
+// Another tab saved the wallet: show what it did.
+addEventListener("storage", (event) => {
+  if (event.key === KEYFILE_KEY && wallet) emitWalletEvent({ type: "wallet_changed" });
+});
 
 async function ensureReady() {
   if (!ready) {
@@ -78,9 +170,10 @@ async function ensureReady() {
   await ready;
 }
 
-// Run `fn` after every earlier wallet call has finished.
+// Run `fn` after every earlier wallet call has finished, holding the lock.
 function serialized(fn) {
-  const run = queue.then(fn, fn);
+  const call = () => locked(fn);
+  const run = queue.then(call, call);
   queue = run.catch(() => {});
   return run;
 }
@@ -107,12 +200,17 @@ async function storedMnemonic() {
   return GlassWallet.stored_mnemonic() || "";
 }
 
-function attach(instance) {
+function load(instance) {
   wallet = instance;
   wallet.set_clock(() => Math.floor(Date.now() / 1000));
-  // Listeners fire inside a wallet call; defer so subscribers can call back
-  // into the wallet.
-  wallet.subscribe((event) => setTimeout(() => forwardEvent(event), 0));
+  // The wasm defers each event to a microtask, which can run while the call
+  // that raised it still holds the wallet: subscribers call back only through
+  // the queue.
+  wallet.subscribe(forwardEvent);
+}
+
+function attach(instance) {
+  load(instance);
   startBackground();
 }
 
@@ -137,6 +235,13 @@ function forwardEvent(event) {
   }
 }
 
+// The tabs shown cycle; a hidden one only when no tab has for a while
+// (`CYCLED_KEY`, when one last did), so the others follow its saves through
+// the keyfile and a hidden tab's slowed timers do not hold payments up.
+// (A lock held for as long as a tab is open would do it too, but WebKit
+// then never finishes reloading that tab.)
+const CYCLED_KEY = "glass_cycled_at";
+
 function startBackground() {
   stopBackground();
   const run = backgroundRun;
@@ -144,7 +249,11 @@ function startBackground() {
   // a slow courier then delays the cycle instead of piling calls up in the
   // queue ahead of the user's own.
   const tick = async () => {
-    await cycle().catch(() => {});
+    const last = Number(localStorage.getItem(CYCLED_KEY)) || 0;
+    if (document.visibilityState === "visible" || Date.now() - last > 3 * BACKGROUND_MS) {
+      await cycle().catch(() => {});
+      localStorage.setItem(CYCLED_KEY, String(Date.now()));
+    }
     if (run === backgroundRun) backgroundTimer = setTimeout(tick, BACKGROUND_MS);
   };
   tick();
@@ -175,7 +284,19 @@ async function cycle() {
       if (wallet !== w) throw new Error("Wallet was replaced");
       return fn();
     });
-  if (await step(() => w.ratchet_pending())) await step(() => w.ratchet());
+  // Coins a payment made whose publishing failed before it signed a sigil
+  // (the vRPC or the publisher out of reach): publish them now, as that
+  // payment meant to.
+  if (!(await step(() => w.ratchet_pending())) && (await step(() => w.history())).some((t) => t.direction === "sent" && t.status === "pending")) {
+    await step(() => w.publish()).catch(() => {});
+  }
+  if (await step(() => w.ratchet_pending())) {
+    // A payment whose publisher never confirmed taking it (its answer was
+    // lost): the same sigil is sent again, which a publisher that has it
+    // answers with its receipt.
+    if (!(await step(() => w.holds_receipt()))) await step(() => w.publish()).catch(() => {});
+    await step(() => w.ratchet());
+  }
   if (await step(() => w.ratchet_pending())) {
     // Tell the payees, once the publisher's receipt is in hand.
     await step(() => w.announce());
@@ -193,9 +314,20 @@ async function cycle() {
       emitWalletEvent({ type: "delivery_failed", transfer_id: String(t.id) });
     }
   }
-  if (network.courier) {
+  const couriers = couriersUsed();
+  if (couriers.length) {
     const announced = await step(() => w.incoming().length);
-    await step(() => w.receive());
+    // One step, so no request is issued while another courier is set.
+    await step(async () => {
+      try {
+        for (const courier of couriers) {
+          w.set_courier(courier);
+          await w.receive().catch(() => {});
+        }
+      } finally {
+        w.set_courier(network.courier ?? undefined);
+      }
+    });
     if ((await step(() => w.incoming().length)) !== announced) emitWalletEvent({ type: "incoming_announced" });
   }
 }
@@ -239,26 +371,30 @@ async function shareProof(id, proof = null) {
 
 async function openStored() {
   await ensureReady();
-  await oneTab;
   return serialized(async () => {
     attach(await GlassWallet.open(network));
-    if (!issuedRequest()) await issueRequest(wallet);
+    await issueAhead(wallet);
   });
 }
 
 async function createFresh() {
+  // Clearing the keyfile would lose its balance: a stored wallet is replaced
+  // only by a saved file (`restoreKeyfile`), or by a new one when this app
+  // cannot read it.
+  if (hasStoredWallet() && !storedUnreadable) throw new Error("This browser holds a wallet already");
   await ensureReady();
-  await oneTab;
   return serialized(async () => {
+    // Again under the lock, which may have brought another tab's wallet in.
+    if (hasStoredWallet() && !storedUnreadable) throw new Error("This browser holds a wallet already");
     // Cleared inside the queue: an old wallet's step still in flight cannot
     // save its keyfile back after the clear.
     GlassWallet.clear_keyfile();
-    localStorage.removeItem(NEXT_REQUEST_KEY);
+    sessionStorage.removeItem(NEXT_REQUEST_KEY);
     const created = await GlassWallet.create(network);
     attach(created.wallet);
     // Demo bootstrap: there is no bridge yet, so a new wallet starts funded.
     if (DEMO_STARTING_BALANCE > 0) await wallet.mint(BigInt(DEMO_STARTING_BALANCE));
-    await issueRequest(wallet);
+    await issueAhead(wallet);
     return created;
   });
 }
@@ -276,7 +412,7 @@ async function initialize(mnemonic) {
     await openStored();
     return { mnemonic: words };
   }
-  throw new Error("Restoring from words alone is not supported yet: the balance lives in the wallet's keyfile");
+  throw new Error("Words alone can't restore a balance yet: use the wallet file");
 }
 
 // Restore a wallet from its saved file (`saveKeyfile`), replacing the one in
@@ -285,12 +421,11 @@ async function initialize(mnemonic) {
 async function restoreKeyfile(file) {
   const bytes = new Uint8Array(await file.arrayBuffer());
   await ensureReady();
-  await oneTab;
   return serialized(async () => {
     GlassWallet.import_keyfile(bytes);
-    localStorage.removeItem(NEXT_REQUEST_KEY);
+    sessionStorage.removeItem(NEXT_REQUEST_KEY);
     attach(await GlassWallet.open(network));
-    await issueRequest(wallet);
+    await issueAhead(wallet);
   });
 }
 
@@ -319,8 +454,23 @@ async function saveKeyfile() {
 
 async function createWallet() {
   await ensureReady();
-  const created = await createFresh();
-  return { mnemonic: created.mnemonic };
+  try {
+    const created = await createFresh();
+    return { mnemonic: created.mnemonic };
+  } catch (e) {
+    // Another tab made this browser's wallet first: this one opens it.
+    if (!hasStoredWallet() || storedUnreadable) throw e;
+    await openStored();
+    return { mnemonic: await storedMnemonic() };
+  }
+}
+
+// A stored keyfile in a format this app cannot read (an older one): it holds
+// nothing this app can spend, so a new wallet may replace it.
+let storedUnreadable = false;
+
+function storedIsUnreadable() {
+  return storedUnreadable;
 }
 
 async function unlockStored() {
@@ -330,7 +480,8 @@ async function unlockStored() {
     await openStored();
   } catch (err) {
     if (/keyfile is not a valid wallet/.test(String(err?.message || err))) {
-      throw new Error("This wallet was saved by an older version of the app and can't be opened. Create a new wallet.");
+      storedUnreadable = true;
+      throw new Error("This wallet was saved by an older version of the app and can't be opened");
     }
     throw err;
   }
@@ -356,8 +507,7 @@ async function getHistory(limit = 20) {
     status: "PRECONFIRMED",
     type: "TRANSFER",
     created: new Date(Number(i.timestamp) * 1000).toISOString(),
-    memo: "The payer says it is on its way; not yet in balance",
-    recipient: null,
+    memo: "Not yet in balance",
   }));
   const transfers = history.map((t) => {
     const incoming = t.direction === "received";
@@ -374,44 +524,62 @@ async function getHistory(limit = 20) {
       type: "TRANSFER",
       created: t.timestamp ? new Date(Number(t.timestamp) * 1000).toISOString() : null,
       memo: t.status === "delivery_failed"
-        ? "Couldn't reach the recipient's courier"
+        ? "Not delivered"
         : t.status === "confirmed" && !t.courier && !incoming
-          ? "Share the proof with the payee"
+          ? "Share the proof"
           : t.status === "published" && receipt
-            ? "Preconfirmed: the publisher will include it"
+            ? "Preconfirmed"
             : null,
-      recipient: null,
     };
   });
   return { transfers: [...announced, ...transfers].slice(0, limit) };
 }
 
-// The payment request issued ahead, for this network: one is always kept
-// in storage so the Request screen shows it at once, even before the wasm
-// has loaded. Its address is issued and saved in the keyfile like any
-// other, so payments to it are received.
-function issuedRequest() {
+// Payment requests issued ahead, for this network: a few are kept in this
+// tab's storage, so the Request screen shows one at once, even before the wasm has
+// loaded, and a new amount or message takes another at once even while the
+// wallet's queue is busy. Their addresses are issued and saved in the keyfile
+// like any other, so payments to them are received.
+const AHEAD = 3;
+
+function issued() {
   try {
-    const { request, courier, chain } = JSON.parse(localStorage.getItem(NEXT_REQUEST_KEY));
-    if (courier === network.courier && chain === network.chain) return request;
+    const { request, requests = [request], courier, chain } = JSON.parse(sessionStorage.getItem(NEXT_REQUEST_KEY));
+    if (courier === network.courier && chain === network.chain) return requests.filter(Boolean);
   } catch {}
-  return null;
+  return [];
+}
+
+function keepIssued(requests) {
+  if (!requests.length) return sessionStorage.removeItem(NEXT_REQUEST_KEY);
+  sessionStorage.setItem(NEXT_REQUEST_KEY, JSON.stringify({ requests, courier: network.courier, chain: network.chain }));
 }
 
 async function issueRequest(w) {
-  const request = await w.new_request(undefined, undefined);
-  localStorage.setItem(
-    NEXT_REQUEST_KEY,
-    JSON.stringify({ request, courier: network.courier, chain: network.chain }),
-  );
+  // Under the courier set now, should it have changed while this waited.
+  const request = withCourier(await w.new_request(undefined, undefined));
+  keepIssued([...issued(), request]);
 }
 
-// The request issued ahead, handed out once; the next is issued behind it.
+// Issue requests ahead until there are `AHEAD`, inside a wallet call (as the
+// wallet opens, before the background cycle's calls queue up).
+async function issueAhead(w) {
+  for (let n = issued().length; n < AHEAD; n++) await issueRequest(w);
+}
+
+// Issue requests ahead, in the wallet's queue, until there are `AHEAD`.
+function topUpIssued() {
+  for (let n = issued().length; n < AHEAD; n++) {
+    serialized(() => (issued().length < AHEAD ? issueRequest(requireWallet()) : undefined)).catch(() => {});
+  }
+}
+
+// A request issued ahead, handed out once; another is issued behind it.
 // `null` when none is stored yet: `createLightningInvoice` makes one then.
 function takeIssuedRequest() {
-  const request = issuedRequest();
-  localStorage.removeItem(NEXT_REQUEST_KEY);
-  serialized(() => issueRequest(requireWallet())).catch(() => {});
+  const [request = null, ...rest] = issued();
+  keepIssued(rest);
+  topUpIssued();
   return request;
 }
 
@@ -425,14 +593,54 @@ async function createLightningInvoice({ amount_sats = 0 } = {}) {
   };
 }
 
-// A payment request for `amount`, with an optional note the payer sees, on
-// a fresh address of its own: a payment to that address answers it.
-function createRequest(amount, memo) {
-  return serialized(() => requireWallet().new_request(BigInt(amount), memo || undefined));
+// The courier new requests name (`null`: none), the network's own, and
+// every courier chosen in this browser.
+function courier() {
+  return { current: network.courier ?? null, standard: DEFAULT_COURIER, known: couriersUsed() };
 }
 
-// `{ address, courier, amount, memo }` of a request, or a bare address;
-// throws for anything else.
+// Whether `url` answers as a courier: it lists an empty mailbox.
+async function checkCourier(url) {
+  const res = await fetch(`${url.replace(/\/+$/, "")}/${"0".repeat(64)}`, { signal: AbortSignal.timeout(5000) });
+  if (!res.ok || !Array.isArray((await res.json()).entries)) throw new Error("That address does not answer as a courier");
+}
+
+// `request` naming the current courier (or none), on the same address.
+// Static, so it never waits behind the wallet's calls.
+function withCourier(request) {
+  return GlassWallet.with_courier(network, request, network.courier ?? undefined);
+}
+
+// Name `url` as the courier new requests name, or none (`null`), and
+// remember it at once. The requests issued ahead are rewritten to name it,
+// on the same addresses, once the wasm has loaded (the menu is live before),
+// which the returned promise waits for; the wallet itself takes it up in its
+// queue, behind whatever the background cycle is doing.
+function setCourier(url) {
+  const chosen = url ? url.replace(/\/+$/, "") : null;
+  network.courier = chosen;
+  localStorage.setItem(COURIER_KEY, JSON.stringify({ courier: chosen }));
+  if (chosen) localStorage.setItem(COURIERS_KEY, JSON.stringify(couriersUsed()));
+  return ensureReady().then(() => {
+    try {
+      const { request, requests = [request], chain } = JSON.parse(sessionStorage.getItem(NEXT_REQUEST_KEY));
+      if (chain === network.chain) keepIssued(requests.filter(Boolean).map(withCourier));
+    } catch {}
+    serialized(() => requireWallet().set_courier(chosen ?? undefined)).catch(() => {});
+  });
+}
+
+// A payment request for `amount` (none: any amount), with an optional note the payer sees, on
+// a fresh address of its own: a payment to that address answers it. The
+// request issued ahead takes them at once when there is one.
+function createRequest(amount, memo) {
+  const ahead = takeIssuedRequest();
+  if (ahead) return Promise.resolve(GlassWallet.with_terms(network, ahead, amount ? BigInt(amount) : undefined, memo || undefined));
+  return serialized(async () =>
+    withCourier(await requireWallet().new_request(amount ? BigInt(amount) : undefined, memo || undefined)),
+  );
+}
+
 // Tell the payees of the pending payment, once the publisher's receipt is
 // in hand. The app calls it after a send has shown, since it waits in the
 // wallet queue for the courier; the background cycle tries again.
@@ -440,29 +648,35 @@ function announce() {
   return serialized(() => requireWallet().announce()).catch(() => {});
 }
 
-// Outside the wallet queue: a pasted request is read at once, not after the
-// background cycle's network calls.
+// `{ address, courier, amount, memo }` of a request, or a bare address;
+// throws for anything else. Outside the wallet queue: a pasted request is
+// read at once, not after the background cycle's network calls, and needs
+// only the wasm, not an open wallet.
 async function parseRequest(request) {
+  await ensureReady();
   return GlassWallet.parse_request(network, String(request || "").trim());
 }
 
-async function payLightningInvoice({ invoice, amount_sats } = {}) {
-  if (!invoice) {
-    throw new Error("invoice is required");
-  }
-  const amount = Number(amount_sats || 0);
-  if (!Number.isSafeInteger(amount) || amount <= 0) {
-    throw new Error("amount_sats is required");
-  }
-  // Published at once; the background cycle ratchets and delivers the proof
-  // — to the request's courier, else as a download — once it is on the ledger.
-  const to = String(invoice).trim();
-  const request = await parseRequest(to);
+// Pay one request. Published at once; the background cycle ratchets and
+// delivers the proof — to the request's courier, else as a download — once it
+// is on the ledger. Returns the payment's id.
+async function pay(request, sats) {
+  if (!request) throw new Error("a payment request is required");
+  const amount = Number(sats || 0);
+  if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("an amount is required");
+  const to = String(request).trim();
+  const parsed = await parseRequest(to);
   const payment = await serialized(() =>
-    requireWallet().pay([{ to, amount, download: !request.courier }], 0),
+    requireWallet().pay([{ to, amount, download: !parsed.courier }], 0),
   );
-  const id = String(payment.ids[0]);
-  return { id, transfer_id: id, status: "PENDING" };
+  return String(payment.ids[0]);
+}
+
+// How many payments the wallet has sent: more after a failed send than
+// before it means the payment was made and only its publication is
+// unconfirmed (a coin received meanwhile does not count).
+async function transferCount() {
+  return serialized(() => requireWallet().history().filter((t) => t.direction === "sent").length);
 }
 
 // Pay several requests on one sigil: `[{ to, amount }]`. Returns the
@@ -478,12 +692,6 @@ async function payMany(recipients) {
   return payment.ids.map(String);
 }
 
-async function getSparkAddress() {
-  return serialized(() => requireWallet().address());
-}
-
-function setTransferMeta() {}
-
 function subscribeEvents(listener) {
   if (typeof listener !== "function") return () => {};
   eventSubscribers.add(listener);
@@ -492,13 +700,6 @@ function subscribeEvents(listener) {
   };
 }
 
-// Beyond the app's surface: the pieces a Glass Coins wallet has that
-// Lightning does not.
-function exportKeyfile() {
-  return serialized(() => requireWallet().export_keyfile());
-}
-
-// A confirmed payment's coin proof, handed back for the user to pass on.
 // A sent payment's coin proof as text, without marking it delivered.
 function coinProof(paymentId) {
   return serialized(() => requireWallet().coin_proof(BigInt(paymentId)));
@@ -516,10 +717,6 @@ async function importProof(file) {
   return receive(text);
 }
 
-function mint(amount) {
-  return serialized(() => requireWallet().mint(BigInt(amount)));
-}
-
 ensureReady().catch(() => {});
 
 export {
@@ -527,24 +724,24 @@ export {
   coinProof,
   createLightningInvoice,
   createRequest,
+  courier,
+  checkCourier,
+  setCourier,
+  withCourier,
   payMany,
+  transferCount,
   createWallet,
-  ensureReady,
-  exportKeyfile,
   restoreKeyfile,
   saveKeyfile,
   getBalance,
   getHistory,
-  getSparkAddress,
   hasStoredWallet,
+  storedIsUnreadable,
   importProof,
   initialize,
-  mint,
   parseRequest,
   announce,
-  payLightningInvoice,
-  receive,
-  setTransferMeta,
+  pay,
   shareProof,
   storedMnemonic,
   subscribeEvents,

@@ -3,11 +3,13 @@
 // (build.mjs), so Create on a first visit shows the wallet at once, before
 // any script has run.
 
-import { motion } from "motion/react";
+import { useCallback, useRef } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import { HoldToConfirm } from "./components/interior/hold-to-confirm";
+import { PressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { ValueFlash } from "./components/interior/value-flash";
-import { IN } from "./motion.jsx";
+import { IN, SPRING, Slide } from "./motion.jsx";
 
 export const TABS = [
   { value: "activity", label: "Activity" },
@@ -19,31 +21,110 @@ export function formatDigits(amount) {
   return Number(amount).toLocaleString("en-US").replace(/,/g, "\u2009");
 }
 
+// The system's file picker, from within a tap: the input it needs is made
+// for the moment and removed once a file is chosen, or none is. A browser
+// without the cancel event leaves the last one behind until the next pick.
+let picking = null;
+
+export function pickFile(accept) {
+  picking?.remove();
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    picking = input;
+    input.type = "file";
+    if (accept) input.accept = accept;
+    input.hidden = true;
+    const done = (file) => {
+      input.remove();
+      resolve(file);
+    };
+    input.onchange = () => done(input.files[0] ?? null);
+    input.oncancel = () => done(null);
+    document.body.append(input);
+    input.click();
+  });
+}
+
 export function formatBtc(amount) {
   return "₿ " + Number(amount).toLocaleString("en-US").replace(/,/g, " ");
 }
 
-export function WalletFrame({ tab, onSelect, top, children }) {
+export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
   // The page never scrolls: the wallet is a block as tall as a small phone's
   // screen allows, centred, so a taller screen pads it above and below rather
-  // than stretching it. Every tab's top section has the same height, so the
-  // tab bar never moves; a pane scrolls inside if it must.
+  // than stretching it. Each tab's top section, its pane, the tab's own two
+  // actions left and right (`foot`: Activity's backup and explorer, Request's
+  // import and history), and at the bottom, where the thumb is, the tab bar,
+  // with nothing under it. The frame's fixed height keeps the bar in place
+  // whatever the foot takes; a pane scrolls inside if it must.
   return (
     <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
-      <div className="flex h-full max-h-[500px] min-h-0 flex-col">
-        <div className="relative h-[92px] shrink-0">
+      <div className="flex h-full max-h-[524px] min-h-0 flex-col">
+        {/* Clipped at the sides only, where the top sections slide in and out:
+            a digit rolling above or below the line must not be cut. */}
+        <div className="relative h-[92px] shrink-0 overflow-x-clip">
           {top}
         </div>
-        <div className="py-3">
+        <div className="h-2 shrink-0" />
+        {children}
+        {/* A tab without links (Send) gives their row to its pane; the frame's
+            height keeps the tab bar where it is either way. */}
+        <motion.div initial={false} animate={{ height: foot ? 36 : 8 }} transition={SPRING} className="relative mt-1 shrink-0 overflow-hidden">
+          <AnimatePresence initial={false} custom={dir}>
+            {foot && (
+              <Slide key={tab} dir={dir} className="absolute inset-0 flex items-center justify-between text-[12.5px]">
+                {foot}
+              </Slide>
+            )}
+          </AnimatePresence>
+        </motion.div>
+        <div className="pt-1">
           <SegmentedControl label="Wallet" options={TABS} value={tab} onValueChange={onSelect} className="w-full" />
         </div>
-        {children}
       </div>
     </main>
   );
 }
 
+// A ref for an inline box on one line that keeps it at `max` pixels or
+// smaller, as wide as `bound(el)` (its parent by default) allows, less
+// `inset` pixels: a large amount shrinks rather than wrapping or being cut
+// off. It fits again when its content or the space for it changes size.
+export function useFit(max, bound = (el) => el.parentElement, inset = 0) {
+  const stop = useRef(null);
+  return useCallback((el) => {
+    stop.current?.();
+    stop.current = null;
+    if (!el) return;
+    const box = bound(el);
+    let frame = 0;
+    // Its width scales with its size, so the width at `max` follows from the
+    // width now; the size is written only when it changes.
+    const fit = () => {
+      const { paddingLeft, paddingRight } = getComputedStyle(box);
+      const room = box.clientWidth - parseFloat(paddingLeft) - parseFloat(paddingRight) - inset;
+      const size = parseFloat(getComputedStyle(el).fontSize);
+      const natural = (el.scrollWidth * max) / size;
+      const next = room > 0 && natural > room ? Math.floor((max * room * 10) / natural) / 10 : max;
+      if (Math.abs(next - size) > 0.05) el.style.fontSize = `${next}px`;
+    };
+    fit();
+    // On the next frame: a size written inside the observer would resize what it watches.
+    const watch = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(fit);
+    });
+    watch.observe(el);
+    watch.observe(box);
+    stop.current = () => {
+      cancelAnimationFrame(frame);
+      watch.disconnect();
+    };
+  }, [max]);
+}
+
 export function Balance({ balance, usd }) {
+  const figure = useFit(44);
   return (
     <section className="flex h-full flex-col items-center justify-center gap-1 pb-4">
       {/* Hidden only until a wallet without a cached balance first opens. */}
@@ -54,7 +135,8 @@ export function Balance({ balance, usd }) {
         animate={{ opacity: balance === null ? 0 : 1 }}
         transition={IN}
         aria-hidden={balance === null}
-        className="flex items-center text-[44px] leading-none"
+        ref={figure}
+        className="inline-flex items-center whitespace-nowrap text-[44px] leading-none"
       >
         <span aria-hidden className="w-[calc(1em+0.375rem)] pr-[0.2em] text-right font-semibold tracking-tight">
           ₿
@@ -67,17 +149,16 @@ export function Balance({ balance, usd }) {
 }
 
 // The Activity pane's layout: notices on top, then the history in a closed
-// frame filling the space left, its rows scrolling inside (no scrollbar), and
-// the backup action at the bottom, below the frame. A notice brings its own
-// space below it, so it can open and close without a gap jumping.
-export function ActivityLayout({ top, history, foot }) {
+// frame filling the space left, its rows scrolling inside (no scrollbar). A
+// notice brings its own space below it, so it can open and close without a
+// gap jumping.
+export function ActivityLayout({ top, history }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {top}
       <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
         {history}
       </div>
-      {foot && <div className="mt-3 flex justify-center">{foot}</div>}
     </div>
   );
 }
@@ -86,11 +167,39 @@ export function NoTransactions() {
   return <p className="py-10 text-center text-[13px] text-black dark:text-white">No transactions yet</p>;
 }
 
+// A PressDepth without its border or depth, so an action reads as text and
+// still gives under the finger.
+export const TEXT_ACTION = "h-7! gap-1.5! border-0! px-1.5! text-[12.5px]! font-semibold!";
+
+// Activity's foot: the backup on the left, the explorer on the right.
+export function WalletCorners({ backup }) {
+  return (
+    <>
+      {backup}
+      <PressDepth depth={0} onClick={() => location.assign("/explorer")} className={TEXT_ACTION}>
+        <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
+          <path d={EXPLORE_ICON} />
+        </svg>
+        Explorer
+      </PressDepth>
+    </>
+  );
+}
+
+const EXPLORE_ICON =
+  "m300-300 280-80 80-280-280 80-80 280Zm180-120q-25 0-42.5-17.5T420-480q0-25 17.5-42.5T480-540q25 0 42.5 17.5T540-480q0 25-17.5 42.5T480-420Zm0 340q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Zm0-80q133 0 226.5-93.5T800-480q0-133-93.5-226.5T480-800q-133 0-226.5 93.5T160-480q0 133 93.5 226.5T480-160Zm0-320Z";
+
 // At the foot, behind a hold: backing up is rare, and holding guards the
 // 12 words against an accidental tap.
 export function BackupWordsButton({ onClick }) {
   return (
-    <HoldToConfirm onConfirm={onClick} duration={1000} resetAfter={600} confirmLabel="Backup">
+    <HoldToConfirm
+      onConfirm={onClick}
+      duration={1000}
+      resetAfter={600}
+      confirmLabel="Backup"
+      className="h-7! border-0! bg-transparent! px-1.5! text-[12.5px]! font-semibold! dark:bg-transparent!"
+    >
       <span className="flex items-center gap-2">
         <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
           <path d={KEY_ICON} />
@@ -111,9 +220,10 @@ export function NewWalletShell({ balance }) {
       tab="activity"
       onSelect={() => {}}
       top={<Balance balance={balance} usd="" />}
+      foot={<WalletCorners backup={<BackupWordsButton onClick={() => {}} />} />}
     >
       <div className="flex min-h-0 flex-1 flex-col">
-        <ActivityLayout history={<NoTransactions />} foot={<BackupWordsButton onClick={() => {}} />} />
+        <ActivityLayout history={<NoTransactions />} />
       </div>
     </WalletFrame>
   );

@@ -11,22 +11,12 @@
 // that need it wait on `opened`.
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import {
-  AnimatePresence,
-  MotionConfig,
-  animate,
-  motion,
-  useAnimate,
-  useIsPresent,
-  useMotionValue,
-  useReducedMotion,
-  useTransform,
-} from "motion/react";
+import { AnimatePresence, MotionConfig, motion, useAnimate, useIsPresent, useReducedMotion } from "motion/react";
 import * as wallet from "./client-wallet.js";
 import * as rendezvous from "./rendezvous.js";
-import "./qr-encoder.js";
+import { QR_QUIET, drawQr, drawn, qrShield } from "./qr-draw.js";
 import { useCopyToClipboard } from "./components/interior/copy-button";
 import { FloatingLabelInput } from "./components/interior/floating-label";
 import { CollapsibleBanner } from "./components/interior/collapsible-banner";
@@ -34,28 +24,29 @@ import { Modal } from "./components/interior/modal";
 import { Popover } from "./components/interior/popover";
 import { PressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
+import { SlideToConfirm } from "./components/interior/slide-to-confirm";
+import { ValueFlash } from "./components/interior/value-flash";
 import { MnemonicInput } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
-import { Collapse, FADE, IN, OUT, Pane, SPRING, Swap } from "./motion.jsx";
-import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, WalletFrame, formatBtc } from "./shell.jsx";
+import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
+import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, formatDigits, pickFile, useFit } from "./shell.jsx";
 
 const CACHE_KEY = "glass_app_cache";
 const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
 // Requests made with an amount, newest first:
 // `[{ request, address, amount, memo, created, paid }]`.
 const REQUESTS_KEY = "glass_requests";
+// The request Request shows, kept across tabs and reloads (its `request`).
+const SHOWN_REQUEST_KEY = "glass_shown_request";
 // Names for addresses: `{ [address hex]: { name?, request? } }`.
 const CONTACTS_KEY = "glass_contacts";
 // Payments to send again later: `[{ id, address, amount, created }]`.
 const QUEUED_KEY = "glass_queued";
-const LIGHTNING_MAX_FEE_SATS = 100;
 const WALLET_EVENT_REFRESH_DELAY_MS = 300;
 const WALLET_FALLBACK_POLL_MS = 60000;
 const PRICE_POLL_MS = 60000;
 const MAX_SATS_DIGITS = 10;
 const MAX_USD_CENTS_DIGITS = 9;
-const SLIDE_SEND_THRESHOLD = 0.82;
-const SLIDE_KNOB = 52;
 const QR_SIZE = 220;
 
 // Storage
@@ -118,8 +109,8 @@ function uiError(error, fallback = "Something went wrong") {
   return text;
 }
 
-function shortRequest(value) {
-  return value.length > 24 ? `${value.slice(0, 12)}…${value.slice(-8)}` : value;
+function shortAddress(address) {
+  return `${address.slice(0, 10)}…${address.slice(-10)}`;
 }
 
 function isCrypticPaymentString(value) {
@@ -131,19 +122,31 @@ function isCrypticPaymentString(value) {
 // this browser only. Counterparties keep sharing one long-lived address, so
 // an address stands for a person. A payee's request is remembered when it is
 // paid, so a named payee can be paid again; naming one of this wallet's own
-// addresses names whoever it was given to.
+// addresses names whoever it was given to. A patch of null forgets the address.
 function useContacts() {
   const [contacts, setContacts] = useState(() => readJson(CONTACTS_KEY, {}));
   const update = useCallback(
     (address, patch) =>
       setContacts((all) => {
-        const next = { ...all, [address]: { ...all[address], ...patch } };
+        const { [address]: old, ...rest } = all;
+        const next = patch === null ? rest : { ...all, [address]: { ...old, ...patch } };
         writeJson(CONTACTS_KEY, next);
         return next;
       }),
     [],
   );
+  useStoredBy(CONTACTS_KEY, setContacts, {});
   return [contacts, update];
+}
+
+// Keep state kept in `localStorage` under `key` up to date with what the
+// wallet's other tabs write there.
+function useStoredBy(key, set, fallback) {
+  useEffect(() => {
+    const sync = (event) => event.key === key && set(readJson(key, fallback));
+    addEventListener("storage", sync);
+    return () => removeEventListener("storage", sync);
+  }, []);
 }
 
 // Payment links
@@ -191,20 +194,15 @@ function registerProtocolHandler() {
 // History
 
 function historyDescription(tx) {
-  if (tx.status === "QUEUED") return "Send it once the last one lands";
-  if (tx.type === "ONCHAIN_DEPOSIT" && tx.status === "PENDING") return "Usually ready in 10-30 min";
   if (tx.memo && !isCrypticPaymentString(tx.memo)) return tx.memo;
   return "";
 }
 
 function historyLabel(tx, contacts) {
-  if (tx.type === "ONCHAIN_DEPOSIT" && tx.status === "PENDING") return "Pending deposit";
   if (tx.status === "QUEUED") return "Queued";
   if (tx.status === "PRECONFIRMED") return "Announced";
   if (tx.status === "PENDING") return "Pending";
-  const recipient =
-    contacts?.[tx.counterparty]?.name ||
-    (tx.recipient && !isCrypticPaymentString(tx.recipient) ? String(tx.recipient).trim() : "");
+  const recipient = contacts?.[tx.counterparty]?.name;
   if (recipient) return tx.direction === "INCOMING" ? `Received from ${recipient}` : `Paid ${recipient}`;
   return tx.direction === "INCOMING" ? "Received" : "Sent";
 }
@@ -214,7 +212,7 @@ function receiveTransferId(tx) {
 }
 
 function isReceiveCelebrationCandidate(tx) {
-  return tx.direction === "INCOMING" && tx.status !== "PENDING" && tx.type !== "ONCHAIN_DEPOSIT" && Number(tx.amount) > 0;
+  return tx.direction === "INCOMING" && tx.status !== "PENDING" && Number(tx.amount) > 0;
 }
 
 // The first incoming transfer not seen before, if any; the first call only
@@ -227,6 +225,7 @@ function trackReceivedTransfers(transfers, seen) {
     return null;
   }
   const fresh = candidates.find((tx) => !seen.current.has(receiveTransferId(tx)));
+  if (!fresh) return null;
   for (const tx of candidates) seen.current.add(receiveTransferId(tx));
   writeJson(SEEN_INCOMING_TRANSFERS_KEY, [...seen.current].slice(-80));
   return fresh;
@@ -272,12 +271,14 @@ function offerPaymentLink() {
   return `${location.origin}/?pay-link#${encodeURIComponent(secret)}`;
 }
 
-// The request behind a payment link, once its payee has posted it.
+// The request behind a payment link, once its payee has posted it. Its
+// `stop()` ends the watch, for a link given up on: that one never settles.
 const PAY_LINK_WAIT_MS = 10 * 60 * 1000;
 function awaitPaymentLink({ secret }) {
-  return new Promise((resolve, reject) => {
-    const stop = new AbortController();
-    const timer = setTimeout(() => {
+  const stop = new AbortController();
+  let timer;
+  const arriving = new Promise((resolve, reject) => {
+    timer = setTimeout(() => {
       stop.abort();
       reject(new Error("The payee has not answered this payment link"));
     }, PAY_LINK_WAIT_MS);
@@ -293,6 +294,11 @@ function awaitPaymentLink({ secret }) {
       stop.signal,
     );
   });
+  arriving.stop = () => {
+    clearTimeout(timer);
+    stop.abort();
+  };
+  return arriving;
 }
 
 // Boot, before the first render: a stored wallet starts opening now.
@@ -339,26 +345,31 @@ function Icon({ path, className = "size-5" }) {
 const QR_ICON = "M200-400v-80h80v80h-80Zm-80-80v-80h80v80h-80Zm360-280v-80h80v80h-80ZM180-660h120v-120H180v120Zm-60 60v-240h240v240H120Zm60 420h120v-120H180v120Zm-60 60v-240h240v240H120Zm540-540h120v-120H660v120Zm-60 60v-240h240v240H600ZM360-400v-80h-80v-80h160v160h-80Zm40-200v-160h80v80h80v80H400Zm-190-90v-60h60v60h-60Zm0 480v-60h60v60h-60Zm480-480v-60h60v60h-60Zm-50 570v-120H520v-80h120v-120h80v120h120v80H720v120h-80Z";
 const SHARE_ICON = "M240-80q-33 0-56.5-23.5T160-160v-400q0-33 23.5-56.5T240-640h120v80H240v400h480v-400H600v-80h120q33 0 56.5 23.5T800-560v400q0 33-23.5 56.5T720-80H240Zm200-240v-447l-64 64-56-57 160-160 160 160-56 57-64-64v447h-80Z";
 const SCAN_ICON = "M80-680v-200h200v80H160v120H80Zm0 600v-200h80v120h120v80H80Zm600 0v-80h120v-120h80v200H680Zm120-600v-120H680v-80h200v200h-80ZM700-260h60v60h-60v-60Zm0-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm120-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm240-320v240H520v-240h240ZM440-440v240H200v-240h240Zm0-320v240H200v-240h240Zm-60 500v-120H260v120h120Zm0-320v-120H260v120h120Zm320 0v-120H580v120h120Z";
-const ARROW_ICON = "M647-440H160v-80h487L423-744l57-56 320 320-320 320-57-56 224-224Z";
 const COPY_ICON = "M360-240q-33 0-56.5-23.5T280-320v-480q0-33 23.5-56.5T360-880h360q33 0 56.5 23.5T800-800v480q0 33-23.5 56.5T720-240H360Zm0-80h360v-480H360v480ZM200-80q-33 0-56.5-23.5T120-160v-560h80v560h440v80H200Zm160-240v-480 480Z";
 const RESEND_ICON = "M480-160q-134 0-227-93t-93-227q0-134 93-227t227-93q69 0 132 28.5T720-690v-110h80v280H520v-80h168q-32-56-87.5-88T480-720q-100 0-170 70t-70 170q0 100 70 170t170 70q77 0 139-44t87-116h84q-28 106-114 173t-196 67Z";
 const DELETE_ICON = "M280-120q-33 0-56.5-23.5T200-200v-520h-40v-80h200v-40h240v40h200v80h-40v520q0 33-23.5 56.5T680-120H280Zm400-600H280v520h400v-520ZM360-280h80v-360h-80v360Zm160 0h80v-360h-80v360ZM280-720v520-520Z";
 const HOURGLASS_ICON = "M320-160h320v-120q0-66-47-113t-113-47q-66 0-113 47t-47 113v120Zm160-360q66 0 113-47t47-113v-120H320v120q0 66 47 113t113 47ZM160-80v-80h80v-120q0-61 28.5-114.5T348-480q-51-32-79.5-85.5T240-680v-120h-80v-80h640v80h-80v120q0 61-28.5 114.5T612-480q51 32 79.5 85.5T720-280v120h80v80H160Z";
 const PASTE_ICON = "M200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h167q11-35 43-57.5t70-22.5q40 0 71.5 22.5T594-840h166q33 0 56.5 23.5T840-760v560q0 33-23.5 56.5T760-120H200Zm0-80h560v-560h-80v120H280v-120h-80v560Zm280-560q17 0 28.5-11.5T520-800q0-17-11.5-28.5T480-840q-17 0-28.5 11.5T440-800q0 17 11.5 28.5T480-760Z";
-const SHIELD_ICON = "M480-80q-139-35-229.5-159.5T160-516v-244l320-120 320 120v244q0 152-90.5 276.5T480-80Z";
 const UPLOAD_ICON = "M440-320v-326L336-542l-56-58 200-200 200 200-56 58-104-104v326h-80ZM240-160q-33 0-56.5-23.5T160-240v-120h80v120h480v-120h80v120q0 33-23.5 56.5T720-160H240Z";
 const CHECK_ICON = "M382-240 154-468l57-57 171 171 367-367 57 57-424 424Z";
 const PERSON_ICON = "M480-480q-66 0-113-47t-47-113q0-66 47-113t113-47q66 0 113 47t47 113q0 66-47 113t-113 47ZM160-160v-112q0-34 17.5-62.5T224-378q62-31 126-46.5T480-440q66 0 130 15.5T736-378q29 15 46.5 43.5T800-272v112H160Zm80-80h480v-32q0-11-5.5-20T700-306q-54-27-109-40.5T480-360q-56 0-111 13.5T260-306q-9 5-14.5 14t-5.5 20v32Zm240-320q33 0 56.5-23.5T560-640q0-33-23.5-56.5T480-720q-33 0-56.5 23.5T400-640q0 33 23.5 56.5T480-560Zm0-80Zm0 400Z";
 const ADD_ICON = "M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z";
+const MESSAGE_ICON = "M80-80v-720q0-33 23.5-56.5T160-880h640q33 0 56.5 23.5T880-800v480q0 33-23.5 56.5T800-240H240L80-80Zm126-240h594v-480H160v525l46-45Zm-46 0v-480 480Z";
+const COURIER_ICON = "M240-160q-50 0-85-35t-35-85H40v-440q0-33 23.5-56.5T120-800h560v160h120l120 160v200h-80q0 50-35 85t-85 35q-50 0-85-35t-35-85H360q0 50-35 85t-85 35Zm0-80q17 0 28.5-11.5T280-280q0-17-11.5-28.5T240-320q-17 0-28.5 11.5T200-280q0 17 11.5 28.5T240-240ZM120-360h32q17-18 39-29t49-11q27 0 49 11t39 29h272v-360H120v360Zm600 120q17 0 28.5-11.5T760-280q0-17-11.5-28.5T720-320q-17 0-28.5 11.5T680-280q0 17 11.5 28.5T720-240Zm-40-200h170l-90-120h-80v120ZM360-540Z";
 const LIST_ICON = "M280-600v-80h560v80H280Zm0 160v-80h560v80H280Zm0 160v-80h560v80H280ZM160-600q-17 0-28.5-11.5T120-640q0-17 11.5-28.5T160-680q17 0 28.5 11.5T200-640q0 17-11.5 28.5T160-600Zm0 160q-17 0-28.5-11.5T120-480q0-17 11.5-28.5T160-520q17 0 28.5 11.5T200-480q0 17-11.5 28.5T160-440Zm0 160q-17 0-28.5-11.5T120-320q0-17 11.5-28.5T160-360q17 0 28.5 11.5T200-320q0 17-11.5 28.5T160-280Z";
+const CHEVRON_LEFT_ICON = "M560-240 320-480l240-240 56 56-184 184 184 184-56 56Z";
+const CHEVRON_RIGHT_ICON = "M504-480 320-664l56-56 240 240-240 240-56-56 184-184Z";
 const CLOSE_ICON = "m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z";
+const EDIT_ICON = "M200-200h57l391-391-57-57-391 391v57Zm-80 80v-170l528-527q12-11 26.5-17t30.5-6q16 0 31 6t26 18l55 56q12 11 17.5 26t5.5 30q0 16-5.5 30.5T817-647L290-120H120Zm640-584-56-56 56 56Zm-141 85-28-29 57 57-29-28Z";
 const BACKSPACE_ICON = "m456-320 104-104 104 104 56-56-104-104 104-104-56-56-104 104-104-104-56 56 104 104-104 104 56 56Zm-96 160q-19 0-36-8.5T296-192L80-480l216-288q11-15 28-23.5t36-8.5h440q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H360ZM180-480l180 240h440v-480H360L180-480Zm400 0Z";
 
 // Pieces
 
 // Copy as a PressDepth, like every other button; it says when it copied.
-function CopyPress({ value, label = "Copy", disabled }) {
-  const { copy, status } = useCopyToClipboard();
+// `copier`: a useCopyToClipboard shared with another way to copy the same.
+function CopyPress({ value, label = "Copy", disabled, copier }) {
+  const own = useCopyToClipboard();
+  const { copy, status } = copier ?? own;
   return (
     <PressDepth onClick={() => copy(value)} disabled={disabled} aria-label={label} className="min-w-[96px]">
       <Swap id={status} className="gap-2">
@@ -369,67 +380,191 @@ function CopyPress({ value, label = "Copy", disabled }) {
   );
 }
 
-// Small, inside the empty request field: one tap pastes the clipboard. Just
-// the icon where the field is narrowed by the contacts button.
-function PasteButton({ onPaste, compact }) {
+// Small, inside an empty field: one tap pastes the clipboard. Just the icon
+// where the field is narrowed (`compact`); without a frame in a `quiet` one.
+function PasteButton({ onPaste, compact, quiet, label = "Paste payment request" }) {
   const paste = async () => {
     try {
       onPaste(await navigator.clipboard.readText());
     } catch {}
   };
   return (
-    <PressDepth onClick={paste} depth={2} aria-label="Paste payment request" className="h-6! gap-1! px-2! text-[11px]!">
+    <PressDepth onClick={paste} depth={quiet ? 0 : 2} aria-label={label} className={`h-6! gap-1! text-[11px]! ${quiet ? "border-0! px-1.5!" : "px-2!"}`}>
       <Icon path={PASTE_ICON} className="size-[12px]" />
       {!compact && "Paste"}
     </PressDepth>
   );
 }
 
-function QrCanvas({ text, onClick, label }) {
+const QR_WAVE = 520;
+const QR_POP = 160;
+const easeOut = (p) => 1 - (1 - Math.min(1, Math.max(0, p))) ** 3;
+
+// The QR's modules in the order they appear: from each corner towards the
+// middle, a module's time growing with its distance to the nearest corner
+// (eased, so the wave slows as it closes in).
+function qrCells(n) {
+  const q = QR_QUIET;
+  const corners = [[q, q], [n - q, q], [q, n - q], [n - q, n - q]];
+  const far = Math.hypot(n / 2 - q, n / 2 - q);
+  const cells = [];
+  for (let r = q; r < n - q; r++)
+    for (let c = q; c < n - q; c++) {
+      const d = Math.min(...corners.map(([x, y]) => Math.hypot(c + 0.5 - x, r + 0.5 - y)));
+      cells.push([c, r, QR_WAVE * (1 - Math.sqrt(1 - Math.min(1, d / far)))]);
+    }
+  return cells.sort((a, b) => a[2] - b[2]);
+}
+
+// One frame of a QR being drawn in, `t` ms in: each module whose time has
+// come grows from its centre, showing the finished QR through it, so the
+// last frame is the QR itself. False once done.
+function revealQr(ctx, qr, cells, t) {
+  const u = qr.image.width / qr.count;
+  const shown = new Path2D();
+  for (const [c, r, at] of cells) {
+    if (at > t) break;
+    const side = (u + 1) * easeOut((t - at) / QR_POP);
+    shown.rect((c + 0.5) * u - side / 2, (r + 0.5) * u - side / 2, side, side);
+  }
+  ctx.save();
+  ctx.clip(shown);
+  ctx.drawImage(qr.image, 0, 0);
+  ctx.restore();
+  if (t < QR_WAVE + QR_POP) return true;
+  ctx.drawImage(qr.image, 0, 0);
+  return false;
+}
+
+// The QRs drawn so far (a few), by size and text, `{ image, count }`: one
+// drawn before shows at once. One let go of is left to the garbage
+// collector, not closed: a card may still be drawing it in.
+const drawnQrs = new Map();
+
+function keepQr(key, qr) {
+  drawnQrs.set(key, qr);
+  if (drawnQrs.size > 3) drawnQrs.delete(drawnQrs.keys().next().value);
+}
+
+// QRs are drawn in a worker (qr-worker.js, on an OffscreenCanvas), so the
+// page never waits for one; where there is no OffscreenCanvas, or the worker
+// could not draw (Safari caps canvas memory), on the page after the frame.
+let qrWorker;
+const asked = new Map();
+let asks = 0;
+const drawing = new Map();
+
+function drawOnPage(text, size) {
+  const { canvas, count } = drawQr(text, size, document.createElement("canvas"));
+  if (drawn(canvas)) return { image: canvas, count };
+  canvas.width = canvas.height = 0;
+  return null;
+}
+
+// The QR for `text`, `size` pixels a side: `{ image, count }`, or null when no
+// canvas could be drawn.
+function renderQr(text, size) {
+  const key = `${size}:${text}`;
+  if (drawnQrs.has(key)) return Promise.resolve(drawnQrs.get(key));
+  if (drawing.has(key)) return drawing.get(key);
+  if (qrWorker === undefined) {
+    qrWorker = typeof OffscreenCanvas === "function" && typeof Worker === "function" ? new Worker(QR_WORKER_URL) : null;
+    if (qrWorker) {
+      qrWorker.onmessage = ({ data }) => asked.get(data.id)?.(data);
+      // A worker that cannot start answers nothing: draw on the page instead.
+      qrWorker.onerror = () => {
+        qrWorker = null;
+        for (const answer of [...asked.values()]) answer({ image: null });
+      };
+    }
+  }
+  const done = new Promise((resolve) => {
+    if (!qrWorker) return void setTimeout(() => resolve(drawOnPage(text, size)), 0);
+    const id = ++asks;
+    asked.set(id, ({ image, count }) => {
+      asked.delete(id);
+      resolve(image ? { image, count } : drawOnPage(text, size));
+    });
+    qrWorker.postMessage({ id, text, size });
+  }).then((qr) => {
+    drawing.delete(key);
+    if (qr) keepQr(key, qr);
+    return qr;
+  });
+  drawing.set(key, done);
+  return done;
+}
+
+let fittedQr = QR_SIZE;
+
+// `size`: its side in CSS pixels. A QR drawn before shows at once. Any other
+// shows the placeholder, white with the shield, in the same frame (never the
+// QR it replaces), while it is drawn off the page's thread, and then comes in
+// from each corner. One that only changes size keeps showing, scaled, until
+// it is drawn at the new size. A canvas let go of is emptied at once: Safari
+// counts it against its canvas memory until then.
+function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
   const ref = useRef(null);
+  const reduced = useReducedMotion();
+  // The text of the QR the card shows (drawn or coming in), or null.
+  const showing = useRef(null);
+  useEffect(() => {
+    const canvas = ref.current;
+    return () => void (canvas.width = canvas.height = 0);
+  }, []);
   useLayoutEffect(() => {
     const canvas = ref.current;
-    if (!text) {
-      canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
-      return;
+    const size = side * Math.ceil(window.devicePixelRatio || 1);
+    const resized = !!text && showing.current === text && canvas.width > 0;
+    let kept = null;
+    if (resized) {
+      kept = document.createElement("canvas");
+      kept.width = kept.height = canvas.width;
+      kept.getContext("2d").drawImage(canvas, 0, 0);
     }
-    const size = QR_SIZE * Math.ceil(window.devicePixelRatio || 1);
-    // A shield in the centre, with no module within about one module of it
-    // (level H corrects for the ones left out).
-    const scale = (size * 0.2) / 960;
-    const shield = new Path2D();
-    shield.addPath(new Path2D(SHIELD_ICON), new DOMMatrix([scale, 0, 0, scale, size * 0.4, size * 0.6]));
-    const probe = document.createElement("canvas").getContext("2d");
-    const clear = (row, col, count) => {
-      const unit = size / count;
-      const [x, y] = [(col + 0.5) * unit, (row + 0.5) * unit];
-      if (Math.abs(x - size / 2) > size * 0.15 || Math.abs(y - size / 2) > size * 0.15) return false;
-      probe.lineWidth = 2.8 * unit;
-      return probe.isPointInPath(shield, x, y) || probe.isPointInStroke(shield, x, y);
-    };
-    globalThis.QrCode.render({ text, radius: 0.5, ecLevel: "H", fill: "#000", background: "#fff", quiet: 2, size, clear }, canvas);
+    canvas.width = canvas.height = size;
     const ctx = canvas.getContext("2d");
-    ctx.fillStyle = "#000";
-    ctx.fill(shield);
-  }, [text]);
+    const ready = text && drawnQrs.get(`${size}:${text}`);
+    if (kept) {
+      ctx.drawImage(kept, 0, 0, size, size);
+      kept.width = kept.height = 0;
+    }
+    if (ready) {
+      showing.current = text;
+      return void ctx.drawImage(ready.image, 0, 0);
+    }
+    if (!resized) {
+      showing.current = null;
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, size, size);
+      ctx.fillStyle = "#000";
+      ctx.fill(qrShield(size));
+    }
+    if (!text) return;
+    let live = true;
+    let frame;
+    renderQr(text, size).then((qr) => {
+      if (!live) return;
+      showing.current = text;
+      if (!qr) return void drawQr(text, size, canvas);
+      if (reduced || resized) return void ctx.drawImage(qr.image, 0, 0);
+      const cells = qrCells(qr.count);
+      let start;
+      const step = (now) => {
+        start ??= now;
+        if (live && revealQr(ctx, qr, cells, now - start)) frame = requestAnimationFrame(step);
+      };
+      frame = requestAnimationFrame(step);
+    });
+    return () => {
+      live = false;
+      cancelAnimationFrame(frame);
+    };
+  }, [text, side, reduced]);
   return (
-    <motion.button
-      type="button"
-      onClick={onClick}
-      aria-label={label}
-      whileTap={{ scale: 0.98 }}
-      transition={SPRING}
-      className="rounded-[18px] border border-black bg-white p-2 shadow-[0_1px_2px_rgba(28,25,23,0.08),0_16px_36px_-22px_rgba(28,25,23,0.45)] outline-none focus-visible:border-black dark:border-white"
-    >
-      <motion.canvas
-        ref={ref}
-        initial={false}
-        animate={{ opacity: text ? 1 : 0 }}
-        transition={IN}
-        style={{ width: QR_SIZE, height: QR_SIZE }}
-        className="block"
-      />
-    </motion.button>
+    <PressDepth depth={3} tilt={4} onClick={onClick} aria-label={label} className="h-auto! bg-white! p-2! dark:border-white!">
+      <canvas ref={ref} className="block rounded-[5px]" style={{ width: side, height: side }} />
+    </PressDepth>
   );
 }
 
@@ -500,7 +635,7 @@ function ProofNotReady() {
           </span>
         }
       >
-        Proof will be available once the sigil is on-chain.
+        Proof comes once the sigil is on-chain.
       </Popover>
     </span>
   );
@@ -509,7 +644,6 @@ function ProofNotReady() {
 // A payer's proof file, picked from the device; like Copy, the button says
 // how it went.
 function ImportProof() {
-  const input = useRef(null);
   const [status, setStatus] = useState("");
   const timer = useRef(null);
   useEffect(() => () => clearTimeout(timer.current), []);
@@ -518,9 +652,8 @@ function ImportProof() {
     clearTimeout(timer.current);
     timer.current = setTimeout(() => setStatus(""), 2000);
   };
-  const pick = async (event) => {
-    const file = event.target.files[0];
-    event.target.value = "";
+  const pick = async () => {
+    const file = await pickFile(".txt,text/plain");
     if (!file) return;
     try {
       const result = await wallet.importProof(file);
@@ -530,95 +663,9 @@ function ImportProof() {
     }
   };
   return (
-    <>
-      <input ref={input} type="file" accept=".txt,text/plain" onChange={pick} hidden />
-      <PressDepth onClick={() => input.current.click()} aria-label="Import proof" className="min-w-[96px]">
-        <Swap id={status} className="gap-2">
-          <Icon path={status === "Imported" ? CHECK_ICON : UPLOAD_ICON} className="size-[14px]" />
-          {status || "Import"}
-        </Swap>
-      </PressDepth>
-    </>
-  );
-}
-
-function SlideToSend({ onConfirm }) {
-  const track = useRef(null);
-  const reduced = useReducedMotion();
-  const x = useMotionValue(0);
-  const [max, setMax] = useState(0);
-  const travel = useMotionValue(0);
-  const [done, setDone] = useState(false);
-  // The fill is as wide as the track and slides in behind the knob, its
-  // right end just past it: a transform, where a width would lay out the
-  // track on every frame of the drag.
-  const fill = useTransform(() => x.get() - travel.get());
-  const hint = useTransform(() => 1 - Math.min(1, x.get() / Math.max(1, travel.get() * 0.6)));
-
-  useLayoutEffect(() => {
-    const measure = () => {
-      const next = Math.max(0, track.current.clientWidth - SLIDE_KNOB - 8);
-      setMax(next);
-      travel.set(next);
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(track.current);
-    return () => observer.disconnect();
-  }, []);
-
-  const settle = (to) => animate(x, to, reduced ? { duration: 0 } : SPRING);
-  const finish = () => {
-    if (done) return;
-    if (onConfirm()) {
-      setDone(true);
-      settle(max);
-    } else {
-      settle(0);
-    }
-  };
-
-  return (
-    <div
-      ref={track}
-      className="relative h-[60px] select-none overflow-hidden rounded-[14px] border border-black bg-white p-1 shadow-[inset_0_1px_2px_rgba(28,25,23,0.07)] dark:border-white dark:bg-black dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.45)]"
-    >
-      <motion.div
-        aria-hidden
-        style={{ x: fill }}
-        className="absolute inset-0 rounded-[13px] bg-black dark:bg-white"
-      />
-      <motion.span
-        aria-hidden
-        style={{ opacity: done ? 1 : hint }}
-        className={`pointer-events-none absolute inset-0 grid place-items-center text-[14px] font-medium ${
-          done ? "text-white dark:text-black" : "text-black dark:text-white"
-        }`}
-      >
-        <Swap id={done ? "sent" : "slide"}>{done ? "Sent" : "Slide to send"}</Swap>
-      </motion.span>
-      <motion.button
-        type="button"
-        aria-label="Slide to send"
-        drag={done ? false : "x"}
-        dragConstraints={{ left: 0, right: max }}
-        dragElastic={0}
-        dragMomentum={false}
-        onDragEnd={() => (x.get() >= max * SLIDE_SEND_THRESHOLD ? finish() : settle(0))}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" || event.key === " ") {
-            event.preventDefault();
-            finish();
-          }
-        }}
-        style={{ x, width: SLIDE_KNOB, touchAction: "none" }}
-        className="relative z-10 grid h-full cursor-grab place-items-center rounded-[10px] border-2 border-white bg-black text-white dark:border-black shadow-[inset_0_1px_0_rgba(255,255,255,0.15),0_1px_2px_rgba(28,25,23,0.3)] outline-none focus-visible:ring-2 focus-visible:ring-black active:cursor-grabbing dark:bg-white dark:text-black"
-      >
-        <Swap id={done ? "check" : "arrow"}>
-          <Icon path={done ? CHECK_ICON : ARROW_ICON} className="size-6" />
-        </Swap>
-      </motion.button>
-    </div>
+    <TextAction icon={status === "Imported" ? CHECK_ICON : UPLOAD_ICON} onClick={pick}>
+      {status || "Import"}
+    </TextAction>
   );
 }
 
@@ -661,7 +708,13 @@ function Scanner({ onBack, onResult, onCancel }) {
               const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
               value = jsQR(frame.data, frame.width, frame.height, { inversionAttempts: "attemptBoth" })?.data ?? null;
             }
-            if (value && !stopped) result.current(value);
+            // Once: the scanner stays mounted while it slides away.
+            if (value && !stopped) {
+              stopped = true;
+              clearInterval(timer);
+              stream.getTracks().forEach((t) => t.stop());
+              result.current(value);
+            }
           } catch {
             // A frame that cannot be read yet; the next one is tried.
           } finally {
@@ -693,61 +746,203 @@ function Scanner({ onBack, onResult, onCancel }) {
   );
 }
 
-// The named payees whose requests are remembered, by name.
-function payableContacts(contacts) {
-  return Object.values(contacts)
-    .filter((c) => c.name && c.request)
+// The named contacts, by name, each with the address it is kept under.
+function namedContacts(contacts) {
+  return Object.entries(contacts)
+    .filter(([, c]) => c.name)
+    .map(([address, c]) => ({ ...c, address }))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function hasContacts(contacts) {
-  return payableContacts(contacts).length > 0;
+// Send's address book, in a modal like the backup words: a tap on a contact
+// pays it, its pen edits it, and Add contact takes a name and a payment
+// request typed or pasted. One with no request to pay (named in Activity on
+// one of this wallet's own addresses, or its request cleared) is edited by
+// a tap instead. The list and the form cross-fade.
+function ContactBook({ contacts, onPick, onChange }) {
+  const [open, setOpen] = useState(false);
+  // The contact being edited, {} for a new one, or null for the list.
+  const [editing, setEditing] = useState(null);
+  const nameField = useRef(null);
+  const named = namedContacts(contacts);
+  // The form's name field focused in the tap that opens it, keyboard and
+  // all: iOS raises the keyboard only for a focus within the tap.
+  const edit = (contact) => {
+    flushSync(() => setEditing(contact));
+    nameField.current?.focus({ preventScroll: true });
+  };
+  return (
+    <>
+      <PressDepth
+        aria-label="Contacts"
+        onClick={() => {
+          setEditing(null);
+          setOpen(true);
+        }}
+      >
+        <Icon path={PERSON_ICON} className="size-[18px]" />
+      </PressDepth>
+      {/* Left as it is while it closes, so it fades out whole. */}
+      <Modal open={open} onClose={() => setOpen(false)} title={<Swap id={editing ? (editing.address ? "edit" : "add") : "list"}>{editing ? (editing.address ? "Edit contact" : "Add contact") : "Contacts"}</Swap>}>
+        <div className="relative">
+          <AnimatePresence initial={false} mode="popLayout">
+            {editing ? (
+              <motion.div key="form" {...FADE}>
+                <ContactForm
+                  contact={editing}
+                  contacts={contacts}
+                  nameField={nameField}
+                  onSave={(address, contact) => {
+                    if (editing.address && editing.address !== address) onChange(editing.address, null);
+                    onChange(address, contact);
+                    setEditing(null);
+                  }}
+                  onDelete={() => {
+                    onChange(editing.address, null);
+                    setEditing(null);
+                  }}
+                  onBack={() => setEditing(null)}
+                />
+              </motion.div>
+            ) : (
+              <motion.div key="list" {...FADE} className="flex flex-col gap-2">
+                {named.length ? (
+                  named.map((c) => (
+                    <div key={c.address} className="flex items-center gap-2">
+                      <PressDepth
+                        onClick={() => {
+                          if (!c.request) return edit(c);
+                          setOpen(false);
+                          onPick(c.request);
+                        }}
+                        wrapperClassName="min-w-0 flex-1"
+                        className="h-auto! w-full flex-col! items-start! gap-0! py-1.5! text-left"
+                      >
+                        <span className="w-full truncate text-[14px] font-semibold">{c.name}</span>
+                        <span className="w-full truncate text-[11.5px] font-normal tabular-nums">
+                          {c.request ? shortAddress(c.address) : "No payment request"}
+                        </span>
+                      </PressDepth>
+                      <PressDepth aria-label={`Edit ${c.name}`} onClick={() => edit(c)} className="w-10! px-0!">
+                        <Icon path={EDIT_ICON} className="size-[16px]" />
+                      </PressDepth>
+                    </div>
+                  ))
+                ) : (
+                  <p>No contacts yet. Add one with their payment request, or name a payee in Activity.</p>
+                )}
+                <PressDepth onClick={() => edit({})} wrapperClassName="mt-1 self-end">
+                  <Icon path={ADD_ICON} className="size-[16px]" />
+                  Add contact
+                </PressDepth>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+      </Modal>
+    </>
+  );
 }
 
-// Send's address book. It shows only once there is a named payee.
-function ContactPicker({ contacts, onPick }) {
-  const [open, setOpen] = useState(false);
-  const named = payableContacts(contacts);
-  if (!named.length) return null;
+// A contact's name and the payment request it is paid by, read as Send
+// reads one; the request decides the address the contact is kept under,
+// which must not be another contact's.
+function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack }) {
+  const [name, setName] = useState(contact.name ?? "");
+  const [request, setRequest] = useState(contact.request ?? "");
+  const [nameError, setNameError] = useState("");
+  const [requestError, setRequestError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const save = async () => {
+    const text = normalizeScannedPayment(request);
+    if (!name.trim()) return setNameError("Give the contact a name");
+    // A contact kept with no request: one of this wallet's own addresses,
+    // named in Activity, or a payee whose request was cleared.
+    if (!text && contact.address) return onSave(contact.address, { name: name.trim(), request: undefined });
+    setBusy(true);
+    let parsed;
+    try {
+      parsed = await wallet.parseRequest(text);
+    } catch {
+      setRequestError("Not a payment request");
+    }
+    setBusy(false);
+    if (!parsed) return;
+    const other = parsed.address !== contact.address && contacts[parsed.address]?.name;
+    if (other) return setRequestError(`This is ${other}'s request`);
+    onSave(parsed.address, { name: name.trim(), request: text });
+  };
   return (
-    <Popover
-      label="Contacts"
-      open={open}
-      onOpenChange={setOpen}
-      side="bottom"
-      align="end"
-      className="max-h-[240px] w-[200px] overflow-y-auto p-2!"
-      trigger={
-        <PressDepth aria-label="Contacts">
-          <Icon path={PERSON_ICON} className="size-[18px]" />
-        </PressDepth>
-      }
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        save();
+      }}
+      className="flex flex-col gap-1"
     >
-      <div className="flex flex-col gap-1.5">
-        {named.map((c) => (
-          <PressDepth
-            key={c.request}
-            onClick={() => {
-              setOpen(false);
-              onPick(c.request);
-            }}
-            className="w-full justify-start!"
-          >
-            {c.name}
-          </PressDepth>
-        ))}
+      <FloatingLabelInput
+        label="Name"
+        value={name}
+        inputRef={nameField}
+        onChange={(value) => {
+          setName(value);
+          setNameError("");
+        }}
+        maxLength={40}
+        autoComplete="off"
+        hint={nameError}
+        invalid={!!nameError}
+      />
+      <FloatingLabelInput
+        label="Payment request"
+        value={request}
+        onChange={(value) => {
+          setRequest(value);
+          setRequestError("");
+        }}
+        autoComplete="off"
+        autoCapitalize="off"
+        autoCorrect="off"
+        spellCheck={false}
+        hint={requestError}
+        invalid={!!requestError}
+        trailing={
+          request ? (
+            <PressDepth depth={2} aria-label="Clear payment request" onClick={() => setRequest("")} className="h-6! w-6! px-0!">
+              <Icon path={CLOSE_ICON} className="size-[12px]" />
+            </PressDepth>
+          ) : (
+            navigator.clipboard?.readText && (
+              <PasteButton
+                onPaste={(text) => {
+                  setRequest(normalizeScannedPayment(text));
+                  setRequestError("");
+                }}
+              />
+            )
+          )
+        }
+      />
+      <div className="flex gap-2 pt-1">
+        <PressDepth type="submit" disabled={busy}>
+          Save
+        </PressDepth>
+        {contact.address && <PressDepth onClick={onDelete}>Delete</PressDepth>}
+        <PressDepth onClick={onBack} wrapperClassName="ml-auto">
+          Back
+        </PressDepth>
       </div>
-    </Popover>
+    </form>
   );
 }
 
 // What to do next, as a numbered list for the top section above the tab bar.
 function Steps({ items }) {
   return (
-    <ol className="flex h-full flex-col justify-center gap-2">
+    <ol className="flex flex-col gap-2">
       {items.map((item, i) => (
         <li key={item} className="flex items-center gap-3 text-[13.5px]">
-          <span className="grid size-6 shrink-0 place-items-center rounded-[7px] border border-black text-[12px] font-semibold tabular-nums text-black dark:border-white dark:text-white">{i + 1}</span>
+          <span className="grid size-6 shrink-0 place-items-center rounded-[7px] border border-black text-[12px] font-semibold tabular-nums dark:border-white">{i + 1}</span>
           <span>{item}</span>
         </li>
       ))}
@@ -758,7 +953,8 @@ function Steps({ items }) {
 // Send: the number pad straight away, with the request it pays in the top
 // section above the tab bar (typed, pasted, scanned, or from a friend who
 // scans an invite), then slide to send.
-function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
+function SendFlow({ start, balance, price, header, contacts, onContact, onSend, onDone }) {
+  const reduced = useReducedMotion();
   const [mode, setMode] = useState("pad");
   const [address, setAddress] = useState("");
   // The parsed request, or `{ link: true }` for a payment link; null while
@@ -767,21 +963,26 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
   const [recipientError, setRecipientError] = useState("");
   const [touched, setTouched] = useState(false);
   const [room, setRoom] = useState(start.room);
-  // A payment link's request, while it is on its way.
+  // A payment link's request, while it is on its way; one given up on, or
+  // left behind when Send closes, stops being watched for.
   const pending = useRef(null);
+  const dropPending = () => {
+    pending.current?.stop();
+    pending.current = null;
+  };
+  useEffect(() => () => pending.current?.stop(), []);
   const reads = useRef(0);
   const field = useRef(null);
   const [status, setStatus] = useState("");
-  const [amountStr, setAmountStr] = useState(start.amount ? String(start.amount) : "");
-  const [inUsd, setInUsd] = useState(false);
-  const [sats, setSats] = useState(start.amount || 0);
   const [requested, setRequested] = useState(null);
-  const [amountScope, animateAmount] = useAnimate();
   const [sent, setSent] = useState(false);
-  // Payees added before the one on the pad, all paid on one sigil with it:
-  // `[{ address, amount, label }]`.
-  const [batch, setBatch] = useState([]);
-  const batched = batch.reduce((sum, b) => sum + b.amount, 0);
+  // Every payment the slide makes, all on one sigil: `[{ address, amount }]`,
+  // the one at `at` on the pad, which holds its request and amount while
+  // it is on show (its entry here is updated when the pad moves on).
+  const [payments, setPayments] = useState([{ address: "", amount: 0 }]);
+  const [at, setAt] = useState(0);
+  const many = payments.length > 1;
+  const others = payments.reduce((sum, p, i) => (i === at ? sum : sum + p.amount), 0);
   const present = useIsPresent();
 
   // Activity follows a moment after the slide, unless this pane is already
@@ -792,14 +993,15 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
     return () => clearTimeout(timer);
   }, [sent, present]);
 
-  const shake = () => animateAmount(amountScope.current, { x: [0, -10, 10, -6, 6, 0] }, { duration: 0.36 });
-  const satsFrom = (value, usd) => (usd ? (price ? Math.round(((parseInt(value) || 0) / 100 / price) * 1e8) : 0) : parseInt(value) || 0);
-  const exceeds = (value) => balance !== null && value + batched > balance;
+  const exceeds = (value) => balance !== null && value + others > balance;
+  // A request that names its amount fixes the pad.
+  const amount = useAmount({ price, initial: start.amount, limit: exceeds, fixed: requested !== null });
+  const { sats, shake } = amount;
 
   // Read what was typed, pasted or scanned: a payment link or a request.
   const resolve = async (value) => {
     const read = ++reads.current;
-    pending.current = null;
+    dropPending();
     setRecipientError("");
     setRequested(null);
     setStatus("");
@@ -829,23 +1031,20 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
     setRecipient(null);
     if (!normalized) return;
     try {
-      await opened;
       const request = await wallet.parseRequest(normalized);
       if (read !== reads.current) return;
       // A request naming its amount fixes it; the slide still confirms.
       const fixed = request.amount ? Number(request.amount) : null;
       if (fixed) {
         setRequested(fixed);
-        setAmountStr(String(fixed));
-        setInUsd(false);
-        setSats(fixed);
+        amount.set(fixed);
       }
       const named = contacts[request.address]?.name;
-      setStatus(named ? `To ${named}` : request.memo || "");
+      setStatus(named ? `To ${named}` : "");
       setRecipientError("");
       setRecipient(request);
     } catch (e) {
-      if (read === reads.current) setRecipientError(uiError(e, "Not a payment request"));
+      if (read === reads.current) setRecipientError("Not a payment request");
     }
   };
 
@@ -853,33 +1052,10 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
     if (start.address) resolve(start.address);
   }, []);
 
-  const press = (key) => {
-    if (requested !== null) return shake();
-    if (key === "del") {
-      if ((parseInt(amountStr) || 0) === 0) return shake();
-      const value = amountStr.slice(0, -1);
-      setAmountStr(value);
-      setSats(satsFrom(value, inUsd));
-      return;
-    }
-    if (amountStr.length >= (inUsd ? MAX_USD_CENTS_DIGITS : MAX_SATS_DIGITS)) return;
-    const value = amountStr + key;
-    const nextSats = satsFrom(value, inUsd);
-    if (exceeds(nextSats)) return shake();
-    setAmountStr(value);
-    setSats(nextSats);
-  };
-
-  const setCurrency = (usd) => {
-    if (!price || usd === inUsd) return;
-    setInUsd(usd);
-    setAmountStr(usd ? formatUsdCentsEntryFromSats(sats, price) : sats ? String(sats) : "");
-  };
-
   // Check the payee on the pad: false, with the reason shown, when it
-  // cannot be paid.
-  const ready = () => {
-    if (recipient?.link && batch.length) {
+  // cannot be paid (`together`: with others on one sigil).
+  const ready = (together = many) => {
+    if (recipient?.link && together) {
       setTouched(true);
       setRecipientError("A payment link is paid on its own");
       return false;
@@ -903,41 +1079,72 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
     return true;
   };
 
-  // "+": the payee on the pad joins the batch, and the pad is free for the next.
-  const addAnother = () => {
-    if (!ready()) return;
-    const label = status.startsWith("To ") ? status.slice(3) : shortRequest(address);
-    setBatch((list) => [...list, { address, amount: sats, label }]);
+  // The payments with the pad's own taken in.
+  const withPad = () => payments.map((p, i) => (i === at ? { address, amount: sats } : p));
+
+  // Put payment `i` of `list` on the pad: its request read again (and its
+  // amount fixed if the request names one), its amount on the pad.
+  const show = (i, list) => {
+    setPayments(list);
+    setAt(i);
     reads.current += 1;
-    pending.current = null;
-    setAddress("");
-    setRecipient(null);
-    setRecipientError("");
+    dropPending();
     setTouched(false);
+    setRecipientError("");
     setStatus("");
     setRequested(null);
-    setAmountStr("");
-    setSats(0);
+    setRecipient(null);
+    setAddress(list[i].address);
+    amount.set(list[i].amount);
+    if (list[i].address) resolve(list[i].address);
+  };
+
+  // "+": the payment on the pad is kept, and a new one comes on the pad.
+  const addAnother = () => {
+    if (!ready(true)) return;
+    const list = [...withPad(), { address: "", amount: 0 }];
+    show(list.length - 1, list);
+  };
+
+  // ‹ ›: step to another payment to check or change it, once the one on the
+  // pad can be paid (or is still empty), so every payment kept can be.
+  const step = (by) => {
+    if ((address || sats) && !ready(true)) return;
+    show(at + by, withPad());
+  };
+
+  // ×: drop the payment on the pad.
+  const drop = () => {
+    const list = payments.filter((_, i) => i !== at);
+    show(Math.min(at, list.length - 1), list);
   };
 
   const confirm = () => {
-    // With payees added, an empty pad sends just those.
-    const onlyBatch = batch.length > 0 && !address && !sats;
-    if (!onlyBatch && !ready()) return false;
-    if (batch.length) {
-      onSend({ batch: onlyBatch ? batch : [...batch, { address, amount: sats }] });
-    } else {
-      onSend({ address: recipient.link ? pending.current : address, amount: sats, room, queued: start.queued });
+    if (!many) {
+      if (!ready()) return false;
+      // The send waits for a link's request itself, so Send closing no longer stops it.
+      const to = recipient.link ? pending.current : address;
+      pending.current = null;
+      onSend({ address: to, amount: sats, room, queued: start.queued });
+      setSent(true);
+      return true;
     }
+    // A payment begun on the pad must be complete; an empty one is left out.
+    // The others were checked as the pad moved on from them.
+    if ((address || sats) && !ready()) return false;
+    onSend({ batch: withPad().filter((p) => p.address && p.amount) });
     setSent(true);
     return true;
   };
 
+  // Scanning and inviting come in from the right, the pad back from the
+  // left; with reduced motion they only fade.
+  const side = reduced ? 0 : mode === "pad" ? -1 : 1;
   const top =
     mode === "pad" ? (
-      <motion.div key="pad" {...FADE} className="flex h-full items-start gap-2">
+      <Slide key="pad" dir={side} className="absolute inset-0 flex items-start gap-2">
         <FloatingLabelInput
-          label="Payment request"
+          label={many ? `Payment ${at + 1} of ${payments.length}` : "Payment request"}
           value={address}
           inputRef={field}
           onChange={(value) => {
@@ -948,15 +1155,32 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
           autoComplete="off"
           hint={touched ? recipientError : ""}
           invalid={touched && !!recipientError}
-          trailing={!address && navigator.clipboard?.readText && <PasteButton compact={hasContacts(contacts)} onPaste={(text) => {
-            setTouched(true);
-            resolve(text.trim());
-          }} />}
+          trailing={
+            (many || (!address && navigator.clipboard?.readText)) && (
+              <span className="flex items-center gap-1">
+                {!address && navigator.clipboard?.readText && (
+                  <PasteButton
+                    compact
+                    onPaste={(text) => {
+                      setTouched(true);
+                      resolve(text.trim());
+                    }}
+                  />
+                )}
+                {many && (
+                  <PressDepth depth={2} aria-label="Remove this payment" onClick={drop} className="h-6! w-6! px-0!">
+                    <Icon path={CLOSE_ICON} className="size-[12px]" />
+                  </PressDepth>
+                )}
+              </span>
+            )
+          }
           className="min-w-0 flex-1"
         />
         <div className="flex gap-1.5 pt-[20px]">
-          <ContactPicker
+          <ContactBook
             contacts={contacts}
+            onChange={onContact}
             onPick={(request) => {
               setTouched(true);
               resolve(request);
@@ -969,9 +1193,9 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
             <Icon path={QR_ICON} className="size-[18px]" />
           </PressDepth>
         </div>
-      </motion.div>
+      </Slide>
     ) : (
-      <motion.div key={mode} {...FADE} className="h-full">
+      <Slide key={mode} dir={side} className="absolute inset-0 grid place-items-center pb-4">
         <Steps
           items={
             mode === "scan"
@@ -979,22 +1203,21 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
               : ["Your friend scans this code", "A wallet opens on their phone", "You pick the amount and send"]
           }
         />
-      </motion.div>
+      </Slide>
     );
 
-  const keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
   return (
     <>
       {header &&
         createPortal(
-          <AnimatePresence initial={false} mode="popLayout">
+          <AnimatePresence initial={false} custom={side}>
             {top}
           </AnimatePresence>,
           header,
         )}
-      <AnimatePresence initial={false} mode="popLayout">
+      <AnimatePresence initial={false} mode="popLayout" custom={side}>
         {mode === "scan" && (
-          <motion.div key="scan" {...FADE}>
+          <Slide key="scan" dir={side}>
             <Scanner
               onBack={() => setMode("pad")}
               onResult={(value) => {
@@ -1009,10 +1232,10 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
                 }
               }}
             />
-          </motion.div>
+          </Slide>
         )}
         {mode === "invite" && (
-          <motion.div key="invite" {...FADE}>
+          <Slide key="invite" dir={side}>
             <InviteQr
               onBack={() => setMode("pad")}
               onReceiverReady={(invoice, room) => {
@@ -1021,84 +1244,209 @@ function SendFlow({ start, balance, price, header, contacts, onSend, onDone }) {
                 resolve(invoice);
               }}
             />
-          </motion.div>
+          </Slide>
         )}
         {mode === "pad" && (
-          <motion.div key="pad" {...FADE} className="flex min-h-0 flex-1 flex-col">
-            <div className="flex items-center justify-between gap-3 pb-2">
-              <div ref={amountScope} onClick={() => setCurrency(!inUsd)} className="min-w-0 cursor-pointer tabular-nums">
-                <div className="truncate text-[34px] font-semibold leading-tight tracking-tight">
-                  <Swap id={inUsd ? "usd" : "btc"}>
-                    <Typed text={inUsd ? formatCurrencyCentsInput(amountStr) : formatBtc(sats)} />
-                  </Swap>
-                </div>
-                <div className="flex items-center gap-1 text-[12.5px] text-black dark:text-white">
-                  <span className="truncate">
-                    {inUsd ? formatBtc(sats) : formatUsd(sats, price) || "$0.00"}
-                    {" · "}
-                    <Swap id={status || (batch.length ? `batch-${batch.length}` : "available")}>
-                      {status ||
-                        (batch.length
-                          ? `with ${batch.length} more · ${formatBtc(batched)}`
-                          : balance !== null
-                            ? `${formatBtc(balance)} available`
-                            : "")}
-                    </Swap>
-                  </span>
-                  {batch.length > 0 && !status && (
-                    <button
-                      type="button"
-                      aria-label="Remove the added payees"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        setBatch([]);
-                      }}
-                      className="shrink-0"
-                    >
-                      <Icon path={CLOSE_ICON} className="size-[12px]" />
-                    </button>
-                  )}
-                </div>
-              </div>
-              <PressDepth aria-label="Add another payee" onClick={addAnother} className="h-9! w-9! shrink-0 px-0!">
-                <Icon path={ADD_ICON} className="size-[16px]" />
-              </PressDepth>
-              {price ? (
-                <SegmentedControl
-                  label="Currency"
-                  options={[
-                    { value: "btc", label: "₿" },
-                    { value: "usd", label: "$" },
-                  ]}
-                  value={inUsd ? "usd" : "btc"}
-                  onValueChange={(value) => setCurrency(value === "usd")}
-                  className="w-24 shrink-0"
-                />
-              ) : null}
-            </div>
-            <div className="grid grid-cols-3 gap-2">
-              {keys.map((key) =>
-                key ? (
-                  <PressDepth
-                    key={key}
-                    aria-label={key === "del" ? "Delete" : key}
-                    onClick={() => press(key)}
-                    className="h-10! w-full text-[21px]! font-normal"
-                  >
-                    {key === "del" ? <Icon path={BACKSPACE_ICON} className="size-6" /> : key}
-                  </PressDepth>
-                ) : (
-                  <span key="blank" />
-                ),
+          <Slide key="pad" dir={side} className="flex min-h-0 flex-1 flex-col justify-end">
+            <div className="flex min-h-0 flex-1 flex-col justify-center overflow-hidden">
+              {recipient?.address && (
+                <Swap id={`${recipient.address}:${recipient.courier}:${recipient.memo}`} className="max-w-full">
+                  <RequestDetails request={recipient} />
+                </Swap>
               )}
             </div>
+            <AmountLine
+              amount={amount}
+              price={price}
+              side={
+                // Two buttons: ‹ back to the payment before, once there is
+                // one; and + for another payee once the one on the pad has a
+                // request and an amount, which is › to the next one while
+                // the pad is not on the last.
+                <span className="flex shrink-0 items-center gap-1.5">
+                  <AnimatePresence initial={false} mode="popLayout">
+                    {at > 0 && (
+                      <motion.span key="back" {...FADE} className="flex">
+                        <PressDepth aria-label="Previous payment" onClick={() => step(-1)} className="h-10! w-10! px-0!">
+                          <Icon path={CHEVRON_LEFT_ICON} className="size-[18px]" />
+                        </PressDepth>
+                      </motion.span>
+                    )}
+                    {at < payments.length - 1 ? (
+                      <motion.span key="next" {...FADE} className="flex">
+                        <PressDepth aria-label="Next payment" onClick={() => step(1)} className="h-10! w-10! px-0!">
+                          <Icon path={CHEVRON_RIGHT_ICON} className="size-[18px]" />
+                        </PressDepth>
+                      </motion.span>
+                    ) : (
+                      recipient &&
+                      !recipient.link &&
+                      sats > 0 && (
+                        <motion.span key="add" {...FADE} className="flex">
+                          <PressDepth aria-label="Add another payee" onClick={addAnother} className="h-10! w-10! px-0!">
+                            <Icon path={ADD_ICON} className="size-[16px]" />
+                          </PressDepth>
+                        </motion.span>
+                      )
+                    )}
+                  </AnimatePresence>
+                </span>
+              }
+              sub={
+                // With several payments, the total in place of the pad's
+                // other currency; which payment is on the pad is the field's
+                // label, and × beside it drops it.
+                many ? (
+                  <span className="truncate">
+                    <Swap id={status || "many"}>{status || `${formatBtc(sats + others)} total`}</Swap>
+                  </span>
+                ) : (
+                  <span className="truncate">
+                    {amount.inUsd ? formatBtc(sats) : formatUsd(sats, price) || "$0.00"}
+                    {" · "}
+                    <Swap id={status || "available"}>{status || (balance !== null ? `${formatBtc(balance)} available` : "")}</Swap>
+                  </span>
+                )
+              }
+            />
+            <Keypad onPress={amount.press} />
             <div className="mt-2">
-              <SlideToSend onConfirm={confirm} />
+              <SlideToConfirm onConfirm={confirm} label="Slide to send" confirmedLabel="Sent" />
             </div>
-          </motion.div>
+          </Slide>
         )}
       </AnimatePresence>
     </>
+  );
+}
+
+// What the payment request on Send's pad is, in two lines for the band above
+// the amount: the address it pays (its start and end), then the courier its
+// proof goes to and the payee's message.
+function RequestDetails({ request }) {
+  const via = request.courier ? hostOf(request.courier) : "No courier";
+  return (
+    <div className="flex max-w-full flex-col items-start gap-0.5 text-[13px]">
+      <span className="font-medium tabular-nums">{shortAddress(request.address)}</span>
+      <span className="max-w-full truncate">{request.memo ? `${via} · “${request.memo}”` : via}</span>
+    </div>
+  );
+}
+
+// The amount typed on the number pad, in ₿ or, at `price`, in dollar cents.
+// A key that would take it over `limit` (Send's balance) or a pad that is
+// `fixed` (a request that names its amount) shakes the figure instead.
+function useAmount({ price, initial = 0, limit = () => false, fixed = false }) {
+  const [amountStr, setAmountStr] = useState(initial ? String(initial) : "");
+  const [inUsd, setInUsd] = useState(false);
+  const [sats, setSats] = useState(initial || 0);
+  const [scope, animate] = useAnimate();
+  const shake = () => animate(scope.current, { x: [0, -10, 10, -6, 6, 0] }, { duration: 0.36 });
+  const satsFrom = (value, usd) => (usd ? (price ? Math.round(((parseInt(value) || 0) / 100 / price) * 1e8) : 0) : parseInt(value) || 0);
+  const press = (key) => {
+    if (fixed) return shake();
+    if (key === "del") {
+      if ((parseInt(amountStr) || 0) === 0) return shake();
+      const value = amountStr.slice(0, -1);
+      setAmountStr(value);
+      setSats(satsFrom(value, inUsd));
+      return;
+    }
+    if (amountStr.length >= (inUsd ? MAX_USD_CENTS_DIGITS : MAX_SATS_DIGITS)) return;
+    const value = amountStr + key;
+    const next = satsFrom(value, inUsd);
+    if (limit(next)) return shake();
+    setAmountStr(value);
+    setSats(next);
+  };
+  const setCurrency = (usd) => {
+    if (!price || usd === inUsd) return;
+    setInUsd(usd);
+    setAmountStr(usd ? formatUsdCentsEntryFromSats(sats, price) : sats ? String(sats) : "");
+  };
+  // Put an amount in ₿ on the pad, or clear it with 0.
+  const set = (value) => {
+    setAmountStr(value ? String(value) : "");
+    setInUsd(false);
+    setSats(value);
+  };
+  return { amountStr, inUsd, sats, scope, shake, press, setCurrency, set };
+}
+
+// ₿ or $ for the amount being typed (`useAmount`).
+function CurrencyToggle({ amount, className = "" }) {
+  return (
+    <SegmentedControl
+      label="Currency"
+      options={[
+        { value: "btc", label: "₿" },
+        { value: "usd", label: "$" },
+      ]}
+      value={amount.inUsd ? "usd" : "btc"}
+      onValueChange={(value) => amount.setCurrency(value === "usd")}
+      className={`w-24 ${className}`}
+    />
+  );
+}
+
+// The amount over the number pad: the figure, the line `sub` under it, and
+// the currency toggle with `side` before it.
+function AmountLine({ amount, price, side, sub }) {
+  const figure = useFit(34);
+  return (
+    <div className="flex items-center justify-between gap-3 pb-2">
+      <div ref={amount.scope} className="min-w-0 flex-1 tabular-nums">
+        <div ref={figure} className="inline-flex whitespace-nowrap text-[34px] font-semibold leading-tight tracking-tight">
+          <Swap id={amount.inUsd ? "usd" : "btc"}>
+            <Typed text={amount.inUsd ? formatCurrencyCentsInput(amount.amountStr) : formatBtc(amount.sats)} />
+          </Swap>
+        </div>
+        <div className="flex items-center gap-1 text-[12.5px] text-black dark:text-white">{sub}</div>
+      </div>
+      {side}
+      {price ? (
+        <CurrencyToggle amount={amount} className="shrink-0" />
+      ) : null}
+    </div>
+  );
+}
+
+const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
+
+// `compact` keys are a little shorter. `onDone` puts a check key in the
+// empty corner beside 0, styled like delete: Request's way back to its QR.
+function Keypad({ onPress, onDone, compact }) {
+  return (
+    <div className="grid grid-cols-3 gap-2">
+      {KEYS.map((key) =>
+        key ? (
+          <PressDepth
+            key={key}
+            aria-label={key === "del" ? "Delete" : key}
+            onClick={() => onPress(key)}
+            className="h-9! w-full text-[20px]! font-normal"
+          >
+            {key === "del" ? <Icon path={BACKSPACE_ICON} className="size-6" /> : key}
+          </PressDepth>
+        ) : onDone ? (
+          <PressDepth key="done" aria-label="Done" onClick={onDone} className={`${compact ? "h-9!" : "h-10!"} w-full`}>
+            <Icon path={CHECK_ICON} className="size-6" />
+          </PressDepth>
+        ) : (
+          <span key="blank" />
+        ),
+      )}
+    </div>
+  );
+}
+
+// interior's streaming-text caret, its blink in CSS (`caret-blink`): what
+// is being typed.
+function TextCaret() {
+  return (
+    <span aria-hidden className="relative inline-block h-[0.9em] w-0 justify-self-start">
+      <span className="absolute inset-y-0 left-px block w-[3px] animate-[caret-blink_1.06s_linear_infinite] rounded-full bg-current" />
+    </span>
   );
 }
 
@@ -1135,162 +1483,515 @@ function requestPaid(entry, transfers) {
 
 function requestState(entry) {
   const paid = entry.paid ?? 0;
+  if (!entry.amount) return paid > 0 ? "Paid" : "Open";
   if (paid >= entry.amount) return "Paid";
   return paid > 0 ? `${formatBtc(paid)} paid` : "Open";
 }
 
-// Request: the QR of a request to pay this wallet, any amount by default or
-// one asked with an amount, and the list of those asked, each open or paid.
-// The Copy button shows that it copied; tapping the QR presses it.
-function RequestPanel({ request, link, requests, onCreate }) {
-  const [mode, setMode] = useState("qr");
-  // The request with an amount on show, or null for the any-amount one.
-  const [shown, setShown] = useState(null);
-  const [asking, setAsking] = useState(false);
+// Request: the QR of a request to pay this wallet, the amount it asks (any
+// by default) above, taken on Send's number pad, and the message the payer
+// sees in a field over the QR. Share (Copy where the device cannot share)
+// is under it; above the tab bar, Import, the courier the request names (a
+// dropdown) and History, the list of those asked, each open or paid.
+// Tapping the QR copies, and the link says so.
+function RequestPanel({ request, link, requests, price, header, foot, onCreate, onRemove, onCourier }) {
+  // The QR or the requests asked.
+  const [page, setPage] = useState(0);
+  // The request asked on show, or null for the any-amount one.
+  const [shown, setShown] = useState(() => requests.find((entry) => entry.request === readJson(SHOWN_REQUEST_KEY, null)) ?? null);
+  useEffect(() => writeJson(SHOWN_REQUEST_KEY, shown?.request ?? null), [shown]);
+  const [courier, setCourierState] = useState(() => wallet.courier());
   const current = shown ? shown.request : request;
-  const uri = current ? `web+scsv:${current}` : link;
-  const copyButton = useRef(null);
   const { copy, status } = useCopyToClipboard();
-  const share = navigator.share && uri;
-  return (
-    <AnimatePresence initial={false} mode="popLayout">
-      {mode === "qr" ? (
-        <motion.div key="qr" {...FADE} className="flex flex-col items-center gap-2.5">
-          {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
-          {/* Tapping the QR always copies; Share then says it copied. */}
-          <QrCanvas
-            text={current ? `scsv:${current}`.toUpperCase() : link}
-            onClick={() => (share ? copy(uri) : copyButton.current?.querySelector("button")?.click())}
-            label="Copy payment request"
-          />
-          <Swap id={shown?.request ?? "any"} className="h-5 text-[13px]">
-            {shown ? (
-              <button type="button" onClick={() => setShown(null)} aria-label="Show the any-amount request" className="inline-flex items-center gap-1.5">
-                {formatBtc(shown.amount)}
-                {shown.memo ? ` · ${shown.memo}` : ""}
-                <Icon path={CLOSE_ICON} className="size-[12px]" />
-              </button>
-            ) : (
-              "Any amount"
-            )}
-          </Swap>
-          {/* The share sheet copies too, so Copy shows only where it is missing. */}
-          <div className="flex gap-2">
-            <span ref={copyButton} className="contents">
-              {share ? (
-                <ShareButton data={{ text: uri }} onError={() => {}} label={status === "copied" ? "Copied" : "Share"} />
+  const share = async () => {
+    try {
+      await navigator.share({ text: uri });
+    } catch {}
+  };
+  // The share sheet on phones and tablets; Copy on a desktop, whose share
+  // sheet is no shorter a way to hand a request over.
+  const canShare = !!navigator.share && matchMedia("(pointer: coarse)").matches;
+  // The courier the request on show names; one made before couriers could
+  // be chosen named the current one.
+  const via = (entry) => (entry && "courier" in entry ? entry.courier : courier.current);
+  // A new amount or message asks a new request with the other kept; with
+  // neither, the any-amount request shows again.
+  // One at a time, each replacing the request the one before made, so
+  // edits made in quick succession leave one request, not one each.
+  const made = useRef(undefined);
+  const asking = useRef(Promise.resolve());
+  // A request put on show (null: the any-amount one), which the next new
+  // amount or message replaces.
+  const showOnly = (entry) => {
+    made.current = undefined;
+    setShown(entry);
+  };
+  const ask = (amount, memo) => {
+    const replaces = made.current === undefined ? shown?.request : made.current;
+    const run = asking.current.then(async () => {
+      const entry = amount || memo ? await onCreate(amount || null, memo, made.current === undefined ? replaces : made.current) : null;
+      made.current = entry?.request ?? null;
+      setShown(entry);
+    });
+    asking.current = run.catch(() => {});
+    return run;
+  };
+  // The amount asked, in the top section where the balance is elsewhere,
+  // ₿ 0 for any amount: tapping it swaps the QR for the number pad, from 0,
+  // and tapping it again takes the amount typed and shows the QR of the
+  // request for it.
+  const [editing, setEditing] = useState(false);
+  const amount = useAmount({ price, initial: shown?.amount ?? 0 });
+  const toggle = () => {
+    if (!editing) {
+      amount.set(0);
+      setPage(0);
+      setEditing(true);
+      return;
+    }
+    setEditing(false);
+    if ((amount.sats || 0) === (shown?.amount || 0)) return;
+    // Shown at once, while the wallet makes the request for it.
+    setTaking(amount.sats);
+    ask(amount.sats, saying ?? shown?.memo ?? "")
+      .catch(() => {})
+      .finally(() => setTaking(null));
+  };
+  const [taking, setTaking] = useState(null);
+  // The message given, likewise shown at once: the request for it waits in
+  // the wallet's queue behind the background cycle, seconds on a phone.
+  const [saying, setSaying] = useState(null);
+  // None while a new amount or message waits for its request: the one on
+  // show no longer asks what the page does, so Copy and Share wait too
+  // (dimmed only when there is no request at all, not for that moment).
+  const uri = taking !== null || saying !== null ? "" : current ? `web+scsv:${current}` : link;
+  const asked = editing ? amount.sats : (taking ?? shown?.amount ?? 0);
+  // The QR as large as the page leaves room for: its width, less the card's
+  // frame, and its height, less the message over it and the line under it.
+  const qrPage = useRef(null);
+  // From the last size fitted, so coming back finds that QR already drawn.
+  const [qrSize, setQrSize] = useState(() => fittedQr);
+  useLayoutEffect(() => {
+    // Measured again whenever the QR page comes back; the one leaving for
+    // the requests is not watched.
+    const el = qrPage.current;
+    if (!el || page) return;
+    const fit = () => {
+      const { width, height } = el.getBoundingClientRect();
+      // In steps of 8: an animated resize redraws it a few times, not each frame.
+      fittedQr = Math.max(QR_SIZE * 0.75, Math.floor(Math.min(width - 22, height - 104, 340) / 8) * 8);
+      setQrSize(fittedQr);
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [page]);
+  // The pad comes in from the right and the QR back from the left; with
+  // reduced motion they only fade.
+  const turn = useReducedMotion() ? 0 : editing ? 1 : -1;
+  // The figure rolls the way it moves (interior's ValueFlash) as it is typed
+  // and taken; being typed, it has a blinking caret after it. A large one
+  // shrinks to the width of the top section (less the button's padding).
+  const figure = useFit(44, (el) => el.closest("button").parentElement, 24);
+  const top = (
+    <div className="flex h-full items-center justify-center pb-4">
+      <PressDepth
+        depth={0}
+        tilt={3}
+        onClick={toggle}
+        aria-label={editing ? "Take this amount" : "Change the amount"}
+        className="h-auto! flex-col! gap-1! border-0! px-3! py-1!"
+      >
+        <span ref={figure} className="inline-flex whitespace-nowrap text-[44px]">
+          <span ref={amount.scope} className="flex items-center text-[1em] font-semibold leading-none tracking-tight tabular-nums">
+            <Swap id={editing && amount.inUsd ? "usd" : "btc"}>
+              {editing && amount.inUsd ? (
+                <>
+                  <Typed text={formatCurrencyCentsInput(amount.amountStr)} />
+                  <span className="ml-1 inline-flex">
+                    <TextCaret />
+                  </span>
+                </>
               ) : (
-                <CopyPress value={uri} disabled={!uri} />
+                <>
+                  {/* As wide as the arrow's slot on the right, as on Activity, so the digits are centred. */}
+                  <span aria-hidden className="w-[calc(1em+0.375rem)] pr-[0.2em] text-right">
+                    ₿
+                  </span>
+                  <ValueFlash
+                    value={asked}
+                    format={formatDigits}
+                    label="Requested in ₿"
+                    trailing={editing ? <TextCaret /> : <Icon path={EDIT_ICON} className="size-[0.36em]" />}
+                    className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight"
+                  />
+                </>
               )}
-            </span>
-            <PressDepth onClick={() => setAsking(true)}>
-              <Icon path={ADD_ICON} className="size-[14px]" />
-              Amount
-            </PressDepth>
-            <PressDepth onClick={() => setMode("list")}>
-              <Icon path={LIST_ICON} className="size-[14px]" />
-              Requests
-            </PressDepth>
+            </Swap>
+          </span>
+        </span>
+        <span className="h-5 whitespace-nowrap text-[14px] font-normal">
+          <Swap id={editing ? "editing" : asked ? "asked" : "any"}>
+            {editing
+              ? amount.inUsd
+                ? formatBtc(amount.sats)
+                : formatUsd(amount.sats, price) || "$0.00"
+              : asked
+                ? formatUsd(asked, price) || ""
+                : "Any amount"}
+          </Swap>
+        </span>
+      </PressDepth>
+    </div>
+  );
+  return (
+    <>
+    {header && createPortal(top, header)}
+    {/* Above the tab bar: with the QR, Import, its courier and the
+        requests; with the requests, Import and the QR. Nothing while the pad
+        is open: the amount is taken or left first. */}
+    {foot &&
+      createPortal(
+        <AnimatePresence initial={false} mode="popLayout">
+          {editing ? null : page ? (
+            <motion.span key="requests" {...FADE} className="flex w-full items-center justify-between">
+              <ImportProof />
+              <TextAction icon={QR_ICON} onClick={() => setPage(0)}>
+                QR
+              </TextAction>
+            </motion.span>
+          ) : (
+            <motion.span key="qr" {...FADE} className="flex w-full min-w-0 items-center justify-between gap-1">
+              {/* Import and History as wide as each other, so the courier is in the middle. */}
+              <span className="flex flex-1 basis-0 justify-start">
+                <ImportProof />
+              </span>
+              <CourierMenu
+                courier={courier}
+                label={via(shown) ? hostOf(via(shown)) : "No courier"}
+                onPick={(url) => {
+                  const rewritten = wallet.setCourier(url);
+                  setCourierState(wallet.courier());
+                  showOnly(null);
+                  rewritten.then(onCourier, () => {});
+                }}
+              />
+              <span className="flex flex-1 basis-0 justify-end">
+                <TextAction icon={LIST_ICON} onClick={() => setPage(1)}>
+                  History
+                </TextAction>
+              </span>
+            </motion.span>
+          )}
+        </AnimatePresence>,
+        foot,
+      )}
+    <Pager page={page}>
+      <div ref={qrPage} className="flex min-h-0 flex-1 flex-col">
+      <AnimatePresence initial={false} mode="popLayout" custom={turn}>
+        {editing ? (
+          <Slide key="pad" dir={turn} className="mt-auto flex flex-col gap-2">
+            {price ? (
+              <div className="flex justify-end">
+                <CurrencyToggle amount={amount} />
+              </div>
+            ) : null}
+            <Keypad onPress={amount.press} onDone={toggle} />
+          </Slide>
+        ) : (
+        <Slide key="qr" dir={turn} className="flex flex-col items-center gap-2.5">
+          {/* The message, as wide as the QR card, its left edge on the card's. */}
+          <div className="flex flex-col gap-2.5">
+            <MessageField
+              value={saying ?? shown?.memo ?? ""}
+              onDone={(memo) => {
+                setSaying(memo);
+                ask(taking ?? shown?.amount ?? null, memo)
+                  .catch(() => {})
+                  .finally(() => setSaying(null));
+              }}
+            />
+            {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
+            {/* While a new amount or message becomes a request, the placeholder,
+                never the request it replaces. */}
+            <QrCanvas
+              text={taking !== null || saying !== null ? "" : current ? `scsv:${current}`.toUpperCase() : link}
+              onClick={() => uri && copy(uri)}
+              label="Copy payment request"
+              size={qrSize}
+            />
           </div>
-          <AskAmount
-            open={asking}
-            onClose={() => setAsking(false)}
-            onCreate={async (amount, memo) => {
-              setShown(await onCreate(amount, memo));
-              setAsking(false);
-            }}
-          />
-        </motion.div>
-      ) : (
-        <motion.div key="list" {...FADE} className="flex min-h-0 flex-1 flex-col gap-3">
+          <div className="flex items-center whitespace-nowrap text-[12.5px]">
+            {canShare && (current || link) ? (
+              <TextAction icon={status === "copied" ? CHECK_ICON : SHARE_ICON} onClick={() => uri && share()}>
+                {status === "copied" ? "Copied" : "Share"}
+              </TextAction>
+            ) : (
+              <TextAction icon={status === "copied" ? CHECK_ICON : COPY_ICON} onClick={() => uri && copy(uri)} disabled={!current && !link}>
+                {status === "copied" ? "Copied" : "Copy"}
+              </TextAction>
+            )}
+          </div>
+        </Slide>
+        )}
+      </AnimatePresence>
+      </div>
+        <div className="flex min-h-0 flex-1 flex-col gap-3">
           <RequestList
             requests={requests}
             onPick={(entry) => {
-              setShown(entry);
-              setMode("qr");
+              showOnly(entry);
+              setPage(0);
+            }}
+            onRemove={(entry) => {
+              // The one on show gives way to the any-amount request.
+              if (entry.request === shown?.request) showOnly(null);
+              onRemove(entry);
             }}
           />
-          <div className="flex justify-center gap-2">
-            <PressDepth onClick={() => setMode("qr")}>Back</PressDepth>
-            <ImportProof />
-          </div>
-        </motion.div>
-      )}
-    </AnimatePresence>
+        </div>
+    </Pager>
+    </>
   );
 }
 
-// Asking for an amount: the amount in ₿ and a note the payer sees.
-function AskAmount({ open, onClose, onCreate }) {
-  const [amount, setAmount] = useState("");
-  const [memo, setMemo] = useState("");
-  const [error, setError] = useState("");
-  const value = parseInt(amount, 10) || 0;
-  const create = async () => {
-    try {
-      await onCreate(value, memo.trim());
-      setAmount("");
-      setMemo("");
-      setError("");
-    } catch (e) {
-      setError(uiError(e, "Could not make the request"));
-    }
+// Two pages, one on show: the second slides in from the right and the first
+// back from the left; with reduced motion they only fade.
+function Pager({ page, children }) {
+  const dir = useReducedMotion() ? 0 : page ? 1 : -1;
+  return (
+    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+      <AnimatePresence initial={false} mode="popLayout" custom={dir}>
+        <Slide key={page} dir={dir} className="relative flex min-h-0 flex-1 flex-col">
+          {children[page]}
+        </Slide>
+      </AnimatePresence>
+    </div>
+  );
+}
+
+// An action as text with its icon.
+function TextAction({ icon, onClick, disabled, children, label }) {
+  return (
+    <PressDepth depth={0} onClick={onClick} disabled={disabled} aria-label={label} wrapperClassName="shrink-0" className={TEXT_ACTION}>
+      <Swap id={icon}>
+        <Icon path={icon} className="size-[14px]" />
+      </Swap>
+      <Swap id={String(children)}>{children}</Swap>
+    </PressDepth>
+  );
+}
+
+// A part's trigger: a text action with its icon, its text giving way first.
+function PartAction({ icon, label, id, text }) {
+  return (
+    <PressDepth depth={0} aria-label={label} wrapperClassName="min-w-0 max-w-full" className={`${TEXT_ACTION} min-w-0 max-w-full`}>
+      <Icon path={icon} className="size-[14px] shrink-0" />
+      <Swap id={id} className="min-w-0 max-w-full">
+        <span className="min-w-0 truncate">{text}</span>
+      </Swap>
+    </PressDepth>
+  );
+}
+
+// The message the payer sees with the request, a quiet field over the QR,
+// its line dashed while empty: Paste while empty, × to clear. Enter, or
+// leaving it, takes what it holds, read from the field itself, which holds
+// a word iOS was still predicting when its keyboard closed; Paste and ×
+// take theirs at once, without leaving the field first.
+function MessageField({ value, onDone }) {
+  const [memo, setMemo] = useState(value);
+  const input = useRef(null);
+  // A request picked from Requests brings its own message.
+  useEffect(() => {
+    if (document.activeElement !== input.current) setMemo(value);
+  }, [value]);
+  const take = (text) => {
+    text = text.trim().slice(0, 60);
+    setMemo(text);
+    if (text !== value) onDone(text);
   };
   return (
-    <Modal
-      open={open}
-      onClose={onClose}
-      title="Request an amount"
-      description="The payer sees the amount and the note. Its own address tells when it is paid."
-      footer={
-        <>
-          <PressDepth onClick={onClose}>Cancel</PressDepth>
-          <PressDepth onClick={create} disabled={!value}>
-            Create
-          </PressDepth>
-        </>
-      }
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        input.current?.blur();
+      }}
+      className={`flex h-7 w-0 min-w-full items-center gap-1.5 border-b border-black pl-1 text-[12.5px] focus-within:border-solid dark:border-white ${memo ? "" : "border-dashed"}`}
     >
-      <form
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (value) create();
-        }}
-        className="flex flex-col gap-2"
-      >
-        <FloatingLabelInput
-          label="Amount in ₿"
-          value={amount}
-          onChange={(next) => setAmount(next.replace(/\D/g, "").slice(0, MAX_SATS_DIGITS))}
-          inputMode="numeric"
-          autoComplete="off"
-        />
-        <FloatingLabelInput label="Note (optional)" value={memo} onChange={setMemo} maxLength={60} autoComplete="off" />
-        {error && <p className="text-[12.5px] text-red-600 dark:text-red-400">{error}</p>}
-      </form>
-    </Modal>
+      <Icon path={MESSAGE_ICON} className="size-[13px] shrink-0" />
+      <input
+        ref={input}
+        value={memo}
+        onChange={(event) => setMemo(event.target.value)}
+        onBlur={() => take(input.current?.value ?? memo)}
+        placeholder="Add a message"
+        aria-label="Message"
+        maxLength={60}
+        autoComplete="off"
+        enterKeyHint="done"
+        className="min-w-0 flex-1 bg-transparent font-semibold outline-none placeholder:font-normal placeholder:text-current placeholder:opacity-50"
+      />
+      {/* Kept from taking the focus, so a tap does not first take the text as it is. */}
+      <span className="flex shrink-0" onMouseDown={(event) => event.preventDefault()}>
+        <Swap id={memo ? "clear" : "paste"}>
+          {memo ? (
+            <PressDepth depth={0} aria-label="Clear message" onClick={() => take("")} className="h-6! w-6! border-0! px-0!">
+              <Icon path={CLOSE_ICON} className="size-[12px]" />
+            </PressDepth>
+          ) : navigator.clipboard?.readText ? (
+            <PasteButton quiet label="Paste message" onPaste={take} />
+          ) : null}
+        </Swap>
+      </span>
+    </form>
   );
 }
 
-// The requests asked with an amount, newest first; tapping one shows its QR.
-function RequestList({ requests, onPick }) {
+// Which courier this wallet's requests name, as a dropdown above the tab bar:
+// this network's, any other added here, or none, when each payer hands the
+// proof over as a file, for Import. Add a courier checks that it answers
+// before it is taken.
+function CourierMenu({ courier, label, onPick }) {
+  const [open, setOpen] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [url, setUrl] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const pick = async (choice) => {
+    setBusy(true);
+    setError("");
+    try {
+      if (choice && choice !== courier.standard) await wallet.checkCourier(choice);
+      await onPick(choice);
+      setOpen(false);
+      setAdding(false);
+      setUrl("");
+    } catch (e) {
+      // A fetch that never got an answer is a TypeError, or timed out.
+      setError(e instanceof TypeError || e?.name === "TimeoutError" ? "That courier did not answer" : uiError(e, "That courier did not answer"));
+    }
+    setBusy(false);
+  };
+  const others = courier.known.filter((c) => c !== courier.standard);
+  const Option = ({ value, title }) => (
+    <PressDepth onClick={() => pick(value)} disabled={busy} wrapperClassName="w-full" className="h-auto! w-full justify-start! py-2! text-left">
+      <span className="flex w-full items-center justify-between gap-2">
+        <span className="truncate text-[13.5px] font-medium">{title}</span>
+        {courier.current === value && <Icon path={CHECK_ICON} className="size-[15px] shrink-0" />}
+      </span>
+    </PressDepth>
+  );
+  return (
+    <Popover
+      label="Courier for your requests"
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (!next) {
+          setAdding(false);
+          setError("");
+        }
+      }}
+      side="top"
+      align="center"
+      triggerClassName="min-w-0 max-w-[40%]"
+      className="w-[270px] p-2!"
+      trigger={
+        // A long host gives way, so History stays in view.
+        <PartAction icon={COURIER_ICON} label={`Courier: ${label}`} id={label} text={label} />
+      }
+    >
+      <div className="flex flex-col gap-1.5">
+        {courier.standard && <Option value={courier.standard} title={hostOf(courier.standard)} />}
+        {others.map((c) => (
+          <Option key={c} value={c} title={hostOf(c)} />
+        ))}
+        <Option value={null} title="No courier" />
+        <AnimatePresence initial={false} mode="popLayout">
+          {adding ? (
+            <motion.form
+              key="add"
+              {...FADE}
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (url.trim()) pick(url.trim());
+              }}
+              className="flex items-start gap-1.5"
+            >
+              <FloatingLabelInput
+                label="Courier URL"
+                value={url}
+                onChange={(value) => {
+                  setUrl(value);
+                  setError("");
+                }}
+                type="url"
+                autoComplete="off"
+                hint={error}
+                invalid={!!error}
+                className="min-w-0 flex-1"
+              />
+              <div className="pt-[20px]">
+                <PressDepth type="submit" disabled={busy || !url.trim()}>
+                  Add
+                </PressDepth>
+              </div>
+            </motion.form>
+          ) : (
+            <motion.div key="more" {...FADE} className="grid">
+              <PressDepth onClick={() => setAdding(true)} className="w-full">
+                <Icon path={ADD_ICON} className="size-[14px]" />
+                Add a courier
+              </PressDepth>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
+    </Popover>
+  );
+}
+
+function hostOf(url) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
+
+// The requests asked with an amount, newest first; tapping one shows its QR,
+// and the bin beside it takes it off the list (a payment to it still arrives).
+function RequestList({ requests, onPick, onRemove }) {
   return (
     <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
       {requests.length ? (
         <ul className="relative">
           <AnimatePresence initial={false} mode="popLayout">
             {requests.map((entry) => (
-              <motion.li key={entry.request} layout="position" {...FADE} transition={SPRING} className="border-b border-black dark:border-white">
-                <button type="button" onClick={() => onPick(entry)} className="flex w-full items-start justify-between gap-3 px-3.5 py-3 text-left">
+              <motion.li key={entry.request} layout="position" {...FADE} transition={SPRING} className="flex items-start border-b border-black dark:border-white">
+                <PressDepth
+                  depth={0}
+                  tilt={2}
+                  onClick={() => onPick(entry)}
+                  wrapperClassName="min-w-0 flex-1"
+                  className="h-auto! w-full items-start! justify-between! gap-3! rounded-none! border-0! px-3.5! py-3! text-left font-normal!"
+                >
                   <div className="min-w-0">
-                    <div className="text-[14px] font-medium tabular-nums">{formatBtc(entry.amount)}</div>
+                    <div className="text-[14px] font-medium tabular-nums">{entry.amount ? formatBtc(entry.amount) : "Any amount"}</div>
                     {entry.memo && <div className="truncate text-[12px]">{entry.memo}</div>}
-                    <div className="text-[12px]">{timeAgo(entry.created)}</div>
+                    <div className="text-[12px]">
+                      {timeAgo(entry.created)}
+                    </div>
                   </div>
                   <div className="shrink-0 text-[13px] font-medium">
                     <Swap id={requestState(entry)}>{requestState(entry)}</Swap>
                   </div>
-                </button>
+                </PressDepth>
+                <PressDepth depth={0} aria-label="Remove this request" onClick={() => onRemove(entry)} wrapperClassName="mr-1.5 mt-1 shrink-0" className="h-9! w-9! border-0! px-0!">
+                  <Icon path={DELETE_ICON} className="size-[16px]" />
+                </PressDepth>
               </motion.li>
             ))}
           </AnimatePresence>
@@ -1305,7 +2006,7 @@ function RequestList({ requests, onPick }) {
 // The sender's side of onboarding: the QR carries a secret made here, so it
 // shows at once, and the friend's request comes back through the courier.
 function InviteQr({ onBack, onReceiverReady }) {
-  const copyButton = useRef(null);
+  const copier = useCopyToClipboard();
   const [link, setLink] = useState("");
   const [status, setStatus] = useState("");
   const ready = useRef(onReceiverReady);
@@ -1332,13 +2033,11 @@ function InviteQr({ onBack, onReceiverReady }) {
 
   return (
     <div className="flex flex-col items-center gap-3">
-      <QrCanvas text={link} onClick={() => copyButton.current?.querySelector("button")?.click()} label="Copy invite link" />
+      <QrCanvas text={link} onClick={() => copier.copy(link)} label="Copy invite link" size={fittedQr} />
       {status && <p className="text-center text-[12.5px] text-black dark:text-white">{status}</p>}
       <div className="flex gap-2">
         <PressDepth onClick={onBack}>Back</PressDepth>
-        <span ref={copyButton} className="contents">
-          <CopyPress value={link} label="Copy link" disabled={!link} />
-        </span>
+        <CopyPress value={link} label="Copy link" disabled={!link} copier={copier} />
         {link && <ShareButton data={{ url: link }} onError={setStatus} />}
       </div>
     </div>
@@ -1379,7 +2078,7 @@ function useInvite() {
           stop.abort();
           // Sent, not yet credited: the coin lands once the payment confirms
           // and this wallet next pulls its courier.
-          setNotice({ title: "Payment sent", description: "It lands in your balance in a moment." });
+          setNotice({ title: "Payment sent" });
         },
         stop.signal,
       );
@@ -1398,6 +2097,8 @@ function useInvite() {
 function BackupWords() {
   const [words, setWords] = useState(null);
   const [open, setOpen] = useState(false);
+  // Focus starts on the words, not on × with a ring around it.
+  const shown = useRef(null);
   const show = async () => {
     await opened;
     setWords((await wallet.storedMnemonic()).split(" "));
@@ -1409,8 +2110,9 @@ function BackupWords() {
       <Modal
         open={open}
         onClose={() => setOpen(false)}
+        initialFocusRef={shown}
         title="Your 12 backup words"
-        description="Write them down in order and keep them offline. They restore the keys, not the balance: save the wallet file too, and keep it as safe. Anyone with either can spend this wallet."
+        description="Save the wallet file too: the words alone don't restore the balance. Anyone with either can spend it."
         footer={
           <>
             <PressDepth onClick={() => wallet.saveKeyfile().catch(() => {})}>Save wallet file</PressDepth>
@@ -1418,7 +2120,9 @@ function BackupWords() {
           </>
         }
       >
-        {words && <MnemonicInput words={words} onChange={() => {}} readOnly />}
+        <div ref={shown} tabIndex={-1} className="outline-none">
+          {words && <MnemonicInput words={words} onChange={() => {}} readOnly />}
+        </div>
       </Modal>
     </>
   );
@@ -1458,7 +2162,7 @@ function QueuedButton({ landing, onResend, onRemove }) {
           Remove
         </PressDepth>
       </div>
-      {landing && <p className="mt-2 w-0 min-w-full text-[12px] leading-snug">Send it once the last payment is on-chain.</p>}
+      {landing && <p className="mt-2 w-0 min-w-full text-[12px] leading-snug">The last payment is still landing</p>}
     </Popover>
   );
 }
@@ -1484,11 +2188,13 @@ function ContactLabel({ tx, contacts, onName, onPay }) {
       }}
       side="bottom"
       align="start"
+      // Below the row's other lines (its description and time), not over them.
+      offset={8 + 18 * (historyDescription(tx) ? 2 : 1)}
       className="w-[248px] p-2.5!"
       trigger={
-        <button type="button" className="text-left outline-none focus-visible:underline">
+        <PressDepth depth={0} className="h-auto! justify-start! border-0! px-0! text-[14px]!">
           <Swap id={label}>{label}</Swap>
-        </button>
+        </PressDepth>
       }
     >
       <form
@@ -1576,7 +2282,7 @@ function History({ transfers, queued, price, contacts, onName, onPay, onResend, 
                     !incoming && <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} handOver={tx.courier === null} />
                   )}
                   <div className="text-right tabular-nums">
-                    <div className={`text-[14px] font-medium ${incoming ? "text-black dark:text-white" : ""}`}>
+                    <div className={`text-[14px] font-medium ${tx.queued ? "" : incoming ? "text-green-700 dark:text-[#4caf50]" : "text-red-600 dark:text-[#f44336]"}`}>
                       {incoming ? "+" : "-"}
                       {formatBtc(tx.amount)}
                     </div>
@@ -1604,24 +2310,33 @@ function App() {
   const shift = useReducedMotion() ? 0 : dir;
   const [sendStart, setSendStart] = useState({ address: "", room: null, key: 0 });
   const [queued, setQueued] = useState(() => readJson(QUEUED_KEY, []));
+  // Written only on a change: each write wakes every other tab.
   const updateQueued = (change) =>
     setQueued((list) => {
       const next = change(list);
-      writeJson(QUEUED_KEY, next);
+      if (next !== list) writeJson(QUEUED_KEY, next);
       return next;
     });
   const [request, setRequest] = useState("");
+  // A payment came in since the request was taken: it may have paid it.
+  const requestUsed = useRef(false);
   const [requestLink, setRequestLink] = useState("");
   // The top section above the tab bar, where Send puts its payment request field.
   const [sendTop, setSendTop] = useState(null);
+  // Request's top section: the amount it asks, which Request puts there.
+  const [requestTop, setRequestTop] = useState(null);
+  // Request's foot above the tab bar: its import and history, which Request puts there.
+  const [requestFoot, setRequestFoot] = useState(null);
   const [failure, setFailure] = useState(null);
   const [inviteNotice, setInviteNotice] = useInvite();
   const [contacts, updateContact] = useContacts();
   const [requests, setRequests] = useState(() => readJson(REQUESTS_KEY, []));
+  useStoredBy(REQUESTS_KEY, setRequests, []);
+  useStoredBy(QUEUED_KEY, setQueued, []);
   const updateRequests = (change) =>
     setRequests((list) => {
       const next = change(list);
-      writeJson(REQUESTS_KEY, next);
+      if (next !== list) writeJson(REQUESTS_KEY, next);
       return next;
     });
   // What each request has received, kept with it: the history the wallet
@@ -1632,12 +2347,14 @@ function App() {
       return paid.every((p, i) => p === (list[i].paid ?? 0)) ? list : list.map((entry, i) => ({ ...entry, paid: paid[i] }));
     });
   }, [transfers]);
-  const createRequest = async (amount, memo) => {
+  // `replaces`: the request on show it was asked from, which leaves the list
+  // unless it has been paid (a payment to it still arrives).
+  const createRequest = async (amount, memo, replaces) => {
     await opened;
     const request = await wallet.createRequest(amount, memo);
     const { address } = await wallet.parseRequest(request);
-    const entry = { request, address, amount, memo, created: new Date().toISOString(), paid: 0 };
-    updateRequests((list) => [entry, ...list].slice(0, 50));
+    const entry = { request, address, amount, memo, courier: wallet.courier().current, created: new Date().toISOString(), paid: 0 };
+    updateRequests((list) => [entry, ...list.filter((e) => e.request !== replaces || e.paid)].slice(0, 50));
     return entry;
   };
   const seen = useRef(null);
@@ -1674,9 +2391,14 @@ function App() {
       // Unchanged history keeps its array, so the rows do not render again.
       setTransfers((prev) => (JSON.stringify(prev) === JSON.stringify(history) ? prev : history));
       writeCache({ balance: available, transfers: history });
+      // A payment being sent again has gone once nothing sent is pending.
+      if (!history.some((t) => t.direction === "OUTGOING" && t.status === "PENDING")) setFailure((f) => (f?.resending ? null : f));
       // A payment to the request on screen: show it arriving in Activity.
       const fresh = trackReceivedTransfers(history, seen);
-      if (fresh) setInviteNotice(null);
+      if (fresh) {
+        setInviteNotice(null);
+        requestUsed.current = true;
+      }
       if (fresh && live.current.tab === "request") showTab("activity");
     } catch {}
   }, []);
@@ -1689,6 +2411,19 @@ function App() {
       () => !cancelled && refresh(),
       (e) => {
         if (cancelled) return;
+        // A wallet stored here stays on screen with the reason and Retry:
+        // the login's Create would replace it. One this app cannot read
+        // goes to the login, where a new wallet or a saved file replaces it.
+        if (wallet.hasStoredWallet() && !wallet.storedIsUnreadable()) {
+          setFailure({
+            key: Date.now(),
+            title: "Could not open this wallet",
+            detail: uiError(e, "Could not unlock wallet"),
+            actionLabel: "Retry",
+            action: () => location.reload(),
+          });
+          return;
+        }
         setLoginError(uiError(e, "Could not unlock wallet"));
         setScreen("login");
       },
@@ -1730,6 +2465,10 @@ function App() {
   }, [screen, openSend]);
 
   const openRequest = () => {
+    // The request shown last time stays until a payment comes in: each
+    // address issued is one more for every sync to look up.
+    if (request && !requestUsed.current) return showTab("request");
+    requestUsed.current = false;
     // The request issued ahead shows in the first frame; without one (the
     // wallet cannot issue one yet) a payment link shows instead.
     const issued = wallet.takeIssuedRequest();
@@ -1747,15 +2486,12 @@ function App() {
     setFailure(null);
     if (batch) return sendBatch(batch);
     let address = typeof to === "string" ? to : "";
+    let before = null;
     try {
       address = await to;
       await opened;
-      await wallet.payLightningInvoice({
-        invoice: address,
-        max_fee_sats: LIGHTNING_MAX_FEE_SATS,
-        amount_sats: amount,
-        prefer_spark: !!room,
-      });
+      before = await wallet.transferCount();
+      await wallet.pay(address, amount);
       if (room) rendezvous.post(room, "payee", { type: "paid" }).catch(() => {});
       if (resent) updateQueued((list) => list.filter((q) => q.id !== resent));
       remember(address);
@@ -1766,6 +2502,20 @@ function App() {
       // The wallet's own wording (glass-wallet's PublicationPending) is for
       // the CLI; here it is a wait, not a fault.
       const landing = /not in the ledger yet/.test(e?.message);
+      // Made but not confirmed published (the publisher's answer was lost):
+      // the background cycle sends it again, and Retry would pay twice.
+      if (!landing && before !== null && (await wallet.transferCount().catch(() => before)) > before) {
+        if (resent) updateQueued((list) => list.filter((q) => q.id !== resent));
+        remember(address);
+        setFailure({
+          key: Date.now(),
+          landing: true,
+          resending: true,
+          title: `Sending ${formatBtc(amount)}`,
+        });
+        refresh();
+        return;
+      }
       // A payment link's payee waits on this payment, so it is retried
       // rather than queued; a queued payment stays queued.
       const queueable = landing && !room && !resent;
@@ -1781,11 +2531,7 @@ function App() {
         key: Date.now(),
         landing,
         title: landing ? "Last payment still landing" : `Sending ${formatBtc(amount)} failed`,
-        detail: queueable
-          ? `Queue ${formatBtc(amount)} to send it later.`
-          : landing
-            ? `Send ${formatBtc(amount)} again once it is on-chain.`
-            : uiError(e, "Could not send payment"),
+        detail: landing ? "" : uiError(e, "Could not send payment"),
         actionLabel: queueable ? "Queue" : "Retry",
         action: queueable ? queue : retry,
       });
@@ -1797,30 +2543,43 @@ function App() {
   // any other failure only says what went wrong.
   const sendBatch = async (batch) => {
     const total = batch.reduce((sum, b) => sum + b.amount, 0);
+    let before = null;
     try {
       await opened;
+      before = await wallet.transferCount();
       await wallet.payMany(batch.map((b) => ({ to: b.address, amount: b.amount })));
       batch.forEach((b) => remember(b.address));
       refresh().then(() => wallet.announce());
       return;
     } catch (e) {
       const landing = /not in the ledger yet/.test(e?.message);
+      // As for one payment: made but not confirmed published, it is sent again.
+      if (!landing && before !== null && (await wallet.transferCount().catch(() => before)) > before) {
+        batch.forEach((b) => remember(b.address));
+        setFailure({
+          key: Date.now(),
+          landing: true,
+          resending: true,
+          title: `Sending ${formatBtc(total)} to ${batch.length} payees`,
+        });
+        refresh();
+        return;
+      }
       const created = new Date().toISOString();
+      // Either way the payees are kept: queued, each to send on its own later.
       setFailure({
         key: Date.now(),
         landing,
         title: landing ? "Last payment still landing" : `Sending ${formatBtc(total)} to ${batch.length} payees failed`,
-        detail: landing ? `Queue the ${batch.length} payments to send them later.` : uiError(e, "Could not send payment"),
-        actionLabel: landing ? "Queue" : null,
-        action: landing
-          ? () => {
-              setFailure(null);
-              updateQueued((list) => [
-                ...list,
-                ...batch.map((b) => ({ id: randomToken(8), address: b.address, amount: b.amount, created })),
-              ]);
-            }
-          : null,
+        detail: landing ? "" : uiError(e, "Could not send payment"),
+        actionLabel: "Queue",
+        action: () => {
+          setFailure(null);
+          updateQueued((list) => [
+            ...list,
+            ...batch.map((b) => ({ id: randomToken(8), address: b.address, amount: b.amount, created })),
+          ]);
+        },
       });
     }
     refresh();
@@ -1841,6 +2600,7 @@ function App() {
     writeCache({ balance: wallet.DEMO_STARTING_BALANCE, transfers: [] });
     updateQueued(() => []);
     updateRequests(() => []);
+    setRequest("");
     setScreen("wallet");
   };
 
@@ -1908,6 +2668,7 @@ function App() {
               setTransfers([]);
               updateQueued(() => []);
               updateRequests(() => []);
+              setRequest("");
               setScreen("wallet");
             } catch (e) {
               throw new Error(uiError(e, "This file is not a wallet"));
@@ -1917,6 +2678,7 @@ function App() {
                 try {
                   opened = wallet.initialize(words);
                   await opened;
+                  setRequest("");
                   setScreen("wallet");
                 } catch (e) {
                   throw new Error(uiError(e, "Could not unlock wallet"));
@@ -1928,21 +2690,29 @@ function App() {
           <motion.div key="wallet" {...FADE}>
             <WalletFrame
               tab={tab}
+              dir={shift}
               onSelect={selectTab}
+              foot={
+                tab === "activity" ? (
+                  <WalletCorners backup={<BackupWords />} />
+                ) : tab === "request" ? (
+                  <div ref={(el) => el && setRequestFoot(el)} className="contents" />
+                ) : null
+              }
               top={
-                <AnimatePresence initial={false}>
-                  <motion.div
-                    key={tab === "send" ? `send-${sendStart.key}` : "balance"}
-                    ref={tab === "send" ? (el) => el && setSendTop(el) : undefined}
-                    {...FADE}
+                <AnimatePresence initial={false} custom={shift}>
+                  <Slide
+                    key={tab === "send" ? `send-${sendStart.key}` : tab === "request" ? "request" : "balance"}
+                    ref={tab === "send" ? (el) => el && setSendTop(el) : tab === "request" ? (el) => el && setRequestTop(el) : undefined}
+                    dir={shift}
                     className="absolute inset-0"
                   >
-                    {tab !== "send" && <Balance key={balanceRead} balance={balance} usd={formatUsd(balance, price)} />}
-                  </motion.div>
+                    {tab === "activity" && <Balance key={balanceRead} balance={balance} usd={formatUsd(balance, price)} />}
+                  </Slide>
                 </AnimatePresence>
               }
             >
-              <div className="relative flex min-h-0 flex-1 flex-col">
+              <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
                 <AnimatePresence initial={false} mode="popLayout" custom={shift}>
                   <Pane key={tab === "send" ? `send-${sendStart.key}` : tab} dir={shift}>
                     {tab === "activity" && (
@@ -1976,22 +2746,27 @@ function App() {
                             </motion.div>
                           </AnimatePresence>
                         }
-                        foot={
-                          <div className="flex items-center gap-2">
-                            <BackupWords />
-                            <PressDepth onClick={() => location.assign("/explorer")}>Explorer</PressDepth>
-                          </div>
-                        }
                       />
                     )}
                     {tab === "request" && (
-                      <RequestPanel request={request} link={requestLink} requests={requests} onCreate={createRequest} />
+                      <RequestPanel
+                        request={request}
+                        link={requestLink}
+                        requests={requests}
+                        price={price}
+                        header={requestTop}
+                        foot={requestFoot}
+                        onCreate={createRequest}
+                        onRemove={(entry) => updateRequests((list) => list.filter((e) => e.request !== entry.request))}
+                        onCourier={() => setRequest((shown) => shown && wallet.withCourier(shown))}
+                      />
                     )}
                     {tab === "send" && (
                       <SendFlow
                         start={sendStart}
                         header={sendTop}
                         contacts={contacts}
+                        onContact={updateContact}
                         balance={balance}
                         price={price}
                         onSend={send}
