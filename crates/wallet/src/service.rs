@@ -190,8 +190,9 @@ pub struct Finalised {
     pub checks: Option<Checks>,
     /// A sigil signed by an earlier attempt was resent unchanged.
     pub resubmitted: bool,
-    /// The publisher answered `409 in-ledger`: this sigil's nullifier is
-    /// already spent, so a prior attempt whose response was lost has landed.
+    /// The publisher answered `409 in-ledger` and the publication proof
+    /// shows this very sigil: a prior attempt whose response was lost has
+    /// landed.
     pub already_published: bool,
     /// An earlier sigil had gone stale and was proven dead and replaced.
     pub resigned: bool,
@@ -441,6 +442,9 @@ pub enum Error {
     PublisherBacklogged,
     /// The publisher holds a different sigil under this account's key.
     PublisherConflict,
+    /// The ledger holds a different sigil under this account's key: another
+    /// copy of the wallet published first. The pending sigil can never land.
+    SpentByAnotherCopy,
     /// The publisher, validator, vRPC or archive runs another consensus than
     /// the [`Network`]'s.
     OtherConsensus(ConsensusMismatch),
@@ -514,6 +518,12 @@ impl std::fmt::Display for Error {
                 "the publisher holds a different sigil under this account's key — probably \
                  signed by an older copy of this wallet; the account is stuck until the \
                  publisher's operator intervenes"
+            ),
+            Error::SpentByAnotherCopy => write!(
+                f,
+                "the ledger holds a different sigil under this account's key — another copy of \
+                 this wallet published first, so this copy's pending sigil can never land; \
+                 continue from that copy (its keyfile, or its backup)"
             ),
             Error::OtherConsensus(e) => AttestError::OtherConsensus(*e).fmt(f),
             Error::PublisherBacklogged => write!(
@@ -689,6 +699,11 @@ pub struct Requested {
 /// How many payment requests [`WalletService::requests`] keeps, the newest,
 /// so that requests posted to a mailbox cannot grow the list without end.
 pub const REQUESTS_KEPT: usize = 50;
+
+/// How many announced payments [`WalletService::incoming`] keeps, the
+/// newest, so that announcements posted to a mailbox cannot grow the list
+/// without end.
+pub const ANNOUNCEMENTS_KEPT: usize = 50;
 
 /// How long [`WalletService::pay`] waits between asks for its sigil.
 const POLL: Duration = Duration::from_secs(5);
@@ -869,15 +884,17 @@ impl WalletService {
     }
 
     /// Payments announced in this wallet's mailboxes and not yet received,
-    /// oldest first: what the last courier pulls found, kept for the
-    /// session, never credited (see [`Incoming`]).
+    /// oldest first: what the last courier pulls found, the newest
+    /// [`ANNOUNCEMENTS_KEPT`] kept for the session, never credited (see
+    /// [`Incoming`]).
     pub fn incoming(&self) -> impl Iterator<Item = &Incoming> {
         let mut listed = Vec::new();
         self.incoming
             .iter()
             .filter(|i| !self.wallet.has_received(&i.code.identifier))
             // One per sigil: a receipt replayed under other codes is still
-            // the one payment.
+            // the one payment. Each is kept, though, so that the coin a
+            // proof credits settles its sigil's.
             .filter(move |i| {
                 let first = !listed.contains(&i.nullifier);
                 listed.push(i.nullifier);
@@ -1141,7 +1158,10 @@ impl WalletService {
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
         let published = loop {
             match self.publish().await {
-                Err(Error::PublisherBacklogged) if waited < timeout => {
+                // Backlogged, or the key landed and the vRPC does not serve
+                // its publication yet: the sigil stays pending, and is sent
+                // again after a pause.
+                Err(Error::PublisherBacklogged | Error::NotOnLedger) if waited < timeout => {
                     let step = POLL.min(timeout - waited);
                     sleep(step).await;
                     waited += step;
@@ -1271,10 +1291,33 @@ impl WalletService {
                     self.wallet.set_receipt(receipt);
                     break (tx, false);
                 }
-                // The nullifier is already spent — the wallet's is the only
-                // sigil it ever signed under it, so this one landed after an
-                // earlier attempt whose answer was lost.
-                Err(e) if e.is_in_ledger() => break (tx, true),
+                // The nullifier is already spent: this sigil landed after
+                // an earlier attempt whose answer was lost — unless another
+                // copy of the wallet signed and published its own under the
+                // key. The publication proof says which, under a root the
+                // validator attests.
+                Err(e) if e.is_in_ledger() => {
+                    let proofs = self.proofs()?.ok_or(Error::MissingConfig(
+                        "vrpc, validator and validator_url are required to confirm which sigil \
+                         landed under the account's key",
+                    ))?;
+                    let (publication, _) = Self::verified_inclusion(&proofs, &tx.sigil.nullifier())
+                        .await?
+                        .ok_or(Error::NotOnLedger)?;
+                    proofs
+                        .validator
+                        .attest_relayed(
+                            &publication.response.root,
+                            publication.attestation.as_ref(),
+                        )
+                        .await?;
+                    if publication.response.commitment != tx.sigil.msg
+                        || publication.response.signature != tx.sigil.sig
+                    {
+                        return Err(Error::SpentByAnotherCopy);
+                    }
+                    break (tx, true);
+                }
                 Err(e) if e.is_backlogged() => return Err(Error::PublisherBacklogged),
                 Err(e) if e.is_conflict() => return Err(Error::PublisherConflict),
                 // The publisher is behind the vRPC that signed the anchor.
@@ -1725,6 +1768,9 @@ impl WalletService {
                                 nullifier,
                                 posted_at: entry.posted_at,
                             });
+                            if self.incoming.len() > ANNOUNCEMENTS_KEPT {
+                                self.incoming.remove(0);
+                            }
                         }
                         continue;
                     }

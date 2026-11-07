@@ -7,6 +7,7 @@
 // for the server to send instead.
 import * as esbuild from "esbuild";
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
@@ -103,6 +104,20 @@ await esbuild.build({
 const { login: prerendered, walletShell } = await import(path.resolve(prerenderFile));
 fs.rmSync(prerenderFile);
 
+// Scripts run only from this origin and as the page's own inline scripts,
+// named by their hashes, so an injected one does not; the wallet's wasm is
+// compiled too. As a meta tag, it holds wherever dist/ is served; the
+// server's headers forbid framing (frame-ancestors cannot be set here).
+function withCsp(html) {
+  const hashes = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(
+    ([, body]) => ` 'sha256-${crypto.createHash("sha256").update(body).digest("base64")}'`,
+  );
+  return html.replace(
+    "{{csp}}",
+    `<meta http-equiv="Content-Security-Policy" content="script-src 'self' 'wasm-unsafe-eval'${hashes.join("")}">`,
+  );
+}
+
 const network = JSON.stringify(JSON.parse(fs.readFileSync("client/network.json", "utf8"))).replace(/</g, "\\u003c");
 const html = fs
   .readFileSync("client/index.html", "utf8")
@@ -113,17 +128,19 @@ const html = fs
   .replace("{{network}}", network)
   .replace("{{prerendered}}", prerendered)
   .replace("{{walletShell}}", walletShell);
-fs.writeFileSync(path.join(DIST, "index.html"), html);
+fs.writeFileSync(path.join(DIST, "index.html"), withCsp(html));
 
 const explorer = entryOf(EXPLORER_ENTRY);
 fs.writeFileSync(
   path.join(DIST, "explorer.html"),
-  fs
-    .readFileSync("client/explorer.html", "utf8")
-    .replace("{{css}}", () => css)
-    .replaceAll("{{js}}", explorer.js)
-    .replace("{{modulepreload}}", explorer.preload)
-    .replace("{{network}}", network),
+  withCsp(
+    fs
+      .readFileSync("client/explorer.html", "utf8")
+      .replace("{{css}}", () => css)
+      .replaceAll("{{js}}", explorer.js)
+      .replace("{{modulepreload}}", explorer.preload)
+      .replace("{{network}}", network),
+  ),
 );
 
 for (const file of ["manifest.json", "network.json"]) {

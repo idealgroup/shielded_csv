@@ -154,8 +154,8 @@ payment before it lands. It is best effort and kept out of `publish`, so a slow
 courier never holds up a payment: `pay` announces when it waits for the sigil,
 the CLI's `publish` after publishing, and a caller of `pay` with a zero timeout
 (the web wallet) calls it itself; each coin is announced once a session. A
-courier pull lists announcements (`WalletService::incoming`, kept for the
-session) whose receipt verifies under the pinned `publisher_key`, and ignores
+courier pull lists announcements (`WalletService::incoming`, the newest 50
+kept for the session) whose receipt verifies under the pinned `publisher_key`, and ignores
 the rest. The receipt shows that the publisher accepted the sigil, but it
 covers only the publisher and the sigil, not the coin, so anyone who has seen a
 receipt can reuse it under another coin code; the sigil commits to the payer's
@@ -165,11 +165,16 @@ nullifier, it is never counted in the balance, and once a coin's proof is
 received every announcement of that coin's sigil drops out, a replayed one
 under a made-up code included. A replay that names no coin of the sigil the
 payee ever receives lasts for the session. With the demo
-publisher key, whose secret is public, anyone can sign a receipt. A `409 in-ledger` means the sigil already landed after an
-attempt whose answer was lost, and `publish` proceeds without a receipt; a
+publisher key, whose secret is public, anyone can sign a receipt. A `409 in-ledger` means the key is spent: `publish` fetches
+the publication proof, under a root the validator attests, and when it shows this very sigil (landed after an
+attempt whose answer was lost) proceeds without a receipt; when it shows
+another sigil under the key — another copy of the wallet, such as one restored
+from an older backup, published first — the pending sigil can never land and
+`publish` fails (`Error::SpentByAnotherCopy`); a vRPC that does not serve the
+publication yet leaves the sigil pending (`Error::NotOnLedger`). A
 `409 conflict` (a different sigil under the key, e.g. from an old keyfile) is
 an error. `429 backlogged` leaves the sigil pending, and `pay` resends it
-until its timeout. The subsequent `ratchet` must still match the accepted
+until its timeout, as it does after `Error::NotOnLedger`. The subsequent `ratchet` must still match the accepted
 publication to the exact pending sigil.
 The publisher refuses a stale-anchored sigil at `submit`
 (`SubmitError::StaleAnchor`, the same rule ingest applies, via
@@ -373,10 +378,14 @@ that has not changed. A session first reads the backup the courier holds
 named (`409`), the wallet reads it and replaces it, once, only if it decrypts
 to this wallet or an earlier state of it (`Wallet::precedes`: the same account,
 fewer saves, every ratchet, coin, address and transfer it records also
-recorded here), or opens under this seed but holds an older format (an older
+recorded here, and its pending sigil, if it holds one, ratcheted on here or
+still pending here under the same key, as itself or re-signed at another
+anchor; only the ledger tells a re-sign from a diverging copy's own sigil), or opens under this seed but holds an older format (an older
 version's backup, `WalletError::OlderBackup`); anything else — a copy of the
-wallet that moved on its own way, a newer format, or a backup of this format
-that does not decode — is
+wallet that moved on its own way, a copy holding a sigil under a key this
+wallet has neither ratcheted on nor signed under (which only that backup may still record, and without which the account
+can neither ratchet nor sign again), a newer format, or a backup of this
+format that does not decode — is
 `Error::BackupConflict`, and the backup is left in place. `precedes` orders
 compatible copies by their saves alone and does not compare the ledger state
 ℓ, so of two copies that diverged only in ways it allows (one moved ℓ up,
@@ -392,7 +401,11 @@ their key names, decrypts it, and rebuilds the wallet through
 `Wallet::build`, as a keyfile is checked: identity, keys and addresses
 re-derive from the seed and the backup's accumulator. The CLI's
 `wallet restore` reads the words from stdin; the web login's "I already have a
-wallet" restores this way and says when there is no backup.
+wallet" restores this way and says when there is no backup. It replaces
+only the unused wallet its login screen made ahead, or a keyfile this version
+cannot read: `GlassWallet.restore` and `import_keyfile` refuse to save over
+any other stored wallet unless the caller says it is that one, and the app
+says so only while no tab has taken that wallet as the user's.
 
 **Trust.** The courier sees the backup's public key and ciphertext, its size,
 and when it changes, so it can tell how often an account changes, but not the

@@ -23,8 +23,9 @@ const TLS = fs.existsSync(keyPath) && fs.existsSync(certPath);
 
 // Onboarding metrics: how many wallets reached each milestone, per UTC day
 // (`{ "2026-11-05": { "wallet_created": 3 } }`), and nothing else: no
-// address, header or body is read or kept. Saved whole on every count, to a
-// temporary file renamed over the last.
+// address, header or body is read or kept. Saved whole at most once a second
+// after a count, and on SIGTERM or SIGINT, to a temporary file renamed over
+// the last.
 const MILESTONES = ["wallet_created", "first_coin_received", "first_payment_sent", "backup_restored"];
 const METRICS_FILE = process.env.METRICS_FILE || path.join(process.cwd(), "metrics.json");
 // A missing or unreadable file, or one not holding an object, starts the
@@ -35,14 +36,42 @@ try {
   if (typeof saved === "object" && saved !== null && !Array.isArray(saved)) metrics = saved;
 } catch {}
 
+// Whether a count is not saved yet, the save waiting for its second, and
+// the last save, which the next one waits for.
+let dirty = false;
+let saveTimer = null;
+let saving = Promise.resolve();
+
 function count(milestone) {
   const day = new Date().toISOString().slice(0, 10);
   // A day not holding an object (a hand-edited file, say) starts afresh.
   const counts = metrics[day];
   if (typeof counts !== "object" || counts === null || Array.isArray(counts)) metrics[day] = {};
   metrics[day][milestone] = (metrics[day][milestone] ?? 0) + 1;
-  fs.writeFileSync(METRICS_FILE + ".tmp", JSON.stringify(metrics));
-  fs.renameSync(METRICS_FILE + ".tmp", METRICS_FILE);
+  dirty = true;
+  saveTimer ??= setTimeout(save, 1000);
+}
+
+function save() {
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  saving = saving.then(async () => {
+    if (!dirty) return;
+    dirty = false;
+    try {
+      await fs.promises.writeFile(METRICS_FILE + ".tmp", JSON.stringify(metrics));
+      await fs.promises.rename(METRICS_FILE + ".tmp", METRICS_FILE);
+    } catch (err) {
+      // Tried again with the next count, or on exit.
+      dirty = true;
+      console.error(err);
+    }
+  });
+  return saving;
+}
+
+for (const signal of ["SIGTERM", "SIGINT"]) {
+  process.on(signal, () => save().then(() => process.exit(0)));
 }
 
 function json(res, status, data) {
@@ -71,6 +100,10 @@ function serveStatic(req, res, filePath) {
     "Content-Type": types[ext] || "application/octet-stream",
     "Cache-Control": filePath.startsWith(ASSETS_ROOT + path.sep) ? "public, max-age=31536000, immutable" : "no-cache",
     Vary: "Accept-Encoding",
+    // No site may frame the wallet, to trick taps into it; the pages carry
+    // their script policy themselves (build.mjs).
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "X-Frame-Options": "DENY",
   };
   let body = filePath;
   const accepted = req.headers["accept-encoding"] || "";

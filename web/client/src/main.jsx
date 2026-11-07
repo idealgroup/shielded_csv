@@ -169,7 +169,7 @@ function normalizeScannedPayment(value) {
   // A payment or contact link, from this site or another serving the app.
   if (/^https?:\/\//i.test(raw)) {
     try {
-      const pay = new URL(raw).searchParams.get("pay") ?? contactFromLink(raw)?.request;
+      const pay = linkParam(new URL(raw), "pay") ?? contactFromLink(raw)?.request;
       if (pay) return normalizeScannedPayment(pay);
     } catch {}
   }
@@ -183,9 +183,15 @@ function normalizeScannedPayment(value) {
   return address.trim();
 }
 
+// A link's `key`: in its fragment (`#pay=…`), which never reaches a server,
+// or in its query, as links handed out before carry it.
+function linkParam(url, key) {
+  return new URLSearchParams(url.hash.slice(1)).get(key) ?? url.searchParams.get(key);
+}
+
 function protocolPayload() {
   if (payLinkRoom(location.href)) return location.href;
-  const payload = new URLSearchParams(location.search).get("pay");
+  const payload = linkParam(new URL(location.href), "pay");
   if (!payload) return null;
   try {
     return decodeURIComponent(payload);
@@ -197,15 +203,15 @@ function protocolPayload() {
 // The link Request hands out for `request`: it opens this app's Send with it
 // filled in, in any browser and from a phone's camera.
 function payUrl(request) {
-  return `${location.origin}${location.pathname}?pay=${request}`;
+  return `${location.origin}${location.pathname}#pay=${request}`;
 }
 
-// A contact link, /?contact=<request>,<name>: a name and a payment request
+// A contact link, /#contact=<request>,<name>: a name and a payment request
 // of theirs for any amount, which names an address and its courier, enough
 // to pay them and to send them requests. `{ request, name }`, or null.
 function contactFromLink(value) {
   try {
-    const card = new URL(String(value || "").trim()).searchParams.get("contact");
+    const card = linkParam(new URL(String(value || "").trim()), "contact");
     if (!card) return null;
     const [request, ...name] = card.split(",");
     return { request, name: name.join(",").trim().slice(0, 40) };
@@ -217,16 +223,21 @@ function contactFromLink(value) {
 // The link a contact card hands out: it opens this app, which offers to
 // save the contact, in any browser and from a phone's camera.
 function contactUrl(request, name) {
-  return `${location.origin}${location.pathname}?contact=${request},${encodeURIComponent(name.trim())}`;
+  return `${location.origin}${location.pathname}#contact=${request},${encodeURIComponent(name.trim())}`;
 }
 
+// Take a link's payload out of the address bar, and so out of the history,
+// once it has been read: an invite's or payment link's secret, a request or
+// a contact card.
 function clearProtocolPayload() {
   const url = new URL(location.href);
-  if (!["pay", "pay-link", "contact"].some((key) => url.searchParams.has(key))) return;
-  if (url.searchParams.has("pay-link")) url.hash = "";
-  url.searchParams.delete("pay");
-  url.searchParams.delete("pay-link");
-  url.searchParams.delete("contact");
+  const keys = ["pay", "pay-link", "contact", "invite"];
+  const fragment = new URLSearchParams(url.hash.slice(1));
+  const inFragment = keys.some((key) => fragment.has(key));
+  if (!inFragment && !keys.some((key) => url.searchParams.has(key))) return;
+  // An invite's or payment link's fragment is its secret.
+  if (inFragment || url.searchParams.has("pay-link") || url.searchParams.has("invite")) url.hash = "";
+  for (const key of keys) url.searchParams.delete(key);
   history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
 }
 
@@ -353,6 +364,13 @@ registerProtocolHandler();
 const invite = getOnboardInvite();
 let pendingProtocolPayment = protocolPayload();
 let pendingContact = contactFromLink(location.href);
+// Kept here until a wallet is open to take them.
+clearProtocolPayload();
+// A link to this page that differs only in its fragment (`#pay=…`,
+// `#contact=…`) does not load it again by itself: it is read as it loads.
+addEventListener("hashchange", () => {
+  if (protocolPayload() || contactFromLink(location.href)) location.reload();
+});
 const earlyTap = globalThis.__earlyTap ?? null;
 // Create tapped on the prerendered login: its wallet is on screen already.
 const earlyCreate = earlyTap === "Create new wallet";
@@ -362,21 +380,13 @@ const freshInvite = invite && !wallet.hasStoredWallet();
 const initialScreen = invite || earlyCreate || wallet.hasStoredWallet() ? "wallet" : "login";
 // A new wallet's balance is known before it exists.
 const cache = freshInvite || earlyCreate ? { balance: wallet.DEMO_STARTING_BALANCE, transfers: [] } : readJson(CACHE_KEY, {});
-if (earlyCreate) {
-  writeJson(CACHE_KEY, cache);
-  writeJson(QUEUED_KEY, []);
-  writeJson(REQUESTS_KEY, []);
-  writeJson(REQUESTED_KEY, []);
-  writeJson(CARD_KEY, null);
-}
 
 // The opened wallet; every call into it waits on this.
 let opened = null;
 let invited = null;
 if (freshInvite) opened = new Promise((resolve, reject) => (invited = { resolve, reject }));
-else if (earlyCreate) opened = wallet.createWallet();
+else if (earlyCreate) opened = wallet.createWallet().then(() => wallet.takeWallet());
 else if (wallet.hasStoredWallet()) opened = wallet.unlockStored();
-if (earlyCreate) opened.then(() => milestone("wallet_created"), () => {});
 // No wallet here yet: one is made in the background as soon as the wasm is
 // in, so Create shows it at once, funded and with a request issued.
 let prepared = initialScreen === "login" ? wallet.createWallet({ ahead: true }) : null;
@@ -921,7 +931,8 @@ function ContactBook({ contacts, offer, onOffered, onPick, onChange }) {
 
 // A contact's name and the payment request it is paid by, read as Send
 // reads one; the request decides the address the contact is kept under,
-// which must not be another contact's.
+// which must not be another contact's, nor may the name (a link could
+// otherwise bring in a second "Alice" paying someone else).
 function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack }) {
   const [name, setName] = useState(contact.name ?? "");
   const [request, setRequest] = useState(contact.request ?? "");
@@ -935,12 +946,21 @@ function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack })
     setRequest(card ? card.request : value);
     setRequestError("");
   };
+  // Whether another contact than the one at `address` has this name.
+  const taken = (address) =>
+    Object.entries(contacts).some(
+      ([other, c]) => other !== address && other !== contact.address && c.name?.trim().toLowerCase() === name.trim().toLowerCase(),
+    );
   const save = async () => {
     const text = normalizeScannedPayment(request);
     if (!name.trim()) return setNameError("Give the contact a name");
+    const clash = () => setNameError(`Another contact is called ${name.trim()}`);
     // A contact kept with no request: one of this wallet's own addresses,
     // named in Activity, or a payee whose request was cleared.
-    if (!text && contact.address) return onSave(contact.address, { name: name.trim(), request: undefined, key: undefined });
+    if (!text && contact.address) {
+      if (taken(contact.address)) return clash();
+      return onSave(contact.address, { name: name.trim(), request: undefined, key: undefined });
+    }
     setBusy(true);
     let parsed;
     try {
@@ -952,6 +972,7 @@ function ContactForm({ contact, contacts, nameField, onSave, onDelete, onBack })
     if (!parsed) return;
     const other = parsed.address !== contact.address && contacts[parsed.address]?.name;
     if (other) return setRequestError(`This is ${other}'s request`);
+    if (taken(parsed.address)) return clash();
     // The key on a contact card: requests signed by it show under this name.
     onSave(parsed.address, { name: name.trim(), request: text, key: parsed.key ?? undefined });
   };
@@ -1747,7 +1768,7 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onC
         depth={0}
         tilt={3}
         onClick={toggle}
-        aria-label={editing ? "Take this amount" : "Change the amount"}
+        aria-label={`${editing ? "Take this amount" : "Change the amount"}, ${asked ? formatBtc(asked) : "any amount"}`}
         className="h-auto! flex-col! gap-1! border-0! px-3! py-1!"
       >
         <span ref={figure} className="inline-flex whitespace-nowrap text-[44px]">
@@ -2170,15 +2191,13 @@ function useInvite() {
 
   useEffect(() => {
     if (!invite) return;
-    history.replaceState(null, "", location.pathname);
     const stop = new AbortController();
     (async () => {
       try {
         if (freshInvite) {
-          const making = wallet.createWallet();
+          const making = wallet.createWallet().then(() => wallet.takeWallet());
           making.then(invited.resolve, invited.reject);
-          await making;
-          milestone("wallet_created");
+          if (await making) milestone("wallet_created");
         } else {
           await opened;
         }
@@ -2719,7 +2738,6 @@ function App() {
     const payment = pendingContact ? "" : normalizeScannedPayment(pendingProtocolPayment);
     const contact = pendingContact;
     pendingProtocolPayment = pendingContact = null;
-    clearProtocolPayload();
     if (payment || contact) openSend(payment, null, 0, null, contact);
   }, [screen, openSend]);
 
@@ -2850,20 +2868,50 @@ function App() {
     if (early) selectTab(early.value);
   }, []);
 
-  const create = () => {
-    opened = prepared ?? wallet.createWallet();
-    prepared = null;
-    wallet.startBackups();
-    opened.then(() => milestone("wallet_created"), () => {});
-    seen.current = null;
-    setBalance(wallet.DEMO_STARTING_BALANCE);
-    setTransfers([]);
-    writeCache({ balance: wallet.DEMO_STARTING_BALANCE, transfers: [] });
+  // What this browser kept for another wallet: its queued payments, the
+  // requests it asked and was sent, and its contact card.
+  const forget = () => {
     updateQueued(() => []);
     updateRequests(() => []);
     updateRequested(() => []);
     updateDismissed(() => []);
     writeJson(CARD_KEY, null);
+  };
+
+  // A wallet Create takes starts afresh once it is known to be the unused
+  // one made here: another tab may have taken this browser's wallet first
+  // (or restored one), and then it opens here with all that tab keeps.
+  const started = (taking) => {
+    opened = taking;
+    taking.then((fresh) => {
+      if (!fresh) return;
+      milestone("wallet_created");
+      writeCache({ balance: wallet.DEMO_STARTING_BALANCE, transfers: [] });
+      forget();
+    }, () => {});
+  };
+  useEffect(() => {
+    if (earlyCreate) started(opened);
+  }, []);
+
+  const create = () => {
+    // Made now when none could be made ahead (a browser without IndexedDB).
+    const making = prepared ? prepared.catch(() => wallet.createWallet()) : wallet.createWallet();
+    started(making.then(() => wallet.takeWallet()));
+    prepared = null;
+    seen.current = null;
+    setBalance(wallet.DEMO_STARTING_BALANCE);
+    setTransfers([]);
+    setRequest("");
+    setScreen("wallet");
+  };
+
+  // A wallet restored in place of the one shown: what was shown was that
+  // other wallet's, and what it kept here too.
+  const restored = (replaced) => {
+    setBalance(null);
+    setTransfers([]);
+    if (replaced) forget();
     setRequest("");
     setScreen("wallet");
   };
@@ -2942,35 +2990,19 @@ function App() {
               restoring={earlyTap === "I already have a wallet"}
               onCreate={create}
               onRestoreFile={async (file) => {
-            try {
-              opened = wallet.restoreKeyfile(file);
-              await opened;
-              // The balance, history, queue and requests shown were another
-              // wallet's.
-              setBalance(null);
-              setTransfers([]);
-              updateQueued(() => []);
-              updateRequests(() => []);
-              updateRequested(() => []);
-              updateDismissed(() => []);
-              writeJson(CARD_KEY, null);
-              setRequest("");
-              setScreen("wallet");
-            } catch (e) {
-              throw new Error(uiError(e, "This file is not a wallet"));
-            }
-          }}
-          onRestore={async (words) => {
+                try {
+                  opened = wallet.restoreKeyfile(file);
+                  await opened;
+                  restored(true);
+                } catch (e) {
+                  throw new Error(uiError(e, "This file is not a wallet"));
+                }
+              }}
+              onRestore={async (words) => {
                 try {
                   opened = wallet.initialize(words);
-                  await opened;
-                  // As for a file: what was shown was another wallet's.
-                  setBalance(null);
-                  setTransfers([]);
-                  updateQueued(() => []);
-                  updateRequests(() => []);
-                  setRequest("");
-                  setScreen("wallet");
+                  // The words of the wallet stored here open it as it is.
+                  restored((await opened).restored);
                 } catch (e) {
                   throw new Error(uiError(e, "Could not unlock wallet"));
                 }
