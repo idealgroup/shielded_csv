@@ -1,4 +1,4 @@
-# glass_coins.toml — read by publisher, vrpc, archive, validator, and wallet.
+# glass_coins.toml — read by publisher, vrpc, archive, validator, wallet, and faucet.
 # CLI flags override these settings.
 
 # DA backend: memory | mutinynet
@@ -136,3 +136,51 @@ keyfile = ".data/wallet.bin"
 # Block explorer of the DA chain, for links to the transactions carrying
 # the wallet's sigils (`history`, `ratchet`, `receive`)
 #explorer = "https://mutinynet.com"
+
+# The faucet (`glass faucet`): a wallet of its own that pays each social login
+# `amount` at most once every 24 hours. Its wallet talks to the services above
+# as `glass wallet` does. Not part of `glass node`.
+[faucet]
+# REST API bind address
+addr = "127.0.0.1:8140"
+# Public base URL: each provider sends users back to <url>/callback/<provider>,
+# the redirect URI its OAuth app must allow
+url = "http://127.0.0.1:8140"
+# The wallet app, where a claim returns with ?faucet=<outcome>. A login starts
+# only from a page on the faucet's site: localhost and 127.0.0.1 are not one.
+app = "http://127.0.0.1:3000/"
+# The faucet's keyfile (wallet.bin) and its record of claims (claims.json)
+data_dir = ".data/faucet"
+# Minted once into a new faucet wallet: unbacked demo issuance, like
+# `wallet mint` (default 2100000000000000, 21 million BTC)
+#total = 2100000000000000
+# Paid per claim, in the wallet's unit (default 100: ₿ 100, what a new
+# wallet starts with when there is no faucet)
+#amount = 100
+# The courier a claim's payment request must name, where the faucet delivers;
+# unset: the wallet's courier ([wallet] courier, else [courier] addr)
+#courier = "http://127.0.0.1:8110"
+
+# A login is offered once its client id and secret are set. The secret may
+# come from the environment instead (GLASS_FAUCET_GITHUB_SECRET, ..._GOOGLE_...,
+# ..._X_...). The endpoints default to the provider's own.
+[faucet.github]
+#client_id = "Iv1.0123456789abcdef"
+#client_secret = "0123456789abcdef0123456789abcdef01234567"
+#auth_url = "https://github.com/login/oauth/authorize"
+#token_url = "https://github.com/login/oauth/access_token"
+#userinfo_url = "https://api.github.com/user"
+
+[faucet.google]
+#client_id = "0123456789-abc.apps.googleusercontent.com"
+#client_secret = "GOCSPX-0123456789abcdef"
+#auth_url = "https://accounts.google.com/o/oauth2/v2/auth"
+#token_url = "https://oauth2.googleapis.com/token"
+#userinfo_url = "https://openidconnect.googleapis.com/v1/userinfo"
+
+[faucet.x]
+#client_id = "0123456789abcdefABCD"
+#client_secret = "0123456789abcdef0123456789abcdef0123456789abcdef01"
+#auth_url = "https://x.com/i/oauth2/authorize"
+#token_url = "https://api.x.com/2/oauth2/token"
+#userinfo_url = "https://api.x.com/2/users/me"

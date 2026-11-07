@@ -406,3 +406,70 @@ are refused (`507`) until some expire; the cap is apart from the mailboxes',
 so this never stops deliveries. A wallet no session opens for a year loses its
 backup; its keyfile, or a saved copy of it, still holds the whole wallet. The
 web app also asks the browser to keep its storage (`navigator.storage.persist()`).
+
+## Faucet
+
+`glass faucet` (`crates/cli/src/faucet.rs`, `[faucet]` in the config) is a
+wallet run as a service that gets new users their first coins. On its first
+start it creates its keyfile (`<data_dir>/wallet.bin`) and mints `total`
+into it once: unbacked demo issuance, exactly like `wallet mint`, so its coins
+are worth nothing and nothing limits how many a faucet operator creates. It
+then pays `amount` (₿ 100 by default, in the wallet's unit: what a new
+wallet starts with when there is no faucet) to each social login — GitHub,
+Google or X, whichever have their OAuth client id and secret configured — at
+most once every 24 hours. The limit is keyed on the login (the provider and
+the account's id there), not on the wallet paid.
+
+A claim is the OAuth 2.0 authorization-code flow with PKCE and a `state`
+(the `oauth2` crate), started from the app with a fresh payment request
+naming the network's courier. The faucet keeps each login under way in memory
+(its `state`, the request and the PKCE verifier; ten minutes, at most 10 000,
+a new one beyond that dropping the oldest, so a flood of logins cuts others
+short rather than locking everyone out) and sets the `state` as an HTTP-only
+`SameSite=Lax` cookie, `Secure` when `[faucet] url` is https. It exchanges
+the code, reads the account's stable id from the provider's user info (GitHub
+`id`, Google `sub`, X `data.id`), holds the claim in memory, and pays the
+request with `pay` (zero timeout): the payout is preconfirmed and announced
+to the payee before the browser goes back to the app. A background step every
+five seconds publishes payouts a failed submit left behind, ratchets on the
+sigil once it lands and delivers each proof, retrying a delivery that failed.
+A wallet signs one sigil at a time, so a claim arriving while the last payout
+is still landing waits for it, up to two minutes. The claim is written to
+disk only once its coin is made, so a restart during that wait does not
+count it; a claim that pays nothing (the faucet holds less than `amount`, or
+the wait ran out) is taken back. A browser that leaves during the wait does
+not cancel the claim: it runs to the end, paid or taken back.
+
+A login pays the request it was started with, and a user already signed in
+at a provider that remembers their consent passes its login without a page
+to stop at, so two checks keep another site from spending a user's claim on
+its own request. The `state` cookie refuses a callback in another browser
+than the one that started the login: an attacker cannot start a login for
+their request and have a victim finish it. And `/login` refuses a browser
+whose `Sec-Fetch-Site` is anything but `same-origin` or `same-site`, so a
+link or redirect from another site, or a URL pasted into the address bar,
+cannot start one in the victim's browser. Neither helps with a browser that
+sends no `Sec-Fetch-Site` (older than Chrome 76, Firefox 90 or Safari 16.4),
+which is let through, nor with a page on the faucet's own site that starts a
+login for a request not its user's: the faucet never shows which wallet a
+login pays, and trusts the app to start one only with a request of the
+wallet it runs. Locally, `localhost` and `127.0.0.1` are different sites, so
+the app has to be opened on the faucet's host.
+
+What the faucet keeps about users is `<data_dir>/claims.json`: the provider,
+the SHA-256 of the account id and the time of the last claim, for the last
+24 hours only, written atomically under a lock like the keyfile. A provider's
+account ids are not secret and the hash is unkeyed, so the file
+pseudonymises rather than anonymises. The faucet pays only requests naming
+its own courier (`[faucet] courier`), since it posts the proof and the
+announcement to whatever courier a request names. The limit holds per login,
+so it is as strong as the providers' account creation: anyone with many
+accounts claims many times. Client secrets come from the config file or the
+environment (`GLASS_FAUCET_<PROVIDER>_SECRET`), never the command line, and
+the faucet logs neither them nor tokens. Its keyfile is an ordinary
+unencrypted wallet: whoever reads it spends what is left. Its wallet keeps no
+[backup](#backup-and-restore) at the courier (the faucet never calls
+`back_up`): the keyfile on the server is the wallet, and a backup, growing by
+a coin, a ratchet and a history row each payout, would pass the courier's
+1 MiB within some 4,000 claims.
+

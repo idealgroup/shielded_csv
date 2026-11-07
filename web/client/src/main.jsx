@@ -28,6 +28,7 @@ import { SlideToConfirm } from "./components/interior/slide-to-confirm";
 import { ValueFlash } from "./components/interior/value-flash";
 import { MnemonicInput } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
+import { GetCoins, useFaucetResult } from "./faucet.jsx";
 import { Collapse, FADE, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
 import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, formatBtc, formatDigits, pickFile, useFit } from "./shell.jsx";
 
@@ -2543,6 +2544,7 @@ function App() {
   const [failure, setFailure] = useState(null);
   const [backupFailure, setBackupFailure] = useState(null);
   const [inviteNotice, setInviteNotice] = useInvite();
+  const [faucetNotice, setFaucetNotice] = useFaucetResult();
   const [contacts, updateContact] = useContacts();
   const [requests, setRequests] = useState(() => readJson(REQUESTS_KEY, []));
   useStoredBy(REQUESTS_KEY, setRequests, []);
@@ -2879,6 +2881,16 @@ function App() {
         dismissLabel="Dismiss"
       />
     ),
+    faucetNotice && (
+      <CollapsibleBanner
+        key="faucet"
+        title={faucetNotice.title}
+        description={faucetNotice.description}
+        icon={faucetNotice.error && <span className="text-[13px] font-semibold text-red-600 dark:text-red-400">!</span>}
+        onDismiss={() => setFaucetNotice(null)}
+        dismissLabel="Dismiss"
+      />
+    ),
     failure && (
       <CollapsibleBanner
         key={failure.key}
@@ -2969,7 +2981,10 @@ function App() {
               onSelect={selectTab}
               foot={
                 tab === "activity" ? (
-                  <WalletCorners backup={<BackupWords />} />
+                  <WalletCorners
+                    backup={<BackupWords />}
+                    faucet={wallet.FAUCET && <GetCoins request={() => opened.then(wallet.faucetRequest)} />}
+                  />
                 ) : tab === "request" ? (
                   <div ref={(el) => el && setRequestFoot(el)} className="contents" />
                 ) : null

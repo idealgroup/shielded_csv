@@ -26,7 +26,7 @@
 
 import init, { GlassWallet } from "../pkg/glass_wallet.js";
 import wasmUrl from "../pkg/glass_wallet_bg.wasm";
-import { DEMO_STARTING_BALANCE } from "./demo.js";
+import { startingBalance } from "./demo.js";
 
 const network = JSON.parse(document.getElementById("network").textContent);
 // The courier this wallet's requests name: the network's by default, one
@@ -36,6 +36,9 @@ const network = JSON.parse(document.getElementById("network").textContent);
 const COURIER_KEY = "glass_courier";
 const COURIERS_KEY = "glass_couriers";
 const DEFAULT_COURIER = network.courier ?? null;
+const DEMO_STARTING_BALANCE = startingBalance(network);
+// The faucet new users get coins from, if this network has one.
+const FAUCET = network.faucet ?? null;
 // The account's encrypted backup stays at the network's courier whichever
 // courier the user names: it is where the words alone find it.
 network.backup = DEFAULT_COURIER;
@@ -661,6 +664,14 @@ async function createLightningInvoice({ amount_sats = 0 } = {}) {
   };
 }
 
+// A request on a fresh address naming this network's own courier, which
+// the faucet pays through, whichever courier is chosen: the wallet always
+// pulls from it.
+async function faucetRequest() {
+  const request = takeIssuedRequest() ?? (await createLightningInvoice()).encoded_invoice;
+  return GlassWallet.with_courier(network, request, DEFAULT_COURIER ?? undefined);
+}
+
 // The courier new requests name (`null`: none), the network's own, and
 // every courier chosen in this browser.
 function courier() {
@@ -804,6 +815,7 @@ ensureReady().catch(() => {});
 
 export {
   DEMO_STARTING_BALANCE,
+  FAUCET,
   backupError,
   coinProof,
   createLightningInvoice,
@@ -815,6 +827,7 @@ export {
   payMany,
   transferCount,
   createWallet,
+  faucetRequest,
   restoreKeyfile,
   saveKeyfile,
   getBalance,
