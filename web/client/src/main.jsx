@@ -34,7 +34,9 @@ import { ActivityLayout, BackupWordsButton, Balance, NoTransactions, TABS, TEXT_
 const CACHE_KEY = "glass_app_cache";
 const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
 // Requests made with an amount, newest first:
-// `[{ request, address, amount, memo, created, paid }]`.
+// `[{ request, address, amount, memo, created, paid, payments }]`, where
+// `payments` is what each transfer to it brought, by transfer id, and `paid`
+// their sum.
 const REQUESTS_KEY = "glass_requests";
 // The request Request shows, kept across tabs and reloads (its `request`).
 const SHOWN_REQUEST_KEY = "glass_shown_request";
@@ -154,6 +156,13 @@ function useStoredBy(key, set, fallback) {
 function normalizeScannedPayment(value) {
   const raw = String(value || "").trim();
   if (!raw) return "";
+  // A payment link, from this site or another serving the app.
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      const pay = new URL(raw).searchParams.get("pay");
+      if (pay) return normalizeScannedPayment(pay);
+    } catch {}
+  }
   if (/^(web\+)?scsv:/i.test(raw)) return raw.replace(/^(web\+)?scsv:/i, "").trim();
   if (raw.toLowerCase().startsWith("lightning:")) return raw.replace(/^lightning:/i, "").trim();
   if (!raw.toLowerCase().startsWith("bitcoin:")) return raw;
@@ -173,6 +182,12 @@ function protocolPayload() {
   } catch {
     return payload;
   }
+}
+
+// The link Request hands out for `request`: it opens this app's Send with it
+// filled in, in any browser and from a phone's camera.
+function payUrl(request) {
+  return `${location.origin}${location.pathname}?pay=${request}`;
 }
 
 function clearProtocolPayload() {
@@ -356,7 +371,6 @@ const PERSON_ICON = "M480-480q-66 0-113-47t-47-113q0-66 47-113t113-47q66 0 113 4
 const ADD_ICON = "M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z";
 const MESSAGE_ICON = "M80-80v-720q0-33 23.5-56.5T160-880h640q33 0 56.5 23.5T880-800v480q0 33-23.5 56.5T800-240H240L80-80Zm126-240h594v-480H160v525l46-45Zm-46 0v-480 480Z";
 const COURIER_ICON = "M240-160q-50 0-85-35t-35-85H40v-440q0-33 23.5-56.5T120-800h560v160h120l120 160v200h-80q0 50-35 85t-85 35q-50 0-85-35t-35-85H360q0 50-35 85t-85 35Zm0-80q17 0 28.5-11.5T280-280q0-17-11.5-28.5T240-320q-17 0-28.5 11.5T200-280q0 17 11.5 28.5T240-240ZM120-360h32q17-18 39-29t49-11q27 0 49 11t39 29h272v-360H120v360Zm600 120q17 0 28.5-11.5T760-280q0-17-11.5-28.5T720-320q-17 0-28.5 11.5T680-280q0 17 11.5 28.5T720-240Zm-40-200h170l-90-120h-80v120ZM360-540Z";
-const LIST_ICON = "M280-600v-80h560v80H280Zm0 160v-80h560v80H280Zm0 160v-80h560v80H280ZM160-600q-17 0-28.5-11.5T120-640q0-17 11.5-28.5T160-680q17 0 28.5 11.5T200-640q0 17-11.5 28.5T160-600Zm0 160q-17 0-28.5-11.5T120-480q0-17 11.5-28.5T160-520q17 0 28.5 11.5T200-480q0 17-11.5 28.5T160-440Zm0 160q-17 0-28.5-11.5T120-320q0-17 11.5-28.5T160-360q17 0 28.5 11.5T200-320q0 17-11.5 28.5T160-280Z";
 const CHEVRON_LEFT_ICON = "M560-240 320-480l240-240 56 56-184 184 184 184-56 56Z";
 const CHEVRON_RIGHT_ICON = "M504-480 320-664l56-56 240 240-240 240-56-56 184-184Z";
 const CLOSE_ICON = "m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z";
@@ -1473,12 +1487,15 @@ function Typed({ text }) {
   );
 }
 
-// How much of a request has arrived: it has an address of its own, so the
-// payments received on that address answer it.
-function requestPaid(entry, transfers) {
-  return transfers
-    .filter((t) => t.direction === "INCOMING" && t.counterparty === entry.address)
-    .reduce((sum, t) => sum + Number(t.amount), 0);
+// `entry` with the payments among `transfers` it has not kept yet: it has an
+// address of its own, so the payments received on that address answer it.
+function withPayments(entry, transfers) {
+  const fresh = transfers.filter((t) => t.direction === "INCOMING" && t.counterparty === entry.address && !(t.id in (entry.payments ?? {})));
+  if (!fresh.length) return entry;
+  const payments = { ...entry.payments, ...Object.fromEntries(fresh.map((t) => [t.id, Number(t.amount)])) };
+  // An entry kept before payments were kept per transfer may know of more.
+  const sum = Object.values(payments).reduce((total, amount) => total + amount, 0);
+  return { ...entry, payments, paid: Math.max(entry.paid ?? 0, sum) };
 }
 
 function requestState(entry) {
@@ -1491,21 +1508,19 @@ function requestState(entry) {
 // Request: the QR of a request to pay this wallet, the amount it asks (any
 // by default) above, taken on Send's number pad, and the message the payer
 // sees in a field over the QR. Share (Copy where the device cannot share)
-// is under it; above the tab bar, Import, the courier the request names (a
-// dropdown) and History, the list of those asked, each open or paid.
-// Tapping the QR copies, and the link says so.
-function RequestPanel({ request, link, requests, price, header, foot, onCreate, onRemove, onCourier }) {
-  // The QR or the requests asked.
-  const [page, setPage] = useState(0);
-  // The request asked on show, or null for the any-amount one.
-  const [shown, setShown] = useState(() => requests.find((entry) => entry.request === readJson(SHOWN_REQUEST_KEY, null)) ?? null);
-  useEffect(() => writeJson(SHOWN_REQUEST_KEY, shown?.request ?? null), [shown]);
+// is under it, and above the tab bar Import and the courier the request
+// names (a dropdown); the requests asked are in Activity. Copy, Share and the
+// QR give a link that opens Send with the request. Tapping the QR copies,
+// and the link says so.
+// `shown`: the request asked on show, or null for the any-amount one.
+function RequestPanel({ request, link, shown, price, header, foot, onCreate, onShow, onCourier }) {
+  const setShown = (entry) => onShow(entry?.request ?? null);
   const [courier, setCourierState] = useState(() => wallet.courier());
   const current = shown ? shown.request : request;
   const { copy, status } = useCopyToClipboard();
   const share = async () => {
     try {
-      await navigator.share({ text: uri });
+      await navigator.share({ url: uri });
     } catch {}
   };
   // The share sheet on phones and tablets; Copy on a desktop, whose share
@@ -1545,7 +1560,6 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   const toggle = () => {
     if (!editing) {
       amount.set(0);
-      setPage(0);
       setEditing(true);
       return;
     }
@@ -1564,7 +1578,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   // None while a new amount or message waits for its request: the one on
   // show no longer asks what the page does, so Copy and Share wait too
   // (dimmed only when there is no request at all, not for that moment).
-  const uri = taking !== null || saying !== null ? "" : current ? `web+scsv:${current}` : link;
+  const uri = taking !== null || saying !== null ? "" : current ? payUrl(current) : link;
   const asked = editing ? amount.sats : (taking ?? shown?.amount ?? 0);
   // The QR as large as the page leaves room for: its width, less the card's
   // frame, and its height, less the message over it and the line under it.
@@ -1572,10 +1586,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   // From the last size fitted, so coming back finds that QR already drawn.
   const [qrSize, setQrSize] = useState(() => fittedQr);
   useLayoutEffect(() => {
-    // Measured again whenever the QR page comes back; the one leaving for
-    // the requests is not watched.
     const el = qrPage.current;
-    if (!el || page) return;
     const fit = () => {
       const { width, height } = el.getBoundingClientRect();
       // In steps of 8: an animated resize redraws it a few times, not each frame.
@@ -1586,7 +1597,7 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
     const observer = new ResizeObserver(fit);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [page]);
+  }, []);
   // The pad comes in from the right and the QR back from the left; with
   // reduced motion they only fade.
   const turn = useReducedMotion() ? 0 : editing ? 1 : -1;
@@ -1648,25 +1659,14 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
   return (
     <>
     {header && createPortal(top, header)}
-    {/* Above the tab bar: with the QR, Import, its courier and the
-        requests; with the requests, Import and the QR. Nothing while the pad
-        is open: the amount is taken or left first. */}
+    {/* Above the tab bar: Import and the courier. Nothing while the pad is
+        open: the amount is taken or left first. */}
     {foot &&
       createPortal(
         <AnimatePresence initial={false} mode="popLayout">
-          {editing ? null : page ? (
-            <motion.span key="requests" {...FADE} className="flex w-full items-center justify-between">
-              <ImportProof />
-              <TextAction icon={QR_ICON} onClick={() => setPage(0)}>
-                QR
-              </TextAction>
-            </motion.span>
-          ) : (
+          {editing ? null : (
             <motion.span key="qr" {...FADE} className="flex w-full min-w-0 items-center justify-between gap-1">
-              {/* Import and History as wide as each other, so the courier is in the middle. */}
-              <span className="flex flex-1 basis-0 justify-start">
-                <ImportProof />
-              </span>
+              <ImportProof />
               <CourierMenu
                 courier={courier}
                 label={via(shown) ? hostOf(via(shown)) : "No courier"}
@@ -1677,18 +1677,12 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
                   rewritten.then(onCourier, () => {});
                 }}
               />
-              <span className="flex flex-1 basis-0 justify-end">
-                <TextAction icon={LIST_ICON} onClick={() => setPage(1)}>
-                  History
-                </TextAction>
-              </span>
             </motion.span>
           )}
         </AnimatePresence>,
         foot,
       )}
-    <Pager page={page}>
-      <div ref={qrPage} className="flex min-h-0 flex-1 flex-col">
+    <div ref={qrPage} className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
       <AnimatePresence initial={false} mode="popLayout" custom={turn}>
         {editing ? (
           <Slide key="pad" dir={turn} className="mt-auto flex flex-col gap-2">
@@ -1712,11 +1706,10 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
                   .finally(() => setSaying(null));
               }}
             />
-            {/* Uppercase fits QR's denser alphanumeric mode; bech32m reads either case. */}
             {/* While a new amount or message becomes a request, the placeholder,
                 never the request it replaces. */}
             <QrCanvas
-              text={taking !== null || saying !== null ? "" : current ? `scsv:${current}`.toUpperCase() : link}
+              text={uri}
               onClick={() => uri && copy(uri)}
               label="Copy payment request"
               size={qrSize}
@@ -1736,38 +1729,8 @@ function RequestPanel({ request, link, requests, price, header, foot, onCreate, 
         </Slide>
         )}
       </AnimatePresence>
-      </div>
-        <div className="flex min-h-0 flex-1 flex-col gap-3">
-          <RequestList
-            requests={requests}
-            onPick={(entry) => {
-              showOnly(entry);
-              setPage(0);
-            }}
-            onRemove={(entry) => {
-              // The one on show gives way to the any-amount request.
-              if (entry.request === shown?.request) showOnly(null);
-              onRemove(entry);
-            }}
-          />
-        </div>
-    </Pager>
-    </>
-  );
-}
-
-// Two pages, one on show: the second slides in from the right and the first
-// back from the left; with reduced motion they only fade.
-function Pager({ page, children }) {
-  const dir = useReducedMotion() ? 0 : page ? 1 : -1;
-  return (
-    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-      <AnimatePresence initial={false} mode="popLayout" custom={dir}>
-        <Slide key={page} dir={dir} className="relative flex min-h-0 flex-1 flex-col">
-          {children[page]}
-        </Slide>
-      </AnimatePresence>
     </div>
+    </>
   );
 }
 
@@ -1803,7 +1766,7 @@ function PartAction({ icon, label, id, text }) {
 function MessageField({ value, onDone }) {
   const [memo, setMemo] = useState(value);
   const input = useRef(null);
-  // A request picked from Requests brings its own message.
+  // A request picked in Activity brings its own message.
   useEffect(() => {
     if (document.activeElement !== input.current) setMemo(value);
   }, [value]);
@@ -1959,48 +1922,6 @@ function hostOf(url) {
   } catch {
     return url;
   }
-}
-
-// The requests asked with an amount, newest first; tapping one shows its QR,
-// and the bin beside it takes it off the list (a payment to it still arrives).
-function RequestList({ requests, onPick, onRemove }) {
-  return (
-    <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
-      {requests.length ? (
-        <ul className="relative">
-          <AnimatePresence initial={false} mode="popLayout">
-            {requests.map((entry) => (
-              <motion.li key={entry.request} layout="position" {...FADE} transition={SPRING} className="flex items-start border-b border-black dark:border-white">
-                <PressDepth
-                  depth={0}
-                  tilt={2}
-                  onClick={() => onPick(entry)}
-                  wrapperClassName="min-w-0 flex-1"
-                  className="h-auto! w-full items-start! justify-between! gap-3! rounded-none! border-0! px-3.5! py-3! text-left font-normal!"
-                >
-                  <div className="min-w-0">
-                    <div className="text-[14px] font-medium tabular-nums">{entry.amount ? formatBtc(entry.amount) : "Any amount"}</div>
-                    {entry.memo && <div className="truncate text-[12px]">{entry.memo}</div>}
-                    <div className="text-[12px]">
-                      {timeAgo(entry.created)}
-                    </div>
-                  </div>
-                  <div className="shrink-0 text-[13px] font-medium">
-                    <Swap id={requestState(entry)}>{requestState(entry)}</Swap>
-                  </div>
-                </PressDepth>
-                <PressDepth depth={0} aria-label="Remove this request" onClick={() => onRemove(entry)} wrapperClassName="mr-1.5 mt-1 shrink-0" className="h-9! w-9! border-0! px-0!">
-                  <Icon path={DELETE_ICON} className="size-[16px]" />
-                </PressDepth>
-              </motion.li>
-            ))}
-          </AnimatePresence>
-        </ul>
-      ) : (
-        <p className="py-10 text-center text-[13px]">No requests with an amount yet</p>
-      )}
-    </div>
-  );
 }
 
 // The sender's side of onboarding: the QR carries a secret made here, so it
@@ -2235,8 +2156,41 @@ function ContactLabel({ tx, contacts, onName, onPay }) {
   );
 }
 
-// Queued payments first, newest first, then the wallet's history.
-function History({ transfers, queued, price, contacts, onName, onPay, onResend, onRemove }) {
+// A request asked, among the history: tapping it shows its QR on Request,
+// and the bin takes it off the list (a payment to it still arrives).
+function RequestRow({ entry, onShow, onRemove }) {
+  const state = requestState(entry);
+  return (
+    <>
+      <PressDepth
+        depth={0}
+        onClick={onShow}
+        aria-label="Show this request"
+        wrapperClassName="min-w-0 flex-1"
+        className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
+      >
+        <span className="text-[14px] font-medium">Request</span>
+        {entry.memo && <span className="w-full truncate text-[12px]">{entry.memo}</span>}
+        <span className="text-[12px]">{timeAgo(entry.created)}</span>
+      </PressDepth>
+      <div className="flex shrink-0 items-center gap-3">
+        <PressDepth aria-label="Remove this request" onClick={onRemove} className="h-8! w-8! px-0!">
+          <Icon path={DELETE_ICON} className="size-[14px]" />
+        </PressDepth>
+        <div className="text-right tabular-nums">
+          <div className="text-[14px] font-medium">{entry.amount ? formatBtc(entry.amount) : "Any amount"}</div>
+          <div className="text-[12px]">
+            <Swap id={state}>{state}</Swap>
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}
+
+// Queued payments first, newest first, then the wallet's history with the
+// requests asked among it by time (the transfers kept in their order).
+function History({ transfers, queued, requests, price, contacts, onName, onPay, onResend, onRemove, onShowRequest, onRemoveRequest }) {
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -2245,12 +2199,17 @@ function History({ transfers, queued, price, contacts, onName, onPay, onResend, 
     created: q.created,
     queued: q,
   }));
+  const rows = [...transfers];
+  for (const entry of requests) {
+    const at = rows.findIndex((t) => t.created && t.created < entry.created);
+    rows.splice(at < 0 ? rows.length : at, 0, { id: entry.request, created: entry.created, asked: entry });
+  }
   const landing = transfers.some((t) => t.direction === "OUTGOING" && t.status === "PENDING");
   return (
     <section>
       <ul className="relative">
         <AnimatePresence initial={false} mode="popLayout">
-          {[...waiting, ...transfers].map((tx) => {
+          {[...waiting, ...rows].map((tx) => {
             const incoming = tx.direction === "INCOMING";
             const desc = historyDescription(tx);
             return (
@@ -2263,32 +2222,38 @@ function History({ transfers, queued, price, contacts, onName, onPay, onResend, 
                 transition={SPRING}
                 className="flex items-start justify-between gap-3 border-b border-black px-3.5 py-3 dark:border-white"
               >
-                <div className="min-w-0">
-                  <div className="text-[14px] font-medium">
-                    {tx.counterparty ? (
-                      <ContactLabel tx={tx} contacts={contacts} onName={onName} onPay={onPay} />
-                    ) : (
-                      <Swap id={historyLabel(tx)}>{historyLabel(tx)}</Swap>
-                    )}
-                  </div>
-                  {desc && <div className="truncate text-[12px] text-black dark:text-white">{desc}</div>}
-                  <div className="text-[12px] text-black dark:text-white">{tx.created ? timeAgo(tx.created) : ""}</div>
-                </div>
-                <div className="flex shrink-0 items-center gap-3">
-                  {/* Only the payer hands a proof on. */}
-                  {tx.queued ? (
-                    <QueuedButton landing={landing} onResend={() => onResend(tx.queued)} onRemove={() => onRemove(tx.queued)} />
-                  ) : (
-                    !incoming && <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} handOver={tx.courier === null} />
-                  )}
-                  <div className="text-right tabular-nums">
-                    <div className={`text-[14px] font-medium ${tx.queued ? "" : incoming ? "text-green-700 dark:text-[#4caf50]" : "text-red-600 dark:text-[#f44336]"}`}>
-                      {incoming ? "+" : "-"}
-                      {formatBtc(tx.amount)}
+                {tx.asked ? (
+                  <RequestRow entry={tx.asked} onShow={() => onShowRequest(tx.asked)} onRemove={() => onRemoveRequest(tx.asked)} />
+                ) : (
+                  <>
+                    <div className="min-w-0">
+                      <div className="text-[14px] font-medium">
+                        {tx.counterparty ? (
+                          <ContactLabel tx={tx} contacts={contacts} onName={onName} onPay={onPay} />
+                        ) : (
+                          <Swap id={historyLabel(tx)}>{historyLabel(tx)}</Swap>
+                        )}
+                      </div>
+                      {desc && <div className="truncate text-[12px] text-black dark:text-white">{desc}</div>}
+                      <div className="text-[12px] text-black dark:text-white">{tx.created ? timeAgo(tx.created) : ""}</div>
                     </div>
-                    <div className="text-[12px] text-black dark:text-white">{formatUsd(tx.amount, price)}</div>
-                  </div>
-                </div>
+                    <div className="flex shrink-0 items-center gap-3">
+                      {/* Only the payer hands a proof on. */}
+                      {tx.queued ? (
+                        <QueuedButton landing={landing} onResend={() => onResend(tx.queued)} onRemove={() => onRemove(tx.queued)} />
+                      ) : (
+                        !incoming && <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} handOver={tx.courier === null} />
+                      )}
+                      <div className="text-right tabular-nums">
+                        <div className={`text-[14px] font-medium ${tx.queued ? "" : incoming ? "text-green-700 dark:text-[#4caf50]" : "text-red-600 dark:text-[#f44336]"}`}>
+                          {incoming ? "+" : "-"}
+                          {formatBtc(tx.amount)}
+                        </div>
+                        <div className="text-[12px] text-black dark:text-white">{formatUsd(tx.amount, price)}</div>
+                      </div>
+                    </div>
+                  </>
+                )}
               </motion.li>
             );
           })}
@@ -2339,12 +2304,16 @@ function App() {
       if (next !== list) writeJson(REQUESTS_KEY, next);
       return next;
     });
+  // The request asked that Request shows (its `request`), or null for the
+  // any-amount one; picked there or from its row in Activity.
+  const [shownRequest, setShownRequest] = useState(() => readJson(SHOWN_REQUEST_KEY, null));
+  useEffect(() => writeJson(SHOWN_REQUEST_KEY, shownRequest), [shownRequest]);
   // What each request has received, kept with it: the history the wallet
   // hands out is the latest twenty transfers, and a request stays paid.
   useEffect(() => {
     updateRequests((list) => {
-      const paid = list.map((entry) => Math.max(entry.paid ?? 0, requestPaid(entry, transfers)));
-      return paid.every((p, i) => p === (list[i].paid ?? 0)) ? list : list.map((entry, i) => ({ ...entry, paid: paid[i] }));
+      const next = list.map((entry) => withPayments(entry, transfers));
+      return next.every((entry, i) => entry === list[i]) ? list : next;
     });
   }, [transfers]);
   // `replaces`: the request on show it was asked from, which leaves the list
@@ -2728,17 +2697,24 @@ function App() {
                         }
                         history={
                           <AnimatePresence initial={false} mode="wait">
-                            <motion.div key={transfers.length || queued.length ? "history" : "empty"} {...FADE}>
-                              {transfers.length || queued.length ? (
+                            <motion.div key={transfers.length || queued.length || requests.length ? "history" : "empty"} {...FADE}>
+                              {transfers.length || queued.length || requests.length ? (
                                 <History
                                   transfers={transfers}
                                   queued={queued}
+                                  requests={requests}
                                   price={price}
                                   contacts={contacts}
                                   onName={updateContact}
                                   onPay={(request) => openSend(request)}
                                   onResend={(q) => openSend(q.address, null, q.amount, q.id)}
                                   onRemove={(q) => updateQueued((list) => list.filter((item) => item.id !== q.id))}
+                                  onShowRequest={(entry) => {
+                                    setShownRequest(entry.request);
+                                    selectTab("request");
+                                  }}
+                                  // The one on show gives way to the any-amount request.
+                                  onRemoveRequest={(entry) => updateRequests((list) => list.filter((e) => e.request !== entry.request))}
                                 />
                               ) : (
                                 <NoTransactions />
@@ -2752,12 +2728,12 @@ function App() {
                       <RequestPanel
                         request={request}
                         link={requestLink}
-                        requests={requests}
+                        shown={requests.find((entry) => entry.request === shownRequest) ?? null}
                         price={price}
                         header={requestTop}
                         foot={requestFoot}
                         onCreate={createRequest}
-                        onRemove={(entry) => updateRequests((list) => list.filter((e) => e.request !== entry.request))}
+                        onShow={setShownRequest}
                         onCourier={() => setRequest((shown) => shown && wallet.withCourier(shown))}
                       />
                     )}
