@@ -40,17 +40,19 @@
     <template id="wallet-shell">{{walletShell}}</template>
     <script>
         // Taps on the prerendered screens before the app takes over: Create
-        // shows the new wallet's prerendered Activity at once, and the app
+        // shows the new wallet's prerendered Activity at once, unless the
+        // wallet server may ask for a captcha first (captcha.js), and the app
         // carries on from the last tap when it takes over.
         document.getElementById("root").addEventListener("click", function (event) {
             var button = event.target.closest(".prerendered button");
             if (!button) return;
             var label = button.textContent.trim();
+            var network = JSON.parse(document.getElementById("network").textContent);
             if (button.getAttribute("role") === "radio") {
                 window.__earlyTab = label;
             } else if (!window.__earlyTap) {
                 window.__earlyTap = label;
-                if (label === "Create new wallet") {
+                if (label === "Create new wallet" && !(network.captcha && !network.faucet)) {
                     var shell = document.getElementById("wallet-shell").content.cloneNode(true);
                     var holder = this.querySelector(".prerendered");
                     holder.replaceChildren(shell);

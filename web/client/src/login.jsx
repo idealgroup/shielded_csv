@@ -1,16 +1,41 @@
 // The first screen without a stored wallet. index.html carries it prerendered
 // (build.mjs), so a first visit shows it before any script has run.
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Modal } from "./components/interior/modal";
 import { PressDepth } from "./components/interior/press-depth";
 import { MnemonicInput, WORD_COUNT, isMnemonicComplete } from "./mnemonic-input.jsx";
+import { Swap } from "./motion.jsx";
 import { pickFile } from "./shell.jsx";
 
-export function Login({ error: initialError = "", restoring: initialRestoring = false, onCreate, onRestore, onRestoreFile }) {
+// `onCreate(solved)` makes the wallet, or answers with a challenge when the
+// wallet server asks for a captcha first (captcha.js): Create then reads
+// Verify you're human, and its tap has `onSolve` solve the challenge for
+// `onCreate` to try again. `createNow`: Create was tapped before the app
+// took over.
+export function Login({ error: initialError = "", restoring: initialRestoring = false, createNow = false, onCreate, onSolve, onRestore, onRestoreFile }) {
   const [restoring, setRestoring] = useState(initialRestoring);
   const [words, setWords] = useState(() => Array(WORD_COUNT).fill(""));
   const [error, setError] = useState(initialError);
+  const [challenge, setChallenge] = useState(null);
+  // A tap waiting on the wallet server (or the solving, with a challenge):
+  // another tap meanwhile does nothing.
+  const [busy, setBusy] = useState(false);
+
+  const create = async () => {
+    if (busy) return;
+    setError("");
+    setBusy(true);
+    try {
+      setChallenge((await onCreate(challenge && (await onSolve(challenge)))) ?? null);
+    } catch (e) {
+      setError(e.message);
+    }
+    setBusy(false);
+  };
+  useEffect(() => {
+    if (createNow) create();
+  }, []);
 
   const restore = async () => {
     try {
@@ -32,8 +57,10 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
   return (
     <main className="mx-auto flex min-h-dvh max-w-[400px] flex-col justify-center gap-3 px-6">
       <h1 className="mb-3 text-center text-[22px] font-semibold tracking-tight">Shielded CSV</h1>
-      <PressDepth onClick={onCreate} className="h-11! w-full text-[15px]!">
-        Create new wallet
+      <PressDepth onClick={create} className="h-11! w-full text-[15px]!">
+        <Swap id={busy && challenge ? "verifying" : challenge ? "verify" : "create"}>
+          {busy && challenge ? "Verifying…" : challenge ? "Verify you're human" : "Create new wallet"}
+        </Swap>
       </PressDepth>
       <PressDepth onClick={() => setRestoring(true)} className="h-11! w-full text-[15px]!">
         I already have a wallet
