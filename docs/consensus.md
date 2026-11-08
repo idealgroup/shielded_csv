@@ -193,6 +193,13 @@ config:
   returns an error without checkpointing, and the node stops. The validator
   scans its own batches back as blocks it already holds.
 
+  On the validator's node the explorer reads the blocks from the publisher's
+  record rather than the DA layer, and labels each `sequenced`, `posted` or
+  `l1_confirmed` ([explorer API](../API.md#explorer)); a node that only scans
+  lists the blocks it has scanned back. The second demo node,
+  [`deploy/glass_coins_l2.toml`](../deploy/glass_coins_l2.toml), runs this
+  mode on a network of its own beside the L1-sequenced demo.
+
 The mode and the pinned validator are part of a data directory's identity,
 like the consensus and the publisher.
 

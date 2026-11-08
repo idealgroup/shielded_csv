@@ -149,6 +149,27 @@ impl<H> InFlight<H> {
     }
 }
 
+/// Where a validator-sequenced block stands on its way to the DA layer: see
+/// [`Publisher::sequenced_blocks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Posting<H> {
+    /// Signed and in the ledger, in no batch yet.
+    Sequenced,
+    /// In a batch sent to the DA layer that no scanned block holds yet, with
+    /// every transaction sent carrying it (none until it is broadcast).
+    Posted { handles: Vec<H> },
+    /// A copy of its batch landed in the DA block at `height`, and was
+    /// scanned back into the ledger.
+    Landed { handles: Vec<H>, height: u32 },
+}
+
+/// A block the validator sequenced, with where its batch stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SequencedBlock<H> {
+    pub block: L2Block,
+    pub posting: Posting<H>,
+}
+
 /// A bundle this publisher published, as its log records it.
 struct Published<H> {
     bid: Digest,
@@ -564,6 +585,87 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             .rev()
             .find(|p| p.handles.iter().any(&carried))
             .map(|p| p.bytes.clone())
+    }
+
+    /// The ledger's sequencing mode, which this publisher runs its side of.
+    pub fn sequencing(&self) -> Sequencing {
+        self.sequencing
+    }
+
+    /// Under validator sequencing, the blocks this validator sequenced,
+    /// newest first: those with an ordinal below `before` when given, at
+    /// most `limit`, each with where its batch stands. Read from the
+    /// publication log, which holds every block since the ledger's genesis:
+    /// the blocks in no batch yet, then every batch, newest first. Empty
+    /// under L1 sequencing.
+    pub fn sequenced_blocks(
+        &self,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Vec<SequencedBlock<D::Handle>> {
+        let wanted = |block: &L2Block| before.is_none_or(|before| block.ordinal < before);
+        let mut listed = Vec::new();
+        for block in self.unposted.iter().rev().filter(|block| wanted(block)) {
+            if listed.len() == limit {
+                return listed;
+            }
+            listed.push(SequencedBlock {
+                block: block.clone(),
+                posting: Posting::Sequenced,
+            });
+        }
+        for published in self.published.iter().rev() {
+            if listed.len() == limit {
+                break;
+            }
+            let Some(batch) = Batch::decode(&published.bytes) else {
+                continue;
+            };
+            // Batches hold consecutive blocks in order, so one entirely at or
+            // past `before` is skipped whole, and the listing ends once a
+            // batch's blocks are all listed.
+            let first = batch.blocks[0].ordinal;
+            if before.is_some_and(|before| first >= before) {
+                continue;
+            }
+            let posting = || match (
+                published.ingested && published.on_chain,
+                published.landed.last(),
+            ) {
+                (true, Some(&height)) => Posting::Landed {
+                    handles: published.handles.clone(),
+                    height,
+                },
+                _ => Posting::Posted {
+                    handles: published.handles.clone(),
+                },
+            };
+            for block in batch.blocks.into_iter().rev().filter(wanted) {
+                if listed.len() == limit {
+                    break;
+                }
+                listed.push(SequencedBlock {
+                    block,
+                    posting: posting(),
+                });
+            }
+        }
+        listed
+    }
+
+    /// Under validator sequencing, how many blocks this validator has
+    /// sequenced: the ordinal of the newest, 0 before the first.
+    pub fn sequenced_count(&self) -> u64 {
+        self.unposted
+            .last()
+            .map(|block| block.ordinal)
+            .or_else(|| {
+                self.published.iter().rev().find_map(|published| {
+                    Batch::decode(&published.bytes)
+                        .map(|batch| batch.blocks.last().unwrap().ordinal)
+                })
+            })
+            .unwrap_or(0)
     }
 
     /// The bundle published and not yet ingested, if any.
@@ -1195,6 +1297,97 @@ mod tests {
         assert_eq!(publisher.validator().lock().unwrap().root(), root);
         assert_eq!(publisher.flush().await.unwrap().len(), 1);
         assert!(publisher.flush().await.unwrap().is_empty(), "in flight");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// What the explorer lists under validator sequencing: every block the
+    /// validator sequenced, newest first, each with where its batch stands,
+    /// paged by ordinal.
+    #[tokio::test]
+    async fn sequenced_blocks_follow_each_block_to_its_batch_and_back() {
+        let base =
+            std::env::temp_dir().join(format!("glass-sequenced-blocks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let da = MemoryDa::default();
+        // A block before the batch, so a reorganisation below it can drop it.
+        da.mine(vec![]);
+        let mut publisher = sequencing_publisher(&da, &base.join("ledger"), &base.join("log"));
+        assert_eq!(publisher.sequencing(), Sequencing::Validator);
+        assert_eq!(publisher.sequenced_count(), 0);
+        assert!(publisher.sequenced_blocks(None, 10).is_empty());
+
+        publisher.submit(sigil(1)).unwrap();
+        publisher.sequence().unwrap();
+        publisher.submit(sigil(2)).unwrap();
+        publisher.sequence().unwrap();
+        let states = |publisher: &Publisher<MemoryDa>, before, limit| {
+            publisher
+                .sequenced_blocks(before, limit)
+                .into_iter()
+                .map(|s| (s.block.ordinal, s.posting))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(publisher.sequenced_count(), 2);
+        assert_eq!(
+            states(&publisher, None, 10),
+            vec![(2, Posting::Sequenced), (1, Posting::Sequenced)]
+        );
+
+        // Both posted in one batch, in flight until it is scanned.
+        let sent = publisher.flush().await.unwrap();
+        assert_eq!(sent.len(), 1);
+        publisher.submit(sigil(3)).unwrap();
+        publisher.sequence().unwrap();
+        let posted = Posting::Posted {
+            handles: sent.clone(),
+        };
+        assert_eq!(
+            states(&publisher, None, 10),
+            vec![
+                (3, Posting::Sequenced),
+                (2, posted.clone()),
+                (1, posted.clone())
+            ]
+        );
+        assert_eq!(states(&publisher, Some(2), 10), vec![(1, posted.clone())]);
+        assert_eq!(states(&publisher, None, 1), vec![(3, Posting::Sequenced)]);
+        assert_eq!(states(&publisher, Some(3), 1), vec![(2, posted.clone())]);
+
+        // Scanned back: landed at the DA block that carried it.
+        scan(&mut publisher, sent[0].height);
+        let landed = Posting::Landed {
+            handles: sent.clone(),
+            height: sent[0].height,
+        };
+        assert_eq!(
+            states(&publisher, None, 10),
+            vec![(3, Posting::Sequenced), (2, landed.clone()), (1, landed)]
+        );
+        assert_eq!(publisher.sequenced_count(), 3);
+
+        // A reorganisation that drops the DA block posts the batch again:
+        // its blocks are posted once more, under the new transaction too.
+        da.reorg(0);
+        da.mine(vec![]);
+        publisher.reorganised(0);
+        let again = publisher.flush().await.unwrap();
+        assert_eq!(again.len(), 2, "the lost batch and the new block's");
+        let reposted = Posting::Posted {
+            handles: vec![sent[0], again[0]],
+        };
+        assert_eq!(
+            states(&publisher, None, 10),
+            vec![
+                (
+                    3,
+                    Posting::Posted {
+                        handles: vec![again[1]]
+                    }
+                ),
+                (2, reposted.clone()),
+                (1, reposted)
+            ]
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

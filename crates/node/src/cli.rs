@@ -1140,12 +1140,22 @@ where
                 PubHandle::Pruned(p) => explorer::bundles_from(p),
                 PubHandle::Full(p) => explorer::bundles_from(p),
             });
+        // The validator's own blocks, on the node that sequences them.
+        let l2 = services
+            .publisher
+            .as_ref()
+            .filter(|_| s.consensus.sequencing == Sequencing::Validator)
+            .map(|handle| match handle.clone() {
+                PubHandle::Pruned(p) => explorer::l2_blocks_from(p),
+                PubHandle::Full(p) => explorer::l2_blocks_from(p),
+            });
         let router = explorer::router(
             services.index.clone(),
             s.marker.to_string(),
             scanned,
             pending,
             bundles,
+            l2,
         );
         let addr = addr.clone();
         println!("explorer listening on http://{addr}");
