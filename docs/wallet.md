@@ -153,7 +153,16 @@ and is ratcheted on. Frontends label a published payment preconfirmed only while
 `L2Confirmed`, and persists them, as soon as the sigil's publication proof
 verifies under a validator-attested root, before it fetches the consistency
 proof and runs the ratchet relation; they become `Confirmed` when the ratchet
-completes. A ratchet that fails after that point leaves them `L2Confirmed`,
+completes. It also asks the node which DA transaction carried the sigil
+(`/publication/{nullifier}`) and keeps it on each payment (`Transfer::txid`),
+for the block-explorer link. Under validator sequencing the sigil's block
+reaches the DA layer only after the ratchet, in a batch, so the lookup finds
+nothing then, and a coin's proof usually arrives before its sender's block
+is posted, so the lookup at receipt (by the coin's time, kept on the row as
+`Transfer::anchor`) finds nothing either: each `update_ledger_state` asks
+again for the newest few unlinked rows, sent payments by nullifier and
+received coins by time, and links them once their batch has landed and the
+node indexed it. A ratchet that fails after that point leaves them `L2Confirmed`,
 and the next `ratchet` finishes the job. With a receipt in hand,
 `WalletService::announce` posts each payee an announcement — the coin code
 (identifier, payee, amount), the sigil and the receipt — to the courier its

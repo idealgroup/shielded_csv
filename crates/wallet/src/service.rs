@@ -44,7 +44,7 @@ use crate::storage::{Storage, StorageError};
 use crate::transport::SharedTransport;
 use crate::validator::{AttestError, ValidatorClient};
 use crate::vrpc::VrpcClient;
-use crate::{CoinCode, CoinProof, Direction, Transfer, Wallet, WalletError};
+use crate::{CoinCode, CoinProof, Direction, Status, Transfer, Wallet, WalletError};
 use glass_core::account::BalanceError;
 use glass_core::claim::sigil::{Nullifier, verify_receipt};
 use glass_core::hash::{Digest, ZERO_DIGEST, hash_bytes};
@@ -726,6 +726,11 @@ const POLL: Duration = Duration::from_secs(5);
 
 /// [`POLL`] under validator sequencing, where a block takes seconds.
 const POLL_VALIDATOR_SEQUENCED: Duration = Duration::from_secs(1);
+
+/// How many confirmed payments without a DA transaction one
+/// [`WalletService::update_ledger_state`] looks up under validator
+/// sequencing: the newest, whose batches are the ones still to land.
+const LINKS_PER_UPDATE: usize = 4;
 
 impl WalletService {
     /// How long [`Self::pay`] waits between asks for its sigil on this
@@ -1663,11 +1668,82 @@ impl WalletService {
             .attest_relayed(&probe.response.root, probe.attestation.as_ref())
             .await?;
         let advance = self.advance_ledger_state(proofs, tip.root()).await?;
+        let linked = self.link_landed_publications(proofs).await;
         // An unchanged root leaves nothing to save, and no new backup due.
-        if advance != LedgerStateAdvance::Unchanged {
+        if advance != LedgerStateAdvance::Unchanged || linked {
             self.persist().await?;
         }
         Ok(advance)
+    }
+
+    /// Under validator sequencing a payment is ratcheted on before its
+    /// block reaches the DA layer, so the ratchet finds no transaction to
+    /// link it to ([`Transfer::txid`]), and a coin is usually received
+    /// before its sender's block does, so the receipt finds none either.
+    /// Each ledger-state update looks the newest few unlinked transfers up
+    /// again, sent payments by their sigil's nullifier and received coins by
+    /// their time ([`Transfer::anchor`]), and links them once the batch
+    /// carrying the block has landed and the node indexed it. Best effort,
+    /// like the lookups at the ratchet and at receipt; true when a transfer
+    /// was linked. The node already learnt the nullifiers at the ratchet.
+    async fn link_landed_publications(&mut self, proofs: &Proofs) -> bool {
+        if self.network.consensus.sequencing != Sequencing::Validator {
+            return false;
+        }
+        enum Key {
+            Sent(Nullifier),
+            Received(StateRoot),
+        }
+        let unlinked: Vec<Key> = {
+            let mut seen_sent = Vec::new();
+            let mut seen_received = Vec::new();
+            self.wallet
+                .history()
+                .iter()
+                .rev()
+                .filter(|t| t.txid.is_none())
+                .filter_map(|t| match t.direction {
+                    Direction::Sent
+                        if matches!(t.status, Status::Confirmed | Status::Delivered) =>
+                    {
+                        t.nullifier.map(Key::Sent)
+                    }
+                    Direction::Sent => None,
+                    Direction::Received => t.anchor.map(Key::Received),
+                })
+                .filter(|key| match key {
+                    Key::Sent(n) => {
+                        let first = !seen_sent.contains(n);
+                        seen_sent.push(*n);
+                        first
+                    }
+                    Key::Received(a) => {
+                        let first = !seen_received.contains(a);
+                        seen_received.push(*a);
+                        first
+                    }
+                })
+                .take(LINKS_PER_UPDATE)
+                .collect()
+        };
+        let mut linked = false;
+        for key in unlinked {
+            match key {
+                Key::Sent(nullifier) => {
+                    if let Some(txid) = Self::locate_publication(proofs, &nullifier).await {
+                        self.wallet.link_publication(&nullifier, &txid);
+                        linked = true;
+                    }
+                }
+                Key::Received(anchor) => {
+                    if let Some(txid) = self.locate_sender_publication(&anchor).await {
+                        self.wallet.link_received(&anchor, &txid);
+                        linked = true;
+                    }
+                }
+            }
+        }
+        linked
     }
 
     async fn ratchet_with(&mut self, proofs: &Proofs) -> Result<Ratcheted, Error> {

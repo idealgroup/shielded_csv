@@ -194,7 +194,7 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
-const KEYFILE_FORMAT: u32 = 10;
+const KEYFILE_FORMAT: u32 = 11;
 
 /// The nonce an encrypted backup starts with (XChaCha20-Poly1305).
 const BACKUP_NONCE_BYTES: usize = 24;
@@ -675,6 +675,7 @@ impl Wallet {
             counterparty: coin.recipient,
             coin: coin.identifier,
             nullifier: None,
+            anchor: Some(coin.anchor),
             status: Status::Confirmed,
             timestamp: None,
             txid: None,
@@ -778,6 +779,16 @@ impl Wallet {
     pub fn link_publication(&mut self, nullifier: &Nullifier, txid: &str) {
         for t in &mut self.history {
             if t.direction == Direction::Sent && t.nullifier == Some(*nullifier) {
+                t.txid = Some(txid.to_string());
+            }
+        }
+    }
+
+    /// Link every coin received at the time `anchor` to the DA transaction
+    /// that carried its sender's finalising sigil.
+    pub fn link_received(&mut self, anchor: &StateRoot, txid: &str) {
+        for t in &mut self.history {
+            if t.direction == Direction::Received && t.anchor == Some(*anchor) {
                 t.txid = Some(txid.to_string());
             }
         }
@@ -1005,6 +1016,7 @@ impl Wallet {
             coin: coin.identifier,
             // The key that will finalise it: stable until the ratchet.
             nullifier: Some(self.next_nullifier()),
+            anchor: None,
             status: Status::Pending,
             timestamp: None,
             txid: None,

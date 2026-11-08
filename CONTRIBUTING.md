@@ -51,6 +51,7 @@ Anything added to `SUMMARY.md` or linked from a page in it becomes public.
 | Account state / keys | `cargo test --locked -p glass-wallet` | Frozen pending state, keyfile reconstruction, replay and recipient checks |
 | Shared payment flow | `cargo test --locked -p glass-cli --test wallet_service` | Persistence before submit, retry and stale re-sign, `pay`'s up-front checks, delivery failure, service events |
 | CLI handoff | `cargo test --locked -p glass-cli --test cli_flow --test cli_receive` | Full payment, `pay`'s `--to` groups, and bare-code rejection through the binary |
+| Validator sequencing | `cargo test --locked -p glass-cli --test validator_sequencing` | Two wallets paying before anything is posted, a validator restart with unposted blocks, a scanning node rebuilt from batches, a lost batch posted again, payments linked to their transaction once it lands |
 | Faucet | `cargo test --locked -p glass-cli --lib --test faucet faucet` | Once-a-day limit per login, login state and cookie, payout through the courier, an empty faucet |
 | Publisher / HTTP / DA | `cargo test --locked -p glass-node` | Submit error classes, publisher identity, scanning and config |
 
