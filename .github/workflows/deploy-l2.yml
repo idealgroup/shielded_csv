@@ -1,0 +1,273 @@
+# The validator-sequenced demo's deploy, a second workflow beside deploy.yml
+# (main's, kept unchanged on this branch so the two can merge): a standalone
+# demo of validator sequencing beside the public demo, never a replacement
+# for it. It builds the glass binary and one build of the web app and rolls
+# out only the second network to the demo VPS: glasscoins-node-l2.service
+# running deploy/glass_coins_l2.toml (validator sequencing, its own marker,
+# keys, data directory and ports 9280–9330 on the loopback address
+# 127.0.0.2, where the host's other nodes, all on 127.0.0.1, cannot collide
+# with it; the job refuses to install while any of its ports is held by a
+# process that is not its own unit), glasscoins-app-l2.service serving the
+# app built for that network on 127.0.0.2:3001, and Caddy's site for both on
+# port 8443 of the same address (deploy/l2.caddy). It never writes the first network's
+# node, app, config, data or /etc/caddy/Caddyfile, which main's deploy owns:
+# the 8443 site goes in as /etc/caddy/sites/l2.caddy, and the one line that
+# imports that directory is appended to the Caddyfile only if it is missing,
+# with the Caddyfile restored byte for byte if Caddy then refuses the result.
+# A later deploy from main rewrites the Caddyfile without that line and the
+# 8443 site goes dark until this job runs again (the L2 node keeps running);
+# the lasting fix is that import line in main's deploy/Caddyfile.
+#
+# The job runs in the `l2-demo` GitHub Environment, which holds everything
+# it uses: DEPLOY_HOST and DEPLOY_HOST_KEY (the host's address and its
+# ssh-keyscan line), DEPLOY_SSH_KEY (a private key in root's authorized_keys
+# there), the L2_VALIDATOR_PUBKEY and L2_PUBLISHER_PUBKEY variables (x-only
+# public keys, hex) with the GLASS_L2_VALIDATOR_SECRET and
+# GLASS_L2_PUBLISHER_SECRET secrets they derive from, and GLASS_L2_DA_SECRET,
+# a funded Mutinynet key of this network's own. The first step fails if any
+# is unset. It runs on the runner labelled `zerosync`, the one main's deploy
+# builds on, and expects a host main's deploy has set up: the glasscoins
+# user, Caddy and its unit, and the certificate for the address. The node's
+# resume handling is main's: a node that exits 65 (a data directory it cannot
+# resume) has its data moved aside and starts over from empty.
+#
+# Only this branch triggers it: main and wallet-lib keep their own deploy
+# (deploy.yml), and this one never installs what theirs does.
+name: Deploy the validator-sequenced demo
+
+on:
+  push:
+    branches: [validator-demo]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, zerosync]
+    environment: l2-demo
+    steps:
+      - name: Check the Environment's settings
+        run: |
+          missing=
+          [ -n "${{ vars.DEPLOY_HOST }}" ] || missing="$missing DEPLOY_HOST"
+          [ -n "${{ vars.DEPLOY_HOST_KEY }}" ] || missing="$missing DEPLOY_HOST_KEY"
+          [ -n "${{ vars.L2_VALIDATOR_PUBKEY }}" ] || missing="$missing L2_VALIDATOR_PUBKEY"
+          [ -n "${{ vars.L2_PUBLISHER_PUBKEY }}" ] || missing="$missing L2_PUBLISHER_PUBKEY"
+          [ -n "${{ secrets.DEPLOY_SSH_KEY }}" ] || missing="$missing DEPLOY_SSH_KEY"
+          [ -n "${{ secrets.GLASS_L2_VALIDATOR_SECRET }}" ] || missing="$missing GLASS_L2_VALIDATOR_SECRET"
+          [ -n "${{ secrets.GLASS_L2_PUBLISHER_SECRET }}" ] || missing="$missing GLASS_L2_PUBLISHER_SECRET"
+          [ -n "${{ secrets.GLASS_L2_DA_SECRET }}" ] || missing="$missing GLASS_L2_DA_SECRET"
+          if [ -n "$missing" ]; then
+            echo "::error::the l2-demo Environment lacks:$missing"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p glass-cli
+
+      - name: Build the browser wallet
+        env:
+          NIX_CONFIG: experimental-features = nix-command flakes
+        run: scripts/build-wasm.sh web/client/pkg
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # The app for this network alone: its network.json names the network's
+      # services under the 8443 origin, its sequencing mode and its own
+      # validator and publisher keys. No faucet.
+      - name: Build the web app for the validator-sequenced network
+        working-directory: web
+        run: |
+          npm ci
+          sed -i -e 's#http://127.0.0.1:8080#https://${{ vars.DEPLOY_HOST }}:8443/publisher#' \
+                 -e 's#http://127.0.0.1:8090#https://${{ vars.DEPLOY_HOST }}:8443/vrpc#' \
+                 -e 's#http://127.0.0.1:8100#https://${{ vars.DEPLOY_HOST }}:8443/archive#' \
+                 -e 's#http://127.0.0.1:8110#https://${{ vars.DEPLOY_HOST }}:8443/courier#' \
+                 -e 's#http://127.0.0.1:8120#https://${{ vars.DEPLOY_HOST }}:8443/validator#' \
+                 -e 's#http://127.0.0.1:8130#https://${{ vars.DEPLOY_HOST }}:8443/explorer-api#' \
+                 -e 's#"validator": "[0-9a-f]*"#"validator": "${{ vars.L2_VALIDATOR_PUBKEY }}"#' \
+                 -e 's#"publisher_key": "[0-9a-f]*"#"publisher_key": "${{ vars.L2_PUBLISHER_PUBKEY }}"#' \
+                 -e 's#"chain": "local"#"chain": "test", "sequencing": "validator", "metrics": "https://${{ vars.DEPLOY_HOST }}:8443/metrics", "captcha": "https://${{ vars.DEPLOY_HOST }}:8443/create"#' client/network.json
+          cat client/network.json
+          npm run build
+          npm prune --omit=dev
+          tar czf ../app-l2.tar.gz dist server.js package.json package-lock.json node_modules
+          sed -i 's#https://DEPLOY_HOST#https://${{ vars.DEPLOY_HOST }}#g' ../deploy/l2.caddy
+
+      # The key, the host's key and the `deploy` alias live in this job's own
+      # temporary directory, and every ssh and scp below reads only that
+      # config (-F), so nothing in the runner's ~/.ssh can send the job to
+      # another host. Only DEPLOY_HOST_KEY is trusted, so a different host
+      # fails the job.
+      - name: Set up ssh
+        run: |
+          d="$RUNNER_TEMP/deploy-ssh"
+          rm -rf "$d" && mkdir -m 700 "$d"
+          echo "${{ secrets.DEPLOY_SSH_KEY }}" > "$d/key"
+          chmod 600 "$d/key"
+          echo "${{ vars.DEPLOY_HOST_KEY }}" > "$d/known_hosts"
+          cat > "$d/config" <<CFG
+          Host deploy
+            HostName ${{ vars.DEPLOY_HOST }}
+            User root
+            IdentityFile $d/key
+            IdentitiesOnly yes
+            UserKnownHostsFile $d/known_hosts
+            GlobalKnownHostsFile /dev/null
+            StrictHostKeyChecking yes
+          CFG
+
+      # The node's config carries its signing keys, so it is written here
+      # from the placeholders, copied, and installed readable by the node's
+      # user alone; the runner keeps no copy. The binary is installed under a
+      # name of its own, so the first network's /usr/local/bin/glass, which
+      # main's deploy restarts its node on, is never replaced from here.
+      - name: Copy the binary, config, unit and keys
+        run: |
+          sed -e 's#L2_VALIDATOR_PUBKEY#${{ vars.L2_VALIDATOR_PUBKEY }}#' \
+              -e 's#L2_PUBLISHER_PUBKEY#${{ vars.L2_PUBLISHER_PUBKEY }}#' \
+              -e 's#L2_VALIDATOR_SECRET#${{ secrets.GLASS_L2_VALIDATOR_SECRET }}#' \
+              -e 's#L2_PUBLISHER_SECRET#${{ secrets.GLASS_L2_PUBLISHER_SECRET }}#' \
+              deploy/glass_coins_l2.toml > glass_coins_l2.toml
+          printf 'GLASS_DA_SECRET=%s\n' "${{ secrets.GLASS_L2_DA_SECRET }}" > node-l2.env
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mkdir -p /tmp/glasscoins-node-l2'
+          scp -F "$RUNNER_TEMP/deploy-ssh/config" target/release/glass glass_coins_l2.toml deploy/glasscoins-node-l2.service node-l2.env deploy:/tmp/glasscoins-node-l2/
+          rm glass_coins_l2.toml node-l2.env
+
+      - name: Install and restart the node
+        run: |
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
+            set -e
+            id glasscoins >/dev/null 2>&1 || { echo "the host has no glasscoins user: deploy main first"; exit 1; }
+            # The host is shared: refuse to install while any port of this
+            # node is held by anything but this node (ss matches the port on
+            # every address, so a process bound to 0.0.0.0 counts too).
+            for port in 9280 9290 9300 9310 9320 9330; do
+              pid=$(ss -Hltnp "sport = :$port" | grep -oE "pid=[0-9]+" | head -n 1 | cut -d= -f2)
+              [ -z "$pid" ] && continue
+              [ "$(ps -o unit= -p "$pid")" = glasscoins-node-l2.service ] && continue
+              echo "port $port is held by pid $pid ($(ps -o unit=,args= -p "$pid")); choose other ports in deploy/glass_coins_l2.toml"
+              exit 1
+            done
+            install -m 755 /tmp/glasscoins-node-l2/glass /usr/local/bin/glass-l2
+            install -d -o glasscoins -g glasscoins /var/lib/glasscoins/node-l2
+            install -d /etc/glasscoins
+            install -m 640 -o root -g glasscoins /tmp/glasscoins-node-l2/glass_coins_l2.toml /etc/glasscoins/glass_coins_l2.toml
+            install -m 640 -o root -g glasscoins /tmp/glasscoins-node-l2/node-l2.env /etc/glasscoins/node-l2.env
+            install -m 644 /tmp/glasscoins-node-l2/glasscoins-node-l2.service /etc/systemd/system/glasscoins-node-l2.service
+            rm -rf /tmp/glasscoins-node-l2
+            systemctl daemon-reload
+            # After a crash loop (a port it could not bind, say) the start-rate limit
+            # holds the unit until its failed state is cleared. NB: this script is
+            # single-quoted for ssh, so no apostrophes in it.
+            systemctl reset-failed glasscoins-node-l2 2>/dev/null || true
+            systemctl enable --now glasscoins-node-l2
+            healthy() {
+              for _ in $(seq 30); do
+                curl -fs http://127.0.0.2:9290/health && curl -fs http://127.0.0.2:9320/health && return
+                systemctl is-failed --quiet glasscoins-node-l2 && break
+                sleep 1
+              done
+              journalctl -u glasscoins-node-l2 -n 20 --no-pager
+              return 1
+            }
+            systemctl restart glasscoins-node-l2
+            if ! healthy; then
+              [ "$(systemctl show -p ExecMainStatus --value glasscoins-node-l2)" = 65 ] || exit 1
+              backup=/var/lib/glasscoins/node-l2.bak-$(date -u +%Y%m%dT%H%M%SZ)
+              echo "node-l2 cannot resume its data; moving it to $backup and starting fresh"
+              systemctl stop glasscoins-node-l2
+              mv /var/lib/glasscoins/node-l2 "$backup"
+              install -d -o glasscoins -g glasscoins /var/lib/glasscoins/node-l2
+              systemctl reset-failed glasscoins-node-l2
+              systemctl start glasscoins-node-l2
+              healthy
+            fi
+          '
+
+      - name: Copy the app, its unit and the Caddy site
+        run: scp -F "$RUNNER_TEMP/deploy-ssh/config" app-l2.tar.gz deploy/glasscoins-app-l2.service deploy/l2.caddy deploy:/tmp/
+
+      - name: Install and restart the app
+        run: |
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
+            set -e
+            pid=$(ss -Hltnp "sport = :3001" | grep -oE "pid=[0-9]+" | head -n 1 | cut -d= -f2)
+            if [ -n "$pid" ] && [ "$(ps -o unit= -p "$pid")" != glasscoins-app-l2.service ]; then
+              echo "port 3001 is held by pid $pid ($(ps -o unit=,args= -p "$pid")); choose another in deploy/glasscoins-app-l2.service and deploy/l2.caddy"
+              exit 1
+            fi
+            install -d -o glasscoins -g glasscoins /opt/glasscoins/app-l2
+            install -d -o glasscoins -g glasscoins /var/lib/glasscoins/app-l2
+            rm -rf /opt/glasscoins/app-l2/*
+            tar xzf /tmp/app-l2.tar.gz -C /opt/glasscoins/app-l2
+            chown -R glasscoins:glasscoins /opt/glasscoins/app-l2
+            install -m 644 /tmp/glasscoins-app-l2.service /etc/systemd/system/glasscoins-app-l2.service
+            rm -f /tmp/app-l2.tar.gz /tmp/glasscoins-app-l2.service
+            systemctl daemon-reload
+            systemctl enable --now glasscoins-app-l2
+            systemctl restart glasscoins-app-l2
+            sleep 2
+            systemctl is-active glasscoins-app-l2
+            curl -fsS -o /dev/null http://127.0.0.2:3001/network.json
+          '
+
+      # The 8443 site is a file of its own under /etc/caddy/sites, imported by
+      # one line in the Caddyfile main's deploy writes. That line is appended
+      # only if it is missing; if Caddy refuses the result, the Caddyfile is
+      # put back byte for byte, the site file removed, and the job fails
+      # without reloading Caddy.
+      - name: Install the Caddy site
+        run: |
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
+            set -e
+            [ -x /usr/local/bin/caddy ] && [ -f /etc/caddy/Caddyfile ] || { echo "Caddy is not set up on this host: deploy main first"; exit 1; }
+            install -d -m 755 /etc/caddy/sites
+            install -m 644 /tmp/l2.caddy /etc/caddy/sites/l2.caddy
+            rm -f /tmp/l2.caddy
+            import="import /etc/caddy/sites/*.caddy"
+            saved=$(mktemp)
+            cp -p /etc/caddy/Caddyfile "$saved"
+            appended=
+            if ! grep -qxF "$import" /etc/caddy/Caddyfile; then
+              printf "\n# The validator-sequenced demo (validator-demo branch) adds its site here.\n%s\n" "$import" >> /etc/caddy/Caddyfile
+              appended=1
+            fi
+            if ! /usr/local/bin/caddy validate --config /etc/caddy/Caddyfile; then
+              cp -p "$saved" /etc/caddy/Caddyfile
+              rm -f /etc/caddy/sites/l2.caddy "$saved"
+              echo "Caddy refused the configuration; the Caddyfile is as it was and nothing was reloaded"
+              exit 1
+            fi
+            rm -f "$saved"
+            [ -n "$appended" ] && echo "appended the import line to /etc/caddy/Caddyfile"
+            systemctl reload-or-restart caddy
+            sleep 2
+            systemctl is-active caddy
+          '
+
+      # The certificate is the first site's, already issued; a short retry
+      # covers the reload.
+      - name: Check HTTPS
+        run: |
+          curl -fsS --retry 10 --retry-delay 3 --retry-all-errors -o /dev/null https://${{ vars.DEPLOY_HOST }}:8443/network.json
+          curl -fsS https://${{ vars.DEPLOY_HOST }}:8443/vrpc/health
+          curl -fsS https://${{ vars.DEPLOY_HOST }}:8443/validator/health
+          curl -fsS https://${{ vars.DEPLOY_HOST }}:8443/courier/health
+          curl -fsS https://${{ vars.DEPLOY_HOST }}:8443/explorer-api/status
+
+      # Whatever happened above, the runner keeps no copy of the deploy key.
+      - name: Remove the ssh key and config
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/deploy-ssh"

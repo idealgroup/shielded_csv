@@ -1,0 +1,69 @@
+# glass_coins_l2.toml for the second node the demo VPS runs
+# (glasscoins-node-l2.service): the validator-sequenced demo network, beside
+# the L1-sequenced one in glass_coins.toml. The DA layer is Mutinynet, under
+# a marker of its own, so the two networks' publications never meet; the
+# funded key is passed as `--secret` from /etc/glasscoins/node-l2.env (the
+# GLASS_L2_DA_SECRET secret). The services bind on the loopback address
+# 127.0.0.2, ports 9280–9330: the host also runs other glasscoins nodes, all
+# on 127.0.0.1 (the first node on 8080–8130, another on 9080–9130), so a
+# collision needs the same address and port, and the deploy refuses to
+# install while any of these ports is held by anything but this node. Caddy
+# serves them over HTTPS on port 8443 of the same
+# address, under /publisher, /vrpc, /archive, /validator, /courier and
+# /explorer-api (deploy/Caddyfile), the paths the second app's network.json
+# names. .github/workflows/deploy-l2.yml puts the keys in place of the
+# L2_* placeholders: the public keys from the L2_VALIDATOR_PUBKEY and
+# L2_PUBLISHER_PUBKEY variables, the secrets from the GLASS_L2_VALIDATOR_SECRET
+# and GLASS_L2_PUBLISHER_SECRET secrets, and installs the result readable by
+# the node's user alone. Never put a real key in this file.
+
+da = "mutinynet"
+uniqueness_window = 200
+max_anchor_age = 100
+# The validator orders sigils into ledger blocks every [validator]
+# block_time_ms, signs each root and receipts, and posts the blocks to
+# Mutinynet afterwards in batches (docs/consensus.md, Sequencing modes).
+sequencing = "validator"
+# Batches are a DA format of their own, so this network scans under its own
+# marker: the L1-sequenced network's bundles are under "5c05".
+marker = "5c06"
+
+[publisher]
+enable = true
+addr = "127.0.0.2:9280"
+# This network's own publisher identity, not the public demo key.
+secret = "L2_PUBLISHER_SECRET"
+pubkey = "L2_PUBLISHER_PUBKEY"
+interval = 5
+data_dir = "/var/lib/glasscoins/node-l2/publisher"
+
+[vrpc]
+enable = true
+addr = "127.0.0.2:9290"
+retention = 400
+data_dir = "/var/lib/glasscoins/node-l2/vrpc"
+
+[archive]
+enable = true
+addr = "127.0.0.2:9300"
+data_dir = "/var/lib/glasscoins/node-l2/archive"
+persist_snapshots = true
+
+[validator]
+enable = true
+addr = "127.0.0.2:9320"
+# This network's own root-signing key, which signs its blocks and receipts
+# and which the second app's network.json pins.
+pubkey = "L2_VALIDATOR_PUBKEY"
+secret = "L2_VALIDATOR_SECRET"
+# The minimum time between ledger blocks, T_L2.
+block_time_ms = 2000
+
+[courier]
+enable = true
+addr = "127.0.0.2:9310"
+data_dir = "/var/lib/glasscoins/node-l2/courier"
+
+[explorer]
+enable = true
+addr = "127.0.0.2:9330"

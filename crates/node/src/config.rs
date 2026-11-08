@@ -397,6 +397,83 @@ mod tests {
     }
 
     /// The shipped example carries reasonable defaults *active*, with only
+    /// The second demo node's config, the validator-sequenced network
+    /// (`deploy/glass_coins_l2.toml`): it parses, runs the mode with its own
+    /// marker and ports beside the first node's, and carries placeholders,
+    /// never keys, where the deploy puts this network's own.
+    #[test]
+    fn the_deployed_l2_config_runs_validator_sequencing_with_placeholder_keys() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/glass_coins_l2.toml");
+        let config: Config = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(config.da.as_deref(), Some("mutinynet"));
+        assert_eq!(config.sequencing.as_deref(), Some("validator"));
+        assert_eq!(config.validator.block_time_ms, Some(2000));
+        assert_eq!(config.marker.as_deref(), Some("5c06"));
+        assert!(
+            config.secret.is_none(),
+            "the DA key comes from the environment"
+        );
+        for (section, enable, addr) in [
+            (
+                "publisher",
+                config.publisher.enable,
+                config.publisher.addr.as_deref(),
+            ),
+            ("vrpc", config.vrpc.enable, config.vrpc.addr.as_deref()),
+            (
+                "archive",
+                config.archive.enable,
+                config.archive.addr.as_deref(),
+            ),
+            (
+                "validator",
+                config.validator.enable,
+                config.validator.addr.as_deref(),
+            ),
+            (
+                "courier",
+                config.courier.enable,
+                config.courier.addr.as_deref(),
+            ),
+            (
+                "explorer",
+                config.explorer.enable,
+                config.explorer.addr.as_deref(),
+            ),
+        ] {
+            assert_eq!(enable, Some(true), "{section} runs");
+            assert!(
+                addr.is_some_and(|addr| addr.starts_with("127.0.0.2:9")),
+                "{section} binds the second loopback address in the 9000s: {addr:?}"
+            );
+        }
+        for dir in [
+            config.publisher.data_dir.as_deref(),
+            config.vrpc.data_dir.as_deref(),
+            config.archive.data_dir.as_deref(),
+            config.courier.data_dir.as_deref(),
+        ] {
+            assert!(dir.unwrap().starts_with("/var/lib/glasscoins/node-l2"));
+        }
+        assert_eq!(
+            config.validator.secret.as_deref(),
+            Some("L2_VALIDATOR_SECRET")
+        );
+        assert_eq!(
+            config.validator.pubkey.as_deref(),
+            Some("L2_VALIDATOR_PUBKEY")
+        );
+        assert_eq!(
+            config.publisher.secret.as_deref(),
+            Some("L2_PUBLISHER_SECRET")
+        );
+        assert_eq!(
+            config.publisher.pubkey.as_deref(),
+            Some("L2_PUBLISHER_PUBKEY")
+        );
+        assert!(config.faucet.addr.is_none(), "no faucet on this network");
+    }
+
     /// situational options commented (`#option = ...`; prose comments use
     /// `# `). Two guarantees: as shipped it parses to a sensible offline
     /// setup, and with every commented option uncommented it parses with the

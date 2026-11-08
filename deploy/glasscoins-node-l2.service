@@ -1,0 +1,19 @@
+[Unit]
+Description=Glass Coins node, validator-sequenced network (publisher, vRPC, archive, validator, courier)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=glasscoins
+Group=glasscoins
+WorkingDirectory=/var/lib/glasscoins/node-l2
+EnvironmentFile=/etc/glasscoins/node-l2.env
+ExecStart=/usr/local/bin/glass-l2 node --config /etc/glasscoins/glass_coins_l2.toml --secret ${GLASS_DA_SECRET}
+Restart=always
+RestartSec=2
+# 65: the data directory cannot be resumed; restarting will not fix it, so
+# stop and leave it to the deploy job, which starts over from fresh data.
+RestartPreventExitStatus=65
+
+[Install]
+WantedBy=multi-user.target
