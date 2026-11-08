@@ -1,8 +1,11 @@
-# Build the glass binary and the web app and roll both out to the demo VPS as
-# systemd services behind Caddy, which serves HTTPS on the bare IP with a
-# Let's Encrypt IP-address certificate: the app at the root and the node's
-# services under /publisher, /vrpc, /archive, /validator and /courier on the
-# same origin.
+# Build the glass binary, the chat-wallet bridge and the web app and roll
+# them out to the demo VPS as systemd services behind Caddy, which serves
+# HTTPS on the bare IP with a Let's Encrypt IP-address certificate: the app at
+# the root, the node's services under /publisher, /vrpc, /archive, /validator
+# and /courier, and the bridge's join-link page under /wallet/, all on the
+# same origin. The bridge's Delta Chat account lives in
+# /var/lib/glasscoins/bridge/dc and is kept across deploys (a first run makes
+# one on the chatmail relay named in deploy/glasscoins-bridge.service).
 # The node goes first, so the browser wallet the app ships, built from the
 # same commit, always meets a node that speaks its format.
 #
@@ -12,23 +15,38 @@
 # the node once more from empty. Any other failure fails the job and leaves
 # the data alone.
 #
-# Repository settings it needs: the DEPLOY_SSH_KEY secret (a private key in
-# root's authorized_keys on the host), the GLASS_DA_SECRET secret (the funded
+# Settings it needs: the DEPLOY_SSH_KEY secret (a private key in root's
+# authorized_keys on the host), the GLASS_DA_SECRET secret (the funded
 # Mutinynet key the publisher pays its DA transactions with) and the
 # DEPLOY_HOST / DEPLOY_HOST_KEY variables (the host's address and its
 # ssh-keyscan line). The runner needs Nix for the wallet's wasm32 C toolchain.
 #
+# Two hosts: the job runs in a GitHub Environment named after the branch's
+# deployment, `web` for main (the web-wallet host, whose settings are the
+# repository-level ones) and `chat-demo` for the chat-demo branch (its own
+# host, with DEPLOY_SSH_KEY, DEPLOY_HOST and DEPLOY_HOST_KEY set on that
+# Environment; GLASS_DA_SECRET falls back to the repository's). An
+# Environment's settings override the repository's for that job only, so
+# one branch's deploy never reaches the other's host. The job's ssh config
+# lives in its own temporary directory and is removed at the end, whatever
+# happened, so a runner that has deployed the other branch cannot send this
+# one to that branch's host. The chat-demo host also runs the chat wallet's
+# bridge and gets the mini-app and the chat wallets' browser counterpart
+# (`npm run build -- --chat`); the web host gets the web wallet.
+#
 # The repository has more than one self-hosted runner. This job runs only on
-# the one labelled `zerosync` (a label set on that runner in the repository's
-# Actions settings), so every deploy of this host is built on the same
-# machine: builds from two machines differ byte for byte, and the node is
-# restarted whenever its binary differs from the one installed. The
-# chat-demo branch's deploy runs on its own runner, labelled `chat-demo`.
+# the one labelled for its host (`zerosync` for the web host, `chat-demo`
+# for the chat-demo host; labels set on the runners in the repository's
+# Actions settings), so every deploy of a host is built on the same machine:
+# builds from two machines differ byte for byte, and the node is restarted
+# whenever its binary differs from the one installed.
 name: Deploy
 
+# Every push to one of these branches deploys it: main and wallet-lib to the
+# web host, chat-demo to its own (the Environment named below). By hand too.
 on:
   push:
-    branches: [main, wallet-lib]
+    branches: [main, wallet-lib, chat-demo]
   workflow_dispatch:
 
 concurrency:
@@ -40,14 +58,18 @@ env:
 
 jobs:
   deploy:
-    runs-on: [self-hosted, zerosync]
+    runs-on: ${{ github.ref_name == 'chat-demo' && fromJSON('["self-hosted", "chat-demo"]') || fromJSON('["self-hosted", "zerosync"]') }}
+    environment: ${{ github.ref_name == 'chat-demo' && 'chat-demo' || 'web' }}
+    env:
+      # The chat-demo host runs the bridge beside the node.
+      CHAT: ${{ github.ref_name == 'chat-demo' && '1' || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p glass-cli
+      - run: cargo build --release -p glass-cli ${CHAT:+-p glass-bridge-bot}
 
       - name: Build the browser wallet
         env:
@@ -60,19 +82,36 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      - name: Build the web app
+      # The chat wallet's mini-app, before the web app's rewrite of
+      # client/network.json: its node calls go through the bridge, which
+      # proxies the node's localhost addresses, on the Mutinynet chain.
+      - name: Build the chat wallet mini-app
+        if: env.CHAT
         working-directory: web
         run: |
           npm ci
+          npm run build:xdc-bridge -- --chain test
+
+      # The web host's wallet asks its server for a captcha and reports
+      # milestones to it; the chat-demo host serves the chat wallets' browser
+      # counterpart, with neither.
+      - name: Build the web app
+        working-directory: web
+        run: |
           sed -i -e 's#http://127.0.0.1:8080#https://${{ vars.DEPLOY_HOST }}/publisher#' \
                  -e 's#http://127.0.0.1:8090#https://${{ vars.DEPLOY_HOST }}/vrpc#' \
                  -e 's#http://127.0.0.1:8100#https://${{ vars.DEPLOY_HOST }}/archive#' \
                  -e 's#http://127.0.0.1:8110#https://${{ vars.DEPLOY_HOST }}/courier#' \
                  -e 's#http://127.0.0.1:8120#https://${{ vars.DEPLOY_HOST }}/validator#' \
-                 -e 's#http://127.0.0.1:8130#https://${{ vars.DEPLOY_HOST }}/explorer-api#' \
-                 -e 's#"chain": "local"#"chain": "test", "metrics": "https://${{ vars.DEPLOY_HOST }}/metrics", "captcha": "https://${{ vars.DEPLOY_HOST }}/create"#' client/network.json
+                 -e 's#http://127.0.0.1:8130#https://${{ vars.DEPLOY_HOST }}/explorer-api#' client/network.json
+          if [ -z "$CHAT" ]; then
+            sed -i -e 's#"chain": "local"#"chain": "test", "metrics": "https://${{ vars.DEPLOY_HOST }}/metrics", "captcha": "https://${{ vars.DEPLOY_HOST }}/create"#' client/network.json
+          else
+            sed -i -e 's#"chain": "local"#"chain": "test"#' client/network.json
+          fi
           cat client/network.json
-          npm run build
+          npm ci
+          npm run build -- ${CHAT:+--chat}
           npm prune --omit=dev
           tar czf ../app.tar.gz dist server.js package.json package-lock.json node_modules
           sed -i 's#https://DEPLOY_HOST#https://${{ vars.DEPLOY_HOST }}#g' ../deploy/Caddyfile ../deploy/glass_coins.toml
@@ -112,6 +151,12 @@ jobs:
         run: |
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
             set -e
+            # The node keeps the demo chain in memory, so it is restarted
+            # only when its binary, config, key or unit changed.
+            changed=0
+            for pair in glass:/usr/local/bin/glass glass_coins.toml:/etc/glasscoins/glass_coins.toml node.env:/etc/glasscoins/node.env glasscoins-node.service:/etc/systemd/system/glasscoins-node.service; do
+              cmp -s "/tmp/glasscoins-node/${pair%%:*}" "${pair#*:}" || changed=1
+            done
             install -m 755 /tmp/glasscoins-node/glass /usr/local/bin/glass
             install -d -o glasscoins -g glasscoins /var/lib/glasscoins/node
             install -d /etc/glasscoins
@@ -130,6 +175,11 @@ jobs:
               journalctl -u glasscoins-node -n 20 --no-pager
               return 1
             }
+            if [ "$changed" = 0 ]; then
+              echo "node unchanged; not restarted"
+              healthy
+              exit 0
+            fi
             systemctl restart glasscoins-node
             if ! healthy; then
               [ "$(systemctl show -p ExecMainStatus --value glasscoins-node)" = 65 ] || exit 1
@@ -142,6 +192,35 @@ jobs:
               systemctl start glasscoins-node
               healthy
             fi
+          '
+
+      - name: Copy the bridge, its mini-app and unit
+        if: env.CHAT
+        run: |
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mkdir -p /tmp/glasscoins-bridge'
+          scp -F "$RUNNER_TEMP/deploy-ssh/config" target/release/glass-bridge web/dist-xdc-bridge/shielded-wallet-bridge.xdc deploy/glasscoins-bridge.service deploy:/tmp/glasscoins-bridge/
+
+      - name: Install and restart the bridge
+        if: env.CHAT
+        run: |
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
+            set -e
+            install -m 755 /tmp/glasscoins-bridge/glass-bridge /usr/local/bin/glass-bridge
+            install -d -o glasscoins -g glasscoins /opt/glasscoins/bridge
+            install -m 644 -o glasscoins -g glasscoins /tmp/glasscoins-bridge/shielded-wallet-bridge.xdc /opt/glasscoins/bridge/shielded-wallet-bridge.xdc
+            install -d -o glasscoins -g glasscoins /var/lib/glasscoins/bridge
+            install -m 644 /tmp/glasscoins-bridge/glasscoins-bridge.service /etc/systemd/system/glasscoins-bridge.service
+            rm -rf /tmp/glasscoins-bridge
+            systemctl daemon-reload
+            systemctl enable --now glasscoins-bridge
+            systemctl restart glasscoins-bridge
+            for _ in $(seq 60); do
+              curl -fs http://127.0.0.1:8142/link >/dev/null && break
+              systemctl is-failed --quiet glasscoins-bridge && break
+              sleep 2
+            done
+            systemctl is-active glasscoins-bridge || { journalctl -u glasscoins-bridge -n 40 --no-pager; exit 1; }
+            journalctl -u glasscoins-bridge -n 5 --no-pager | grep -i "invite link" || true
           '
 
       - name: Copy app, units and Caddyfile
@@ -170,6 +249,9 @@ jobs:
         run: |
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
             set -e
+            # The unit runs /usr/bin/node: the distribution package, on a host
+            # that has none yet.
+            command -v node >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs
             install -d -o glasscoins -g glasscoins /opt/glasscoins/app
             install -d -o glasscoins -g glasscoins /var/lib/glasscoins/app
             rm -rf /opt/glasscoins/app/*
@@ -196,6 +278,7 @@ jobs:
           curl -fsS https://${{ vars.DEPLOY_HOST }}/vrpc/health
           curl -fsS https://${{ vars.DEPLOY_HOST }}/validator/health
           curl -fsS https://${{ vars.DEPLOY_HOST }}/courier/health
+          if [ -n "$CHAT" ]; then curl -fsS -o /dev/null https://${{ vars.DEPLOY_HOST }}/wallet/; fi
 
       # Whatever happened above, the runner keeps no copy of the deploy key.
       - name: Remove the ssh key and config

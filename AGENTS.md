@@ -35,6 +35,9 @@ needs. Edit this file directly; `CLAUDE.md` and `GEMINI.md` are symlinks to it.
 | Change consensus, history, proof serving | [Consensus](docs/consensus.md) | `crates/core/src/{ledger,vrpc,archive}` |
 | Change payments, retries, keys, recovery | [Wallet lifecycle](docs/wallet.md) | `crates/wallet/src/{wallet,service,storage}.rs` |
 | Change the browser wallet app or its deploy | [Web app](web/README.md) | `web/`, `deploy/`, `.github/workflows/deploy.yml` |
+| Change the Delta Chat bot wallet, its mini-app or desktop app | [Chat wallet](docs/chat-wallet.md), [Desktop app](desktop/README.md) | `crates/chat-bot`, `web/xdc`, `desktop/` |
+| Change the Telegram Mini App wallet or its relay bot | [Telegram wallet](docs/telegram-wallet.md) | `web/telegram`, `crates/tg-relay` |
+| Change contacts between browser and Telegram wallets | [Wallet contacts](docs/wallet-contacts.md) | `web/client/src/{courier-inbox,client-wallet}.js` |
 | Change relations / check spec conformance | [Relations](docs/relations.md), [local spec](docs/spec.md), [status and gaps](docs/status.md) | `crates/core/src/relations` |
 | Build, test, or contribute | [Contributing](CONTRIBUTING.md) | `.github/workflows/ci.yml`, `crates/cli/tests` |
 | Configure a harness / maintain skills | [Agent workflow](docs/agent-workflow.md) | `.agents/skills` |

@@ -21,12 +21,28 @@ A Cargo workspace, `crates/*`:
 - `glass-wallet-wasm` — wasm-bindgen bindings (`GlassWallet`) over
   `WalletService` for the browser; `scripts/build-wasm.sh` builds the
   package the web app loads. Empty on native targets.
+- `glass-bridge-bot` — `glass-bridge`, the stateless Delta Chat bridge the
+  chat wallet's mini-app talks through: it proxies the app's node calls and
+  relays sealed messages between wallets. Links the `deltachat` core crate
+  (a git dependency, not on crates.io). See [Chat wallet](chat-wallet.md),
+  "Bridge variant".
+- `glass-chat-bot` — a Delta Chat bot holding a wallet, as a library and the
+  `glass-bot` command: the owner drives it from a webxdc mini-app, bots hand
+  each other requests and coin proofs. The desktop app in `desktop/` (Tauri,
+  its own cargo workspace) runs it in a menu bar item. See [Chat
+  wallet](chat-wallet.md).
+- `glass-tg-relay` — the Telegram wallet's relay bot: mailboxes of sealed
+  messages between Mini Apps, notifications and Telegram's contact picker.
+  See [Telegram wallet](telegram-wallet.md).
 
 Outside the workspace, `web/` is the browser wallet app and block explorer:
 static files that load that package, served by a small Node.js static file
 server. Coin proofs, invites, payment links and the wallet's encrypted backup
 all go through the node's courier, and the explorer reads the node's explorer service ([its
-README](../web/README.md)).
+README](../web/README.md)). The same directory builds the chat wallets: the
+Delta Chat mini-apps (`web/xdc-bridge`, `web/xdc`) and the Telegram Mini App
+(`web/telegram`), which share their screens (`client/src/chat-main.jsx`) and,
+but for the bot variant, the browser wallet's wallet module.
 
 The ledger sits in core rather than node because the relation checkers'
 tests need a real ledger to produce proofs against, and a dev-dependency

@@ -52,11 +52,14 @@ body {
 
 /* A phone on its side: the wallet is laid out upright, and a page cannot
    lock the orientation outside fullscreen, so it asks for upright instead. */
+/* Not while a field is being typed in: the keyboard shrinks the viewport
+   to a landscape shape, and the wallet must stay put under the owner's
+   hands. */
 @media (orientation: landscape) and (pointer: coarse) and (max-height: 520px) {
-    body > * {
+    body:not(:has(input:focus, textarea:focus)) > * {
         display: none !important;
     }
-    body::before {
+    body:not(:has(input:focus, textarea:focus))::before {
         content: "Turn your phone upright";
         position: fixed;
         inset: 0;
@@ -69,7 +72,7 @@ body {
     }
 }
 @media (orientation: landscape) and (pointer: coarse) and (max-height: 520px) and (prefers-color-scheme: dark) {
-    body::before {
+    body:not(:has(input:focus, textarea:focus))::before {
         background: #000;
         color: #fff;
     }
@@ -91,4 +94,38 @@ body {
     50%, 95% {
         opacity: 0;
     }
+}
+
+/* The chat wallet's pastel theme (html.xdc, set by xdc/index.html): the
+   black and white the utilities name become dark plum on pink in light
+   mode and pastel on deep plum in dark mode, the page a soft wash of pink,
+   cream and lilac behind the cards; errors and sent amounts a soft rose,
+   received a soft green. The web wallet keeps its black and white. */
+html.xdc {
+    --color-black: #4a2a5e;
+    --color-white: #fff6fa;
+    --color-red-600: #d4578a;
+    --color-red-400: #f29bc0;
+    --color-green-700: #4e9a6a;
+    --glass-wash: linear-gradient(160deg, #ffe6f1 0%, #fff6d9 48%, #ebe3ff 100%);
+}
+@media (prefers-color-scheme: dark) {
+    html.xdc {
+        --color-black: #2b1d3a;
+        --color-white: #f7e9ff;
+        --color-red-600: #f29bc0;
+        --color-red-400: #f7b9d3;
+        --color-green-700: #8fd4a8;
+        --glass-wash: linear-gradient(160deg, #2a1836 0%, #332446 48%, #231c3d 100%);
+    }
+}
+html.xdc body {
+    background: var(--glass-wash) fixed;
+}
+/* The two fixed accents the ledger rows use in dark mode. */
+html.xdc .dark\:text-\[\#4caf50\] {
+    color: #8fd4a8;
+}
+html.xdc .dark\:text-\[\#f44336\] {
+    color: #f29bc0;
 }

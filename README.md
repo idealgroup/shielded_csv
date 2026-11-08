@@ -81,6 +81,7 @@ balance out of thin air) and no fee handling.
 - [Glass Coins protocol specification](docs/spec.md) — also published as a book: `mdbook serve docs` (see [Contributing](CONTRIBUTING.md))
 - [API.md](API.md) — the services' HTTP endpoints
 - [Architecture](docs/architecture.md) and [implementation status](docs/status.md)
+- [Chat wallet](docs/chat-wallet.md) — the Delta Chat bot frontend: the Shielded Wallet desktop app runs the bot, the owner uses a mini-app inside Delta Chat, bots carry requests and proofs between them
 - [Contributing](CONTRIBUTING.md) — build, test, and review guidance
 - [Agent workflow](docs/agent-workflow.md) — shared context and domain skills for coding agents
 - [Mutinynet](https://mutinynet.com/) — the signet the publishing path is tested on

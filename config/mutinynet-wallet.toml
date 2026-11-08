@@ -1,0 +1,31 @@
+# glass_coins.toml for a wallet (or a chat wallet bot) that uses the demo
+# node on Mutinynet instead of running one: `glass wallet --config
+# config/mutinynet-wallet.toml …` or `glass-bot --config …`. The node's
+# services are behind the demo host's TLS terminator (deploy/Caddyfile); the
+# keys are the demo node's (deploy/glass_coins.toml). No service runs here,
+# so no secrets are needed, and nothing in this file is private.
+
+da = "mutinynet"
+uniqueness_window = 200
+max_anchor_age = 100
+marker = "5c05"
+
+[publisher]
+enable = false
+# The demo publisher's identity: `publish` checks its receipts against it.
+pubkey = "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27"
+
+[validator]
+enable = false
+# The demo validator's root-signing key: proofs are pinned to roots it signs.
+pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
+
+[wallet]
+publisher = "https://89.167.40.38:20000/publisher"
+vrpc = "https://89.167.40.38:20000/vrpc"
+archive = "https://89.167.40.38:20000/archive"
+validator = "https://89.167.40.38:20000/validator"
+# No courier: a chat wallet's requests say "reply in chat". A plain
+# `glass wallet` that wants the demo courier adds
+# courier = "https://89.167.40.38:20000/courier".
+explorer = "https://mutinynet.com"

@@ -14,8 +14,17 @@ import zlib from "node:zlib";
 
 const DIST = "dist";
 const ASSETS = path.join(DIST, "assets");
-const ENTRY = "client/src/main.jsx";
+// `--chat`: the chat wallets' screens (client/src/chat-main.jsx, the UI the
+// Delta Chat and Telegram builds share) as the browser wallet, for a host
+// that serves those wallets' browser counterpart (docs/wallet-contacts.md);
+// by default the web wallet's own (main.jsx).
+const CHAT = process.argv.includes("--chat");
+const ENTRY = CHAT ? "client/src/chat-main.jsx" : "client/src/main.jsx";
 const EXPLORER_ENTRY = "client/src/explorer.jsx";
+// The builds tell themselves apart by these defines: `XDC` and `BRIDGE` are
+// the mini-app's (build-xdc.mjs sets them), `TELEGRAM` the Telegram
+// wallet's, all off here; `CHAT` is on for `--chat`.
+const DEFINES = { XDC: "false", BRIDGE: "false", TELEGRAM: "false", CHAT: CHAT ? "true" : "false" };
 
 fs.rmSync(DIST, { recursive: true, force: true });
 fs.mkdirSync(ASSETS, { recursive: true });
@@ -63,6 +72,7 @@ const { metafile } = await esbuild.build({
     "process.env.NODE_ENV": '"production"',
     QR_WORKER_URL: JSON.stringify(QR_WORKER_URL),
     CAPTCHA_WORKER_URL: JSON.stringify(CAPTCHA_WORKER_URL),
+    ...DEFINES,
   },
   // The interior components carry Next.js's "use client"; a bundle has no use for it.
   logOverride: { "module-level-directive": "silent" },
@@ -111,7 +121,7 @@ await esbuild.build({
   packages: "external",
   jsx: "automatic",
   outfile: prerenderFile,
-  define: { "process.env.NODE_ENV": '"production"' },
+  define: { "process.env.NODE_ENV": '"production"', ...DEFINES },
   logOverride: { "module-level-directive": "silent" },
 });
 const { login: prerendered, walletShell } = await import(path.resolve(prerenderFile));

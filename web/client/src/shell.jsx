@@ -17,6 +17,10 @@ export const TABS = [
   { value: "send", label: "Send" },
 ];
 
+// The currency sign before amounts: ₿ in the web wallet; the mini-app
+// (`XDC`, a build-time define) shows a plain $, the figures unchanged.
+export const SIGN = XDC ? "$" : "₿";
+
 export function formatDigits(amount) {
   return Number(amount).toLocaleString("en-US").replace(/,/g, "\u2009");
 }
@@ -46,10 +50,10 @@ export function pickFile(accept) {
 }
 
 export function formatBtc(amount) {
-  return "₿ " + Number(amount).toLocaleString("en-US").replace(/,/g, " ");
+  return `${SIGN} ` + Number(amount).toLocaleString("en-US").replace(/,/g, " ");
 }
 
-export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
+export function WalletFrame({ tab, dir = 1, onSelect, top, corner = null, cornerLeft = null, foot, children }) {
   // The page never scrolls: the wallet is a block as tall as a small phone's
   // screen allows, centred, so a taller screen pads it above and below rather
   // than stretching it. Each tab's top section, its pane, the tab's own two
@@ -64,6 +68,10 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
             a digit rolling above or below the line must not be cut. */}
         <div className="relative h-[92px] shrink-0 overflow-x-clip">
           {top}
+          {/* Buttons in the top corners (the mini-app's Backup key at the
+              left, its Contacts at the right), on every tab. */}
+          {cornerLeft && <div className="absolute top-0 left-0 z-10">{cornerLeft}</div>}
+          {corner && <div className="absolute top-0 right-0 z-10">{corner}</div>}
         </div>
         <div className="h-2 shrink-0" />
         {children}
@@ -139,9 +147,9 @@ export function Balance({ balance, usd }) {
         className="inline-flex items-center whitespace-nowrap text-[44px] leading-none"
       >
         <span aria-hidden className="w-[calc(1em+0.375rem)] pr-[0.2em] text-right font-semibold tracking-tight">
-          ₿
+          {SIGN}
         </span>
-        <ValueFlash value={balance ?? 0} format={formatDigits} label="Balance in ₿" className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
+        <ValueFlash value={balance ?? 0} format={formatDigits} label={`Balance in ${SIGN}`} className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
       </motion.div>
       <div className="h-5 text-[14px] text-black dark:text-white">{usd}</div>
     </section>
@@ -172,18 +180,23 @@ export function NoTransactions() {
 export const TEXT_ACTION = "h-7! gap-1.5! border-0! px-1.5! text-[12.5px]! font-semibold!";
 
 // Activity's foot: the backup on the left, the explorer on the right, and
-// between them the faucet's Get coins when the network has a faucet.
-export function WalletCorners({ backup, faucet }) {
+// between them the faucet's Get coins when the network has a faucet. The
+// mini-app (`XDC`, a build-time define) has no explorer: the sandbox cannot
+// reach the node; its right corner is `contacts`, opening its address book.
+export function WalletCorners({ backup, faucet = null, contacts = null }) {
   return (
     <>
       {backup}
       {faucet}
-      <PressDepth depth={0} onClick={() => location.assign("/explorer")} className={TEXT_ACTION}>
-        <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
-          <path d={EXPLORE_ICON} />
-        </svg>
-        Explorer
-      </PressDepth>
+      {XDC && contacts}
+      {!XDC && (
+        <PressDepth depth={0} onClick={() => location.assign("/explorer")} className={TEXT_ACTION}>
+          <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
+            <path d={EXPLORE_ICON} />
+          </svg>
+          Explorer
+        </PressDepth>
+      )}
     </>
   );
 }
@@ -208,7 +221,35 @@ const EXPLORE_ICON =
 
 // At the foot, behind a hold: backing up is rare, and holding guards the
 // 12 words against an accidental tap.
-export function BackupWordsButton({ onClick }) {
+export function BackupWordsButton({ onClick, onAbort, compact = false }) {
+  // `compact`: the key, held, for a corner of the frame (the mini-app has it
+  // at the top left of every tab), with "hold" written under it so no one
+  // taps and waits; `onAbort` when it is let go early (a tap), for a hint.
+  // With the depth the pressable buttons have (PressDepth, 4 px): a backing
+  // under the face, which sinks onto it while held.
+  if (compact)
+    return (
+      <span className="relative inline-block pb-[4px]">
+        <span aria-hidden className="absolute inset-x-0 top-[4px] bottom-0 rounded-[9px] bg-black dark:bg-white" />
+        <HoldToConfirm
+          onConfirm={onClick}
+          onAbort={onAbort}
+          duration={1000}
+          resetAfter={600}
+          confirmLabel=""
+          label="Hold for backup"
+          faceClassName="px-0"
+          className="relative h-8! w-8! px-0! transition-transform duration-100 active:translate-y-[4px]"
+        >
+          <span className="flex flex-col items-center leading-none">
+            <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
+              <path d={KEY_ICON} />
+            </svg>
+            <span className="text-[8px] font-semibold tracking-wide uppercase">hold</span>
+          </span>
+        </HoldToConfirm>
+      </span>
+    );
   return (
     <HoldToConfirm
       onConfirm={onClick}
@@ -227,7 +268,7 @@ export function BackupWordsButton({ onClick }) {
   );
 }
 
-const KEY_ICON =
+export const KEY_ICON =
   "M280-400q-33 0-56.5-23.5T200-480q0-33 23.5-56.5T280-560q33 0 56.5 23.5T360-480q0 33-23.5 56.5T280-400Zm0 160q-100 0-170-70T40-480q0-100 70-170t170-70q67 0 121.5 33t86.5 87h352l120 120-180 180-80-60-80 60-85-60h-47q-32 54-86.5 87T280-240Zm0-80q56 0 98.5-34t56.5-86h125l58 41 82-61 71 55 75-75-40-40H435q-14-52-56.5-86T280-640q-66 0-113 47t-47 113q0 66 47 113t113 47Z";
 
 // A new wallet's Activity, as the prerendered shell shows it.

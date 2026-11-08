@@ -206,6 +206,27 @@ record `type ‖ length ‖ value` with type and length in Lightning's BigSize
 | 9 | key | 32 bytes, an x-only public key: on a contact card, its wallet's contact key; on a request sent to a contact, the key that signed it |
 | 11 | signature | 64 bytes, BIP340 by `key` over the request without this record |
 
+A [chat wallet](chat-wallet.md)'s requests use 9 and 11 differently, and add
+13 and 15:
+
+| Type | Field | Value |
+|---|---|---|
+| 9 | reply | UTF-8 Delta Chat invite link (`https://i.delta.chat/#…`): the [bridge](chat-wallet.md#bridge-variant) that reaches the payee's chat wallet |
+| 11 | chat | UTF-8 chat address of the payee (`<id>@telegram.invalid` for a [Telegram wallet](telegram-wallet.md)): where a bridge relays the coin proof |
+| 13 | message key | 32 bytes: the issuer's messaging public key (x-only), [below](#chat-wallet-requests) |
+| 15 | message sig | 64 bytes: a BIP340 signature by the message key over `H(every record but 15)` |
+
+The two layouts were added separately, both on types 9 and 11, and requests of
+both are in use, so a reader tells them apart by content: record 9 is a reply
+when it starts with `https://i.delta.chat/#` and a contact key otherwise;
+record 11 is a chat address when it reads as one (UTF-8, something before an
+`@`, a `.` after it, no whitespace) and a signature otherwise; 13 and 15 are
+the chat layout's. A request with fields of both layouts is refused, written
+or read. A 64-byte signature that happened to read as a chat address, or a key
+that started with the invite prefix, would be misread; neither happens but
+with negligible probability, and the misread request then fails its
+signature rather than verifying as someone else's.
+
 Types appear in strictly increasing order, once each; an unknown even type is
 refused and an unknown odd type skipped, so later versions can add optional
 fields. Every request has one encoding — non-minimal BigSize, out-of-order or
@@ -247,6 +268,22 @@ made the request; whose key it is comes from the card the payer saved.
 Both fields are odd, so a parser that predates them skips them and reads
 the request they were added to; the encoding of a request without them is
 unchanged.
+
+<a id="chat-wallet-requests"></a>**Chat wallet requests.** A chat wallet signs
+its requests with its messaging key, `H(0x08 ‖ seed)` read as a secp256k1
+secret key (`IDSeed::message_privkey`). That is the [account
+backup](#account-backups)'s key: the chat wallets took tag `0x08` for it
+first, their contacts know them by it, so it stays. Chat wallets upload no
+backup; of a seed also used in a wallet that does, a contact holding the
+messaging key's public key can find that backup at the courier, though not
+read it. The signature (BIP340, no auxiliary randomness) is over
+`H(records)`, the request's TLV stream without record 15
+(`PaymentRequest::{sign_chat, chat_signer}`; **protocol format**, pinned in
+tests against a request the chat-demo build wrote). That stream starts with
+type 0 and a backup upload's signed message with tag `0x0a`, so a signature of
+one kind never verifies as the other. The chat wallets also agree secrets
+with this key, the secp256k1 Diffie-Hellman of two messaging keys, to seal what
+their bridge relays ([chat wallet](chat-wallet.md#bridge-variant)).
 
 ## Account backups
 

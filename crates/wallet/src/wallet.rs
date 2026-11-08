@@ -225,6 +225,59 @@ struct Persisted {
     account: AccountRecord,
 }
 
+/// The keyfile format before [`KEYFILE_FORMAT`] 10, which the chat wallets
+/// on the demo still hold (format 9): the same account fields, laid out
+/// flat, with no save count. [`Wallet::from_keyfile`] reads one as the
+/// wallet it is, at revision 0, and the next save writes it in the current
+/// format. Only the layout differs: every field type is the one
+/// [`AccountRecord`] holds, so nothing is converted. Format 9 has no backup
+/// form, so [`Wallet::from_backup`] still takes only the current one.
+#[derive(Serialize, Deserialize)]
+struct PersistedV9 {
+    /// Always 9.
+    format: u32,
+    seed: [u8; 32],
+    index: u32,
+    state_blind: u128,
+    state: AccountState,
+    ratcheted: Vec<Nullifier>,
+    id_accumulator: Digest,
+    addresses_issued: u32,
+    pending: Option<Pending>,
+    proof: AccountValidityProof,
+    entropy: Option<[u8; 16]>,
+    history: Vec<Transfer>,
+    received_coins: Vec<Coin>,
+    sent_coins: Vec<Coin>,
+}
+
+/// The one older keyfile format [`Wallet::from_keyfile`] still reads.
+const KEYFILE_FORMAT_V9: u32 = 9;
+
+impl From<PersistedV9> for Persisted {
+    fn from(v9: PersistedV9) -> Self {
+        Persisted {
+            format: KEYFILE_FORMAT,
+            seed: v9.seed,
+            entropy: v9.entropy,
+            account: AccountRecord {
+                revision: 0,
+                index: v9.index,
+                state_blind: v9.state_blind,
+                state: v9.state,
+                ratcheted: v9.ratcheted,
+                id_accumulator: v9.id_accumulator,
+                addresses_issued: v9.addresses_issued,
+                pending: v9.pending,
+                proof: v9.proof,
+                history: v9.history,
+                received_coins: v9.received_coins,
+                sent_coins: v9.sent_coins,
+            },
+        }
+    }
+}
+
 /// What a wallet's backup holds, encrypted ([`Wallet::seal_backup`]): the
 /// account without the seed.
 #[derive(Serialize, Deserialize)]
@@ -522,6 +575,13 @@ impl Wallet {
     /// contacts ([`IDSeed::contact_key`]).
     pub fn contact_key(&self) -> PrivateKey {
         IDSeed(self.seed).contact_key()
+    }
+
+    /// The chat wallets' messaging key ([`IDSeed::message_privkey`]): signs
+    /// their payment requests and agrees keys with other chat wallets;
+    /// never spends.
+    pub fn message_privkey(&self) -> PrivateKey {
+        IDSeed(self.seed).message_privkey()
     }
 
     /// The current balance.
@@ -1284,10 +1344,24 @@ impl Wallet {
             .expect("wallet serialises")
     }
 
-    /// Parse a wallet from its keyfile bytes.
+    /// Parse a wallet from its keyfile bytes: the current format, or format
+    /// 9 ([`PersistedV9`]), read as the same wallet at revision 0. Both
+    /// start with the format number, so the two layouts are told apart by
+    /// it before either is decoded, and either passes the same checks
+    /// ([`Self::build`]).
     pub fn from_keyfile(bytes: &[u8]) -> Result<Self, WalletError> {
-        glass_core::wire::decode_exact::<Persisted>(bytes)
-            .filter(|p| p.format == KEYFILE_FORMAT)
+        let format =
+            bincode::serde::decode_from_slice::<u32, _>(bytes, bincode::config::standard())
+                .map(|(format, _)| format)
+                .map_err(|_| WalletError::BadKeyfile)?;
+        let persisted = match format {
+            KEYFILE_FORMAT => glass_core::wire::decode_exact::<Persisted>(bytes),
+            KEYFILE_FORMAT_V9 => {
+                glass_core::wire::decode_exact::<PersistedV9>(bytes).map(Persisted::from)
+            }
+            _ => None,
+        };
+        persisted
             .ok_or(WalletError::BadKeyfile)
             .and_then(Self::build)
     }
@@ -3510,6 +3584,110 @@ mod tests {
             Wallet::from_keyfile(&tampered).err(),
             Some(WalletError::BadKeyfile)
         );
+    }
+
+    /// `w`'s keyfile as format 9 laid it out ([`PersistedV9`]).
+    fn v9_keyfile(w: &Wallet) -> Vec<u8> {
+        let Persisted {
+            seed,
+            entropy,
+            account,
+            ..
+        } = glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+        let v9 = PersistedV9 {
+            format: KEYFILE_FORMAT_V9,
+            seed,
+            index: account.index,
+            state_blind: account.state_blind,
+            state: account.state,
+            ratcheted: account.ratcheted,
+            id_accumulator: account.id_accumulator,
+            addresses_issued: account.addresses_issued,
+            pending: account.pending,
+            proof: account.proof,
+            entropy,
+            history: account.history,
+            received_coins: account.received_coins,
+            sent_coins: account.sent_coins,
+        };
+        bincode::serde::encode_to_vec(&v9, bincode::config::standard()).expect("serialises")
+    }
+
+    /// A format-9 keyfile opens as the wallet it held, with its coins,
+    /// history and a sigil awaiting its ratchet, and is written back in the
+    /// current format; it passes the same checks as a current one.
+    #[test]
+    fn a_format_9_keyfile_opens_and_saves_as_the_current_format() {
+        let mut w = wallet(1);
+        w.mint(Value(10)).unwrap();
+        let (_, tx) = pay(&mut w, wallet(2).address(), Value(1));
+        land(&mut w, &mut test_archive(), 1, &tx);
+        w.send(wallet(3).address(), Value(2)).unwrap();
+        w.sign().unwrap();
+        assert!(w.pending_sigil().is_some());
+
+        let old = v9_keyfile(&w);
+        let opened = Wallet::from_keyfile(&old).expect("a format-9 keyfile opens");
+        assert_eq!(opened.revision(), 0);
+        assert_eq!(opened.balance(), w.balance());
+        assert_eq!(opened.history(), w.history());
+        assert_eq!(opened.address(), w.address());
+        assert_eq!(
+            opened.pending_sigil().map(|s| s.nullifier()),
+            w.pending_sigil().map(|s| s.nullifier())
+        );
+        // Saved again, it is a current keyfile: the same wallet but for the
+        // save count, which starts over.
+        let saved: Persisted = glass_core::wire::decode_exact(&opened.to_keyfile()).unwrap();
+        assert_eq!(saved.format, KEYFILE_FORMAT);
+        let mut current: Persisted = glass_core::wire::decode_exact(&w.to_keyfile()).unwrap();
+        current.account.revision = 0;
+        assert_eq!(
+            bincode::serde::encode_to_vec(&saved, bincode::config::standard()).unwrap(),
+            bincode::serde::encode_to_vec(&current, bincode::config::standard()).unwrap()
+        );
+
+        // Checked as any keyfile: a tampered one is refused.
+        let mut v9: PersistedV9 = glass_core::wire::decode_exact(&old).unwrap();
+        v9.index += 1;
+        let tampered = bincode::serde::encode_to_vec(&v9, bincode::config::standard()).unwrap();
+        assert_eq!(
+            Wallet::from_keyfile(&tampered).err(),
+            Some(WalletError::BadKeyfile)
+        );
+        // Other formats, and trailing bytes, are refused.
+        for format in [8, 11] {
+            v9.format = format;
+            v9.index -= u32::from(format == 8);
+            let other = bincode::serde::encode_to_vec(&v9, bincode::config::standard()).unwrap();
+            assert_eq!(
+                Wallet::from_keyfile(&other).err(),
+                Some(WalletError::BadKeyfile)
+            );
+        }
+        let long = [old.as_slice(), &[0]].concat();
+        assert_eq!(
+            Wallet::from_keyfile(&long).err(),
+            Some(WalletError::BadKeyfile)
+        );
+        assert_eq!(
+            Wallet::from_keyfile(&[]).err(),
+            Some(WalletError::BadKeyfile)
+        );
+    }
+
+    /// A keyfile the chat-demo build wrote in format 9 (`glass wallet init`
+    /// and `mint --amount 25`) opens. A throwaway test wallet that never held
+    /// anything but its minted coins, so its seed is no secret.
+    #[test]
+    fn a_keyfile_the_format_9_build_wrote_opens() {
+        let bytes = include_bytes!("../tests/fixtures/test-keyfile-v9.fixture");
+        assert_eq!(bytes[0], 9, "the fixture is a format-9 keyfile");
+        let w = Wallet::from_keyfile(bytes).expect("it opens");
+        assert_eq!(w.balance(), Value(25));
+        let again = Wallet::from_keyfile(&w.to_keyfile()).expect("and reopens once saved");
+        assert_eq!(again.balance(), Value(25));
+        assert_eq!(again.address(), w.address());
     }
 
     /// A keyfile's fields have to agree with each other beyond the seed

@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# The desktop app is its own workspace: it pulls in Tauri (a web view and
+# GTK on Linux) that the library crates' CI should never build.
+exclude = ["desktop/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

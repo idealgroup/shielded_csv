@@ -1,0 +1,29 @@
+[Unit]
+Description=Glass Coins chat-wallet bridge (the Shielded Relay Bot)
+After=network-online.target glasscoins-node.service
+Wants=network-online.target
+
+[Service]
+User=glasscoins
+Group=glasscoins
+WorkingDirectory=/var/lib/glasscoins/bridge
+# BRIDGE_NAME, and on a first run BRIDGE_CHATMAIL (a dcaccount: URL), may be
+# set in /etc/glasscoins/bridge.env; the account itself lives in
+# /var/lib/glasscoins/bridge/dc and is kept across deploys. To carry a
+# bridge over from another machine, copy its account directory there once,
+# and run it in one place only.
+Environment="BRIDGE_NAME=Shielded Relay Bot"
+Environment="BRIDGE_CHATMAIL=dcaccount:https://nine.testrun.org/new"
+EnvironmentFile=-/etc/glasscoins/bridge.env
+ExecStart=/usr/local/bin/glass-bridge \
+    --config /etc/glasscoins/glass_coins.toml \
+    --dc-dir /var/lib/glasscoins/bridge/dc \
+    --xdc /opt/glasscoins/bridge/shielded-wallet-bridge.xdc \
+    --name "${BRIDGE_NAME}" \
+    --chatmail "${BRIDGE_CHATMAIL}" \
+    --listen 127.0.0.1:8142
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

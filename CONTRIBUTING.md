@@ -83,6 +83,19 @@ with Nix; outside Nix, set the documented compiler/header variables.
 loads; CI builds it and the app bundle on every pull request. Report a
 missing toolchain as an unrun check. A build alone is not a browser runtime test.
 
+`npm test` (in `web/`) runs the chat wallet end to end in Node: two apps in
+worker threads on the real wallet module and wasm, a bridge between them
+answering as the Rust bridge does, and the local node under them (started
+from `target/{release,debug}/glass` or `$GLASS_BIN` when none is running). It
+covers what the Rust tests cannot: the app's own cycles, their timing, and the
+hand-over of a proof from the payer's app to the payee's, with an app closed
+and opened again, and one wallet shared by two devices of a profile. It also
+runs the Telegram wallet (`test/telegram.test.mjs`): two Mini Apps on a fake
+Telegram, the real relay bot (built with `cargo build -p glass-tg-relay` when
+no binary is found, or `$TG_RELAY_BIN`) and the same node. The files
+run one at a time, since a file that starts the node stops it at its end. See
+`web/test/` and [the chat wallet guide](docs/chat-wallet.md).
+
 ## Changes and handoffs
 
 1. State the intended behavior and acceptance check. Trace callers across the

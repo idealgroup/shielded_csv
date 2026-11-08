@@ -76,8 +76,10 @@ pub struct WalletArgs {
     command: Commands,
 }
 
-/// The services a wallet talks to, over what the config file says.
-#[derive(Args, Debug)]
+/// The services a wallet talks to, over what the config file says. The
+/// default, every flag unset, is the config file's network: what a bot
+/// beside the node (`glass-bridge`) talks to.
+#[derive(Args, Debug, Default)]
 pub struct NetworkArgs {
     /// Publisher REST endpoint [default: http://127.0.0.1:8080].
     #[arg(long)]

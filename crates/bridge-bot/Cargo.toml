@@ -1,0 +1,31 @@
+[package]
+name = "glass-bridge-bot"
+description = "A stateless Delta Chat bot for in-chat Glass Coins wallets: proxies their network calls to a node and relays requests and proofs between them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "glass-bridge"
+path = "src/main.rs"
+
+[dependencies]
+glass-core.workspace = true
+glass-wallet.workspace = true
+glass-node.workspace = true
+glass-cli = { path = "../cli" }
+deltachat = { git = "https://github.com/chatmail/core", tag = "v2.66.0" }
+# See crates/chat-bot/Cargo.toml: netwatch under iroh needs this feature.
+socket2 = { version = "0.5", features = ["all"] }
+reqwest.workspace = true
+tokio.workspace = true
+# The page that hands out wallet-group join links (`--listen`).
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+base64 = "0.22"
+# A forwarded contact card is a QR picture.
+rqrr = "0.11"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

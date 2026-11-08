@@ -32,7 +32,18 @@ https://DEPLOY_HOST {
 	handle_path /faucet/* {
 		reverse_proxy 127.0.0.1:8140
 	}
+	# The chat wallet's join-link page (the bridge's --listen, on the
+	# chat-demo host), for a screen or a phone: /wallet/ shows a QR that
+	# joins a ready wallet group.
+	redir /wallet /wallet/ permanent
+	handle_path /wallet/* {
+		reverse_proxy 127.0.0.1:8142
+	}
 	handle {
 		reverse_proxy 127.0.0.1:3000
 	}
 }
+
+# Sites of their own installed beside this one (the Telegram wallet on the
+# chat-demo VPS: deploy/telegram.caddy). None elsewhere.
+import /etc/caddy/conf.d/*.caddy

@@ -11,9 +11,31 @@
 //!             delivers the coin proof
 //! 5 amount    u64 big-endian: absent means the payer chooses
 //! 7 memo      UTF-8
+//! ```
+//!
+//! Types 9 to 15 come in one of two layouts, by who made the request:
+//!
+//! ```text
+//! a contact's request (the web wallet's contacts):
 //! 9 key       32 bytes: an x-only contact key (a card's, or its signer's)
 //! 11 signature 64 bytes: BIP340, by `key`, over the request without it
+//!
+//! a chat wallet's request (docs/chat-wallet.md, docs/telegram-wallet.md):
+//! 9 reply     UTF-8 Delta Chat invite link: the bridge that reaches the
+//!             payee's chat wallet
+//! 11 chat     UTF-8 chat address of the payee, for a bridge to relay the
+//!             coin proof to their in-chat wallet
+//! 13 message key 32 bytes: the issuer's messaging public key (x-only)
+//! 15 message sig 64 bytes: BIP340 by the message key over H(every record but 15)
 //! ```
+//!
+//! The two layouts were added separately, both on 9 and 11, and requests of
+//! both are in use, so a reader tells them apart by what records 9 and 11
+//! hold: record 9 is a reply if it starts with the Delta Chat invite prefix
+//! and a key otherwise; record 11 a chat address if it reads as one and a
+//! signature otherwise; records 13 and 15 belong to the chat layout. A
+//! request mixing the two is refused, and so is one this rule would read
+//! back differently from how it was written.
 //!
 //! Types appear in strictly increasing order, at most once each. As in
 //! Lightning and Taproot Assets, an unknown even type is refused and an
@@ -87,6 +109,20 @@ pub struct PaymentRequest {
     pub key: Option<PublicKey>,
     /// `key`'s signature over the request without it ([`Self::signer`]).
     pub signature: Option<Signature>,
+    /// Chat layout: where a payer's chat wallet reaches the payee's, the
+    /// invite link (`https://i.delta.chat/#…`) of the bridge that serves
+    /// them. Optional (odd type): a payer that does not know it skips it.
+    pub reply: Option<String>,
+    /// Chat layout: the payee's own chat address, where a bridge relays the
+    /// coin proof when the payee's wallet runs inside their chat app.
+    pub chat: Option<String>,
+    /// Chat layout: the issuer's messaging public key (x-only), when signed
+    /// ([`Self::sign_chat`]).
+    pub message_key: Option<[u8; 32]>,
+    /// Chat layout: a BIP340 signature by `message_key` over every other
+    /// record ([`Self::chat_signing_message`]). A payer that knows the
+    /// payee's key can tell a request they issued from one a relay forged.
+    pub message_sig: Option<[u8; 64]>,
 }
 
 /// Why a request could not be read or written.
@@ -150,6 +186,18 @@ const TYPE_AMOUNT: u64 = 5;
 const TYPE_MEMO: u64 = 7;
 const TYPE_KEY: u64 = 9;
 const TYPE_SIGNATURE: u64 = 11;
+// The chat layout's records (see the module docs).
+const TYPE_REPLY: u64 = 9;
+const REPLY_PREFIX: &str = "https://i.delta.chat/#";
+const TYPE_CHAT: u64 = 11;
+const TYPE_MESSAGE_KEY: u64 = 13;
+const TYPE_MESSAGE_SIG: u64 = 15;
+
+/// A chat address: one `@`, something on both sides, no whitespace.
+fn is_chat_address(s: &str) -> bool {
+    matches!(s.split_once('@'), Some((user, host)) if !user.is_empty() && host.contains('.'))
+        && !s.chars().any(char::is_whitespace)
+}
 
 /// Lightning's BigSize: 1 byte below `0xfd`, else a marker and the value
 /// big-endian in 2, 4 or 8 bytes.
@@ -205,6 +253,9 @@ fn write_record(out: &mut Vec<u8>, kind: u64, value: &[u8]) {
     out.extend_from_slice(value);
 }
 
+/// Why a request with records of both layouts is refused.
+const MIXED: &str = "a request is a contact's or a chat wallet's, not both";
+
 fn utf8(value: &[u8], what: &'static str) -> Result<String, RequestError> {
     String::from_utf8(value.to_vec()).map_err(|_| RequestError::Malformed(what))
 }
@@ -244,7 +295,64 @@ impl PaymentRequest {
             memo: None,
             key: None,
             signature: None,
+            reply: None,
+            chat: None,
+            message_key: None,
+            message_sig: None,
         }
+    }
+
+    /// Whether this request is in the chat layout: it carries a record only
+    /// that layout has.
+    pub fn is_chat_layout(&self) -> bool {
+        self.reply.is_some()
+            || self.chat.is_some()
+            || self.message_key.is_some()
+            || self.message_sig.is_some()
+    }
+
+    /// What `message_sig` signs: the hash of every record but 15, in the
+    /// chat layout.
+    pub fn chat_signing_message(&self) -> Result<[u8; 32], RequestError> {
+        Ok(glass_core::hash::hash_bytes(&self.records(false)?))
+    }
+
+    /// Sign this chat-layout request with the wallet's messaging key
+    /// (`IDSeed::message_privkey`): `message_key` and `message_sig` set.
+    /// Sign after setting the amount and message, since any later change
+    /// breaks the signature.
+    pub fn sign_chat(&mut self, key: &PrivateKey) -> Result<(), RequestError> {
+        if self.key.is_some() || self.signature.is_some() {
+            return Err(RequestError::Malformed(MIXED));
+        }
+        let keypair = secp256k1::Keypair::from_secret_key(secp256k1::SECP256K1, &key.0);
+        self.message_key = Some(
+            secp256k1::XOnlyPublicKey::from_keypair(&keypair)
+                .0
+                .serialize(),
+        );
+        self.message_sig = None;
+        let message = secp256k1::Message::from_digest(self.chat_signing_message()?);
+        self.message_sig = Some(
+            secp256k1::SECP256K1
+                .sign_schnorr_no_aux_rand(&message, &keypair)
+                .serialize(),
+        );
+        Ok(())
+    }
+
+    /// The messaging key that signed this chat-layout request, when its
+    /// `message_sig` verifies over the rest; `None` for an unsigned or
+    /// altered one.
+    pub fn chat_signer(&self) -> Option<[u8; 32]> {
+        let (key, sig) = (self.message_key?, self.message_sig?);
+        let pubkey = secp256k1::XOnlyPublicKey::from_slice(&key).ok()?;
+        let signature = secp256k1::schnorr::Signature::from_slice(&sig).ok()?;
+        let message = secp256k1::Message::from_digest(self.chat_signing_message().ok()?);
+        secp256k1::SECP256K1
+            .verify_schnorr(&signature, &message, &pubkey)
+            .ok()
+            .map(|()| key)
     }
 
     /// This request signed by `key`, a wallet's contact key: carrying its
@@ -279,6 +387,16 @@ impl PaymentRequest {
 
     /// The bech32m string, lowercase.
     pub fn encode(&self) -> Result<String, RequestError> {
+        let data = self.records(true)?;
+        let hrp = Hrp::parse(self.chain.hrp()).expect("valid human-readable part");
+        bech32::encode::<Bech32m>(hrp, &data).map_err(|_| RequestError::TooLong)
+    }
+
+    /// The TLV stream, with or without the chat layout's signature.
+    fn records(&self, with_message_sig: bool) -> Result<Vec<u8>, RequestError> {
+        if self.is_chat_layout() && (self.key.is_some() || self.signature.is_some()) {
+            return Err(RequestError::Malformed(MIXED));
+        }
         let mut data = Vec::new();
         write_record(&mut data, TYPE_VERSION, &[VERSION]);
         write_record(&mut data, TYPE_ADDRESS, &self.address.to_bytes());
@@ -300,8 +418,27 @@ impl PaymentRequest {
         if let Some(signature) = self.signature {
             write_record(&mut data, TYPE_SIGNATURE, signature.0.as_ref());
         }
-        let hrp = Hrp::parse(self.chain.hrp()).expect("valid human-readable part");
-        bech32::encode::<Bech32m>(hrp, &data).map_err(|_| RequestError::TooLong)
+        if let Some(reply) = &self.reply {
+            if !reply.starts_with(REPLY_PREFIX) {
+                return Err(RequestError::Malformed(
+                    "reply is not a Delta Chat invite link",
+                ));
+            }
+            write_record(&mut data, TYPE_REPLY, reply.as_bytes());
+        }
+        if let Some(chat) = &self.chat {
+            if !is_chat_address(chat) {
+                return Err(RequestError::Malformed("chat is not a chat address"));
+            }
+            write_record(&mut data, TYPE_CHAT, chat.as_bytes());
+        }
+        if let Some(key) = &self.message_key {
+            write_record(&mut data, TYPE_MESSAGE_KEY, key);
+        }
+        if with_message_sig && let Some(sig) = &self.message_sig {
+            write_record(&mut data, TYPE_MESSAGE_SIG, sig);
+        }
+        Ok(data)
     }
 
     /// Read a bech32m request, of any network.
@@ -357,6 +494,10 @@ impl PaymentRequest {
                     request.amount = Some(Value(u64::from_be_bytes(bytes)));
                 }
                 TYPE_MEMO => request.memo = Some(utf8(value, "memo is not UTF-8")?),
+                // A reply link, in the chat layout; else a contact key.
+                TYPE_REPLY if value.starts_with(REPLY_PREFIX.as_bytes()) => {
+                    request.reply = Some(utf8(value, "reply is not UTF-8")?);
+                }
                 TYPE_KEY => {
                     let key = <[u8; 32]>::try_from(value)
                         .ok()
@@ -364,10 +505,28 @@ impl PaymentRequest {
                         .ok_or(RequestError::Malformed("key is not an x-only public key"))?;
                     request.key = Some(key);
                 }
+                // A chat address, in the chat layout; else a signature.
+                TYPE_CHAT if std::str::from_utf8(value).is_ok_and(is_chat_address) => {
+                    request.chat = Some(utf8(value, "chat is not UTF-8")?);
+                }
                 TYPE_SIGNATURE => {
                     let signature = secp256k1::schnorr::Signature::from_slice(value)
                         .map_err(|_| RequestError::Malformed("signature is not 64 bytes"))?;
                     request.signature = Some(Signature(signature));
+                }
+                TYPE_MESSAGE_KEY => {
+                    request.message_key = Some(
+                        value
+                            .try_into()
+                            .map_err(|_| RequestError::Malformed("message key is not 32 bytes"))?,
+                    );
+                }
+                TYPE_MESSAGE_SIG => {
+                    request.message_sig = Some(
+                        value
+                            .try_into()
+                            .map_err(|_| RequestError::Malformed("message sig is not 64 bytes"))?,
+                    );
                 }
                 kind if kind % 2 == 0 => return Err(RequestError::UnknownRequiredType(kind)),
                 _ => {}
@@ -377,6 +536,9 @@ impl PaymentRequest {
             return Err(RequestError::Malformed("no version"));
         }
         request.address = address.ok_or(RequestError::Malformed("no address"))?;
+        if request.is_chat_layout() && (request.key.is_some() || request.signature.is_some()) {
+            return Err(RequestError::Malformed(MIXED));
+        }
         Ok(request)
     }
 
@@ -425,11 +587,39 @@ mod tests {
             memo: Some("coffee".into()),
             key: None,
             signature: None,
+            reply: None,
+            chat: None,
+            message_key: None,
+            message_sig: None,
+        }
+    }
+
+    const INVITE: &str =
+        "https://i.delta.chat/#1234ABCD&v=3&i=xyz&s=abc&a=bot%40nine.testrun.org&n=Bob";
+
+    /// A chat wallet's request: its owner's chat address and the bridge
+    /// that reaches them.
+    fn chat() -> PaymentRequest {
+        PaymentRequest {
+            courier: None,
+            reply: Some(INVITE.into()),
+            chat: Some("alice@nine.testrun.org".into()),
+            ..full()
         }
     }
 
     fn contact_key(seed: u8) -> PrivateKey {
         glass_core::resource::id::IDSeed([seed; 32]).contact_key()
+    }
+
+    fn message_key(seed: u8) -> PrivateKey {
+        glass_core::resource::id::IDSeed([seed; 32]).message_privkey()
+    }
+
+    fn chat_signed(seed: u8) -> PaymentRequest {
+        let mut request = chat();
+        request.sign_chat(&message_key(seed)).unwrap();
+        request
     }
 
     /// Re-encode `data` under `hrp` without any checks, to build invalid
@@ -486,6 +676,16 @@ mod tests {
             full(),
             card,
             full().signed(&contact_key(7)).unwrap(),
+            chat(),
+            PaymentRequest {
+                reply: None,
+                ..chat()
+            },
+            PaymentRequest {
+                chat: None,
+                ..chat()
+            },
+            chat_signed(7),
             PaymentRequest::new(Chain::Main, Address([7; 32])),
         ] {
             let s = request.encode().unwrap();
@@ -543,6 +743,145 @@ mod tests {
         let theirs = full().signed(&mallory).unwrap();
         assert_eq!(theirs.signer(), Some(mallory.derive_pubkey()));
         assert_ne!(theirs.signer(), card.key);
+    }
+
+    /// A chat wallet's request as the chat-demo build wrote it: reply and
+    /// chat on 9 and 11, signed by the messaging key of seed 9 on 13 and 15.
+    /// Computed by that build, so it pins what deployed chat wallets send.
+    const CHAT_DEMO_REQUEST: &str = "tscsv1qqqsqq3q4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4s2zqqqqqqqqqqqq2swpnrdanxvet9p9xksar5wpen5te0dyhxgetvw3sjucmgv96z7ge3xgengs2zgdzzva3axvnxj0tc09azvueav93xxfnp843x7ap9xscxu6twv5h8getnw3e82m3wdaexwfnw84px7cstzeskc6trv4qxu6twv5h8getnw3e82m3wdaexwrfqdtucm9agn72x7e4wg5s06cne785gjtengffguevp78qkh0hjc5dq7sr02xuv6ra4mu73kr2s4k5h6hy2s5ks2n0gvukexz3gc3j9yjet6z7ge427umf9gtgzxt3vcn5g60sqjld9d9uhylnq8jfszck6ngu9gmadt96";
+
+    #[test]
+    fn a_chat_demo_request_reads_and_verifies() {
+        let read = PaymentRequest::decode(CHAT_DEMO_REQUEST).unwrap();
+        let expected = PaymentRequest {
+            courier: None,
+            ..chat()
+        };
+        assert_eq!(read.reply, expected.reply);
+        assert_eq!(read.chat, expected.chat);
+        assert_eq!((read.key, read.signature), (None, None));
+        assert_eq!(
+            read.chat_signer().map(hex::encode).as_deref(),
+            Some("6af98d97a89f946f66ae4520fd6279f1e8892f3342528e6581f1c16bbef2c51a")
+        );
+        assert_eq!(
+            read.message_key,
+            Some(message_key(9).derive_pubkey().to_bytes())
+        );
+        // Written the same way here, byte for byte.
+        let mut again = expected;
+        again.sign_chat(&message_key(9)).unwrap();
+        assert_eq!(again.encode().unwrap(), CHAT_DEMO_REQUEST);
+    }
+
+    #[test]
+    fn only_a_valid_chat_signature_names_its_signer() {
+        let signed = chat_signed(7);
+        assert_eq!(
+            signed.chat_signer(),
+            Some(message_key(7).derive_pubkey().to_bytes())
+        );
+        assert_eq!(chat().chat_signer(), None);
+        // The chat records are signed over too: a bridge cannot send a
+        // payment's proof elsewhere by changing them.
+        for changed in [
+            PaymentRequest {
+                chat: Some("mallory@nine.testrun.org".into()),
+                ..signed.clone()
+            },
+            PaymentRequest {
+                amount: Some(Value(22)),
+                ..signed.clone()
+            },
+            PaymentRequest {
+                message_key: Some(message_key(8).derive_pubkey().to_bytes()),
+                ..signed.clone()
+            },
+        ] {
+            assert_eq!(changed.chat_signer(), None);
+        }
+        // The messaging key is not the contact key: one never verifies as the
+        // other.
+        assert_ne!(
+            message_key(7).derive_pubkey().to_bytes(),
+            contact_key(7).derive_pubkey().to_bytes()
+        );
+    }
+
+    /// The two layouts do not mix, written or read.
+    #[test]
+    fn a_request_is_in_one_layout() {
+        let mixed = PaymentRequest {
+            key: Some(contact_key(7).derive_pubkey()),
+            ..chat()
+        };
+        assert_eq!(mixed.encode(), Err(RequestError::Malformed(MIXED)));
+        let mut unsigned_chat = chat();
+        unsigned_chat.signature = full().signed(&contact_key(7)).unwrap().signature;
+        assert_eq!(
+            unsigned_chat.sign_chat(&message_key(7)),
+            Err(RequestError::Malformed(MIXED))
+        );
+        let address: &[u8] = &[0xab; 32];
+        let key = contact_key(7).derive_pubkey().to_bytes();
+        for stream in [
+            // A contact key on 9, a chat address on 11.
+            records(&[
+                (0, &[0]),
+                (2, address),
+                (9, &key),
+                (11, b"alice@nine.testrun.org"),
+            ]),
+            // A contact key on 9, a messaging key on 13.
+            records(&[(0, &[0]), (2, address), (9, &key), (13, &key)]),
+        ] {
+            assert_eq!(
+                PaymentRequest::decode(&raw("tscsv", &stream)),
+                Err(RequestError::Malformed(MIXED))
+            );
+        }
+    }
+
+    #[test]
+    fn chat_records_are_checked() {
+        for (request, why) in [
+            (
+                PaymentRequest {
+                    reply: Some("https://example.org/#x".into()),
+                    ..chat()
+                },
+                "reply is not a Delta Chat invite link",
+            ),
+            (
+                PaymentRequest {
+                    chat: Some("not an address".into()),
+                    ..chat()
+                },
+                "chat is not a chat address",
+            ),
+        ] {
+            assert_eq!(request.encode(), Err(RequestError::Malformed(why)));
+        }
+        // Read back, a record 9 or 11 that is neither layout's is refused
+        // as the contact layout's.
+        let address: &[u8] = &[0xab; 32];
+        for (kind, value, why) in [
+            (
+                9u64,
+                &b"https://example.org/#x"[..],
+                "key is not an x-only public key",
+            ),
+            (11, &b"alice"[..], "signature is not 64 bytes"),
+            (13, &b"short"[..], "message key is not 32 bytes"),
+            (15, &b"short"[..], "message sig is not 64 bytes"),
+        ] {
+            let s = raw("tscsv", &records(&[(0, &[0]), (2, address), (kind, value)]));
+            assert_eq!(
+                PaymentRequest::decode(&s),
+                Err(RequestError::Malformed(why)),
+                "{s}"
+            );
+        }
     }
 
     /// The key and signature are odd types above every field before them,
@@ -729,7 +1068,7 @@ mod tests {
         // An unknown odd type is skipped.
         let s = raw(
             "tscsv",
-            &records(&[(0, &[0]), (2, address), (13, b"later")]),
+            &records(&[(0, &[0]), (2, address), (17, b"later")]),
         );
         assert_eq!(
             PaymentRequest::decode(&s),

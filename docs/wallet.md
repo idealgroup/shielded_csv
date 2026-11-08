@@ -74,6 +74,7 @@ format** (`crates/core/src/resource/id.rs`, documented side by side there):
 | backup cipher key | `H(0x09 ‖ seed)` | encrypts the backup (XChaCha20-Poly1305) |
 | backup message | `H(0x0a ‖ key ‖ previous ‖ H(backup))` | what a backup upload's signature is over ([Backup and restore](#backup-and-restore)) |
 | contact key | `H(0x0b ‖ seed)` | signs the requests sent to contacts; its public key is on the contact card |
+| messaging key | `H(0x08 ‖ seed)`, the backup key | the chat wallets': signs their payment requests and agrees keys with other chat wallets; never spends ([protocol](protocol.md#chat-wallet-requests)) |
 | request message | `H(0x0c ‖ request)` | what a sent request's signature is over ([payment requests](protocol.md#payment-requests)) |
 
 The ephemeral key at rotation index `i` is the BIP32 child `i` of that master
@@ -203,7 +204,10 @@ keyfile without its pending sigil; it holds an exclusive lock on
 keyfile is **not encrypted**: the seed and the BIP39 entropy are stored in the
 clear, protected only by file permissions (the keyfile and its temporary file
 are created mode 0600, in directories created 0700), and there is no integrity
-check beyond the format version. Anyone who can read the file owns the account,
+check beyond the format version. The current format is 10; a keyfile in
+format 9, as the chat wallets on the demo wrote it (the same fields laid out
+flat, with no save count), still opens, as the same wallet at revision 0, and
+its next save writes format 10 (`PersistedV9`). No other format opens. Anyone who can read the file owns the account,
 so back it up to media with the same protection. The browser wallet stores the
 same bytes as hex in the page's `localStorage`, readable by any script on the
 origin. (The courier backup, below, is encrypted, but holds no seed.) A browser wallet holds a Web Lock for each call into it, and a tab first

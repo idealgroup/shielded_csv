@@ -4,7 +4,13 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "start": "node server.js"
+    "build:xdc": "node build-xdc.mjs",
+    "build:xdc-bridge": "node build-xdc.mjs --bridge",
+    "build:telegram": "node build-xdc.mjs --telegram",
+    "dev:xdc": "node xdc/dev/serve.mjs",
+    "dev:xdc-bridge": "node xdc/dev/serve.mjs --bridge",
+    "start": "node server.js",
+    "test": "node --test --test-concurrency=1 test/*.test.mjs"
   },
   "dependencies": {
     "altcha-lib": "^2.8.0",
@@ -13,6 +19,7 @@
   "devDependencies": {
     "@tailwindcss/cli": "^4.3.3",
     "esbuild": "^0.28.0",
+    "fake-indexeddb": "^6.2.7",
     "jsqr": "1.4.0",
     "motion": "^12.43.0",
     "react": "^19.3.1",

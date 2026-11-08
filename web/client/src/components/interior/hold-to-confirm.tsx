@@ -235,6 +235,10 @@ export type HoldToConfirmProps = {
   releaseRate?: number;
   disabled?: boolean;
   className?: string;
+  /** An accessible name, for a button whose face is an icon alone. */
+  label?: string;
+  /** The sweep face's padding: `px-0` for an icon-only button. */
+  faceClassName?: string;
 };
 
 export function HoldToConfirm({
@@ -248,6 +252,8 @@ export function HoldToConfirm({
   releaseRate = 2.5,
   disabled = false,
   className = "",
+  label,
+  faceClassName = "px-4",
 }: HoldToConfirmProps) {
   const { bind, phase, reset } = useHoldToConfirm({
     onConfirm,
@@ -308,6 +314,7 @@ export function HoldToConfirm({
     <button
       type="button"
       aria-disabled={disabled || committed}
+      aria-label={label}
       aria-describedby={hintId}
       {...bind}
       style={{ touchAction: "manipulation", WebkitTouchCallout: "none" }}
@@ -322,7 +329,7 @@ export function HoldToConfirm({
       <motion.span
         aria-hidden
         style={{ clipPath }}
-        className="absolute inset-0 grid place-items-center bg-black px-4 text-white dark:bg-white dark:text-black"
+        className={`absolute inset-0 grid place-items-center bg-black text-white dark:bg-white dark:text-black ${faceClassName}`}
       >
         <Faces committed={committed} confirmLabel={confirmLabel}>
           {children}

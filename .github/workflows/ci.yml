@@ -54,3 +54,10 @@ jobs:
         run: |
           npm ci
           npm run build
+
+      - name: Build the node the chat wallet tests run against
+        run: cargo build --locked -p glass-cli
+
+      - name: Test the chat wallet end to end
+        working-directory: web
+        run: npm test

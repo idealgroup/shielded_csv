@@ -249,6 +249,28 @@ impl IDSeed {
         )
     }
 
+    /// The chat wallets' **messaging key** (docs/chat-wallet.md): what signs
+    /// their payment requests (records 13 and 15 of the chat layout) and
+    /// agrees shared secrets with other chat wallets, so a relay between
+    /// them can neither forge nor read. It never spends.
+    ///
+    /// ```text
+    /// message_privkey = H(0x08 ‖ seed) = backup_key
+    /// ```
+    ///
+    /// The same key as [`Self::backup_key`], by history rather than design:
+    /// the chat wallets took tag `0x08` for it before the account backup
+    /// took it too, and their contacts know them by this key, so it stays
+    /// what it was. The chat wallets upload no backup. Of a seed also used
+    /// in a wallet that does, a contact holding this public key can find
+    /// that backup at the courier, though not read it (it is encrypted
+    /// under [`Self::backup_cipher_key`]). Each signature is over a message
+    /// of its own kind (a request's records, a backup upload), so one is
+    /// never taken for the other.
+    pub fn message_privkey(&self) -> PrivateKey {
+        self.backup_key()
+    }
+
     /// The symmetric key this seed's account backup is encrypted under:
     ///
     /// ```text

@@ -65,7 +65,7 @@ export function MnemonicInput({ words, onChange, readOnly = false }) {
   // Shown, not entered: numbered words, compact enough for a small phone.
   if (readOnly)
     return (
-      <ol className="grid grid-cols-3 gap-x-3 gap-y-2.5 py-1">
+      <ol className="grid select-text grid-cols-3 gap-x-3 gap-y-2.5 py-1">
         {words.map((word, i) => (
           <li key={i} className="flex items-baseline gap-1.5 text-[15px]">
             <span className="w-5 shrink-0 text-right text-[12px] tabular-nums">{i + 1}</span>
