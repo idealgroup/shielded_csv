@@ -569,6 +569,42 @@ function renderQr(text, size) {
 }
 
 let fittedQr = QR_SIZE;
+const QR_MIN = QR_SIZE * 0.75;
+// The card's frame around the QR: its padding, border and depth, each way.
+const QR_FRAME = 22;
+
+// The side of a QR that fills the room the page leaves it, and the props of
+// the box to put it in. `room` is the page it sits in (its width bounds the
+// QR); the box takes the height left once everything above and below it is
+// laid out, so what the page puts around the QR needs no allowance here. It
+// is no shorter than the smallest QR and its frame: the page scrolls from
+// there. From the last size fitted, so coming back finds that QR already
+// drawn.
+function useQrSize(room) {
+  const [size, setSize] = useState(() => fittedQr);
+  const [slot, setSlot] = useState(null);
+  useLayoutEffect(() => {
+    if (!slot) return;
+    const fit = () => {
+      const height = slot.getBoundingClientRect().height;
+      const { width } = room.current.getBoundingClientRect();
+      // In steps of 8: an animated resize redraws it a few times, not each frame.
+      fittedQr = Math.max(QR_MIN, Math.floor(Math.min(width - QR_FRAME, height - QR_FRAME, 340) / 8) * 8);
+      setSize(fittedQr);
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(slot);
+    observer.observe(room.current);
+    return () => observer.disconnect();
+  }, [slot, room]);
+  const slotProps = {
+    ref: setSlot,
+    className: "flex min-h-0 flex-1 items-center",
+    style: { minHeight: QR_MIN + QR_FRAME },
+  };
+  return [size, slotProps];
+}
 
 // `size`: its side in CSS pixels. A QR drawn before shows at once. Any other
 // shows the placeholder, white with the shield, in the same frame (never the
@@ -1420,7 +1456,7 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
           </Slide>
         )}
         {mode === "invite" && (
-          <Slide key="invite" dir={side}>
+          <Slide key="invite" dir={side} className="flex flex-1 flex-col">
             <InviteQr
               onBack={() => setMode("pad")}
               onReceiverReady={(invoice, room) => {
@@ -1753,24 +1789,10 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onC
   // (dimmed only when there is no request at all, not for that moment).
   const uri = taking !== null || saying !== null ? "" : current ? payUrl(current) : link;
   const asked = editing ? amount.sats : (taking ?? shown?.amount ?? 0);
-  // The QR as large as the page leaves room for: its width, less the card's
-  // frame, and its height, less the message over it and the line under it.
+  // The QR as large as the page leaves room for, between the message over it
+  // and the line under it.
   const qrPage = useRef(null);
-  // From the last size fitted, so coming back finds that QR already drawn.
-  const [qrSize, setQrSize] = useState(() => fittedQr);
-  useLayoutEffect(() => {
-    const el = qrPage.current;
-    const fit = () => {
-      const { width, height } = el.getBoundingClientRect();
-      // In steps of 8: an animated resize redraws it a few times, not each frame.
-      fittedQr = Math.max(QR_SIZE * 0.75, Math.floor(Math.min(width - 22, height - 104, 340) / 8) * 8);
-      setQrSize(fittedQr);
-    };
-    fit();
-    const observer = new ResizeObserver(fit);
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
+  const [qrSize, qrSlot] = useQrSize(qrPage);
   // The pad comes in from the right and the QR back from the left; with
   // reduced motion they only fade.
   const turn = useReducedMotion() ? 0 : editing ? 1 : -1;
@@ -1855,7 +1877,7 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onC
         </AnimatePresence>,
         foot,
       )}
-    <div ref={qrPage} className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+    <div ref={qrPage} className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto">
       <AnimatePresence initial={false} mode="popLayout" custom={turn}>
         {editing ? (
           <Slide key="pad" dir={turn} className="mt-auto flex flex-col gap-2">
@@ -1867,9 +1889,9 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onC
             <Keypad onPress={amount.press} onDone={toggle} />
           </Slide>
         ) : (
-        <Slide key="qr" dir={turn} className="flex flex-col items-center gap-2.5">
+        <Slide key="qr" dir={turn} className="flex flex-1 flex-col items-center gap-2.5">
           {/* The message, as wide as the QR card, its left edge on the card's. */}
-          <div className="flex flex-col gap-2.5">
+          <div className="flex flex-1 flex-col gap-2.5">
             <MessageField
               value={saying ?? shown?.memo ?? ""}
               onDone={(memo) => {
@@ -1881,12 +1903,14 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onC
             />
             {/* While a new amount or message becomes a request, the placeholder,
                 never the request it replaces. */}
-            <QrCanvas
-              text={uri}
-              onClick={() => uri && copy(uri)}
-              label="Copy payment request"
-              size={qrSize}
-            />
+            <div {...qrSlot}>
+              <QrCanvas
+                text={uri}
+                onClick={() => uri && copy(uri)}
+                label="Copy payment request"
+                size={qrSize}
+              />
+            </div>
           </div>
           <div className="flex items-center gap-4 whitespace-nowrap text-[12.5px]">
             <SendToContact contacts={contacts} request={uri ? current : ""} />
@@ -2165,6 +2189,8 @@ function InviteQr({ onBack, onReceiverReady }) {
   const [status, setStatus] = useState("");
   const ready = useRef(onReceiverReady);
   ready.current = onReceiverReady;
+  const room = useRef(null);
+  const [size, slot] = useQrSize(room);
 
   useLayoutEffect(() => {
     const secret = randomToken(18);
@@ -2186,8 +2212,10 @@ function InviteQr({ onBack, onReceiverReady }) {
   }, []);
 
   return (
-    <div className="flex flex-col items-center gap-3">
-      <QrCanvas text={link} onClick={() => copier.copy(link)} label="Copy invite link" size={fittedQr} />
+    <div ref={room} className="flex flex-1 flex-col items-center gap-3">
+      <div {...slot}>
+        <QrCanvas text={link} onClick={() => copier.copy(link)} label="Copy invite link" size={size} />
+      </div>
       {status && <p className="text-center text-[12.5px] text-black dark:text-white">{status}</p>}
       <div className="flex gap-2">
         <PressDepth onClick={onBack}>Back</PressDepth>
