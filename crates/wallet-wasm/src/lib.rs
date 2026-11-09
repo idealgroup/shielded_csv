@@ -1047,17 +1047,30 @@ impl GlassWallet {
         })
     }
 
-    /// Pay `amount` to a fresh throwaway gift account, its proof going to
+    /// A new gift secret: 32 hex digits naming a throwaway account, which
+    /// whoever holds them can sweep. Static. Pay it with `give`; keep it
+    /// first, since a payment made but not confirmed belongs to its account.
+    pub fn gift_secret() -> String {
+        Gift::generate().secret
+    }
+
+    /// Pay `amount` to the gift account `secret` names, its proof going to
     /// this wallet's courier, as `pay` does for `timeout_ms`. Returns
-    /// `{ secret, address, ids, balance, landed }`: `secret` is the 32 hex
-    /// digits that open the gift, for the link; whoever holds it can sweep it.
-    pub async fn give(&self, amount: u64, timeout_ms: u32) -> Result<JsValue, JsValue> {
+    /// `{ ids, balance, landed }`.
+    pub async fn give(
+        &self,
+        secret: String,
+        amount: u64,
+        timeout_ms: u32,
+    ) -> Result<JsValue, JsValue> {
+        let gift = Gift::from_secret(&secret).map_err(error)?;
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
-        let (gift, paid) = service
+        let paid = service
             .borrow_mut()
             .give(
+                &gift,
                 Value(amount),
                 std::time::Duration::from_millis(timeout_ms.into()),
                 |d| sleep(d.as_millis().try_into().unwrap_or(u32::MAX)),
@@ -1066,15 +1079,11 @@ impl GlassWallet {
             .map_err(error)?;
         #[derive(Serialize)]
         struct View {
-            secret: String,
-            address: String,
             ids: Vec<u64>,
             balance: u64,
             landed: bool,
         }
         to_js(&View {
-            secret: gift.secret,
-            address: hex::encode(gift.address.to_bytes()),
             ids: paid.ids,
             balance: service.borrow().balance().0,
             landed: paid.ratcheted.is_some(),

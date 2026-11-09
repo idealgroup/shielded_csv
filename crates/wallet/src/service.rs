@@ -1099,31 +1099,30 @@ impl WalletService {
         self.wallet.ratchet_pending()
     }
 
-    /// Pay `amount` to a fresh [`Gift`] account as an ordinary payment, its
-    /// proof going to this wallet's courier, where the gift account pulls it
-    /// from. Returns the gift to share and the payment, as [`Self::pay`]
-    /// does for `timeout`: with a zero timeout the payment is published and
-    /// left to this wallet's ratchet and delivery.
+    /// Pay `amount` to the [`Gift`] account as an ordinary payment, its proof
+    /// going to this wallet's courier, where the gift account pulls it from;
+    /// as [`Self::pay`] does for `timeout`: with a zero timeout the payment
+    /// is published and left to this wallet's ratchet and delivery. The
+    /// caller makes the gift ([`Gift::generate`]) and keeps it first: a
+    /// payment that fails after it was made still belongs to that account.
     pub async fn give<S, F>(
         &mut self,
+        gift: &Gift,
         amount: Value,
         timeout: Duration,
         sleep: S,
-    ) -> Result<(Gift, Paid), Error>
+    ) -> Result<Paid, Error>
     where
         S: FnMut(Duration) -> F,
         F: Future<Output = ()>,
     {
         let courier = self.network.courier.clone().ok_or(Error::NoDestination)?;
-        let gift = Gift::generate();
-        let to = gift.request(self.network.chain, Some(courier));
         let recipient = Recipient {
-            to,
+            to: gift.request(self.network.chain, Some(courier)),
             amount: Some(amount),
             destination: None,
         };
-        let paid = self.pay(vec![recipient], timeout, sleep).await?;
-        Ok((gift, paid))
+        self.pay(vec![recipient], timeout, sleep).await
     }
 
     /// The service for the account `gift` names, kept in `storage`: the
