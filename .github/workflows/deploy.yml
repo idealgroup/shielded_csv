@@ -159,7 +159,7 @@ jobs:
               rm -f /tmp/caddy
             fi
             id caddy >/dev/null 2>&1 || useradd --system --home-dir /var/lib/caddy --create-home --shell /usr/sbin/nologin caddy
-            install -d -m 755 /etc/caddy
+            install -d -m 755 /etc/caddy /etc/caddy/sites
             install -m 644 /tmp/Caddyfile /etc/caddy/Caddyfile
             install -m 644 /tmp/caddy.service /etc/systemd/system/caddy.service
             rm -f /tmp/Caddyfile /tmp/caddy.service
