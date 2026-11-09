@@ -1100,14 +1100,16 @@ impl WalletService {
     }
 
     /// Pay `amount` to the [`Gift`] account as an ordinary payment, its proof
-    /// going to this wallet's courier, where the gift account pulls it from;
-    /// as [`Self::pay`] does for `timeout`: with a zero timeout the payment
+    /// going to `courier`, where the gift account pulls it from (the courier
+    /// the recipient's app opens the gift at, which may not be this
+    /// wallet's own); as [`Self::pay`] does for `timeout`: with a zero timeout the payment
     /// is published and left to this wallet's ratchet and delivery. The
     /// caller makes the gift ([`Gift::generate`]) and keeps it first: a
     /// payment that fails after it was made still belongs to that account.
     pub async fn give<S, F>(
         &mut self,
         gift: &Gift,
+        courier: String,
         amount: Value,
         timeout: Duration,
         sleep: S,
@@ -1116,7 +1118,6 @@ impl WalletService {
         S: FnMut(Duration) -> F,
         F: Future<Output = ()>,
     {
-        let courier = self.network.courier.clone().ok_or(Error::NoDestination)?;
         let recipient = Recipient {
             to: gift.request(self.network.chain, Some(courier)),
             amount: Some(amount),

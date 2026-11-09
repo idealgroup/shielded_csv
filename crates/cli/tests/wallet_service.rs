@@ -1785,6 +1785,7 @@ async fn pay_resends_a_backlogged_sigil_until_its_timeout() {
 async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
     let nodes = Nodes::start().await;
     let (url, _courier, dir) = nodes.courier_url().await;
+    let courier = url.clone();
     let network = Network {
         courier: Some(url),
         ..nodes.network.clone()
@@ -1815,7 +1816,13 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
     };
     let gift = Gift::generate();
     let paid = alice
-        .give(&gift, Value(4), Duration::from_secs(60), lands(&nodes))
+        .give(
+            &gift,
+            courier.clone(),
+            Value(4),
+            Duration::from_secs(60),
+            lands(&nodes),
+        )
         .await
         .unwrap();
     assert_eq!(alice.balance(), Value(6));
@@ -1882,7 +1889,13 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
     // again, from the saved account, finishes that payment.
     let gift = Gift::generate();
     alice
-        .give(&gift, Value(2), Duration::from_secs(60), lands(&nodes))
+        .give(
+            &gift,
+            courier.clone(),
+            Value(2),
+            Duration::from_secs(60),
+            lands(&nodes),
+        )
         .await
         .unwrap();
     let storage = MemoryStorage::new();
