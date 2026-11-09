@@ -223,13 +223,50 @@ function Row({ children }) {
 }
 
 
-// The annex as its parts, in order: each a token to tap, with what it is.
-// Another account's sigil shows its first bytes; this browser's own are
-// shown field by field.
-function annexParts(bundle, mine) {
+// What the bundle is wrapped in on-chain, in order, as tokens to tap. An
+// annex wraps it in two bytes; a commit-reveal witness holds it in the pushes
+// of the reveal's leaf script, between its signature and its control block.
+function framingParts(bundle) {
+  let offset = 0;
+  return bundle.framing.map((part, i) => {
+    const key = `f-${i}`;
+    switch (part.kind) {
+      case "annex_prefix":
+        return { key, text: part.hex, title: "Annex prefix", meaning: "Marks a Taproot annex (BIP 341)." };
+      case "annex_tag":
+        return { key, text: part.hex, title: "Data tag", meaning: "Application data, which Bitcoin ignores." };
+      case "signature":
+        return { key, hex: part.hex, title: "Reveal signature", meaning: "Signs the reveal's spend of the commit's output, by script path." };
+      case "key":
+        return { key, hex: part.hex, title: "Script key", meaning: "The key the script's signature check is made against." };
+      case "op":
+        return { key, text: part.name, title: part.name, meaning: OPS[part.name] };
+      case "envelope_tag":
+        return { key, text: "glass", title: "Protocol tag", meaning: "Marks the pushes after it as this protocol's data." };
+      case "data": {
+        const from = offset;
+        offset += part.bytes;
+        return { key, text: `${part.bytes} B`, title: "Data push", meaning: `Bytes ${from}–${offset} of the bundle, in one push (a push holds at most 520 bytes).` };
+      }
+      case "control_block":
+        return { key, hex: part.hex, title: "Control block", meaning: "Proves the script is the one the commit's Taproot output committed to." };
+      default:
+        return { key, text: "?", title: "Unknown part", meaning: "A part this explorer does not know." };
+    }
+  });
+}
+
+const OPS = {
+  OP_CHECKSIG: "Checks the signature against the key: all of the script Bitcoin runs.",
+  OP_FALSE: "Pushes nothing, so the OP_IF after it never runs its body.",
+  OP_IF: "Opens a branch that never runs, so the data in it costs nothing to validate.",
+  OP_ENDIF: "Closes the branch.",
+};
+
+// The bundle's own parts, in order. Another account's sigil shows its first
+// bytes; this browser's own are shown field by field.
+function bundleParts(bundle, mine) {
   const parts = [
-    { key: "prefix", text: bundle.annex.prefix, title: "Annex prefix", meaning: "Marks a Taproot annex (BIP 341)." },
-    { key: "tag", text: bundle.annex.tag, title: "Data tag", meaning: "Application data, which Bitcoin ignores." },
     { key: "publisher", hex: bundle.publisher, title: "Publisher key", meaning: "The publisher that signed this bundle." },
     { key: "signature", hex: bundle.signature, title: "Bundle signature", meaning: "The publisher's signature over the whole bundle." },
   ];
@@ -251,11 +288,26 @@ function annexParts(bundle, mine) {
   return parts;
 }
 
-// A transaction's Taproot annex as the node that published it holds it,
-// or null when it does not.
-function Annex({ bundle, mine }) {
-  if (bundle === null) return <p className="mt-2.5 text-[12px]">Annex not held by this node</p>;
-  return <Parts parts={annexParts(bundle, mine)} trailing={`${bundle.bytes} bytes`} />;
+// A transaction's publication as the DA chain carried it, read by the node,
+// or null when the node finds none. An annex holds the bundle after two
+// bytes of framing; a witness is the reveal's input-0 witness, whose leaf
+// script holds it in pushes (the commit before it carries no data, and is
+// not shown).
+function Publication({ bundle, mine }) {
+  if (bundle === null) return <p className="mt-2.5 text-[12px]">Publication not held by this node</p>;
+  const framing = framingParts(bundle);
+  const parts = bundleParts(bundle, mine);
+  if (bundle.carrier === "witness") {
+    return (
+      <>
+        <p className="mt-2.5 text-[12px]">Commit-reveal: the reveal's witness holds the bundle in its script</p>
+        <Parts parts={framing} trailing={`${bundle.bytes} byte script`} />
+        <p className="mt-2.5 text-[12px]">The bundle in those pushes</p>
+        <Parts parts={parts} />
+      </>
+    );
+  }
+  return <Parts parts={[...framing, ...parts]} trailing={`${bundle.bytes} bytes`} />;
 }
 
 // Parts of public data as tappable tokens, each detail the wallet's popover,
@@ -299,7 +351,7 @@ function Parts({ parts, trailing }) {
 }
 
 // One of this wallet's sigils as its parts: the key it spends, alone until
-// it lands, then, from the annex that carried it, the anchor it was made
+// it lands, then, from the bundle that carried it, the anchor it was made
 // against, its state commitment and its signature's two halves.
 function sigilParts(nullifier, bundle) {
   const key = { key: "key", hex: nullifier, title: "Your spent key", meaning: "The one-time key your account spent (the nullifier): it can never be spent again." };
@@ -319,8 +371,8 @@ function sigilParts(nullifier, bundle) {
 }
 
 // One transaction: its id, whether it carries one of this wallet's sigils,
-// and, while `open`, its annex, read when first opened so it opens once,
-// whole. The space above the annex is its own margin, inside the section
+// and, while `open`, its publication, read when first opened so it opens once,
+// whole. The space above the publication is its own margin, inside the section
 // that opens and closes, so closing ends without a jump.
 function Tx({ txid, nullifiers, mine, open }) {
   const [bundle, setBundle] = useState(undefined);
@@ -337,8 +389,8 @@ function Tx({ txid, nullifiers, mine, open }) {
       </div>
       <AnimatePresence initial={false}>
         {open && bundle !== undefined && (
-          <Collapse key="annex">
-            <Annex bundle={bundle} mine={mine} />
+          <Collapse key="publication">
+            <Publication bundle={bundle} mine={mine} />
           </Collapse>
         )}
       </AnimatePresence>
@@ -346,7 +398,7 @@ function Tx({ txid, nullifiers, mine, open }) {
   );
 }
 
-// A row's head that opens its transactions' annexes, with interior's
+// A row's head that opens its transactions' publications, with interior's
 // accordion chevron turning to say so.
 function Opener({ open, onToggle, children }) {
   return (
@@ -361,7 +413,7 @@ function Opener({ open, onToggle, children }) {
 
 // The Shielded CSV blocks (those whose transactions carried sigils), newest
 // first, numbered among themselves, each with its DA height beside it.
-// Tapping a block opens its annex and closes the one open before.
+// Tapping a block opens its publications and closes the one open before.
 function Landed({ blocks, mine, more, onMore }) {
   const [open, setOpen] = useState(null);
   if (!blocks.length) return <Frame><Empty>No sigils have landed yet</Empty></Frame>;
@@ -451,7 +503,7 @@ function Pending({ pending, mine }) {
 // publication index, and that lookup does tell the service the nullifier.
 function Yours({ mine, blocks, pending, focus }) {
   const [found, setFound] = useState({});
-  // The row open (the one the wallet linked to, at first), and the annexes
+  // The row open (the one the wallet linked to, at first), and the publications
   // read for them, by transaction.
   const [open, setOpen] = useState(focus || null);
   const [bundles, setBundles] = useState({});
@@ -483,7 +535,7 @@ function Yours({ mine, blocks, pending, focus }) {
     if (!txid || txid in bundles) return;
     get(`/bundle/${txid}`).then((read) => setBundles((all) => ({ ...all, [txid]: read })), () => {});
   }, [txid]);
-  // Landed, it opens once its annex is read; on its way, at once with its
+  // Landed, it opens once its publication is read; on its way, at once with its
   // key, and stays open as it lands, its parts filling in.
   const shownBare = useRef(new Set());
   const ready = (n) => {

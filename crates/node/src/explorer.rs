@@ -22,14 +22,15 @@
 //!   it sent and no scanned block holds yet as `{ txids, nullifiers }`
 //!   (`txids` empty until it is broadcast), or `null`. Both empty without a
 //!   co-located publisher.
-//! - `GET /bundle/{txid}` — the Taproot annex a transaction of this
-//!   publisher's carried, decoded: `{ annex: { prefix, tag }, publisher,
-//!   signature, groups: [{ anchor, count, sigils: [{ nullifier, commitment,
-//!   signature }] }], bytes }`, hex throughout, `bytes` the annex length.
-//!   `annex.prefix` and `tag` are the constant framing this node publishes
-//!   with, not read back from the transaction. From the co-located
-//!   publisher's log, so `404` for a transaction it did not send, or without
-//!   a publisher.
+//! - `GET /bundle/{txid}` — the publication a DA transaction carried,
+//!   decoded: `{ carrier, framing, publisher, signature, groups: [{ anchor,
+//!   count, sigils: [{ nullifier, commitment, signature }] }], bytes }`, hex
+//!   throughout. `carrier` is `annex` or `witness`; `framing` the parts
+//!   around the bundle in transaction order (see `da::annex::FramingPart`);
+//!   `bytes` the annex's or the leaf script's length. On Mutinynet read from
+//!   the chain, so `404` for a transaction without our marker or
+//!   publication, `502` if the backend cannot be read; on the memory DA from
+//!   the publisher's log, shown as an annex.
 //! - `GET /publication/{nullifier}`, `GET /publications/{root}` — the
 //!   publication index's lookups, as the vRPC and archive serve them.
 
