@@ -286,6 +286,46 @@ everything PCD-shaped here, nothing *enforces* these derivations (`Sigil::verify
 only checks a signature by whatever key signed); this makes the data flow carry the
 right witnesses for a real circuit.
 
+## Gifts
+
+A gift hands a coin to someone who has no wallet yet, or has one but no
+address to give. It is an ordinary payment to a throwaway account, and a link
+that carries the account's secret.
+
+- `Gift::generate` makes a 16-byte secret (32 hex digits). The account is the
+  one its 12 BIP39 words derive (`Wallet::from_mnemonic`), bound to the
+  genesis root so that the secret alone derives it again. Its first
+  address is the gift's address; the account's first spend therefore proves its
+  key unspent over the whole history, a longer range than a wallet bound at a
+  recent root needs.
+- `WalletService::give(gift, courier, amount, ..)` pays that address with `pay`:
+  the proof goes to the courier, as it does for any payee, where the gift
+  account pulls its address's mailbox. The caller makes and keeps the gift
+  first, since a payment made but not confirmed published still belongs to that
+  account.
+- The giver sends the recipient the secret, in a link (the web app puts it in
+  the URL fragment, never the query, so it reaches no server or log) or its
+  QR.
+- `WalletService::open_gift` derives the account from the secret (or opens its
+  saved keyfile), and `sweep(to, ..)` pulls the coin from the courier, verifies
+  it as `receive` does, and pays the whole balance to the request `to`, a fresh
+  address of the recipient's wallet, which then receives it as any payment. A
+  wallet that already exists is therefore never replaced: the gift comes
+  into it as one more received coin, and one with no wallet makes one first. The
+  sweep is an ordinary payment, so it needs the publisher and lands as a sigil.
+  Keep the gift account's storage until `sweep` reports it delivered: called
+  again after an interruption, `sweep` finishes the payment already signed
+  (publish, ratchet, deliver) and never signs the account's state twice.
+
+**Treat a gift like cash.** The giver keeps the secret until the recipient
+sweeps, so the giver can spend the coin again in that window, and the recipient
+can lose the race; and anyone who reads the link (a messenger's server, a
+shared screen) can sweep first, since the secret is the only thing that
+authorises the account. The first sweep to land wins, and nothing in the
+protocol shows who held the secret. The courier sees the gift account's
+address and its proof in plaintext, like any payee's. Send only small amounts
+this way, and by a channel you trust.
+
 ## Requests from contacts
 
 A contact is a name and a payment request of theirs for any amount, which
