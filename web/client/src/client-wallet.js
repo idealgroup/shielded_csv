@@ -308,7 +308,7 @@ function backupError() {
   return backupFailure;
 }
 
-// Create, an invite or a page opening the stored wallet takes it as the
+// Create, a gift link or a page opening the stored wallet takes it as the
 // user's: it is backed up, and no restore replaces it. Whether it was still
 // unused: another tab may have taken this browser's wallet first, or restored
 // another over it, and then that is the wallet open here.
@@ -555,7 +555,7 @@ async function saveKeyfile() {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-// A new wallet, unused until Create or an invite takes it (`takeWallet`): on
+// A new wallet, unused until Create or a gift link takes it (`takeWallet`): on
 // the login screen it is made before the user chooses (`ahead`). `mint`:
 // whether it gets the starting coins.
 async function createWallet({ ahead = false, mint = true } = {}) {
@@ -887,6 +887,92 @@ async function importProof(file) {
   return receive(text);
 }
 
+// Gifts: a throwaway account the giver pays and whose secret travels in a
+// link (docs/wallet.md#gifts). Both sides use the network's own courier, the
+// one a link's reader has too, not the one this browser chose.
+const PENDING_GIFT_KEY = "glass_pending_gift";
+const GIFT_SECRET = /^[0-9a-f]{32}$/i;
+// How long a gift is waited for: the giver's payment has to land first.
+const GIFT_WAIT_MS = 15 * 60 * 1000;
+const GIFT_RETRY_MS = 5000;
+
+function isGiftSecret(value) {
+  return GIFT_SECRET.test(String(value || ""));
+}
+
+// Pay `sats` to a new gift account; returns its secret. Published at once, the
+// background cycle delivers the proof. A payment made but not confirmed
+// published still counts: the secret is the link to hand out.
+async function giveGift(sats) {
+  const amount = Number(sats || 0);
+  if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("an amount is required");
+  if (!DEFAULT_COURIER) throw new Error("This network has no courier to send a gift through");
+  await ensureReady();
+  const secret = GlassWallet.gift_secret();
+  const before = await transferCount();
+  try {
+    await serialized(() => requireWallet().give(secret, DEFAULT_COURIER, BigInt(amount), 0));
+  } catch (e) {
+    if ((await transferCount().catch(() => before)) <= before) throw e;
+  }
+  return secret;
+}
+
+// The gift this browser opened a link for and has not finished sweeping, so a
+// reload carries on (its account's keyfile is kept beside it until delivered).
+function pendingGift() {
+  try {
+    const secret = localStorage.getItem(PENDING_GIFT_KEY);
+    return isGiftSecret(secret) ? secret : null;
+  } catch {
+    return null;
+  }
+}
+
+const claiming = new Map();
+
+// Sweep the gift `secret` into the open wallet and credit it. `onProgress`
+// hears "waiting" (the gift has not arrived) and "sweeping". Retries until
+// the gift arrives or is waited for long enough. One claim per secret.
+function claimGift(secret, onProgress = () => {}) {
+  if (!claiming.has(secret)) {
+    claiming.set(
+      secret,
+      sweepGift(secret, onProgress).finally(() => claiming.delete(secret)),
+    );
+  }
+  return claiming.get(secret);
+}
+
+async function sweepGift(secret, onProgress) {
+  await ensureReady();
+  try {
+    localStorage.setItem(PENDING_GIFT_KEY, secret);
+  } catch {}
+  const request = takeIssuedRequest() ?? (await createLightningInvoice()).encoded_invoice;
+  const deadline = Date.now() + GIFT_WAIT_MS;
+  for (;;) {
+    try {
+      onProgress("sweeping");
+      const { delivered } = await GlassWallet.sweep_gift({ ...network, courier: DEFAULT_COURIER }, secret, request, 120_000);
+      if (delivered) break;
+    } catch (e) {
+      if (Date.now() > deadline) {
+        if (/holds no coin/.test(String(e?.message || e))) localStorage.removeItem(PENDING_GIFT_KEY);
+        throw new Error(/holds no coin/.test(String(e?.message || e)) ? "This gift was swept already, or has not arrived" : e?.message || String(e));
+      }
+      onProgress("waiting");
+    }
+    await new Promise((resolve) => setTimeout(resolve, GIFT_RETRY_MS));
+  }
+  try {
+    localStorage.removeItem(PENDING_GIFT_KEY);
+  } catch {}
+  // The coin is in this wallet's courier now; the background cycle would
+  // pull it, this shows it at once.
+  await serialized(() => requireWallet().receive()).catch(() => {});
+}
+
 ensureReady().catch(() => {});
 
 export {
@@ -904,6 +990,9 @@ export {
   transferCount,
   createWallet,
   faucetRequest,
+  giveGift,
+  isGiftSecret,
+  pendingGift,
   restoreKeyfile,
   saveKeyfile,
   getBalance,
@@ -914,6 +1003,7 @@ export {
   initialize,
   parseRequest,
   announce,
+  claimGift,
   contactRequest,
   sendRequest,
   pay,

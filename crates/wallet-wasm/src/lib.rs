@@ -1061,6 +1061,7 @@ impl GlassWallet {
     pub async fn give(
         &self,
         secret: String,
+        courier: String,
         amount: u64,
         timeout_ms: u32,
     ) -> Result<JsValue, JsValue> {
