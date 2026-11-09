@@ -1017,6 +1017,7 @@ fn spawn_servers<D>(
     set: &mut JoinSet<std::io::Result<()>>,
     services: &Services<D>,
     s: &Settings,
+    chain_bundles: Option<explorer::BundleSource>,
 ) -> std::io::Result<()>
 where
     D: NullifierDa + Send + 'static,
@@ -1101,13 +1102,17 @@ where
                 PubHandle::Pruned(p) => explorer::pending_from(p),
                 PubHandle::Full(p) => explorer::pending_from(p),
             });
-        let bundles = services
-            .publisher
-            .as_ref()
-            .map(|handle| match handle.clone() {
-                PubHandle::Pruned(p) => explorer::bundles_from(p),
-                PubHandle::Full(p) => explorer::bundles_from(p),
-            });
+        // The DA chain's transactions when the backend has them, else the
+        // publisher's log.
+        let bundles = chain_bundles.or_else(|| {
+            services
+                .publisher
+                .as_ref()
+                .map(|handle| match handle.clone() {
+                    PubHandle::Pruned(p) => explorer::bundles_from(p),
+                    PubHandle::Full(p) => explorer::bundles_from(p),
+                })
+        });
         let router = explorer::router(
             services.index.clone(),
             s.marker.to_string(),
@@ -1214,7 +1219,7 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
     spawn_scan(services.clone(), da);
 
     let mut set = JoinSet::new();
-    spawn_servers(&mut set, &services, &settings)?;
+    spawn_servers(&mut set, &services, &settings, None)?;
     join_servers(set).await
 }
 
@@ -1250,7 +1255,12 @@ async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
     spawn_scan(services.clone(), da);
 
     let mut set = JoinSet::new();
-    spawn_servers(&mut set, &services, &settings)?;
+    spawn_servers(
+        &mut set,
+        &services,
+        &settings,
+        Some(explorer::bundles_from_chain(da)),
+    )?;
     join_servers(set).await
 }
 

@@ -73,7 +73,8 @@ const _: () = assert!(96 + 161 * crate::publisher::MAX_BUNDLE_SIGILS <= MAX_DATA
 const KEY_SPEND_WITNESS_WEIGHT: Weight = Weight::from_wu(66);
 
 /// Where a publication carries its payload: the `da_publish` setting.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Carrier {
     /// In the input-0 annex of one transaction (`da_publish = "annex"`).
     #[default]
@@ -210,6 +211,19 @@ impl AnnexDa {
     /// The chain backend configured in [`new`](AnnexDa::new).
     pub fn backend(&self) -> &BitcoinNetwork {
         &self.backend
+    }
+
+    /// The publication in transaction `txid`, read from the chain: which
+    /// carrier it used and its bytes as mined, whatever this node's own
+    /// carrier is. `None` unless the transaction exists, has our txid marker
+    /// and carries a publication. An RPC backend needs the block hash (or
+    /// `txindex=1`) to find a confirmed transaction, which this does not pass.
+    pub async fn carried(&self, txid: Txid) -> Result<Option<Carried>, DaError> {
+        if !txid_matches_marker(&txid, &self.marker_prefix) {
+            return Ok(None);
+        }
+        let tx = self.backend.transaction(txid, None).await?;
+        Ok(tx.as_ref().and_then(carried))
     }
 
     /// Fetch spendable outputs for the publisher address, mempool-aware:
@@ -687,23 +701,104 @@ fn txid_matches_marker(txid: &Txid, marker: &[u8]) -> bool {
     bytes.starts_with(marker)
 }
 
-/// Recover our payload from a transaction's input 0: its annex, if it carries
-/// our framing (`ANNEX_PREFIX || ANNEX_DATA_TAG || data`), else its leaf
-/// script, if that is our [`envelope`]. Returns `None` for anything else.
-/// Publications are identified by their txid marker prefix (see the scanner);
-/// neither carrier is versioned itself.
-fn extract_payload(tx: &Transaction) -> Option<Vec<u8>> {
+/// A publication read back from its transaction: which carrier held it, the
+/// framing around the payload in order, and the payload itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Carried {
+    pub carrier: Carrier,
+    pub framing: Vec<FramingPart>,
+    pub payload: Vec<u8>,
+    /// The carrying element's length: the annex, or the envelope leaf script.
+    pub bytes: usize,
+}
+
+/// One element of what surrounds a payload on-chain, in transaction order.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FramingPart {
+    /// The annex prefix byte.
+    AnnexPrefix { hex: String },
+    /// The annex data tag; the payload follows it.
+    AnnexTag { hex: String },
+    /// The script-path signature, the witness's first element.
+    Signature { hex: String },
+    /// The envelope leaf script's key.
+    Key { hex: String },
+    /// One of the leaf script's opcodes.
+    Op { name: &'static str },
+    /// The envelope's protocol tag push.
+    EnvelopeTag { hex: String },
+    /// One data push: `bytes` of the payload, whose bytes are not repeated.
+    Data { bytes: usize },
+    /// The control block, the witness's last element.
+    ControlBlock { hex: String },
+}
+
+/// Read our publication from a transaction's input 0: its annex, if it
+/// carries our framing (`ANNEX_PREFIX || ANNEX_DATA_TAG || data`), else its
+/// leaf script, if that is our [`envelope`]. Returns `None` for anything
+/// else. Publications are identified by their txid marker prefix (see the
+/// scanner); neither carrier is versioned itself.
+fn carried(tx: &Transaction) -> Option<Carried> {
     let witness = &tx.input.first()?.witness;
     let annex = witness.taproot_annex().and_then(|annex| {
         let (header, payload) = annex.split_at_checked(2)?;
-        (header[0] == ANNEX_PREFIX && header[1] == ANNEX_DATA_TAG).then(|| payload.to_vec())
+        (header[0] == ANNEX_PREFIX && header[1] == ANNEX_DATA_TAG).then(|| Carried {
+            carrier: Carrier::Annex,
+            framing: vec![
+                FramingPart::AnnexPrefix {
+                    hex: hex::encode([header[0]]),
+                },
+                FramingPart::AnnexTag {
+                    hex: hex::encode([header[1]]),
+                },
+            ],
+            payload: payload.to_vec(),
+            bytes: annex.len(),
+        })
     });
     annex.or_else(|| {
         let leaf = witness
             .taproot_leaf_script()
             .filter(|leaf| leaf.version == LeafVersion::TapScript)?;
-        envelope::payload(leaf.script)
+        let envelope = envelope::parse(leaf.script)?;
+        let op = |name| FramingPart::Op { name };
+        let mut framing = vec![
+            FramingPart::Signature {
+                hex: hex::encode(witness.nth(0)?),
+            },
+            FramingPart::Key {
+                hex: hex::encode(envelope.key),
+            },
+            op("OP_CHECKSIG"),
+            op("OP_FALSE"),
+            op("OP_IF"),
+            FramingPart::EnvelopeTag {
+                hex: hex::encode(envelope::TAG),
+            },
+        ];
+        framing.extend(
+            envelope
+                .pushes
+                .iter()
+                .map(|push| FramingPart::Data { bytes: push.len() }),
+        );
+        framing.push(op("OP_ENDIF"));
+        framing.push(FramingPart::ControlBlock {
+            hex: hex::encode(witness.last()?),
+        });
+        Some(Carried {
+            carrier: Carrier::Witness,
+            framing,
+            payload: envelope.pushes.concat(),
+            bytes: leaf.script.len(),
+        })
     })
+}
+
+/// Recover our payload from a transaction, from either carrier.
+fn extract_payload(tx: &Transaction) -> Option<Vec<u8>> {
+    carried(tx).map(|carried| carried.payload)
 }
 
 /// Sign every input of `tx` as a Taproot key-path spend. Input 0 carries the
@@ -1127,6 +1222,71 @@ mod tests {
         other.input[0].witness =
             Witness::from_slice(&[&parts[0][..], plain.as_bytes(), &parts[2][..]]);
         assert_eq!(extract_payload(&other), None);
+    }
+
+    /// The carrier and framing come from the transaction, in order: the annex
+    /// as its two bytes, the witness as signature, leaf script tokens (the
+    /// data in pushes of at most 520 bytes) and control block.
+    #[test]
+    fn carried_names_the_carrier_and_lays_out_its_framing() {
+        let da = offline_da("");
+        let payload = [0x42u8; 1100];
+
+        let annex = carried(&da.build_annex_tx(&payload, fake_utxos(1)).unwrap()).unwrap();
+        assert_eq!(annex.carrier, Carrier::Annex);
+        assert_eq!(
+            annex.framing,
+            [
+                FramingPart::AnnexPrefix { hex: "50".into() },
+                FramingPart::AnnexTag { hex: "00".into() },
+            ]
+        );
+        assert_eq!((annex.payload.len(), annex.bytes), (1100, 1102));
+
+        let (_, reveal) = da
+            .build_commit_reveal(&payload, fake_utxos(1))
+            .expect("build");
+        let witness = carried(&reveal).unwrap();
+        assert_eq!(witness.carrier, Carrier::Witness);
+        assert_eq!(witness.payload, payload);
+        let kinds: Vec<&str> = witness
+            .framing
+            .iter()
+            .map(|part| match part {
+                FramingPart::Signature { .. } => "sig",
+                FramingPart::Key { .. } => "key",
+                FramingPart::Op { name } => name,
+                FramingPart::EnvelopeTag { .. } => "tag",
+                FramingPart::Data { .. } => "data",
+                FramingPart::ControlBlock { .. } => "control",
+                _ => "annex",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "sig",
+                "key",
+                "OP_CHECKSIG",
+                "OP_FALSE",
+                "OP_IF",
+                "tag",
+                "data",
+                "data",
+                "data",
+                "OP_ENDIF",
+                "control"
+            ]
+        );
+        let sizes: Vec<usize> = witness
+            .framing
+            .iter()
+            .filter_map(|part| match part {
+                FramingPart::Data { bytes } => Some(*bytes),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sizes, [520, 520, 60]);
     }
 
     /// Full round-trip against Mutinynet: publish a payload, wait for it to be
