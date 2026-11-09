@@ -44,7 +44,7 @@ use crate::storage::{Storage, StorageError};
 use crate::transport::SharedTransport;
 use crate::validator::{AttestError, ValidatorClient};
 use crate::vrpc::VrpcClient;
-use crate::{CoinCode, CoinProof, Direction, Transfer, Wallet, WalletError};
+use crate::{CoinCode, CoinProof, Direction, Status, Transfer, Wallet, WalletError};
 use glass_core::account::BalanceError;
 use glass_core::claim::sigil::{Nullifier, verify_receipt};
 use glass_core::hash::{Digest, ZERO_DIGEST, hash_bytes};
@@ -469,6 +469,10 @@ pub enum Error {
     },
     /// A handoff file could not be read or written.
     Io(std::io::Error),
+    /// A gift secret that is not 32 hex digits.
+    BadGift,
+    /// The gift account holds no coin and has paid nothing out.
+    NothingToSweep,
 }
 
 impl std::fmt::Display for Error {
@@ -559,6 +563,12 @@ impl std::fmt::Display for Error {
                  reaches it"
             ),
             Error::Io(e) => write!(f, "handoff file: {e}"),
+            Error::BadGift => write!(f, "a gift secret is 32 hex digits"),
+            Error::NothingToSweep => write!(
+                f,
+                "the gift account holds no coin: it was swept already, or its proof has not \
+                 reached the courier yet"
+            ),
             Error::BadHandoff => write!(
                 f,
                 "the handoff is neither a coin code (from the sender's `create-coin`) nor a coin \
@@ -707,6 +717,68 @@ pub const ANNOUNCEMENTS_KEPT: usize = 50;
 
 /// How long [`WalletService::pay`] waits between asks for its sigil.
 const POLL: Duration = Duration::from_secs(5);
+
+/// A gift account: a throwaway account whose 16-byte secret travels to the
+/// recipient in a link. The account is the one the secret's 12 BIP39 words
+/// derive, bound to the genesis root so that nothing but the secret is needed
+/// to derive it again; its first address is where the gift is paid.
+///
+/// Whoever holds the secret holds the gift: the giver keeps it until the
+/// recipient sweeps, so the giver can spend the gift again, and anyone who
+/// reads the secret on the way can sweep first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gift {
+    /// The secret as 32 hex digits.
+    pub secret: String,
+    /// The account's first address.
+    pub address: Address,
+}
+
+impl Gift {
+    /// A fresh gift account.
+    pub fn generate() -> Self {
+        let mut rng: rand::rngs::StdRng = rand::make_rng();
+        let entropy: [u8; 16] = rand::RngExt::random(&mut rng);
+        Self::from_secret(&hex::encode(entropy)).expect("32 hex digits")
+    }
+
+    /// The gift account `secret` names.
+    pub fn from_secret(secret: &str) -> Result<Self, Error> {
+        let secret = secret.to_ascii_lowercase();
+        let address = Self::wallet(&secret)?.address();
+        Ok(Self { secret, address })
+    }
+
+    fn wallet(secret: &str) -> Result<Wallet, Error> {
+        let entropy = hex::decode(secret)
+            .ok()
+            .filter(|e| e.len() == 16)
+            .ok_or(Error::BadGift)?;
+        let mnemonic = bip39::Mnemonic::from_entropy(&entropy).map_err(|_| Error::BadGift)?;
+        let mut rng: rand::rngs::StdRng = rand::make_rng();
+        Ok(Wallet::from_mnemonic(
+            &mut rng,
+            &mnemonic,
+            StateRoot::genesis(),
+        ))
+    }
+
+    /// The request that pays the gift account, naming `courier` for its proof.
+    pub fn request(&self, chain: Chain, courier: Option<String>) -> PaymentRequest {
+        PaymentRequest {
+            courier,
+            ..PaymentRequest::new(chain, self.address)
+        }
+    }
+}
+
+/// What a [`WalletService::sweep`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Swept {
+    /// Whether the gift account's payment has landed and its proof is in the
+    /// courier; if not, sweeping again finishes it.
+    pub delivered: bool,
+}
 
 impl WalletService {
     /// Create a new wallet in `storage`, which must be empty.
@@ -1025,6 +1097,126 @@ impl WalletService {
     /// account is refused meanwhile.
     pub fn ratchet_pending(&self) -> bool {
         self.wallet.ratchet_pending()
+    }
+
+    /// Pay `amount` to a fresh [`Gift`] account as an ordinary payment, its
+    /// proof going to this wallet's courier, where the gift account pulls it
+    /// from. Returns the gift to share and the payment, as [`Self::pay`]
+    /// does for `timeout`: with a zero timeout the payment is published and
+    /// left to this wallet's ratchet and delivery.
+    pub async fn give<S, F>(
+        &mut self,
+        amount: Value,
+        timeout: Duration,
+        sleep: S,
+    ) -> Result<(Gift, Paid), Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        let courier = self.network.courier.clone().ok_or(Error::NoDestination)?;
+        let gift = Gift::generate();
+        let to = gift.request(self.network.chain, Some(courier));
+        let recipient = Recipient {
+            to,
+            amount: Some(amount),
+            destination: None,
+        };
+        let paid = self.pay(vec![recipient], timeout, sleep).await?;
+        Ok((gift, paid))
+    }
+
+    /// The service for the account `gift` names, kept in `storage`: the
+    /// account saved there when there is one, else a new one. Keep `storage`
+    /// until [`Self::sweep`] reports the gift delivered, so a sweep cut
+    /// short is finished by the same signed state and never signed twice.
+    pub async fn open_gift(
+        network: Network,
+        transport: SharedTransport,
+        storage: Box<dyn Storage>,
+        gift: &Gift,
+    ) -> Result<Self, Error> {
+        network.consensus.check_bounds()?;
+        if let Some(bytes) = storage.load().await? {
+            let wallet = Wallet::from_keyfile(&bytes)?;
+            if wallet.address() == gift.address {
+                return Ok(Self::new(wallet, network, transport, storage));
+            }
+            return Err(Error::WalletExists(storage.describe()));
+        }
+        let mut service = Self::new(Gift::wallet(&gift.secret)?, network, transport, storage);
+        service.persist().await?;
+        Ok(service)
+    }
+
+    /// Sweep this gift account (from [`Self::open_gift`]) into the wallet
+    /// `to` names: pull the gift's proof from the courier, then pay the whole
+    /// balance to `to` as an ordinary payment, which needs the publisher and
+    /// lands as a sigil. `to` must name a courier, which the receiving wallet
+    /// then pulls from. Called again after an interrupted sweep, it finishes
+    /// the payment already made, whatever stage it stopped at, instead of
+    /// paying again.
+    pub async fn sweep<S, F>(
+        &mut self,
+        to: &PaymentRequest,
+        timeout: Duration,
+        mut sleep: S,
+    ) -> Result<Swept, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        let sent = |s: &Self| {
+            s.wallet
+                .history()
+                .iter()
+                .any(|t| t.direction == Direction::Sent)
+        };
+        if !sent(self) {
+            self.receive(Origin::Courier).await?;
+            let amount = self.wallet.balance();
+            if amount == Value::default() {
+                return Err(Error::NothingToSweep);
+            }
+            let recipient = Recipient {
+                to: to.clone(),
+                amount: Some(amount),
+                destination: None,
+            };
+            let paid = self.pay(vec![recipient], timeout, sleep).await?;
+            return Ok(Swept {
+                delivered: !paid.deliveries.is_empty()
+                    && paid.deliveries.iter().all(|(_, d)| d.is_ok()),
+            });
+        }
+        let mut waited = Duration::ZERO;
+        if !self.wallet.ratchet_pending() && self.wallet.unconfirmed_payments().next().is_some() {
+            self.publish().await?;
+        }
+        if self.wallet.ratchet_pending() {
+            self.ratchet_until(timeout, &mut waited, &mut sleep).await?;
+        }
+        let retry: Vec<(u64, String)> = self
+            .wallet
+            .history()
+            .iter()
+            .filter(|t| {
+                t.direction == Direction::Sent
+                    && matches!(t.status, Status::Confirmed | Status::DeliveryFailed)
+            })
+            .filter_map(|t| Some((t.id, t.courier.clone()?)))
+            .collect();
+        for (id, courier) in retry {
+            self.deliver(id, Destination::Courier(courier)).await?;
+        }
+        Ok(Swept {
+            delivered: self
+                .wallet
+                .history()
+                .iter()
+                .filter(|t| t.direction == Direction::Sent)
+                .all(|t| t.status == Status::Delivered),
+        })
     }
 
     /// Credit the balance out of thin air (bootstrap — no bridge yet).

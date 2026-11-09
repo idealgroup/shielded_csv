@@ -29,8 +29,8 @@ use glass_wallet::courier::Announcement;
 use glass_wallet::publisher::PublisherStatus;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
-    ANNOUNCEMENTS_KEPT, Binding, Delivered, Destination, Error, Event, Handoff, LedgerStateAdvance,
-    Origin, REQUESTS_KEPT, RatchetOutcome, Recipient, Source,
+    ANNOUNCEMENTS_KEPT, Binding, Delivered, Destination, Error, Event, Gift, Handoff,
+    LedgerStateAdvance, Origin, REQUESTS_KEPT, RatchetOutcome, Recipient, Source,
 };
 use glass_wallet::storage::{MemoryStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
@@ -1776,4 +1776,133 @@ async fn pay_resends_a_backlogged_sigil_until_its_timeout() {
     assert!(matches!(paid, Err(Error::PublisherBacklogged)));
     assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > 1, "resent");
     assert!(alice.ratchet_pending());
+}
+
+/// A gift is an ordinary payment to a throwaway account, which its holder
+/// sweeps into a wallet that is left as it was; a sweep cut short is finished
+/// by the same signed state.
+#[tokio::test]
+async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
+    let nodes = Nodes::start().await;
+    let (url, _courier, dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(url),
+        ..nodes.network.clone()
+    };
+    let open = async |network: &Network| {
+        let (service, _) = WalletService::create(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+        )
+        .await
+        .unwrap();
+        service
+    };
+    let mut alice = open(&network).await;
+    let mut bob = open(&network).await;
+    alice.mint(Value(10)).await.unwrap();
+    bob.mint(Value(1)).await.unwrap();
+    let bobs_identity = bob.wallet().identity();
+
+    let nodes = Arc::new(Mutex::new(nodes));
+    let lands = |nodes: &Arc<Mutex<Nodes>>| {
+        let nodes = nodes.clone();
+        move |_| {
+            let nodes = nodes.clone();
+            async move { nodes.lock().await.flush_and_scan().await }
+        }
+    };
+    let (gift, paid) = alice
+        .give(Value(4), Duration::from_secs(60), lands(&nodes))
+        .await
+        .unwrap();
+    assert_eq!(alice.balance(), Value(6));
+    assert!(matches!(
+        paid.deliveries[..],
+        [(0, Ok(Delivered::Courier { .. }))]
+    ));
+    // The gift is an ordinary payment of Alice's, to the gift account's address.
+    assert_eq!(alice.history()[0].coin_code().recipient, gift.address.0);
+
+    // The secret alone names the account: its address and a wallet for it.
+    assert_eq!(Gift::from_secret(&gift.secret).unwrap(), gift);
+    assert!(matches!(Gift::from_secret("not hex"), Err(Error::BadGift)));
+    let account = async |gift: &Gift| {
+        WalletService::open_gift(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+            gift,
+        )
+        .await
+        .unwrap()
+    };
+    let to = bob.new_request(None, None).await.unwrap();
+    let mut gifted = account(&gift).await;
+    let swept = gifted
+        .sweep(&to, Duration::from_secs(60), lands(&nodes))
+        .await
+        .unwrap();
+    assert!(swept.delivered);
+    assert_eq!(gifted.balance(), Value(0));
+    assert_eq!(gifted.history().len(), 2);
+
+    // Bob's wallet takes the coin as any payment, and is the one it was.
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.received[0].amount, Value(4));
+    assert_eq!(bob.balance(), Value(5));
+    assert_eq!(bob.wallet().identity(), bobs_identity);
+    // Swept again, the gift pays nothing out a second time.
+    assert!(
+        gifted
+            .sweep(&to, Duration::ZERO, |_| async {})
+            .await
+            .unwrap()
+            .delivered
+    );
+    assert!(
+        bob.receive(Origin::Courier)
+            .await
+            .unwrap()
+            .received
+            .is_empty()
+    );
+    assert_eq!(gifted.history().len(), 2);
+
+    // An account nobody paid has nothing to sweep.
+    let mut empty = account(&Gift::generate()).await;
+    assert!(matches!(
+        empty.sweep(&to, Duration::ZERO, |_| async {}).await,
+        Err(Error::NothingToSweep)
+    ));
+
+    // A sweep that does not wait leaves its payment published; sweeping
+    // again, from the saved account, finishes that payment.
+    let (gift, _) = alice
+        .give(Value(2), Duration::from_secs(60), lands(&nodes))
+        .await
+        .unwrap();
+    let storage = MemoryStorage::new();
+    let mut gifted = account(&gift).await;
+    storage.save(&gifted.wallet().to_keyfile()).await.unwrap();
+    let swept = gifted
+        .sweep(&to, Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    assert!(!swept.delivered);
+    assert!(gifted.ratchet_pending());
+    nodes.lock().await.flush_and_scan().await;
+    let swept = gifted
+        .sweep(&to, Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    assert!(swept.delivered);
+    assert_eq!(gifted.history().len(), 2);
+    assert_eq!(
+        bob.receive(Origin::Courier).await.unwrap().received[0].amount,
+        Value(2)
+    );
+    assert_eq!(bob.balance(), Value(7));
+    std::fs::remove_dir_all(dir).unwrap();
 }
