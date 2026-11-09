@@ -1813,8 +1813,9 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
             async move { nodes.lock().await.flush_and_scan().await }
         }
     };
-    let (gift, paid) = alice
-        .give(Value(4), Duration::from_secs(60), lands(&nodes))
+    let gift = Gift::generate();
+    let paid = alice
+        .give(&gift, Value(4), Duration::from_secs(60), lands(&nodes))
         .await
         .unwrap();
     assert_eq!(alice.balance(), Value(6));
@@ -1879,8 +1880,9 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
 
     // A sweep that does not wait leaves its payment published; sweeping
     // again, from the saved account, finishes that payment.
-    let (gift, _) = alice
-        .give(Value(2), Duration::from_secs(60), lands(&nodes))
+    let gift = Gift::generate();
+    alice
+        .give(&gift, Value(2), Duration::from_secs(60), lands(&nodes))
         .await
         .unwrap();
     let storage = MemoryStorage::new();
