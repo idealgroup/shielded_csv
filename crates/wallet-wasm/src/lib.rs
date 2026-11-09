@@ -1055,7 +1055,8 @@ impl GlassWallet {
     }
 
     /// Pay `amount` to the gift account `secret` names, its proof going to
-    /// this wallet's courier, as `pay` does for `timeout_ms`. Returns
+    /// `courier`, where the recipient's app looks for it, as `pay` does for
+    /// `timeout_ms`. Returns
     /// `{ ids, balance, landed }`.
     pub async fn give(
         &self,
@@ -1071,6 +1072,7 @@ impl GlassWallet {
             .borrow_mut()
             .give(
                 &gift,
+                courier,
                 Value(amount),
                 std::time::Duration::from_millis(timeout_ms.into()),
                 |d| sleep(d.as_millis().try_into().unwrap_or(u32::MAX)),
