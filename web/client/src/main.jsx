@@ -228,16 +228,16 @@ function contactUrl(request, name) {
 }
 
 // Take a link's payload out of the address bar, and so out of the history,
-// once it has been read: an invite's or payment link's secret, a request or
+// once it has been read: a gift's or payment link's secret, a request or
 // a contact card.
 function clearProtocolPayload() {
   const url = new URL(location.href);
-  const keys = ["pay", "pay-link", "contact", "invite"];
+  const keys = ["pay", "pay-link", "contact", "gift"];
   const fragment = new URLSearchParams(url.hash.slice(1));
   const inFragment = keys.some((key) => fragment.has(key));
   if (!inFragment && !keys.some((key) => url.searchParams.has(key))) return;
-  // An invite's or payment link's fragment is its secret.
-  if (inFragment || url.searchParams.has("pay-link") || url.searchParams.has("invite")) url.hash = "";
+  // A gift's or payment link's fragment is its secret.
+  if (inFragment || url.searchParams.has("pay-link")) url.hash = "";
   for (const key of keys) url.searchParams.delete(key);
   history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
 }
@@ -296,11 +296,19 @@ function randomToken(bytes) {
   return btoa(raw).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-// An invite link, /?invite#<secret>: a friend's wallet sends its request
-// back through the courier (rendezvous.js).
-function getOnboardInvite() {
-  const secret = decodeURIComponent(location.hash.slice(1));
-  return new URLSearchParams(location.search).has("invite") && secret ? { secret } : null;
+// A gift link, /#gift=<secret>: the secret of a throwaway account the sender
+// paid, in the fragment so it reaches no server. Otherwise the gift this
+// browser was sweeping when it was closed, if a wallet is here to take it.
+function getGiftLink() {
+  const secret = new URLSearchParams(location.hash.slice(1)).get("gift");
+  if (wallet.isGiftSecret(secret)) return { secret: secret.toLowerCase() };
+  const pending = wallet.pendingGift();
+  return pending && wallet.hasStoredWallet() ? { secret: pending } : null;
+}
+
+// The link that hands out a gift.
+function giftUrl(secret) {
+  return `${location.origin}${location.pathname}#gift=${secret}`;
 }
 
 // Payment links, /?pay-link#<secret>: a wallet that cannot issue a request
@@ -362,7 +370,7 @@ function awaitPaymentLink({ secret }) {
 // Boot, before the first render: a stored wallet starts opening now.
 
 registerProtocolHandler();
-const invite = getOnboardInvite();
+const giftLink = getGiftLink();
 let pendingProtocolPayment = protocolPayload();
 let pendingContact = contactFromLink(location.href);
 // Kept here until a wallet is open to take them.
@@ -377,19 +385,19 @@ const earlyTap = globalThis.__earlyTap ?? null;
 // unless the wallet server may have to let it be made first (`GATED`,
 // captcha.js). Then the login takes the tap.
 const earlyCreate = earlyTap === "Create new wallet" && !GATED;
-// An invite makes a new wallet here, unless there is one already: then the
-// payment comes to that wallet rather than replacing it. Where Create waits
-// for the server, an invite's wallet is not minted coins: the sender's
-// payment is what it gets.
-const freshInvite = invite && !wallet.hasStoredWallet();
-const initialScreen = invite || earlyCreate || wallet.hasStoredWallet() ? "wallet" : "login";
+// A gift makes a new wallet here, unless there is one already: then the gift
+// is swept into that wallet, which is never replaced. Where Create waits
+// for the server, a gift's new wallet is not minted coins: the gift is
+// what it gets.
+const freshGift = giftLink && !wallet.hasStoredWallet();
+const initialScreen = giftLink || earlyCreate || wallet.hasStoredWallet() ? "wallet" : "login";
 // A new wallet's balance is known before it exists.
-const cache = freshInvite || earlyCreate ? { balance: GATED && freshInvite ? 0 : wallet.DEMO_STARTING_BALANCE, transfers: [] } : readJson(CACHE_KEY, {});
+const cache = freshGift || earlyCreate ? { balance: GATED && freshGift ? 0 : wallet.DEMO_STARTING_BALANCE, transfers: [] } : readJson(CACHE_KEY, {});
 
 // The opened wallet; every call into it waits on this.
 let opened = null;
-let invited = null;
-if (freshInvite) opened = new Promise((resolve, reject) => (invited = { resolve, reject }));
+let gifted = null;
+if (freshGift) opened = new Promise((resolve, reject) => (gifted = { resolve, reject }));
 else if (earlyCreate) opened = wallet.createWallet().then(() => wallet.takeWallet());
 else if (wallet.hasStoredWallet()) opened = wallet.unlockStored();
 // No wallet here yet: one is made in the background as soon as the wasm is
@@ -1166,18 +1174,20 @@ function Steps({ items }) {
 }
 
 // Send: the number pad straight away, with the request it pays in the top
-// section above the tab bar (typed, pasted, scanned, or from a friend who
-// scans an invite), then slide to send.
-function SendFlow({ start, balance, price, header, contacts, onContact, onSend, onDone }) {
+// section above the tab bar (typed, pasted or scanned), then slide to send;
+// or, for a gift, the amount alone, and the link it makes.
+function SendFlow({ start, balance, price, header, contacts, onContact, onSend, onGift, onDone }) {
   const reduced = useReducedMotion();
+  // "pad", "scan", "gift" (the pad making a gift) or "link" (the gift made).
   const [mode, setMode] = useState("pad");
+  // The gift link being made, a promise.
+  const [gift, setGift] = useState(null);
   const [address, setAddress] = useState("");
   // The parsed request, or `{ link: true }` for a payment link; null while
   // there is none.
   const [recipient, setRecipient] = useState(null);
   const [recipientError, setRecipientError] = useState("");
   const [touched, setTouched] = useState(false);
-  const [room, setRoom] = useState(start.room);
   // A contact link opened, scanned or pasted, offered to the contacts to save.
   const [offer, setOffer] = useState(start.contact ?? null);
   // A payment link's request, while it is on its way; one given up on, or
@@ -1338,13 +1348,30 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
     show(Math.min(at, list.length - 1), list);
   };
 
+  // Pay the gift account; the link shows once the payment is made.
+  const makeGift = () => {
+    if (!sats) {
+      setStatus("Choose an amount");
+      shake();
+      return false;
+    }
+    if (exceeds(sats)) {
+      setStatus("Not enough balance");
+      shake();
+      return false;
+    }
+    setGift(onGift(sats));
+    setMode("link");
+    return true;
+  };
+
   const confirm = () => {
     if (!many) {
       if (!ready()) return false;
       // The send waits for a link's request itself, so Send closing no longer stops it.
       const to = recipient.link ? pending.current : address;
       pending.current = null;
-      onSend({ address: to, amount: sats, room, queued: start.queued });
+      onSend({ address: to, amount: sats, queued: start.queued });
       setSent(true);
       return true;
     }
@@ -1356,7 +1383,7 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
     return true;
   };
 
-  // Scanning and inviting come in from the right, the pad back from the
+  // Scanning and gifts come in from the right, the pad back from the
   // left; with reduced motion they only fade.
   const side = reduced ? 0 : mode === "pad" ? -1 : 1;
   const top =
@@ -1410,20 +1437,25 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
           <PressDepth aria-label="Scan QR code" onClick={() => setMode("scan")}>
             <Icon path={SCAN_ICON} className="size-[18px]" />
           </PressDepth>
-          <PressDepth aria-label="Invite someone new" onClick={() => setMode("invite")}>
+          <PressDepth aria-label="Send a gift link" onClick={() => setMode("gift")}>
             <Icon path={QR_ICON} className="size-[18px]" />
           </PressDepth>
         </div>
       </Slide>
     ) : (
       <Slide key={mode} dir={side} className="absolute inset-0 grid place-items-center pb-4">
-        <Steps
-          items={
-            mode === "scan"
-              ? ["Point the camera at a payment QR", "Pick the amount and slide to send"]
-              : ["Your friend scans this code", "A wallet opens on their phone", "You pick the amount and send"]
-          }
-        />
+        <div className="flex flex-col items-center gap-3">
+          <Steps
+            items={
+              mode === "scan"
+                ? ["Point the camera at a payment QR", "Pick the amount and slide to send"]
+                : mode === "gift"
+                  ? ["Pick the amount and slide to make a gift", "Send the link or QR to your friend", "Their wallet opens and takes the coins"]
+                  : ["Send the link or show the QR", "Their wallet opens and takes the coins", "Treat the link like cash"]
+            }
+          />
+          {mode === "gift" && <PressDepth onClick={() => setMode("pad")}>Back</PressDepth>}
+        </div>
       </Slide>
     );
 
@@ -1455,19 +1487,12 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
             />
           </Slide>
         )}
-        {mode === "invite" && (
-          <Slide key="invite" dir={side} className="flex flex-1 flex-col">
-            <InviteQr
-              onBack={() => setMode("pad")}
-              onReceiverReady={(invoice, room) => {
-                setRoom(room);
-                setMode("pad");
-                resolve(invoice);
-              }}
-            />
+        {mode === "link" && (
+          <Slide key="link" dir={side} className="flex flex-1 flex-col">
+            <GiftQr gift={gift} onBack={() => setMode("pad")} />
           </Slide>
         )}
-        {mode === "pad" && (
+        {(mode === "pad" || mode === "gift") && (
           <Slide key="pad" dir={side} className="flex min-h-0 flex-1 flex-col justify-end">
             <div className="flex min-h-0 flex-1 flex-col justify-center overflow-hidden">
               {recipient?.address && (
@@ -1532,7 +1557,11 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
             />
             <Keypad onPress={amount.press} />
             <div className="mt-2">
-              <SlideToConfirm onConfirm={confirm} label="Slide to send" confirmedLabel="Sent" />
+              <SlideToConfirm
+                onConfirm={mode === "gift" ? makeGift : confirm}
+                label={mode === "gift" ? "Slide to send a gift" : "Slide to send"}
+                confirmedLabel={mode === "gift" ? "Made" : "Sent"}
+              />
             </div>
           </Slide>
         )}
@@ -2181,42 +2210,37 @@ function hostOf(url) {
   }
 }
 
-// The sender's side of onboarding: the QR carries a secret made here, so it
-// shows at once, and the friend's request comes back through the courier.
-function InviteQr({ onBack, onReceiverReady }) {
+// The giver's side of a gift: the link carries the secret of the account the
+// gift was paid to, as a QR and to copy or share. Whoever holds it can take
+// the coins, and the giver can still spend them until it is taken.
+function GiftQr({ gift, onBack }) {
   const copier = useCopyToClipboard();
   const [link, setLink] = useState("");
   const [status, setStatus] = useState("");
-  const ready = useRef(onReceiverReady);
-  ready.current = onReceiverReady;
   const room = useRef(null);
   const [size, slot] = useQrSize(room);
 
   useLayoutEffect(() => {
-    const secret = randomToken(18);
-    setLink(`${location.origin}/?invite#${encodeURIComponent(secret)}`);
+    let live = true;
+    setLink("");
     setStatus("");
-    const stop = new AbortController();
-    rendezvous.watch(
-      secret,
-      "payer",
-      (msg) => {
-        if (msg.type !== "request") return;
-        stop.abort();
-        ready.current(msg.request, secret);
-      },
-      stop.signal,
-      (e) => setStatus(uiError(e, "Could not reach the courier")),
+    gift.then(
+      (value) => live && setLink(value),
+      (e) => live && setStatus(uiError(e, "Could not make the gift")),
     );
-    return () => stop.abort();
-  }, []);
+    return () => {
+      live = false;
+    };
+  }, [gift]);
 
   return (
     <div ref={room} className="flex flex-1 flex-col items-center gap-3">
       <div {...slot}>
-        <QrCanvas text={link} onClick={() => copier.copy(link)} label="Copy invite link" size={size} />
+        <QrCanvas text={link} onClick={() => link && copier.copy(link)} label="Copy gift link" size={size} />
       </div>
-      {status && <p className="text-center text-[12.5px] text-black dark:text-white">{status}</p>}
+      <p className="text-center text-[12.5px] text-black dark:text-white">
+        {status || "Treat this link like cash: anyone who sees it can take the coins."}
+      </p>
       <div className="flex gap-2">
         <PressDepth onClick={onBack}>Back</PressDepth>
         <CopyPress value={link} label="Copy link" disabled={!link} copier={copier} />
@@ -2226,21 +2250,20 @@ function InviteQr({ onBack, onReceiverReady }) {
   );
 }
 
-// The receiver's side of onboarding, opened from the sender's QR: the wallet
-// screen shows at once while the wallet is made behind it, and its request
-// goes back to the sender through the courier. Returns the banner text, or
-// null.
-function useInvite() {
-  const [notice, setNotice] = useState(invite ? { title: "Someone is sending you coins" } : null);
+// The receiver's side of a gift, opened from the giver's link: the wallet
+// screen shows at once. A browser with no wallet makes one behind it; one that
+// has a wallet keeps it. The gift account is swept into that wallet, as an
+// ordinary payment that needs the publisher. Returns the banner text, or null.
+function useGift() {
+  const [notice, setNotice] = useState(giftLink ? { title: "Opening your gift" } : null);
 
   useEffect(() => {
-    if (!invite) return;
-    const stop = new AbortController();
+    if (!giftLink) return;
     (async () => {
       try {
-        if (freshInvite) {
+        if (freshGift) {
           const making = wallet.createWallet({ mint: !GATED }).then(() => wallet.takeWallet());
-          making.then(invited.resolve, invited.reject);
+          making.then(gifted.resolve, gifted.reject);
           if (await making) {
             milestone("wallet_created");
             claimWelcome();
@@ -2248,26 +2271,18 @@ function useInvite() {
         } else {
           await opened;
         }
-        const invoice = wallet.takeIssuedRequest() ?? (await wallet.createLightningInvoice()).encoded_invoice;
-        await rendezvous.post(invite.secret, "payer", { type: "request", request: invoice });
+        await wallet.claimGift(giftLink.secret, (stage) =>
+          setNotice(
+            stage === "waiting"
+              ? { title: "Waiting for your gift", description: "It arrives once the sender's payment is on the ledger" }
+              : { title: "Moving your gift into your wallet" },
+          ),
+        );
+        setNotice({ title: "Gift received" });
       } catch (e) {
-        setNotice({ title: "Onboarding failed", description: uiError(e, "Could not reach the sender") });
-        return;
+        setNotice({ title: "Gift not received", description: uiError(e, "Could not open the gift") });
       }
-      rendezvous.watch(
-        invite.secret,
-        "payee",
-        (msg) => {
-          if (msg.type !== "paid") return;
-          stop.abort();
-          // Sent, not yet credited: the coin lands once the payment confirms
-          // and this wallet next pulls its courier.
-          setNotice({ title: "Payment sent" });
-        },
-        stop.signal,
-      );
     })();
-    return () => stop.abort();
   }, []);
 
   return [notice, setNotice];
@@ -2597,7 +2612,7 @@ function App() {
   const [{ tab, dir }, setView] = useState({ tab: "activity", dir: 1 });
   // Reduced motion: panes only fade.
   const shift = useReducedMotion() ? 0 : dir;
-  const [sendStart, setSendStart] = useState({ address: "", room: null, key: 0 });
+  const [sendStart, setSendStart] = useState({ address: "", key: 0 });
   const [queued, setQueued] = useState(() => readJson(QUEUED_KEY, []));
   // Written only on a change: each write wakes every other tab.
   const updateQueued = (change) =>
@@ -2618,7 +2633,7 @@ function App() {
   const [requestFoot, setRequestFoot] = useState(null);
   const [failure, setFailure] = useState(null);
   const [backupFailure, setBackupFailure] = useState(null);
-  const [inviteNotice, setInviteNotice] = useInvite();
+  const [giftNotice, setGiftNotice] = useGift();
   const [faucetNotice, setFaucetNotice] = useFaucetResult();
   const [contacts, updateContact] = useContacts();
   const [requests, setRequests] = useState(() => readJson(REQUESTS_KEY, []));
@@ -2721,7 +2736,7 @@ function App() {
       // A payment to the request on screen: show it arriving in Activity.
       const fresh = trackReceivedTransfers(history, seen);
       if (fresh) {
-        setInviteNotice(null);
+        setGiftNotice(null);
         requestUsed.current = true;
       }
       if (fresh && live.current.tab === "request") showTab("activity");
@@ -2799,8 +2814,8 @@ function App() {
 
   // `amount` and `queued` (its id) when a queued payment is sent again;
   // `contact`, a contact link's, to offer to save.
-  const openSend = useCallback((address = "", room = null, amount = 0, queued = null, contact = null) => {
-    setSendStart((prev) => ({ address, room, amount, queued, contact, key: prev.key + 1 }));
+  const openSend = useCallback((address = "", amount = 0, queued = null, contact = null) => {
+    setSendStart((prev) => ({ address, amount, queued, contact, key: prev.key + 1 }));
     showTab("send");
   }, [showTab]);
 
@@ -2809,7 +2824,7 @@ function App() {
     const payment = pendingContact ? "" : normalizeScannedPayment(pendingProtocolPayment);
     const contact = pendingContact;
     pendingProtocolPayment = pendingContact = null;
-    if (payment || contact) openSend(payment, null, 0, null, contact);
+    if (payment || contact) openSend(payment, 0, null, contact);
   }, [screen, openSend]);
 
   const openRequest = () => {
@@ -2830,7 +2845,7 @@ function App() {
     wallet.parseRequest(request).then((parsed) => updateContact(parsed.address, { request }), () => {});
 
   // `batch`: several payees, `[{ address, amount }]`, paid on one sigil.
-  const send = async ({ address: to, amount, room, queued: resent, batch }) => {
+  const send = async ({ address: to, amount, queued: resent, batch }) => {
     setFailure(null);
     if (batch) return sendBatch(batch);
     let address = typeof to === "string" ? to : "";
@@ -2840,7 +2855,6 @@ function App() {
       await opened;
       before = await wallet.transferCount();
       await wallet.pay(address, amount);
-      if (room) rendezvous.post(room, "payee", { type: "paid" }).catch(() => {});
       if (resent) updateQueued((list) => list.filter((q) => q.id !== resent));
       remember(address);
       // The payee hears of it once the pending row is on screen.
@@ -2864,12 +2878,11 @@ function App() {
         refresh();
         return;
       }
-      // A payment link's payee waits on this payment, so it is retried
-      // rather than queued; a queued payment stays queued.
-      const queueable = landing && !room && !resent;
+      // A queued payment stays queued.
+      const queueable = landing && !resent;
       const retry = () => {
         setFailure(null);
-        openSend(address, room, amount, resent);
+        openSend(address, amount, resent);
       };
       const queue = () => {
         setFailure(null);
@@ -2885,6 +2898,15 @@ function App() {
       });
     }
     refresh();
+  };
+
+  // The gift link for `amount`: the gift account is paid at once, and the
+  // background cycle delivers its proof like any payment's.
+  const sendGift = async (amount) => {
+    await opened;
+    const secret = await wallet.giveGift(amount);
+    refresh().then(() => wallet.announce());
+    return giftUrl(secret);
   };
 
   // While the last payment lands, the payees can be queued, one row each;
@@ -3001,13 +3023,13 @@ function App() {
   };
 
   const banners = [
-    inviteNotice && (
+    giftNotice && (
       <CollapsibleBanner
-        key="invite"
-        title={inviteNotice.title}
-        description={inviteNotice.description}
+        key="gift"
+        title={giftNotice.title}
+        description={giftNotice.description}
         icon={<Icon path={QR_ICON} className="size-[14px]" />}
-        onDismiss={() => setInviteNotice(null)}
+        onDismiss={() => setGiftNotice(null)}
         dismissLabel="Dismiss"
       />
     ),
@@ -3145,7 +3167,7 @@ function App() {
                                   contacts={contacts}
                                   onName={updateContact}
                                   onPay={(request) => openSend(request)}
-                                  onResend={(q) => openSend(q.address, null, q.amount, q.id)}
+                                  onResend={(q) => openSend(q.address, q.amount, q.id)}
                                   onRemove={(q) => updateQueued((list) => list.filter((item) => item.id !== q.id))}
                                   onShowRequest={(entry) => {
                                     setShownRequest(entry.request);
@@ -3186,6 +3208,7 @@ function App() {
                         balance={balance}
                         price={price}
                         onSend={send}
+                        onGift={sendGift}
                         onDone={() => showTab("activity")}
                       />
                     )}

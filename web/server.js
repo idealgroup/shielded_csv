@@ -2,7 +2,7 @@
 // (client/src/metrics.js) and the captcha on wallet creation
 // (client/src/captcha.js), which, with a faucet, decides which new wallets
 // it welcomes. The wallet runs in the browser and talks to the node's
-// services itself; invites and payment links meet through the node's
+// services itself; payment links meet through the node's
 // courier (client/src/rendezvous.js), so the metrics' counts and the day's
 // wallet creations are the only state here, and any static file server that
 // serves dist/ the same way would do for the app without either.
