@@ -1,143 +1,196 @@
+// The web app's server: static files, the anonymous onboarding metrics
+// (client/src/metrics.js) and the captcha on wallet creation
+// (client/src/captcha.js), which, with a faucet, decides which new wallets
+// it welcomes. The wallet runs in the browser and talks to the node's
+// services itself; invites and payment links meet through the node's
+// courier (client/src/rendezvous.js), so the metrics' counts and the day's
+// wallet creations are the only state here, and any static file server that
+// serves dist/ the same way would do for the app without either.
 import dotenv from "dotenv";
 dotenv.config({ path: ".env.local" });
+import { CappedMap, createChallenge, randomInt, verifySolution } from "altcha-lib";
+import { deriveKey } from "altcha-lib/algorithms/pbkdf2";
 import crypto from "node:crypto";
 import http from "node:http";
 import https from "node:https";
 import fs from "node:fs";
 import path from "node:path";
-import { WebSocket, WebSocketServer } from "ws";
 
 const PORT = process.env.PORT || 3000;
-const SESSION_COOKIE = "sid";
-const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 365;
-const ONBOARDING_ROOM_TTL_MS = 5 * 60 * 1000;
-const STATIC_ROOT = path.join(process.cwd(), "client");
+// The built app (npm run build).
+const STATIC_ROOT = path.join(process.cwd(), "dist");
+const ASSETS_ROOT = path.join(STATIC_ROOT, "assets");
 // HTTPS when key.pem/cert.pem exist, plain HTTP otherwise (local development
 // on localhost, which browsers treat as a secure context).
 const keyPath = path.join(process.cwd(), "key.pem");
 const certPath = path.join(process.cwd(), "cert.pem");
 const TLS = fs.existsSync(keyPath) && fs.existsSync(certPath);
 
-const onboardingRooms = new Map();
+// Onboarding metrics: how many wallets reached each milestone, per UTC day
+// (`{ "2026-11-05": { "wallet_created": 3 } }`), and nothing else: no
+// address, header or body is read or kept. Saved whole at most once a second
+// after a count, and on SIGTERM or SIGINT, to a temporary file renamed over
+// the last.
+const MILESTONES = ["wallet_created", "first_coin_received", "first_payment_sent", "backup_restored"];
+const METRICS_FILE = process.env.METRICS_FILE || path.join(process.cwd(), "metrics.json");
+// A missing or unreadable file, or one not holding an object, starts the
+// counts afresh.
+let metrics = {};
+try {
+  const saved = JSON.parse(fs.readFileSync(METRICS_FILE, "utf8"));
+  if (typeof saved === "object" && saved !== null && !Array.isArray(saved)) metrics = saved;
+} catch {}
 
-// Simple JSON helpers
+// Whether a count is not saved yet, the save waiting for its second, and
+// the last save, which the next one waits for.
+let dirty = false;
+let saveTimer = null;
+let saving = Promise.resolve();
+
+function count(milestone) {
+  const day = new Date().toISOString().slice(0, 10);
+  // A day not holding an object (a hand-edited file, say) starts afresh.
+  const counts = metrics[day];
+  if (typeof counts !== "object" || counts === null || Array.isArray(counts)) metrics[day] = {};
+  metrics[day][milestone] = (metrics[day][milestone] ?? 0) + 1;
+  dirty = true;
+  saveTimer ??= setTimeout(save, 1000);
+}
+
+function save() {
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  saving = saving.then(async () => {
+    if (!dirty) return;
+    dirty = false;
+    try {
+      await fs.promises.writeFile(METRICS_FILE + ".tmp", JSON.stringify(metrics));
+      await fs.promises.rename(METRICS_FILE + ".tmp", METRICS_FILE);
+    } catch (err) {
+      // Tried again with the next count, or on exit.
+      dirty = true;
+      console.error(err);
+    }
+  });
+  return saving;
+}
+
+for (const signal of ["SIGTERM", "SIGINT"]) {
+  process.on(signal, () => save().then(() => process.exit(0)));
+}
+
+// Wallet creations: a new wallet starts with coins, minted in the browser
+// or, with a faucet, paid by it, so the first FREE_CREATES a client makes in
+// a UTC day are free and each one after needs an ALTCHA proof-of-work
+// captcha solved. Kept in memory by a keyed hash of the client's address
+// (the key is made at start and never stored), never the address itself,
+// for at most MAX_CREATORS clients a day; any client beyond those needs the
+// captcha.
+const FREE_CREATES = 3;
+const MAX_CREATORS = 100_000;
+const ADDRESS_KEY = crypto.randomBytes(32);
+// Signs the challenges. Without CAPTCHA_HMAC_KEY a key is made at start, and
+// a challenge handed out before a restart no longer verifies.
+const CAPTCHA_KEY = process.env.CAPTCHA_HMAC_KEY || crypto.randomBytes(32).toString("hex");
+let creators = { day: "", counts: new Map() };
+// The challenges solved, by nonce, so none counts twice. A challenge expires
+// after ten minutes; beyond 10 000 the oldest are forgotten.
+const solved = new CappedMap({ maxSize: 10_000 });
+// The faucet's welcome listener (`glass faucet`, [faucet] welcome_addr), on
+// this host: it pays each new wallet let through a welcome.
+const WELCOME_URL = process.env.FAUCET_WELCOME_URL;
+
+// The client's address. Behind Caddy, on this host, it is the address Caddy
+// puts last in X-Forwarded-For; any other peer could set the header itself.
+function clientAddress(req) {
+  const peer = req.socket.remoteAddress;
+  const forwarded = req.headers["x-forwarded-for"];
+  const local = peer === "127.0.0.1" || peer === "::1" || peer === "::ffff:127.0.0.1";
+  return local && forwarded ? forwarded.split(",").at(-1).trim() : peer;
+}
+
+// A JSON body of at most 8 KiB, or null.
+async function readJson(req) {
+  let body = "";
+  for await (const chunk of req) {
+    body += chunk;
+    if (body.length > 8192) return null;
+  }
+  try {
+    return JSON.parse(body);
+  } catch {
+    return null;
+  }
+}
+
+// Whether `payload` (`{ challenge, solution }`) solves a challenge signed
+// here that has not expired and was not solved before.
+async function solvedOnce(payload) {
+  if (!payload?.challenge || !payload.solution) return false;
+  const { verified } = await verifySolution({
+    challenge: payload.challenge,
+    solution: payload.solution,
+    deriveKey,
+    hmacSignatureSecret: CAPTCHA_KEY,
+  }).catch(() => ({ verified: false }));
+  return verified && solved.setIfAbsent(payload.challenge.parameters.nonce, true);
+}
+
+// Have the faucet welcome a new wallet, paying `request`: whether it queued
+// the welcome.
+async function welcome(request) {
+  if (!WELCOME_URL || typeof request !== "string") return false;
+  try {
+    const res = await fetch(WELCOME_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ request }),
+      signal: AbortSignal.timeout(5000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+// `POST /create` with `{ request }`, the new wallet's request for the
+// faucet's welcome where there is a faucet: `{ welcome }` when the wallet
+// may be made, `welcome` whether the faucet queued its welcome, else
+// `{ challenge }` to solve and send back as `{ challenge, solution, request }`.
+async function create(req, res) {
+  // A JSON body needs a CORS preflight, which this server never grants, so
+  // another site cannot spend a visitor's free creates.
+  if (req.headers["content-type"] !== "application/json") return json(res, 415, {});
+  const body = await readJson(req);
+  const day = new Date().toISOString().slice(0, 10);
+  if (creators.day !== day) creators = { day, counts: new Map() };
+  const client = crypto.createHmac("sha256", ADDRESS_KEY).update(clientAddress(req)).digest("base64");
+  const made = creators.counts.get(client) ?? 0;
+  if (made < FREE_CREATES && (made > 0 || creators.counts.size < MAX_CREATORS)) {
+    creators.counts.set(client, made + 1);
+  } else if (!(await solvedOnce(body))) {
+    const challenge = await createChallenge({
+      algorithm: "PBKDF2/SHA-256",
+      cost: 1000,
+      counter: randomInt(4000, 2000),
+      deriveKey,
+      expiresAt: new Date(Date.now() + 600_000),
+      hmacSignatureSecret: CAPTCHA_KEY,
+    });
+    return json(res, 200, { challenge });
+  }
+  json(res, 200, { welcome: await welcome(body?.request) });
+}
+
 function json(res, status, data) {
   res.writeHead(status, { "Content-Type": "application/json" });
   res.end(JSON.stringify(data));
 }
 
-function parseCookies(header = "") {
-  const cookies = {};
-  for (const part of header.split(";")) {
-    const [rawName, ...rawValue] = part.trim().split("=");
-    if (!rawName || !rawValue.length) continue;
-    try {
-      cookies[rawName] = decodeURIComponent(rawValue.join("="));
-    } catch {
-      cookies[rawName] = rawValue.join("=");
-    }
-  }
-  return cookies;
-}
-
-function randomToken(bytes = 24) {
-  return crypto.randomBytes(bytes).toString("base64url");
-}
-
-function sessionCookie(sid) {
-  const secure = TLS ? " Secure;" : "";
-  return `${SESSION_COOKIE}=${encodeURIComponent(sid)}; Path=/; HttpOnly;${secure} SameSite=Lax; Max-Age=${SESSION_MAX_AGE_SECONDS}`;
-}
-
-function ensureSession(req, res) {
-  const cookies = parseCookies(req.headers.cookie);
-  let sid = cookies[SESSION_COOKIE];
-  if (!sid || !/^[A-Za-z0-9_-]{24,}$/.test(sid)) {
-    sid = randomToken();
-    res.setHeader("Set-Cookie", sessionCookie(sid));
-  }
-  req.sessionId = sid;
-  return sid;
-}
-
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    let body = "";
-    req.on("data", (chunk) => (body += chunk));
-    req.on("error", reject);
-    req.on("end", () => {
-      try {
-        resolve(body ? JSON.parse(body) : {});
-      } catch {
-        reject(Object.assign(new Error("Invalid JSON body"), { status: 400 }));
-      }
-    });
-  });
-}
-
-function hashSecret(secret) {
-  return crypto.createHash("sha256").update(secret).digest("hex");
-}
-
-function sendWs(ws, data) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(data));
-  }
-}
-
-function closeWs(ws, code = 1000, reason = "") {
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.close(code, reason);
-  }
-}
-
-function cleanupOnboardingRoom(roomId, notify = null) {
-  const room = onboardingRooms.get(roomId);
-  if (!room) return;
-  if (notify) {
-    sendWs(room.senderSocket, notify);
-    sendWs(room.receiverSocket, notify);
-  }
-  clearTimeout(room.timeout);
-  closeWs(room.senderSocket, notify ? 4000 : 1000, notify?.error || "");
-  closeWs(room.receiverSocket, notify ? 4000 : 1000, notify?.error || "");
-  onboardingRooms.delete(roomId);
-}
-
-function createOnboardingRoom(senderSessionId) {
-  const id = randomToken(12);
-  const secret = randomToken(18);
-  const room = {
-    id,
-    senderSessionId,
-    receiverSessionId: null,
-    secretHash: hashSecret(secret),
-    senderSocket: null,
-    receiverSocket: null,
-    invoice: null,
-    expiresAt: Date.now() + ONBOARDING_ROOM_TTL_MS,
-    timeout: null,
-  };
-  room.timeout = setTimeout(() => {
-    cleanupOnboardingRoom(id, { type: "error", error: "Onboarding link expired" });
-  }, ONBOARDING_ROOM_TTL_MS);
-  onboardingRooms.set(id, room);
-  return { room, secret };
-}
-
-function getValidOnboardingRoom(roomId, secret) {
-  const room = onboardingRooms.get(roomId);
-  if (!room || Date.now() > room.expiresAt) {
-    return null;
-  }
-  if (hashSecret(secret || "") !== room.secretHash) {
-    return null;
-  }
-  return room;
-}
-
-// Static file serving
-function serveStatic(res, filePath) {
+// Static file serving: hashed files under assets/ are cached for good,
+// everything else is revalidated. A file's .br or .gz sibling (written by the
+// build) is sent instead when the browser accepts it.
+function serveStatic(req, res, filePath) {
   const ext = path.extname(filePath);
   const types = {
     ".html": "text/html",
@@ -147,47 +200,38 @@ function serveStatic(res, filePath) {
     ".png": "image/png",
     ".ico": "image/x-icon",
     ".wasm": "application/wasm",
+    ".woff2": "font/woff2",
+    ".txt": "text/plain; charset=utf-8",
   };
-  const content = fs.readFileSync(filePath);
-  const headers = { "Content-Type": types[ext] || "application/octet-stream" };
-  if (ext === ".html" || ext === ".js") {
-    headers["Cache-Control"] = "no-store";
+  const stat = fs.statSync(filePath);
+  const headers = {
+    "Content-Type": types[ext] || "application/octet-stream",
+    "Cache-Control": filePath.startsWith(ASSETS_ROOT + path.sep) ? "public, max-age=31536000, immutable" : "no-cache",
+    Vary: "Accept-Encoding",
+    // No site may frame the wallet, to trick taps into it; the pages carry
+    // their script policy themselves (build.mjs).
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "X-Frame-Options": "DENY",
+  };
+  let body = filePath;
+  const accepted = req.headers["accept-encoding"] || "";
+  for (const [encoding, suffix] of [["br", ".br"], ["gzip", ".gz"]]) {
+    if (accepted.includes(encoding) && fs.existsSync(filePath + suffix)) {
+      body = filePath + suffix;
+      headers["Content-Encoding"] = encoding;
+      break;
+    }
+  }
+  // One tag per encoding: each is a representation of its own.
+  const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}${headers["Content-Encoding"] ? `-${headers["Content-Encoding"]}` : ""}"`;
+  headers.ETag = etag;
+  if (req.headers["if-none-match"] === etag) {
+    res.writeHead(304, headers);
+    return res.end();
   }
   res.writeHead(200, headers);
-  res.end(content);
+  fs.createReadStream(body).pipe(res);
 }
-
-// API routes
-const routes = {
-  "POST /api/onboard/rooms": async (req, res) => {
-    const { room, secret } = createOnboardingRoom(req.sessionId);
-    json(res, 201, {
-      room_id: room.id,
-      secret,
-      expires_at: new Date(room.expiresAt).toISOString(),
-    });
-  },
-
-  "POST /api/onboard/paid": async (req, res) => {
-    const { room_id, transfer_id, status, amount_sats } = await readBody(req);
-    const room = onboardingRooms.get(room_id);
-    if (!room || room.senderSessionId !== req.sessionId) {
-      return json(res, 404, { error: "Onboarding room not found" });
-    }
-    sendWs(room.receiverSocket, {
-      type: "paid",
-      transfer_id,
-      status,
-      amount_sats: amount_sats || null,
-    });
-    sendWs(room.senderSocket, {
-      type: "payment_sent",
-      transfer_id,
-      status,
-    });
-    json(res, 200, { ok: true });
-  },
-};
 
 const handler = async (req, res) => {
   try {
@@ -202,28 +246,16 @@ const handler = async (req, res) => {
 };
 
 async function route(req, res) {
-  ensureSession(req, res);
-
-  // CORS
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-  if (req.method === "OPTIONS") return res.writeHead(204).end();
-
-  // API routes
   const requestUrl = new URL(req.url, "http://localhost");
-  const routeKey = `${req.method} ${requestUrl.pathname}`;
-  if (routes[routeKey]) {
-    try {
-      await routes[routeKey](req, res);
-    } catch (err) {
-      if (!err.status) console.error(err);
-      json(res, err.status || 502, { error: err.message });
-    }
-    return;
+  if (req.method === "GET" && requestUrl.pathname === "/metrics") return json(res, 200, metrics);
+  if (req.method === "POST" && requestUrl.pathname.startsWith("/metrics/")) {
+    const milestone = requestUrl.pathname.slice("/metrics/".length);
+    if (!MILESTONES.includes(milestone)) return json(res, 404, { error: "Not found" });
+    count(milestone);
+    res.writeHead(204);
+    return res.end();
   }
-
-  // Static files
+  if (req.method === "POST" && requestUrl.pathname === "/create") return create(req, res);
   const root = STATIC_ROOT;
   const requestedPath = requestUrl.pathname === "/" ? "/index.html" : decodeURIComponent(requestUrl.pathname);
   const filePath = path.join(root, requestedPath);
@@ -232,139 +264,19 @@ async function route(req, res) {
     return json(res, 403, { error: "Forbidden" });
   }
   if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-    return serveStatic(res, filePath);
+    return serveStatic(req, res, filePath);
+  }
+  // Pages by their name: /explorer is explorer.html.
+  if (!path.extname(filePath) && fs.existsSync(filePath + ".html")) {
+    return serveStatic(req, res, filePath + ".html");
   }
 
   json(res, 404, { error: "Not found" });
 }
 
-async function handleOnboardingJoin(ws, req, msg) {
-  const roomId = msg.room_id || new URL(req.url, "http://localhost").searchParams.get("room_id");
-  const room = getValidOnboardingRoom(roomId, msg.secret);
-  if (!room) {
-    sendWs(ws, { type: "error", error: "Invalid or expired onboarding link" });
-    closeWs(ws, 4001, "invalid_onboarding_link");
-    return;
-  }
-
-  if (msg.role === "sender") {
-    if (room.senderSessionId !== req.sessionId) {
-      sendWs(ws, { type: "error", error: "This onboarding room belongs to another session" });
-      closeWs(ws, 4003, "wrong_sender_session");
-      return;
-    }
-    room.senderSocket = ws;
-    ws.onboardingRoomId = room.id;
-    ws.onboardingRole = "sender";
-    sendWs(ws, { type: "joined", role: "sender", room_id: room.id });
-    if (room.invoice) {
-      sendWs(ws, { type: "receiver_ready", room_id: room.id, invoice: room.invoice });
-    }
-    return;
-  }
-
-  if (msg.role === "receiver") {
-    if (room.receiverSocket && room.receiverSocket.readyState === WebSocket.OPEN) {
-      sendWs(ws, { type: "error", error: "This onboarding link was already scanned" });
-      closeWs(ws, 4004, "receiver_exists");
-      return;
-    }
-    room.receiverSocket = ws;
-    room.receiverSessionId = req.sessionId;
-    ws.onboardingRoomId = room.id;
-    ws.onboardingRole = "receiver";
-    sendWs(ws, { type: "joined", role: "receiver", room_id: room.id });
-    return;
-  }
-
-  sendWs(ws, { type: "error", error: "Unknown onboarding role" });
-  closeWs(ws, 4002, "unknown_role");
-}
-
-function handleOnboardingRoomMessage(ws, msg) {
-  const room = onboardingRooms.get(ws.onboardingRoomId);
-  if (!room) {
-    sendWs(ws, { type: "error", error: "Onboarding room expired" });
-    closeWs(ws, 4001, "onboarding_room_expired");
-    return;
-  }
-
-  if (ws.onboardingRole === "receiver" && msg.type === "receiver_ready") {
-    const invoice = String(msg.invoice || "").trim();
-    // A payment request: bech32m under one of the Glass Coins network prefixes.
-    if (invoice.length > 4096 || !/^[rt]?scsv1[02-9ac-hj-np-z]+$/i.test(invoice)) {
-      sendWs(ws, { type: "error", error: "Invalid receiver request" });
-      return;
-    }
-    room.invoice = invoice;
-    sendWs(ws, { type: "wallet_ready", room_id: room.id });
-    sendWs(room.senderSocket, { type: "receiver_ready", room_id: room.id, invoice: room.invoice });
-    return;
-  }
-
-  sendWs(ws, { type: "error", error: "Unsupported onboarding message" });
-}
-
 const server = TLS
   ? https.createServer({ key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) }, handler)
   : http.createServer(handler);
-const wss = new WebSocketServer({ noServer: true });
-
-wss.on("connection", (ws, req) => {
-  // A malformed frame emits 'error'; unhandled it would exit the process.
-  ws.on("error", () => ws.terminate());
-
-  ws.on("message", async (raw) => {
-    let msg;
-    try {
-      msg = JSON.parse(raw.toString());
-    } catch {
-      sendWs(ws, { type: "error", error: "Invalid websocket message" });
-      return;
-    }
-    try {
-      if (msg.type === "join") {
-        await handleOnboardingJoin(ws, req, msg);
-      } else {
-        handleOnboardingRoomMessage(ws, msg);
-      }
-    } catch (err) {
-      console.error(err);
-      sendWs(ws, { type: "error", error: err.message });
-      closeWs(ws, 1011, "onboarding_error");
-    }
-  });
-
-  ws.on("close", () => {
-    const room = onboardingRooms.get(ws.onboardingRoomId);
-    if (!room) return;
-    if (room.senderSocket === ws) room.senderSocket = null;
-    if (room.receiverSocket === ws) room.receiverSocket = null;
-  });
-});
-
-server.on("upgrade", (req, socket, head) => {
-  let requestUrl;
-  try {
-    requestUrl = new URL(req.url, "http://localhost");
-  } catch {
-    socket.destroy();
-    return;
-  }
-  if (requestUrl.pathname !== "/api/onboard/ws") {
-    socket.destroy();
-    return;
-  }
-  const cookies = parseCookies(req.headers.cookie);
-  req.sessionId = cookies[SESSION_COOKIE];
-  if (!req.sessionId) {
-    socket.destroy();
-    return;
-  }
-  wss.handleUpgrade(req, socket, head, (ws) => {
-    wss.emit("connection", ws, req);
-  });
-});
 
 // HOST narrows the interface (the demo host binds loopback behind Caddy);
 // unset, the server listens on all of them.

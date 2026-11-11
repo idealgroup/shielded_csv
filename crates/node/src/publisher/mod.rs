@@ -37,7 +37,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::da::NullifierDa;
-use glass_core::claim::sigil::{PublisherKey, Sigil, Signature, decode_bundle, encode_bundle};
+use glass_core::claim::sigil::{
+    Nullifier, PublisherKey, Sigil, Signature, decode_bundle, encode_bundle,
+};
 use glass_core::hash::{Digest, hash_bytes};
 use glass_core::ledger::{
     BlockOutcome, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, SigilStore, share,
@@ -90,6 +92,35 @@ pub enum SubmitError {
     /// So many bundles are ahead of this sigil's that its anchor would no
     /// longer be admissible when its bundle is ingested. Resend later.
     Backlogged,
+}
+
+/// The sigils a publisher accepted that no ingested block holds yet, by
+/// nullifier: see [`Publisher::unconfirmed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unconfirmed<H> {
+    /// Accepted, each with its receipt, and waiting for a bundle.
+    pub queued: Vec<Nullifier>,
+    /// The bundle signed and not yet ingested.
+    pub in_flight: Option<InFlight<H>>,
+}
+
+/// The bundle a publisher signed and no ingested block holds yet, as its
+/// bytes: decoded by [`InFlight::nullifiers`], so a caller holding the
+/// publisher's lock only copies them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InFlight<H> {
+    /// Every transaction sent carrying it; none until it is broadcast.
+    pub handles: Vec<H>,
+    bytes: Vec<u8>,
+}
+
+impl<H> InFlight<H> {
+    /// The nullifiers it carries; none should its bytes not decode.
+    pub fn nullifiers(&self) -> Vec<Nullifier> {
+        decode_bundle(&self.bytes)
+            .map(|bundle| bundle.sigils.iter().map(Sigil::nullifier).collect())
+            .unwrap_or_default()
+    }
 }
 
 /// A bundle this publisher published, as its log records it.
@@ -403,6 +434,28 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// Number of sigils waiting for a bundle.
     pub fn pending(&self) -> usize {
         self.queue.len()
+    }
+
+    /// The sigils accepted and not yet ingested: those queued for a bundle,
+    /// and the bundle in flight with the transactions that carried it.
+    pub fn unconfirmed(&self) -> Unconfirmed<D::Handle> {
+        Unconfirmed {
+            queued: self.queue.iter().map(Sigil::nullifier).collect(),
+            in_flight: self.in_flight().map(|p| InFlight {
+                handles: p.handles.clone(),
+                bytes: p.bytes.clone(),
+            }),
+        }
+    }
+
+    /// The bytes of a bundle this publisher published, found by the DA
+    /// handle of a transaction sent carrying it.
+    pub fn bundle_carried_by(&self, carried: impl Fn(&D::Handle) -> bool) -> Option<Vec<u8>> {
+        self.published
+            .iter()
+            .rev()
+            .find(|p| p.handles.iter().any(&carried))
+            .map(|p| p.bytes.clone())
     }
 
     /// The bundle published and not yet ingested, if any.
@@ -741,6 +794,37 @@ mod tests {
 
         scan(&mut publisher, 0);
         assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Spent));
+    }
+
+    /// What the explorer shows as unconfirmed: queued sigils, then the
+    /// bundle in flight with its transaction, then nothing once ingested.
+    #[tokio::test]
+    async fn unconfirmed_follows_a_sigil_to_its_block() {
+        let mut publisher = publisher(8);
+        publisher.submit(sigil(1)).unwrap();
+        let unconfirmed = publisher.unconfirmed();
+        assert_eq!(unconfirmed.queued, vec![sigil(1).nullifier()]);
+        assert!(unconfirmed.in_flight.is_none());
+
+        let sent = publisher.flush().await.unwrap();
+        let unconfirmed = publisher.unconfirmed();
+        assert!(unconfirmed.queued.is_empty());
+        let in_flight = unconfirmed.in_flight.unwrap();
+        assert_eq!(in_flight.nullifiers(), vec![sigil(1).nullifier()]);
+        assert_eq!(in_flight.handles, sent);
+        // The explorer reads the annex a transaction carried from the log.
+        let bytes = publisher.bundle_carried_by(|h| *h == sent[0]).unwrap();
+        assert_eq!(decode_bundle(&bytes).unwrap().sigils, vec![sigil(1)]);
+        assert!(publisher.bundle_carried_by(|_| false).is_none());
+
+        scan(&mut publisher, 0);
+        assert_eq!(
+            publisher.unconfirmed(),
+            Unconfirmed {
+                queued: vec![],
+                in_flight: None
+            }
+        );
     }
 
     /// A sigil is refused before it is accepted when so many bundles would

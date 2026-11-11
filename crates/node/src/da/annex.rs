@@ -85,7 +85,7 @@ pub enum Carrier {
 
 /// Identifies a publication by the transaction that carries it: the annex
 /// transaction, or the reveal.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AnnexId(pub Txid);
 
 impl core::fmt::Display for AnnexId {

@@ -18,7 +18,7 @@ pub trait NullifierDa {
     /// A handle to a publication on the underlying backend, used to locate the
     /// data again.
     /// Serialisable, so a publisher can keep it across restarts.
-    type Handle: Clone + Debug + Serialize + DeserializeOwned;
+    type Handle: Clone + Debug + PartialEq + Serialize + DeserializeOwned;
     type Error: Debug;
     /// Pull-based block scanner this backend produces; see [`scanner`].
     ///

@@ -17,6 +17,13 @@
 # Mutinynet key the publisher pays its DA transactions with) and the
 # DEPLOY_HOST / DEPLOY_HOST_KEY variables (the host's address and its
 # ssh-keyscan line). The runner needs Nix for the wallet's wasm32 C toolchain.
+#
+# The repository has more than one self-hosted runner. This job runs only on
+# the one labelled `zerosync` (a label set on that runner in the repository's
+# Actions settings), so every deploy of this host is built on the same
+# machine: builds from two machines differ byte for byte, and the node is
+# restarted whenever its binary differs from the one installed. The
+# chat-demo branch's deploy runs on its own runner, labelled `chat-demo`.
 name: Deploy
 
 on:
@@ -33,7 +40,7 @@ env:
 
 jobs:
   deploy:
-    runs-on: self-hosted
+    runs-on: [self-hosted, zerosync]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -57,42 +64,53 @@ jobs:
         working-directory: web
         run: |
           npm ci
-          npm run build:client
-          npm prune --omit=dev
           sed -i -e 's#http://127.0.0.1:8080#https://${{ vars.DEPLOY_HOST }}/publisher#' \
                  -e 's#http://127.0.0.1:8090#https://${{ vars.DEPLOY_HOST }}/vrpc#' \
                  -e 's#http://127.0.0.1:8100#https://${{ vars.DEPLOY_HOST }}/archive#' \
                  -e 's#http://127.0.0.1:8110#https://${{ vars.DEPLOY_HOST }}/courier#' \
                  -e 's#http://127.0.0.1:8120#https://${{ vars.DEPLOY_HOST }}/validator#' \
-                 -e 's#"chain": "local"#"chain": "test"#' client/network.json
+                 -e 's#http://127.0.0.1:8130#https://${{ vars.DEPLOY_HOST }}/explorer-api#' \
+                 -e 's#"chain": "local"#"chain": "test", "metrics": "https://${{ vars.DEPLOY_HOST }}/metrics", "captcha": "https://${{ vars.DEPLOY_HOST }}/create"#' client/network.json
           cat client/network.json
-          tar czf ../app.tar.gz client server.js package.json package-lock.json node_modules
-          sed -i 's#^https://DEPLOY_HOST#https://${{ vars.DEPLOY_HOST }}#' ../deploy/Caddyfile
+          npm run build
+          npm prune --omit=dev
+          tar czf ../app.tar.gz dist server.js package.json package-lock.json node_modules
+          sed -i 's#https://DEPLOY_HOST#https://${{ vars.DEPLOY_HOST }}#g' ../deploy/Caddyfile ../deploy/glass_coins.toml
 
+      # The key, the host's key and the `deploy` alias live in this job's own
+      # temporary directory, and every ssh and scp below reads only that
+      # config (-F), so nothing in the runner's ~/.ssh can send the job to
+      # another host: an alias appended there by an earlier job came first
+      # and did, once. Only DEPLOY_HOST_KEY is trusted, so a different host
+      # fails the job.
       - name: Set up ssh
         run: |
-          mkdir -p ~/.ssh
-          echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          echo "${{ vars.DEPLOY_HOST_KEY }}" >> ~/.ssh/known_hosts
-          cat >> ~/.ssh/config <<CFG
+          d="$RUNNER_TEMP/deploy-ssh"
+          rm -rf "$d" && mkdir -m 700 "$d"
+          echo "${{ secrets.DEPLOY_SSH_KEY }}" > "$d/key"
+          chmod 600 "$d/key"
+          echo "${{ vars.DEPLOY_HOST_KEY }}" > "$d/known_hosts"
+          cat > "$d/config" <<CFG
           Host deploy
             HostName ${{ vars.DEPLOY_HOST }}
             User root
-            IdentityFile ~/.ssh/deploy_key
+            IdentityFile $d/key
             IdentitiesOnly yes
+            UserKnownHostsFile $d/known_hosts
+            GlobalKnownHostsFile /dev/null
+            StrictHostKeyChecking yes
           CFG
 
       - name: Copy binary, config, unit and DA key
         run: |
           printf 'GLASS_DA_SECRET=%s\n' "${{ secrets.GLASS_DA_SECRET }}" > node.env
-          ssh deploy 'mkdir -p /tmp/glasscoins-node'
-          scp target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service node.env deploy:/tmp/glasscoins-node/
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mkdir -p /tmp/glasscoins-node'
+          scp -F "$RUNNER_TEMP/deploy-ssh/config" target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service node.env deploy:/tmp/glasscoins-node/
           rm node.env
 
       - name: Install and restart the node
         run: |
-          ssh deploy '
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
             set -e
             install -m 755 /tmp/glasscoins-node/glass /usr/local/bin/glass
             install -d -o glasscoins -g glasscoins /var/lib/glasscoins/node
@@ -127,12 +145,12 @@ jobs:
           '
 
       - name: Copy app, units and Caddyfile
-        run: scp app.tar.gz deploy/glasscoins-app.service deploy/caddy.service deploy/Caddyfile deploy:/tmp/
+        run: scp -F "$RUNNER_TEMP/deploy-ssh/config" app.tar.gz deploy/glasscoins-app.service deploy/caddy.service deploy/Caddyfile deploy:/tmp/
 
       # Caddy is started only once the app has moved off port 80, in the next step.
       - name: Install Caddy
         run: |
-          ssh deploy '
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
             set -e
             if ! /usr/local/bin/caddy version 2>/dev/null | grep -q "^v${{ env.CADDY_VERSION }} "; then
               curl -fsSL "https://github.com/caddyserver/caddy/releases/download/v${{ env.CADDY_VERSION }}/caddy_${{ env.CADDY_VERSION }}_linux_amd64.tar.gz" |
@@ -141,7 +159,7 @@ jobs:
               rm -f /tmp/caddy
             fi
             id caddy >/dev/null 2>&1 || useradd --system --home-dir /var/lib/caddy --create-home --shell /usr/sbin/nologin caddy
-            install -d -m 755 /etc/caddy
+            install -d -m 755 /etc/caddy /etc/caddy/sites
             install -m 644 /tmp/Caddyfile /etc/caddy/Caddyfile
             install -m 644 /tmp/caddy.service /etc/systemd/system/caddy.service
             rm -f /tmp/Caddyfile /tmp/caddy.service
@@ -150,9 +168,10 @@ jobs:
 
       - name: Install and restart the app
         run: |
-          ssh deploy '
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
             set -e
             install -d -o glasscoins -g glasscoins /opt/glasscoins/app
+            install -d -o glasscoins -g glasscoins /var/lib/glasscoins/app
             rm -rf /opt/glasscoins/app/*
             tar xzf /tmp/app.tar.gz -C /opt/glasscoins/app
             chown -R glasscoins:glasscoins /opt/glasscoins/app
@@ -177,3 +196,8 @@ jobs:
           curl -fsS https://${{ vars.DEPLOY_HOST }}/vrpc/health
           curl -fsS https://${{ vars.DEPLOY_HOST }}/validator/health
           curl -fsS https://${{ vars.DEPLOY_HOST }}/courier/health
+
+      # Whatever happened above, the runner keeps no copy of the deploy key.
+      - name: Remove the ssh key and config
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/deploy-ssh"

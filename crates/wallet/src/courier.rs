@@ -1,15 +1,19 @@
-//! HTTP client for opaque courier mailboxes; proof decoding belongs to the wallet.
+//! HTTP client for opaque courier mailboxes and account backups; proof
+//! decoding and backup encryption belong to the wallet.
 
+use crate::CoinCode;
+use crate::request::PaymentRequest;
 use crate::rpc::HttpClient;
 use crate::transport::{Response, SharedTransport, TransportError};
+use glass_core::claim::sigil::{Sigil, Signature};
 use glass_core::hash::Digest;
 use glass_core::relations::coin::CoinProof;
-use glass_core::resource::id::Address;
+use glass_core::resource::id::{Address, PublicKey};
 use glass_core::wire;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Most of a courier's response the wallet reads: twice the largest entry a
-/// courier holds (512 KiB). A payment request names its payee's courier, so
+/// courier holds (512 KiB), and its largest backup. A payment request names its payee's courier, so
 /// this is a peer the wallet did not choose, and it must not be able to make
 /// the wallet buffer an endless body.
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -26,6 +30,47 @@ pub struct Entry {
     pub id: Digest,
     pub size: u64,
     pub posted_at: u64,
+}
+
+/// What a mailbox entry holds: a payment's coin proof, the payer's early
+/// notice of it, or a payment request someone asks the mailbox's owner to
+/// pay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mail {
+    Proof(Box<CoinProof>),
+    Announcement(Box<Announcement>),
+    Request(Box<PaymentRequest>),
+}
+
+impl Mail {
+    /// Read an entry. A proof is tried first: the two wire encodings are
+    /// not disjoint by construction, and a proof is verified before
+    /// anything is credited from it, so a misread entry can at worst lose an
+    /// announcement. A request is its bech32m text, whose checksum no wire
+    /// encoding passes by chance. `None` for anything else.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        wire::decode_exact(bytes)
+            .map(|proof| Mail::Proof(Box::new(proof)))
+            .or_else(|| wire::decode_exact(bytes).map(|a| Mail::Announcement(Box::new(a))))
+            .or_else(|| {
+                let text = std::str::from_utf8(bytes).ok()?;
+                PaymentRequest::decode(text)
+                    .ok()
+                    .map(|r| Mail::Request(Box::new(r)))
+            })
+    }
+}
+
+/// A payer's notice that a payment is on its way, posted once the publisher
+/// has accepted its sigil: the coin's code, the sigil, and the publisher's
+/// receipt for it. The receipt shows that an accepted sigil stands behind
+/// the notice, not that the coin is in it — the sigil commits to the payer's
+/// state through one blinded hash — so the payee credits nothing from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Announcement {
+    pub code: CoinCode,
+    pub sigil: Sigil,
+    pub receipt: Signature,
 }
 
 /// A delivery's entry id, and whether the courier lacked it before.
@@ -66,13 +111,22 @@ fn digest(s: &str) -> Result<Digest, ClientError> {
         .ok_or(ClientError::Malformed)
 }
 
+/// How much of a refusal's body [`ClientError::Rejected`] keeps: a
+/// courier's own refusals are a line, and a courier is any URL a request
+/// names, so whatever else it answers is not shown whole.
+const REJECTION_CHARS: usize = 200;
+
 fn body(response: Response) -> Result<Vec<u8>, ClientError> {
     if response.is_success() {
         Ok(response.body)
     } else {
         Err(ClientError::Rejected {
             status: response.status,
-            message: String::from_utf8_lossy(&response.body).into_owned(),
+            message: String::from_utf8_lossy(&response.body)
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(REJECTION_CHARS)
+                .collect(),
         })
     }
 }
@@ -92,13 +146,33 @@ impl CourierClient {
 
     /// Post `proof` to its recipient's mailbox.
     pub async fn deliver(&self, proof: &CoinProof) -> Result<Delivered, ClientError> {
+        self.post(&proof.coin.recipient, wire::encode(proof)).await
+    }
+
+    /// Post `announcement` to its payee's mailbox, before the payment's
+    /// proof can be made.
+    pub async fn announce(&self, announcement: &Announcement) -> Result<Delivered, ClientError> {
+        self.post(
+            &Address(announcement.code.recipient),
+            wire::encode(announcement),
+        )
+        .await
+    }
+
+    /// Post `request`, a payment request's bech32m text, to `payer`'s
+    /// mailbox: asking that wallet to pay it.
+    pub async fn ask(&self, payer: &Address, request: &str) -> Result<Delivered, ClientError> {
+        self.post(payer, request.as_bytes().to_vec()).await
+    }
+
+    async fn post(&self, recipient: &Address, bytes: Vec<u8>) -> Result<Delivered, ClientError> {
         let response = self
             .http
             .transport()
             .post(
-                &self.http.url(&hex::encode(proof.coin.recipient.0)),
+                &self.http.url(&hex::encode(recipient.0)),
                 "application/octet-stream",
-                wire::encode(proof),
+                bytes,
                 MAX_RESPONSE_BYTES,
             )
             .await?;
@@ -147,12 +221,49 @@ impl CourierClient {
             .collect()
     }
 
-    /// Entry `id` decoded as a coin proof; `None` if absent or expired.
-    pub async fn fetch(
+    /// Replace the backup `key` names with `backup`, under `signature` by
+    /// that key over it replacing the backup hashing to `previous`. A
+    /// courier holding another backup answers `409`.
+    pub async fn put_backup(
         &self,
-        address: &Address,
-        id: &Digest,
-    ) -> Result<Option<CoinProof>, ClientError> {
+        key: &PublicKey,
+        previous: &Digest,
+        signature: &Signature,
+        backup: &[u8],
+    ) -> Result<(), ClientError> {
+        let response = self
+            .http
+            .transport()
+            .put(
+                &self.backup_url(key),
+                "application/octet-stream",
+                [&previous[..], &signature.0.serialize(), backup].concat(),
+                MAX_RESPONSE_BYTES,
+            )
+            .await?;
+        body(response).map(|_| ())
+    }
+
+    /// The backup `key` names; `None` if the courier holds none.
+    pub async fn backup(&self, key: &PublicKey) -> Result<Option<Vec<u8>>, ClientError> {
+        let response = self
+            .http
+            .transport()
+            .get(&self.backup_url(key), MAX_RESPONSE_BYTES)
+            .await?;
+        if response.status == 404 {
+            return Ok(None);
+        }
+        body(response).map(Some)
+    }
+
+    fn backup_url(&self, key: &PublicKey) -> String {
+        self.http
+            .url(&format!("backup/{}", hex::encode(key.to_bytes())))
+    }
+
+    /// Entry `id`, decoded ([`Mail::decode`]); `None` if absent or expired.
+    pub async fn fetch(&self, address: &Address, id: &Digest) -> Result<Option<Mail>, ClientError> {
         let response = self
             .http
             .transport()
@@ -166,7 +277,7 @@ impl CourierClient {
         if response.status == 404 {
             return Ok(None);
         }
-        wire::decode_exact(&body(response)?)
+        Mail::decode(&body(response)?)
             .map(Some)
             .ok_or(ClientError::Malformed)
     }
@@ -175,6 +286,7 @@ impl CourierClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::request::Chain;
     use glass_core::claim::coin::{Coin, CoinAccumulatorRoot};
     use glass_core::ledger::{StateRoot, accumulator::Accumulator, mmr::MmrAccumulator};
     use glass_core::relations::state_transition::{
@@ -184,14 +296,7 @@ mod tests {
     use glass_node::courier::{CourierLimits, CourierStore};
     use std::sync::Arc;
 
-    #[tokio::test]
-    async fn courier_round_trip() {
-        let dir = std::env::temp_dir().join(format!("glass-wallet-courier-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let store = Arc::new(CourierStore::open(dir.clone(), CourierLimits::default()).unwrap());
-        let url =
-            glass_node::testing::spawn_router(glass_node::courier::router(store.clone())).await;
-        let client = CourierClient::new(url);
+    fn proof() -> CoinProof {
         let coin = Coin {
             identifier: [1; 32],
             recipient: Address([2; 32]),
@@ -200,7 +305,7 @@ mod tests {
         };
         let mut mmr = MmrAccumulator::new();
         mmr.append(coin.outgoing_leaf());
-        let proof = CoinProof {
+        CoinProof {
             coin,
             index: 0,
             opening: mmr.inclusion_proof_as_of(0, 1).unwrap(),
@@ -210,7 +315,88 @@ mod tests {
                 sent_root: CoinAccumulatorRoot(mmr.get_root()),
                 finalised_index: 1,
             },
+        }
+    }
+
+    /// A refusal keeps a short prefix of the body, without control
+    /// characters (a terminal escape, say).
+    #[test]
+    fn a_refusal_keeps_a_short_printable_prefix_of_the_body() {
+        let response = Response {
+            status: 500,
+            body: [b"\x1b[2Jno".as_slice(), &[b'x'; 10_000]].concat(),
         };
+        let Err(ClientError::Rejected { status, message }) = body(response) else {
+            panic!("a 500 is a refusal");
+        };
+        assert_eq!(status, 500);
+        assert_eq!(message.chars().count(), REJECTION_CHARS);
+        assert!(message.starts_with("[2Jnox"));
+    }
+
+    fn announcement(coin: &Coin) -> Announcement {
+        let sigil = glass_core::testing::sigil(1);
+        Announcement {
+            code: CoinCode::new(coin),
+            sigil,
+            receipt: glass_core::testing::test_publisher().receipt(&sigil),
+        }
+    }
+
+    fn request() -> PaymentRequest {
+        PaymentRequest {
+            amount: Some(Value(7)),
+            memo: Some("lunch".into()),
+            ..PaymentRequest::new(Chain::Local, Address([5; 32]))
+        }
+        .signed(&glass_core::resource::id::IDSeed([4; 32]).contact_key())
+        .unwrap()
+    }
+
+    #[test]
+    fn entries_are_told_apart() {
+        let proof = proof();
+        let announcement = announcement(&proof.coin);
+        let request = request();
+        assert_eq!(
+            Mail::decode(&wire::encode(&proof)),
+            Some(Mail::Proof(Box::new(proof.clone())))
+        );
+        assert_eq!(
+            Mail::decode(&wire::encode(&announcement)),
+            Some(Mail::Announcement(Box::new(announcement)))
+        );
+        assert_eq!(
+            Mail::decode(request.encode().unwrap().as_bytes()),
+            Some(Mail::Request(Box::new(request.clone())))
+        );
+        let mut broken = request.encode().unwrap().into_bytes();
+        let last = broken.len() - 1;
+        broken[last] = if broken[last] == b'q' { b'p' } else { b'q' };
+        let mut truncated = wire::encode(&proof);
+        truncated.pop();
+        for junk in [
+            &b"garbage"[..],
+            &[],
+            &[0xff; 40],
+            &broken,
+            &truncated,
+            format!("scsv:{}", request.encode().unwrap()).as_bytes(),
+        ] {
+            assert_eq!(Mail::decode(junk), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn courier_round_trip() {
+        let dir = std::env::temp_dir().join(format!("glass-wallet-courier-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(CourierStore::open(dir.clone(), CourierLimits::default()).unwrap());
+        let url =
+            glass_node::testing::spawn_router(glass_node::courier::router(store.clone())).await;
+        let client = CourierClient::new(url);
+        let proof = proof();
+        let coin = proof.coin;
         let delivered = client.deliver(&proof).await.unwrap();
         assert!(delivered.new);
         let again = client.deliver(&proof).await.unwrap();
@@ -222,9 +408,23 @@ mod tests {
         assert_eq!(entries[0].size, wire::encode(&proof).len() as u64);
         assert_eq!(
             client.fetch(&coin.recipient, &delivered.id).await.unwrap(),
-            Some(proof)
+            Some(Mail::Proof(Box::new(proof)))
         );
         assert_eq!(client.fetch(&coin.recipient, &[0; 32]).await.unwrap(), None);
+        let announcement = announcement(&coin);
+        let announced = client.announce(&announcement).await.unwrap();
+        assert_eq!(
+            client.fetch(&coin.recipient, &announced.id).await.unwrap(),
+            Some(Mail::Announcement(Box::new(announcement)))
+        );
+        let asked = client
+            .ask(&coin.recipient, &request().encode().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            client.fetch(&coin.recipient, &asked.id).await.unwrap(),
+            Some(Mail::Request(Box::new(request())))
+        );
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

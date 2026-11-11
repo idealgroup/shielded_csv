@@ -241,21 +241,71 @@ record `type ‖ length ‖ value` with type and length in Lightning's BigSize
 |---|---|---|
 | 0 | version | `u8`, required, `0` |
 | 2 | address | 32 bytes, required: the payee's diversified address |
-| 3 | courier | UTF-8 `http(s)` URL: where the payer delivers the coin proof |
+| 3 | courier | UTF-8 `http(s)` URL with no userinfo or fragment: where the payer delivers the coin proof |
 | 5 | amount | `u64` big-endian; absent means the payer chooses |
 | 7 | memo | UTF-8 |
+| 9 | key | 32 bytes, an x-only public key: on a contact card, its wallet's contact key; on a request sent to a contact, the key that signed it |
+| 11 | signature | 64 bytes, BIP340 by `key` over the request without this record |
 
 Types appear in strictly increasing order, once each; an unknown even type is
 refused and an unknown odd type skipped, so later versions can add optional
 fields. Every request has one encoding — non-minimal BigSize, out-of-order or
 repeated types and trailing bytes are refused — and may run to bech32m's
-1023 characters (no 90-character limit, as in BOLT 11). Links and QR codes
-carry it as `scsv:<request>`, the QR in the uppercase form; the web app's
-copied and shared links use `web+scsv:<request>`, the only form a browser lets
-a site register a handler for, and a payer reads either prefix. A payer refuses a
+1023 characters (no 90-character limit, as in BOLT 11). Links carry it as
+`scsv:<request>`, or `web+scsv:<request>`, the only form a browser lets a site
+register a handler for, and a payer reads either prefix. The web app's copied
+and shared links and QR codes are `https://<site>/#pay=<request>` instead,
+which a first-time visitor or a camera app can open, and whose request, after
+the `#`, never reaches the site's server; the web app reads that form and the
+`?pay=<request>` one earlier versions handed out, the CLI neither. A payer refuses a
 request for another network, and also accepts a bare 64-hex address as a
 request with no courier, amount or memo. Without a courier the payer hands
-the coin proof over itself.
+the coin proof over itself. A payee can also send a request to a contact: its
+bech32m text is posted to the courier the contact's own request names, in
+that request's address's mailbox, where the contact's wallet finds it
+([incoming requests](wallet.md#requests-from-contacts)).
+
+**Signed requests.** A wallet's contact key is `H(0x0b ‖ seed)` read as a
+secp256k1 secret key (`IDSeed::contact_key`; tags `0x08`–`0x0a` are the
+[account backup](#account-backups)'s keys and upload message). Its contact card — the request for
+any amount it hands out with its name — carries the key's x-only public key
+as `key`. A request it sends a contact carries the same `key` and a
+BIP340 signature (without auxiliary randomness, so the same request signs the
+same) over
+
+```
+H(0x0c ‖ s)
+```
+
+`s` being the request's bech32m text, lowercase, without the signature
+record: the network's human-readable part and every other field, the key
+included, in their one encoding (`glass_core::contact`,
+`PaymentRequest::signed`; **protocol format**, pinned in tests). A payer
+re-encodes the fields it read to check it (`PaymentRequest::signer`), so
+unknown odd records are not covered, and a signature over a stream that
+carried them does not verify. A valid signature only says the key's holder
+made the request; whose key it is comes from the card the payer saved.
+Both fields are odd, so a parser that predates them skips them and reads
+the request they were added to; the encoding of a request without them is
+unchanged.
+
+## Account backups
+
+A wallet's encrypted backup at a courier ([wallet](wallet.md#backup-and-restore))
+uses three more tags, all hashed with `hash_bytes` from the seed alone or
+over the upload (`IDSeed::{backup_key, backup_cipher_key}`,
+`glass_core::backup`; pinned in tests):
+
+```
+backup key        = H(0x08 ‖ seed)                          // its x-only key names the backup
+backup cipher key = H(0x09 ‖ seed)
+upload message    = H(0x0a ‖ key ‖ previous ‖ H(backup))    // 1 + 3 × 32 bytes, signed BIP340
+```
+
+The stored backup is a 24-byte nonce and the XChaCha20-Poly1305 ciphertext,
+with the key as associated data, of the bincode `{ format, account }`: the
+keyfile format and the keyfile's account record, without the seed or its
+entropy. No node or relation reads any of it.
 
 ## Hashing
 

@@ -53,4 +53,4 @@ jobs:
         working-directory: web
         run: |
           npm ci
-          npm run build:client
+          npm run build

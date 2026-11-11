@@ -292,3 +292,50 @@ async fn courier_delivery_and_receive_through_the_binary() {
     std::fs::remove_dir_all(dir).unwrap();
     std::fs::remove_dir_all(nodes.courier_dir).unwrap();
 }
+
+/// Each command that changes the wallet backs it up at the courier, and
+/// `restore` brings it back from the words on stdin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wallet_is_restored_from_its_words_through_the_binary() {
+    let nodes = Nodes::spawn().await;
+    let dir = scratch("restore");
+    let (keyfile, restored) = (dir.join("wallet.bin"), dir.join("restored.bin"));
+    let flags = nodes.flags();
+    let (ok, _, err) = glass(&dir, &keyfile, &flags, &["init"]).await;
+    assert!(ok, "{err}");
+    let (ok, _, err) = glass(&dir, &keyfile, &flags, &["mint", "--amount", "4"]).await;
+    assert!(ok, "{err}");
+    assert!(!err.contains("backup"), "{err}");
+    let words = load(&keyfile).mnemonic().unwrap().to_string();
+
+    let (cwd, into) = (dir.clone(), restored.clone());
+    let output = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_glass"))
+            .current_dir(cwd)
+            .arg("wallet")
+            .arg("--keyfile")
+            .arg(into)
+            .args(&flags)
+            .arg("restore")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("the glass binary runs");
+        use std::io::Write;
+        writeln!(child.stdin.take().unwrap(), "{words}").unwrap();
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("balance:  4"), "{stdout}");
+    assert_eq!(load(&restored), load(&keyfile));
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(&nodes.courier_dir).unwrap();
+}

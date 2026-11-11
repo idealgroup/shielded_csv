@@ -6,6 +6,7 @@ pub mod cli;
 pub mod config;
 pub mod courier;
 pub mod da;
+pub mod explorer;
 pub mod publications;
 pub mod publisher;
 pub mod rpc;

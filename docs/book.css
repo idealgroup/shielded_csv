@@ -4,3 +4,12 @@ div[style="margin:1em 0"] > svg {
   max-width: 100%;
   height: auto;
 }
+
+/* Use a descending heading scale throughout the book. Even the deepest
+   heading remains larger than body-sized labels such as Public statement. */
+.content h1 { font-size: 2em; }
+.content h2 { font-size: 1.7em; }
+.content h3 { font-size: 1.4em; }
+.content h4 { font-size: 1.2em; }
+.content h5 { font-size: 1.1em; }
+.content h6 { font-size: 1.05em; }

@@ -15,6 +15,9 @@
 //! [`WalletService::update_ledger_state`] moves the trusted ledger state up
 //! to the attested tip (Update ledger state). [`WalletService::pay`] runs the
 //! whole sender side for any number of recipients on one sigil.
+//! [`WalletService::back_up`] keeps the account's encrypted backup at a
+//! courier current, and [`WalletService::restore`] brings it back from the
+//! 12 words alone.
 //!
 //! Each transition runs the spec relation that checks it, and the wallet
 //! keeps the account validity proof the relation returns; the recursive
@@ -33,7 +36,7 @@ use std::time::Duration;
 use secp256k1::XOnlyPublicKey;
 
 use crate::archive::ArchiveClient;
-use crate::courier::{self, CourierClient};
+use crate::courier::{self, Announcement, CourierClient, Mail};
 use crate::publisher::{self, PublisherClient, PublisherStatus};
 use crate::request::{Chain, PaymentRequest, RequestError};
 use crate::rpc;
@@ -44,7 +47,7 @@ use crate::vrpc::VrpcClient;
 use crate::{CoinCode, CoinProof, Direction, Transfer, Wallet, WalletError};
 use glass_core::account::BalanceError;
 use glass_core::claim::sigil::{Nullifier, verify_receipt};
-use glass_core::hash::Digest;
+use glass_core::hash::{Digest, ZERO_DIGEST, hash_bytes};
 use glass_core::ledger::{StateRoot, mmr::MmrConsistencyProof};
 use glass_core::parameters::{Consensus, ConsensusMismatch, InvalidWindowBounds};
 use glass_core::relations::exclusion::ExclusionEvidence;
@@ -75,6 +78,11 @@ pub struct Network {
     /// [`WalletService::receive`] pulls from. Payments are delivered to the
     /// courier of the request they paid, not this one.
     pub courier: Option<String>,
+    /// The courier the account's encrypted backup is kept at
+    /// ([`WalletService::back_up`]), and restored from by the words alone
+    /// ([`WalletService::restore`]): the network's own, which unlike
+    /// `courier` the user does not choose. `None` keeps no backup.
+    pub backup: Option<String>,
     /// The network payment requests are written for and checked against.
     pub chain: Chain,
     /// The validator whose signed roots proofs are pinned to.
@@ -182,8 +190,9 @@ pub struct Finalised {
     pub checks: Option<Checks>,
     /// A sigil signed by an earlier attempt was resent unchanged.
     pub resubmitted: bool,
-    /// The publisher answered `409 in-ledger`: this sigil's nullifier is
-    /// already spent, so a prior attempt whose response was lost has landed.
+    /// The publisher answered `409 in-ledger` and the publication proof
+    /// shows this very sigil: a prior attempt whose response was lost has
+    /// landed.
     pub already_published: bool,
     /// An earlier sigil had gone stale and was proven dead and replaced.
     pub resigned: bool,
@@ -391,6 +400,14 @@ pub enum Error {
     WindowBounds(InvalidWindowBounds),
     /// No keyfile in storage.
     NoWallet(String),
+    /// The backup courier holds no backup for these words.
+    NoBackup,
+    /// The backup the courier holds is not an older state of this account:
+    /// another copy of the wallet has moved on, or it is another account of
+    /// the same words. It is left in place.
+    BackupConflict,
+    /// The backup is larger than the courier keeps (`413`).
+    BackupTooLarge,
     /// A keyfile is already in storage.
     WalletExists(String),
     AddressNotIssued {
@@ -425,6 +442,9 @@ pub enum Error {
     PublisherBacklogged,
     /// The publisher holds a different sigil under this account's key.
     PublisherConflict,
+    /// The ledger holds a different sigil under this account's key: another
+    /// copy of the wallet published first. The pending sigil can never land.
+    SpentByAnotherCopy,
     /// The publisher, validator, vRPC or archive runs another consensus than
     /// the [`Network`]'s.
     OtherConsensus(ConsensusMismatch),
@@ -440,6 +460,8 @@ pub enum Error {
     BadHandoff,
     /// A payee has no courier and no destination was given for its proof.
     NoDestination,
+    /// A contact's request names no courier to send a request through.
+    NoCourier,
     /// A courier other than the one the payee's request names.
     CourierMismatch {
         requested: String,
@@ -461,6 +483,16 @@ impl std::fmt::Display for Error {
             Error::Balance(e) => e.fmt(f),
             Error::WindowBounds(e) => e.fmt(f),
             Error::NoWallet(at) => write!(f, "no wallet at {at} (run `init` first)"),
+            Error::NoBackup => write!(f, "no backup of a wallet with these words"),
+            Error::BackupConflict => write!(
+                f,
+                "the backup at the courier is not an older state of this wallet — another copy \
+                 of it has moved on — so it was left in place"
+            ),
+            Error::BackupTooLarge => write!(
+                f,
+                "the wallet's backup is larger than the courier keeps; its keyfile still holds it all"
+            ),
             Error::WalletExists(at) => write!(f, "a wallet already exists at {at}"),
             Error::AddressNotIssued { index, issued } => write!(
                 f,
@@ -487,6 +519,12 @@ impl std::fmt::Display for Error {
                  signed by an older copy of this wallet; the account is stuck until the \
                  publisher's operator intervenes"
             ),
+            Error::SpentByAnotherCopy => write!(
+                f,
+                "the ledger holds a different sigil under this account's key — another copy of \
+                 this wallet published first, so this copy's pending sigil can never land; \
+                 continue from that copy (its keyfile, or its backup)"
+            ),
             Error::OtherConsensus(e) => AttestError::OtherConsensus(*e).fmt(f),
             Error::PublisherBacklogged => write!(
                 f,
@@ -510,6 +548,10 @@ impl std::fmt::Display for Error {
             Error::NoDestination => write!(
                 f,
                 "the payee names no courier: give a courier or a file for its proof"
+            ),
+            Error::NoCourier => write!(
+                f,
+                "the contact's request names no courier to send a request through"
             ),
             Error::CourierMismatch { requested, given } => write!(
                 f,
@@ -601,10 +643,67 @@ pub struct WalletService {
     clock: Option<Clock>,
     listeners: Vec<Listener>,
     seen: HashSet<Digest>,
+    /// Payments announced in this wallet's mailboxes, not yet received.
+    incoming: Vec<Incoming>,
+    /// Payment requests posted to this wallet's mailboxes.
+    requests: Vec<Requested>,
+    /// Coins this session has announced to their payees.
+    announced: HashSet<[u8; 32]>,
     /// Whether the publisher's consensus has matched the [`Network`]'s,
     /// which [`Self::publish`] checks once.
     consensus_checked: bool,
+    /// The hash of the backup the backup courier is known to hold, once
+    /// known this session.
+    backed_up: Option<Digest>,
+    /// Whether the wallet may have changed since its backup was uploaded, or
+    /// this session has not uploaded it yet.
+    backup_due: bool,
+    /// Whether the courier refused the backup as too large since the wallet
+    /// last changed: it is not sealed and sent again until it changes.
+    backup_too_large: bool,
 }
+
+/// A payment its payer announced once the publisher accepted its sigil: the
+/// coin code of an [`Announcement`] found in one of this wallet's courier
+/// mailboxes, whose receipt the pinned publisher key verified. The receipt
+/// does not show the coin is in the sigil, and covers only the publisher and
+/// the sigil, so one receipt can be replayed under any coin: this is the
+/// payer's word, listed at most once per sigil, never credited, until its
+/// coin proof arrives and [`WalletService::receive`] credits the coin, which
+/// drops every announcement of that sigil.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Incoming {
+    pub code: CoinCode,
+    /// The nullifier of the sigil the announcement's receipt covers.
+    pub nullifier: Nullifier,
+    /// When the courier took the announcement, in Unix seconds.
+    pub posted_at: u64,
+}
+
+/// A payment request someone posted to one of this wallet's courier
+/// mailboxes, asking it to pay: a request for this wallet's network, found
+/// by a courier pull and kept for the session, listed once however often it
+/// was posted. Anyone who has an address of this wallet can post one, and
+/// the courier holds it in plaintext; it names a sender only by its
+/// [`PaymentRequest::signer`], which is a contact's only if it is the key on
+/// that contact's card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Requested {
+    pub request: PaymentRequest,
+    /// The request's [`PaymentRequest::signer`], checked once when pulled.
+    pub signer: Option<PublicKey>,
+    /// When the courier took the request, in Unix seconds.
+    pub posted_at: u64,
+}
+
+/// How many payment requests [`WalletService::requests`] keeps, the newest,
+/// so that requests posted to a mailbox cannot grow the list without end.
+pub const REQUESTS_KEPT: usize = 50;
+
+/// How many announced payments [`WalletService::incoming`] keeps, the
+/// newest, so that announcements posted to a mailbox cannot grow the list
+/// without end.
+pub const ANNOUNCEMENTS_KEPT: usize = 50;
 
 /// How long [`WalletService::pay`] waits between asks for its sigil.
 const POLL: Duration = Duration::from_secs(5);
@@ -666,16 +765,9 @@ impl WalletService {
             Ok(root) => (Wallet::generate_at(&mut rng, root), Binding::Root { root }),
             Err(reason) => (Wallet::generate(&mut rng), Binding::Offline { reason }),
         };
-        let service = Self {
-            wallet,
-            network,
-            transport,
-            storage,
-            clock: default_clock(),
-            listeners: Vec::new(),
-            seen: HashSet::new(),
-            consensus_checked: false,
-        };
+        let mut service = Self::new(wallet, network, transport, storage);
+        // A fresh seed has no backup yet.
+        service.backed_up = Some(ZERO_DIGEST);
         service.persist().await?;
         let created = Created {
             address: service.wallet.address(),
@@ -698,7 +790,47 @@ impl WalletService {
             .await?
             .ok_or_else(|| Error::NoWallet(storage.describe()))?;
         let wallet = Wallet::from_keyfile(&bytes)?;
-        Ok(Self {
+        Ok(Self::new(wallet, network, transport, storage))
+    }
+
+    /// Restore into `storage`, which must be empty, the wallet the 12 backup
+    /// `words` derive from its backup at the network's backup courier: the account
+    /// as last backed up, checked as a keyfile is, with identity, keys and
+    /// addresses derived from the words and the root the backup holds.
+    pub async fn restore(
+        network: Network,
+        transport: SharedTransport,
+        storage: Box<dyn Storage>,
+        words: &str,
+    ) -> Result<Self, Error> {
+        network.consensus.check_bounds()?;
+        let mnemonic = &bip39::Mnemonic::parse_in(bip39::Language::English, words.trim())
+            .map_err(|_| WalletError::BadMnemonic)?;
+        if storage.load().await?.is_some() {
+            return Err(Error::WalletExists(storage.describe()));
+        }
+        let url = network.backup.clone().ok_or(Error::MissingConfig(
+            "a backup courier is required to restore a wallet from its words",
+        ))?;
+        let backup = CourierClient::with_transport(&url, transport.clone())
+            .backup(&Wallet::backup_key_for(mnemonic)?)
+            .await?
+            .ok_or(Error::NoBackup)?;
+        let wallet = Wallet::from_backup(mnemonic, &backup)?;
+        let mut service = Self::new(wallet, network, transport, storage);
+        service.storage.save(&service.wallet.to_keyfile()).await?;
+        service.backed_up = Some(hash_bytes(&backup));
+        service.backup_due = false;
+        Ok(service)
+    }
+
+    fn new(
+        wallet: Wallet,
+        network: Network,
+        transport: SharedTransport,
+        storage: Box<dyn Storage>,
+    ) -> Self {
+        Self {
             wallet,
             network,
             transport,
@@ -706,8 +838,16 @@ impl WalletService {
             clock: default_clock(),
             listeners: Vec::new(),
             seen: HashSet::new(),
+            incoming: Vec::new(),
+            requests: Vec::new(),
+            announced: HashSet::new(),
             consensus_checked: false,
-        })
+            backed_up: None,
+            // A change saved by an earlier session may not have reached the
+            // courier, and each session uploads the backup once to keep it.
+            backup_due: true,
+            backup_too_large: false,
+        }
     }
 
     /// Supply the clock transfers are timestamped with (unix seconds).
@@ -741,6 +881,41 @@ impl WalletService {
     /// The transfer history, oldest first.
     pub fn history(&self) -> &[Transfer] {
         self.wallet.history()
+    }
+
+    /// Payments announced in this wallet's mailboxes and not yet received,
+    /// oldest first: what the last courier pulls found, the newest
+    /// [`ANNOUNCEMENTS_KEPT`] kept for the session, never credited (see
+    /// [`Incoming`]).
+    pub fn incoming(&self) -> impl Iterator<Item = &Incoming> {
+        let mut listed = Vec::new();
+        self.incoming
+            .iter()
+            .filter(|i| !self.wallet.has_received(&i.code.identifier))
+            // One per sigil: a receipt replayed under other codes is still
+            // the one payment. Each is kept, though, so that the coin a
+            // proof credits settles its sigil's.
+            .filter(move |i| {
+                let first = !listed.contains(&i.nullifier);
+                listed.push(i.nullifier);
+                first
+            })
+    }
+
+    /// Payment requests posted to this wallet's mailboxes, oldest first:
+    /// what the last courier pulls found, the newest [`REQUESTS_KEPT`] kept
+    /// for the session (see [`Requested`]).
+    pub fn requests(&self) -> &[Requested] {
+        &self.requests
+    }
+
+    /// Whether this wallet has sent a payment to `address`: a request on an
+    /// address of its own is paid once it has.
+    pub fn has_paid(&self, address: &Address) -> bool {
+        self.wallet
+            .history()
+            .iter()
+            .any(|t| t.direction == Direction::Sent && t.counterparty == *address)
     }
 
     /// Whether the publisher's receipt for the pending sigil is held: every
@@ -817,6 +992,25 @@ impl WalletService {
         })
     }
 
+    /// Name another courier as this wallet's, or none: new payment requests
+    /// name it, and [`Self::receive`] from [`Origin::Courier`] pulls from it.
+    /// A request issued before keeps the courier it named, so a payment to
+    /// it is delivered there. With none, a request names no courier and its
+    /// payer hands the proof over itself.
+    pub fn set_courier(&mut self, courier: Option<String>) {
+        self.network.courier = courier;
+    }
+
+    /// `card`, a request for any amount this wallet hands out as its contact
+    /// card, carrying the public key of [`Wallet::contact_key`], which signs
+    /// the requests [`Self::send_request`] sends.
+    pub fn contact_card(&self, card: PaymentRequest) -> PaymentRequest {
+        PaymentRequest {
+            key: Some(self.wallet.contact_key().derive_pubkey()),
+            ..card
+        }
+    }
+
     /// Read what a payer was given to pay: a request for this wallet's
     /// network, or a bare address.
     pub fn parse_request(&self, s: &str) -> Result<PaymentRequest, Error> {
@@ -853,7 +1047,7 @@ impl WalletService {
         to: &PaymentRequest,
         amount: Value,
     ) -> Result<Sent, Error> {
-        let code = self.create_coin(to.address, amount, to.courier.clone())?;
+        let code = self.create_coin(to.address, amount, to.courier.clone(), to.courier.clone())?;
         self.persist().await?;
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
         Ok(Sent {
@@ -863,17 +1057,19 @@ impl WalletService {
         })
     }
 
-    /// The coin, in memory only, its proof routed to `courier`.
+    /// The coin, in memory only, its proof routed to `courier`; `requested`
+    /// is the courier its payment request named.
     fn create_coin(
         &mut self,
         to: Address,
         amount: Value,
         courier: Option<String>,
+        requested: Option<String>,
     ) -> Result<CoinCode, Error> {
         let coin = self.wallet.send(to, amount)?;
         let now = self.now();
         self.wallet.stamp_last_transfer(now);
-        self.wallet.route_last_transfer(courier);
+        self.wallet.route_last_transfer(courier, requested);
         Ok(CoinCode::new(&coin))
     }
 
@@ -947,7 +1143,12 @@ impl WalletService {
                 Destination::Courier(url) => Some(url.clone()),
                 _ => None,
             };
-            if let Err(e) = self.create_coin(recipient.to.address, *amount, courier) {
+            if let Err(e) = self.create_coin(
+                recipient.to.address,
+                *amount,
+                courier,
+                recipient.to.courier.clone(),
+            ) {
                 self.wallet = snapshot;
                 return Err(e);
             }
@@ -957,7 +1158,10 @@ impl WalletService {
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
         let published = loop {
             match self.publish().await {
-                Err(Error::PublisherBacklogged) if waited < timeout => {
+                // Backlogged, or the key landed and the vRPC does not serve
+                // its publication yet: the sigil stays pending, and is sent
+                // again after a pause.
+                Err(Error::PublisherBacklogged | Error::NotOnLedger) if waited < timeout => {
                     let step = POLL.min(timeout - waited);
                     sleep(step).await;
                     waited += step;
@@ -966,9 +1170,12 @@ impl WalletService {
             }
         };
 
+        // A caller that does not wait announces from its own background
+        // work (the web wallet's cycle), so the payment returns at once.
         let ratcheted = if timeout.is_zero() {
             None
         } else {
+            self.announce().await;
             self.ratchet_until(timeout, &mut waited, &mut sleep).await?
         };
         if ratcheted.is_some() {
@@ -1084,10 +1291,33 @@ impl WalletService {
                     self.wallet.set_receipt(receipt);
                     break (tx, false);
                 }
-                // The nullifier is already spent — the wallet's is the only
-                // sigil it ever signed under it, so this one landed after an
-                // earlier attempt whose answer was lost.
-                Err(e) if e.is_in_ledger() => break (tx, true),
+                // The nullifier is already spent: this sigil landed after
+                // an earlier attempt whose answer was lost — unless another
+                // copy of the wallet signed and published its own under the
+                // key. The publication proof says which, under a root the
+                // validator attests.
+                Err(e) if e.is_in_ledger() => {
+                    let proofs = self.proofs()?.ok_or(Error::MissingConfig(
+                        "vrpc, validator and validator_url are required to confirm which sigil \
+                         landed under the account's key",
+                    ))?;
+                    let (publication, _) = Self::verified_inclusion(&proofs, &tx.sigil.nullifier())
+                        .await?
+                        .ok_or(Error::NotOnLedger)?;
+                    proofs
+                        .validator
+                        .attest_relayed(
+                            &publication.response.root,
+                            publication.attestation.as_ref(),
+                        )
+                        .await?;
+                    if publication.response.commitment != tx.sigil.msg
+                        || publication.response.signature != tx.sigil.sig
+                    {
+                        return Err(Error::SpentByAnotherCopy);
+                    }
+                    break (tx, true);
+                }
                 Err(e) if e.is_backlogged() => return Err(Error::PublisherBacklogged),
                 Err(e) if e.is_conflict() => return Err(Error::PublisherConflict),
                 // The publisher is behind the vRPC that signed the anchor.
@@ -1118,6 +1348,126 @@ impl WalletService {
             already_published,
             resigned,
         })
+    }
+
+    /// Tell each payee of the pending sigil, through its courier, that a
+    /// payment is on its way: an [`Announcement`] with the publisher's
+    /// receipt, so only once the publisher has accepted the sigil. Best
+    /// effort — the proof follows to the same mailbox once the sigil lands —
+    /// and kept out of [`Self::publish`], so a slow courier never holds up a
+    /// payment; each coin is announced once a session, and one that failed
+    /// is tried again on the next call.
+    pub async fn announce(&mut self) {
+        let (Some(sigil), Some(receipt)) = (
+            self.wallet.pending_sigil().copied(),
+            self.wallet.pending_receipt().copied(),
+        ) else {
+            return;
+        };
+        let due: Vec<_> = self
+            .wallet
+            .unconfirmed_payments()
+            .filter_map(|t| Some((t.courier.clone()?, t.coin_code())))
+            .filter(|(_, code)| !self.announced.contains(&code.identifier))
+            .collect();
+        for (courier, code) in due {
+            let announcement = Announcement {
+                code,
+                sigil,
+                receipt,
+            };
+            if CourierClient::with_transport(&courier, self.transport.clone())
+                .announce(&announcement)
+                .await
+                .is_ok()
+            {
+                self.announced.insert(code.identifier);
+            }
+        }
+    }
+
+    /// Ask whoever `to` belongs to — a contact's payment request — to pay
+    /// `request`, signed by [`Wallet::contact_key`] so that a contact who
+    /// saved this wallet's [card](Self::contact_card) knows it is from it:
+    /// post it to the courier `to` names, in the mailbox of `to`'s address,
+    /// which that wallet pulls with the rest of its own.
+    pub async fn send_request(
+        &self,
+        to: &PaymentRequest,
+        request: &PaymentRequest,
+    ) -> Result<(), Error> {
+        let courier = to.courier.as_ref().ok_or(Error::NoCourier)?;
+        let request = request.signed(&self.wallet.contact_key())?;
+        CourierClient::with_transport(courier, self.transport.clone())
+            .ask(&to.address, &request.encode()?)
+            .await?;
+        Ok(())
+    }
+
+    /// Upload the account's backup to the network's backup courier once a
+    /// session, and again whenever the wallet has changed since the last
+    /// upload: everything the keyfile holds but the seed, encrypted under a
+    /// key the seed derives ([`Wallet::seal_backup`]), signed by the seed's
+    /// backup key, and replacing the backup held there. A courier keeps a
+    /// backup for a year (by default) after its last upload, so the upload a
+    /// session starts with keeps an unchanged wallet's backup too. Best
+    /// effort and kept out of the payment flows, so a slow courier never
+    /// holds a payment up: a frontend calls it after a change and from its
+    /// background work, and a failed upload is tried again on the next call.
+    ///
+    /// The courier replaces only the backup an upload names by hash. Should
+    /// it hold another, the wallet reads it and replaces it, once, only if it
+    /// is this wallet, an earlier state of it ([`Wallet::precedes`]), or a
+    /// backup of this seed in an older format
+    /// ([`WalletError::OlderBackup`]); anything else is
+    /// [`Error::BackupConflict`].
+    pub async fn back_up(&mut self) -> Result<(), Error> {
+        let Some(url) = self.network.backup.clone() else {
+            return Ok(());
+        };
+        if self.backup_too_large {
+            return Err(Error::BackupTooLarge);
+        }
+        if !self.backup_due {
+            return Ok(());
+        }
+        let client = CourierClient::with_transport(&url, self.transport.clone());
+        let key = self.wallet.backup_key();
+        let backup = self.wallet.seal_backup(&mut rand::make_rng());
+        let mut known = self.backed_up;
+        for _ in 0..2 {
+            let previous = match known {
+                Some(previous) => previous,
+                None => match client.backup(&key).await? {
+                    None => ZERO_DIGEST,
+                    Some(held) => match self.wallet.open_backup(&held) {
+                        Ok(theirs) if theirs == self.wallet || theirs.precedes(&self.wallet) => {
+                            hash_bytes(&held)
+                        }
+                        Err(WalletError::OlderBackup) => hash_bytes(&held),
+                        _ => return Err(Error::BackupConflict),
+                    },
+                },
+            };
+            let signature = self.wallet.sign_backup(&previous, &backup);
+            match client
+                .put_backup(&key, &previous, &signature, &backup)
+                .await
+            {
+                Ok(()) => {
+                    self.backed_up = Some(hash_bytes(&backup));
+                    self.backup_due = false;
+                    return Ok(());
+                }
+                Err(courier::ClientError::Rejected { status: 409, .. }) => known = None,
+                Err(courier::ClientError::Rejected { status: 413, .. }) => {
+                    self.backup_too_large = true;
+                    return Err(Error::BackupTooLarge);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(Error::BackupConflict)
     }
 
     /// Prove the next nullifier unspent over the whole lifetime of the
@@ -1273,7 +1623,10 @@ impl WalletService {
             .attest_relayed(&probe.response.root, probe.attestation.as_ref())
             .await?;
         let advance = self.advance_ledger_state(proofs, tip.root()).await?;
-        self.persist().await?;
+        // An unchanged root leaves nothing to save, and no new backup due.
+        if advance != LedgerStateAdvance::Unchanged {
+            self.persist().await?;
+        }
         Ok(advance)
     }
 
@@ -1372,7 +1725,8 @@ impl WalletService {
     }
 
     /// Pull every issued address's mailbox from this wallet's courier and
-    /// credit what verifies. An entry that can never be credited is counted
+    /// credit what verifies; announcements and payment requests found there
+    /// are listed ([`Self::incoming`], [`Self::requests`]). An entry that can never be credited is counted
     /// rejected and not fetched again this session; one whose anchor or time
     /// no proof service can chain yet is counted deferred. A courier that
     /// cannot list a mailbox ends the pull.
@@ -1393,11 +1747,58 @@ impl WalletService {
                 }
                 let outcome = match client.fetch(&address, &entry.id).await {
                     Ok(None) => continue,
-                    Ok(Some(proof)) if self.wallet.has_received(&proof.coin.identifier) => {
+                    Ok(Some(Mail::Announcement(announcement))) => {
+                        self.seen.insert(entry.id);
+                        let Announcement {
+                            code,
+                            sigil,
+                            receipt,
+                        } = *announcement;
+                        let nullifier = sigil.nullifier();
+                        let receipted = self
+                            .network
+                            .publisher_key
+                            .is_some_and(|key| verify_receipt(&PublicKey(key), &sigil, &receipt));
+                        if receipted
+                            && code.recipient == address.0
+                            && !self.incoming.iter().any(|i| i.code == code)
+                        {
+                            self.incoming.push(Incoming {
+                                code,
+                                nullifier,
+                                posted_at: entry.posted_at,
+                            });
+                            if self.incoming.len() > ANNOUNCEMENTS_KEPT {
+                                self.incoming.remove(0);
+                            }
+                        }
+                        continue;
+                    }
+                    Ok(Some(Mail::Request(request))) => {
+                        self.seen.insert(entry.id);
+                        if request.chain == self.network.chain
+                            && !self.requests.iter().any(|r| r.request == *request)
+                        {
+                            self.requests.push(Requested {
+                                signer: request.signer(),
+                                request: *request,
+                                posted_at: entry.posted_at,
+                            });
+                            if self.requests.len() > REQUESTS_KEPT {
+                                self.requests.remove(0);
+                            }
+                        }
+                        continue;
+                    }
+                    Ok(Some(Mail::Proof(proof)))
+                        if self.wallet.has_received(&proof.coin.identifier) =>
+                    {
                         self.seen.insert(entry.id);
                         continue;
                     }
-                    Ok(Some(proof)) => self.receive_handoff(Handoff::Proof(Box::new(proof))).await,
+                    Ok(Some(Mail::Proof(proof))) => {
+                        self.receive_handoff(Handoff::Proof(proof)).await
+                    }
                     Err(e) => Err(Error::Courier(e)),
                 };
                 match outcome {
@@ -1636,6 +2037,16 @@ impl WalletService {
         let tie = self.place_coin_time(&proof).await?;
         let amount = proof.coin.amount;
         self.wallet.receive_proof(&proof, &tie)?;
+        // The coin settles every announcement of its sigil: a receipt does not
+        // bind the coin, so it may have been replayed under made-up codes that
+        // no proof will ever clear.
+        let settled: Vec<Nullifier> = self
+            .incoming
+            .iter()
+            .filter(|i| i.code.identifier == proof.coin.identifier)
+            .map(|i| i.nullifier)
+            .collect();
+        self.incoming.retain(|i| !settled.contains(&i.nullifier));
         let now = self.now();
         self.wallet.stamp_last_transfer(now);
         if let Some(txid) = self.locate_sender_publication(&proof.time()).await {
@@ -1759,8 +2170,13 @@ impl WalletService {
         }
     }
 
-    async fn persist(&self) -> Result<(), Error> {
-        Ok(self.storage.save(&self.wallet.to_keyfile()).await?)
+    /// Save the wallet, as its next revision, and mark its backup due.
+    async fn persist(&mut self) -> Result<(), Error> {
+        self.wallet.count_revision();
+        self.storage.save(&self.wallet.to_keyfile()).await?;
+        self.backup_due = true;
+        self.backup_too_large = false;
+        Ok(())
     }
 }
 

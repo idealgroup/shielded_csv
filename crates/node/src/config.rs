@@ -5,8 +5,8 @@
 //! live at the top level, per-role settings in
 //! `[publisher]` / `[vrpc]` / `[archive]` / `[validator]` / `[wallet]` sections. The node
 //! reads the top level plus whichever service sections it runs; the wallet
-//! reads the top level plus `[wallet]` — so one file describes a whole
-//! deployment.
+//! reads the top level plus `[wallet]`, and the faucet that and `[faucet]` —
+//! so one file describes a whole deployment.
 //!
 //! The wallet additionally *derives* its service endpoints from the sections
 //! the services bind to ([`Config::wallet_publisher`] etc.): set
@@ -61,6 +61,10 @@ pub struct Config {
     pub wallet: WalletSection,
     #[serde(default)]
     pub courier: CourierSection,
+    #[serde(default)]
+    pub explorer: ExplorerSection,
+    #[serde(default)]
+    pub faucet: FaucetSection,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -140,6 +144,18 @@ pub struct ValidatorSection {
     pub url: Option<String>,
 }
 
+/// The block explorer's API ([`crate::explorer`]): it serves from the
+/// publication index of a ledger this node keeps, so it runs beside a
+/// publisher, vRPC or archive.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExplorerSection {
+    /// Whether the node runs this service.
+    pub enable: Option<bool>,
+    /// Address the explorer binds its REST API on.
+    pub addr: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CourierSection {
@@ -155,6 +171,10 @@ pub struct CourierSection {
     pub store_cap_mb: Option<u64>,
     /// Hours an entry is kept (default 168).
     pub ttl_hours: Option<u64>,
+    /// Total stored backup bytes in MiB, apart from the entries' (default 256).
+    pub backup_cap_mb: Option<u64>,
+    /// Days a backup is kept after its last upload (default 365).
+    pub backup_ttl_days: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -175,6 +195,62 @@ pub struct WalletSection {
     /// The DA chain's block explorer (e.g. `https://mutinynet.com`), for
     /// links to the transactions carrying the wallet's sigils.
     pub explorer: Option<String>,
+}
+
+/// The faucet (`glass faucet`): a wallet of its own, run as a service, that
+/// pays each social login a fixed amount once a day, and each new web wallet
+/// the app's server asks it to welcome. Its wallet talks to the
+/// services `[wallet]` and the service sections name, as `glass wallet` does.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FaucetSection {
+    /// Address the faucet binds its HTTP API on.
+    pub addr: Option<String>,
+    /// The faucet's public base URL: each login provider sends the user back
+    /// to `<url>/callback/<provider>`, which its OAuth app must allow.
+    pub url: Option<String>,
+    /// The wallet app's URL, where a claim returns with its result.
+    pub app: Option<String>,
+    /// Directory holding the faucet's keyfile and its record of claims.
+    pub data_dir: Option<PathBuf>,
+    /// What a new faucet wallet is minted, once (unbacked demo issuance).
+    pub total: Option<u64>,
+    /// What each claim is paid.
+    pub amount: Option<u64>,
+    /// Loopback address the faucet takes welcomes on, apart from its public
+    /// API: the wallet app's server asks it to pay each new wallet it lets
+    /// be made. Unset: no welcomes.
+    pub welcome_addr: Option<String>,
+    /// What each welcome pays.
+    pub welcome_amount: Option<u64>,
+    /// The courier a claim's payment request must name, where the faucet
+    /// delivers; defaults to the wallet's courier.
+    pub courier: Option<String>,
+    #[serde(default)]
+    pub github: ProviderSection,
+    #[serde(default)]
+    pub google: ProviderSection,
+    #[serde(default)]
+    pub x: ProviderSection,
+}
+
+/// One social login of the faucet. It is offered once `client_id` and
+/// `client_secret` are set; the secret may come from the environment
+/// instead (`GLASS_FAUCET_<PROVIDER>_SECRET`). The endpoints default to the
+/// provider's own.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderSection {
+    /// The OAuth app's client id.
+    pub client_id: Option<String>,
+    /// The OAuth app's client secret.
+    pub client_secret: Option<String>,
+    /// Authorization endpoint override.
+    pub auth_url: Option<String>,
+    /// Token endpoint override.
+    pub token_url: Option<String>,
+    /// User-info endpoint override: where the account's id is read.
+    pub userinfo_url: Option<String>,
 }
 
 impl Config {
@@ -347,6 +423,8 @@ mod tests {
         assert_eq!(shipped.courier.mailbox_cap, Some(64));
         assert_eq!(shipped.courier.store_cap_mb, Some(1024));
         assert_eq!(shipped.courier.ttl_hours, Some(168));
+        assert_eq!(shipped.courier.backup_cap_mb, Some(256));
+        assert_eq!(shipped.courier.backup_ttl_days, Some(365));
         assert_eq!(
             shipped.wallet_courier().as_deref(),
             Some("http://127.0.0.1:8110")
@@ -370,6 +448,8 @@ mod tests {
         assert!(shipped.secret.is_none());
         // The publisher identity defaults to the built-in demo key.
         assert!(shipped.publisher.secret.is_none());
+        // No login, so no secret, is configured.
+        assert!(shipped.faucet.github.client_id.is_none());
 
         // With every commented option uncommented: the whole option surface
         // is documented and still parses.
@@ -417,6 +497,22 @@ mod tests {
         assert!(full.courier.mailbox_cap.is_some());
         assert!(full.courier.store_cap_mb.is_some());
         assert!(full.courier.ttl_hours.is_some());
+        assert!(full.courier.backup_cap_mb.is_some());
+        assert!(full.courier.backup_ttl_days.is_some());
+        assert!(full.faucet.addr.is_some());
+        assert!(full.faucet.url.is_some());
+        assert!(full.faucet.app.is_some());
+        assert!(full.faucet.data_dir.is_some());
+        assert!(full.faucet.total.is_some());
+        assert!(full.faucet.amount.is_some());
+        assert!(full.faucet.courier.is_some());
+        for provider in [&full.faucet.github, &full.faucet.google, &full.faucet.x] {
+            assert!(provider.client_id.is_some());
+            assert!(provider.client_secret.is_some());
+            assert!(provider.auth_url.is_some());
+            assert!(provider.token_url.is_some());
+            assert!(provider.userinfo_url.is_some());
+        }
     }
 
     #[test]

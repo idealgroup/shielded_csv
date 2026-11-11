@@ -44,6 +44,7 @@ use crate::courier::{self, CourierLimits, CourierStore};
 use crate::da::annex::Carrier;
 use crate::da::memory::MemoryDa;
 use crate::da::{NullifierDa, NullifierScanner, ScannedBlock};
+use crate::explorer;
 use crate::publications::{PublicationIndex, PublishedBlock};
 use crate::publisher::MAX_BUNDLE_SIGILS;
 use crate::publisher::server as publisher_server;
@@ -117,6 +118,8 @@ struct Settings {
     /// A validator elsewhere whose signatures the proof services relay, when
     /// this node does not run one.
     validator_url: Option<String>,
+    /// The explorer API's address, when it runs.
+    explorer: Option<String>,
 }
 
 struct PublisherSettings {
@@ -253,6 +256,16 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                     .ttl_hours
                     .map(|hours| hours.saturating_mul(3600))
                     .unwrap_or(defaults.ttl_secs),
+                backup_cap_bytes: file
+                    .courier
+                    .backup_cap_mb
+                    .map(|mb| mb.saturating_mul(1024 * 1024))
+                    .unwrap_or(defaults.backup_cap_bytes),
+                backup_ttl_secs: file
+                    .courier
+                    .backup_ttl_days
+                    .map(|days| days.saturating_mul(24 * 3600))
+                    .unwrap_or(defaults.backup_ttl_secs),
             },
         })
     } else {
@@ -329,12 +342,23 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             }),
         validator_url: file.validator.url,
         courier,
+        explorer: file.explorer.enable.unwrap_or(false).then(|| {
+            file.explorer
+                .addr
+                .unwrap_or_else(|| "127.0.0.1:8130".into())
+        }),
     };
     if let Some(vrpc) = &settings.vrpc {
         check_retention(vrpc.retention, uniqueness_window)?;
     }
 
     if settings.publisher.is_none() && settings.vrpc.is_none() && settings.archive.is_none() {
+        if settings.explorer.is_some() {
+            anyhow::bail!(
+                "[explorer] serves the publications a ledger in this node indexed — enable \
+                 [publisher], [vrpc], or [archive] with it"
+            );
+        }
         if settings.validator.is_some() {
             anyhow::bail!(
                 "[validator] signs only roots a ledger in this node has had — enable [publisher], \
@@ -1064,6 +1088,37 @@ where
     if let Some(cfg) = &s.courier {
         spawn_courier(set, cfg)?;
     }
+    if let Some(addr) = &s.explorer {
+        let committer = services.committer.clone();
+        let scanned: explorer::Source<Option<u32>> = Arc::new(move || {
+            let committer = committer.clone();
+            Box::pin(async move { committer.cursor().await.map(|c| c.height) })
+        });
+        let pending = services
+            .publisher
+            .as_ref()
+            .map(|handle| match handle.clone() {
+                PubHandle::Pruned(p) => explorer::pending_from(p),
+                PubHandle::Full(p) => explorer::pending_from(p),
+            });
+        let bundles = services
+            .publisher
+            .as_ref()
+            .map(|handle| match handle.clone() {
+                PubHandle::Pruned(p) => explorer::bundles_from(p),
+                PubHandle::Full(p) => explorer::bundles_from(p),
+            });
+        let router = explorer::router(
+            services.index.clone(),
+            s.marker.to_string(),
+            scanned,
+            pending,
+            bundles,
+        );
+        let addr = addr.clone();
+        println!("explorer listening on http://{addr}");
+        set.spawn(async move { explorer::serve(router, &addr).await });
+    }
     Ok(())
 }
 
@@ -1231,6 +1286,7 @@ mod tests {
             courier: None,
             validator: None,
             validator_url: None,
+            explorer: None,
         };
         let services = build_services(&settings, da.clone()).unwrap();
         start_scan(&services, da).await.unwrap();
