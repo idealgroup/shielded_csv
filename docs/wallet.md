@@ -318,13 +318,29 @@ that carries the account's secret.
   (publish, ratchet, deliver) and never signs the account's state twice. An
   account opened afresh whose first nullifier is in the ledger already was
   swept by another copy of it (a link opened twice, or in a second tab): `sweep`
-  reports `AlreadySwept` before signing anything, and also when the
-  publisher's lifetime-range check says the same, so the caller drops the
-  account's storage.
+  reports `AlreadySwept` before signing anything, so the caller drops the
+  account's storage. That verdict rests on a verified inclusion proof of the
+  nullifier whose root the pinned validator attests, as everywhere else: a
+  proof that is missing, invalid or unattested, and a failing lifetime-range
+  proof, is an ordinary error to try again, and the account's storage and the
+  caller's pending gift stay (a rogue vRPC cannot make a gift look swept).
+- `WalletService::gift_status(network, transport, gift)` says where a gift
+  stands from the ledger and the courier alone, making no account and storing
+  nothing: `Claimed` (the first nullifier is in the ledger, attested as
+  above), else `Ready { amount }` (a coin proof for the gift's address waits in
+  the courier's mailbox; the amount is what that proof states, verified only
+  by the sweep, and anyone who can post to the mailbox can name another), else
+  `NotReady`. A service that cannot be asked, or an unattested proof, is an
+  error. The web app asks it on the landing (below) and for the giver's rows.
 - The web app does not make a wallet for a gift link by itself. Where the
   browser holds none it shows a landing first, with the choices "I have a wallet
   on this phone" (copy the link, open the wallet and paste it into Send, which
-  sweeps it as opening the link does) and "Create a new wallet here". Messengers
+  sweeps it as opening the link does) and "Create a new wallet here", under a
+  headline that names the amount once `gift_status` says `Ready`; a `Claimed`
+  gift shows "This gift was already redeemed" and no choices, a `NotReady` one
+  says to try again in a minute, with a retry. With a wallet in the browser a
+  claimed gift is not swept, unless this browser's own sweep of it is still
+  being delivered. Messengers
   often open links in their own in-app browser, whose storage is not the phone
   browser's: a wallet made there is easily lost with the gift in it, so a page
   that looks like one (a best-effort user-agent check) says so above the

@@ -71,8 +71,8 @@ use wasm_bindgen_futures::JsFuture;
 use glass_core::resource::value::Value;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
-    Binding, Checks, Delivered, Destination, Event, Gift, Handoff, LedgerStateAdvance, Origin,
-    Publication, RatchetOutcome, Ratcheted, Recipient,
+    Binding, Checks, Delivered, Destination, Event, Gift, GiftStatus, Handoff, LedgerStateAdvance,
+    Origin, Publication, RatchetOutcome, Ratcheted, Recipient,
 };
 use glass_wallet::storage::{MemoryStorage, Storage, StorageError};
 use glass_wallet::transport::{
@@ -1097,6 +1097,28 @@ impl GlassWallet {
     pub fn gift_address(secret: String) -> Result<String, JsValue> {
         let gift = Gift::from_secret(&secret).map_err(error)?;
         Ok(hex::encode(gift.address.to_bytes()))
+    }
+
+    /// Where the gift `secret` names stands, as `{ status, amount }` with
+    /// `status` `"claimed"`, `"ready"` (with the `amount` its coin proof
+    /// states) or `"not_ready"`. Static: no account is made, nothing is stored.
+    pub async fn gift_status(network: JsValue, secret: String) -> Result<JsValue, JsValue> {
+        let network = parse_network(network)?;
+        let gift = Gift::from_secret(&secret).map_err(error)?;
+        let status = WalletService::gift_status(&network, TimeoutTransport::shared(), &gift)
+            .await
+            .map_err(error)?;
+        #[derive(Serialize)]
+        struct View {
+            status: &'static str,
+            amount: u64,
+        }
+        let (status, amount) = match status {
+            GiftStatus::Claimed => ("claimed", 0),
+            GiftStatus::Ready { amount } => ("ready", amount.0),
+            GiftStatus::NotReady => ("not_ready", 0),
+        };
+        to_js(&View { status, amount })
     }
 
     /// Sweep the gift account `secret` names into the wallet `request` pays
