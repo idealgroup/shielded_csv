@@ -627,6 +627,95 @@ async fn a_failed_submit_leaves_the_finalisation_pending() {
     assert!(again.resubmitted && !again.already_published);
 }
 
+/// A failed save leaves a signed sigil in memory, but a retry must still
+/// establish its durability before the publisher can receive it.
+#[tokio::test]
+async fn a_pending_sigil_is_saved_before_every_submission_attempt() {
+    use glass_wallet::storage::StorageError;
+    use glass_wallet::transport::BoxFuture;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Clone)]
+    struct ControlledStorage {
+        bytes: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+        fail: Arc<AtomicBool>,
+    }
+
+    impl Storage for ControlledStorage {
+        fn load(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>, StorageError>> {
+            Box::pin(async move { Ok(self.bytes.lock().unwrap().clone()) })
+        }
+
+        fn save<'a>(&'a self, bytes: &'a [u8]) -> BoxFuture<'a, Result<(), StorageError>> {
+            Box::pin(async move {
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err(std::io::Error::other("controlled save failure").into());
+                }
+                *self.bytes.lock().unwrap() = Some(bytes.to_vec());
+                Ok(())
+            })
+        }
+
+        fn describe(&self) -> String {
+            "controlled test storage".into()
+        }
+    }
+
+    let mut nodes = Nodes::start().await;
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, alice.address());
+    alice.create_outgoing_coin(&to, Value(3)).await.unwrap();
+    let stored = ControlledStorage {
+        bytes: Arc::new(std::sync::Mutex::new(Some(alice.wallet().to_keyfile()))),
+        fail: Arc::new(AtomicBool::new(false)),
+    };
+    let mut alice = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(stored.clone()),
+    )
+    .await
+    .unwrap();
+    stored.fail.store(true, Ordering::SeqCst);
+    assert!(matches!(alice.publish().await, Err(Error::Storage(_))));
+    let signed = *alice.wallet().pending_sigil().unwrap();
+    assert_eq!(nodes.publisher.lock().await.pending(), 0);
+
+    // The previous save failed, so this retry must not reach the publisher
+    // while storage still cannot preserve the frozen signed state.
+    assert!(matches!(alice.publish().await, Err(Error::Storage(_))));
+    assert_eq!(nodes.publisher.lock().await.pending(), 0);
+    assert_eq!(alice.wallet().pending_sigil(), Some(&signed));
+    let from_disk =
+        glass_wallet::Wallet::from_keyfile(&stored.load().await.unwrap().unwrap()).unwrap();
+    assert!(!from_disk.ratchet_pending());
+
+    // Once storage recovers, the same signed bytes are saved and submitted;
+    // recovery resumes that exact pending state and can complete its ratchet.
+    stored.fail.store(false, Ordering::SeqCst);
+    let sent = alice.publish().await.unwrap();
+    assert!(sent.resubmitted);
+    assert_eq!(alice.wallet().pending_sigil(), Some(&signed));
+    assert_eq!(nodes.publisher.lock().await.pending(), 1);
+    drop(alice);
+    let mut recovered = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(stored),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.wallet().pending_sigil(), Some(&signed));
+    nodes.flush_and_scan().await;
+    assert!(matches!(
+        recovered.ratchet().await,
+        Ok(RatchetOutcome::Landed(_))
+    ));
+    assert!(!recovered.ratchet_pending());
+    assert_eq!(recovered.history()[0].status, Status::Confirmed);
+}
+
 /// A `409 in-ledger` completes `publish` only when the publication proof
 /// shows the pending sigil itself: a copy whose sigil landed while the
 /// answer was lost is published, but a copy whose own sigil lost the key to
