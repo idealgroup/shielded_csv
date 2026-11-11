@@ -1105,7 +1105,9 @@ impl GlassWallet {
     /// `receive`. Static: the gift account has a keyfile of its own, kept in
     /// this browser until the sweep is delivered, so a sweep cut short is
     /// finished by calling this again. Returns `{ delivered }`; refused when
-    /// the gift holds no coin (`NothingToSweep`).
+    /// the gift holds no coin (`NothingToSweep`) or was received already
+    /// (`AlreadySwept`, "this gift was already received"), which also clears
+    /// its keyfile.
     pub async fn sweep_gift(
         network: JsValue,
         secret: String,
@@ -1133,7 +1135,10 @@ impl GlassWallet {
             .await;
         match &swept {
             Ok(swept) if swept.delivered => storage.clear(),
-            Err(glass_wallet::service::Error::NothingToSweep) => storage.clear(),
+            Err(
+                glass_wallet::service::Error::NothingToSweep
+                | glass_wallet::service::Error::AlreadySwept,
+            ) => storage.clear(),
             _ => {}
         }
         let swept = swept.map_err(error)?;

@@ -902,13 +902,15 @@ function isGiftSecret(value) {
 
 // Pay `sats` to a new gift account; returns its secret. Published at once, the
 // background cycle delivers the proof. A payment made but not confirmed
-// published still counts: the secret is the link to hand out.
-async function giveGift(sats) {
+// published still counts: the secret is the link to hand out. `onSecret`
+// hears the secret before anything is paid, so the caller can keep it.
+async function giveGift(sats, onSecret) {
   const amount = Number(sats || 0);
   if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("an amount is required");
   if (!DEFAULT_COURIER) throw new Error("This network has no courier to send a gift through");
   await ensureReady();
   const secret = GlassWallet.gift_secret();
+  onSecret(secret);
   const before = await transferCount();
   try {
     await serialized(() => requireWallet().give(secret, DEFAULT_COURIER, BigInt(amount), 0));
@@ -934,6 +936,8 @@ const claiming = new Map();
 // Sweep the gift `secret` into the open wallet and credit it. `onProgress`
 // hears "waiting" (the gift has not arrived) and "sweeping". Retries until
 // the gift arrives or is waited for long enough. One claim per secret.
+// Resolves `{ alreadyReceived: true }` for a gift swept before, which needs
+// no retry.
 function claimGift(secret, onProgress = () => {}) {
   if (!claiming.has(secret)) {
     claiming.set(
@@ -950,16 +954,29 @@ async function sweepGift(secret, onProgress) {
     localStorage.setItem(PENDING_GIFT_KEY, secret);
   } catch {}
   const request = takeIssuedRequest() ?? (await createLightningInvoice()).encoded_invoice;
+  // Tabs sweep one at a time: the account signs its state once, and a second
+  // tab then finds the first one's keyfile.
+  const lockName = `glass-gift-${GlassWallet.gift_address(secret)}`;
+  const sweep = () => {
+    const body = () => GlassWallet.sweep_gift({ ...network, courier: DEFAULT_COURIER }, secret, request, 120_000);
+    return navigator.locks ? navigator.locks.request(lockName, body) : body();
+  };
   const deadline = Date.now() + GIFT_WAIT_MS;
   for (;;) {
     try {
       onProgress("sweeping");
-      const { delivered } = await GlassWallet.sweep_gift({ ...network, courier: DEFAULT_COURIER }, secret, request, 120_000);
+      const { delivered } = await sweep();
       if (delivered) break;
     } catch (e) {
+      if (/already received/.test(String(e?.message || e))) {
+        try {
+          localStorage.removeItem(PENDING_GIFT_KEY);
+        } catch {}
+        return { alreadyReceived: true };
+      }
       if (Date.now() > deadline) {
         if (/holds no coin/.test(String(e?.message || e))) localStorage.removeItem(PENDING_GIFT_KEY);
-        throw new Error(/holds no coin/.test(String(e?.message || e)) ? "This gift was swept already, or has not arrived" : e?.message || String(e));
+        throw new Error(/holds no coin/.test(String(e?.message || e)) ? "This gift has not arrived, or its 7 days at the courier are up" : e?.message || String(e));
       }
       onProgress("waiting");
     }
@@ -971,6 +988,7 @@ async function sweepGift(secret, onProgress) {
   // The coin is in this wallet's courier now; the background cycle would
   // pull it, this shows it at once.
   await serialized(() => requireWallet().receive()).catch(() => {});
+  return { alreadyReceived: false };
 }
 
 ensureReady().catch(() => {});

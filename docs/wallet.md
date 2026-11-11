@@ -315,7 +315,16 @@ that carries the account's secret.
   sweep is an ordinary payment, so it needs the publisher and lands as a sigil.
   Keep the gift account's storage until `sweep` reports it delivered: called
   again after an interruption, `sweep` finishes the payment already signed
-  (publish, ratchet, deliver) and never signs the account's state twice.
+  (publish, ratchet, deliver) and never signs the account's state twice. An
+  account opened afresh whose first nullifier is in the ledger already was
+  swept by another copy of it (a link opened twice, or in a second tab): `sweep`
+  reports `AlreadySwept` before signing anything, and also when the
+  publisher's lifetime-range check says the same, so the caller drops the
+  account's storage.
+- The courier keeps the gift's proof for its TTL, 7 days. A gift not swept by
+  then cannot be swept at all, and the coin is gone. Until then only whoever
+  holds the link, the giver included, can take it back, by sweeping it into
+  their own wallet: a giver who loses the link loses the coin.
 
 **Treat a gift like cash.** The giver keeps the secret until the recipient
 sweeps, so the giver can spend the coin again in that window, and the recipient
