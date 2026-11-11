@@ -88,6 +88,10 @@ pub struct NodeArgs {
     /// txid marker prefix (hex); empty disables it.
     #[arg(long)]
     marker: Option<String>,
+    /// First DA block belonging to this network, inclusive (default: 0).
+    /// Must match every other node; changing it requires a fresh data directory.
+    #[arg(long)]
+    scan_start_height: Option<u32>,
     /// Where the publisher puts its bundles on a Bitcoin DA: `annex`
     /// (default) or `witness` (commit-reveal). The node reads both.
     #[arg(long)]
@@ -108,6 +112,8 @@ struct Settings {
     secret: Option<String>,
     /// The DA txid marker (hex), persisted with the ledger.
     marker: &'static str,
+    /// Inclusive network replay boundary, persisted with the ledger.
+    scan_start_height: u32,
     /// Where the publisher puts its bundles on a Bitcoin DA.
     carrier: Carrier,
     publisher: Option<PublisherSettings>,
@@ -297,6 +303,10 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         publisher_key,
         secret: opts.secret.or(file.secret),
         marker: opts.marker.or(file.marker).unwrap_or_default().leak(),
+        scan_start_height: opts
+            .scan_start_height
+            .or(file.scan_start_height)
+            .unwrap_or(0),
         carrier,
         publisher: file
             .publisher
@@ -447,6 +457,8 @@ trait ScanTrail {
     fn rewind_trail(&mut self, height: u32) -> std::io::Result<()>;
     fn start_trail(&mut self, start: &[Cursor]) -> std::io::Result<()>;
     fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot>;
+    fn scan_start_height(&self) -> u32;
+    fn checkpoint(&mut self) -> std::io::Result<()>;
 }
 
 impl<I: SigilStore> ScanTrail for Ledger<I> {
@@ -464,6 +476,14 @@ impl<I: SigilStore> ScanTrail for Ledger<I> {
 
     fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot> {
         Ledger::accepted_root(self, record)
+    }
+
+    fn scan_start_height(&self) -> u32 {
+        self.config().scan_start_height
+    }
+
+    fn checkpoint(&mut self) -> std::io::Result<()> {
+        Ledger::checkpoint(self)
     }
 }
 
@@ -628,6 +648,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         Some(a) => archive_config(settings, a),
         None => LedgerConfig {
             marker: settings.marker,
+            scan_start_height: settings.scan_start_height,
             publisher: Some(settings.publisher_key),
             ..Vrpc::ledger_config(vrpc_config)
         },
@@ -737,6 +758,7 @@ fn archive_config(settings: &Settings, archive: &ArchiveSettings) -> LedgerConfi
         persist_snapshots: archive.persist_snapshots,
         consensus: settings.consensus,
         marker: settings.marker,
+        scan_start_height: settings.scan_start_height,
         publisher: Some(settings.publisher_key),
         ..LedgerConfig::unbounded_retention(settings.consensus.uniqueness_window)
     }
@@ -760,12 +782,10 @@ const SCAN_POLL: Duration = if cfg!(test) {
     Duration::from_secs(5)
 };
 
-/// On a ledger that has scanned nothing yet, record the DA tip as where
-/// scanning starts, before any service answers: a restart then resumes after
-/// it, never at whatever the tip is by then, so a bundle that landed in
-/// between is still scanned. The trail starts with the tip's last
-/// `SCAN_TRAIL_LEN` blocks, not the tip alone, so a reorganisation of the
-/// first blocks scanned still has a fork point.
+/// Checkpoint the configured replay boundary before any service answers.
+/// A fresh ledger starts before its first network block, not at the live tip.
+/// Only its immediate predecessor is an anchor: blocks before the network
+/// boundary must not become a reorganisation's replay range.
 async fn start_scan<D: NullifierDa>(services: &Services<D>, da: &D) -> anyhow::Result<()> {
     if services.committer.cursor().await.is_some() {
         return Ok(());
@@ -774,16 +794,22 @@ async fn start_scan<D: NullifierDa>(services: &Services<D>, da: &D) -> anyhow::R
         .tip_height()
         .await
         .map_err(|e| anyhow::anyhow!("reading the DA tip: {e:?}"))?;
-    let Some(height) = tip else {
-        return Ok(());
-    };
+    let from = services
+        .committer
+        .with_trail(|ledger| ledger.scan_start_height())
+        .await;
+    let next_height = tip.map_or(0, |height| u64::from(height) + 1);
+    anyhow::ensure!(
+        u64::from(from) <= next_height,
+        "scan_start_height {from} is beyond the next DA block {next_height}"
+    );
     let mut start = Vec::new();
-    for height in height.saturating_sub(SCAN_TRAIL_LEN as u32 - 1)..=height {
+    if let Some(height) = from.checked_sub(1) {
         let block_hash = da
             .block_hash(height)
             .await
             .map_err(|e| anyhow::anyhow!("reading the hash of DA block {height}: {e:?}"))?
-            .with_context(|| format!("DA block {height} vanished while starting"))?;
+            .with_context(|| format!("DA predecessor block {height} vanished while starting"))?;
         start.push(Cursor { height, block_hash });
     }
     services
@@ -791,6 +817,33 @@ async fn start_scan<D: NullifierDa>(services: &Services<D>, da: &D) -> anyhow::R
         .with_trail(|trail| trail.start_trail(&start))
         .await
         .context("recording where scanning starts")
+}
+
+/// Finish historical replay through a fixed DA tip before enabling publishing
+/// or serving validator roots. The background scan starts from this checkpoint.
+async fn catch_up<D: NullifierDa + Clone>(services: &Services<D>, da: &D) -> anyhow::Result<()> {
+    let tip = da
+        .tip_height()
+        .await
+        .map_err(|e| anyhow::anyhow!("reading the DA tip: {e:?}"))?;
+    let Some(height) = tip else {
+        anyhow::ensure!(
+            services.committer.cursor().await.is_none(),
+            "the DA chain is empty but the ledger has a saved scan cursor"
+        );
+        return Ok(());
+    };
+    let block_hash = da
+        .block_hash(height)
+        .await
+        .map_err(|e| anyhow::anyhow!("reading the startup DA tip: {e:?}"))?
+        .context("the startup DA tip vanished")?;
+    scan_loop(
+        services.clone(),
+        da.clone(),
+        Some(Cursor { height, block_hash }),
+    )
+    .await
 }
 
 /// Scan the DA chain into the node's ledger, block by block, from after the
@@ -803,15 +856,60 @@ async fn start_scan<D: NullifierDa>(services: &Services<D>, da: &D) -> anyhow::R
 /// Returns only when no block of the trail is on the chain any more: a
 /// reorganisation deeper than the trail, which cannot be resumed.
 async fn scan<D: NullifierDa>(services: Services<D>, da: D) -> anyhow::Error {
-    let mut scanner = da.scanner(
-        services
-            .committer
-            .cursor()
-            .await
-            .map_or(0, |last| last.height + 1),
-    );
+    match scan_loop(services, da, None).await {
+        Err(error) => error,
+        Ok(()) => anyhow::anyhow!("the live DA scan stopped unexpectedly"),
+    }
+}
+
+async fn scan_loop<D: NullifierDa>(
+    services: Services<D>,
+    da: D,
+    until: Option<Cursor>,
+) -> anyhow::Result<()> {
+    let mut scanner = da.scanner(match services.committer.cursor().await {
+        Some(last) => last
+            .height
+            .checked_add(1)
+            .context("the DA height is exhausted")?,
+        None => {
+            services
+                .committer
+                .with_trail(|ledger| ledger.scan_start_height())
+                .await
+        }
+    });
     loop {
+        if let Some(target) = until {
+            let current = da
+                .block_hash(target.height)
+                .await
+                .map_err(|e| anyhow::anyhow!("checking the startup DA tip: {e:?}"))?;
+            anyhow::ensure!(
+                current == Some(target.block_hash),
+                "the DA chain changed during initial catch-up; restart before serving or publishing"
+            );
+        }
         let last = services.committer.cursor().await;
+        if let Some(target) = until
+            && let Some(cursor) = last.filter(|cursor| cursor.height >= target.height)
+        {
+            let current = if cursor.height == target.height {
+                Some(target.block_hash)
+            } else {
+                da.block_hash(cursor.height)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("checking the saved DA cursor: {e:?}"))?
+            };
+            if current == Some(cursor.block_hash) {
+                services
+                    .committer
+                    .with_trail(|ledger| ledger.checkpoint())
+                    .await
+                    .context("checkpointing historical catch-up")?;
+                return Ok(());
+            }
+        }
         let block = match scanner.try_next_block().await {
             Ok(block) => block,
             Err(e) => {
@@ -856,11 +954,11 @@ async fn scan<D: NullifierDa>(services: Services<D>, da: D) -> anyhow::Error {
                             }
                         }
                     }
-                    return anyhow::anyhow!(
+                    return Err(anyhow::anyhow!(
                         "none of the last {SCAN_TRAIL_LEN} scanned blocks is on the DA chain any \
                          more — a reorganisation deeper than the scan trail, or a different chain \
                          (e.g. a restarted in-memory DA behind a persisted data directory)"
-                    );
+                    ));
                 }
                 Err(e) => {
                     eprintln!("scan error (retrying): {e:?}");
@@ -882,8 +980,9 @@ async fn scan<D: NullifierDa>(services: Services<D>, da: D) -> anyhow::Error {
             {
                 die(e);
             }
-            println!("DA reorganisation: rescanning from height {}", fork + 1);
-            scanner = da.scanner(fork + 1);
+            let from = fork.checked_add(1).context("the DA height is exhausted")?;
+            println!("DA reorganisation: rescanning from height {from}");
+            scanner = da.scanner(from);
             continue;
         }
         let Some(block) = block else {
@@ -1209,6 +1308,7 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
     let da = MemoryDa::default();
     let services = build_services(&settings, da.clone())?;
     start_scan(&services, &da).await?;
+    catch_up(&services, &da).await?;
 
     if let (Some(handle), Some(cfg)) = (&services.publisher, &settings.publisher) {
         match handle {
@@ -1242,6 +1342,7 @@ async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
 
     let services = build_services(&settings, da)?;
     start_scan(&services, &da).await?;
+    catch_up(&services, &da).await?;
 
     if services.publisher.is_some() {
         println!("publisher address: {}", da.address());
@@ -1285,6 +1386,7 @@ mod tests {
             publisher_key: test_publisher().public(),
             secret: None,
             marker: "",
+            scan_start_height: 0,
             carrier: Carrier::Annex,
             publisher: None,
             vrpc: Some(VrpcSettings {
@@ -1300,6 +1402,7 @@ mod tests {
         };
         let services = build_services(&settings, da.clone()).unwrap();
         start_scan(&services, da).await.unwrap();
+        catch_up(&services, da).await.unwrap();
         tokio::spawn(scan(services.clone(), da.clone()));
         services
     }
@@ -1444,10 +1547,10 @@ mod tests {
         assert!(e.to_string().contains("different chain"), "{e}");
     }
 
-    /// A fresh node records the DA tip as where scanning starts, before it
-    /// serves anything, so blocks mined meanwhile are scanned from there.
+    /// A fresh node finishes historical replay through the startup tip before
+    /// serving; the live scan then includes blocks mined afterwards.
     #[tokio::test]
-    async fn a_fresh_node_starts_at_the_tip() {
+    async fn a_fresh_node_catches_up_through_the_startup_tip() {
         let da = MemoryDa::default();
         da.mine(vec![]);
         da.mine(vec![]);
@@ -1458,8 +1561,8 @@ mod tests {
         scanned(&services, &da, 2).await;
     }
 
-    /// The trail of a fresh node is the DA's last blocks, not the tip alone,
-    /// so orphaning the tip it started at is repaired like any other reorg.
+    /// Historical catch-up builds a real scan trail, so orphaning its newest
+    /// block is repaired like any other reorganisation within the trail.
     #[tokio::test]
     async fn a_reorg_of_the_start_tip_has_a_fork_point() {
         let da = MemoryDa::default();
@@ -1581,3 +1684,7 @@ mod tests {
         assert_eq!(at_root.txids.len(), 1);
     }
 }
+
+#[cfg(test)]
+#[path = "bootstrap_tests.rs"]
+mod bootstrap_tests;

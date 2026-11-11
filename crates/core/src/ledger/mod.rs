@@ -93,6 +93,11 @@ pub struct LedgerConfig {
     /// diverge, so like the consensus it is part of a data directory's
     /// identity; the constructors leave it empty.
     pub marker: &'static str,
+    /// First DA height belonging to this network's scan history, inclusive.
+    /// Nodes must agree on it as on the marker. It is immutable for a data
+    /// directory: changing it requires a fresh directory and historical replay.
+    /// The constructors start at DA genesis (height 0).
+    pub scan_start_height: u32,
     /// How many nullifier-bearing block entries to *retain* (`>= B`).
     /// Retention does not affect consensus: entries past `B` are already
     /// expired from the SMT, but keeping them lets the node rebuild the
@@ -124,6 +129,7 @@ impl LedgerConfig {
         Self {
             consensus: Consensus::new(MAX_ANCHOR_AGE, uniqueness_window),
             marker: "",
+            scan_start_height: 0,
             retention: uniqueness_window,
             persist_snapshots: false,
             publisher: None,
@@ -140,6 +146,7 @@ impl LedgerConfig {
         Self {
             consensus: Consensus::new(MAX_ANCHOR_AGE, uniqueness_window),
             marker: "",
+            scan_start_height: 0,
             retention: retention.max(uniqueness_window),
             persist_snapshots: false,
             publisher: None,
@@ -372,7 +379,7 @@ const SIDECAR_FILE: &str = "state.bin";
 /// The sidecar's on-disk format version. [`Sidecar::load`] refuses any other
 /// value, so a data directory written by an incompatible version fails with a
 /// clear error instead of a decode artifact.
-const SIDECAR_FORMAT: u32 = 15;
+const SIDECAR_FORMAT: u32 = 16;
 
 /// One retained nullifier-bearing block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -426,6 +433,9 @@ struct Sidecar {
     /// ([`LedgerConfig::marker`]); [`Ledger::open`] rejects a mismatch.
     /// Meaningful only once `consensus` is set.
     marker: String,
+    /// The network's immutable DA replay boundary, saved even before the
+    /// first scanned block so a restart cannot silently choose another one.
+    scan_start_height: u32,
     /// The pinned publisher this checkpoint was written under
     /// ([`LedgerConfig::publisher`]). It decides which bundles count, so a
     /// history built under one publisher reopened under another would keep
@@ -445,6 +455,7 @@ impl Default for Sidecar {
             history_counts: None,
             consensus: None,
             marker: String::new(),
+            scan_start_height: 0,
             publisher: None,
         }
     }
@@ -673,6 +684,19 @@ impl<I: SigilStore> Ledger<I> {
                 ),
             ));
         }
+        if sidecar.consensus.is_some() && sidecar.scan_start_height != config.scan_start_height {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "ledger at {} was checkpointed scanning from DA height {} but is being \
+                     reopened from {}; the histories may include different publications — \
+                     re-sync into a fresh directory",
+                    dir.display(),
+                    sidecar.scan_start_height,
+                    config.scan_start_height,
+                ),
+            ));
+        }
         if sidecar.consensus.is_some() && sidecar.publisher != config.publisher {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -755,11 +779,11 @@ impl<I: SigilStore> Ledger<I> {
         &self.trail
     }
 
-    /// Record where scanning starts on a ledger that has scanned nothing yet,
-    /// and checkpoint it, so a restart resumes after the newest of `start`
-    /// (oldest first) rather than at whatever the DA tip is by then. `start`
-    /// is the DA's own last blocks, so a reorganisation of the first blocks
-    /// scanned still finds a fork point. A no-op once the trail has an entry.
+    /// Checkpoint the known DA predecessors of the first block to scan,
+    /// oldest first, so the initial scans have a reorganisation anchor.
+    /// An empty `start` still persists the configured network identity and
+    /// scan boundary before any publication is read. A no-op once the trail
+    /// has an entry.
     pub fn start_trail(&mut self, start: &[Cursor]) -> io::Result<()> {
         if !self.trail.is_empty() {
             return Ok(());
@@ -864,6 +888,7 @@ impl<I: SigilStore> Ledger<I> {
             history_counts: Some(self.window.history_counts()),
             consensus: Some(self.config.consensus),
             marker: self.config.marker.to_string(),
+            scan_start_height: self.config.scan_start_height,
             publisher: self.config.publisher,
         }
     }
@@ -2453,6 +2478,76 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn scan_start_height_is_immutable_and_matching_state_resumes() {
+        let dir = std::env::temp_dir().join("scsv_scan_start_identity_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = LedgerConfig {
+            scan_start_height: 100,
+            ..LedgerConfig::new(4)
+        };
+        let root = {
+            let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
+            node.commit_block(100, [100; 32], [block(&[1])]).unwrap();
+            node.root()
+        };
+        let checkpoint = std::fs::read(dir.join(SIDECAR_FILE)).unwrap();
+        let other = LedgerConfig {
+            scan_start_height: 101,
+            ..config
+        };
+        let Err(error) = Ledger::<Archival>::open_for_testing(other, dir.clone()) else {
+            panic!("changing the network's historical replay boundary must be refused");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("DA height 100"), "{error}");
+        assert!(error.to_string().contains("reopened from 101"), "{error}");
+        assert_eq!(std::fs::read(dir.join(SIDECAR_FILE)).unwrap(), checkpoint);
+
+        let mut resumed = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
+        assert_eq!(resumed.config().scan_start_height, 100);
+        assert_eq!(resumed.root(), root);
+        assert_eq!(resumed.cursor().unwrap().height, 100);
+        resumed.commit_block(101, [101; 32], [block(&[2])]).unwrap();
+        let mut uninterrupted = Ledger::<Archival>::new_for_testing(config);
+        uninterrupted.ingest_block(100, [block(&[1])]);
+        uninterrupted.ingest_block(101, [block(&[2])]);
+        assert_eq!(resumed.root(), uninterrupted.root());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_empty_start_checkpoint_preserves_the_configured_boundary() {
+        let dir = std::env::temp_dir().join("scsv_empty_scan_start_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = LedgerConfig {
+            scan_start_height: 37,
+            ..LedgerConfig::new(4)
+        };
+        {
+            let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
+            node.start_trail(&[]).unwrap();
+            assert_eq!(node.cursor(), None);
+        }
+        let saved = Sidecar::load(&dir).unwrap();
+        assert_eq!(saved.scan_start_height, 37);
+        assert!(saved.consensus.is_some());
+        let resumed = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
+        assert_eq!(resumed.cursor(), None);
+        assert_eq!(resumed.root(), StateRoot::genesis());
+        assert!(
+            Ledger::<Archival>::open_for_testing(
+                LedgerConfig {
+                    scan_start_height: 0,
+                    ..config
+                },
+                dir.clone(),
+            )
+            .is_err()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The pinned publisher is part of the checkpoint: reopening a directory
     /// under another one (or none) is refused.
     #[test]
@@ -2788,16 +2883,28 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("format"), "{err}");
 
-        // A current sidecar whose version field was bumped is refused too.
+        // Both the previous format and an unknown newer one are refused,
+        // even if their remaining bytes happen to decode as this layout.
         let _ = std::fs::remove_dir_all(&dir);
         {
             let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
             node.commit_block(1, [1u8; 32], [block(&[1])]).unwrap();
         }
         let mut sidecar = Sidecar::load(&dir).unwrap();
-        sidecar.format += 1;
-        sidecar.save(&dir).unwrap();
-        assert!(Ledger::<Archival>::open_for_testing(config, dir.clone()).is_err());
+        for format in [SIDECAR_FORMAT - 1, SIDECAR_FORMAT + 1] {
+            sidecar.format = format;
+            sidecar.save(&dir).unwrap();
+            let Err(error) = Ledger::<Archival>::open_for_testing(config, dir.clone()) else {
+                panic!("opening another sidecar format must be refused");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("format {SIDECAR_FORMAT}")),
+                "{error}"
+            );
+        }
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

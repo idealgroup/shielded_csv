@@ -23,6 +23,12 @@ max_anchor_age = 100
 # data directory written under another (exit 65); wallets ignore it.
 marker = "5c05"
 
+# First DA block to scan for a fresh ledger, inclusive (default 0). Use the
+# same start on every node, no later than this network's first publication.
+# Existing ledgers resume their saved cursor; changing the start requires a
+# fresh data directory (exit 65), like changing the marker.
+#scan_start_height = 0
+
 # Where the publisher puts its bundles on a Bitcoin DA (da = "mutinynet"):
 # annex | witness. "annex" writes each bundle into the Taproot annex of one
 # transaction, which Mutinynet relays but Bitcoin Core does not; "witness"

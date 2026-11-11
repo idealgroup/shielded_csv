@@ -60,6 +60,8 @@ struct StatusResponse {
     max_anchor_age: u32,
     /// The DA txid marker the node scans for (hex).
     marker: &'static str,
+    /// First DA height configured for a fresh ledger, inclusive.
+    scan_start_height: u32,
     /// Last ingested DA height, or `null` before the first block.
     tip_height: Option<u32>,
 }
@@ -159,6 +161,7 @@ where
         uniqueness_window: config.consensus.uniqueness_window,
         max_anchor_age: config.consensus.max_anchor_age,
         marker: config.marker,
+        scan_start_height: config.scan_start_height,
         tip_height: vrpc.tip_height(),
     })
 }

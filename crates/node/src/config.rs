@@ -46,6 +46,10 @@ pub struct Config {
     /// txid marker prefix (hex); empty disables it. Nodes record it with
     /// their ledger and refuse a data directory written under another.
     pub marker: Option<String>,
+    /// First DA height to scan for a fresh ledger, inclusive (default 0).
+    /// Nodes on one network use the same start; persisted ledgers resume
+    /// their cursor and refuse a different configured start height.
+    pub scan_start_height: Option<u32>,
     /// Where the publisher puts its bundles on a Bitcoin DA: `annex` (the
     /// default) or `witness` (a commit-reveal pair). Every node reads both.
     pub da_publish: Option<String>,
@@ -409,6 +413,7 @@ mod tests {
         let shipped: Config = toml::from_str(&text).expect("shipped example parses");
         assert_eq!(shipped.da.as_deref(), Some("memory"));
         assert_eq!(shipped.marker.as_deref(), Some("5c05"));
+        assert_eq!(shipped.scan_start_height, None);
         // The default node runs all five services, verified (the pinned
         // demo validator is active — one in-process node can serve its own
         // proofs).
@@ -471,6 +476,7 @@ mod tests {
         assert!(full.max_anchor_age.is_some());
         assert!(full.secret.is_some());
         assert!(full.marker.is_some());
+        assert_eq!(full.scan_start_height, Some(0));
         assert!(full.da_publish.is_some());
         assert!(full.validator.pubkey.is_some());
         assert!(full.validator.secret.is_some());
