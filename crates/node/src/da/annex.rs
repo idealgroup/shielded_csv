@@ -675,6 +675,8 @@ pub enum DaError {
     WalletSetup(String),
     /// A broadcast publication was not ingested within the timeout.
     IngestTimeout(Txid),
+    /// The backend answered a request for a transaction with another one.
+    TxidMismatch(Txid),
 }
 
 impl core::fmt::Display for DaError {
@@ -697,6 +699,12 @@ impl core::fmt::Display for DaError {
             Self::WalletSetup(e) => write!(f, "watch-only wallet setup: {e}"),
             Self::IngestTimeout(txid) => {
                 write!(f, "publication {txid} was not ingested within the timeout")
+            }
+            Self::TxidMismatch(txid) => {
+                write!(
+                    f,
+                    "the backend answered a request for {txid} with another transaction"
+                )
             }
         }
     }

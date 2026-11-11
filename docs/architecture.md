@@ -118,5 +118,10 @@ On a Bitcoin DA, `da_publish` chooses where the publisher writes its bundles:
 the Taproot annex (`annex`, the default; Mutinynet relays it, Bitcoin Core does
 not) or a commit-reveal witness (`witness`). Every node reads both
 ([protocol formats](protocol.md#what-a-client-posts)).
+The `mutinynet` DA is whatever the hosted esplora reports: the scanner takes its block
+list, headers and transactions on trust, and checks only that a transaction it fetches has
+the txid it asked for. The txid does not commit to the witness, where a publication's
+payload sits, so a hostile backend can still alter a payload; the pinned publisher
+signature is what then rejects it.
 The Mutinynet config references a **test-only** key that must only ever be funded
 on Mutinynet.
