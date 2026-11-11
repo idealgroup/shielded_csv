@@ -55,6 +55,10 @@ struct RootIndex {
 }
 
 impl WindowState {
+    pub(crate) fn check_history_files(dir: &Path, leaves: u64, nodes: u64) -> io::Result<()> {
+        MmrAccumulator::check_files(&dir.join(HISTORY_DIR), leaves, nodes)
+    }
+
     /// Open the disk-backed part (the history MMR). The SMT is bounded by
     /// the consensus window and rebuilt from the retained blocks via
     /// [`Self::apply`], so it is never persisted.
@@ -125,9 +129,10 @@ impl WindowState {
     }
 
     /// Truncate the history MMR back to a checkpoint.
-    pub fn truncate_history(&mut self, leaves: u64, nodes: u64) {
-        self.history.truncate(leaves, nodes);
+    pub fn truncate_history(&mut self, leaves: u64, nodes: u64) -> io::Result<()> {
+        self.history.truncate(leaves, nodes)?;
         *self.roots.lock().unwrap() = RootIndex::default();
+        Ok(())
     }
 
     /// The live window SMT — the newest snapshot, and what grid-snapshot
@@ -295,7 +300,15 @@ impl SigilStore for Archival {
                 ));
             }
         };
-        self.log.truncate(records, blocks);
+        if blocks != history_leaves {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sigil checkpoint block count differs from the history MMR; \
+                 this data directory cannot be resumed — re-sync into a fresh directory",
+            ));
+        }
+        self.log.validate_checkpoint(records, blocks)?;
+        self.log.truncate(records, blocks)?;
         // One log block per history leaf, and boundaries that account for
         // every record — anything else is a corrupt or foreign directory whose
         // proofs nobody could open.
