@@ -306,8 +306,8 @@ function randomToken(bytes) {
 // paid, in the fragment so it reaches no server. Otherwise the gift this
 // browser was sweeping when it was closed, if a wallet is here to take it.
 function getGiftLink() {
-  const secret = new URLSearchParams(location.hash.slice(1)).get("gift");
-  if (wallet.isGiftSecret(secret)) return { secret: secret.toLowerCase() };
+  const secret = giftFromLink(location.href);
+  if (secret) return { secret };
   const pending = wallet.pendingGift();
   return pending && wallet.hasStoredWallet() ? { secret: pending } : null;
 }
@@ -315,6 +315,29 @@ function getGiftLink() {
 // The link that hands out a gift.
 function giftUrl(secret) {
   return `${location.origin}${location.pathname}#gift=${secret}`;
+}
+
+// The secret in a gift link, from any site serving the app or a bare
+// `#gift=<secret>`; null for anything else. Opening a link, pasting it into
+// Send and a hash change all read it here.
+function giftFromLink(value) {
+  try {
+    const secret = new URLSearchParams(new URL(String(value || "").trim(), location.href).hash.slice(1)).get("gift");
+    return wallet.isGiftSecret(secret) ? secret.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+// Whether this page is probably open in a messenger's or social app's own
+// browser, whose storage is not the phone browser's. Best effort: user
+// agents are no contract, so a webview can match none of this and a real
+// browser can match it.
+function inAppBrowser() {
+  const ua = navigator.userAgent;
+  if (/FBAN|FBAV|Instagram|\bLine\/|Twitter|TikTok|musical_ly|Snapchat|Telegram/i.test(ua)) return true;
+  if (/Android/i.test(ua) && /; wv\b/.test(ua)) return true;
+  return /iPhone|iPad|iPod/.test(ua) && /Mobile\//.test(ua) && !/Safari\//.test(ua);
 }
 
 // Payment links, /?pay-link#<secret>: a wallet that cannot issue a request
@@ -384,7 +407,7 @@ clearProtocolPayload();
 // A link to this page that differs only in its fragment (`#pay=…`,
 // `#contact=…`, `#gift=…`) does not load it again by itself: it is read as it loads.
 addEventListener("hashchange", () => {
-  if (protocolPayload() || contactFromLink(location.href) || wallet.isGiftSecret(new URLSearchParams(location.hash.slice(1)).get("gift"))) location.reload();
+  if (protocolPayload() || contactFromLink(location.href) || giftFromLink(location.href)) location.reload();
 });
 const earlyTap = globalThis.__earlyTap ?? null;
 // Create tapped on the prerendered login: its wallet is on screen already,
@@ -392,11 +415,11 @@ const earlyTap = globalThis.__earlyTap ?? null;
 // captcha.js). Then the login takes the tap.
 const earlyCreate = earlyTap === "Create new wallet" && !GATED;
 // A gift makes a new wallet here, unless there is one already: then the gift
-// is swept into that wallet, which is never replaced. Where Create waits
-// for the server, a gift's new wallet is not minted coins: the gift is
-// what it gets.
+// is swept into that wallet, which is never replaced. With none, the gift
+// landing asks first (GiftLanding). Where Create waits for the server, a
+// gift's new wallet is not minted coins: the gift is what it gets.
 const freshGift = giftLink && !wallet.hasStoredWallet();
-const initialScreen = giftLink || earlyCreate || wallet.hasStoredWallet() ? "wallet" : "login";
+const initialScreen = freshGift ? "gift" : giftLink || earlyCreate || wallet.hasStoredWallet() ? "wallet" : "login";
 // A new wallet's balance is known before it exists.
 const cache = freshGift || earlyCreate ? { balance: GATED && freshGift ? 0 : wallet.DEMO_STARTING_BALANCE, transfers: [] } : readJson(CACHE_KEY, {});
 
@@ -1182,7 +1205,7 @@ function Steps({ items }) {
 // Send: the number pad straight away, with the request it pays in the top
 // section above the tab bar (typed, pasted or scanned), then slide to send;
 // or, for a gift, the amount alone, and the link it makes.
-function SendFlow({ start, balance, price, header, contacts, onContact, onSend, onGift, onDone }) {
+function SendFlow({ start, balance, price, header, contacts, onContact, onSend, onGift, onGiftLink, onDone }) {
   const reduced = useReducedMotion();
   // "pad", "scan", "gift" (the pad making a gift) or "link" (the gift made).
   const [mode, setMode] = useState("pad");
@@ -1238,6 +1261,15 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
     setRecipientError("");
     setRequested(null);
     setStatus("");
+    // A gift link is swept into this wallet, as when it is opened.
+    const gift = giftFromLink(value);
+    if (gift) {
+      setAddress("");
+      setRecipient(null);
+      onGiftLink(gift);
+      onDone();
+      return;
+    }
     const link = payLinkRoom(value);
     if (link) {
       setAddress(String(value).trim());
@@ -2257,41 +2289,93 @@ function GiftQr({ gift, onBack }) {
 }
 
 // The receiver's side of a gift, opened from the giver's link: the wallet
-// screen shows at once. A browser with no wallet makes one behind it; one that
-// has a wallet keeps it. The gift account is swept into that wallet, as an
-// ordinary payment that needs the publisher. Returns the banner text, or null.
+// screen shows at once. A browser that has a wallet keeps it, and the gift
+// account is swept into it, as an ordinary payment that needs the publisher.
+// With none, the landing asks first, and `create` makes the wallet and then
+// sweeps. A gift link pasted into Send is swept the same way, by `take`.
+// Returns the banner text, or null, and these.
 function useGift() {
-  const [notice, setNotice] = useState(giftLink ? { title: "Opening your gift" } : null);
+  const [notice, setNotice] = useState(giftLink && !freshGift ? { title: "Opening your gift" } : null);
+
+  const take = async (secret) => {
+    setNotice({ title: "Opening your gift" });
+    try {
+      await opened;
+      const { alreadyReceived } = await wallet.claimGift(secret, (stage) =>
+        setNotice(
+          stage === "waiting"
+            ? { title: "Waiting for your gift", description: "It arrives once the sender's payment is on the ledger" }
+            : { title: "Moving your gift into your wallet" },
+        ),
+      );
+      setNotice({ title: alreadyReceived ? "This gift was already received" : "Gift received" });
+    } catch (e) {
+      setNotice({ title: "Gift not received", description: uiError(e, "Could not open the gift") });
+    }
+  };
 
   useEffect(() => {
-    if (!giftLink) return;
-    (async () => {
-      try {
-        if (freshGift) {
-          const making = wallet.createWallet({ mint: !GATED }).then(() => wallet.takeWallet());
-          making.then(gifted.resolve, gifted.reject);
-          if (await making) {
-            milestone("wallet_created");
-            claimWelcome();
-          }
-        } else {
-          await opened;
-        }
-        const { alreadyReceived } = await wallet.claimGift(giftLink.secret, (stage) =>
-          setNotice(
-            stage === "waiting"
-              ? { title: "Waiting for your gift", description: "It arrives once the sender's payment is on the ledger" }
-              : { title: "Moving your gift into your wallet" },
-          ),
-        );
-        setNotice({ title: alreadyReceived ? "This gift was already received" : "Gift received" });
-      } catch (e) {
-        setNotice({ title: "Gift not received", description: uiError(e, "Could not open the gift") });
-      }
-    })();
+    if (giftLink && !freshGift) take(giftLink.secret);
   }, []);
 
-  return [notice, setNotice];
+  const create = () => {
+    const making = wallet.createWallet({ mint: !GATED }).then(() => wallet.takeWallet());
+    making.then(gifted.resolve, gifted.reject);
+    making.then((fresh) => {
+      if (!fresh) return;
+      milestone("wallet_created");
+      claimWelcome();
+    }, () => {});
+    take(giftLink.secret);
+  };
+
+  return [notice, setNotice, take, create];
+}
+
+// A gift link opened where this browser holds no wallet. In a messenger's own
+// browser that is probably not where the user's wallet is, and a wallet made
+// there can be lost along with the gift, so nothing is made until they choose.
+function GiftLanding({ secret, onCreate }) {
+  const [have, setHave] = useState(false);
+  const inApp = inAppBrowser();
+  const android = /Android/i.test(navigator.userAgent);
+  // The secret's fragment goes in the intent's data, ahead of the `#Intent;` that ends it.
+  const intent = `intent://${location.host}${location.pathname}#gift=${secret}#Intent;scheme=https;end`;
+  return (
+    <main className="mx-auto flex min-h-dvh max-w-[400px] flex-col justify-center gap-3 px-6">
+      <h1 className="mb-3 text-center text-[22px] font-semibold tracking-tight">You've been sent a gift</h1>
+      {inApp && (
+        <div className="flex flex-col items-center gap-2 text-center text-[12.5px] leading-snug">
+          <p>This page opened inside the messenger. A wallet created here can be lost, along with the gift.</p>
+          {android ? (
+            <PressDepth onClick={() => (location.href = intent)}>Open in browser</PressDepth>
+          ) : (
+            <p>To open it in your browser, tap its browser or share icon, or copy the link.</p>
+          )}
+        </div>
+      )}
+      <AnimatePresence initial={false} mode="popLayout">
+        <motion.div key={have ? "have" : "choose"} {...FADE} className={`flex flex-col gap-3 ${have ? "items-center" : ""}`}>
+          {have ? (
+            <>
+              <p className="text-center text-[12.5px] leading-snug">Copy the link, then open your wallet in your browser, go to Send and paste it there.</p>
+              <CopyPress value={giftUrl(secret)} label="Copy link" />
+              <PressDepth onClick={() => setHave(false)}>Back</PressDepth>
+            </>
+          ) : (
+            <>
+              <PressDepth onClick={() => setHave(true)} className="h-11! w-full text-[15px]!">
+                I have a wallet on this phone
+              </PressDepth>
+              <PressDepth onClick={onCreate} className="h-11! w-full text-[15px]!">
+                Create a new wallet here
+              </PressDepth>
+            </>
+          )}
+        </motion.div>
+      </AnimatePresence>
+    </main>
+  );
 }
 
 // The wallet's 12 words, read from its keyfile, in the same grid: with the
@@ -2692,7 +2776,7 @@ function App() {
   const [requestFoot, setRequestFoot] = useState(null);
   const [failure, setFailure] = useState(null);
   const [backupFailure, setBackupFailure] = useState(null);
-  const [giftNotice, setGiftNotice] = useGift();
+  const [giftNotice, setGiftNotice, takeGift, createGiftWallet] = useGift();
   const [faucetNotice, setFaucetNotice] = useFaucetResult();
   const [contacts, updateContact] = useContacts();
   const [requests, setRequests] = useState(() => readJson(REQUESTS_KEY, []));
@@ -3154,7 +3238,17 @@ function App() {
   return (
     <div className="relative">
       <AnimatePresence initial={false} mode="popLayout">
-        {screen === "login" ? (
+        {screen === "gift" ? (
+          <motion.div key="gift" {...FADE}>
+            <GiftLanding
+              secret={giftLink.secret}
+              onCreate={() => {
+                createGiftWallet();
+                setScreen("wallet");
+              }}
+            />
+          </motion.div>
+        ) : screen === "login" ? (
           <motion.div key="login" {...FADE}>
             <Login
               error={loginError}
@@ -3282,6 +3376,7 @@ function App() {
                         price={price}
                         onSend={send}
                         onGift={sendGift}
+                        onGiftLink={takeGift}
                         onDone={() => showTab("activity")}
                       />
                     )}

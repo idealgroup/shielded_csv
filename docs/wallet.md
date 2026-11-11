@@ -332,6 +332,16 @@ that carries the account's secret.
   reports `AlreadySwept` before signing anything, and also when the
   publisher's lifetime-range check says the same, so the caller drops the
   account's storage.
+- The web app does not make a wallet for a gift link by itself. Where the
+  browser holds none it shows a landing first, with the choices "I have a wallet
+  on this phone" (copy the link, open the wallet and paste it into Send, which
+  sweeps it as opening the link does) and "Create a new wallet here". Messengers
+  often open links in their own in-app browser, whose storage is not the phone
+  browser's: a wallet made there is easily lost with the gift in it, so a page
+  that looks like one (a best-effort user-agent check) says so above the
+  choices and offers to open the link in the browser (Android) or says how (iOS,
+  which has no way to do it from the page). Making the wallet there is still
+  allowed.
 - The courier keeps the gift's proof for its TTL, 7 days. A gift not swept by
   then cannot be swept at all, and the coin is gone. Until then only whoever
   holds the link, the giver included, can take it back, by sweeping it into
