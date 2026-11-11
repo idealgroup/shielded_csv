@@ -45,17 +45,18 @@ use crate::da::annex::Carrier;
 use crate::da::memory::MemoryDa;
 use crate::da::{NullifierDa, NullifierScanner, ScannedBlock};
 use crate::explorer;
-use crate::publications::{PublicationIndex, PublishedBlock};
+use crate::publications::{PublicationIndex, PublicationLedger, PublishedBlock};
 use crate::publisher::MAX_BUNDLE_SIGILS;
 use crate::publisher::server as publisher_server;
 use crate::publisher::{Publisher, PublisherConfig, server::SharedPublisher};
+use crate::scan_journal::{PendingScan, ScanJournal};
 use crate::validator::{self as validator_server, Attestations, ValidatorLedger};
 use crate::vrpc as vrpc_server;
 use glass_core::claim::sigil::PublisherKey;
-use glass_core::ledger::sigil_log::SigilRecord;
+#[cfg(test)]
+use glass_core::ledger::StateRoot;
 use glass_core::ledger::{
-    Archival, Cursor, Ledger, LedgerConfig, Pruned, SCAN_TRAIL_LEN, SharedLedger, SigilStore,
-    StateRoot, share,
+    Archival, Cursor, Ledger, LedgerConfig, Pruned, SCAN_TRAIL_LEN, SharedLedger, SigilStore, share,
 };
 use glass_core::parameters::Consensus;
 use glass_core::resource::id::PublicKey;
@@ -451,12 +452,11 @@ impl<D: NullifierDa> Clone for Committer<D> {
 
 /// What the scan loop reads and moves on a ledger of either shape: its scan
 /// trail, and where it accepted a sigil.
-trait ScanTrail {
+trait ScanTrail: PublicationLedger {
     fn trail(&self) -> Vec<Cursor>;
     fn has_checkpoint(&self) -> bool;
     fn rewind_trail(&mut self, height: u32) -> std::io::Result<()>;
     fn start_trail(&mut self, start: &[Cursor]) -> std::io::Result<()>;
-    fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot>;
     fn scan_start_height(&self) -> Option<u32>;
     fn checkpoint(&mut self) -> std::io::Result<()>;
 }
@@ -476,10 +476,6 @@ impl<I: SigilStore> ScanTrail for Ledger<I> {
 
     fn start_trail(&mut self, start: &[Cursor]) -> std::io::Result<()> {
         Ledger::start_trail(self, start)
-    }
-
-    fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot> {
-        Ledger::accepted_root(self, record)
     }
 
     fn scan_start_height(&self) -> Option<u32> {
@@ -557,6 +553,7 @@ struct Services<D: NullifierDa> {
     committer: Committer<D>,
     /// Where each committed block's publications sit on the DA layer.
     index: PublicationIndex,
+    journal: ScanJournal,
     /// Enabled service names, for the block log.
     label: String,
 }
@@ -570,6 +567,7 @@ impl<D: NullifierDa> Clone for Services<D> {
             validator: self.validator.clone(),
             committer: self.committer.clone(),
             index: self.index.clone(),
+            journal: self.journal.clone(),
             label: self.label.clone(),
         }
     }
@@ -635,6 +633,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             validator: attests.then(|| ValidatorLedger::Archive(archive.clone())),
             committer: Committer::Archive(archive),
             index: open_index(a.data_dir.as_deref())?,
+            journal: ScanJournal::new(a.data_dir.as_deref()),
             label,
         });
     }
@@ -706,6 +705,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             validator: attests.then(|| ValidatorLedger::Full(ledger)),
             committer,
             index,
+            journal: ScanJournal::new(data_dir.as_deref()),
             label,
         })
     } else {
@@ -732,6 +732,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             validator: attests.then(|| ValidatorLedger::Pruned(ledger)),
             committer,
             index,
+            journal: ScanJournal::new(data_dir.as_deref()),
             label,
         })
     }
@@ -790,6 +791,9 @@ const SCAN_POLL: Duration = if cfg!(test) {
 /// Explicit origins keep only their immediate predecessor as a reorg anchor;
 /// an unset origin preserves tip-seeding with the usual bounded scan trail.
 async fn start_scan<D: NullifierDa>(services: &Services<D>, da: &D) -> anyhow::Result<()> {
+    recover_publications(services)
+        .await
+        .context("recovering the interrupted publication index write")?;
     if services.committer.cursor().await.is_some()
         || services
             .committer
@@ -1001,6 +1005,9 @@ async fn scan_loop<D: NullifierDa>(
                 Some(PubHandle::Full(p)) => p.lock().await.reorganised(fork),
                 None => {}
             }
+            if let Err(e) = services.index.rewind_after(fork) {
+                die(e);
+            }
             if let Err(e) = services
                 .committer
                 .with_trail(|trail| trail.rewind_trail(fork))
@@ -1017,33 +1024,81 @@ async fn scan_loop<D: NullifierDa>(
             tokio::time::sleep(SCAN_POLL).await;
             continue;
         };
-        let (height, block_hash) = (block.height(), block.hash());
-        let publications = block.publications();
-        let payloads: Vec<Vec<u8>> = publications.iter().map(|(_, data)| data.clone()).collect();
-        commit_all(&services, height, block_hash, &payloads).await;
-        // The bundles of the ledger's own in this block, under the root their
-        // sigils were accepted at: this block's for what it accepted, an older
-        // one for what a reorganisation re-landed here, which the index
-        // follows to this block.
-        let indexed = services
-            .committer
-            .with_trail(|ledger| {
-                PublishedBlock::scanned(
-                    height,
-                    block_hash,
-                    publications
-                        .iter()
-                        .map(|(handle, data)| (handle.clone(), data.as_slice())),
-                    |record| ledger.accepted_root(record),
-                )
-            })
-            .await;
-        for indexed in indexed {
-            if let Err(e) = services.index.record(indexed) {
-                die(e);
-            }
+        let pending = PendingScan {
+            height: block.height(),
+            block_hash: block.hash(),
+            publications: block.publications(),
+        };
+        if let Err(e) = commit_scanned(&services, &pending).await {
+            die(e);
         }
     }
+}
+
+/// Recover the index when a crash followed the ledger checkpoint. If the
+/// checkpoint did not advance, the saved scan boundary determines replay.
+/// A journal alone does not choose the bootstrap policy for a fresh ledger.
+async fn recover_publications<D: NullifierDa>(services: &Services<D>) -> std::io::Result<()> {
+    let cursor = services.committer.cursor().await;
+    // Empty/replayed blocks may not checkpoint the trail. Their index writes
+    // can be ahead of the durable cursor and must be replayed too: the DA
+    // chain could have changed beyond that cursor while the node was down.
+    services
+        .index
+        .rewind_to(cursor.map(|cursor| cursor.height))?;
+    let Some(pending) = services.journal.pending()? else {
+        return Ok(());
+    };
+    if cursor
+        == Some(Cursor {
+            height: pending.height,
+            block_hash: pending.block_hash,
+        })
+    {
+        index_scanned(services, &pending).await?;
+    }
+    services.journal.finish()
+}
+
+async fn index_scanned<D: NullifierDa>(
+    services: &Services<D>,
+    pending: &PendingScan,
+) -> std::io::Result<()> {
+    let indexed = services
+        .committer
+        .with_trail(|ledger| {
+            PublishedBlock::scanned(
+                pending.height,
+                pending.block_hash,
+                pending
+                    .publications
+                    .iter()
+                    .map(|(handle, data)| (handle.clone(), data.as_slice())),
+                ledger,
+            )
+        })
+        .await;
+    for indexed in indexed {
+        services.index.record(indexed)?;
+    }
+    Ok(())
+}
+
+/// The journal is durable before the ledger advances; the index is durable
+/// before the journal is cleared. Either crash boundary can therefore retry.
+async fn commit_scanned<D: NullifierDa>(
+    services: &Services<D>,
+    pending: &PendingScan,
+) -> std::io::Result<()> {
+    services.journal.begin(pending)?;
+    let payloads: Vec<_> = pending
+        .publications
+        .iter()
+        .map(|(_, data)| data.clone())
+        .collect();
+    commit_all(services, pending.height, pending.block_hash, &payloads).await;
+    index_scanned(services, pending).await?;
+    services.journal.finish()
 }
 
 /// Run [`scan`] in the background; the node stops if it gives up, with the
@@ -1414,6 +1469,10 @@ async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
     )?;
     join_servers(set).await
 }
+
+#[cfg(test)]
+#[path = "publication_recovery_tests.rs"]
+mod publication_recovery_tests;
 
 #[cfg(test)]
 mod tests {

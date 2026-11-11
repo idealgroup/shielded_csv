@@ -32,6 +32,11 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   publications. Persisted nodes always resume their saved cursor; the sidecar
   pins the configured replay policy and origin.
   See [historical scanning](consensus.md#da-reorganisations-the-ledger-never-rolls-back).
+- Publication metadata distinguishes individual sigil carriers from complete
+  canonical block publication. Root-level lookups require the full ordered
+  sigil set, orphaned locations are invalidated durably, and a public-input
+  scan journal recovers the gap between ledger and index writes. Legacy index
+  entries keep per-sigil locations without asserting whole-block availability.
 - Publisher bundles authenticate attribution, and ingest accepts only the
   configured publisher's bundles. The Bitcoin
   DA implementation can publish to Mutinynet, in the annex or in a commit-reveal

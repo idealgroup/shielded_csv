@@ -212,7 +212,7 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
             2,
             [2u8; 32],
             [("ab".repeat(32), payload.as_slice())],
-            |record| v.ledger().lock().unwrap().accepted_root(record),
+            &*v.ledger().lock().unwrap(),
         );
         for indexed in indexed {
             index.record(indexed).unwrap();

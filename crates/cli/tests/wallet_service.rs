@@ -175,7 +175,7 @@ impl Nodes {
                 payloads
                     .iter()
                     .map(|p| (fake_txid(block.height), p.as_slice())),
-                |record| archive.ledger().accepted_root(record),
+                archive.ledger(),
             );
             for indexed in indexed {
                 self.index.record(indexed).unwrap();

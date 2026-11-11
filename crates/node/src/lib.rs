@@ -10,6 +10,7 @@ pub mod explorer;
 pub mod publications;
 pub mod publisher;
 pub mod rpc;
+mod scan_journal;
 pub mod validator;
 pub mod vrpc;
 
