@@ -1,16 +1,64 @@
 # Shielded CSV protocol specification
 
 *Authored by: https://ideal.group/*
-*Last revised: 24 Oct 2026*
+*Last revised: 9 Nov 2026*
 
-Shielded CSV is a private payments protocol designed for maximum throughput and minimal latency. It moves state-transition proofs and their validation to the client, resulting in lightweight consensus. Double-spending is prevented through publication of a **sigil**: an object that nullifies the previous committed account state and commits to a new account state on-chain. BTC enters the system through L1 deposits: for each block, consensus finalises a public deposit account whose outgoing coins are that block’s deposits, and the owner of each deposit’s address receives its coin like any other.
+Shielded CSV is a private payments protocol designed for high throughput and low latency. Accounts keep their state and validity proofs off-chain and exchange coins directly. Each account finalises its state by publishing a short commitment on-chain, preventing it from finalising conflicting histories.
 
-This document outlines the key concepts, data structures, relations, and architecture of a minimum viable version of Shielded CSV, instantiated as a metaprotocol on Bitcoin. It treats cryptographic primitives, including zk-SNARKs, as black boxes.
+BTC enters through L1 deposits, which consensus finalises as outgoing coins of a public deposit account. The bridge holds the deposited BTC.
 
-## Key concepts
+This document specifies a minimum viable Shielded CSV metaprotocol on Bitcoin. It treats cryptographic primitives, including zk-SNARKs, as black boxes.
+
+* [Overview](#overview) introduces the concepts and payment and deposit flows.
+* [Specification](#specification) defines the data structures, ledger and parameters.
+* [Relations](#relations) defines the proof relations. Both Specification and Relations are normative.
+* [Operation](#operation) describes nodes, parties, wallet rules and trust assumptions.
+
+## Overview
+
+The **validator** signs ledger roots, which light clients trust instead of running consensus. The **publisher** collects sigils and posts them to the **data-availability (DA) layer**, Bitcoin. [Architecture](#architecture) describes these parties and the nodes anyone may run.
+
+### Accounts and coins
+
+An account’s state is private to its owner. It holds a balance, the coins received, the coins sent, and a proof that every transition producing it was valid. Transitions happen off-chain. $\mathsf{Send}$ debits the balance and appends an outgoing **coin**, a value addressed to a recipient. $\mathsf{Receive}$ credits a coin once a **coin proof** shows that it lies in a sender state that has been finalised. The proof travels with the state and is extended at each transition, so a recipient verifies one proof rather than the sender’s history.
+
+Consensus prevents an account from finalising conflicting states and spending the same balance twice. An account may perform multiple off-chain transitions between finalisations. It finalises the resulting state by publishing a **sigil** that nullifies its previously finalised state and commits to the new one.
+
+### Payment at a glance
+
+Suppose Alice pays Bob. Alice creates a coin addressed to Bob and debits her private balance. She publishes a sigil committing to that state, ratchets her account after publication, and sends Bob the coin and its proof.
+
+> **Send** (create coin) → **Publish** (commit to state) → **Ratchet** (verify finalisation) → **Receive** (verify proof and credit balance)
+
+Bob verifies the proof and credits his balance. The [payment flow](#payment-flow) gives the full handoff and verification steps.
 
 ### Sigils and finalisation
-Account state transitions and validity proofs are kept off-chain and periodically finalised on-chain. An outgoing coin becomes receivable only after the sender proves that the state containing it was finalised.
+
+An outgoing coin becomes receivable once the sender proves that its state was finalised. The sigil is only valid if its nullifier has not already been published since the account’s last finalisation.
+
+The sigil for the account’s $i$-th finalisation commits to the resulting state:
+
+$$
+\xi_i=(P_i,\mathsf{cm}(\Sigma_i),\mathsf{anchor}_i,\mathsf{sig}_i).
+$$
+
+Here, $P_i$ nullifies the previous committed account state, and $\mathsf{cm}(\Sigma_i)$ commits to the state being finalised.
+
+For one account, the off-chain state sequence is:
+
+$$
+\dots
+\rightarrow \sigma_{i,1}
+\rightarrow \dots
+\rightarrow \sigma_{i,j_i}
+\overset{\Pi_i(\ell_i)}{\twoheadrightarrow}
+\sigma_{i+1,1}
+\rightarrow \dots
+$$
+
+The state $\Sigma_i=\sigma_{i,j_i}$ is the state committed by the published sigil. The double arrow denotes $\mathsf{Ratchet}$. It verifies finalisation and advances the account’s keys and anchor.
+
+The diagram shows two successive finalisations, their committed states and sigils, and the ratchets that follow.
 
 $$
 \begin{tikzpicture}[
@@ -54,7 +102,7 @@ $$
 \node[lbl, anchor=north east] at (18.8, 4.95) {off-chain};
 
 % ---------------- Transitions ----------------
-\draw[edge] (s1m.north) -- (S1.south) node[midway, right=3pt, lbl, align=left] {epoch 1 ends};
+\draw[edge] (s1m.north) -- (S1.south) node[midway, right=3pt, lbl, align=left] {finalise};
 \draw[edge] (S1.north) -- (X1.south) node[midway, right=3pt, lbl] {sign and publish};
 \draw[edge] (X1.east) -| (3.2, 0) -- (s21.west);
 \node[lbl, anchor=east] at (3.05, -0.7) {Ratchet};
@@ -64,7 +112,7 @@ $$
 \draw[edge] (dots.east) -- (s2n.west);
 \node[lbl, align=center] at (8.3, 1.45) {Send, Receive,\\Update ledger state};
 
-\draw[edge] (s2n.north) -- (S2.south) node[midway, right=3pt, lbl] {epoch 2 ends};
+\draw[edge] (s2n.north) -- (S2.south) node[midway, right=3pt, lbl] {finalise};
 \draw[edge] (S2.north) -- (X2.south) node[midway, right=3pt, lbl] {sign and publish};
 \draw[edge] (X2.east) -| (14.6, 0) -- (s31.west);
 \node[lbl, anchor=east] at (14.45, -0.7) {Ratchet};
@@ -73,29 +121,7 @@ $$
 \end{tikzpicture}
 $$
 
-An account progresses through epochs. Within each epoch, it may perform multiple off-chain transitions. At the end of an epoch, it publishes a sigil committing to its final state:
-
-$$
-\xi_i=(P_i,\mathsf{cm}(\Sigma_i),\mathsf{anchor}_i,\mathsf{sig}_i).
-$$
-
-Here, $P_i$ nullifies the previous committed account state, and $\mathsf{cm}(\Sigma_i)$ commits to the state being finalised.
-
-For one account, the off-chain state sequence is:
-
-$$
-\dots
-\rightarrow \sigma_{i,1}
-\rightarrow \dots
-\rightarrow \sigma_{i,j_i}
-\overset{\Pi_i(\ell_i)}{\twoheadrightarrow}
-\sigma_{i+1,1}
-\rightarrow \dots
-$$
-
-The state $\Sigma_i=\sigma_{i,j_i}$ is the state committed by the published sigil. The double arrow denotes $\mathsf{Ratchet}$. It verifies finalisation and produces the first state of the next epoch.
-
-Borrowing from the [Tachyon](https://tachyon.z.cash/) design, consensus prunes historical sigil data. In other words, consensus only guarantees nullifier uniqueness only within a recent window; for older sigils, clients must obtain exclusion proofs from other services, such as a verifiable RPC (vRPC).
+Borrowing from the [Tachyon](https://tachyon.z.cash/) design, consensus prunes historical sigil data. It guarantees nullifier uniqueness only within a recent window. For older sigils, clients obtain exclusion proofs from other services, such as a verifiable RPC (vRPC).
 
 ### Payment flow
 
@@ -111,153 +137,91 @@ Borrowing from the [Tachyon](https://tachyon.z.cash/) design, consensus prunes h
 
 BTC enters Shielded CSV through an L1 transaction paying $\mathsf{BRIDGE\_SCRIPT}$. Since L1 Bitcoin is also the DA layer, consensus sees the deposit in the block that confirms it. For every such block, consensus builds a deposit account whose outgoing coins are the block’s deposits, and inserts a deposit sigil finalising it. The deposit account’s key is a nothing-up-my-sleeve point, so the account is public and nobody else can publish for it.
 
-A deposit has two roles, which may be the same party: the **depositor**, who pays BTC on L1, and the **recipient**, who owns the address the deposit names and credits the coin. The depositor needs no Shielded CSV account, only an L1 wallet that can add an $\mathsf{OP\_RETURN}$ output.
-
 1. The recipient hands the depositor a 32-byte address, through an invoice or otherwise.
 2. The depositor broadcasts a transaction with an output paying $\mathsf{BRIDGE\_SCRIPT}$ and an $\mathsf{OP\_RETURN}$ output carrying that address.
 3. The transaction confirms in DA block $n$, at Shielded CSV height $h$. From the ledger root $\ell$ at height $h-1$ and the block’s deposit outputs, consensus builds the deposit account state $\Sigma_{\mathsf{dep}}$ and places its deposit sigil first in the leaf for $h$. The validator signs a ledger root $\ell_{\mathsf{pub}}$ covering that leaf.
 4. Someone rebuilds $\Sigma_{\mathsf{dep}}$ from $\ell$ and the block’s deposit outputs, obtains the deposit sigil’s publication proof from any full node or vRPC, and constructs the deposit coin proof for the coin.
 5. The recipient’s account verifies the coin proof and credits the coin using $\mathsf{Receive}$.
 
-Step 4 uses only public data, so the recipient, the depositor, or a vRPC may perform it; the recipient needs only the coin proof, or only the outpoint, from which it can build the proof itself. Beyond L1 confirmation, the only latency is the validator signing the root, which it does for every block regardless.
+Anyone can construct the deposit coin proof from public data; the recipient needs its outpoint and address opening to recover and credit it. Full nodes recompute each deposit sigil from L1, detecting fabricated, inflated or omitted deposits. Anyone can also check that total credited deposits do not exceed payments to $\mathsf{BRIDGE\_SCRIPT}$.
 
-A deposit may pay any address, including one of an existing account. The recipient retains nothing beyond its seed: it recovers a deposit from L1 data and the address opening.
+### Notation guide
 
-$\Sigma_{\mathsf{dep}}$ is a function of public data, so a deposit sigil is publicly auditable: any party with an L1 view recomputes $\mathsf{cm}(\Sigma_{\mathsf{dep}})$ for a block and compares it with the sigil consensus inserted. A validator that credits a deposit L1 does not contain, inflates one, or omits one is caught by every full node, in the same way as one that accepts an invalid sigil. Anyone can also check that the total value of all deposit sigils does not exceed the total ever paid to $\mathsf{BRIDGE\_SCRIPT}$.
+| Symbol or term | Meaning |
+| --- | --- |
+| $\sigma$, $\sigma'$ | Input and output account states of a transition |
+| $\Sigma$ | Account state committed by a sigil |
+| $\xi$ | Sigil: publication key, state commitment, sigil anchor and signature |
+| $\mathsf{cm}(\Sigma)$ | Hiding, binding commitment to the complete state |
+| $\ell$; $h(\ell)$ | Ledger root; height of its newest MMR leaf |
+| Account anchor | Ledger root of the account’s last finalisation, or its genesis root; starts the exclusion interval |
+| Sigil anchor | Recent ledger root limiting the blocks in which consensus may accept the sigil |
+| Coin anchor | Sender account’s finalisation root, or a deposit sigil’s publication root |
+| $\Pi_{\mathsf{pub}}$; $\Pi_{\mathsf{excl}}$ | Publication and exclusion proofs |
+| $\pi_{\mathsf{hist}}$; $\pi_c$ | Ledger-history proof and coin proof |
+| $N$; $i$ | Sent-coin accumulator length; zero-based coin index |
+| $A$; $B$ | Maximum sigil-anchor age and nullifier uniqueness window, in Shielded CSV blocks; $A\le B$ |
 
-## Architecture
+## Specification
 
-### Consensus layers
+### Data structures
 
-| Component             | Responsibility                                                                             |
-| --------------------- | ------------------------------------------------------------------------------------------ |
-| Shielded CSV consensus | Validate sigils, enforce the recent uniqueness window, insert deposit sigils, and maintain the ledger accumulator |
-| Multisig bridge       | Hold BTC deposited to $\mathsf{BRIDGE\_SCRIPT}$ and handle withdrawals                     |
-| L1 Bitcoin            | Hold the native BTC backing asset and carry deposit transactions                           |
-| DA layer              | Carry published sigil bundles; L1 Bitcoin is also the DA layer, and the initial demo uses Mutinynet |
-
-### Unpermissioned nodes
-#### Light client
-The light client maintains the user’s plaintext account state, proofs, and local accumulator data.
-
-It obtains publication and exclusion proofs from vRPC or archival services, verifies them, and authenticates the ledger roots it receives.
-
-#### Full node
-A full node reads the DA layer and independently enforces the Shielded CSV consensus rules, including:
-
-* signature verification;
-* sigil anchor admissibility;
-* deterministic processing of candidate sigils;
-* nullifier uniqueness within the $B$-block window; and
-* deposit extraction, recomputing each block’s deposit sigil directly from the L1 block.
-
-It maintains the ledger accumulator and recent validation state. Historical proof-serving data may be pruned.
-
-#### Verifiable RPC (vRPC)
-A vRPC retains a range of historical sigils and corresponding accumulator data, and serves publication and exclusion proofs.
-
-Its responses are verified by clients. No correctness assumption is placed on the service.
-
-#### Archival node
-An archival node retains historical sigils and the data required to serve older publication and exclusion proofs.
-
-### Permissioned parties
-
-#### Validator
-The validator enforces the consensus rules and signs ledger MMR roots.
-
-Light clients relying on these signatures trust the validator to enforce the rules, construct the accumulator correctly, and not equivocate. These are safety assumptions in addition to the liveness assumption of non-censorship.
-
-The signed roots also commit to deposit sigils. Full nodes recompute each deposit sigil from L1, so a validator that invents or omits a deposit is detected in the same way as one that accepts an invalid sigil. Light clients take deposit sigils from the signed root, which is the existing safety assumption.
-
-
-#### Publisher
-
-The publisher collects sigils into bundles, signs the bundles, and submits them to the DA layer.
-
-In the initial iteration, the publisher and validator are the same party. Publisher signatures may provide preconfirmations, but do not replace the publication and exclusion evidence required by the account relations.
-
-### Wallet
-The wallet is the client-side implementation of the account relations. It holds the plaintext account state and keys, and follows these rules, which are not enforced by any circuit.
-
-#### Genesis key generation
-The client generates $P$ and $\mathsf{salt}$ outside the circuit. It should derive $P$ from its seed and $\ell$, so that no two of its accounts share a genesis key.
-
-#### Deposits
-A deposit is credited by whoever owns the address in its $\mathsf{OP\_RETURN}$, so a wallet is involved on the receiving side even when the depositor is a plain L1 wallet. A deposit output with a malformed $\mathsf{OP\_RETURN}$, or naming an address nobody owns, is unrecoverable. When the wallet is itself the depositor, it constructs the deposit transaction rather than handing the user a bridge address to pay.
-
-A deposit is public on L1: the output value and the recipient address are visible to everyone, forever, as in any transparent-to-shielded transfer. The receiving wallet hands out a fresh diversified address for every expected deposit and never reuses it in an ordinary invoice, so that the L1 link reaches only that one address.
-
-The receiving wallet discovers deposits by watching L1 for $\mathsf{BRIDGE\_SCRIPT}$ outputs naming its addresses, and on recovery from seed it scans for them. It can build the deposit coin proof itself, so it needs nothing from the depositor beyond the transaction.
-
-#### Signing and retries
-A publication key must have at most one live sigil. Retransmitting an identical signed sigil is permitted; signing a changed commitment or anchor under the same key is not, while the earlier sigil may still be accepted.
-
-Before replacing a submitted candidate, the client establishes that:
-
-* the old sigil anchor is no longer admissible for the next publication block; and
-* the account’s publication key has not appeared from the account anchor through the current authenticated tip.
-
-The client then discards the old candidate and signs the current state.
-
-An unsuccessful publication does not itself execute an account transition. A successfully published candidate must be applied to its exact committed state.
-
-Historical exclusion, rather than the signing policy, prevents a later publication under the same key from being accepted as another valid finalisation.
-
-## System parameters
-A Shielded CSV block corresponds to a DA block containing at least one sigil accepted under the Shielded CSV consensus rules. A DA block with at least one deposit output always qualifies, since consensus inserts its deposit sigil. DA blocks containing no accepted sigil do not advance Shielded CSV height.
-
-* $\mathsf{BRIDGE\_SCRIPT}$: The L1 output script that receives deposits. Consensus turns every deposit output paying it into a deposit coin, as described under deposit coins.
-* **$A\ge1$ (`MAX_ANCHOR_AGE`)**: The maximum anchor age, in Shielded CSV blocks. A sigil published in block $n$, with anchor at height $a$, is admissible only if its anchor is a ledger prefix and:
-  $$
-  1\le n-a\le A.
-  $$
-* **$B\ge1$ (`UNIQUENESS_WINDOW`)**: The nullifier uniqueness window, in Shielded CSV blocks: a nullifier accepted in block $j$ is refused in blocks $(j, j+B)$ and admissible again from block $j+B$.
-* **$A\le B$**: Lifetime uniqueness does not depend on $A$, but two other properties require $A\le B$, and both hold at $A=B$:
-  * A sigil accepted in block $n$ with anchor height $a$ and included again in a later block $n'$, as after a DA reorganisation, is refused as spent while $n'-n<B$ and as stale once $n'-a>A$. Since $n-a\ge1$, every $n'>n$ is covered if and only if $A\le B$.
-  * A sigil anchored at the root $t$ its exclusion evidence ends at is admissible while $n-t\le A$, and its publication composes with that evidence only while $n-t\le B$. With $A>B$ an admitted sigil could require fresher exclusion evidence before it can be ratcheted. The bound guarantees that the original evidence remains usable through the last admissible publication block; it does not assert that a later publication is permanently unratchetable.
-* **$B'\ge B$ (retention)**: A node-local storage bound, not a consensus parameter. In the retained-block implementation, keeping exactly $B$ blocks suffices to maintain and restore the live uniqueness window. Larger retention permits rebuilding older window snapshots; it does not change sigil acceptance or ledger roots. Historical proof availability depends on retaining each snapshot's whole $B$-block window or storing snapshots separately, so $B'$ retained blocks do not imply $B'$ blocks of historical snapshot availability.
-* $\mathsf{MAX\_MONEY}$: The maximum amount in satoshis that an account's balance can contain.
-* **Amounts**: Unsigned 64-bit integers, additionally constrained to $[0,\mathsf{MAX\_MONEY}]$.
-* **Accumulator lengths and indices**: Unsigned 64-bit integers. Appends must not overflow the length.
-
-Balance arithmetic is integer arithmetic without modular wraparound. Every output balance is range-checked. These bounds do not replace bridge issuance accounting.
-
-## Data structures
 #### Account
+
 The plaintext account state is not published on-chain. A hiding, binding commitment to the complete account state is published as part of its sigil. Commitment openings, including blinding randomness, remain private.
 
-An account contains:
-* **$\mathsf{id}$**: The long-lived account identifier.
-* Key information:
-    * **$\mathsf{pubkey}$**: The ephemeral public key used for the account’s next finalisation.
-    * **$\mathsf{nullifier}$**: The ephemeral public key that becomes $\mathsf{pubkey}$ after the next successful finalisation. Fresh nullifier keys are generated by the client. Random sampling is a key-generation requirement, not a property established by a circuit.
-* Ledger information:
-    * **$\mathsf{anchor}$**: The ledger root at the account’s most recent successful finalisation. Before the first finalisation, it equals the ledger root bound by $\mathsf{id}$.
-    * **$\mathsf{ledgerState}$**: The latest ledger root incorporated into the account’s proved state.
-* Balance and coin information:
-    * $\mathsf{balance}$: The account’s integer balance, bounded by $\mathsf{MAX\_MONEY}$.
-    * **$\mathsf{receivedCoins}$**: An authenticated map of received coins, keyed by $\mathsf{coinID}$. The account stores its root; the client retains the data needed to construct non-inclusion and update proofs.
-    * $\mathsf{sentCoins}$: An append-only accumulator of outgoing coins, in sending order. Its authenticated descriptor binds both its contents and its length $N$. For an MMR, this descriptor includes the leaf count and peaks. The client retains the coins and membership-proof data. A leaf never changes after it is appended.
-    * **$\mathsf{finalisedIndex}$**: The number of leading entries of $\mathsf{sentCoins}$ that have been finalised. Entries with zero-based index $i<\mathsf{finalisedIndex}$ are finalised; the remaining entries are pending. Every valid account state satisfies: $0\le \mathsf{finalisedIndex}\le N.$ $\mathsf{Ratchet}$ sets $\mathsf{finalisedIndex}$ to $N$. All other transitions preserve it.
+The account fields are grouped below.
+
+**Identity and keys**
+
+| Field | Meaning |
+| --- | --- |
+| $\mathsf{id}$ | Long-lived account identifier. |
+| $\mathsf{pubkey}$ | Ephemeral publication key used for the account’s next finalisation. |
+| $\mathsf{nullifier}$ | Ephemeral public key that becomes $\mathsf{pubkey}$ after the next successful finalisation. |
+
+The client generates fresh nullifier keys. Random sampling is a key-generation requirement, not a property established by a circuit.
+
+**Ledger roots**
+
+| Field | Meaning |
+| --- | --- |
+| $\mathsf{anchor}$ | Ledger root of the account’s most recent successful finalisation. Before the first finalisation, it is the ledger root bound by $\mathsf{id}$. |
+| $\mathsf{ledgerState}$ | Latest ledger root incorporated into the account’s proved state. |
+
+**Balance and coins**
+
+| Field | Meaning |
+| --- | --- |
+| $\mathsf{balance}$ | Integer balance, bounded by $\mathsf{MAX\_MONEY}$. |
+| $\mathsf{receivedCoins}$ | Root of an authenticated map of received coins, keyed by $\mathsf{coinID}$. |
+| $\mathsf{sentCoins}$ | Authenticated descriptor of an append-only accumulator of outgoing coins, in sending order. It binds the contents and length $N$; for an MMR, it includes the leaf count and peaks. |
+| $\mathsf{finalisedIndex}$ | Number of leading entries of $\mathsf{sentCoins}$ that have been finalised. Entries at zero-based indices $i<\mathsf{finalisedIndex}$ are finalised; the rest are pending. |
+
+The client retains the data needed for $\mathsf{receivedCoins}$ non-inclusion and update proofs, and the outgoing coins and membership-proof data for $\mathsf{sentCoins}$. An outgoing leaf never changes after it is appended.
+
+Every valid account state satisfies $0\le\mathsf{finalisedIndex}\le N$. $\mathsf{Ratchet}$ sets $\mathsf{finalisedIndex}$ to $N$; all other transitions preserve it.
 
 #### ID
+
 An account ID is:
 
 $$
-\mathsf{id}=\mathsf{H}(\ell,P,\mathsf{salt}),
+\mathsf{id}=\mathsf{H}_{\mathsf{id}}(\ell,P,\mathsf{salt}),
 $$
 
-using a domain-separated hash. Here, $\ell$ is the ledger root at which the account is created, $P$ is its genesis publication key, and $\mathsf{salt}$ is a secret.
+where $\mathsf{H}_{\mathsf{id}}$ is the account-ID domain-separated hash. Here, $\ell$ is the ledger root at which the account is created, $P$ is its genesis publication key, and $\mathsf{salt}$ is a secret.
 
 The ledger root binds the account to a point in ledger history. The genesis key fixes the account’s first nullifier. The salt prevents recovering the ID from the published key and the public ledger roots.
 
 #### Address
+
 An address is a hiding, binding commitment to an account ID. Multiple diversified addresses may commit to the same ID using different blinding randomness.
 
 To receive a coin, the recipient proves that its address opens to the receiving account’s ID.
 
 #### Coin
+
 A coin contains:
 
 * **$\mathsf{coinTag}$**: A 32-byte identifier chosen by the sender, unique among the coins it sends to one recipient. It need not be globally unique and may be negotiated by sender and recipient.
@@ -284,62 +248,25 @@ $$
 
 The domains are disjoint, so a coin sent by an account never carries the ID of a deposit coin, whatever $\mathsf{coinTag}$ its sender chose. Without this, anyone who learns a pending deposit’s outpoint could send a coin with the deposit’s ID to its recipient and make the deposit unreceivable.
 
-The coin proof supplies the sender account’s anchor. This may be later than the publication that first finalised the coin, since finalised outgoing entries remain in the account’s accumulator.
+The coin proof supplies the publication root of a sigil that finalises the coin. This may be later than the publication that first finalised it. Outgoing entries never change or leave the account’s accumulator, so every later sigil of the same account finalises them too.
 
-The receiver records the supplied anchor, but replay protection uses only $\mathsf{coinID}$: that is, a later proof of the same coin ID under a different anchor does not make it receivable again.
-
-#### Deposit coin
-A **deposit output** is an output paying $\mathsf{BRIDGE\_SCRIPT}$ in an L1 transaction that carries a well-formed $\mathsf{OP\_RETURN}$: exactly one $\mathsf{OP\_RETURN}$ output whose data is a single 32-byte push, an address committing to the recipient’s account ID. An output paying $\mathsf{BRIDGE\_SCRIPT}$ in a transaction without one is not a deposit output, and its funds cannot be credited.
-
-Each deposit output at outpoint $(\mathsf{txid},\mathsf{vout})$, of $\mathsf{value}$ satoshis, becomes the **deposit coin** with leaf
-
-$$
-(\mathsf{coinTag},\mathsf{value},\mathsf{recipient})
-=(\mathsf{H}(\mathsf{txid},\mathsf{vout}),\ \mathsf{value},\ \mathsf{address}),
-$$
-
-using a domain-separated hash, so that distinct outpoints give distinct tags. Its $\mathsf{coinID}$ is $\mathsf{H}_{\mathsf{dep}}(\mathsf{coinTag})$. The deposit coins of a DA block are ordered by (transaction index, $\mathsf{vout}$).
-
-#### Deposit account
-For a DA block with at least one deposit output, confirming at Shielded CSV height $h$, let $\ell$ be the ledger root at height $h-1$. The block’s **deposit account state** $\Sigma_{\mathsf{dep}}$ is a function of $\ell$ and the block’s deposit outputs alone:
-
-* $\mathsf{pubkey}:=\mathsf{nullifier}:=P_{\mathsf{dep}}(\ell)$, a nothing-up-my-sleeve point obtained by a standard hash-to-curve of $\ell$ under a protocol domain separator, so that no party can know its discrete logarithm. Nobody can therefore sign for the deposit account. The key is computed from $\ell$, by consensus and inside the coin proof alike; it is never a free witness. The account is never ratcheted, so its $\mathsf{nullifier}$ is unused.
-* $\mathsf{id}:=\mathsf{H}(\ell,P_{\mathsf{dep}}(\ell),\mathsf{salt}_{\mathsf{dep}})$, where $\mathsf{salt}_{\mathsf{dep}}$ is a protocol constant.
-* $\mathsf{anchor}:=\mathsf{ledgerState}:=\ell$.
-* $\mathsf{balance}:=0$ and $\mathsf{receivedCoins}$ the canonical empty root.
-* $\mathsf{sentCoins}$ contains the block’s deposit coins in order, with $N$ their number, and $\mathsf{finalisedIndex}:=N$.
-
-Its commitment $\mathsf{cm}(\Sigma_{\mathsf{dep}})$ uses a protocol-constant blinding, so every party computes the same value. The deposit account is public: its state hides nothing, and anyone can prove its coins. No account-validity proof exists for it, and none is needed: it is never the input of a transition, and the deposit coin proof establishes it through the deposit sigil instead.
-
-#### Deposit sigil
-Consensus finalises the deposit account by inserting the **deposit sigil**
-
-$$
-\xi_{\mathsf{dep}}=(P_{\mathsf{dep}}(\ell),\ \mathsf{cm}(\Sigma_{\mathsf{dep}}),\ \ell,\ \bot)
-$$
-
-as the first accepted sigil of block $h$. It carries no signature: consensus produces it from the L1 block instead of accepting it from a publisher, and every full node recomputes it. Its anchor is the root at height $h-1$, so it satisfies the anchor-age rule, and its nullifier is specific to $\ell$, so it never collides within the uniqueness window. Consensus accepts no other sigil with a deposit key as nullifier, and none can exist, since no signature can be produced for it.
-
-#### Ledger
-The ledger is an append-only sequence of Shielded CSV blocks. Each block contains the accepted sigils of one DA block, led by its deposit sigil if the block has deposit outputs, and enforces nullifier uniqueness over the $B$-block window defined below.
-
-#### Sigil bundle
-A sigil bundle contains sigils annotated with the address of the publisher that submitted them to the DA layer.
+The receiver records the supplied anchor, but replay protection uses only $\mathsf{coinID}$. A later proof of the same coin ID under a different anchor does not make it receivable again.
 
 #### Sigil
+
 A sigil $\xi$ commits to an account state $\Sigma$ and contains:
 
 * **$\mathsf{nullifier}$**: The publication key $\Sigma.\mathsf{pubkey}$.
 * **$\mathsf{cm}$**: The hiding, binding commitment $\mathsf{cm}(\Sigma)$.
-* **$\mathsf{anchor}$**: A recent ledger root satisfying the anchor-age rule ($A$, see System parameters).
+* **$\mathsf{anchor}$**: A recent ledger root satisfying the anchor-age rule ($A$, see [Parameters](#parameters)).
 * **$\mathsf{sig}$**: A Schnorr signature by the $\mathsf{nullifier}$ key over the account commitment and sigil anchor.
 
 The publication key was stored as $\mathsf{nullifier}$ in the previous finalised state. The first publication instead uses the genesis key bound by the account ID. A deposit sigil uses the deposit key bound by the deposit account’s ID and carries no signature.
 
-The sigil anchor and the account anchor are distinct:
+The two anchors serve different purposes:
 
 * The **sigil anchor** limits when consensus may accept a signed publication.
-* The **account anchor** is the starting range of the sigil nullifier's exclusion proof.
+* The **account anchor** starts the interval covered by the sigil nullifier’s exclusion proof.
 
 #### Signature
 
@@ -351,7 +278,87 @@ $$
 
 Here, $R$ denotes the BIP340 nonce-point encoding. The signed message canonically encodes the account commitment and sigil anchor, with a protocol-specific domain separator.
 
-Consensus verifies the BIP340 signature of every published sigil; the deposit sigil it inserts itself has none. The publication proof binds the account to the exact sigil accepted by consensus.
+Consensus verifies the signature of every published sigil other than the deposit sigil. The publication proof binds the account to the exact sigil accepted by consensus.
+
+#### Sigil bundle
+
+A sigil bundle contains sigils annotated with the address of the publisher that submitted them to the DA layer.
+
+#### Deposit coin
+
+A **deposit output** is an output paying $\mathsf{BRIDGE\_SCRIPT}$ in an L1 transaction that carries a well-formed $\mathsf{OP\_RETURN}$. Well-formed means exactly one $\mathsf{OP\_RETURN}$ output whose data is a single 32-byte push: an address committing to the recipient’s account ID. An output paying $\mathsf{BRIDGE\_SCRIPT}$ in a transaction without one is not a deposit output, and its funds cannot be credited.
+
+Each deposit output at outpoint $(\mathsf{txid},\mathsf{vout})$, of $\mathsf{value}$ satoshis, becomes the **deposit coin** with leaf
+
+$$
+(\mathsf{coinTag},\mathsf{value},\mathsf{recipient})
+=(\mathsf{H}(\mathsf{txid},\mathsf{vout}),\ \mathsf{value},\ \mathsf{address}),
+$$
+
+using a domain-separated hash, so that distinct outpoints give distinct tags. Its $\mathsf{coinID}$ is $\mathsf{H}_{\mathsf{dep}}(\mathsf{coinTag})$. The deposit coins of an L1 block are ordered by (transaction index, $\mathsf{vout}$).
+
+#### Deposit account
+
+For a DA block with at least one deposit output, confirming at Shielded CSV height $h$, let $\ell$ be the ledger root at height $h-1$. The block’s **deposit account state** $\Sigma_{\mathsf{dep}}$ is a function of $\ell$ and the block’s deposit outputs alone:
+
+* $\mathsf{pubkey}:=\mathsf{nullifier}:=P_{\mathsf{dep}}(\ell)$, a nothing-up-my-sleeve point obtained by a standard hash-to-curve of $\ell$ under a protocol domain separator, so that no party can know its discrete logarithm. Nobody can therefore sign for the deposit account. The key is computed from $\ell$, by consensus and inside the coin proof alike; it is never a free witness. The account is never ratcheted, so its $\mathsf{nullifier}$ is unused.
+* $\mathsf{id}:=\mathsf{H}_{\mathsf{id}}(\ell,P_{\mathsf{dep}}(\ell),\mathsf{salt}_{\mathsf{dep}})$, where $\mathsf{salt}_{\mathsf{dep}}$ is a protocol constant.
+* $\mathsf{anchor}:=\mathsf{ledgerState}:=\ell$.
+* $\mathsf{balance}:=0$ and $\mathsf{receivedCoins}$ the canonical empty root.
+* $\mathsf{sentCoins}$ contains the block’s deposit coins in order, with $N$ their number, and $\mathsf{finalisedIndex}:=N$.
+
+Its commitment $\mathsf{cm}(\Sigma_{\mathsf{dep}})$ uses a protocol-constant blinding, so every party computes the same value. The deposit account is public: its state hides nothing, and anyone can prove its coins. No account-validity proof exists for it, and none is needed: it is never the input of a transition, and the deposit coin proof establishes it through the deposit sigil instead.
+
+#### Deposit sigil
+
+Consensus finalises the deposit account by inserting the **deposit sigil**
+
+$$
+\xi_{\mathsf{dep}}=(P_{\mathsf{dep}}(\ell),\ \mathsf{cm}(\Sigma_{\mathsf{dep}}),\ \ell,\ \bot)
+$$
+
+as the first accepted sigil of block $h$. It carries no signature: consensus produces it from the L1 block instead of accepting it from a publisher, and every full node recomputes it. Its anchor is the root at height $h-1$, so it satisfies the anchor-age rule, and its nullifier is specific to $\ell$, so it never collides within the uniqueness window. Consensus accepts no other sigil with a deposit key as nullifier, and none can exist, since no signature can be produced for it.
+
+#### Invoices and payment requests
+
+Invoices are modeled after [Taproot Asset addresses](https://github.com/bitcoin/bips/pull/1489) as a [bech32m](https://github.com/bitcoin/bips/blob/master/bip-0350.mediawiki) string whose human-readable part names the network:
+- `scsv` (mainnet)
+- `tscsv` (test networks)
+- `rscsv` (a local, in-memory ledger)
+
+The data part is a [TLV](https://github.com/lightning/bolts/blob/master/01-messaging.md#type-length-value-format) stream, where each record is `type ‖ length ‖ value` with type and length in Lightning's [BigSize](https://github.com/lightning/bolts/blob/master/01-messaging.md#fundamental-types).
+
+| Type | Field | Value |
+|---|---|---|
+| 0 | version | `u8`, required, `0` |
+| 2 | address | 32 bytes, required: the payee's diversified address |
+| 3 | courier | optional UTF-8 `http(s)` URL: where the payer delivers the coin proof |
+| 5 | amount | optional `u64` big-endian; absent means the payer chooses |
+| 7 | memo | optional UTF-8 |
+
+Types appear in strictly increasing order, once each.
+
+An unknown even type is refused and an unknown odd type skipped, so later versions can add optional fields.
+
+Requests may contain up to 1023 characters. Exceeding 90 characters slightly reduces the checksum guarantees.
+
+A payer refuses a request for another network and also accepts a bare 64-hex address as a request with no courier, amount or memo.
+
+Without a courier the payer hands the coin proof over itself.
+
+#### Integer bounds
+
+* $\mathsf{MAX\_MONEY}$: The maximum amount in satoshis that an account's balance can contain.
+* **Amounts**: Unsigned 64-bit integers, additionally constrained to $[0,\mathsf{MAX\_MONEY}]$.
+* **Accumulator lengths and indices**: Unsigned 64-bit integers. Appends must not overflow the length.
+
+Balance arithmetic is integer arithmetic without modular wraparound. Every output balance is range-checked. These bounds do not replace bridge issuance accounting.
+
+### Ledger
+
+#### Blocks
+
+The ledger is an append-only sequence of Shielded CSV blocks. Each block contains the accepted sigils of one DA block, led by its deposit sigil if the block has deposit outputs, and enforces nullifier uniqueness over the $B$-block window defined below.
 
 #### Ledger accumulator
 
@@ -391,36 +398,9 @@ $$
 
 Accumulator encodings must bind their structure, lengths, and indices. Empty leaves, occupied leaves, and internal nodes must have unambiguous encodings.
 
-#### Invoice format/Payment requests
+<a id="ledger-notation-and-consensus-rules"></a>
 
-Invoices are modeled after [Taproot Asset addresses](https://github.com/bitcoin/bips/pull/1489) as a [bech32m](https://github.com/bitcoin/bips/blob/master/bip-0350.mediawiki) string whose human-readable part names the network:
-- `scsv` (mainnet)
-- `tscsv` (test networks)
-- `rscsv` (a local, in-memory ledger)
-
-The data part is a [TLV](https://github.com/lightning/bolts/blob/master/01-messaging.md#type-length-value-format) stream, where each record is `type ‖ length ‖ value` with type and length in Lightning's [BigSize](https://github.com/lightning/bolts/blob/master/01-messaging.md#fundamental-types).
-
-| Type | Field | Value |
-|---|---|---|
-| 0 | version | `u8`, required, `0` |
-| 2 | address | 32 bytes, required: the payee's diversified address |
-| 3 | courier | optional UTF-8 `http(s)` URL: where the payer delivers the coin proof |
-| 5 | amount | optional `u64` big-endian; absent means the payer chooses |
-| 7 | memo | optional UTF-8 |
-
-Types appear in strictly increasing order, once each.
-
-An unknown even type is refused and an unknown odd type skipped, so later versions can add optional fields.
-
-Every request may run to bech32m's 1023 characters, however note that this reduces the checksum guarantees slightly (compared to staying below the 90 character limit).
-
-A payer refuses a request for another network and also accepts a bare 64-hex address as a request with no courier, amount or memo.
-
-Without a courier the payer hands the coin proof over itself.
-
-
-## Relations
-#### Ledger notation and consensus rules
+#### Consensus rules
 
 Let $h(\ell)$ denote the height of the newest MMR leaf in ledger root $\ell$.
 
@@ -434,11 +414,34 @@ Consensus accepts a sigil from a bundle only with a valid signature. The only un
 
 A ledger-history proof establishes that one root is a prefix of another. Prefix proofs may be reflexive: a root is a prefix of itself.
 
+<a id="system-parameters"></a>
+
+#### Parameters
+
+A Shielded CSV block corresponds to a DA block containing at least one sigil accepted under the Shielded CSV consensus rules. A DA block with at least one deposit output always qualifies, since consensus inserts its deposit sigil. DA blocks containing no accepted sigil do not advance Shielded CSV height.
+
+* $\mathsf{BRIDGE\_SCRIPT}$: The L1 output script that receives deposits. Consensus turns every deposit output paying it into a deposit coin, as described under deposit coins.
+* **$A\ge1$ (`MAX_ANCHOR_AGE`)**: The maximum anchor age, in Shielded CSV blocks. A sigil published in block $n$, with anchor at height $a$, is admissible only if its anchor is a ledger prefix and:
+  $$
+  1\le n-a\le A.
+  $$
+* **$B\ge1$ (`UNIQUENESS_WINDOW`)**: The nullifier uniqueness window, in Shielded CSV blocks: a nullifier accepted in block $j$ is refused in blocks $(j, j+B)$ and admissible again from block $j+B$.
+* **$A\le B$**: Lifetime uniqueness does not depend on $A$, but two other properties require $A\le B$, and both hold at $A=B$:
+  * A sigil accepted in block $n$ with anchor height $a$ and included again in a later block $n'$, as after a DA reorganisation, is refused as spent while $n'-n<B$ and as stale once $n'-a>A$. Since $n-a\ge1$, every $n'>n$ is covered if and only if $A\le B$.
+  * A sigil anchored at the root $t$ its exclusion evidence ends at is admissible while $n-t\le A$, and its publication composes with that evidence only while $n-t\le B$. With $A>B$ an admitted sigil could require fresher exclusion evidence before it can be ratcheted. The bound guarantees that the original evidence remains usable through the last admissible publication block; it does not assert that a later publication is permanently unratchetable.
+* **$B'\ge B$ (retention)**: A node-local storage bound, not a consensus parameter. In the retained-block implementation, keeping exactly $B$ blocks suffices to maintain and restore the live uniqueness window. Larger retention permits rebuilding older window snapshots; it does not change sigil acceptance or ledger roots. Historical proof availability depends on retaining each snapshot's whole $B$-block window or storing snapshots separately, so $B'$ retained blocks do not imply $B'$ blocks of historical snapshot availability.
+
+## Relations
+
+The notation $h(\ell)$ and consensus rules used below are defined under [Consensus rules](#consensus-rules).
+
+### Shared verification rules
+
 #### Root authentication
 
 A history proof establishes extension, not consensus validity. Clients authenticate an adopted ledger root using the validator’s signature, and authenticate earlier roots through history proofs linking them to that adopted root.
 
-Account proofs bind their $\mathsf{ledgerState}$ to their proof statement. Clients must not treat an account proof as anchored to an authenticated ledger unless that bound root is authenticated or proved to be a prefix of an authenticated root.
+Account proofs bind their $\mathsf{ledgerState}$ to their proof statement. Clients must not treat an account proof as anchored to an authenticated ledger unless that bound root is authenticated. Proving it a prefix of an authenticated root suffices.
 
 Coin proofs bind the supplied coin anchor to the proven finalisation. The $\mathsf{Receive}$ relation establishes that this anchor lies in the receiving account’s updated ledger history.
 
@@ -453,6 +456,7 @@ $$
 It also binds any exposed account fields, including its ledger root, to that same state.
 
 Every non-genesis transition:
+
 1. recursively verifies a predecessor account-validity proof;
 2. checks that its private input account state opens the commitment certified by that proof;
 3. enforces the transition’s constraints; and
@@ -464,9 +468,11 @@ $\mathsf{Receive}$ additionally verifies a coin proof bound to the exact incomin
 
 The predecessor proofs and commitment-opening witnesses are implicit in the relation inputs below. A coin-proof wrapper may keep account-proof statements and witnesses private while exposing the coin and its anchor.
 
-#### Subroutines
+### Subroutines
 
-**a) $\mathsf{updateLedgerState}$**
+These helpers are called within relations and do not produce independent proofs.
+
+#### 1. updateLedgerState
 
 After $\mathsf{Genesis}$, this is the only subroutine that changes an account’s ledger root. Its callers specify which other fields change or remain equal.
 
@@ -474,11 +480,20 @@ $$
 \mathsf{updateLedgerState}(\sigma,\sigma',\ell,\pi_{\mathsf{hist}})
 $$
 
-Constraints:
-* Verify that $\sigma.\mathsf{ledgerState}$ is a prefix of $\ell$.
-* Set $\sigma'.\mathsf{ledgerState}:=\ell$.
+**Arguments**
 
-**b) $\mathsf{verifySigil}$**
+| Field | Meaning |
+| --- | --- |
+| $\sigma$, $\sigma\prime$ | Input and output account states. |
+| $\ell$ | Target ledger root. |
+| $\pi_{\mathsf{hist}}$ | Proof that the input ledger root is a prefix of the target. |
+
+**Checks**
+
+1. Verify that $\sigma.\mathsf{ledgerState}$ is a prefix of $\ell$.
+2. Set $\sigma'.\mathsf{ledgerState}:=\ell$.
+
+#### 2. verifySigil
 
 Checks that $\xi$ is the first publication of the account’s publication key at or after its account anchor and commits to the exact state $\Sigma$.
 
@@ -487,22 +502,31 @@ $$
 (\Sigma,\xi,\Pi_{\mathsf{pub}},\Pi_{\mathsf{excl}},\ell_{\mathsf{pub}})
 $$
 
-Constraints:
-* $\xi.\mathsf{nullifier}=\Sigma.\mathsf{pubkey}$.
-* $\xi.\mathsf{cm}=\mathsf{cm}(\Sigma)$, using the private commitment opening.
-* $\Pi_{\mathsf{pub}}$ proves inclusion of the exact sigil in the $\mathsf{sigilRoot}$ at height $n$, where $n=h(\ell_{\mathsf{pub}}).$
-* $\Pi_{\mathsf{excl}}$ proves that $\Sigma.\mathsf{pubkey}$ is absent from SMT snapshots at heights $h_1<\dots<h_m, m\ge1.$ The snapshots cover the interval from the account anchor through $t$, inclusive:
-  $$
-  \begin{align*}
-  h(\Sigma.\mathsf{anchor})\le h_1 &<h(\Sigma.\mathsf{anchor})+B,\\
-  h_{j+1}-h_j &\le B,\\
-  h_m &= t.
-  \end{align*}
-  $$
-  Each snapshot is authenticated under a ledger root of which $\ell_{\mathsf{pub}}$ is an extension, shown by a consistency proof; a snapshot authenticated under $\ell_{\mathsf{pub}}$ itself needs no consistency proof.
-* The publication block follows the exclusion endpoint by at most $B$ blocks: $1\le n-t\le B.$ In other words, the client’s exclusion interval and consensus’s uniqueness window together cover all possible earlier publications from the account anchor through publication.
+**Arguments**
 
-**c) $\mathsf{applySigil}$**
+| Field | Meaning |
+| --- | --- |
+| $\Sigma$, $\xi$ | Committed account state, its commitment opening, and the sigil. |
+| $\Pi_{\mathsf{pub}}$, $\Pi_{\mathsf{excl}}$ | Publication and exclusion proofs. |
+| $\ell_{\mathsf{pub}}$ | Publication ledger root. |
+
+**Checks**
+
+1. $\xi.\mathsf{nullifier}=\Sigma.\mathsf{pubkey}$.
+2. $\xi.\mathsf{cm}=\mathsf{cm}(\Sigma)$, using the private commitment opening.
+3. $\Pi_{\mathsf{pub}}$ proves inclusion of the exact sigil in the $\mathsf{sigilRoot}$ at height $n$, where $n=h(\ell_{\mathsf{pub}}).$
+4. $\Pi_{\mathsf{excl}}$ proves that $\Sigma.\mathsf{pubkey}$ is absent from SMT snapshots at heights $h_1<\dots<h_m, m\ge1.$ The snapshots cover the interval from the account anchor through $t$, inclusive:
+   $$
+   \begin{align*}
+   h(\Sigma.\mathsf{anchor})\le h_1 &<h(\Sigma.\mathsf{anchor})+B,\\
+   h_{j+1}-h_j &\le B,\\
+   h_m &= t.
+   \end{align*}
+   $$
+   Each snapshot is authenticated under a ledger root of which $\ell_{\mathsf{pub}}$ is an extension, shown by a consistency proof; a snapshot authenticated under $\ell_{\mathsf{pub}}$ itself needs no consistency proof.
+5. The publication block follows the exclusion endpoint by at most $B$ blocks: $1\le n-t\le B.$ In other words, the client’s exclusion interval and consensus’s uniqueness window together cover all possible earlier publications from the account anchor through publication.
+
+#### 3. applySigil
 
 $\mathsf{Ratchet}$ uses this subroutine.
 
@@ -512,129 +536,221 @@ $$
 \Pi_{\mathsf{excl}},\ell_{\mathsf{pub}},\pi_{\mathsf{hist}})
 $$
 
-Constraints:
-* Execute $\mathsf{verifySigil}$.
-* Execute $\mathsf{updateLedgerState} (\Sigma,\sigma',\ell_{\mathsf{pub}},\pi_{\mathsf{hist}}).$
-* Set $\sigma'.\mathsf{anchor}:=\ell_{\mathsf{pub}}$.
-* Set $\sigma'.\mathsf{pubkey}:=\Sigma.\mathsf{nullifier}$.
-* Set $\sigma'.\mathsf{nullifier}$ to a newly generated ephemeral public key.
-* Set $\sigma'.\mathsf{finalisedIndex}:=\Sigma.\mathsf{sentCoins}.N$.
-* Preserve $\mathsf{id}$, $\mathsf{balance}$, $\mathsf{receivedCoins}$, and the complete $\mathsf{sentCoins}$ descriptor.
+**Arguments**
+
+| Field | Meaning |
+| --- | --- |
+| $\Sigma$, $\sigma\prime$, $\xi$ | Committed input state, output state, commitment openings, and sigil. |
+| $\Pi_{\mathsf{pub}}$, $\Pi_{\mathsf{excl}}$ | Publication and exclusion proofs. |
+| $\ell_{\mathsf{pub}}$, $\pi_{\mathsf{hist}}$ | Publication ledger root and history proof from the input ledger root. |
+
+**Checks**
+
+1. Execute $\mathsf{verifySigil}$.
+2. Execute $\mathsf{updateLedgerState} (\Sigma,\sigma',\ell_{\mathsf{pub}},\pi_{\mathsf{hist}}).$
+3. Set $\sigma'.\mathsf{anchor}:=\ell_{\mathsf{pub}}$.
+4. Set $\sigma'.\mathsf{pubkey}:=\Sigma.\mathsf{nullifier}$.
+5. Set $\sigma'.\mathsf{nullifier}$ to a newly generated ephemeral public key.
+6. Set $\sigma'.\mathsf{finalisedIndex}:=\Sigma.\mathsf{sentCoins}.N$.
+7. Preserve $\mathsf{id}$, $\mathsf{balance}$, $\mathsf{receivedCoins}$, and the complete $\mathsf{sentCoins}$ descriptor.
 
 The input must be the exact state committed by the published sigil. Changes to a candidate state require a different commitment; they cannot be applied under an existing signature.
 
-#### 0. Genesis
+### Account transitions
+
+Each transition exposes the commitment to its complete output state and that state’s ledger root. Other account fields remain private unless explicitly exposed. Public fields of a recursively verified predecessor proof are private witnesses to the enclosing proof unless its own statement exposes them.
+
+Genesis is the base case; every other transition verifies a predecessor account-validity proof. Predecessor proofs and commitment-opening witnesses are implicit in the private inputs below.
+
+<a id="genesis"></a>
+
+#### 1. Genesis
+
 $\mathsf{Genesis}$ requires no on-chain publication. The account may receive coins before its first finalisation.
 
-Private inputs:
+**Public statement**
 
-* Genesis ledger root $\ell$.
-* Genesis publication key $P$.
-* Salt $\mathsf{salt}$.
-* Newly generated next nullifier key.
-* Output account state $\sigma$.
+| Field | Meaning |
+| --- | --- |
+| $C_\sigma=\mathsf{cm}(\sigma)$ | Commitment to the complete genesis state. |
+| $\sigma.\mathsf{ledgerState}$ | Ledger root bound to that state; equals $\ell$. |
 
-Constraints:
+**Private witness**
 
-* Set $\sigma.\mathsf{id}:=\mathsf{H}(\ell,P,\mathsf{salt})$.
-* Set $\sigma.\mathsf{ledgerState}:=\ell$.
-* Set $\sigma.\mathsf{anchor}:=\ell$.
-* Set $\sigma.\mathsf{balance}:=0$.
-* Set $\sigma.\mathsf{pubkey}:=P$.
-* Set $\sigma.\mathsf{nullifier}$ to the supplied next key.
-* Set $\mathsf{receivedCoins}$ to its canonical empty root.
-* Set $\mathsf{sentCoins}$ to its canonical empty descriptor, with $N=0$.
-* Set $\sigma.\mathsf{finalisedIndex}:=0$.
+| Field | Meaning |
+| --- | --- |
+| $\ell$, $P$, $\mathsf{salt}$ | Genesis ledger root, publication key and secret salt. |
+| Next nullifier key | Fresh ephemeral public key. |
+| $\sigma$ | Complete output state and its commitment opening. |
+
+**Constraints**
+
+1. Set $\sigma.\mathsf{id}:=\mathsf{H}_{\mathsf{id}}(\ell,P,\mathsf{salt})$.
+2. Set $\sigma.\mathsf{ledgerState}:=\ell$.
+3. Set $\sigma.\mathsf{anchor}:=\ell$.
+4. Set $\sigma.\mathsf{balance}:=0$.
+5. Set $\sigma.\mathsf{pubkey}:=P$.
+6. Set $\sigma.\mathsf{nullifier}$ to the supplied next key.
+7. Set $\mathsf{receivedCoins}$ to its canonical empty root.
+8. Set $\mathsf{sentCoins}$ to its canonical empty descriptor, with $N=0$.
+9. Set $\sigma.\mathsf{finalisedIndex}:=0$.
 
 No other transition changes $\mathsf{id}$ or $\mathsf{pubkey}$, and only $\mathsf{Ratchet}$ changes $\mathsf{anchor}$. Hence the ID fixes both the account’s first publication key and the start of its first exclusion interval.
 
-> **Soundness note.** Two genesis states with the same ID carry the same publication key $P$ and account anchor $\ell$. The first publication of $P$ at or after $\ell$ excludes every later one via $\mathsf{verifySigil}$, so at most one of them is finalised. A coin credited to both is therefore spent at most once.
+> **Soundness note.** Two genesis states with the same ID carry the same publication key $P$ and account anchor $\ell$. The first publication of $P$ at or after $\ell$ excludes every later one, via $\mathsf{verifySigil}$. At most one of them is therefore finalised. A coin credited to both is therefore spent at most once.
 $P$ may have been published before $\ell$. Every sigil committing to this account binds $\mathsf{id}$ through $\mathsf{cm}(\Sigma)$ and hence $\ell$, so it is published after $\ell$. A publication under another ID commits to a different state and cannot be applied here.
 
-#### 1. Update ledger state
+<a id="update-ledger-state"></a>
 
-Private inputs:
+#### 2. Update ledger state
 
-* Account state $\sigma$.
-* Ledger root $\ell$.
-* History proof $\pi_{\mathsf{hist}}$.
-* Output state $\sigma'$.
+**Public statement**
 
-Constraints:
+| Field | Meaning |
+| --- | --- |
+| $C_{\sigma\prime}=\mathsf{cm}(\sigma\prime)$ | Commitment to the complete output state. |
+| $\sigma\prime.\mathsf{ledgerState}$ | Updated ledger root; equals $\ell$. |
 
-* Execute $\mathsf{updateLedgerState}$.
-* Preserve all other account fields.
+**Private witness**
 
-#### 2. Ratchet
+| Field | Meaning |
+| --- | --- |
+| $\sigma$ | Input state and its commitment opening. |
+| Predecessor proof | Account-validity proof certifying the input state. |
+| $\ell$, $\pi_{\mathsf{hist}}$ | Target ledger root and history proof. |
+| $\sigma\prime$ | Complete output state and its commitment opening. |
+
+**Constraints**
+
+1. Execute $\mathsf{updateLedgerState}$.
+2. Preserve all other account fields.
+
+<a id="send-outgoing-coin"></a>
+
+#### 3. Send outgoing coin
+
+**Public statement**
+
+| Field | Meaning |
+| --- | --- |
+| $C_{\sigma\prime}=\mathsf{cm}(\sigma\prime)$ | Commitment to the complete output state. |
+| $\sigma\prime.\mathsf{ledgerState}$ | Ledger root preserved from the input state. |
+
+**Private witness**
+
+| Field | Meaning |
+| --- | --- |
+| $\sigma$ | Input state and its commitment opening. |
+| Predecessor proof | Account-validity proof certifying the input state. |
+| $c$ | Outgoing coin, with no anchor. |
+| Append witness | Accumulator append evidence, if required. |
+| $\sigma\prime$ | Complete output state and its commitment opening. |
+
+**Constraints**
+
+1. Constrain $0\le c.\mathsf{value}\le\mathsf{MAX\_MONEY}$.
+2. Check $\sigma.\mathsf{balance}\ge c.\mathsf{value}$.
+3. Check that $\mathsf{c.anchor}$ is unset.
+4. Set $\sigma'.\mathsf{balance} =\sigma.\mathsf{balance}-c.\mathsf{value}.$
+5. Prove that the outgoing coin is appended at index $N$ to $\mathsf{sentCoins}$, preserving every existing leaf.
+6. Set the new authenticated length to $N+1$, without overflow.
+7. Preserve all other account fields, including $\mathsf{finalisedIndex}$.
+
+The wallet must avoid reusing a coin tag for the same recipient. The recipient cannot consume both coins.
+
+<a id="ratchet"></a>
+
+#### 4. Ratchet
+
 $\mathsf{Ratchet}$ applies a successful publication.
 
-Private inputs:
+**Public statement**
 
-* Input account state $\Sigma$.
-* Sigil $\xi$.
-* Publication, exclusion, and history proofs.
-* Publication ledger root $\ell_{\mathsf{pub}}$.
-* Output state $\sigma'$.
+| Field | Meaning |
+| --- | --- |
+| $C_{\sigma\prime}=\mathsf{cm}(\sigma\prime)$ | Commitment to the complete output state. |
+| $\sigma\prime.\mathsf{ledgerState}$ | Ledger root bound to that state. |
 
-Constraints:
+**Private witness**
 
-* Execute $\mathsf{applySigil}$.
+| Witness |
+| --- |
+| Input account state $\Sigma$. |
+| Sigil $\xi$. |
+| Publication, exclusion, and history proofs. |
+| Publication ledger root $\ell_{\mathsf{pub}}$. |
+| Output state $\sigma'$. |
 
-#### 3. Receive incoming coin
+**Constraints**
 
-Private inputs:
+1. Execute $\mathsf{applySigil}$.
 
-* Account state $\sigma$.
-* Incoming coin $c$ and coin proof $\pi_c$.
-* Opening of the recipient address to $\sigma.\mathsf{id}$.
-* Ledger-history proof $\pi_{\mathsf{hist}}$, when needed.
-* Non-inclusion proof $\pi_{\mathsf{abs}}$ for $\mathsf{c.coinID}$.
-* Output state $\sigma'$.
+<a id="receive-incoming-coin"></a>
 
-Constraints:
+#### 5. Receive incoming coin
 
-* Recursively verify $\pi_c$, bound to the exact coin and supplied anchor.
-* Verify that $\mathsf{c.recipient}$ opens to $\sigma.\mathsf{id}$.
-* Verify that $\mathsf{c.coinID}$ is absent from $\sigma.\mathsf{receivedCoins}$.
-* Merge the ledger views:
-  * If the account ledger root is a proper prefix of the coin anchor, invoke $\mathsf{updateLedgerState}$ with the coin anchor as target.
-  * If the coin anchor is a proper prefix of the account ledger root, verify that history proof and preserve $\mathsf{ledgerState}$.
-  * If the roots are equal, preserve $\mathsf{ledgerState}$.
-* Insert $c$ at key $\mathsf{c.coinID}$ by recomputing the authenticated-map root using the same path that established non-inclusion.
-* Constrain $0\le c.\mathsf{value}\le\mathsf{MAX\_MONEY}$.
-* Set:
-  $$
-  \sigma'.\mathsf{balance}
-  =\sigma.\mathsf{balance}+c.\mathsf{value},
-  $$
-  without wraparound and with the result at most $\mathsf{MAX\_MONEY}$.
-* Preserve all other account fields.
+**Public statement**
+
+| Field | Meaning |
+| --- | --- |
+| $C_{\sigma\prime}=\mathsf{cm}(\sigma\prime)$ | Commitment to the complete output state. |
+| $\sigma\prime.\mathsf{ledgerState}$ | Ledger root after merging the account and coin histories. |
+
+**Private witness**
+
+| Field | Meaning |
+| --- | --- |
+| $\sigma$ | Input state and its commitment opening. |
+| Predecessor proof | Account-validity proof certifying the input state. |
+| $c$, $\pi_c$ | Incoming coin and its coin proof. |
+| Address opening | Opening of the recipient address to $\sigma.\mathsf{id}$. |
+| $\pi_{\mathsf{hist}}$ | Ledger-history proof, when needed. |
+| $\pi_{\mathsf{abs}}$ | Non-inclusion proof for $c.\mathsf{coinID}$. |
+| $\sigma\prime$ | Complete output state and its commitment opening. |
+
+**Constraints**
+
+1. Recursively verify $\pi_c$, bound to the exact coin and supplied anchor.
+2. Verify that $\mathsf{c.recipient}$ opens to $\sigma.\mathsf{id}$.
+3. Verify that $\mathsf{c.coinID}$ is absent from $\sigma.\mathsf{receivedCoins}$.
+4. Merge the ledger views:
+   * If the account ledger root is a proper prefix of the coin anchor, invoke $\mathsf{updateLedgerState}$ with the coin anchor as target.
+   * If the coin anchor is a proper prefix of the account ledger root, verify that history proof and preserve $\mathsf{ledgerState}$.
+   * If the roots are equal, preserve $\mathsf{ledgerState}$.
+5. Insert $c$ at key $\mathsf{c.coinID}$ by recomputing the authenticated-map root using the same path that established non-inclusion.
+6. Constrain $0\le c.\mathsf{value}\le\mathsf{MAX\_MONEY}$.
+7. Set:
+   $$
+   \sigma'.\mathsf{balance}
+   =\sigma.\mathsf{balance}+c.\mathsf{value},
+   $$
+   without wraparound and with the result at most $\mathsf{MAX\_MONEY}$.
+8. Preserve all other account fields.
 
 The history check always places the coin anchor in the history of the output account’s ledger root. Only the first case changes that root.
 
-#### 4. Send outgoing coin
+### Publication and coin proofs
 
-Private inputs:
+<a id="publication-proofs"></a>
 
-* Account state $\sigma$.
-* Outgoing coin $c$, with no anchor.
-* Accumulator append witness, if required.
-* Output state $\sigma'$.
+#### 1. Publication proofs
 
-Constraints:
-* Constrain $0\le c.\mathsf{value}\le\mathsf{MAX\_MONEY}$.
-* Check $\sigma.\mathsf{balance}\ge c.\mathsf{value}$.
-* Check that $\mathsf{c.anchor}$ is unset.
-* Set $\sigma'.\mathsf{balance} =\sigma.\mathsf{balance}-c.\mathsf{value}.$
-* Prove that the outgoing coin is appended at index $N$ to $\mathsf{sentCoins}$, preserving every existing leaf.
-* Set the new authenticated length to $N+1$, without overflow.
-* Preserve all other account fields, including $\mathsf{finalisedIndex}$.
+**Public statement**
 
-Sender-side avoidance of duplicate coin tags towards one recipient is a wallet responsibility. Such duplicates cannot both be consumed by the recipient.
+| Field | Meaning |
+| --- | --- |
+| $\xi$ | Exact published sigil. |
+| $\ell_{\mathsf{pub}}$ | Root whose newest block contains the sigil. |
 
-#### Publication proofs
+**Proof data**
+
+| Field | Meaning |
+| --- | --- |
+| Sigil membership path | Opens the sigil under the block’s $\mathsf{sigilRoot}$. |
+| Block leaf and MMR path | Open the newest block under the publication root. |
 
 A publication proof authenticates:
+
 1. the exact sigil as a leaf of a block’s $\mathsf{sigilRoot}$; and
 2. that block’s MMR leaf as the newest leaf under $\ell_{\mathsf{pub}}$.
 
@@ -642,50 +758,196 @@ A lookup intended to finalise an account specifies both its publication key and 
 
 Service behaviour is not trusted: the client verifies publication and exclusion proofs. Returning a later publication cannot bypass $\mathsf{verifySigil}$.
 
-#### Exclusion proofs
+<a id="exclusion-proofs"></a>
+
+#### 2. Exclusion proofs
+
+**Public statement**
+
+| Field | Meaning |
+| --- | --- |
+| Publication key and interval | Key whose absence is claimed and the requested interval. |
+| $\ell_{\mathsf{pub}}$ | Publication root extending the roots authenticating the snapshots. |
+
+**Proof data**
+
+| Field | Meaning |
+| --- | --- |
+| SMT non-membership paths | Prove the key absent from selected snapshots. |
+| Snapshot and history evidence | Authenticate snapshot heights and windows in the publication history. |
 
 For a publication key and requested interval, the vRPC selects authenticated SMT snapshots whose windows cover that interval and proves non-membership in each snapshot.
 
 The client checks snapshot heights, coverage, and authentication under a ledger root that the publication ledger root extends.
 
-#### Coin proofs
+<a id="coin-proofs"></a>
 
-A coin proof is a wrapper whose public statement is the coin’s $\mathsf{coinID}$, $\mathsf{value}$, $\mathsf{recipient}$, and supplied $\mathsf{anchor}$. Every other input is private, and the recipient learns neither which case was proved nor any inner witness. $\mathsf{Receive}$ verifies the wrapper under a single verification key. The wrapper proves one of the two cases below; each derives $\mathsf{coinID}$ from the opened leaf’s $\mathsf{coinTag}$ under its own domain separator, so the two cases can never expose the same $\mathsf{coinID}$.
+#### 3. Coin proofs
 
-**a) Finalised account coin.**
+**Public statement (both cases)**
 
-Private inputs: account-validity proof, opening of $\mathsf{cm}(\sigma)$, the $\mathsf{sentCoins}$ descriptor, membership path, and index $i$.
+| Field | Meaning |
+| --- | --- |
+| $\mathsf{coinID}$, $\mathsf{value}$, $\mathsf{recipient}$ | Coin identifier, value and recipient. |
+| $\mathsf{anchor}$ | Supplied anchor under which the coin is finalised. |
 
-Constraints:
+A coin proof is a wrapper. Every other input is private, and the recipient learns neither which case was proved nor any inner witness. $\mathsf{Receive}$ verifies the wrapper under a single verification key. The wrapper proves one of the two cases below; each derives $\mathsf{coinID}$ from the opened leaf’s $\mathsf{coinTag}$ under its own domain separator, so the two cases can never expose the same $\mathsf{coinID}$.
 
-* Verify the account-validity proof of a sender account state $\sigma$, bound to its complete state commitment.
-* Verify membership of the immutable outgoing leaf $(\mathsf{coinTag},\mathsf{value},\mathsf{recipient})$ at zero-based index $i$ under $\sigma.\mathsf{sentCoins}$.
-* Set $\mathsf{coinID}:=\mathsf{H}_{\mathsf{send}}(\mathsf{coinTag})$.
-* Check the accumulator’s authenticated length $N$: $N$ is obtained from the private accumulator descriptor or membership witness and checked against the authenticated accumulator commitment, and need not be an additional public input.
-* Constrain
-  $$
-  0\le i<\sigma.\mathsf{finalisedIndex}\le N.
-  $$
-* Check that the supplied anchor equals $\sigma.\mathsf{anchor}$.
-
-Since only $\mathsf{Ratchet}$ advances $\mathsf{finalisedIndex}$, every coin accepted in this case belongs to a prefix committed by a successfully finalised account state.
-
-**b) Deposit coin.**
-
-Private inputs: ledger root $\ell$, the deposit outputs of one DA block in order, index $i$, publication ledger root $\ell_{\mathsf{pub}}$, and publication proof $\Pi_{\mathsf{pub}}$.
-
-Constraints:
-
-* Compute $P_{\mathsf{dep}}(\ell)$ and $\Sigma_{\mathsf{dep}}$ from $\ell$ and the deposit outputs, as given under the deposit account.
-* Verify that $\Pi_{\mathsf{pub}}$ places the sigil $(P_{\mathsf{dep}}(\ell),\mathsf{cm}(\Sigma_{\mathsf{dep}}),\ell,\bot)$ in the $\mathsf{sigilRoot}$ at height $h(\ell_{\mathsf{pub}})$.
-* Check that $(\mathsf{coinTag},\mathsf{value},\mathsf{recipient})$ is the leaf of the $i$-th deposit coin, with $0\le i<N$.
-* Set $\mathsf{coinID}:=\mathsf{H}_{\mathsf{dep}}(\mathsf{coinTag})$.
-* Constrain $0\le\mathsf{value}\le\mathsf{MAX\_MONEY}$.
-* Check that the supplied anchor equals $\ell_{\mathsf{pub}}$.
-
-No account-validity proof and no exclusion proof are involved. The sigil’s nullifier is a point nobody can sign for, so the only way it enters a $\mathsf{sigilRoot}$ is consensus inserting it from the L1 block; and consensus inserts one deposit sigil per block under a key specific to that block’s $\ell$, so the question $\mathsf{verifySigil}$’s exclusion proof answers, whether an earlier publication of the same key exists, does not arise.
-
+> **Case 3a: Finalised account coin**
+>
+> **Private witness**
+>
+> | Field | Meaning |
+> | --- | --- |
+> | Account-validity proof and commitment opening | Certify the complete sender state $\sigma$. |
+> | $\mathsf{sentCoins}$ descriptor, membership path, $i$ | Private accumulator descriptor, leaf opening and index. |
+>
+> **Constraints**
+>
+> 1. Verify the account-validity proof of a sender account state $\sigma$, bound to its complete state commitment.
+> 2. Verify membership of the immutable outgoing leaf $(\mathsf{coinTag},\mathsf{value},\mathsf{recipient})$ at zero-based index $i$ under $\sigma.\mathsf{sentCoins}$.
+> 3. Set $\mathsf{coinID}:=\mathsf{H}_{\mathsf{send}}(\mathsf{coinTag})$.
+> 4. Check the accumulator’s authenticated length $N$: $N$ is obtained from the private accumulator descriptor or membership witness and checked against the authenticated accumulator commitment, and need not be an additional public input.
+> 5. Constrain
+>    $$
+>    0\le i<\sigma.\mathsf{finalisedIndex}\le N.
+>    $$
+> 6. Check that the supplied anchor equals $\sigma.\mathsf{anchor}$.
+>
+> Since only $\mathsf{Ratchet}$ advances $\mathsf{finalisedIndex}$, every coin accepted in this case belongs to a prefix committed by a successfully finalised account state.
+>
+> ---
+>
+> **Case 3b: Deposit coin**
+>
+> **Private witness**
+>
+> | Field | Meaning |
+> | --- | --- |
+> | $\ell$ | Ledger root preceding the deposit block. |
+> | Deposit outputs and index $i$ | Outputs of one DA block in consensus order and coin index. |
+> | $\ell_{\mathsf{pub}}$, $\Pi_{\mathsf{pub}}$ | Publication root and proof. |
+>
+> **Constraints**
+>
+> 1. Compute $P_{\mathsf{dep}}(\ell)$ and $\Sigma_{\mathsf{dep}}$ from $\ell$ and the deposit outputs, as given under the deposit account.
+> 2. Verify that $\Pi_{\mathsf{pub}}$ places the sigil $(P_{\mathsf{dep}}(\ell),\mathsf{cm}(\Sigma_{\mathsf{dep}}),\ell,\bot)$ in the $\mathsf{sigilRoot}$ at height $h(\ell_{\mathsf{pub}})$.
+> 3. Check that $(\mathsf{coinTag},\mathsf{value},\mathsf{recipient})$ is the leaf of the $i$-th deposit coin, with $0\le i<N$.
+> 4. Set $\mathsf{coinID}:=\mathsf{H}_{\mathsf{dep}}(\mathsf{coinTag})$.
+> 5. Constrain $0\le\mathsf{value}\le\mathsf{MAX\_MONEY}$.
+> 6. Check that the supplied anchor equals $\ell_{\mathsf{pub}}$.
+>
+> No account-validity proof and no exclusion proof are involved. The sigil’s nullifier is a point nobody can sign for, so the only way it enters a $\mathsf{sigilRoot}$ is consensus inserting it from the L1 block; and consensus inserts one deposit sigil per block under a key specific to that block’s $\ell$, so the question $\mathsf{verifySigil}$’s exclusion proof answers, whether an earlier publication of the same key exists, does not arise.
+>
 > **Soundness note.** A list of deposit outputs other than the one consensus extracted from L1 yields a different $\mathsf{cm}(\Sigma_{\mathsf{dep}})$, hence a sigil in no $\mathsf{sigilRoot}$, since the commitment is binding and the blinding is fixed. The proof therefore shows that the coin is one of the deposits consensus recorded for that block, and nothing more: whether consensus extracted L1 faithfully is the audit described under the deposit flow. A deposit coin’s ID is unique to its outpoint and lies in a domain no sent coin can reach, so the recipient’s $\mathsf{receivedCoins}$ credits it at most once and nobody can pre-empt it.
+
+## Operation
+
+### Architecture
+
+#### Consensus layers
+
+| Component             | Responsibility                                                                             |
+| --------------------- | ------------------------------------------------------------------------------------------ |
+| Shielded CSV consensus | Validate sigils, enforce the recent uniqueness window, insert deposit sigils, and maintain the ledger accumulator |
+| Multisig bridge       | Hold BTC deposited to $\mathsf{BRIDGE\_SCRIPT}$ and handle withdrawals                     |
+| L1 Bitcoin            | Hold the native BTC backing asset and carry deposit transactions                           |
+| DA layer              | Carry published sigil bundles; L1 Bitcoin is also the DA layer, and the initial demo uses Mutinynet |
+
+#### Nodes
+
+Anyone may run the following nodes; none of them is trusted.
+
+<a id="light-client"></a>
+
+**Light client**
+
+The light client maintains the user’s plaintext account state, proofs, and local accumulator data.
+
+It obtains publication and exclusion proofs from vRPC or archival services, verifies them, and authenticates the ledger roots it receives.
+
+<a id="full-node"></a>
+
+**Full node**
+
+A full node reads the DA layer and independently enforces the Shielded CSV consensus rules, including:
+
+* signature verification;
+* sigil anchor admissibility;
+* deterministic processing of candidate sigils;
+* nullifier uniqueness within the $B$-block window; and
+* deposit extraction, recomputing each block’s deposit sigil directly from the L1 block.
+
+It maintains the ledger accumulator and recent validation state. Historical proof-serving data may be pruned.
+
+<a id="verifiable-rpc-vrpc"></a>
+
+**Verifiable RPC (vRPC)**
+
+A vRPC retains a range of historical sigils and corresponding accumulator data, and serves publication and exclusion proofs.
+
+Its responses are verified by clients. No correctness assumption is placed on the service.
+
+<a id="archival-node"></a>
+
+**Archival node**
+
+An archival node retains historical sigils and the data required to serve older publication and exclusion proofs.
+
+#### Parties
+
+<a id="validator"></a>
+
+**Validator**
+
+The validator enforces the consensus rules and signs ledger MMR roots.
+
+Light clients relying on these signatures trust the validator to enforce the rules, construct the accumulator correctly, and not equivocate. These are safety assumptions in addition to the liveness assumption of non-censorship.
+
+The signed roots also commit to deposit sigils. Full nodes recompute each deposit sigil from L1, so a validator that invents or omits a deposit is detected in the same way as one that accepts an invalid sigil. Light clients take deposit sigils from the signed root, which is the existing safety assumption.
+
+<a id="publisher"></a>
+
+**Publisher**
+
+The publisher collects sigils into bundles, signs the bundles, and submits them to the DA layer.
+
+In the initial iteration, the publisher and validator are the same party. Publisher signatures may provide preconfirmations, but do not replace the publication and exclusion evidence required by the account relations.
+
+### Wallet
+
+The wallet is the client-side implementation of the account relations. It holds the plaintext account state and keys, and follows these rules, which are not enforced by any circuit.
+
+#### Genesis key generation
+
+The client generates $P$ and $\mathsf{salt}$ outside the circuit. It should derive $P$ from its seed and $\ell$, so that no two of its accounts share a genesis key.
+
+#### Deposits
+
+A deposit is credited by whoever owns the address in its $\mathsf{OP\_RETURN}$, so a wallet is involved on the receiving side even when the depositor is a plain L1 wallet. A deposit output with a malformed $\mathsf{OP\_RETURN}$, or naming an address nobody owns, is unrecoverable. A wallet that is itself the depositor constructs the deposit transaction rather than handing the user a bridge address to pay.
+
+A deposit is public on L1, as in any transparent-to-shielded transfer. The receiving wallet therefore hands out a fresh diversified address for every expected deposit and never reuses it in an ordinary invoice. It discovers deposits by watching L1 for $\mathsf{BRIDGE\_SCRIPT}$ outputs naming its addresses, scans for them on recovery from seed, and builds the deposit coin proof itself.
+
+#### Signing and retries
+
+A publication key must have at most one live sigil. Retransmitting an identical signed sigil is permitted; signing a changed commitment or anchor under the same key is not, while the earlier sigil may still be accepted.
+
+Before replacing a submitted candidate, the client establishes that:
+
+* the old sigil anchor is no longer admissible for the next publication block; and
+* the account’s publication key has not appeared from the account anchor through the current authenticated tip.
+
+The client then discards the old candidate and signs the current state.
+
+An unsuccessful publication does not itself execute an account transition. A successfully published candidate must be applied to its exact committed state.
+
+Historical exclusion, rather than the signing policy, prevents a later publication under the same key from being accepted as another valid finalisation.
+
+### Security considerations
+
+Clients verify proof-serving responses themselves. Light clients still trust the validator to enforce consensus, construct the accumulator correctly and avoid equivocation; a history proof establishes extension rather than consensus validity (see [Root authentication](#root-authentication)).
+
+A coin proof exposes the coin and its anchor while keeping the account proof and other witnesses private. Deposits are public on L1, so receiving wallets use fresh diversified addresses (see [Deposits](#deposits)).
 
 ## Future work
 
