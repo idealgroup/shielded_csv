@@ -174,6 +174,31 @@ fn entries(dir: &Path) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
+/// Create `dir` and its missing parents for this user alone: a mailbox's name
+/// is the read capability for it, and coin proofs are stored in plaintext.
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut dirs = fs::DirBuilder::new();
+    dirs.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dirs.mode(0o700);
+    }
+    dirs.create(dir)
+}
+
+/// Create (or truncate) a file readable by this user alone.
+fn create_private_file(path: &Path) -> io::Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 fn read_if_present(path: &Path) -> io::Result<Option<Vec<u8>>> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -231,7 +256,14 @@ fn held_backup(store: &mut Store, path: &Path, ttl: u64, now: u64) -> io::Result
 impl CourierStore {
     /// Open the store under `dir`, dropping interrupted writes.
     pub fn open(dir: PathBuf, limits: CourierLimits) -> io::Result<Self> {
-        fs::create_dir_all(&dir)?;
+        create_private_dir(&dir)?;
+        // A directory a deployment made before this was 0755, and holds
+        // mailboxes made then: closing it closes them.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        }
         let (mut bytes, mut backup_bytes) = (0, 0);
         for mailbox in fs::read_dir(&dir)? {
             let mailbox = mailbox?;
@@ -286,10 +318,10 @@ impl CourierStore {
         if charge(&entry) > self.limits.store_cap_bytes.saturating_sub(store.bytes) {
             return Err(PostError::StoreFull);
         }
-        fs::create_dir_all(&dir)?;
+        create_private_dir(&dir)?;
         File::open(&store.dir)?.sync_all()?;
         let tmp = dir.join(format!(".tmp-{}", hex::encode(id)));
-        let mut file = File::create(&tmp)?;
+        let mut file = create_private_file(&tmp)?;
         file.write_all(body)?;
         file.sync_all()?;
         fs::rename(&tmp, entry_path(&dir, &entry))?;
@@ -363,10 +395,10 @@ impl CourierStore {
         {
             return Err(BackupError::StoreFull);
         }
-        fs::create_dir_all(&dir)?;
+        create_private_dir(&dir)?;
         File::open(&store.dir)?.sync_all()?;
         let tmp = dir.join(format!(".tmp-{name}"));
-        let mut file = File::create(&tmp)?;
+        let mut file = create_private_file(&tmp)?;
         file.write_all(&stored)?;
         file.sync_all()?;
         fs::rename(&tmp, dir.join(&name))?;
@@ -738,6 +770,29 @@ mod tests {
         assert_eq!(store.sweep(11).unwrap(), 1);
         assert!(store.post(&address, &[2; 64], 11).unwrap().new);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Mailboxes and what they hold are readable by their owner alone, even
+    /// in a data directory an earlier version made world-readable.
+    #[cfg(unix)]
+    #[test]
+    fn courier_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = scratch();
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = CourierStore::open(dir.clone(), limits()).unwrap();
+        let address = Address([7; 32]);
+        store.post(&address, b"proof", 100).unwrap();
+
+        let mailbox = dir.join(hex::encode(address.0));
+        let entry = fs::read_dir(&mailbox).unwrap().next().unwrap().unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&mailbox), 0o700);
+        assert_eq!(mode(&entry.path()), 0o600);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
