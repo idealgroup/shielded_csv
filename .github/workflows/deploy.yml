@@ -44,7 +44,11 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  # The Caddy release the host runs, and the SHA-512 of its linux amd64 tarball
+  # (the release's caddy_<version>_checksums.txt; pinned here so that a changed
+  # asset fails the deploy). Change both together.
   CADDY_VERSION: 2.11.4
+  CADDY_SHA512: 8220d1f013b6f27510247b2360c9e0ca9f018feebd82515f07635318b34ff9777ccc8fd0b6e6f2486ce3a33fe389fbb7db12d05baa474f4587509fb4f5ebf1c9
 
 jobs:
   deploy:
@@ -204,8 +208,9 @@ jobs:
             set -e
             stage=${{ env.STAGE }}
             if ! /usr/local/bin/caddy version 2>/dev/null | grep -q "^v${{ env.CADDY_VERSION }} "; then
-              curl -fsSL "https://github.com/caddyserver/caddy/releases/download/v${{ env.CADDY_VERSION }}/caddy_${{ env.CADDY_VERSION }}_linux_amd64.tar.gz" |
-                tar xz -C "$stage" caddy
+              curl -fsSL -o "$stage/caddy.tar.gz" "https://github.com/caddyserver/caddy/releases/download/v${{ env.CADDY_VERSION }}/caddy_${{ env.CADDY_VERSION }}_linux_amd64.tar.gz"
+              echo "${{ env.CADDY_SHA512 }}  $stage/caddy.tar.gz" | sha512sum --check --strict -
+              tar xzf "$stage/caddy.tar.gz" -C "$stage" caddy
               install -m 755 "$stage/caddy" /usr/local/bin/caddy
             fi
             id caddy >/dev/null 2>&1 || useradd --system --home-dir /var/lib/caddy --create-home --shell /usr/sbin/nologin caddy
