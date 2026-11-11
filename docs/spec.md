@@ -1,7 +1,7 @@
 # Shielded CSV protocol specification
 
 *Authored by: https://ideal.group/*
-*Last revised: 9 Nov 2026*
+*Last revised: 11 Nov 2026*
 
 Shielded CSV is a private payments protocol designed for high throughput and low latency. Accounts keep their state and validity proofs off-chain and exchange coins directly. Each account finalises its state by publishing a short commitment on-chain, preventing it from finalising conflicting histories.
 
@@ -34,7 +34,7 @@ Bob verifies the proof and credits his balance. The [payment flow](#payment-flow
 
 ### Sigils and finalisation
 
-An outgoing coin becomes receivable once the sender proves that its state was finalised. The sigil is only valid if its nullifier has not already been published since the account’s last finalisation.
+An outgoing coin becomes receivable once the sender proves that its state was finalised. To finalise again, the account must publish under a key that has not appeared on-chain since its last finalisation.
 
 The sigil for the account’s $i$-th finalisation commits to the resulting state:
 
@@ -595,7 +595,7 @@ $\mathsf{Genesis}$ requires no on-chain publication. The account may receive coi
 8. Set $\mathsf{sentCoins}$ to its canonical empty descriptor, with $N=0$.
 9. Set $\sigma.\mathsf{finalisedIndex}:=0$.
 
-No other transition changes $\mathsf{id}$ or $\mathsf{pubkey}$, and only $\mathsf{Ratchet}$ changes $\mathsf{anchor}$. Hence the ID fixes both the account’s first publication key and the start of its first exclusion interval.
+No transition changes $\mathsf{id}$. Only $\mathsf{Ratchet}$ changes $\mathsf{pubkey}$ or $\mathsf{anchor}$. Hence the ID fixes both the account’s first publication key and the start of its first exclusion interval.
 
 > **Soundness note.** Two genesis states with the same ID carry the same publication key $P$ and account anchor $\ell$. The first publication of $P$ at or after $\ell$ excludes every later one, via $\mathsf{verifySigil}$. At most one of them is therefore finalised. A coin credited to both is therefore spent at most once.
 $P$ may have been published before $\ell$. Every sigil committing to this account binds $\mathsf{id}$ through $\mathsf{cm}(\Sigma)$ and hence $\ell$, so it is published after $\ell$. A publication under another ID commits to a different state and cannot be applied here.
@@ -767,7 +767,7 @@ Service behaviour is not trusted: the client verifies publication and exclusion 
 | Field | Meaning |
 | --- | --- |
 | Publication key and interval | Key whose absence is claimed and the requested interval. |
-| $\ell_{\mathsf{pub}}$ | Publication root extending the roots authenticating the snapshots. |
+| $\ell_t$ | Exclusion endpoint root authenticating the snapshot evidence. The publication root must later extend it. |
 
 **Proof data**
 
