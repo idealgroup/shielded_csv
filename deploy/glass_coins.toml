@@ -48,11 +48,9 @@ data_dir = "/var/lib/glasscoins/node/courier"
 enable = true
 addr = "127.0.0.1:8130"
 
-# The faucet (glasscoins-faucet.service, not started by the deploy job): it
-# reads this file for its wallet's endpoints. .github/workflows/deploy.yml
-# puts the demo host in place of DEPLOY_HOST, as in the Caddyfile; the client
-# secrets are in /etc/glasscoins/faucet.env. Each OAuth app allows the
-# redirect URI https://DEPLOY_HOST/faucet/callback/<provider>.
+# The faucet (glasscoins-faucet.service, started by the deploy job): it reads
+# this file for its wallet's endpoints. .github/workflows/deploy.yml puts the
+# demo host in place of DEPLOY_HOST, as in the Caddyfile.
 [faucet]
 addr = "127.0.0.1:8140"
 url = "https://DEPLOY_HOST/faucet"
@@ -64,12 +62,8 @@ courier = "https://DEPLOY_HOST/courier"
 # (FAUCET_WELCOME_URL in glasscoins-app.service); loopback only, not proxied.
 welcome_addr = "127.0.0.1:8141"
 
-[faucet.github]
-#client_id = ""
-
-[faucet.google]
-#client_id = ""
-
-[faucet.x]
-#client_id = ""
-
+# No login provider: welcomes only, until OAuth apps exist, which need a domain
+# name. To offer one, add [faucet.github], [faucet.google] or [faucet.x] with
+# its `client_id`, put its secret in /etc/glasscoins/faucet.env
+# (GLASS_FAUCET_<PROVIDER>_SECRET), and allow the redirect URI
+# https://DEPLOY_HOST/faucet/callback/<provider> in the OAuth app.

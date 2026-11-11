@@ -2,7 +2,8 @@
 # systemd services behind Caddy, which serves HTTPS on the bare IP with a
 # Let's Encrypt IP-address certificate: the app at the root and the node's
 # services under /publisher, /vrpc, /archive, /validator and /courier on the
-# same origin.
+# same origin. The faucet runs beside the node in welcomes-only mode (no login
+# provider), paying each new web wallet ₿ 5 through a loopback listener.
 # The node goes first, so the browser wallet the app ships, built from the
 # same commit, always meets a node that speaks its format.
 #
@@ -70,7 +71,7 @@ jobs:
                  -e 's#http://127.0.0.1:8110#https://${{ vars.DEPLOY_HOST }}/courier#' \
                  -e 's#http://127.0.0.1:8120#https://${{ vars.DEPLOY_HOST }}/validator#' \
                  -e 's#http://127.0.0.1:8130#https://${{ vars.DEPLOY_HOST }}/explorer-api#' \
-                 -e 's#"chain": "local"#"chain": "test", "metrics": "https://${{ vars.DEPLOY_HOST }}/metrics", "captcha": "https://${{ vars.DEPLOY_HOST }}/create"#' client/network.json
+                 -e 's#"chain": "local"#"chain": "test", "metrics": "https://${{ vars.DEPLOY_HOST }}/metrics", "captcha": "https://${{ vars.DEPLOY_HOST }}/create", "faucet": "https://${{ vars.DEPLOY_HOST }}/faucet"#' client/network.json
           cat client/network.json
           npm run build
           npm prune --omit=dev
@@ -101,11 +102,11 @@ jobs:
             StrictHostKeyChecking yes
           CFG
 
-      - name: Copy binary, config, unit and DA key
+      - name: Copy binary, config, units and DA key
         run: |
           printf 'GLASS_DA_SECRET=%s\n' "${{ secrets.GLASS_DA_SECRET }}" > node.env
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mkdir -p /tmp/glasscoins-node'
-          scp -F "$RUNNER_TEMP/deploy-ssh/config" target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service node.env deploy:/tmp/glasscoins-node/
+          scp -F "$RUNNER_TEMP/deploy-ssh/config" target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service deploy/glasscoins-faucet.service node.env deploy:/tmp/glasscoins-node/
           rm node.env
 
       - name: Install and restart the node
@@ -118,6 +119,7 @@ jobs:
             install -m 644 /tmp/glasscoins-node/glass_coins.toml /etc/glasscoins/glass_coins.toml
             install -m 640 -o root -g glasscoins /tmp/glasscoins-node/node.env /etc/glasscoins/node.env
             install -m 644 /tmp/glasscoins-node/glasscoins-node.service /etc/systemd/system/glasscoins-node.service
+            install -m 644 /tmp/glasscoins-node/glasscoins-faucet.service /etc/systemd/system/glasscoins-faucet.service
             rm -rf /tmp/glasscoins-node
             systemctl daemon-reload
             systemctl enable --now glasscoins-node
@@ -137,11 +139,32 @@ jobs:
               echo "node cannot resume its data; moving it to $backup and starting fresh"
               systemctl stop glasscoins-node
               mv /var/lib/glasscoins/node "$backup"
+              # The coins of the faucet are on the old ledger: it starts over too.
+              systemctl stop glasscoins-faucet 2>/dev/null || true
+              [ ! -d /var/lib/glasscoins/faucet ] || mv /var/lib/glasscoins/faucet "/var/lib/glasscoins/faucet.bak-${backup#*.bak-}"
               install -d -o glasscoins -g glasscoins /var/lib/glasscoins/node
               systemctl reset-failed glasscoins-node
               systemctl start glasscoins-node
               healthy
             fi
+          '
+
+      # The faucet pays welcomes only (no login provider is configured), from
+      # a wallet it mints itself the first time it starts.
+      - name: Install and restart the faucet
+        run: |
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
+            set -e
+            install -d -o glasscoins -g glasscoins /var/lib/glasscoins/faucet
+            systemctl daemon-reload
+            systemctl enable glasscoins-faucet
+            systemctl restart glasscoins-faucet
+            for _ in $(seq 30); do
+              curl -fs http://127.0.0.1:8140/status && exit 0
+              sleep 1
+            done
+            journalctl -u glasscoins-faucet -n 20 --no-pager
+            exit 1
           '
 
       - name: Copy app, units and Caddyfile
