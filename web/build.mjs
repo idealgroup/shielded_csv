@@ -119,15 +119,16 @@ fs.rmSync(prerenderFile);
 
 // Scripts run only from this origin and as the page's own inline scripts,
 // named by their hashes, so an injected one does not; the wallet's wasm is
-// compiled too. As a meta tag, it holds wherever dist/ is served; the
-// server's headers forbid framing (frame-ancestors cannot be set here).
+// compiled too, and no plugin or <base> can redirect what loads. As a meta
+// tag, it holds wherever dist/ is served; the server's headers forbid
+// framing (frame-ancestors cannot be set here).
 function withCsp(html) {
   const hashes = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(
     ([, body]) => ` 'sha256-${crypto.createHash("sha256").update(body).digest("base64")}'`,
   );
   return html.replace(
     "{{csp}}",
-    `<meta http-equiv="Content-Security-Policy" content="script-src 'self' 'wasm-unsafe-eval'${hashes.join("")}">`,
+    `<meta http-equiv="Content-Security-Policy" content="script-src 'self' 'wasm-unsafe-eval'${hashes.join("")}; object-src 'none'; base-uri 'none'">`,
   );
 }
 

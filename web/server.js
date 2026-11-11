@@ -13,6 +13,7 @@ import { deriveKey } from "altcha-lib/algorithms/pbkdf2";
 import crypto from "node:crypto";
 import http from "node:http";
 import https from "node:https";
+import net from "node:net";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -109,6 +110,28 @@ function clientAddress(req) {
   return local && forwarded ? forwarded.split(",").at(-1).trim() : peer;
 }
 
+// What identifies a client: its IPv4 address, or its IPv6 /64, which is the
+// smallest block a network hands one subscriber, so one subscriber cannot be
+// many clients.
+function clientKey(address) {
+  const mapped = address.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+  if (mapped) return mapped[1];
+  if (!net.isIPv6(address)) return address;
+  let [head, tail] = address.split("%")[0].split("::");
+  const groups = (part) =>
+    part
+      ? part.split(":").flatMap((g) => {
+          if (!g.includes(".")) return [parseInt(g, 16)];
+          const [a, b, c, d] = g.split(".").map(Number);
+          return [(a << 8) | b, (c << 8) | d];
+        })
+      : [];
+  head = groups(head);
+  tail = tail === undefined ? [] : groups(tail);
+  const zeros = Array(Math.max(0, 8 - head.length - tail.length)).fill(0);
+  return `${[...head, ...zeros, ...tail].slice(0, 4).map((g) => g.toString(16)).join(":")}::/64`;
+}
+
 // A JSON body of at most 8 KiB, or null.
 async function readJson(req) {
   let body = "";
@@ -164,7 +187,7 @@ async function create(req, res) {
   const body = await readJson(req);
   const day = new Date().toISOString().slice(0, 10);
   if (creators.day !== day) creators = { day, counts: new Map() };
-  const client = crypto.createHmac("sha256", ADDRESS_KEY).update(clientAddress(req)).digest("base64");
+  const client = crypto.createHmac("sha256", ADDRESS_KEY).update(clientKey(clientAddress(req))).digest("base64");
   const made = creators.counts.get(client) ?? 0;
   if (made < FREE_CREATES && (made > 0 || creators.counts.size < MAX_CREATORS)) {
     creators.counts.set(client, made + 1);
@@ -212,6 +235,11 @@ function serveStatic(req, res, filePath) {
     // their script policy themselves (build.mjs).
     "Content-Security-Policy": "frame-ancestors 'none'",
     "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    // A payment request in a link's query, or a page's address, is not sent on.
+    "Referrer-Policy": "no-referrer",
+    // The page scans QR codes with the camera and uses nothing else of the device.
+    "Permissions-Policy": "camera=(self), microphone=(), geolocation=(), payment=(), usb=()",
   };
   let body = filePath;
   const accepted = req.headers["accept-encoding"] || "";
