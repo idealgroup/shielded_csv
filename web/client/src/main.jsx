@@ -2317,14 +2317,10 @@ function GiftLanding({ secret, onCreate }) {
     <main className="mx-auto flex min-h-dvh max-w-[400px] flex-col justify-center gap-3 px-6">
       <h1 className="mb-3 text-center text-[22px] font-semibold tracking-tight">You've been sent a gift</h1>
       {inApp && (
-        <div className="flex flex-col items-center gap-2 text-center text-[12.5px] leading-snug">
-          <p>This page opened inside the messenger. A wallet created here can be lost, along with the gift.</p>
-          {android ? (
-            <PressDepth onClick={() => (location.href = intent)}>Open in browser</PressDepth>
-          ) : (
-            <p>To open it in your browser, tap its browser or share icon, or copy the link.</p>
-          )}
-        </div>
+        <p className="text-center text-[12.5px] leading-snug">
+          This page opened inside the messenger. A wallet created here can be lost, along with the gift.
+          {!android && " To open it in your browser, tap its browser or share icon, or copy the link."}
+        </p>
       )}
       <AnimatePresence initial={false} mode="popLayout">
         <motion.div key={have ? "have" : "choose"} {...FADE} className={`flex flex-col gap-3 ${have ? "items-center" : ""}`}>
@@ -2336,6 +2332,11 @@ function GiftLanding({ secret, onCreate }) {
             </>
           ) : (
             <>
+              {inApp && android && (
+                <PressDepth onClick={() => (location.href = intent)} className="h-11! w-full text-[15px]!">
+                  Open in browser
+                </PressDepth>
+              )}
               <PressDepth onClick={() => setHave(true)} className="h-11! w-full text-[15px]!">
                 I have a wallet on this phone
               </PressDepth>
