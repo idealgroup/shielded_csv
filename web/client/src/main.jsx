@@ -55,6 +55,11 @@ const CONTACTS_KEY = "glass_contacts";
 const CARD_KEY = "glass_contact_card";
 // Payments to send again later: `[{ id, address, amount, created }]`.
 const QUEUED_KEY = "glass_queued";
+// Gifts this wallet made, kept from before they are paid until the giver
+// removes them or the courier's 7 days are up, so the link can be copied
+// again: `[{ secret, amount, created }]`. The secret is the gift's cash.
+const GIFTS_KEY = "glass_gifts";
+const GIFT_KEPT_MS = 7 * 24 * 3600 * 1000;
 const WALLET_EVENT_REFRESH_DELAY_MS = 300;
 const WALLET_FALLBACK_POLL_MS = 60000;
 const PRICE_POLL_MS = 60000;
@@ -258,6 +263,7 @@ function historyDescription(tx) {
 
 function historyLabel(tx, contacts) {
   if (tx.status === "QUEUED") return "Queued";
+  if (tx.status === "GIFT") return "Gift link";
   const recipient = contacts?.[tx.counterparty]?.name;
   if (tx.status === "PRECONFIRMED") return recipient ? `Announced from ${recipient}` : "Announced";
   if (tx.status === "PENDING") return "Pending";
@@ -376,9 +382,9 @@ let pendingContact = contactFromLink(location.href);
 // Kept here until a wallet is open to take them.
 clearProtocolPayload();
 // A link to this page that differs only in its fragment (`#pay=…`,
-// `#contact=…`) does not load it again by itself: it is read as it loads.
+// `#contact=…`, `#gift=…`) does not load it again by itself: it is read as it loads.
 addEventListener("hashchange", () => {
-  if (protocolPayload() || contactFromLink(location.href)) location.reload();
+  if (protocolPayload() || contactFromLink(location.href) || wallet.isGiftSecret(new URLSearchParams(location.hash.slice(1)).get("gift"))) location.reload();
 });
 const earlyTap = globalThis.__earlyTap ?? null;
 // Create tapped on the prerendered login: its wallet is on screen already,
@@ -2271,14 +2277,14 @@ function useGift() {
         } else {
           await opened;
         }
-        await wallet.claimGift(giftLink.secret, (stage) =>
+        const { alreadyReceived } = await wallet.claimGift(giftLink.secret, (stage) =>
           setNotice(
             stage === "waiting"
               ? { title: "Waiting for your gift", description: "It arrives once the sender's payment is on the ledger" }
               : { title: "Moving your gift into your wallet" },
           ),
         );
-        setNotice({ title: "Gift received" });
+        setNotice({ title: alreadyReceived ? "This gift was already received" : "Gift received" });
       } catch (e) {
         setNotice({ title: "Gift not received", description: uiError(e, "Could not open the gift") });
       }
@@ -2362,6 +2368,40 @@ function QueuedButton({ landing, onResend, onRemove }) {
         </PressDepth>
       </div>
       {landing && <p className="mt-2 w-0 min-w-full text-[12px] leading-snug">The last payment is still landing</p>}
+    </Popover>
+  );
+}
+
+// A gift link's row button: copy the link again, or remove the row once the
+// gift is received.
+function GiftButton({ secret, onRemove }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Popover
+      label="Gift link"
+      open={open}
+      onOpenChange={setOpen}
+      side="left"
+      className="p-2!"
+      trigger={
+        <PressDepth aria-label="Gift link" className="h-8! w-8! px-0!">
+          <Icon path={COPY_ICON} className="size-[14px]" />
+        </PressDepth>
+      }
+    >
+      <div className="flex gap-2">
+        <CopyPress value={giftUrl(secret)} label="Copy link" />
+        <PressDepth
+          onClick={() => {
+            setOpen(false);
+            onRemove();
+          }}
+          className="whitespace-nowrap"
+        >
+          <Icon path={DELETE_ICON} className="size-[14px]" />
+          Remove
+        </PressDepth>
+      </div>
     </Popover>
   );
 }
@@ -2524,7 +2564,7 @@ function RequestedRow({ entry, contacts, onPay, onDismiss }) {
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order).
-function History({ transfers, queued, requests, requested, price, contacts, onName, onPay, onResend, onRemove, onShowRequest, onRemoveRequest, onDismissRequested }) {
+function History({ transfers, queued, gifts, requests, requested, price, contacts, onName, onPay, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested }) {
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -2532,6 +2572,15 @@ function History({ transfers, queued, requests, requested, price, contacts, onNa
     status: "QUEUED",
     created: q.created,
     queued: q,
+  }));
+  const given = [...gifts].reverse().map((g) => ({
+    id: `gift-${g.created}`,
+    direction: "OUTGOING",
+    amount: g.amount,
+    status: "GIFT",
+    created: g.created,
+    memo: "Copy the link until it is received",
+    gift: g,
   }));
   const rows = [...transfers];
   for (const row of [
@@ -2546,7 +2595,7 @@ function History({ transfers, queued, requests, requested, price, contacts, onNa
     <section>
       <ul className="relative">
         <AnimatePresence initial={false} mode="popLayout">
-          {[...waiting, ...rows].map((tx) => {
+          {[...waiting, ...given, ...rows].map((tx) => {
             const incoming = tx.direction === "INCOMING";
             const desc = historyDescription(tx);
             return (
@@ -2580,12 +2629,14 @@ function History({ transfers, queued, requests, requested, price, contacts, onNa
                       {/* Only the payer hands a proof on. */}
                       {tx.queued ? (
                         <QueuedButton landing={landing} onResend={() => onResend(tx.queued)} onRemove={() => onRemove(tx.queued)} />
+                      ) : tx.gift ? (
+                        <GiftButton secret={tx.gift.secret} onRemove={() => onRemoveGift(tx.gift)} />
                       ) : (
                         !incoming && <ProofButton id={tx.id} ready={tx.status === "COMPLETED"} handOver={tx.courier === null} />
                       )}
                       <div className="text-right tabular-nums">
-                        <div className={`text-[14px] font-medium ${tx.queued ? "" : incoming ? "text-green-700 dark:text-[#4caf50]" : "text-red-600 dark:text-[#f44336]"}`}>
-                          {incoming ? "+" : "-"}
+                        <div className={`text-[14px] font-medium ${tx.queued || tx.gift ? "" : incoming ? "text-green-700 dark:text-[#4caf50]" : "text-red-600 dark:text-[#f44336]"}`}>
+                          {tx.gift ? "" : incoming ? "+" : "-"}
                           {formatBtc(tx.amount)}
                         </div>
                         <div className="text-[12px] text-black dark:text-white">{formatUsd(tx.amount, price)}</div>
@@ -2619,6 +2670,14 @@ function App() {
     setQueued((list) => {
       const next = change(list);
       if (next !== list) writeJson(QUEUED_KEY, next);
+      return next;
+    });
+  const [gifts, setGifts] = useState(() => readJson(GIFTS_KEY, []).filter((g) => Date.now() - Date.parse(g.created) < GIFT_KEPT_MS));
+  useStoredBy(GIFTS_KEY, setGifts, []);
+  const updateGifts = (change) =>
+    setGifts((list) => {
+      const next = change(list);
+      if (next !== list) writeJson(GIFTS_KEY, next);
       return next;
     });
   const [request, setRequest] = useState("");
@@ -2904,9 +2963,21 @@ function App() {
   // background cycle delivers its proof like any payment's.
   const sendGift = async (amount) => {
     await opened;
-    const secret = await wallet.giveGift(amount);
-    refresh().then(() => wallet.announce());
-    return giftUrl(secret);
+    // Kept before it is paid: a reload before the link is copied would
+    // otherwise strand the coins.
+    let kept = null;
+    try {
+      const secret = await wallet.giveGift(amount, (fresh) => {
+        kept = fresh;
+        updateGifts((list) => [...list, { secret: fresh, amount, created: new Date().toISOString() }]);
+      });
+      refresh().then(() => wallet.announce());
+      return giftUrl(secret);
+    } catch (e) {
+      // Nothing was paid.
+      if (kept) updateGifts((list) => list.filter((g) => g.secret !== kept));
+      throw e;
+    }
   };
 
   // While the last payment lands, the payees can be queued, one row each;
@@ -3156,11 +3227,12 @@ function App() {
                         }
                         history={
                           <AnimatePresence initial={false} mode="wait">
-                            <motion.div key={transfers.length || queued.length || requests.length || shownRequested.length ? "history" : "empty"} {...FADE}>
-                              {transfers.length || queued.length || requests.length || shownRequested.length ? (
+                            <motion.div key={transfers.length || queued.length || gifts.length || requests.length || shownRequested.length ? "history" : "empty"} {...FADE}>
+                              {transfers.length || queued.length || gifts.length || requests.length || shownRequested.length ? (
                                 <History
                                   transfers={transfers}
                                   queued={queued}
+                                  gifts={gifts}
                                   requests={requests}
                                   requested={shownRequested}
                                   price={price}
@@ -3169,6 +3241,7 @@ function App() {
                                   onPay={(request) => openSend(request)}
                                   onResend={(q) => openSend(q.address, q.amount, q.id)}
                                   onRemove={(q) => updateQueued((list) => list.filter((item) => item.id !== q.id))}
+                                  onRemoveGift={(g) => updateGifts((list) => list.filter((item) => item.secret !== g.secret))}
                                   onShowRequest={(entry) => {
                                     setShownRequest(entry.request);
                                     selectTab("request");

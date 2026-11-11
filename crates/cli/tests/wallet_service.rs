@@ -2197,6 +2197,15 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
     );
     assert_eq!(gifted.history().len(), 2);
 
+    // Opened again from the secret, with no keyfile kept, the gift reports
+    // that it was received, and signs nothing that could never publish.
+    let mut again = account(&gift).await;
+    assert!(matches!(
+        again.sweep(&to, Duration::ZERO, |_| async {}).await,
+        Err(Error::AlreadySwept)
+    ));
+    assert!(again.history().is_empty());
+
     // An account nobody paid has nothing to sweep.
     let mut empty = account(&Gift::generate()).await;
     assert!(matches!(

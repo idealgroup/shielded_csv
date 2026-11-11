@@ -473,6 +473,9 @@ pub enum Error {
     BadGift,
     /// The gift account holds no coin and has paid nothing out.
     NothingToSweep,
+    /// The gift account's first sigil is in the ledger already, though this
+    /// copy of it never signed: another copy swept the gift.
+    AlreadySwept,
 }
 
 impl std::fmt::Display for Error {
@@ -566,9 +569,9 @@ impl std::fmt::Display for Error {
             Error::BadGift => write!(f, "a gift secret is 32 hex digits"),
             Error::NothingToSweep => write!(
                 f,
-                "the gift account holds no coin: it was swept already, or its proof has not \
-                 reached the courier yet"
+                "the gift account holds no coin: its proof has not reached the courier yet"
             ),
+            Error::AlreadySwept => write!(f, "this gift was already received"),
             Error::BadHandoff => write!(
                 f,
                 "the handoff is neither a coin code (from the sender's `create-coin`) nor a coin \
@@ -1155,7 +1158,8 @@ impl WalletService {
     /// lands as a sigil. `to` must name a courier, which the receiving wallet
     /// then pulls from. Called again after an interrupted sweep, it finishes
     /// the payment already made, whatever stage it stopped at, instead of
-    /// paying again.
+    /// paying again. An account that never signed but whose first nullifier is
+    /// in the ledger was swept by another copy of it: [`Error::AlreadySwept`].
     pub async fn sweep<S, F>(
         &mut self,
         to: &PaymentRequest,
@@ -1173,6 +1177,15 @@ impl WalletService {
                 .any(|t| t.direction == Direction::Sent)
         };
         if !sent(self) {
+            // The account's first nullifier in the ledger means another copy
+            // of the account swept the gift: nothing this copy signs can
+            // publish.
+            if let Some(proofs) = self.proofs()? {
+                let first = self.wallet.next_nullifier();
+                if Self::verified_inclusion(&proofs, &first).await?.is_some() {
+                    return Err(Error::AlreadySwept);
+                }
+            }
             self.receive(Origin::Courier).await?;
             let amount = self.wallet.balance();
             if amount == Value::default() {
@@ -1183,7 +1196,14 @@ impl WalletService {
                 amount: Some(amount),
                 destination: None,
             };
-            let paid = self.pay(vec![recipient], timeout, sleep).await?;
+            let paid = match self.pay(vec![recipient], timeout, sleep).await {
+                // Where the ledger's window no longer shows the nullifier
+                // spent, the range proof still does.
+                Err(Error::Wallet(WalletError::NotLifetimeUnique)) => {
+                    return Err(Error::AlreadySwept);
+                }
+                paid => paid?,
+            };
             return Ok(Swept {
                 delivered: !paid.deliveries.is_empty()
                     && paid.deliveries.iter().all(|(_, d)| d.is_ok()),
