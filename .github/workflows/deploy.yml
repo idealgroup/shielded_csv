@@ -136,6 +136,7 @@ jobs:
           ) > node.env
           scp -F "$RUNNER_TEMP/deploy-ssh/config" \
             target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service deploy/glasscoins-faucet.service node.env \
+            deploy/glasscoins-prune deploy/glasscoins-prune.service deploy/glasscoins-prune.timer \
             app.tar.gz deploy/glasscoins-app.service deploy/caddy.service deploy/Caddyfile \
             "deploy:$stage/"
 
@@ -151,8 +152,12 @@ jobs:
             install -m 640 -o root -g glasscoins "$stage/node.env" /etc/glasscoins/node.env
             install -m 644 "$stage/glasscoins-node.service" /etc/systemd/system/glasscoins-node.service
             install -m 644 "$stage/glasscoins-faucet.service" /etc/systemd/system/glasscoins-faucet.service
+            install -m 755 "$stage/glasscoins-prune" /usr/local/bin/glasscoins-prune
+            install -m 644 "$stage/glasscoins-prune.service" /etc/systemd/system/glasscoins-prune.service
+            install -m 644 "$stage/glasscoins-prune.timer" /etc/systemd/system/glasscoins-prune.timer
             rm "$stage/node.env"
             systemctl daemon-reload
+            systemctl enable --now glasscoins-prune.timer
             systemctl enable --now glasscoins-node
             healthy() {
               for _ in $(seq 30); do
