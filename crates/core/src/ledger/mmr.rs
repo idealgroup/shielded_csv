@@ -229,6 +229,23 @@ pub struct MmrInclusionProof {
     items: Vec<Digest>,
 }
 
+/// Test-only ordinal surgery on an inclusion proof: the same sibling digests
+/// presented as the proof for a leaf at a *different* ordinal. It models the
+/// one thing an attacker controls on the wire — the `pos`/`mmr_size` a proof
+/// claims — and is how the forgeries in `the_root_binds_the_ordinal_a_proof_names`
+/// and the publication-relation regression test are built. The root's binding
+/// of the leaf count is what defeats it.
+#[cfg(test)]
+impl MmrInclusionProof {
+    pub(crate) fn relabelled(&self, new_leaf_index: u64) -> Self {
+        Self {
+            pos: leaf_index_to_pos(new_leaf_index),
+            mmr_size: leaf_index_to_mmr_size(new_leaf_index),
+            items: self.items.clone(),
+        }
+    }
+}
+
 impl MmrAccumulator {
     pub fn new() -> Self {
         Self::default()
