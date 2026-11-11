@@ -36,7 +36,7 @@ name: Deploy
 
 on:
   push:
-    branches: [main, wallet-lib]
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
