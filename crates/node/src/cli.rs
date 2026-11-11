@@ -83,7 +83,8 @@ pub struct NodeArgs {
     /// every node.
     #[arg(long)]
     max_anchor_age: Option<u32>,
-    /// Funded secret key (hex) — required for `--da mutinynet`.
+    /// Funded secret key (hex) — required for `--da mutinynet`. Falls back to
+    /// `GLASS_DA_SECRET` in the environment, which keeps it off the command line.
     #[arg(long)]
     secret: Option<String>,
     /// txid marker prefix (hex); empty disables it.
@@ -169,6 +170,7 @@ struct CourierSettings {
 /// Where a node that does not keep its keys in the config file reads them:
 /// the unit's `EnvironmentFile`, so they need not sit in a readable config
 /// or on the command line.
+const DA_SECRET_ENV: &str = "GLASS_DA_SECRET";
 const PUBLISHER_SECRET_ENV: &str = "GLASS_PUBLISHER_SECRET";
 const VALIDATOR_SECRET_ENV: &str = "GLASS_VALIDATOR_SECRET";
 
@@ -331,7 +333,10 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
         consensus,
         publisher_key,
-        secret: opts.secret.or(file.secret),
+        secret: opts
+            .secret
+            .or(file.secret)
+            .or_else(|| std::env::var(DA_SECRET_ENV).ok()),
         marker: opts.marker.or(file.marker).unwrap_or_default().leak(),
         scan_start_height: opts.scan_start_height.or(file.scan_start_height),
         carrier,

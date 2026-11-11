@@ -8,7 +8,7 @@ User=glasscoins
 Group=glasscoins
 WorkingDirectory=/var/lib/glasscoins/node
 EnvironmentFile=/etc/glasscoins/node.env
-ExecStart=/usr/local/bin/glass node --config /etc/glasscoins/glass_coins.toml --secret ${GLASS_DA_SECRET}
+ExecStart=/usr/local/bin/glass node --config /etc/glasscoins/glass_coins.toml
 Restart=always
 # Every service's connections are descriptors; systemd's default limit is 1024.
 LimitNOFILE=65536

@@ -77,7 +77,7 @@ style. The ledger takes the most capable shape any enabled role needs:
   validator role alone. Three distinct keys are in play: the DA *funding* key (`secret`,
   signs the Bitcoin txs — pure plumbing), the publisher identity
   (`[publisher] secret`), and the validator's root-signing key
-  (`[validator] secret`). The DA key is the `--secret` flag or `secret`; the other two
+  (`[validator] secret`). The DA key is the `--secret` flag, `secret`, or `GLASS_DA_SECRET` in the environment; the other two
   may come from `GLASS_PUBLISHER_SECRET` and `GLASS_VALIDATOR_SECRET` instead of the file
   (the file wins), so a deployment can keep them in a root-owned environment file.
   The DA key spends every confirmed output of its address and the unconfirmed ones of the
