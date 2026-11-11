@@ -1940,11 +1940,17 @@ impl WalletService {
     /// that cannot answer — offline, or on a DA layer without
     /// transactions — leaves it unset rather than failing the flow.
     async fn locate_publication(proofs: &Proofs, nullifier: &Nullifier) -> Option<String> {
-        if let Ok(Some(location)) = proofs.vrpc.publication(nullifier).await {
+        if let Ok(Some(location)) = proofs.vrpc.publication(nullifier).await
+            && is_txid(&location.txid)
+        {
             return Some(location.txid);
         }
         let location = proofs.archive.as_ref()?.publication(nullifier).await;
-        location.ok().flatten().map(|l| l.txid)
+        location
+            .ok()
+            .flatten()
+            .map(|l| l.txid)
+            .filter(|txid| is_txid(txid))
     }
 
     /// The DA transaction carrying the sender's sigil at `anchor`: the
@@ -1963,7 +1969,7 @@ impl WalletService {
                 .flatten(),
         }?;
         match block.txids.as_slice() {
-            [txid] => Some(txid.clone()),
+            [txid] if is_txid(txid) => Some(txid.clone()),
             _ => None,
         }
     }
@@ -2190,6 +2196,12 @@ impl WalletService {
         self.backup_too_large = false;
         Ok(())
     }
+}
+
+/// A DA transaction id as a node serves it: 32 bytes of hex. What a node
+/// serves is stored in the keyfile and its backup, so nothing else is kept.
+fn is_txid(txid: &str) -> bool {
+    txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
