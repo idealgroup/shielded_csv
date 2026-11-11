@@ -3,7 +3,7 @@ use crate::da::memory::{MemoryBlock, MemoryHandle, MemoryScanner};
 use glass_core::ledger::StateRoot;
 use glass_core::testing::{bundle, sigil, sigil_anchored, test_publisher, validator_key};
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 fn settings(scan_start_height: u32, data_dir: Option<PathBuf>) -> Settings {
     Settings {
@@ -13,7 +13,7 @@ fn settings(scan_start_height: u32, data_dir: Option<PathBuf>) -> Settings {
         secret: None,
         marker: "",
         carrier: Carrier::Annex,
-        scan_start_height,
+        scan_start_height: Some(scan_start_height),
         publisher: None,
         vrpc: Some(VrpcSettings {
             addr: String::new(),
@@ -47,6 +47,157 @@ async fn caught_up<D: NullifierDa + Clone>(services: &Services<D>, da: &D) {
         .await
         .expect("historical catch-up should finish at the captured tip")
         .unwrap();
+}
+
+#[derive(Clone)]
+struct HighTipDa {
+    height: u32,
+    hash_calls: Arc<AtomicUsize>,
+}
+
+struct NoHistoricalFetch;
+
+impl NullifierScanner for NoHistoricalFetch {
+    type Error = Infallible;
+    type Block = MemoryBlock;
+
+    async fn next_block(&mut self) -> Result<Self::Block, Self::Error> {
+        panic!("an unconfigured fresh node must not fetch historical blocks");
+    }
+
+    async fn try_next_block(&mut self) -> Result<Option<Self::Block>, Self::Error> {
+        panic!("an unconfigured fresh node must not fetch historical blocks");
+    }
+}
+
+impl NullifierDa for HighTipDa {
+    type Handle = MemoryHandle;
+    type Error = Infallible;
+    type Scanner = NoHistoricalFetch;
+    const MAY_LAG: bool = false;
+
+    async fn publish(&self, _: &[u8]) -> Result<Self::Handle, Self::Error> {
+        panic!("startup must not publish");
+    }
+
+    async fn known(&self, _: &Self::Handle) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+
+    async fn tip_height(&self) -> Result<Option<u32>, Self::Error> {
+        Ok(Some(self.height))
+    }
+
+    async fn block_hash(&self, height: u32) -> Result<Option<[u8; 32]>, Self::Error> {
+        self.hash_calls.fetch_add(1, Ordering::SeqCst);
+        assert!(height > self.height - SCAN_TRAIL_LEN as u32);
+        assert!(height <= self.height);
+        let mut hash = [0; 32];
+        hash[..4].copy_from_slice(&height.to_le_bytes());
+        Ok(Some(hash))
+    }
+
+    fn scanner(&self, from_height: u32) -> Self::Scanner {
+        assert_eq!(from_height, self.height + 1);
+        NoHistoricalFetch
+    }
+}
+
+#[tokio::test]
+async fn shipped_unset_origin_seeds_a_high_tip_without_historical_requests() {
+    let deployed: Config =
+        toml::from_str(include_str!("../../../deploy/glass_coins.toml")).unwrap();
+    let mut cfg = settings(0, None);
+    cfg.scan_start_height = deployed.scan_start_height;
+    assert_eq!(cfg.scan_start_height, None);
+    let da = HighTipDa {
+        height: 2_000_000,
+        hash_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let services = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    caught_up(&services, &da).await;
+    assert_eq!(services.committer.cursor().await.unwrap().height, da.height);
+    assert_eq!(root(&services), StateRoot::genesis());
+    assert!(da.hash_calls.load(Ordering::SeqCst) <= SCAN_TRAIL_LEN + 3);
+}
+
+#[tokio::test]
+async fn unset_origin_resumes_the_saved_tip_instead_of_skipping_downtime() {
+    let dir = std::env::temp_dir().join(format!("glass-unset-origin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cfg = settings(0, Some(dir.clone()));
+    cfg.scan_start_height = None;
+    let da = MemoryDa::default();
+    da.mine(vec![bundle(&[sigil(70)])]);
+    let services = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    caught_up(&services, &da).await;
+    assert_eq!(root(&services), StateRoot::genesis());
+    assert_eq!(services.index.publication(&sigil(70).nullifier().0), None);
+    drop(services);
+
+    da.mine(vec![bundle(&[sigil(71)])]);
+    let resumed = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&resumed, &da).await.unwrap();
+    assert_eq!(resumed.committer.cursor().await.unwrap().height, 0);
+    caught_up(&resumed, &da).await;
+    assert_ne!(root(&resumed), StateRoot::genesis());
+    assert_eq!(
+        resumed
+            .index
+            .publication(&sigil(71).nullifier().0)
+            .unwrap()
+            .height,
+        1
+    );
+    drop(resumed);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn unset_origin_on_an_empty_chain_scans_its_first_publication() {
+    let mut cfg = settings(0, None);
+    cfg.scan_start_height = None;
+    let da = MemoryDa::default();
+    let services = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    caught_up(&services, &da).await;
+    da.mine(vec![bundle(&[sigil(72)])]);
+    caught_up(&services, &da).await;
+    assert_ne!(root(&services), StateRoot::genesis());
+    assert_eq!(services.committer.cursor().await.unwrap().height, 0);
+}
+
+#[tokio::test]
+async fn unset_empty_origin_survives_restart_before_the_first_publication() {
+    let dir = std::env::temp_dir().join(format!("glass-empty-unset-origin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cfg = settings(0, Some(dir.clone()));
+    cfg.scan_start_height = None;
+    let da = MemoryDa::default();
+    let initial = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&initial, &da).await.unwrap();
+    caught_up(&initial, &da).await;
+    assert!(initial.committer.cursor().await.is_none());
+    drop(initial);
+
+    da.mine(vec![bundle(&[sigil(73)])]);
+    let restarted = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&restarted, &da).await.unwrap();
+    assert!(restarted.committer.cursor().await.is_none());
+    caught_up(&restarted, &da).await;
+    assert_ne!(root(&restarted), StateRoot::genesis());
+    assert_eq!(
+        restarted
+            .index
+            .publication(&sigil(73).nullifier().0)
+            .unwrap()
+            .height,
+        0
+    );
+    drop(restarted);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
@@ -118,7 +269,7 @@ async fn a_configured_network_height_skips_earlier_publications() {
     let mut expected = Ledger::<Pruned>::new(LedgerConfig {
         consensus: cfg.consensus,
         publisher: Some(cfg.publisher_key),
-        scan_start_height: 2,
+        scan_start_height: Some(2),
         ..LedgerConfig::new(8)
     });
     assert_eq!(expected.ingest_block(2, [included]).accepted, 1);

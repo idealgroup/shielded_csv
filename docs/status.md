@@ -26,9 +26,11 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   uniqueness window `B`: a sigil may land up to `A` blocks after its anchor, and
   the wallet cannot ratchet one landing more than `B` blocks after its stored
   range. See [consensus](consensus.md#system-parameters-and-the-two-windows).
-- Fresh nodes replay the DA chain from `scan_start_height`, inclusive
-  (default `0`), before serving requests or publishing. Persisted nodes resume
-  their saved scan cursor; the ledger sidecar pins the configured start height.
+- Historical replay is opt-in: fresh nodes with `scan_start_height` set replay
+  from that inclusive height (`0` means DA genesis) before serving or publishing.
+  With no origin configured they seed at the live tip, skipping earlier
+  publications. Persisted nodes always resume their saved cursor; the sidecar
+  pins the configured replay policy and origin.
   See [historical scanning](consensus.md#da-reorganisations-the-ledger-never-rolls-back).
 - Publisher bundles authenticate attribution, and ingest accepts only the
   configured publisher's bundles. The Bitcoin

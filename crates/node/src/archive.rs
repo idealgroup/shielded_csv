@@ -59,7 +59,7 @@ struct StatusResponse {
     /// The DA txid marker the node scans for (hex).
     marker: &'static str,
     /// First DA height configured for a fresh ledger, inclusive.
-    scan_start_height: u32,
+    scan_start_height: Option<u32>,
     /// Last ingested DA height, or `null` before the first block.
     tip_height: Option<u32>,
 }

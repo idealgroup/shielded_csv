@@ -55,7 +55,7 @@ struct StatusResponse {
     uniqueness_window: u32,
     max_anchor_age: u32,
     marker: &'static str,
-    scan_start_height: u32,
+    scan_start_height: Option<u32>,
 }
 
 /// Build the publisher API router over a shared [`Publisher`].

@@ -105,7 +105,7 @@ they outweigh the retained blocks; then the retained blocks are written to
 the next `blocks.<n+1>.log`, synced, the sidecar switched to it, and only
 then the old file removed. Open removes whichever of the two a crash left
 behind. An unbounded-retention archive never drops a block, so it never
-rewrites the log. This layout is sidecar format 15; a directory written in an
+rewrites the log. This layout is sidecar format 16; a directory written in an
 earlier format is refused like any other and re-synced, not migrated.
 The saved consensus is checked before opening the backing files, so
 incompatible MMR root encodings are refused independently of the layout version.
@@ -195,7 +195,7 @@ agree on which sigils the ledger accepts, and so on every root, only if all
 three match. On chain, networks are already kept apart by the DA txid marker
 (`marker`): a node scans only transactions whose txid starts with it, so the
 ledger and its roots do not commit to the consensus. The marker and configured
-first DA height (`scan_start_height`, default `0`) are node-only DA identity:
+optional replay origin (`scan_start_height`) are node-only DA identity:
 changing which publications are scanned can change
 the ledger history. Nodes record both with their data directory; wallets
 rely on their pinned validator rather than configuring the scan origin.
@@ -271,15 +271,24 @@ height `a`, `1 ≤ n − a ≤ A`. At a later block `m`, either `m − n < B` an
 sigil is still in the window, or `m − n ≥ B ≥ A` and its anchor is too old —
 which is why nodes require `A ≤ B`.
 
-A fresh ledger scans from `scan_start_height`, inclusive (default `0`),
-configured at the top level or with `--scan-start-height`. Set the same origin
-on all nodes, no later than the network's first publication. The node catches
-up through a captured DA tip before starting its HTTP services or publisher.
+Historical replay is opt-in: set `scan_start_height` at the top level or use
+`--scan-start-height` for an inclusive origin (`0` means DA genesis). Set the
+same verified origin on nodes reconstructing a network, no later than its first
+publication. With no origin configured, a fresh ledger seeds its cursor at the
+live tip and skips earlier publications. This preserves bounded startup for
+existing deployments, but does not reconstruct an existing ledger. The node
+catches up through a captured DA tip before starting its HTTP services or
+publisher.
 Newer blocks are left to the live scan; replacing the captured tip stops
 startup before services are enabled. A saved
 ledger instead resumes after its newest scanned height, so blocks mined while
 the node was down are still processed. The scan cursor is that saved height
 and block hash; the surrounding trail provides reorganisation fork points.
+An initialized empty chain resumes at height `0`, so a first publication mined
+during downtime is not skipped by choosing a new tip.
+The configured policy is persisted: changing between unset and an explicit
+origin, including `0`, requires a fresh data directory. Sidecar format 16
+refuses the earlier format-15 encoding that required a numeric origin.
 
 Historical scanning follows the current DA chain. It cannot recover blocks
 that existed only on an orphaned branch, or reproduce the original validator

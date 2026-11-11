@@ -46,9 +46,9 @@ pub struct Config {
     /// txid marker prefix (hex); empty disables it. Nodes record it with
     /// their ledger and refuse a data directory written under another.
     pub marker: Option<String>,
-    /// First DA height to scan for a fresh ledger, inclusive (default 0).
-    /// Nodes on one network use the same start; persisted ledgers resume
-    /// their cursor and refuse a different configured start height.
+    /// Opt-in replay origin for a fresh ledger, inclusive; 0 means genesis.
+    /// Unset starts at the live tip. Persisted ledgers resume their saved
+    /// cursor and refuse a changed replay policy or origin.
     pub scan_start_height: Option<u32>,
     /// Where the publisher puts its bundles on a Bitcoin DA: `annex` (the
     /// default) or `witness` (a commit-reveal pair). Every node reads both.

@@ -29,8 +29,9 @@ root the service looks up in its own history.
 The publisher, vRPC and archive report their node's consensus in `/status` as
 `consensus_version`, `max_anchor_age` (`A`) and `uniqueness_window` (`B`),
 with `marker`, the DA txid marker the node scans for (hex, as configured;
-empty when unset), and `scan_start_height`, the first DA height a fresh ledger
-scans, inclusive (default `0`). Existing ledgers resume their saved cursor.
+empty when unset), and `scan_start_height`, the inclusive historical replay
+origin or `null` when fresh ledgers start at the live tip. An explicit `0`
+replays from DA genesis. Existing ledgers always resume their saved cursor.
 See [Consensus version](docs/consensus.md#consensus-version).
 
 ## Publisher
@@ -38,7 +39,7 @@ See [Consensus version](docs/consensus.md#consensus-version).
 | Route | Returns |
 |---|---|
 | `GET /health` | `OK` |
-| `GET /status` | `{ consensus_version, pending, uniqueness_window, max_anchor_age, marker, scan_start_height }`: the queue length, the consensus, the DA marker and the configured first DA height. A wallet compares the consensus with its own before its first submission and refuses a mismatch. |
+| `GET /status` | `{ consensus_version, pending, uniqueness_window, max_anchor_age, marker, scan_start_height }`: the queue length, the consensus, the DA marker and the configured replay origin (`null` when unset). A wallet compares the consensus with its own before its first submission and refuses a mismatch. |
 | `POST /tx` | Submit a wire-encoded `Transaction`; `200` once the sigil is accepted, which makes it certain to be ingested, with the 64-byte BIP340 receipt promising so (octet-stream; `receipt_message` in `claim::sigil`) — the same sigil again is accepted again, with the same receipt. Accepted means durable only when the node has a `data_dir` (`[archive]`, `[vrpc]` or `[publisher]`); without one the queue and publication log live in memory and a restart forgets them. Refusals start with a code word: `400` malformed/bad proof or signature; `409 in-ledger` nullifier spent for the next block; `409 conflict` a different sigil under the nullifier is queued or in flight; `422 stale` anchor older than the ledger's last `A` roots, so no block would accept it; `429 backlogged` too many bundles ahead for the anchor to stay admissible — resend later; `503 behind` anchor is a root this publisher has not seen yet (it may be behind the vRPC that signed it) — resend later. |
 
 ## vRPC

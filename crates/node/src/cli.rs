@@ -88,8 +88,9 @@ pub struct NodeArgs {
     /// txid marker prefix (hex); empty disables it.
     #[arg(long)]
     marker: Option<String>,
-    /// First DA block belonging to this network, inclusive (default: 0).
-    /// Must match every other node; changing it requires a fresh data directory.
+    /// Replay from this DA block, inclusive; 0 scans from genesis.
+    /// Unset starts a fresh ledger at the tip. Changing this setting requires
+    /// a fresh data directory; use the same origin to reconstruct a network.
     #[arg(long)]
     scan_start_height: Option<u32>,
     /// Where the publisher puts its bundles on a Bitcoin DA: `annex`
@@ -113,7 +114,7 @@ struct Settings {
     /// The DA txid marker (hex), persisted with the ledger.
     marker: &'static str,
     /// Inclusive network replay boundary, persisted with the ledger.
-    scan_start_height: u32,
+    scan_start_height: Option<u32>,
     /// Where the publisher puts its bundles on a Bitcoin DA.
     carrier: Carrier,
     publisher: Option<PublisherSettings>,
@@ -303,10 +304,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         publisher_key,
         secret: opts.secret.or(file.secret),
         marker: opts.marker.or(file.marker).unwrap_or_default().leak(),
-        scan_start_height: opts
-            .scan_start_height
-            .or(file.scan_start_height)
-            .unwrap_or(0),
+        scan_start_height: opts.scan_start_height.or(file.scan_start_height),
         carrier,
         publisher: file
             .publisher
@@ -454,14 +452,19 @@ impl<D: NullifierDa> Clone for Committer<D> {
 /// trail, and where it accepted a sigil.
 trait ScanTrail {
     fn trail(&self) -> Vec<Cursor>;
+    fn has_checkpoint(&self) -> bool;
     fn rewind_trail(&mut self, height: u32) -> std::io::Result<()>;
     fn start_trail(&mut self, start: &[Cursor]) -> std::io::Result<()>;
     fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot>;
-    fn scan_start_height(&self) -> u32;
+    fn scan_start_height(&self) -> Option<u32>;
     fn checkpoint(&mut self) -> std::io::Result<()>;
 }
 
 impl<I: SigilStore> ScanTrail for Ledger<I> {
+    fn has_checkpoint(&self) -> bool {
+        Ledger::has_checkpoint(self)
+    }
+
     fn trail(&self) -> Vec<Cursor> {
         Ledger::trail(self).iter().copied().collect()
     }
@@ -478,7 +481,7 @@ impl<I: SigilStore> ScanTrail for Ledger<I> {
         Ledger::accepted_root(self, record)
     }
 
-    fn scan_start_height(&self) -> u32 {
+    fn scan_start_height(&self) -> Option<u32> {
         self.config().scan_start_height
     }
 
@@ -782,12 +785,16 @@ const SCAN_POLL: Duration = if cfg!(test) {
     Duration::from_secs(5)
 };
 
-/// Checkpoint the configured replay boundary before any service answers.
-/// A fresh ledger starts before its first network block, not at the live tip.
-/// Only its immediate predecessor is an anchor: blocks before the network
-/// boundary must not become a reorganisation's replay range.
+/// Checkpoint the replay policy and starting cursor before any service answers.
+/// Explicit origins keep only their immediate predecessor as a reorg anchor;
+/// an unset origin preserves tip-seeding with the usual bounded scan trail.
 async fn start_scan<D: NullifierDa>(services: &Services<D>, da: &D) -> anyhow::Result<()> {
-    if services.committer.cursor().await.is_some() {
+    if services.committer.cursor().await.is_some()
+        || services
+            .committer
+            .with_trail(|ledger| ledger.has_checkpoint())
+            .await
+    {
         return Ok(());
     }
     let tip = da
@@ -798,18 +805,26 @@ async fn start_scan<D: NullifierDa>(services: &Services<D>, da: &D) -> anyhow::R
         .committer
         .with_trail(|ledger| ledger.scan_start_height())
         .await;
-    let next_height = tip.map_or(0, |height| u64::from(height) + 1);
-    anyhow::ensure!(
-        u64::from(from) <= next_height,
-        "scan_start_height {from} is beyond the next DA block {next_height}"
-    );
     let mut start = Vec::new();
-    if let Some(height) = from.checked_sub(1) {
+    let heights = match from {
+        Some(from) => {
+            let next_height = tip.map_or(0, |height| u64::from(height) + 1);
+            anyhow::ensure!(
+                u64::from(from) <= next_height,
+                "scan_start_height {from} is beyond the next DA block {next_height}"
+            );
+            from.checked_sub(1).into_iter().collect::<Vec<_>>()
+        }
+        None => tip.map_or_else(Vec::new, |height| {
+            (height.saturating_sub(SCAN_TRAIL_LEN as u32 - 1)..=height).collect()
+        }),
+    };
+    for height in heights {
         let block_hash = da
             .block_hash(height)
             .await
             .map_err(|e| anyhow::anyhow!("reading the hash of DA block {height}: {e:?}"))?
-            .with_context(|| format!("DA predecessor block {height} vanished while starting"))?;
+            .with_context(|| format!("DA starting block {height} vanished while starting"))?;
         start.push(Cursor { height, block_hash });
     }
     services
@@ -875,7 +890,7 @@ async fn scan_loop<D: NullifierDa>(
         None => {
             services
                 .committer
-                .with_trail(|ledger| ledger.scan_start_height())
+                .with_trail(|ledger| ledger.scan_start_height().unwrap_or(0))
                 .await
         }
     });
@@ -1386,7 +1401,7 @@ mod tests {
             publisher_key: test_publisher().public(),
             secret: None,
             marker: "",
-            scan_start_height: 0,
+            scan_start_height: Some(0),
             carrier: Carrier::Annex,
             publisher: None,
             vrpc: Some(VrpcSettings {
