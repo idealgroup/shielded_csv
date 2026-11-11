@@ -10,8 +10,10 @@
 # If the restarted node does not come up because it exited with status 65
 # (its data directory cannot be resumed, say an older on-disk format), the job
 # moves /var/lib/glasscoins/node to a timestamped backup next to it and starts
-# the node once more from empty. Any other failure fails the job and leaves
-# the data alone.
+# the node once more from empty, except for the courier's directory, which is
+# moved back: mailboxes and account backups are not ledger data, and the
+# courier opens its directory whatever the ledger holds. Any other failure
+# fails the job and leaves the data alone.
 #
 # Repository settings it needs: the DEPLOY_SSH_KEY secret (a private key in
 # root's authorized_keys on the host), the GLASS_DA_SECRET secret (the funded
@@ -168,6 +170,9 @@ jobs:
               systemctl stop glasscoins-faucet 2>/dev/null || true
               [ ! -d /var/lib/glasscoins/faucet ] || mv /var/lib/glasscoins/faucet "/var/lib/glasscoins/faucet.bak-${backup#*.bak-}"
               install -d -o glasscoins -g glasscoins /var/lib/glasscoins/node
+              if [ -d "$backup/courier" ]; then
+                mv "$backup/courier" /var/lib/glasscoins/node/courier
+              fi
               systemctl reset-failed glasscoins-node
               systemctl start glasscoins-node
               healthy
