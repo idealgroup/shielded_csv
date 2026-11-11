@@ -12,7 +12,7 @@ use glass_core::archive::Archive;
 use glass_core::claim::sigil::{Nullifier, PublisherKey};
 use glass_core::ledger::StateRoot;
 use glass_core::parameters::{
-    CONSENSUS_VERSION, Consensus, ConsensusMismatch, InvalidWindowBounds,
+    CONSENSUS_VERSION, Consensus, ConsensusMismatch, InvalidWindowBounds, MAX_MONEY,
 };
 use glass_core::resource::value::Value;
 use glass_core::validator::ValidatorKey;
@@ -1430,6 +1430,93 @@ async fn a_max_anchor_age_above_the_uniqueness_window_is_refused() {
         WalletService::open(network, ReqwestTransport::shared(), Box::new(storage)).await,
         Err(Error::WindowBounds(_))
     ));
+}
+
+/// An entry that fails for a reason of its own, here a coin that overflows
+/// the payee's balance, is skipped: it does not stop the pull, and a payment
+/// listed after it still arrives.
+#[tokio::test]
+async fn a_failing_courier_entry_does_not_block_the_ones_after_it() {
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(url),
+        ..nodes.network.clone()
+    };
+    let mut wallets = Vec::new();
+    for _ in 0..3 {
+        let (service, _) = nodes.wallet().await;
+        let storage = MemoryStorage::new();
+        storage.save(&service.wallet().to_keyfile()).await.unwrap();
+        wallets.push(
+            WalletService::open(
+                network.clone(),
+                ReqwestTransport::shared(),
+                Box::new(storage),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let mut carol = wallets.pop().unwrap();
+    let mut mallory = wallets.pop().unwrap();
+    let mut bob = wallets.pop().unwrap();
+    bob.mint(Value(1)).await.unwrap();
+    mallory.mint(Value(MAX_MONEY)).await.unwrap();
+    carol.mint(Value(10)).await.unwrap();
+    let request = bob.new_request(None, None).await.unwrap();
+    let to = request.address;
+
+    let paid = carol
+        .pay(
+            vec![recipient(&request, Some(5), None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    mallory
+        .pay(
+            vec![recipient(
+                &request,
+                Some(MAX_MONEY),
+                Some(Destination::FileDownload),
+            )],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    assert!(matches!(
+        carol.ratchet().await,
+        Ok(RatchetOutcome::Landed(_))
+    ));
+    assert!(matches!(
+        mallory.ratchet().await,
+        Ok(RatchetOutcome::Landed(_))
+    ));
+    let courier_url = carol.history()[0].courier.clone().unwrap();
+    carol
+        .deliver(paid.ids[0], Destination::Courier(courier_url))
+        .await
+        .unwrap();
+    // Mallory's entry is listed first.
+    let first = courier.list(&to, 0).unwrap()[0].posted_at;
+    let code = mallory.history()[0].coin_code();
+    let proof = mallory.coin_proof(code).await.unwrap().proof;
+    courier
+        .post(&to, &glass_core::wire::encode(&proof), first - 1)
+        .unwrap();
+
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.received.len(), 1);
+    assert_eq!(receipts.rejected, 1);
+    assert_eq!(bob.balance(), Value(6));
+    let again = bob.receive(Origin::Courier).await.unwrap();
+    assert!(again.received.is_empty());
+    assert_eq!(again.rejected, 0);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Anyone can run a vRPC, so one may serve proofs under a history the

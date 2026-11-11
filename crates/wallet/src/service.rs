@@ -239,8 +239,8 @@ pub enum Origin {
 #[derive(Debug, Default, Clone)]
 pub struct Receipts {
     pub received: Vec<Received>,
-    /// Courier entries that can never be credited; not fetched again this
-    /// session.
+    /// Courier entries that failed for a reason of their own; not fetched
+    /// again this session.
     pub rejected: usize,
     /// Courier entries whose anchor or coin time no configured proof service
     /// can chain yet; tried again on the next pull.
@@ -1728,10 +1728,11 @@ impl WalletService {
 
     /// Pull every issued address's mailbox from this wallet's courier and
     /// credit what verifies; announcements and payment requests found there
-    /// are listed ([`Self::incoming`], [`Self::requests`]). An entry that can never be credited is counted
-    /// rejected and not fetched again this session; one whose anchor or time
-    /// no proof service can chain yet is counted deferred. A courier that
-    /// cannot list a mailbox ends the pull.
+    /// are listed ([`Self::incoming`], [`Self::requests`]). An entry that
+    /// fails for a reason of its own is counted rejected and not fetched
+    /// again this session; one whose anchor or time no proof service can
+    /// chain yet is counted deferred. A courier that cannot list a mailbox,
+    /// or a failure of the wallet's own services or storage, ends the pull.
     async fn pull(&mut self) -> Result<Receipts, Error> {
         let url = self.network.courier.clone().ok_or(Error::MissingConfig(
             "courier is required to pull coin proofs",
@@ -1808,21 +1809,29 @@ impl WalletService {
                         receipts.received.push(received);
                         self.seen.insert(entry.id);
                     }
+                    Err(Error::Pruned(_) | Error::Unattested) => receipts.deferred += 1,
+                    // A failure of the wallet's own services, storage or
+                    // configuration says nothing about the entry: it ends the
+                    // pull, so a good payment is not dropped with it.
                     Err(
-                        Error::Courier(courier::ClientError::Malformed)
-                        | Error::InvalidProof(_)
-                        | Error::Wallet(
-                            WalletError::BadCoinProof
-                            | WalletError::CoinProofRejected
-                            | WalletError::Balance(BalanceError::WrongRecipient),
-                        )
-                        | Error::Balance(BalanceError::WrongRecipient),
-                    ) => {
+                        e @ (Error::Storage(_)
+                        | Error::Rpc(_)
+                        | Error::Publisher(_)
+                        | Error::MissingConfig(_)
+                        | Error::UntrustedRoot
+                        | Error::NotAValidator
+                        | Error::WrongValidator { .. }
+                        | Error::OtherConsensus(_)
+                        | Error::Courier(
+                            courier::ClientError::Http(_) | courier::ClientError::Rejected { .. },
+                        )),
+                    ) => return Err(e),
+                    // Any other failure comes from the entry itself; skip it
+                    // so one bad entry cannot block the rest of the mailbox.
+                    Err(_) => {
                         self.seen.insert(entry.id);
                         receipts.rejected += 1;
                     }
-                    Err(Error::Pruned(_) | Error::Unattested) => receipts.deferred += 1,
-                    Err(e) => return Err(e),
                 }
             }
         }
