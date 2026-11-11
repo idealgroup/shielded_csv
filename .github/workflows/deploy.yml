@@ -18,6 +18,11 @@
 # Mutinynet key the publisher pays its DA transactions with) and the
 # DEPLOY_HOST / DEPLOY_HOST_KEY variables (the host's address and its
 # ssh-keyscan line). The runner needs Nix for the wallet's wasm32 C toolchain.
+# Optional: the GLASS_PUBLISHER_SECRET and GLASS_VALIDATOR_SECRET secrets (hex
+# keys for the publisher identity and the root-signing validator), written to
+# /etc/glasscoins/node.env when set. Without them the node signs with the public
+# demo keys; with them, `pubkey` in deploy/glass_coins.toml must be changed to
+# the matching public keys, or the node refuses to start.
 #
 # The repository has more than one self-hosted runner. This job runs only on
 # the one labelled `zerosync` (a label set on that runner in the repository's
@@ -111,11 +116,18 @@ jobs:
       - name: Copy binary, config, units, app and DA key
         env:
           GLASS_DA_SECRET: ${{ secrets.GLASS_DA_SECRET }}
+          GLASS_PUBLISHER_SECRET: ${{ secrets.GLASS_PUBLISHER_SECRET }}
+          GLASS_VALIDATOR_SECRET: ${{ secrets.GLASS_VALIDATOR_SECRET }}
         run: |
           trap 'rm -f node.env' EXIT
           stage=$(ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mktemp -d')
           echo "STAGE=$stage" >> "$GITHUB_ENV"
-          (umask 077 && printf 'GLASS_DA_SECRET=%s\n' "$GLASS_DA_SECRET" > node.env)
+          (
+            umask 077
+            printf 'GLASS_DA_SECRET=%s\n' "$GLASS_DA_SECRET"
+            [ -z "$GLASS_PUBLISHER_SECRET" ] || printf 'GLASS_PUBLISHER_SECRET=%s\n' "$GLASS_PUBLISHER_SECRET"
+            [ -z "$GLASS_VALIDATOR_SECRET" ] || printf 'GLASS_VALIDATOR_SECRET=%s\n' "$GLASS_VALIDATOR_SECRET"
+          ) > node.env
           scp -F "$RUNNER_TEMP/deploy-ssh/config" \
             target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service deploy/glasscoins-faucet.service node.env \
             app.tar.gz deploy/glasscoins-app.service deploy/caddy.service deploy/Caddyfile \
