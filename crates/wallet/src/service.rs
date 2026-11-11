@@ -1261,11 +1261,13 @@ impl WalletService {
                     ))?;
                     let (fresh, range) = self.check_lifetime_uniqueness(&proofs).await?;
                     checks = Some(fresh);
-                    let tx = self.wallet.finalise(range)?;
-                    self.persist().await?;
-                    tx
+                    self.wallet.finalise(range)?
                 }
             };
+            // A failed save may leave a signed pending sigil in memory but
+            // not in storage. Every attempt must establish its durability
+            // before the publisher can receive it, including retries.
+            self.persist().await?;
             if !self.consensus_checked {
                 let status = publisher.status().await?;
                 self.network

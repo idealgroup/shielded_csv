@@ -135,7 +135,8 @@ archive proof, or a publisher status made under another
 Wallet construction from a keyfile also refuses a pending sigil whose
 exclusion range has no tiles, since the ratchet reads the range's last tile.
 
-`WalletService::publish` persists the signed sigil *before* submitting it
+`WalletService::publish` persists the signed sigil *before every submission attempt*,
+including a retry after a failed save
 (`crates/wallet/src/service.rs`). A failed submit leaves the account pending on that
 sigil, and the next `publish` resends it unchanged; the publisher accepts the
 same sigil again. Accepting answers with a **receipt**: the publisher's
