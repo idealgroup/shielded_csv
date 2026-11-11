@@ -2311,15 +2311,35 @@ function GiftLanding({ secret, onCreate }) {
   const [have, setHave] = useState(false);
   const inApp = inAppBrowser();
   const android = /Android/i.test(navigator.userAgent);
-  // The secret's fragment goes in the intent's data, ahead of the `#Intent;` that ends it.
-  const intent = `intent://${location.host}${location.pathname}#gift=${secret}#Intent;scheme=https;end`;
+  const copier = useCopyToClipboard();
+  const [copied, setCopied] = useState(false);
+  // Out of the messenger, into the browser. Android: an intent, whose data
+  // holds the secret's fragment ahead of the `#Intent;` that ends it. Elsewhere
+  // (iOS): the x-safari-https scheme, which iOS 17+ opens Safari with from many
+  // webviews; if the page is still showing after it, the share sheet, which
+  // has Open in Safari; and with no share sheet, or one dismissed, the link
+  // is copied to paste there. Best effort, like the check for the messenger.
+  const openInBrowser = async () => {
+    if (android) {
+      location.href = `intent://${location.host}${location.pathname}#gift=${secret}#Intent;scheme=https;end`;
+      return;
+    }
+    location.href = `x-safari-https://${location.host}${location.pathname}#gift=${secret}`;
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    if (document.visibilityState !== "visible") return;
+    try {
+      await navigator.share({ url: giftUrl(secret) });
+    } catch {
+      setCopied(await copier.copy(giftUrl(secret)));
+    }
+  };
   return (
     <main className="mx-auto flex min-h-dvh max-w-[400px] flex-col justify-center gap-3 px-6">
       <h1 className="mb-3 text-center text-[22px] font-semibold tracking-tight">You've been sent a gift</h1>
       {inApp && (
         <p className="text-center text-[12.5px] leading-snug">
           This page opened inside the messenger. A wallet created here can be lost, along with the gift.
-          {!android && " To open it in your browser, tap its browser or share icon, or copy the link."}
+          {!android && " Tap Open in browser, then choose Safari in the sheet."}
         </p>
       )}
       <AnimatePresence initial={false} mode="popLayout">
@@ -2332,8 +2352,8 @@ function GiftLanding({ secret, onCreate }) {
             </>
           ) : (
             <>
-              {inApp && android && (
-                <PressDepth onClick={() => (location.href = intent)} className="h-11! w-full text-[15px]!">
+              {inApp && (
+                <PressDepth onClick={openInBrowser} className="h-11! w-full text-[15px]!">
                   Open in browser
                 </PressDepth>
               )}
@@ -2343,6 +2363,7 @@ function GiftLanding({ secret, onCreate }) {
               <PressDepth onClick={onCreate} className="h-11! w-full text-[15px]!">
                 Create a new wallet here
               </PressDepth>
+              {copied && <p className="text-center text-[12.5px] leading-snug">Link copied. Open your browser and paste it there.</p>}
             </>
           )}
         </motion.div>

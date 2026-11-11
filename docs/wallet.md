@@ -328,9 +328,11 @@ that carries the account's secret.
   often open links in their own in-app browser, whose storage is not the phone
   browser's: a wallet made there is easily lost with the gift in it, so a page
   that looks like one (a best-effort user-agent check) says so above the
-  choices and offers to open the link in the browser (Android) or says how (iOS,
-  which has no way to do it from the page). Making the wallet there is still
-  allowed.
+  choices and offers Open in browser: an `intent://` link on Android; on iOS
+  the `x-safari-https://` scheme (iOS 17+ opens Safari from many webviews),
+  then, if the page is still showing, the share sheet with its Open in Safari,
+  then, with no share sheet or a dismissed one, the link copied to paste.
+  Making the wallet there is still allowed.
 - The courier keeps the gift's proof for its TTL, 7 days. A gift not swept by
   then cannot be swept at all, and the coin is gone. Until then only whoever
   holds the link, the giver included, can take it back, by sweeping it into
