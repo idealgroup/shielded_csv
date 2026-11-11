@@ -102,6 +102,8 @@ then the old file removed. Open removes whichever of the two a crash left
 behind. An unbounded-retention archive never drops a block, so it never
 rewrites the log. This layout is sidecar format 12; a directory written in an
 earlier format is refused like any other and re-synced, not migrated.
+The saved consensus is checked before opening the backing files, so
+incompatible MMR root encodings are refused independently of the layout version.
 
 ### System parameters and the two windows
 
