@@ -453,14 +453,17 @@ pub async fn serve(store: Arc<CourierStore>, addr: &str) -> io::Result<()> {
     crate::rpc::serve(listener, router(store)).await
 }
 
-/// Sweep expired entries every [`SWEEP_SECS`].
+/// Sweep expired entries now, and again every [`SWEEP_SECS`]: a node
+/// restarted more often than that (each deploy restarts it) would otherwise
+/// never sweep, and mailboxes nobody reads again would keep their entries
+/// against the store cap for good.
 pub fn spawn_sweeper(store: Arc<CourierStore>) {
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(SWEEP_SECS)).await;
             if let Err(e) = blocking(store.clone(), |s| s.sweep(now())).await {
                 eprintln!("courier sweep failed: {e}");
             }
+            tokio::time::sleep(Duration::from_secs(SWEEP_SECS)).await;
         }
     });
 }
@@ -892,6 +895,28 @@ mod tests {
             store.put_backup(&other, &ZERO_DIGEST, &signature, b"other", 2),
             Err(BackupError::StoreFull)
         ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A restart sweeps at once, so expired mailboxes nobody reads again do
+    /// not hold the store cap until the node has run for [`SWEEP_SECS`].
+    #[tokio::test]
+    async fn the_sweeper_sweeps_when_it_starts() {
+        let dir = scratch();
+        let store = Arc::new(CourierStore::open(dir.clone(), limits()).unwrap());
+        let address = Address([5; 32]);
+        store.post(&address, b"posted at Unix time 1", 1).unwrap();
+        let mailbox = dir.join(hex::encode(address.0));
+        assert!(mailbox.exists());
+
+        spawn_sweeper(store);
+        for _ in 0..100 {
+            if !mailbox.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!mailbox.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
