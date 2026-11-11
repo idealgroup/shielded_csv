@@ -90,6 +90,9 @@ pub(crate) mod tag {
     /// The message a payment request sent to a contact is signed over
     /// (`crate::contact`).
     pub const REQUEST_MESSAGE: u8 = 0x0c;
+    /// An MMR root: the bagged peaks bound to the leaf count
+    /// (`crate::ledger::mmr`).
+    pub const MMR_ROOT: u8 = 0x0d;
 }
 
 /// The account's **identity** — its account id: the ledger accumulator the

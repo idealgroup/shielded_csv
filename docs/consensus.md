@@ -23,6 +23,22 @@ an MMR consistency proof — which is what lets an account advance the accumulat
 it is bound to, and why the whole state root (not one hand-picked field of it)
 can be the value an ID binds.
 
+The root itself binds the leaf count (`ledger/mmr.rs`):
+
+```
+root = H(0x0d ‖ leaf_count ‖ bagged_peaks)
+```
+
+The bagged peaks alone do not fix the count: peaks are bagged with the same
+`hash_pair` as internal nodes, and a verifier takes a path's sibling digests
+from the proof, so the same leaf laid out as another MMR size — at another
+ordinal, or an older leaf as the newest — reconstructs the same bagged digest.
+Every ordinal a proof names (`BlockCommitment::ordinal`, through the proof's
+`pos` and `mmr_size`) is only as sound as this binding, and every range, gap
+and anchor-age rule below reads those ordinals. The spec requires accumulator
+encodings to bind their lengths and indices for this reason. The same root form
+serves the account's sent-coin MMR, so `cm(σ)` binds its length `N` as well.
+
 Three structures hang off that one root:
 
 1. **Per-block sigil tree** (`ledger/block_tree.rs`) — a binary Merkle tree over

@@ -10,6 +10,16 @@
 //! (length-prefixed absorption) while internal nodes use the arity-2
 //! `hash_pair`.
 //!
+//! The root the accumulator exposes is the bagged peaks **bound to the leaf
+//! count** ([`bound_root`]). Bagging alone does not fix the count: peaks are
+//! bagged with the same `hash_pair` as internal nodes, and a verifier takes
+//! the sibling digests from the proof, so a leaf's path laid out as another
+//! MMR size — the leaf at another ordinal, or an older leaf as the newest —
+//! reconstructs the very same bagged digest. Every ordinal a proof names
+//! (`pos` and `mmr_size`) is only as trustworthy as the root's binding of the
+//! count, and the spec requires accumulator encodings to bind their lengths
+//! and indices.
+//!
 //! The store is in-memory by default; [`MmrAccumulator::open`] backs it with
 //! flat files instead, which is how an archival node keeps the full history
 //! off RAM.
@@ -20,7 +30,7 @@ use std::path::Path;
 use ckb_merkle_mountain_range::{
     Error as MmrError, MMR, MMRStoreReadOps, MMRStoreWriteOps, Merge, MerkleProof,
     Result as MmrResult,
-    helper::{get_peaks, pos_height_in_tree},
+    helper::{get_peak_map, get_peaks, pos_height_in_tree},
     leaf_index_to_mmr_size, leaf_index_to_pos,
     util::MemStore,
 };
@@ -29,6 +39,7 @@ use serde::{Deserialize, Serialize};
 use super::accumulator::{Accumulator, InclusionAccumulator};
 use super::store::FileStore;
 use crate::hash::{Digest, ZERO_DIGEST, hash_bytes, hash_pair};
+use crate::resource::id::tag;
 
 /// Keccak arity-2 node merge for the MMR.
 pub struct KeccakMerge;
@@ -39,6 +50,50 @@ impl Merge for KeccakMerge {
     fn merge(left: &Digest, right: &Digest) -> MmrResult<Digest> {
         Ok(hash_pair(left, right))
     }
+}
+
+/// The root of a non-empty MMR: its bagged peaks bound to its leaf count,
+///
+/// ```text
+/// root = H(0x0d ‖ leaf_count_le ‖ bagged_peaks)   // 1 + 8 + 32 = 41 bytes
+/// ```
+///
+/// Without the count, the bagged digest alone is ambiguous about size and
+/// position (see the module docs): a proof's `mmr_size`, and with it the
+/// ordinal of the leaf it opens, would be the prover's to choose. **This
+/// preimage and its ordering are consensus format**: it is what the
+/// validator signs and what every account state and coin proof names.
+fn bound_root(leaf_count: u64, bagged: &Digest) -> Digest {
+    let mut preimage = [0u8; 41];
+    preimage[0] = tag::MMR_ROOT;
+    preimage[1..9].copy_from_slice(&leaf_count.to_le_bytes());
+    preimage[9..].copy_from_slice(bagged);
+    hash_bytes(&preimage)
+}
+
+/// The leaf count of the MMR with exactly `mmr_size` nodes, or `None` when no
+/// MMR has that many nodes. `mmr_size` arrives on the wire inside every
+/// proof, so a verifier derives the count from it here rather than taking
+/// either on trust: the count then goes into [`bound_root`], which the
+/// trusted root has to match.
+fn leaf_count_of_size(mmr_size: u64) -> Option<u64> {
+    if mmr_size == 0 {
+        return Some(0);
+    }
+    let leaf_count = get_peak_map(mmr_size);
+    ((1..u64::MAX / 2).contains(&leaf_count) && leaf_index_to_mmr_size(leaf_count - 1) == mmr_size)
+        .then_some(leaf_count)
+}
+
+/// Bag `peaks` (left to right) into one digest exactly as the MMR does:
+/// right to left, `hash_pair(right, left)`.
+fn bag(mut peaks: Vec<Digest>) -> Option<Digest> {
+    while peaks.len() > 1 {
+        let right = peaks.pop()?;
+        let left = peaks.pop()?;
+        peaks.push(hash_pair(&right, &left));
+    }
+    peaks.pop()
 }
 
 /// A flat file of 32-byte [`Digest`]s — the disk backing for both the MMR's
@@ -248,7 +303,10 @@ impl Accumulator for MmrAccumulator {
         if self.mmr_size == 0 {
             return ZERO_DIGEST;
         }
-        self.mmr().get_root().expect("non-empty MMR")
+        bound_root(
+            self.leaf_count(),
+            &self.mmr().get_root().expect("non-empty MMR"),
+        )
     }
 }
 
@@ -300,17 +358,18 @@ impl MmrPeaks {
         store
     }
 
-    /// The bagged root: [`ZERO_DIGEST`] for no leaves, else exactly what the
-    /// full accumulator's [`Accumulator::get_root`] gives over the same
-    /// leaves.
+    /// The root ([`bound_root`]): [`ZERO_DIGEST`] for no leaves, else exactly
+    /// what the full accumulator's [`Accumulator::get_root`] gives over the
+    /// same leaves.
     pub fn root(&self) -> Digest {
         if self.mmr_size == 0 {
             return ZERO_DIGEST;
         }
         let store = self.store();
-        MMR::<Digest, KeccakMerge, &MemStore<Digest>>::new(self.mmr_size, &store)
+        let bagged = MMR::<Digest, KeccakMerge, &MemStore<Digest>>::new(self.mmr_size, &store)
             .get_root()
-            .expect("peaks are a complete node set for the root")
+            .expect("peaks are a complete node set for the root");
+        bound_root(self.leaf_count(), &bagged)
     }
 
     /// The peaks after appending `item` as the next leaf, hashed as
@@ -368,7 +427,10 @@ impl MmrAccumulator {
         }
         let size = leaf_index_to_mmr_size(leaf_count - 1);
         let view: MMR<Digest, KeccakMerge, &NodeStore> = MMR::new(size, &self.store);
-        Some(view.get_root().expect("non-empty MMR"))
+        Some(bound_root(
+            leaf_count,
+            &view.get_root().expect("non-empty MMR"),
+        ))
     }
 
     /// Inclusion of leaf `leaf_index` as the **newest** leaf of this MMR: a
@@ -422,9 +484,20 @@ impl InclusionAccumulator for MmrAccumulator {
         })
     }
 
+    /// The proof's `mmr_size` names a leaf count, and the root has to bind
+    /// that very count over the bagged digest the path reconstructs: a path
+    /// laid out as another size fails here, however its siblings are
+    /// chosen.
     fn verify_inclusion(root: &Digest, item: &Digest, proof: &MmrInclusionProof) -> bool {
+        let Some(leaf_count) = leaf_count_of_size(proof.mmr_size) else {
+            return false;
+        };
+        if leaf_count == 0 || proof.pos >= proof.mmr_size {
+            return false;
+        }
         MerkleProof::<Digest, KeccakMerge>::new(proof.mmr_size, proof.items.clone())
-            .verify(*root, vec![(proof.pos, hash_bytes(item))])
+            .calculate_root(vec![(proof.pos, hash_bytes(item))])
+            .map(|bagged| bound_root(leaf_count, &bagged) == *root)
             .unwrap_or(false)
     }
 }
@@ -520,9 +593,10 @@ impl MmrAccumulator {
     /// Like [`Self::verify_inclusion_at`], additionally requiring `leaf_index`
     /// to be the **newest** leaf of the MMR `root` commits to: the proof's size
     /// must be exactly the size an MMR has right after that leaf. The size is
-    /// trustworthy because verification bags peaks per the claimed size — a
-    /// wrong size reconstructs a different peak structure, so matching `root`
-    /// would take a hash collision. A proof for an older leaf carries the
+    /// trustworthy because the root binds the leaf count it implies
+    /// ([`bound_root`]) — bagging the peaks alone would not, since a path can
+    /// be laid out as another size and reconstruct the same bagged digest
+    /// from prover-chosen siblings. A proof for an older leaf carries the
     /// current (larger) size and fails here.
     pub fn verify_tip_inclusion(
         root: &Digest,
@@ -537,6 +611,14 @@ impl MmrAccumulator {
 
     /// Verify a [`MmrConsistencyProof`]: that `new_root` (the current,
     /// trusted root) extends `prev_root` by an append-only sequence.
+    ///
+    /// Both roots bind their leaf counts ([`bound_root`]), and both counts
+    /// come from the proof: the new one from its `mmr_size`, the prior one
+    /// by subtracting the leaves appended. The prior peaks are read off the
+    /// proof items and bagged, and the appended leaves are placed at the
+    /// positions those counts give them, the same construction as
+    /// `MerkleProof::verify_incremental`, which this reproduces so each
+    /// bagged digest can be bound to its count before the comparison.
     pub fn verify_consistency(
         new_root: &Digest,
         prev_root: &Digest,
@@ -546,10 +628,57 @@ impl MmrAccumulator {
         if new_root == prev_root {
             return proof.incremental.is_empty();
         }
+        let Some(new_count) = leaf_count_of_size(proof.mmr_size) else {
+            return false;
+        };
+        let appended = proof.incremental.len() as u64;
+        if appended == 0 || appended >= new_count {
+            return false;
+        }
+        let prev_count = new_count - appended;
+        let Some(prev_bagged) = prior_bagged_root(proof, prev_count) else {
+            return false;
+        };
+        if bound_root(prev_count, &prev_bagged) != *prev_root {
+            return false;
+        }
+        let leaves = proof
+            .incremental
+            .iter()
+            .enumerate()
+            .map(|(index, leaf)| (leaf_index_to_pos(prev_count + index as u64), *leaf))
+            .collect();
         MerkleProof::<Digest, KeccakMerge>::new(proof.mmr_size, proof.items.clone())
-            .verify_incremental(*new_root, *prev_root, proof.incremental.clone())
+            .calculate_root(leaves)
+            .map(|bagged| bound_root(new_count, &bagged) == *new_root)
             .unwrap_or(false)
     }
+}
+
+/// The bagged root of the MMR at `prev_count` leaves, read off a consistency
+/// proof's items: one item per prior peak, in the order
+/// `MMR::gen_proof` lays them out — the peaks the extension keeps, then
+/// those it merged, reversed — or `None` when the item count does not fit
+/// `prev_count`.
+fn prior_bagged_root(proof: &MmrConsistencyProof, prev_count: u64) -> Option<Digest> {
+    let prev_peaks = get_peaks(leaf_index_to_mmr_size(prev_count - 1));
+    if prev_peaks.len() != proof.items.len() {
+        return None;
+    }
+    let current_peaks = get_peaks(proof.mmr_size);
+    let reverse_from = prev_peaks
+        .iter()
+        .enumerate()
+        .find(|(i, position)| {
+            current_peaks
+                .get(*i)
+                .is_some_and(|current| position < &current)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(prev_peaks.len() - 1);
+    let mut peaks = proof.items[..reverse_from].to_vec();
+    peaks.extend(proof.items[reverse_from..].iter().rev());
+    bag(peaks)
 }
 
 #[cfg(test)]
@@ -759,6 +888,145 @@ mod tests {
         ));
     }
 
+    /// A node of the honest tree over leaves `lo..hi` (a power-of-two span).
+    fn node(lo: u8, hi: u8) -> Digest {
+        if hi - lo == 1 {
+            return hash_bytes(&item(lo));
+        }
+        let mid = lo + (hi - lo) / 2;
+        hash_pair(&node(lo, mid), &node(mid, hi))
+    }
+
+    /// A proof names its leaf's ordinal through `pos` and `mmr_size`, and the
+    /// root has to bind both. Bagging alone does not: each layout below
+    /// reconstructs the honest *bagged* digest from the honest leaf and
+    /// sibling digests lifted from the honest tree, and verified as a tip
+    /// proof before the root bound the leaf count. The ordinals these would
+    /// forge are the ones every range, publication and anchor check reads.
+    #[test]
+    fn the_root_binds_the_ordinal_a_proof_names() {
+        // The tip of a 3-leaf MMR, claimed as the tip at ordinal 4, 8, 16 or
+        // 1024: the honest 2-leaf peak stands in for a taller first peak.
+        let mut acc = MmrAccumulator::new();
+        acc.batch_append((0..3).map(item));
+        let root = acc.get_root();
+        assert!(MmrAccumulator::verify_tip_inclusion(
+            &root,
+            &item(2),
+            2,
+            &acc.tip_inclusion_proof(2).unwrap()
+        ));
+        for claimed in [4u64, 8, 16, 1024] {
+            let forged = MmrInclusionProof {
+                pos: leaf_index_to_pos(claimed),
+                mmr_size: leaf_index_to_mmr_size(claimed),
+                items: vec![node(0, 2)],
+            };
+            assert!(!MmrAccumulator::verify_tip_inclusion(
+                &root,
+                &item(2),
+                claimed,
+                &forged
+            ));
+            assert!(!MmrAccumulator::verify_inclusion_at(
+                &root,
+                &item(2),
+                claimed,
+                &forged
+            ));
+        }
+
+        // Leaf 5 of 7 — not the tip — claimed as the tip at ordinal 11 of 12:
+        // the honest bag of the two right peaks poses as a height-2 peak.
+        let mut acc = MmrAccumulator::new();
+        acc.batch_append((0..7).map(item));
+        let root = acc.get_root();
+        assert!(!MmrAccumulator::verify_tip_inclusion(
+            &root,
+            &item(5),
+            5,
+            &acc.get_inclusion_proof(&5).unwrap()
+        ));
+        let siblings = [node(0, 4), node(4, 5), node(6, 7)];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let forged = MmrInclusionProof {
+                pos: leaf_index_to_pos(11),
+                mmr_size: leaf_index_to_mmr_size(11),
+                items: order.iter().map(|&i| siblings[i]).collect(),
+            };
+            assert!(!MmrAccumulator::verify_tip_inclusion(
+                &root,
+                &item(5),
+                11,
+                &forged
+            ));
+        }
+
+        // The tip of 9, claimed as the tip at ordinal 2 of 3: the honest
+        // 8-leaf peak poses as a 2-leaf one.
+        let mut acc = MmrAccumulator::new();
+        acc.batch_append((0..9).map(item));
+        let root = acc.get_root();
+        let forged = MmrInclusionProof {
+            pos: leaf_index_to_pos(2),
+            mmr_size: leaf_index_to_mmr_size(2),
+            items: vec![node(0, 8)],
+        };
+        assert!(!MmrAccumulator::verify_tip_inclusion(
+            &root,
+            &item(8),
+            2,
+            &forged
+        ));
+        // The honest proof still names ordinal 8.
+        assert!(MmrAccumulator::verify_tip_inclusion(
+            &root,
+            &item(8),
+            8,
+            &acc.tip_inclusion_proof(8).unwrap()
+        ));
+    }
+
+    /// A proof whose `mmr_size` is no MMR's size is refused outright, and a
+    /// consistency proof cannot claim more appended leaves than the size
+    /// holds.
+    #[test]
+    fn malformed_sizes_are_rejected() {
+        assert_eq!(leaf_count_of_size(0), Some(0));
+        assert_eq!(leaf_count_of_size(1), Some(1));
+        assert_eq!(leaf_count_of_size(2), None);
+        assert_eq!(leaf_count_of_size(3), Some(2));
+        assert_eq!(leaf_count_of_size(4), Some(3));
+        assert_eq!(leaf_count_of_size(5), None);
+        assert_eq!(leaf_count_of_size(6), None);
+        assert_eq!(leaf_count_of_size(7), Some(4));
+        assert_eq!(leaf_count_of_size(u64::MAX), None);
+
+        let mut acc = MmrAccumulator::new();
+        acc.batch_append((0..4).map(item));
+        let prev_root = acc.get_root();
+        acc.batch_append((4..7).map(item));
+        let new_root = acc.get_root();
+        let proof = acc.consistency_proof_between(4, 7).unwrap();
+        let mut too_many = proof.clone();
+        too_many.incremental = (0..7).map(|i| hash_bytes(&item(i))).collect();
+        assert!(!MmrAccumulator::verify_consistency(
+            &new_root, &prev_root, &too_many
+        ));
+        let mut bad_size = proof;
+        bad_size.mmr_size += 1;
+        assert!(!MmrAccumulator::verify_consistency(
+            &new_root, &prev_root, &bad_size
+        ));
+    }
+
     #[test]
     fn tampered_proofs_are_rejected() {
         let mut acc = MmrAccumulator::new();
@@ -770,8 +1038,7 @@ mod tests {
         assert!(!MmrAccumulator::verify_inclusion(&root, &item(3), &proof));
         // Tampered `pos`: the Merkle path is position-specific, so the same
         // siblings against a different leaf position reconstruct a different
-        // root. (A tampered `mmr_size` that still reconstructs the same root is
-        // harmless — same root, same commitment — so it is not asserted here.)
+        // root. (A tampered `mmr_size` is `the_root_binds_the_ordinal_a_proof_names`.)
         let mut wrong_pos = proof.clone();
         wrong_pos.pos += 1;
         assert!(!MmrAccumulator::verify_inclusion(

@@ -515,13 +515,15 @@ mod tests {
     }
 
     /// The receipt message is protocol format, so it is pinned; a receipt
-    /// verifies only for its own sigil under its own publisher.
+    /// verifies only for its own sigil under its own publisher. The test sigil
+    /// is anchored at the genesis root, so the pin also moves with the MMR
+    /// root format.
     #[test]
     fn receipts_are_pinned_and_bind_sigil_and_publisher() {
         let key = test_publisher();
         assert_eq!(
             hex::encode(receipt_message(&key.public(), &sigil(1)).as_ref()),
-            "01eacef0da8b2741adf02737ea5354257c95067189769dafbf0505a1bca0be4b"
+            "f547a8c984c50f38332430cab0a05543c2b2e4cb9c4958c617456fedb6dbf765"
         );
         let receipt = key.receipt(&sigil(1));
         assert!(verify_receipt(&key.public(), &sigil(1), &receipt));
