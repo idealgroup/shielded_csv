@@ -79,7 +79,8 @@ pub struct PublisherSection {
     /// The publisher's *protocol identity* signing key (hex, 32 bytes) — what
     /// its DA bundles are signed with, and what accepted sigils are attributed
     /// to. Distinct from the DA funding `secret` and from `[validator] secret`;
-    /// unset uses the fixed demo key.
+    /// unset reads the environment variable `GLASS_PUBLISHER_SECRET`, then
+    /// uses the fixed demo key. The file wins over the environment.
     pub secret: Option<String>,
     /// The publisher's x-only *public* key (hex) — the one publisher whose
     /// bundles the ledger accepts. A node that does not publish must name it;
@@ -142,7 +143,9 @@ pub struct ValidatorSection {
     /// signed roots to.
     pub pubkey: Option<String>,
     /// The validator's *signing* key (hex) — what the service attests roots
-    /// with. Unset means the fixed demo key.
+    /// with. Unset reads the environment variable `GLASS_VALIDATOR_SECRET`
+    /// (the `--validator-secret` flag wins over both), then uses the fixed
+    /// demo key.
     pub secret: Option<String>,
     /// A validator elsewhere (e.g. `http://127.0.0.1:8120`) whose signatures
     /// this node's vRPC and archive fetch and serve beside their proofs.

@@ -98,8 +98,8 @@ pub struct NodeArgs {
     /// (default) or `witness` (commit-reveal). The node reads both.
     #[arg(long)]
     da_publish: Option<String>,
-    /// The root-signing key (hex) of the validator service; unset uses the
-    /// fixed demo key.
+    /// The root-signing key (hex) of the validator service; unset reads
+    /// `GLASS_VALIDATOR_SECRET`, then uses the fixed demo key.
     #[arg(long)]
     validator_secret: Option<String>,
 }
@@ -166,11 +166,28 @@ struct CourierSettings {
     limits: CourierLimits,
 }
 
+/// Where a node that does not keep its keys in the config file reads them:
+/// the unit's `EnvironmentFile`, so they need not sit in a readable config
+/// or on the command line.
+const PUBLISHER_SECRET_ENV: &str = "GLASS_PUBLISHER_SECRET";
+const VALIDATOR_SECRET_ENV: &str = "GLASS_VALIDATOR_SECRET";
+
+/// The secret in environment variable `name`, for a service that is enabled.
+fn secret_from_env(name: &str, enabled: Option<bool>) -> Option<String> {
+    enabled
+        .unwrap_or(false)
+        .then(|| std::env::var(name).ok())
+        .flatten()
+}
+
 pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     // Precedence: CLI flag > config file > built-in default.
     let file = Config::load(opts.config.as_deref())?;
 
-    let validator_secret = opts.validator_secret.or(file.validator.secret);
+    let validator_secret = opts
+        .validator_secret
+        .or(file.validator.secret)
+        .or_else(|| secret_from_env(VALIDATOR_SECRET_ENV, file.validator.enable));
     if validator_secret.is_some() && !file.validator.enable.unwrap_or(false) {
         anyhow::bail!(
             "a validator secret is set but the validator is not enabled — set `enable = true` \
@@ -202,7 +219,12 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     // The publisher's protocol identity: what it signs bundles with, and what
     // ingest attributes accepted sigils to. Separate from both the DA funding
     // key (`secret`) and the root-signing `[validator] secret`.
-    let publisher_secret = match file.publisher.secret.clone() {
+    let publisher_secret = match file
+        .publisher
+        .secret
+        .clone()
+        .or_else(|| secret_from_env(PUBLISHER_SECRET_ENV, file.publisher.enable))
+    {
         Some(hex) => {
             SecretKey::from_str(&hex).context("parsing [publisher] secret as a hex key")?
         }

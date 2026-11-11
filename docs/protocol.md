@@ -28,10 +28,12 @@ signed bundle under any other key is rejected whole. The DA layer is open, so
 anyone can write a bundle; pinning keeps everyone else's bundles from landing
 sigils or advancing the ledger, which the publisher relies on to promise
 inclusion. That protection holds only while the pinned key is private. A publishing
-node whose `[publisher] secret` is unset signs with a fixed demo key that anyone with
+node whose `[publisher] secret` (and `GLASS_PUBLISHER_SECRET`) is unset signs with a fixed demo key that anyone with
 the repository has; it warns at startup, but it pins that key, so such a node is **not
 actually permissioned** — anyone can sign a bundle it accepts. The shipped
-`deploy/glass_coins.toml` sets no secret and has this property until one is provisioned.
+`deploy/glass_coins.toml` sets no secret and has this property until one is provisioned
+(the deploy job writes `GLASS_PUBLISHER_SECRET` to the node's environment file when the repository has that
+secret, and `pubkey` must then be changed to match).
 The signature also makes every accepted sigil attributable, which the
 `(sigil, publisher)` leaf and fee attribution need. `BlockOutcome::publishers` reports the
 attribution per block; the sigil log records it per sigil. On the wire

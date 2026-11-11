@@ -48,7 +48,9 @@ enable = true
 # signed with, which is what accepted sigils are attributed to. Distinct from
 # the DA funding `secret` and from `[validator] secret`. Unset uses the public
 # demo key, which anyone with the repository can sign with: the node then pins a
-# publisher that is not permissioned, and warns at startup.
+# publisher that is not permissioned, and warns at startup. Instead of the file,
+# the environment variable GLASS_PUBLISHER_SECRET may hold it (the file wins):
+# a config file is usually world-readable, an EnvironmentFile is not.
 # (Uncommented, this is the demo key itself; `pubkey` below is its public key.)
 #secret = "2222222222222222222222222222222222222222222222222222222222222222"
 # The publisher's public key (hex, x-only): the one publisher whose bundles the
@@ -111,7 +113,9 @@ addr = "127.0.0.1:8120"
 # Validator pubkey (x-only, hex) the wallet pins signed roots to; unset
 # leaves the wallet unverified
 pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
-# Root-signing key (hex, 32 bytes); unset uses the demo key (pubkey above)
+# Root-signing key (hex, 32 bytes); unset uses the demo key (pubkey above).
+# The `--validator-secret` flag or the environment variable
+# GLASS_VALIDATOR_SECRET may hold it instead (flag, then file, then variable).
 #secret = "1111111111111111111111111111111111111111111111111111111111111111"
 # For a node that does NOT run the validator (enable = false): the validator
 # whose signatures its vRPC and archive fetch and serve beside their proofs,
