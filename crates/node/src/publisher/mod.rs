@@ -33,6 +33,7 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -137,6 +138,10 @@ struct Published<H> {
     /// Whether a landing is still on the best chain: cleared by a
     /// reorganisation forking below all of them, set again when a copy lands.
     on_chain: bool,
+    /// Its sigils, decoded the first time a submission has to compare with
+    /// them (decoding costs a signature-key parse each) and dropped once it is
+    /// ingested.
+    sigils: OnceLock<Vec<Sigil>>,
 }
 
 /// One line of the publication log, the only durable record of bundles.
@@ -338,6 +343,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                     landed: Vec::new(),
                     ingested: false,
                     on_chain: true,
+                    sigils: OnceLock::new(),
                 });
             }
             Event::Broadcast { bid, handle } => {
@@ -354,6 +360,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             Event::Ingested { bid } => {
                 if let Some(p) = find(&mut self.published, &bid) {
                     p.ingested = true;
+                    p.sigils.take();
                 }
             }
             Event::Reorg { fork } => {
@@ -463,13 +470,14 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         self.published.last().filter(|p| !p.ingested)
     }
 
-    fn in_flight_sigils(&self) -> Option<Vec<Sigil>> {
-        let in_flight = self.in_flight()?;
-        Some(
-            decode_bundle(&in_flight.bytes)
-                .expect("the log holds this publisher's bundles")
-                .sigils,
-        )
+    fn in_flight_sigils(&self) -> &[Sigil] {
+        self.in_flight().map_or(&[], |p| {
+            p.sigils.get_or_init(|| {
+                decode_bundle(&p.bytes)
+                    .expect("the log holds this publisher's bundles")
+                    .sigils
+            })
+        })
     }
 
     /// Accept a client's sigil into the publication queue, durably, so that
@@ -487,11 +495,10 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             return Err(SubmitError::InvalidSignature);
         }
         let nullifier = sigil.nullifier();
-        let in_flight = self.in_flight_sigils().unwrap_or_default();
         if let Some(held) = self
             .queue
             .iter()
-            .chain(&in_flight)
+            .chain(self.in_flight_sigils())
             .find(|held| held.nullifier() == nullifier)
         {
             return if *held == sigil {
