@@ -9,28 +9,17 @@ BTC enters through L1 deposits, which consensus finalises as outgoing coins of a
 
 This document specifies a minimum viable Shielded CSV metaprotocol on Bitcoin. It treats cryptographic primitives, including zk-SNARKs, as black boxes.
 
-* [Overview](#overview) introduces the concepts and payment and deposit flows.
-* [Specification](#specification) defines the data structures, ledger and parameters.
-* [Relations](#relations) defines the proof relations. Both Specification and Relations are normative.
-* [Operation](#operation) describes nodes, parties, wallet rules and trust assumptions.
+Read the [Overview](#overview) for the concepts and payment flows, then the [Specification](#specification) for the data structures and ledger rules. The [Relations](#relations) define the proof constraints; both Specification and Relations are normative. [Operation](#operation) explains how nodes and wallets use them, including trust assumptions, and [Future work](#future-work) lists unresolved extensions.
 
 ## Overview
 
-The **validator** signs ledger roots, which light clients trust instead of running consensus. The **publisher** collects sigils and posts them to the **data-availability (DA) layer**, Bitcoin. [Architecture](#architecture) describes these parties and the nodes anyone may run.
+Begin with [accounts and coins](#accounts-and-coins) to understand private state and value transfers, then [sigils and finalisation](#sigils-and-finalisation) to see how that state is committed on-chain. The [payment](#payment-flow) and [deposit](#deposit-flow) flows put these concepts together. Use the [notation guide](#notation-guide) as a reference for the formal sections.
 
 ### Accounts and coins
 
 An account’s state is private to its owner. It holds a balance, the coins received, the coins sent, and a proof that every transition producing it was valid. Transitions happen off-chain. $\mathsf{Send}$ debits the balance and appends an outgoing **coin**, a value addressed to a recipient. $\mathsf{Receive}$ credits a coin once a **coin proof** shows that it lies in a sender state that has been finalised. The proof travels with the state and is extended at each transition, so a recipient verifies one proof rather than the sender’s history.
 
 Consensus prevents an account from finalising conflicting states and spending the same balance twice. An account may perform multiple off-chain transitions between finalisations. It finalises the resulting state by publishing a **sigil** that nullifies its previously finalised state and commits to the new one.
-
-### Payment at a glance
-
-Suppose Alice pays Bob. Alice creates a coin addressed to Bob and debits her private balance. She publishes a sigil committing to that state, ratchets her account after publication, and sends Bob the coin and its proof.
-
-> **Send** (create coin) → **Publish** (commit to state) → **Ratchet** (verify finalisation) → **Receive** (verify proof and credit balance)
-
-Bob verifies the proof and credits his balance. The [payment flow](#payment-flow) gives the full handoff and verification steps.
 
 ### Sigils and finalisation
 
@@ -125,6 +114,10 @@ Borrowing from the [Tachyon](https://tachyon.z.cash/) design, consensus prunes h
 
 ### Payment flow
 
+Suppose Alice pays Bob. Alice creates a coin addressed to Bob and debits her private balance. After publishing a sigil committing to that state, she ratchets her account and sends Bob the coin and its proof. Bob verifies the proof and credits his balance.
+
+> **Send** (create coin) → **Publish** (commit to state) → **Ratchet** (verify finalisation) → **Receive** (verify proof and credit balance)
+
 1. The sender constructs outgoing coins using $\mathsf{Send}$.
 2. The sender obtains an exclusion proof for its publication key through Shielded CSV height $t$, covering the interval from its account anchor through $t$, inclusive.
 3. The sender publishes its sigil within $B$ blocks of the exclusion proof end range, i.e. at height $n$, where $1\le n-t\le B,$ and obtains a publication proof.
@@ -164,7 +157,13 @@ Anyone can construct the deposit coin proof from public data; the recipient need
 
 ## Specification
 
+The specification first defines the [data structures](#data-structures) used in payments, then the [ledger](#ledger) that records their finalisation. Read these definitions before the proof relations; return to the field descriptions and parameters as needed.
+
 ### Data structures
+
+The definitions begin with the [account](#account) and its [ID](#id), [addresses](#address) and [coins](#coin). These describe the private state and the value an account sends or receives. The [sigil](#sigil), its [signature](#signature) and the [sigil bundle](#sigil-bundle) describe what is published.
+
+The [deposit coin](#deposit-coin), [deposit account](#deposit-account) and [deposit sigil](#deposit-sigil) show how L1 deposits fit the same model. [Invoices and payment requests](#invoices-and-payment-requests) define what a recipient gives a payer, and [integer bounds](#integer-bounds) apply throughout the protocol.
 
 #### Account
 
@@ -356,6 +355,8 @@ Balance arithmetic is integer arithmetic without modular wraparound. Every outpu
 
 ### Ledger
 
+The ledger is defined from its [blocks](#blocks) upward: the [accumulator](#ledger-accumulator) commits to their history, the [consensus rules](#consensus-rules) determine which sigils enter it, and the [parameters](#parameters) set the acceptance and retention windows. Read them in this order to understand the roots used by the relations.
+
 #### Blocks
 
 The ledger is an append-only sequence of Shielded CSV blocks. Each block contains the accepted sigils of one DA block, led by its deposit sigil if the block has deposit outputs, and enforces nullifier uniqueness over the $B$-block window defined below.
@@ -433,9 +434,13 @@ A Shielded CSV block corresponds to a DA block containing at least one sigil acc
 
 ## Relations
 
+Start with the [shared verification rules](#shared-verification-rules), which establish root authentication and state binding. The [subroutines](#subroutines) provide reusable checks for the [account transitions](#account-transitions). The final group describes [publication and coin proofs](#publication-and-coin-proofs), connecting ledger evidence to the coins recipients can credit.
+
 The notation $h(\ell)$ and consensus rules used below are defined under [Consensus rules](#consensus-rules).
 
 ### Shared verification rules
+
+[Root authentication](#root-authentication) explains why a proof of history extension needs an authenticated endpoint. [Account-proof binding](#account-proof-binding) then defines what every recursive account proof must certify. Both rules apply to all the relations below.
 
 #### Root authentication
 
@@ -470,7 +475,7 @@ The predecessor proofs and commitment-opening witnesses are implicit in the rela
 
 ### Subroutines
 
-These helpers are called within relations and do not produce independent proofs.
+[updateLedgerState](#1-updateledgerstate) advances the account’s ledger view, and [verifySigil](#2-verifysigil) checks a finalisation. These helpers are called within relations and do not produce independent proofs.
 
 #### 1. updateLedgerState
 
@@ -526,37 +531,9 @@ $$
    Each snapshot is authenticated under a ledger root of which $\ell_{\mathsf{pub}}$ is an extension, shown by a consistency proof; a snapshot authenticated under $\ell_{\mathsf{pub}}$ itself needs no consistency proof.
 5. The publication block follows the exclusion endpoint by at most $B$ blocks: $1\le n-t\le B.$ In other words, the client’s exclusion interval and consensus’s uniqueness window together cover all possible earlier publications from the account anchor through publication.
 
-#### 3. applySigil
-
-$\mathsf{Ratchet}$ uses this subroutine.
-
-$$
-\mathsf{applySigil}
-(\Sigma,\sigma',\xi,\Pi_{\mathsf{pub}},
-\Pi_{\mathsf{excl}},\ell_{\mathsf{pub}},\pi_{\mathsf{hist}})
-$$
-
-**Arguments**
-
-| Field | Meaning |
-| --- | --- |
-| $\Sigma$, $\sigma\prime$, $\xi$ | Committed input state, output state, commitment openings, and sigil. |
-| $\Pi_{\mathsf{pub}}$, $\Pi_{\mathsf{excl}}$ | Publication and exclusion proofs. |
-| $\ell_{\mathsf{pub}}$, $\pi_{\mathsf{hist}}$ | Publication ledger root and history proof from the input ledger root. |
-
-**Checks**
-
-1. Execute $\mathsf{verifySigil}$.
-2. Execute $\mathsf{updateLedgerState} (\Sigma,\sigma',\ell_{\mathsf{pub}},\pi_{\mathsf{hist}}).$
-3. Set $\sigma'.\mathsf{anchor}:=\ell_{\mathsf{pub}}$.
-4. Set $\sigma'.\mathsf{pubkey}:=\Sigma.\mathsf{nullifier}$.
-5. Set $\sigma'.\mathsf{nullifier}$ to a newly generated ephemeral public key.
-6. Set $\sigma'.\mathsf{finalisedIndex}:=\Sigma.\mathsf{sentCoins}.N$.
-7. Preserve $\mathsf{id}$, $\mathsf{balance}$, $\mathsf{receivedCoins}$, and the complete $\mathsf{sentCoins}$ descriptor.
-
-The input must be the exact state committed by the published sigil. Changes to a candidate state require a different commitment; they cannot be applied under an existing signature.
-
 ### Account transitions
+
+[Genesis](#1-genesis) creates the initial state. An account can then [update its ledger view](#2-update-ledger-state), [send coins](#3-send-outgoing-coin), [ratchet after publication](#4-ratchet), or [receive coins](#5-receive-incoming-coin). Each entry presents its public statement, private witness and constraints in that order.
 
 Each transition exposes the commitment to its complete output state and that state’s ledger root. Other account fields remain private unless explicitly exposed. Public fields of a recursively verified predecessor proof are private witnesses to the enclosing proof unless its own statement exposes them.
 
@@ -659,6 +636,7 @@ $P$ may have been published before $\ell$. Every sigil committing to this accoun
 The wallet must avoid reusing a coin tag for the same recipient. The recipient cannot consume both coins.
 
 <a id="ratchet"></a>
+<a id="3-applysigil"></a>
 
 #### 4. Ratchet
 
@@ -669,21 +647,29 @@ $\mathsf{Ratchet}$ applies a successful publication.
 | Field | Meaning |
 | --- | --- |
 | $C_{\sigma\prime}=\mathsf{cm}(\sigma\prime)$ | Commitment to the complete output state. |
-| $\sigma\prime.\mathsf{ledgerState}$ | Ledger root bound to that state. |
+| $\sigma\prime.\mathsf{ledgerState}$ | Publication ledger root $\ell_{\mathsf{pub}}$. |
 
 **Private witness**
 
-| Witness |
-| --- |
-| Input account state $\Sigma$. |
-| Sigil $\xi$. |
-| Publication, exclusion, and history proofs. |
-| Publication ledger root $\ell_{\mathsf{pub}}$. |
-| Output state $\sigma'$. |
+| Field | Meaning |
+| --- | --- |
+| $\Sigma$, $\sigma\prime$ | Committed input state, output state and commitment openings. |
+| $\xi$ | Sigil committing to the input state. |
+| $\Pi_{\mathsf{pub}}$, $\Pi_{\mathsf{excl}}$ | Publication and exclusion proofs. |
+| $\ell_{\mathsf{pub}}$ | Publication ledger root. |
+| $\pi_{\mathsf{hist}}$ | History proof from $\Sigma.\mathsf{ledgerState}$ to $\ell_{\mathsf{pub}}$. |
 
 **Constraints**
 
-1. Execute $\mathsf{applySigil}$.
+1. Execute $\mathsf{verifySigil}$.
+2. Execute $\mathsf{updateLedgerState} (\Sigma,\sigma',\ell_{\mathsf{pub}},\pi_{\mathsf{hist}}).$
+3. Set $\sigma'.\mathsf{anchor}:=\ell_{\mathsf{pub}}$.
+4. Set $\sigma'.\mathsf{pubkey}:=\Sigma.\mathsf{nullifier}$.
+5. Set $\sigma'.\mathsf{nullifier}$ to a newly generated ephemeral public key.
+6. Set $\sigma'.\mathsf{finalisedIndex}:=\Sigma.\mathsf{sentCoins}.N$.
+7. Preserve $\mathsf{id}$, $\mathsf{balance}$, $\mathsf{receivedCoins}$, and the complete $\mathsf{sentCoins}$ descriptor.
+
+The input must be the exact state committed by the published sigil. Changes to a candidate state require a different commitment; they cannot be applied under an existing signature.
 
 <a id="receive-incoming-coin"></a>
 
@@ -730,6 +716,8 @@ $\mathsf{Ratchet}$ applies a successful publication.
 The history check always places the coin anchor in the history of the output account’s ledger root. Only the first case changes that root.
 
 ### Publication and coin proofs
+
+[Publication proofs](#1-publication-proofs) establish where a sigil appears, while [exclusion proofs](#2-exclusion-proofs) establish where its key does not appear. Read these together before [coin proofs](#3-coin-proofs), which connect a finalised account state or deposit sigil to a particular coin.
 
 <a id="publication-proofs"></a>
 
@@ -784,6 +772,8 @@ The client checks snapshot heights, coverage, and authentication under a ledger 
 
 #### 3. Coin proofs
 
+Both cases below expose the same public statement. The [account-coin case](#finalised-account-coin-proof) opens a coin below the sender’s finalised index; the [deposit case](#deposit-coin-proof) reconstructs the public deposit state and proves its sigil was published. Read the shared statement first, then the witness and constraints for the relevant case.
+
 **Public statement (both cases)**
 
 | Field | Meaning |
@@ -793,6 +783,8 @@ The client checks snapshot heights, coverage, and authentication under a ledger 
 
 A coin proof is a wrapper. Every other input is private, and the recipient learns neither which case was proved nor any inner witness. $\mathsf{Receive}$ verifies the wrapper under a single verification key. The wrapper proves one of the two cases below; each derives $\mathsf{coinID}$ from the opened leaf’s $\mathsf{coinTag}$ under its own domain separator, so the two cases can never expose the same $\mathsf{coinID}$.
 
+> <a id="finalised-account-coin-proof"></a>
+>
 > **Case 3a: Finalised account coin**
 >
 > **Private witness**
@@ -817,6 +809,8 @@ A coin proof is a wrapper. Every other input is private, and the recipient learn
 > Since only $\mathsf{Ratchet}$ advances $\mathsf{finalisedIndex}$, every coin accepted in this case belongs to a prefix committed by a successfully finalised account state.
 >
 > ---
+>
+> <a id="deposit-coin-proof"></a>
 >
 > **Case 3b: Deposit coin**
 >
@@ -843,7 +837,11 @@ A coin proof is a wrapper. Every other input is private, and the recipient learn
 
 ## Operation
 
+[Architecture](#architecture) assigns the protocol’s responsibilities to nodes and trusted parties. The [wallet rules](#wallet) describe client behaviour outside the circuits, and [security considerations](#security-considerations) collect the resulting trust and privacy assumptions.
+
 ### Architecture
+
+The [consensus layers](#consensus-layers) divide responsibility between Shielded CSV, Bitcoin, the bridge and the DA layer. The following sections distinguish [nodes](#nodes), whose responses clients verify, from [trusted parties](#trusted-parties), whose keys and behaviour the protocol relies on.
 
 #### Consensus layers
 
@@ -855,6 +853,8 @@ A coin proof is a wrapper. Every other input is private, and the recipient learn
 | DA layer              | Carry published sigil bundles; L1 Bitcoin is also the DA layer, and the initial demo uses Mutinynet |
 
 #### Nodes
+
+A [light client](#light-client) keeps private wallet state and verifies proofs, while a [full node](#full-node) derives the ledger from the DA layer. A [vRPC](#verifiable-rpc-vrpc) serves historical proofs, and an [archival node](#archival-node) retains the data needed for older ones. These roles differ in how much history they store and verify.
 
 Anyone may run the following nodes; none of them is trusted.
 
@@ -894,7 +894,11 @@ Its responses are verified by clients. No correctness assumption is placed on th
 
 An archival node retains historical sigils and the data required to serve older publication and exclusion proofs.
 
-#### Parties
+<a id="parties"></a>
+
+#### Trusted parties
+
+The [validator](#validator) enforces consensus and signs ledger roots that light clients trust. The [publisher](#publisher) collects sigils and posts signed bundles. Read their responsibilities alongside the [security considerations](#security-considerations) to distinguish trust in ledger validity from reliance on publication.
 
 <a id="validator"></a>
 
@@ -915,6 +919,8 @@ The publisher collects sigils into bundles, signs the bundles, and submits them 
 In the initial iteration, the publisher and validator are the same party. Publisher signatures may provide preconfirmations, but do not replace the publication and exclusion evidence required by the account relations.
 
 ### Wallet
+
+[Genesis key generation](#genesis-key-generation) covers the account’s initial key and salt. [Deposits](#deposits) covers address privacy, discovery and recovery. [Signing and retries](#signing-and-retries) explains when the wallet may retransmit or replace a candidate sigil. These are client responsibilities in addition to the proof constraints.
 
 The wallet is the client-side implementation of the account relations. It holds the plaintext account state and keys, and follows these rules, which are not enforced by any circuit.
 
