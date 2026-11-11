@@ -1,0 +1,43 @@
+# The node the k6 scripts load: every service on loopback ports 18080-18130,
+# memory DA (no Bitcoin network), the deployed window (B=200, A=100). Run it
+# from the run directory: the courier keeps its files in ./courier.
+da = "memory"
+uniqueness_window = 200
+max_anchor_age = 100
+marker = "5c05"
+
+[publisher]
+enable = true
+addr = "127.0.0.1:18080"
+pubkey = "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27"
+# Sigils per block and seconds between flushes (the node publishes one block at a time,
+# about one per scan poll); load/profile.sh overrides them
+# with LOAD_BUNDLE and LOAD_INTERVAL.
+bundle = 1000
+interval = 1
+
+[vrpc]
+enable = true
+addr = "127.0.0.1:18090"
+retention = 400
+
+[archive]
+enable = true
+addr = "127.0.0.1:18100"
+
+[validator]
+enable = true
+addr = "127.0.0.1:18120"
+pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
+
+[courier]
+enable = true
+addr = "127.0.0.1:18110"
+data_dir = "courier"
+# The defaults; load/profile.sh overrides them with LOAD_STORE_MB and LOAD_BACKUP_MB.
+store_cap_mb = 1024
+backup_cap_mb = 256
+
+[explorer]
+enable = true
+addr = "127.0.0.1:18130"

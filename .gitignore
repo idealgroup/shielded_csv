@@ -13,3 +13,6 @@ docs/demo-raw.gif
 
 # Local PRD/spec working notes
 prds/
+
+# Output of load/profile.sh
+load/runs/
