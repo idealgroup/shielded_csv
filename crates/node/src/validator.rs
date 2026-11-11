@@ -247,7 +247,7 @@ pub fn router(key: ValidatorKey, ledger: ValidatorLedger) -> Router {
 /// Bind `addr` and serve the validator API until the process exits.
 pub async fn serve(key: ValidatorKey, ledger: ValidatorLedger, addr: &str) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(key, ledger)).await
+    crate::rpc::serve(listener, router(key, ledger)).await
 }
 
 async fn health() -> &'static str {

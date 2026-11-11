@@ -141,7 +141,7 @@ where
     S: SigilStore + Send + 'static,
 {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(vrpc, index, attestations)).await
+    crate::rpc::serve(listener, router(vrpc, index, attestations)).await
 }
 
 async fn health() -> &'static str {

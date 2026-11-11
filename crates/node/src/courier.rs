@@ -450,7 +450,7 @@ pub fn router(store: Arc<CourierStore>) -> Router {
 /// Serve the courier on `addr`.
 pub async fn serve(store: Arc<CourierStore>, addr: &str) -> io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(store)).await
+    crate::rpc::serve(listener, router(store)).await
 }
 
 /// Sweep expired entries every [`SWEEP_SECS`].

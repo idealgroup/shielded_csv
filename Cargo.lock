@@ -738,6 +738,8 @@ dependencies = [
  "esplora-client",
  "glass-core",
  "hex",
+ "hyper",
+ "hyper-util",
  "reqwest",
  "secp256k1",
  "serde",
