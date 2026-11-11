@@ -10,7 +10,7 @@
 # RSS summary and heaptrack's top allocation sites. Needs k6 (and heaptrack, jq
 # for the extras): nix-shell -p k6 heaptrack jq
 #
-# Environment: GLASS (node binary, default target/release/glass), RUN_DIR
+# Environment: GLASS (node binary, default release/glass under CARGO_TARGET_DIR or target), RUN_DIR
 # (default load/runs/<script>-<time>), DATA (load_data output, generated when
 # missing), PROFILER (heaptrack|none), LOAD_BUNDLE and LOAD_INTERVAL (sigils per
 # block, seconds between flushes), LOAD_STORE_MB and LOAD_BACKUP_MB (courier caps), NOFILE (the node's fd limit, default 1024 as
@@ -20,7 +20,7 @@ script=${1:?usage: load/profile.sh <script> [k6 args...]}
 shift
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
-GLASS=${GLASS:-$root/target/release/glass}
+GLASS=${GLASS:-${CARGO_TARGET_DIR:-$root/target}/release/glass}
 RUN_DIR=${RUN_DIR:-$here/runs/$script-$(date +%Y%m%d-%H%M%S)}
 DATA=${DATA:-$here/runs/data}
 export DATA

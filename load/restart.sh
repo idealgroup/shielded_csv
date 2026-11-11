@@ -8,7 +8,7 @@
 # Environment as load/profile.sh: GLASS, RUN_DIR, DATA.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-GLASS=${GLASS:-$(dirname "$here")/target/release/glass}
+GLASS=${GLASS:-${CARGO_TARGET_DIR:-$(dirname "$here")/target}/release/glass}
 RUN_DIR=${RUN_DIR:-$here/runs/restart-$(date +%Y%m%d-%H%M%S)}
 export DATA=${DATA:-$here/runs/data}
 mkdir -p "$RUN_DIR" && cd "$RUN_DIR"
