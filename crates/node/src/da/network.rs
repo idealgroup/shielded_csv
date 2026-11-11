@@ -170,16 +170,17 @@ impl BitcoinNetwork {
         }
     }
 
-    /// Spendable outputs of `address`, mempool-aware: outputs spent by a
-    /// pending tx are excluded and unconfirmed change is included, so the
-    /// next publish chains off an in-flight tx instead of conflicting with
-    /// it. `descriptor` is the address's `tr(...)` descriptor, used by RPC
-    /// backends to set up their watch-only wallet.
+    /// Outputs of `address` as `(outpoint, sats, confirmed)`, mempool-aware:
+    /// outputs spent by a pending tx are excluded and unconfirmed outputs are
+    /// included, marked so the caller can tell its own change from a payment
+    /// a stranger sent to the address. `descriptor` is the address's
+    /// `tr(...)` descriptor, used by RPC backends to set up their watch-only
+    /// wallet.
     pub async fn spendable_utxos(
         &self,
         address: &Address,
         descriptor: &str,
-    ) -> Result<Vec<(OutPoint, u64)>, DaError> {
+    ) -> Result<Vec<(OutPoint, u64, bool)>, DaError> {
         match self {
             Self::MutinynetEsplora(esplora) => esplora.spendable_utxos(address).await,
             Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
@@ -343,9 +344,12 @@ impl EsploraBackend {
     /// instance: it can still list outputs that an unconfirmed tx already
     /// spends. Spending one would double-spend our own in-flight publication
     /// and get rejected as an equal-fee RBF replacement. So drop any outpoint
-    /// consumed by a pending tx on this address; unconfirmed change outputs
-    /// are kept.
-    async fn spendable_utxos(&self, address: &Address) -> Result<Vec<(OutPoint, u64)>, DaError> {
+    /// consumed by a pending tx on this address; unconfirmed outputs are kept
+    /// and marked.
+    async fn spendable_utxos(
+        &self,
+        address: &Address,
+    ) -> Result<Vec<(OutPoint, u64, bool)>, DaError> {
         let spent_in_mempool: HashSet<OutPoint> = self
             .client
             .get_mempool_address_txs(address)
@@ -362,8 +366,14 @@ impl EsploraBackend {
 
         Ok(utxos
             .into_iter()
-            .map(|u| (OutPoint::new(u.txid, u.vout), u.value.to_sat()))
-            .filter(|(outpoint, _)| !spent_in_mempool.contains(outpoint))
+            .map(|u| {
+                (
+                    OutPoint::new(u.txid, u.vout),
+                    u.value.to_sat(),
+                    u.status.confirmed,
+                )
+            })
+            .filter(|(outpoint, _, _)| !spent_in_mempool.contains(outpoint))
             .collect())
     }
 }

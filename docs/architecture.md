@@ -80,6 +80,9 @@ style. The ledger takes the most capable shape any enabled role needs:
   (`[validator] secret`). The DA key is the `--secret` flag or `secret`; the other two
   may come from `GLASS_PUBLISHER_SECRET` and `GLASS_VALIDATOR_SECRET` instead of the file
   (the file wins), so a deployment can keep them in a root-owned environment file.
+  The DA key spends every confirmed output of its address and the unconfirmed ones of the
+  transactions this process broadcast, never an unconfirmed payment from anyone else
+  (which its sender could replace, taking a publication with it).
 - **vRPC** (`crates/core/src/vrpc`, HTTP in `crates/node/src/vrpc.rs`) — serves non-inclusion / inclusion /
   range / consistency proofs, each hash-only under the root it names. It holds no key, so anyone can run one. `Vrpc` = `Pruned` (window queries only);
   `FullVrpc` = `Archival`.

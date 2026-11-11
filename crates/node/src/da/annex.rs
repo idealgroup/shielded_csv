@@ -48,6 +48,7 @@ use ::bitcoin::{
     taproot::{ControlBlock, LeafVersion, TaprootBuilder},
     transaction::Version,
 };
+use std::collections::VecDeque;
 use std::time::Duration;
 
 /// Annex prefix byte (BIP-341).
@@ -56,6 +57,11 @@ const ANNEX_PREFIX: u8 = 0x50;
 /// Non-consensus application-data tag (per Peter Todd), distinguishing our
 /// payloads from future consensus-relevant annex fields.
 const ANNEX_DATA_TAG: u8 = 0x00;
+
+/// How many of the transactions this instance broadcast it remembers as its
+/// own, which bounds the unconfirmed ones it spends: more than a chain of
+/// unconfirmed transactions can be (Bitcoin Core relays 25).
+const OWN_TXIDS: usize = 64;
 
 /// Max nonce values tried when mining the txid marker prefix.
 const MAX_MINING_ATTEMPTS: u32 = 1_000_000;
@@ -177,6 +183,9 @@ pub struct AnnexDa {
     /// instance would each spend the same UTXO and build conflicting
     /// double-spends, so publishing must happen one at a time.
     publish_lock: tokio::sync::Mutex<()>,
+    /// The txids of the latest transactions this instance broadcast: the only
+    /// unconfirmed outputs of the publisher address it spends are theirs.
+    own_txids: std::sync::Mutex<VecDeque<Txid>>,
 }
 
 impl AnnexDa {
@@ -198,6 +207,7 @@ impl AnnexDa {
             marker_prefix,
             carrier,
             publish_lock: tokio::sync::Mutex::new(()),
+            own_txids: std::sync::Mutex::new(VecDeque::new()),
         })
     }
 
@@ -227,13 +237,27 @@ impl AnnexDa {
     }
 
     /// Fetch spendable outputs for the publisher address, mempool-aware:
-    /// outputs spent by pending txs are excluded and unconfirmed change is
-    /// kept, so the next publish chains off an in-flight tx instead of
-    /// conflicting with it. See [`BitcoinNetwork::spendable_utxos`].
+    /// outputs spent by pending txs are excluded and unconfirmed change of
+    /// this instance's own transactions is kept, so the next publish chains
+    /// off an in-flight tx instead of conflicting with it. An unconfirmed
+    /// output anyone else sent to the address is not spent: its sender could
+    /// replace it and take the publication down with it. See
+    /// [`BitcoinNetwork::spendable_utxos`].
     async fn fetch_utxo_outpoints(&self) -> Result<Vec<(OutPoint, u64)>, DaError> {
-        self.backend
+        let utxos = self
+            .backend
             .spendable_utxos(&self.address(), &self.descriptor)
-            .await
+            .await?;
+        Ok(confirmed_or_own(utxos, &self.own_txids.lock().unwrap()))
+    }
+
+    /// Remember `txid` as one this instance broadcast.
+    fn remember_own(&self, txid: Txid) {
+        let mut own = self.own_txids.lock().unwrap();
+        if own.len() == OWN_TXIDS {
+            own.pop_front();
+        }
+        own.push_back(txid);
     }
 
     /// Build and sign the publication transaction: a single key-path spend of
@@ -458,10 +482,11 @@ impl AnnexDa {
             });
         }
 
-        // Spends every UTXO: there is no coin selection, so each publish
-        // consolidates the publisher wallet down to its single change output,
-        // which the next publish then reuses. A funding wallet holding UTXOs
-        // meant for anything else should not be used here.
+        // Spends every confirmed UTXO and every unconfirmed one of our own:
+        // there is no coin selection, so each publish consolidates the
+        // publisher wallet down to its single change output, which the next
+        // publish then reuses. A funding wallet holding UTXOs meant for
+        // anything else should not be used here.
         //
         // Assumes sequential publishing — a second publish before this
         // tx is visible would double-spend the same inputs.
@@ -595,6 +620,7 @@ impl NullifierDa for AnnexDa {
         // unconfirmed envelope output: an ordinary parent and child, which
         // needs no package relay.
         for tx in &txs {
+            self.remember_own(tx.compute_txid());
             self.backend.broadcast(tx).await?;
         }
         let id = AnnexId(txs.last().expect("at least one transaction").compute_txid());
@@ -688,6 +714,21 @@ impl From<bitcoincore_rpc::Error> for DaError {
     fn from(e: bitcoincore_rpc::Error) -> Self {
         Self::Rpc(e)
     }
+}
+
+/// The outputs a publication may spend: the confirmed ones, and the
+/// unconfirmed ones whose transaction is in `own`. Anyone can pay to the
+/// publisher address, and a payment still in the mempool can be replaced by
+/// its sender, which would evict a publication built on it.
+fn confirmed_or_own(
+    utxos: Vec<(OutPoint, u64, bool)>,
+    own: &VecDeque<Txid>,
+) -> Vec<(OutPoint, u64)> {
+    utxos
+        .into_iter()
+        .filter(|(outpoint, _, confirmed)| *confirmed || own.contains(&outpoint.txid))
+        .map(|(outpoint, sats, _)| (outpoint, sats))
+        .collect()
 }
 
 /// Whether `txid`'s displayed (big-endian) form starts with `marker`. An empty
@@ -1021,6 +1062,26 @@ mod tests {
         (0..n)
             .map(|i| (OutPoint::new(Txid::all_zeros(), i as u32), 100_000_000))
             .collect()
+    }
+
+    /// A stranger's unconfirmed payment to the publisher address is not
+    /// spent; confirmed outputs and the unconfirmed change of our own
+    /// transactions are.
+    #[test]
+    fn confirmed_or_own_skips_strangers_unconfirmed_outputs() {
+        let txid = |n: u8| Txid::from_byte_array([n; 32]);
+        let utxo = |n: u8, confirmed| (OutPoint::new(txid(n), 0), u64::from(n), confirmed);
+        let own = VecDeque::from([txid(2)]);
+
+        let spendable = confirmed_or_own(vec![utxo(1, true), utxo(2, false), utxo(3, false)], &own);
+
+        assert_eq!(
+            spendable,
+            vec![
+                (OutPoint::new(txid(1), 0), 1),
+                (OutPoint::new(txid(2), 0), 2)
+            ]
+        );
     }
 
     /// The payload must round-trip through the annex of input 0: the witness's
