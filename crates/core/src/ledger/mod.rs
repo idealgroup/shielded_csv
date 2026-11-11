@@ -683,6 +683,18 @@ impl<I: SigilStore> Ledger<I> {
                 ),
             ));
         }
+        let (history_leaves, history_nodes) = sidecar.history_counts.unwrap_or((0, 0));
+        WindowState::check_history_files(&dir, history_leaves, history_nodes)?;
+        if let Some(SigilCheckpoint::Log { records, blocks }) = sidecar.sigils.as_ref() {
+            if *blocks != history_leaves {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "sigil checkpoint block count differs from the history MMR; \
+                     this data directory cannot be resumed — re-sync into a fresh directory",
+                ));
+            }
+            sigil_log::SigilLog::check_files(&dir, *records, *blocks)?;
+        }
         let mut window = WindowState::open(&dir)?;
         let mut sigils = I::open(&dir)?;
         // Crash-consistency: roll the accumulators back to the last checkpoint
@@ -692,8 +704,7 @@ impl<I: SigilStore> Ledger<I> {
         // first commit_block, which can leave files fsync'd but no sidecar — so
         // reset to empty rather than trusting on-disk files, which would
         // otherwise be re-ingested and double-appended.
-        let (history_leaves, history_nodes) = sidecar.history_counts.unwrap_or((0, 0));
-        window.truncate_history(history_leaves, history_nodes);
+        window.truncate_history(history_leaves, history_nodes)?;
         sigils.restore(sidecar.sigils.take(), history_leaves)?;
         let (block_log, blocks) = BlockLog::open(&dir, sidecar.block_log, history_leaves)?;
         // Only the last `uniqueness_window` retained entries are live in the SMT;
@@ -2753,6 +2764,156 @@ mod tests {
         assert!(Ledger::<Archival>::open_for_testing(config, dir.clone()).is_err());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn checkpointed_integrity_fixture(dir: &Path) -> (LedgerConfig, StateRoot) {
+        let _ = std::fs::remove_dir_all(dir);
+        let config = LedgerConfig::new(4);
+        let mut node = Ledger::<Archival>::open_for_testing(config, dir.to_path_buf()).unwrap();
+        node.commit_block(1, [1; 32], [block(&[1])]).unwrap();
+        node.commit_block(2, [2; 32], [block(&[2])]).unwrap();
+        (config, node.root())
+    }
+
+    const INTEGRITY_FILES: [&str; 4] = [
+        "history/mmr_nodes",
+        "history/mmr_leaves",
+        "sigils",
+        "sigil_blocks",
+    ];
+
+    #[test]
+    fn missing_or_short_checkpointed_files_are_refused_without_padding() {
+        let parent = std::env::temp_dir().join("scsv_short_checkpoint_files_test");
+        let _ = std::fs::remove_dir_all(&parent);
+        for relative in INTEGRITY_FILES {
+            for missing in [false, true] {
+                let dir = parent.join(format!("{}-{missing}", relative.replace('/', "-")));
+                let (config, _) = checkpointed_integrity_fixture(&dir);
+                let path = dir.join(relative);
+                let short_len = std::fs::metadata(&path).unwrap().len() - 1;
+                if missing {
+                    std::fs::remove_file(&path).unwrap();
+                } else {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .unwrap()
+                        .set_len(short_len)
+                        .unwrap();
+                }
+                let Err(error) = Ledger::<Archival>::open_for_testing(config, dir.clone()) else {
+                    panic!("reopened missing or short checkpointed {relative}");
+                };
+                assert_eq!(
+                    error.kind(),
+                    io::ErrorKind::InvalidData,
+                    "{relative}: {error}"
+                );
+                if missing {
+                    assert!(!path.exists(), "missing {relative} was recreated");
+                } else {
+                    assert_eq!(std::fs::metadata(&path).unwrap().len(), short_len);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn checkpoint_restore_still_trims_uncommitted_partial_tails() {
+        let dir = std::env::temp_dir().join("scsv_extra_checkpoint_tails_test");
+        let (config, expected) = checkpointed_integrity_fixture(&dir);
+        let original: Vec<_> = INTEGRITY_FILES
+            .iter()
+            .map(|relative| (relative, std::fs::read(dir.join(relative)).unwrap()))
+            .collect();
+        for (relative, _) in &original {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join(relative))
+                .unwrap()
+                .write_all(&[0xaa; 17])
+                .unwrap();
+        }
+        let reopened = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
+        assert_eq!(reopened.root(), expected);
+        for (relative, bytes) in original {
+            assert_eq!(std::fs::read(dir.join(relative)).unwrap(), bytes);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn inconsistent_or_overflowing_checkpoint_counts_are_refused() {
+        let dir = std::env::temp_dir().join("scsv_checkpoint_count_bounds_test");
+        let (config, _) = checkpointed_integrity_fixture(&dir);
+        let original_sidecar = std::fs::read(dir.join(SIDECAR_FILE)).unwrap();
+        let lengths: Vec<_> = INTEGRITY_FILES
+            .iter()
+            .map(|relative| {
+                (
+                    relative,
+                    std::fs::metadata(dir.join(relative)).unwrap().len(),
+                )
+            })
+            .collect();
+        for case in 0..4 {
+            std::fs::write(dir.join(SIDECAR_FILE), &original_sidecar).unwrap();
+            let mut sidecar = Sidecar::load(&dir).unwrap();
+            match case {
+                0 => sidecar.history_counts = Some((3, 5)),
+                1 => sidecar.history_counts = Some((u64::MAX, u64::MAX)),
+                2 => {
+                    sidecar.sigils = Some(SigilCheckpoint::Log {
+                        records: u64::MAX,
+                        blocks: 3,
+                    })
+                }
+                3 => {
+                    sidecar.sigils = Some(SigilCheckpoint::Log {
+                        records: 2,
+                        blocks: u64::MAX,
+                    })
+                }
+                _ => unreachable!(),
+            }
+            sidecar.save(&dir).unwrap();
+            let Err(error) = Ledger::<Archival>::open_for_testing(config, dir.clone()) else {
+                panic!("reopened invalid checkpoint case {case}");
+            };
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidData,
+                "case {case}: {error}"
+            );
+            for (relative, len) in &lengths {
+                assert_eq!(std::fs::metadata(dir.join(relative)).unwrap().len(), *len);
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_archival_block_boundaries_are_refused_on_open() {
+        let parent = std::env::temp_dir().join("scsv_archival_boundary_bounds_test");
+        let _ = std::fs::remove_dir_all(&parent);
+        for (case, ordinal, end) in [("out-of-bounds", 1, u64::MAX), ("descending", 0, 2)] {
+            let dir = parent.join(case);
+            let (config, _) = checkpointed_integrity_fixture(&dir);
+            let path = dir.join("sigil_blocks");
+            let mut bytes = std::fs::read(&path).unwrap();
+            // Metadata records encode height:u32, smt_root:32, end:u64.
+            let at = ordinal * (4 + 32 + 8) + 4 + 32;
+            bytes[at..at + 8].copy_from_slice(&end.to_le_bytes());
+            std::fs::write(&path, &bytes).unwrap();
+            let Err(error) = Ledger::<Archival>::open_for_testing(config, dir.clone()) else {
+                panic!("reopened archival boundaries that are {case}");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{case}: {error}");
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+        let _ = std::fs::remove_dir_all(parent);
     }
 
     /// A snapshot from before a recent spend still verifies *as historical*,

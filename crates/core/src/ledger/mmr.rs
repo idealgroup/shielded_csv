@@ -94,10 +94,11 @@ impl MMRStoreWriteOps<Digest> for &NodeStore {
 impl NodeStore {
     /// Truncate the node store to `nodes` elements. Only meaningful for the
     /// file backing (the in-memory store is never reloaded from disk).
-    fn truncate(&self, nodes: u64) {
+    fn truncate(&self, nodes: u64) -> io::Result<()> {
         if let NodeStore::File(store) = self {
-            store.truncate(nodes).expect("truncate mmr nodes");
+            store.truncate(nodes)?;
         }
+        Ok(())
     }
 }
 
@@ -131,11 +132,12 @@ impl LeafStore {
         }
     }
 
-    fn truncate(&mut self, leaves: u64) {
+    fn truncate(&mut self, leaves: u64) -> io::Result<()> {
         match self {
             LeafStore::Mem(v) => v.truncate(leaves as usize),
-            LeafStore::File(s) => s.truncate(leaves).expect("truncate mmr leaves"),
+            LeafStore::File(s) => s.truncate(leaves)?,
         }
+        Ok(())
     }
 }
 
@@ -179,6 +181,21 @@ impl MmrAccumulator {
         Self::default()
     }
 
+    pub(crate) fn check_files(dir: &Path, leaves: u64, nodes: u64) -> io::Result<()> {
+        let expected = leaves
+            .checked_mul(2)
+            .and_then(|twice| twice.checked_sub(u64::from(leaves.count_ones())));
+        if expected != Some(nodes) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "history checkpoint has inconsistent MMR leaf and node counts; \
+                 this data directory cannot be resumed — re-sync into a fresh directory",
+            ));
+        }
+        DigestFile::check_file_prefix(&dir.join("mmr_nodes"), nodes)?;
+        DigestFile::check_file_prefix(&dir.join("mmr_leaves"), leaves)
+    }
+
     /// Open (creating if absent) a disk-backed MMR under `dir`, reconstructing
     /// its size from the existing `mmr_nodes`/`mmr_leaves` files. Used by
     /// archival nodes to keep the full history on disk rather than in RAM.
@@ -206,10 +223,28 @@ impl MmrAccumulator {
 
     /// Truncate the MMR back to `leaves` leaves / `nodes` nodes, discarding
     /// anything appended past a checkpoint (crash-consistency on reopen).
-    pub fn truncate(&mut self, leaves: u64, nodes: u64) {
-        self.store.truncate(nodes);
-        self.leaves.truncate(leaves);
+    pub fn truncate(&mut self, leaves: u64, nodes: u64) -> io::Result<()> {
+        let expected_nodes = leaves
+            .checked_mul(2)
+            .and_then(|twice| twice.checked_sub(u64::from(leaves.count_ones())));
+        if expected_nodes != Some(nodes) || leaves > self.leaf_count() || nodes > self.mmr_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "history checkpoint is inconsistent with its MMR files; \
+                 this data directory cannot be resumed — re-sync into a fresh directory",
+            ));
+        }
+        // Check both files before truncating either one.
+        if let NodeStore::File(store) = &self.store {
+            store.check_prefix(nodes)?;
+        }
+        if let LeafStore::File(store) = &self.leaves {
+            store.check_prefix(leaves)?;
+        }
+        self.store.truncate(nodes)?;
+        self.leaves.truncate(leaves)?;
         self.mmr_size = nodes;
+        Ok(())
     }
 
     fn mmr(&self) -> MMR<Digest, KeccakMerge, &NodeStore> {

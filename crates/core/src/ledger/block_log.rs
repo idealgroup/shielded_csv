@@ -91,7 +91,7 @@ impl BlockLog {
         } = checkpoint;
         // A crash can leave the file a rewrite superseded (after the sidecar
         // moved on) or the one it was writing (before the sidecar did).
-        for stale in [generation.checked_sub(1), Some(generation + 1)]
+        for stale in [generation.checked_sub(1), generation.checked_add(1)]
             .into_iter()
             .flatten()
         {
@@ -167,7 +167,9 @@ impl BlockLog {
             return Ok(None);
         }
         let bytes = encode(blocks.iter())?;
-        let generation = self.generation + 1;
+        let generation = self.generation.checked_add(1).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "block log generation overflows")
+        })?;
         let mut file = File::create(path(&self.dir, generation))?;
         file.write_all(&bytes)?;
         file.sync_all()?;
@@ -190,5 +192,41 @@ impl BlockLog {
             bytes: self.bytes,
             dropped: start - self.first,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_maximum_generation_is_refused_without_overflowing() {
+        let dir = std::env::temp_dir().join("scsv_block_generation_bounds_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let checkpoint = BlockLogCheckpoint {
+            generation: u64::MAX,
+            entries: 1,
+            bytes: 1,
+            dropped: 0,
+        };
+        let Err(error) = BlockLog::open(&dir, checkpoint, 1) else {
+            panic!("a missing checkpointed generation must be refused");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        let (mut log, _) = BlockLog::open(
+            &dir,
+            BlockLogCheckpoint {
+                generation: u64::MAX,
+                ..BlockLogCheckpoint::default()
+            },
+            0,
+        )
+        .unwrap();
+        let error = log.sync(&VecDeque::new(), 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("generation overflows"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

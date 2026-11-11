@@ -69,8 +69,65 @@ impl<const N: usize> FileStore<N> {
 
     /// Truncate to `records` `N`-byte records.
     pub(super) fn truncate(&self, records: u64) -> io::Result<()> {
+        self.check_prefix(records)?;
         let file = self.file.borrow();
-        file.set_len(records * N as u64)?;
+        let bytes = records.checked_mul(N as u64).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint file length overflows",
+            )
+        })?;
+        file.set_len(bytes)?;
         file.sync_data()
+    }
+
+    /// A checkpoint may discard an uncommitted tail, but must never grow a
+    /// short file into fabricated zero records.
+    pub(super) fn check_prefix(&self, records: u64) -> io::Result<()> {
+        let bytes = records.checked_mul(N as u64).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint file length overflows",
+            )
+        })?;
+        let actual = self.file.borrow().metadata()?.len();
+        if bytes > actual {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "checkpoint requires {bytes} bytes but the file contains {actual}; \
+                     this data directory cannot be resumed — re-sync into a fresh directory"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Preflight a checkpointed file before opening any backing stores, so a
+    /// missing committed file is not recreated as an empty one on failure.
+    pub(super) fn check_file_prefix(path: &Path, records: u64) -> io::Result<()> {
+        let required = records.checked_mul(N as u64).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint file length overflows",
+            )
+        })?;
+        let actual = match std::fs::metadata(path) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && required == 0 => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error),
+        };
+        if actual < required {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "checkpointed file {} needs {required} bytes but contains {actual}; \
+                     this data directory cannot be resumed — re-sync into a fresh directory",
+                    path.display(),
+                ),
+            ));
+        }
+        Ok(())
     }
 }

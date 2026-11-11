@@ -169,6 +169,11 @@ impl Default for SigilLog {
 }
 
 impl SigilLog {
+    pub(crate) fn check_files(dir: &Path, records: u64, blocks: u64) -> io::Result<()> {
+        FileStore::<RECORD_LEN>::check_file_prefix(&dir.join(SIGILS_FILE), records)?;
+        FileStore::<BLOCK_LEN>::check_file_prefix(&dir.join(BLOCKS_FILE), blocks)
+    }
+
     /// Open (creating if absent) the disk-backed log under `dir`.
     pub fn open(dir: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
@@ -281,7 +286,14 @@ impl SigilLog {
 
     /// Truncate to `records` sigils in `blocks` blocks — the crash-consistency
     /// rollback that keeps the log in step with the history MMR.
-    pub fn truncate(&mut self, records: u64, blocks: u64) {
+    pub fn truncate(&mut self, records: u64, blocks: u64) -> io::Result<()> {
+        if records > self.len() || blocks > self.blocks() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sigil checkpoint exceeds the stored records or metadata; \
+                 this data directory cannot be resumed — re-sync into a fresh directory",
+            ));
+        }
         match &mut self.0 {
             Backing::Mem {
                 records: r,
@@ -294,10 +306,41 @@ impl SigilLog {
                 records: r,
                 blocks: b,
             } => {
-                r.truncate(records).expect("truncate sigil log");
-                b.truncate(blocks).expect("truncate sigil blocks");
+                // Validate both prefixes before trimming either file.
+                r.check_prefix(records)?;
+                b.check_prefix(blocks)?;
+                r.truncate(records)?;
+                b.truncate(blocks)?;
             }
         }
+        Ok(())
+    }
+
+    /// Validate the saved boundaries before discarding any uncheckpointed
+    /// tail. Every block must name a monotone prefix of the saved records.
+    pub(crate) fn validate_checkpoint(&self, records: u64, blocks: u64) -> io::Result<()> {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sigil checkpoint has missing records or inconsistent block boundaries; \
+                 this data directory cannot be resumed — re-sync into a fresh directory",
+            )
+        };
+        if records > self.len() || blocks > self.blocks() {
+            return Err(invalid());
+        }
+        let mut end = 0;
+        for ordinal in 0..blocks {
+            let meta = self.meta(ordinal).ok_or_else(invalid)?;
+            if meta.end < end || meta.end > records {
+                return Err(invalid());
+            }
+            end = meta.end;
+        }
+        if end != records {
+            return Err(invalid());
+        }
+        Ok(())
     }
 
     /// Whether the block boundaries account for exactly the recorded sigils:
@@ -364,7 +407,7 @@ mod tests {
         assert_eq!(log.find(&sigil(3).nullifier()), Some((1, 0, record(3))));
         assert_eq!(log.find(&sigil(9).nullifier()), None);
 
-        log.truncate(2, 1);
+        log.truncate(2, 1).unwrap();
         assert_eq!((log.len(), log.blocks()), (2, 1));
         assert!(log.is_consistent());
         assert_eq!(log.find(&sigil(3).nullifier()), None);
@@ -375,7 +418,7 @@ mod tests {
         let mut log = SigilLog::default();
         log.push_block(1, &ZERO_DIGEST, &[record(1), record(2)]);
         // Records cut without their block: the boundary no longer matches.
-        log.truncate(1, 1);
+        log.truncate(1, 1).unwrap();
         assert!(!log.is_consistent());
         assert_eq!(log.block_records(0), None);
     }
@@ -406,7 +449,7 @@ mod tests {
         );
 
         let mut reopened = reopened;
-        reopened.truncate(1, 1);
+        reopened.truncate(1, 1).unwrap();
         let after = SigilLog::open(&dir).unwrap();
         assert_eq!((after.len(), after.blocks()), (1, 1));
         std::fs::remove_dir_all(&dir).unwrap();

@@ -79,6 +79,11 @@ append is synced before the sidecar that covers it is atomically replaced,
 and `Ledger::open` truncates each file back to its checkpoint, so a crash
 reopens at the last checkpoint and the scan re-ingests what was cut. A
 checkpoint therefore writes the trail and counts, not the retained history.
+Every backing file must already contain the checkpointed prefix. A missing or
+short history or sigil file, inconsistent MMR counts, or invalid sigil-block
+boundaries makes open refuse the directory for re-sync; restore never pads a
+short file with zero records. Extra bytes after a valid checkpoint are still
+discarded as an uncommitted crash tail.
 Blocks that leave retention stay in the block log as a counted prefix until
 they outweigh the retained blocks; then the retained blocks are written to
 the next `blocks.<n+1>.log`, synced, the sidecar switched to it, and only
