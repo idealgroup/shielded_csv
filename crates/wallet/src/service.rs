@@ -1685,7 +1685,8 @@ impl WalletService {
     /// Hand sent payment `payment`'s coin proof over: the spec's payment-flow
     /// steps 5 and 6. The proof is built from the keyfile once the payment is
     /// ratcheted on, and the payment is marked delivered — or, when a courier
-    /// does not take it, `DeliveryFailed`, which nothing retries on its own.
+    /// does not take it, `DeliveryFailed`, which the service does not retry
+    /// on its own: the caller delivers again.
     /// A delivered payment can be delivered again.
     pub async fn deliver(
         &mut self,

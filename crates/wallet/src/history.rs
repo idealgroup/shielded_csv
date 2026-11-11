@@ -21,8 +21,9 @@ pub enum Direction {
 /// sigil's publication — the coin is timed and provable from then on.
 /// A sent, confirmed payment becomes `Delivered` once its proof is handed
 /// over — to a courier, a file or the platform's download — or
-/// `DeliveryFailed` when a courier delivery failed. Nothing retries a failed
-/// one on its own: the user delivers it again or hands the proof over.
+/// `DeliveryFailed` when a courier delivery failed. The service does not
+/// retry a failed one on its own: the caller delivers it again (the web
+/// app's background cycle does) or the user hands the proof over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     Pending,
