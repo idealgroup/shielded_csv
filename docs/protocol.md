@@ -47,6 +47,47 @@ grouped; "5c04" carried an anchor per sigil, "5c03" a stored Schnorr challenge,
 "5c02" was the SHA-256-hashed v2), so scanners of
 different versions never see each other's publications.
 
+On Bitcoin a bundle travels in one of two **carriers**
+(`crates/node/src/da/{annex,envelope}.rs`), chosen per node by `da_publish`:
+
+- `annex` (the default): the input-0 Taproot annex of one key-path spend,
+  `0x50 ‖ 0x00 ‖ bundle`. Mutinynet relays it; Bitcoin Core does not relay a
+  transaction with an annex.
+- `witness`: a commit-reveal pair. The commit pays to a Taproot output whose
+  only leaf is the envelope `<key> OP_CHECKSIG OP_FALSE OP_IF "glass" <bundle>
+  OP_ENDIF`, the bundle split into pushes of at most 520 bytes (none when
+  empty), with the DA funding key as both `<key>` and internal key. The reveal
+  spends it by script path, so the leaf script in its input-0 witness carries
+  the bundle. The publisher broadcasts both at once, the reveal spending the
+  unconfirmed commit output; the commit holds only the reveal's fee and a dust
+  output and returns the rest as change, so a reveal that never relays strands
+  only that output.
+
+Either way the transaction carrying the bundle — the annex transaction, or the
+reveal — is the one whose `nSequence` is ground to the marker, and the one the
+DA handle (`AnnexId`, named for the first carrier) and the publication index
+name. A scanner reads input 0 of every marker transaction: the annex if it has
+the framing above, else the leaf script if it is exactly the envelope (any
+32-byte key). It extracts the same bundle bytes from either, and everything
+after — the order of bundles within a block, ingest, the publication index — is
+unchanged by which carrier brought them. A node reads both carriers whatever it
+publishes in.
+
+Reading the witness carrier is an ingest-rule change, so it bumped
+`CONSENSUS_VERSION` from 1 to 2 (`crates/core/src/parameters.rs`); the marker
+stays "5c05", since the bundle encoding and the annex framing are unchanged
+and every annex publication is just as valid under version 2. A version-1 node
+and a version-2 node scanning the same marker diverge from the first block in
+which the pinned publisher's bundle reaches the chain only in a reveal, or in a
+reveal earlier than in an annex — which anyone can arrange by copying a signed
+bundle into an envelope. The version makes that divergence refused rather than
+silent ([consensus](consensus.md#consensus-version)): a node refuses a data
+directory written under version 1 (exit 65), wallets refuse a validator root,
+proof or publisher on the other version, and nodes relay no signature across
+it. The protocol has no users yet, so a re-sync is the whole migration; a
+re-synced node starts scanning at the DA tip, as every fresh node does, so the
+ledger history it built under version 1 is not rebuilt.
+
 The payload inside a bundle is a **sigil**: an **account-state transition**
 (`crates/core/src/claim/sigil/mod.rs`). It carries the **nullifier** of the state it spends —
 the old ephemeral x-only pubkey `P` — a **commitment to the account state being

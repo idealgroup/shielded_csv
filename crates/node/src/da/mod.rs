@@ -1,9 +1,10 @@
 //! Data-availability layer for published nullifiers.
 //!
 //! The [`NullifierDa`] trait abstracts over the underlying backend (Bitcoin
-//! signet via Taproot annexes, etc.).
+//! signet via Taproot annexes or commit-reveal witnesses, etc.).
 
 pub mod annex;
+pub mod envelope;
 pub mod memory;
 pub mod network;
 

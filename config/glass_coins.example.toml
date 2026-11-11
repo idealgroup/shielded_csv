@@ -23,6 +23,13 @@ max_anchor_age = 100
 # data directory written under another (exit 65); wallets ignore it.
 marker = "5c05"
 
+# Where the publisher puts its bundles on a Bitcoin DA (da = "mutinynet"):
+# annex | witness. "annex" writes each bundle into the Taproot annex of one
+# transaction, which Mutinynet relays but Bitcoin Core does not; "witness"
+# writes it into the witness of a commit-reveal pair, which Bitcoin Core relays.
+# Every node reads both, whatever it publishes in.
+#da_publish = "annex"
+
 # Funded secret key (hex, 32 bytes); required for da = "mutinynet". Testnet keys only!
 #secret = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
 

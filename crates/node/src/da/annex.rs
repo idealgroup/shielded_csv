@@ -22,21 +22,30 @@
 //!
 //! A non-empty annex is non-standard in Bitcoin Core; Mutinynet's node runs
 //! `-acceptnonstdtxn`, so `https://mutinynet.com/api` relays these out of the
-//! box.
+//! box. Where an annex does not relay, [`Carrier::Witness`] publishes in a
+//! commit-reveal pair instead (see [`envelope`]): a commit paying to the
+//! envelope's Taproot output, and a reveal spending it by script path whose
+//! input-0 witness carries the payload. The reveal is what is mined to the
+//! marker and what the handle names. The scanner reads either carrier,
+//! whichever this node publishes in, and yields the same payload bytes; the
+//! module and its types keep the annex's name.
 //!
 //! [annex]: https://github.com/bitcoin/bips/blob/master/bip-0341.mediawiki
+//! [`envelope`]: super::envelope
 
+use super::envelope;
 use super::network::BitcoinNetwork;
 use super::{NullifierDa, NullifierScanner, ScannedBlock};
 use ::bitcoin::{
-    Address, Amount, BlockHash, OutPoint, ScriptBuf, Sequence, TapSighashType, Transaction, TxIn,
-    TxOut, Txid, Weight, Witness,
+    Address, Amount, BlockHash, OutPoint, ScriptBuf, Sequence, TapLeafHash, TapSighashType,
+    Transaction, TxIn, TxOut, Txid, Weight, Witness,
     absolute::LockTime,
     hashes::Hash,
     key::TapTweak,
     locktime::absolute::Height,
     secp256k1::{self, SECP256K1, SecretKey, XOnlyPublicKey},
     sighash::{Annex, Prevouts, SighashCache},
+    taproot::{ControlBlock, LeafVersion, TaprootBuilder},
     transaction::Version,
 };
 use std::time::Duration;
@@ -51,7 +60,9 @@ const ANNEX_DATA_TAG: u8 = 0x00;
 /// Max nonce values tried when mining the txid marker prefix.
 const MAX_MINING_ATTEMPTS: u32 = 1_000_000;
 
-/// Maximum payload size; keeps the tx well under the block weight limit.
+/// Maximum payload size; keeps the tx well under the block weight limit, and
+/// a reveal (whose pushes add 3 bytes per 520) under the 400 000 WU standard
+/// transaction weight.
 const MAX_DATA_LEN: usize = 360_000;
 
 // A full bundle fits even when every sigil opens its own anchor group: a
@@ -61,7 +72,19 @@ const _: () = assert!(96 + 161 * crate::publisher::MAX_BUNDLE_SIGILS <= MAX_DATA
 /// Witness weight of a plain Taproot key-path spend input (stack count + sig).
 const KEY_SPEND_WITNESS_WEIGHT: Weight = Weight::from_wu(66);
 
-/// Identifies an annex publication by the transaction that carries it.
+/// Where a publication carries its payload: the `da_publish` setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Carrier {
+    /// In the input-0 annex of one transaction (`da_publish = "annex"`).
+    #[default]
+    Annex,
+    /// In the input-0 witness of a reveal transaction spending a commit's
+    /// envelope output (`da_publish = "witness"`), which Bitcoin Core relays.
+    Witness,
+}
+
+/// Identifies a publication by the transaction that carries it: the annex
+/// transaction, or the reveal.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AnnexId(pub Txid);
 
@@ -78,7 +101,8 @@ impl core::fmt::Display for AnnexId {
 pub struct Publication {
     /// Handle locating the publication (its transaction).
     pub handle: AnnexId,
-    /// The recovered payload (annex contents after the framing header).
+    /// The recovered payload (annex contents after the framing header, or the
+    /// envelope's data pushes).
     pub data: Vec<u8>,
 }
 
@@ -145,6 +169,9 @@ pub struct AnnexDa {
     /// Decoded prefix that publication txids must start with. Empty disables
     /// nSequence mining.
     marker_prefix: Vec<u8>,
+    /// Where [`publish`](NullifierDa::publish) puts the payload; the scanner
+    /// reads both.
+    carrier: Carrier,
     /// Serializes [`publish`](NullifierDa::publish): concurrent calls on this
     /// instance would each spend the same UTXO and build conflicting
     /// double-spends, so publishing must happen one at a time.
@@ -158,6 +185,7 @@ impl AnnexDa {
         secret_key: SecretKey,
         backend: BitcoinNetwork,
         marker_prefix: &str,
+        carrier: Carrier,
     ) -> Result<Self, DaError> {
         let marker_prefix = hex::decode(marker_prefix).map_err(DaError::InvalidMarkerPrefix)?;
         let kp = secp256k1::Keypair::from_secret_key(SECP256K1, &secret_key);
@@ -167,6 +195,7 @@ impl AnnexDa {
             backend,
             descriptor: format!("tr({})", hex::encode(xonly.serialize())),
             marker_prefix,
+            carrier,
             publish_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -262,9 +291,119 @@ impl AnnexDa {
         Ok(tx)
     }
 
-    async fn broadcast(&self, tx: &Transaction) -> Result<AnnexId, DaError> {
-        self.backend.broadcast(tx).await?;
-        Ok(AnnexId(tx.compute_txid()))
+    /// Build and sign the commit-reveal pair carrying `data` in the reveal's
+    /// input-0 witness (see [`envelope`]). The commit spends `utxos` to the
+    /// envelope's Taproot output, holding just the reveal's fee and a dust
+    /// output, and returns the rest to the publisher address as change. The
+    /// reveal spends the envelope output by script path back to the publisher
+    /// address; if `marker_prefix` is set, its `nSequence` is mined until its
+    /// txid starts with that prefix. Both pay 1 sat/vB. A reveal that never
+    /// relays therefore strands only the envelope output, and the next
+    /// publish spends the commit's change.
+    fn build_commit_reveal(
+        &self,
+        data: &[u8],
+        utxos: Vec<(OutPoint, u64)>,
+    ) -> Result<(Transaction, Transaction), DaError> {
+        if utxos.is_empty() {
+            return Err(DaError::InsufficientFunds);
+        }
+
+        let keypair = secp256k1::Keypair::from_secret_key(SECP256K1, &self.secret_key);
+        let (xonly, _) = XOnlyPublicKey::from_keypair(&keypair);
+        let publisher_spk = self.address().script_pubkey();
+        let total_sats = utxos
+            .iter()
+            .try_fold(0u64, |acc, (_, s)| acc.checked_add(*s))
+            .ok_or(DaError::InsufficientFunds)?;
+
+        // The envelope is the only leaf; the internal key is the funding key,
+        // which can also take the output back by key path.
+        let script = envelope::script(&xonly, data);
+        let spend_info = TaprootBuilder::new()
+            .add_leaf(0, script.clone())
+            .expect("a single leaf at depth 0")
+            .finalize(SECP256K1, xonly)
+            .expect("a single-leaf tree is complete");
+        let control_block = spend_info
+            .control_block(&(script.clone(), LeafVersion::TapScript))
+            .expect("the leaf is in the tree");
+        let envelope_spk = ScriptBuf::new_p2tr(SECP256K1, xonly, spend_info.merkle_root());
+
+        // The reveal's previous output is filled in once the commit's txid is
+        // known; its size does not depend on it.
+        let mut reveal = Transaction {
+            // Version 1, as for the annex transaction: the reveal's nSequence
+            // is ground for the marker.
+            version: Version(1),
+            lock_time: LockTime::Blocks(Height::ZERO),
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: publisher_spk.minimal_non_dust(),
+                script_pubkey: publisher_spk.clone(),
+            }],
+        };
+        let envelope_out = TxOut {
+            value: reveal.output[0].value
+                + Amount::from_sat(reveal_min_fee(&reveal, &script, &control_block)),
+            script_pubkey: envelope_spk,
+        };
+
+        let mut commit = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::Blocks(Height::ZERO),
+            input: utxos
+                .iter()
+                .map(|(op, _)| TxIn {
+                    previous_output: *op,
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                    witness: Witness::new(),
+                })
+                .collect(),
+            output: vec![
+                envelope_out.clone(),
+                TxOut {
+                    value: Amount::ZERO,
+                    script_pubkey: publisher_spk.clone(),
+                },
+            ],
+        };
+        let change = total_sats
+            .checked_sub(commit_min_fee(&commit))
+            .and_then(|rest| rest.checked_sub(envelope_out.value.to_sat()))
+            .ok_or(DaError::InsufficientFunds)?;
+        commit.output[1].value = Amount::from_sat(change);
+
+        let prev_outs: Vec<TxOut> = utxos
+            .iter()
+            .map(|(_, sats)| TxOut {
+                value: Amount::from_sat(*sats),
+                script_pubkey: publisher_spk.clone(),
+            })
+            .collect();
+        for idx in 0..prev_outs.len() {
+            taproot_key_spend_sign(&mut commit, idx, &prev_outs, None, &keypair);
+        }
+
+        reveal.input[0].previous_output = OutPoint::new(commit.compute_txid(), 0);
+        if !mine_nsequence(&mut reveal, &self.marker_prefix, MAX_MINING_ATTEMPTS) {
+            return Err(DaError::MarkerNotFound);
+        }
+        taproot_script_spend_sign(
+            &mut reveal,
+            &envelope_out,
+            &script,
+            &control_block,
+            &keypair,
+        );
+
+        Ok((commit, reveal))
     }
 
     /// Poll until the backend has ingested `txid` — it is in the mempool or
@@ -291,14 +430,13 @@ impl AnnexDa {
     }
 
     /// Gather the publisher's UTXOs and build the signed publication
-    /// transaction carrying `data` in its input-0 annex, without broadcasting.
-    /// [`publish`] is this followed by [`broadcast`]; callers that need the
-    /// signed tx first (e.g. to inspect or manually push it) can build here and
-    /// broadcast separately.
+    /// transactions carrying `data`, in broadcast order, without broadcasting:
+    /// the annex transaction, or the commit and its reveal, as the carrier
+    /// says. The last one is the publication. [`publish`] is this followed by
+    /// a broadcast of each.
     ///
     /// [`publish`]: NullifierDa::publish
-    /// [`broadcast`]: AnnexDa::broadcast
-    async fn build_publication_tx(&self, data: &[u8]) -> Result<Transaction, DaError> {
+    async fn build_publication_txs(&self, data: &[u8]) -> Result<Vec<Transaction>, DaError> {
         if data.len() > MAX_DATA_LEN {
             return Err(DaError::DataTooLarge {
                 len: data.len(),
@@ -314,9 +452,15 @@ impl AnnexDa {
         // Assumes sequential publishing — a second publish before this
         // tx is visible would double-spend the same inputs.
         let utxos = self.fetch_utxo_outpoints().await?;
-        // build_annex_tx returns InsufficientFunds if utxos are empty or don't
+        // Both builders return InsufficientFunds if utxos are empty or don't
         // cover the fee.
-        self.build_annex_tx(data, utxos)
+        match self.carrier {
+            Carrier::Annex => Ok(vec![self.build_annex_tx(data, utxos)?]),
+            Carrier::Witness => {
+                let (commit, reveal) = self.build_commit_reveal(data, utxos)?;
+                Ok(vec![commit, reveal])
+            }
+        }
     }
 }
 
@@ -432,8 +576,14 @@ impl NullifierDa for AnnexDa {
         // it until esplora has ingested the tx, so the next publish sees the
         // spend (and our unconfirmed change) and chains off it.
         let _guard = self.publish_lock.lock().await;
-        let tx = self.build_publication_tx(data).await?;
-        let id = self.broadcast(&tx).await?;
+        let txs = self.build_publication_txs(data).await?;
+        // A reveal is broadcast right after its commit, spending the
+        // unconfirmed envelope output: an ordinary parent and child, which
+        // needs no package relay.
+        for tx in &txs {
+            self.backend.broadcast(tx).await?;
+        }
+        let id = AnnexId(txs.last().expect("at least one transaction").compute_txid());
         self.wait_until_ingested(id.0).await?;
         Ok(id)
     }
@@ -537,14 +687,23 @@ fn txid_matches_marker(txid: &Txid, marker: &[u8]) -> bool {
     bytes.starts_with(marker)
 }
 
-/// Recover our payload from a transaction's input-0 annex, if it carries our
-/// framing (`ANNEX_PREFIX || ANNEX_DATA_TAG || data`). Returns `None` for
-/// anything else. Publications are identified by their txid marker prefix (see
-/// the scanner); the annex itself is unversioned.
+/// Recover our payload from a transaction's input 0: its annex, if it carries
+/// our framing (`ANNEX_PREFIX || ANNEX_DATA_TAG || data`), else its leaf
+/// script, if that is our [`envelope`]. Returns `None` for anything else.
+/// Publications are identified by their txid marker prefix (see the scanner);
+/// neither carrier is versioned itself.
 fn extract_payload(tx: &Transaction) -> Option<Vec<u8>> {
-    let annex = tx.input.first()?.witness.taproot_annex()?;
-    let (header, payload) = annex.split_at_checked(2)?;
-    (header[0] == ANNEX_PREFIX && header[1] == ANNEX_DATA_TAG).then(|| payload.to_vec())
+    let witness = &tx.input.first()?.witness;
+    let annex = witness.taproot_annex().and_then(|annex| {
+        let (header, payload) = annex.split_at_checked(2)?;
+        (header[0] == ANNEX_PREFIX && header[1] == ANNEX_DATA_TAG).then(|| payload.to_vec())
+    });
+    annex.or_else(|| {
+        let leaf = witness
+            .taproot_leaf_script()
+            .filter(|leaf| leaf.version == LeafVersion::TapScript)?;
+        envelope::payload(leaf.script)
+    })
 }
 
 /// Sign every input of `tx` as a Taproot key-path spend. Input 0 carries the
@@ -594,6 +753,35 @@ fn taproot_key_spend_sign(
     }
 }
 
+/// Sign input 0 of `tx` as a script-path spend of `prev_out` through the
+/// envelope leaf `script`, populating its witness with the Schnorr signature,
+/// the script and its control block. The leaf checks the untweaked key.
+fn taproot_script_spend_sign(
+    tx: &mut Transaction,
+    prev_out: &TxOut,
+    script: &ScriptBuf,
+    control_block: &ControlBlock,
+    keypair: &secp256k1::Keypair,
+) {
+    let leaf_hash = TapLeafHash::from_script(script, LeafVersion::TapScript);
+    let mut cache = SighashCache::new(tx);
+    let sighash = cache
+        .taproot_script_spend_signature_hash(
+            0,
+            &Prevouts::All(std::slice::from_ref(prev_out)),
+            leaf_hash,
+            TapSighashType::Default,
+        )
+        .unwrap();
+    let msg = secp256k1::Message::from_digest_slice(&sighash[..]).unwrap();
+    let sig = SECP256K1.sign_schnorr(&msg, keypair);
+    let witness = cache.witness_mut(0).unwrap();
+    witness.clear();
+    witness.push(sig.as_ref());
+    witness.push(script.as_bytes());
+    witness.push(control_block.serialize());
+}
+
 /// Mine `tx`'s `nSequence` (input 0) until its txid begins with
 /// `target_prefix`, leaving the matching sequence in place. If `target_prefix`
 /// is empty, returns immediately with `nSequence` untouched.
@@ -639,6 +827,31 @@ fn annex_min_fee(tx: &Transaction, annex_len: usize) -> u64 {
     weight.div_ceil(4)
 }
 
+/// Minimum fee (at 1 sat/vB) for the commit transaction, passed with empty
+/// witnesses like [`annex_min_fee`]: every input a plain key-path spend.
+fn commit_min_fee(tx: &Transaction) -> u64 {
+    let weight = tx.weight().to_wu()
+        + 2 // segwit marker + flag
+        + KEY_SPEND_WITNESS_WEIGHT.to_wu() * tx.input.len() as u64;
+    weight.div_ceil(4)
+}
+
+/// Minimum fee (at 1 sat/vB) for the reveal transaction, passed with an empty
+/// witness: its single input spends the envelope leaf `script` by script path.
+fn reveal_min_fee(tx: &Transaction, script: &ScriptBuf, control_block: &ControlBlock) -> u64 {
+    let script_len = script.len() as u64;
+    let control_len = control_block.size() as u64;
+    let mut weight = tx.weight().to_wu();
+    weight += 2; // segwit marker + flag, 1 WU each
+    // 1 (stack count=3) + 1 (sig len) + 64 (sig)
+    //   + compact_size(script_len) + script_len
+    //   + compact_size(control_len) + control_len
+    weight += 1 + 1 + 64;
+    weight += compact_size_len(script_len) + script_len;
+    weight += compact_size_len(control_len) + control_len;
+    weight.div_ceil(4)
+}
+
 /// Byte length of a Bitcoin compact-size (varint) encoding of `n`.
 fn compact_size_len(n: u64) -> u64 {
     if n < 253 {
@@ -678,6 +891,7 @@ pub(crate) mod test_support {
                 shared_test_key(),
                 BitcoinNetwork::mutinynet_esplora().expect("hosted esplora URL validates"),
                 "4242",
+                Carrier::Annex,
             )
             .expect("config validates")
         });
@@ -703,6 +917,7 @@ mod tests {
             test_key(),
             BitcoinNetwork::regtest(crate::da::network::RpcConfig::new("http://127.0.0.1:18443")),
             marker_prefix,
+            Carrier::Annex,
         )
         .unwrap()
     }
@@ -801,6 +1016,117 @@ mod tests {
         assert!(txid.to_string().starts_with("ab"), "displayed txid: {txid}");
         assert!(txid_matches_marker(&txid, &[0xab]));
         assert!(!txid_matches_marker(&txid, &[0xff]));
+    }
+
+    /// The commit-reveal pair: the reveal spends the commit's envelope output
+    /// by script path, under a valid signature and control block, and carries
+    /// the payload byte for byte; each fee estimate equals its signed
+    /// transaction's vsize, as for the annex transaction.
+    #[test]
+    fn commit_reveal_roundtrips_payload_and_fees() {
+        use ::bitcoin::taproot::ControlBlock;
+
+        let da = offline_da("");
+        let keypair = secp256k1::Keypair::from_secret_key(SECP256K1, &test_key());
+        let (xonly, _) = XOnlyPublicKey::from_keypair(&keypair);
+
+        for &size in &[0usize, 100, 520, 521, 1500, 5000] {
+            for &n_inputs in &[1usize, 3] {
+                let data: Vec<u8> = (0..size).map(|i| i as u8).collect();
+                let utxos = fake_utxos(n_inputs);
+                let total: u64 = utxos.iter().map(|(_, s)| *s).sum();
+                let (commit, reveal) = da.build_commit_reveal(&data, utxos).expect("build");
+
+                let envelope_out = &commit.output[0];
+                let commit_fee =
+                    total - envelope_out.value.to_sat() - commit.output[1].value.to_sat();
+                assert_eq!(
+                    commit_fee,
+                    commit.weight().to_vbytes_ceil(),
+                    "commit, {size} B"
+                );
+                assert!(commit.input.iter().all(|i| i.witness.len() == 1));
+                let reveal_fee = envelope_out.value.to_sat() - reveal.output[0].value.to_sat();
+                assert_eq!(
+                    reveal_fee,
+                    reveal.weight().to_vbytes_ceil(),
+                    "reveal, {size} B"
+                );
+                assert_eq!(reveal.output[0].script_pubkey, da.address().script_pubkey());
+
+                assert_eq!(
+                    reveal.input[0].previous_output,
+                    OutPoint::new(commit.compute_txid(), 0)
+                );
+                assert_eq!(extract_payload(&reveal), Some(data.clone()));
+                assert_eq!(extract_payload(&commit), None);
+
+                // The script path opens the commit's output, and the leaf's
+                // key signed the reveal.
+                let witness = &reveal.input[0].witness;
+                let script = witness
+                    .taproot_leaf_script()
+                    .expect("a script-path spend")
+                    .script;
+                let control_block = ControlBlock::decode(&witness[2]).expect("control block");
+                let output_key =
+                    XOnlyPublicKey::from_slice(&envelope_out.script_pubkey.as_bytes()[2..])
+                        .expect("P2TR output key");
+                assert!(control_block.verify_taproot_commitment(SECP256K1, output_key, script));
+                let sighash = SighashCache::new(&reveal)
+                    .taproot_script_spend_signature_hash(
+                        0,
+                        &Prevouts::All(std::slice::from_ref(envelope_out)),
+                        TapLeafHash::from_script(script, LeafVersion::TapScript),
+                        TapSighashType::Default,
+                    )
+                    .unwrap();
+                let msg = secp256k1::Message::from_digest_slice(&sighash[..]).unwrap();
+                let sig = secp256k1::schnorr::Signature::from_slice(&witness[0]).unwrap();
+                SECP256K1
+                    .verify_schnorr(&sig, &msg, &xonly)
+                    .expect("reveal signature verifies");
+            }
+        }
+    }
+
+    /// Mining grinds the reveal's txid, the one a scanner fetches, to the
+    /// marker.
+    #[test]
+    fn reveal_txid_is_mined_to_marker() {
+        let da = offline_da("ab");
+
+        let (_, reveal) = da
+            .build_commit_reveal(b"hello", fake_utxos(1))
+            .expect("build");
+        let txid = reveal.compute_txid();
+        assert!(txid.to_string().starts_with("ab"), "displayed txid: {txid}");
+        assert!(txid_matches_marker(&txid, &[0xab]));
+    }
+
+    /// The scanner's extraction reads the same bytes from either carrier, and
+    /// nothing from a script-path spend of any other leaf.
+    #[test]
+    fn extract_payload_reads_both_carriers() {
+        let da = offline_da("");
+        let payload = [0x42u8; 1500];
+
+        let annex = da.build_annex_tx(&payload, fake_utxos(1)).expect("build");
+        let (_, reveal) = da
+            .build_commit_reveal(&payload, fake_utxos(1))
+            .expect("build");
+        assert_eq!(extract_payload(&annex).as_deref(), Some(&payload[..]));
+        assert_eq!(extract_payload(&reveal).as_deref(), Some(&payload[..]));
+
+        // The same spend with another leaf script in place of the envelope.
+        let mut other = reveal.clone();
+        let parts: Vec<Vec<u8>> = other.input[0].witness.iter().map(<[u8]>::to_vec).collect();
+        let plain = ::bitcoin::script::Builder::new()
+            .push_opcode(::bitcoin::opcodes::OP_TRUE)
+            .into_script();
+        other.input[0].witness =
+            Witness::from_slice(&[&parts[0][..], plain.as_bytes(), &parts[2][..]]);
+        assert_eq!(extract_payload(&other), None);
     }
 
     /// Full round-trip against Mutinynet: publish a payload, wait for it to be
@@ -902,6 +1228,7 @@ mod tests {
             super::test_support::shared_test_key(),
             BitcoinNetwork::mutinynet_rpc(config),
             "4242",
+            Carrier::Annex,
         )
         .expect("config validates");
         println!("publisher address: {}", da.address());
@@ -943,7 +1270,8 @@ mod tests {
 
     /// End-to-end publish + scan against a local `bitcoind -regtest` via the
     /// [`BitcoinNetwork::Regtest`] RPC backend: mine funds to the publisher,
-    /// publish an annex payload, mine a block, scan it back.
+    /// publish one payload in an annex and another in a commit-reveal witness,
+    /// mine a block, and scan both back from it.
     ///
     /// Also exercises the watch-only wallet setup with a full rescan
     /// (`ImportRescan::Full`): the coinbase funds land *before* the wallet
@@ -971,9 +1299,17 @@ mod tests {
         let config = RpcConfig::new(RPC_URL)
             .with_auth(auth())
             .with_rescan(ImportRescan::Full);
-        let da = AnnexDa::new(test_key(), BitcoinNetwork::regtest(config), "4242")
-            .expect("config validates");
-        let address = da.address();
+        let da = |carrier| {
+            AnnexDa::new(
+                test_key(),
+                BitcoinNetwork::regtest(config.clone()),
+                "4242",
+                carrier,
+            )
+            .expect("config validates")
+        };
+        let (annex_da, witness_da) = (da(Carrier::Annex), da(Carrier::Witness));
+        let address = annex_da.address();
         println!("regtest publisher address: {address}");
 
         // Fund the publisher: 101 blocks so the first coinbase matures.
@@ -982,19 +1318,26 @@ mod tests {
             .generate_to_address(101, &address)
             .expect("mine funding blocks (is bitcoind -regtest running?)");
 
-        let start_tip = da.backend().tip_height().await.expect("tip height");
+        let start_tip = annex_da.backend().tip_height().await.expect("tip height");
 
-        let payload = b"regtest round-trip from glass_coins";
-        let id = da.publish(payload).await.expect("publish");
-        println!("published {id}");
+        let in_annex = b"regtest round-trip from glass_coins".to_vec();
+        let in_witness = vec![0x5c; 1500];
+        let annex_id = annex_da.publish(&in_annex).await.expect("publish annex");
+        println!("published {annex_id} in an annex");
+        // Chains off the annex transaction's unconfirmed change.
+        let reveal_id = witness_da
+            .publish(&in_witness)
+            .await
+            .expect("publish commit-reveal");
+        println!("published {reveal_id} in a reveal");
 
-        // Confirm the publication and scan it back.
+        // Confirm both publications in one block and scan them back.
         miner
             .generate_to_address(1, &address)
             .expect("mine confirmation block");
 
-        let found = tokio::time::timeout(Duration::from_secs(60), async {
-            let mut scanner = da.scanner(start_tip + 1);
+        let block = tokio::time::timeout(Duration::from_secs(60), async {
+            let mut scanner = annex_da.scanner(start_tip + 1);
             loop {
                 let block = scanner.next_block().await.expect("scan");
                 println!(
@@ -1003,17 +1346,23 @@ mod tests {
                     block.hash,
                     block.publications.len()
                 );
-                if let Some(p) = block.publications.into_iter().find(|p| p.handle.0 == id.0) {
-                    break p;
+                if !block.publications.is_empty() {
+                    break block;
                 }
             }
         })
         .await
-        .expect("publication did not appear within the timeout");
+        .expect("publications did not appear within the timeout");
 
+        let scanned: Vec<_> = block
+            .publications
+            .iter()
+            .map(|p| (p.handle.0, p.data.clone()))
+            .collect();
         assert_eq!(
-            found.data, payload,
-            "scanned payload matches what we published"
+            scanned,
+            [(annex_id.0, in_annex), (reveal_id.0, in_witness)],
+            "one block carries both publications, in transaction order"
         );
     }
 }

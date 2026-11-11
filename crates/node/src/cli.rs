@@ -41,6 +41,7 @@ use glass_core::archive::Archive;
 
 use crate::config::Config;
 use crate::courier::{self, CourierLimits, CourierStore};
+use crate::da::annex::Carrier;
 use crate::da::memory::MemoryDa;
 use crate::da::{NullifierDa, NullifierScanner, ScannedBlock};
 use crate::explorer;
@@ -87,6 +88,10 @@ pub struct NodeArgs {
     /// txid marker prefix (hex); empty disables it.
     #[arg(long)]
     marker: Option<String>,
+    /// Where the publisher puts its bundles on a Bitcoin DA: `annex`
+    /// (default) or `witness` (commit-reveal). The node reads both.
+    #[arg(long)]
+    da_publish: Option<String>,
     /// The root-signing key (hex) of the validator service; unset uses the
     /// fixed demo key.
     #[arg(long)]
@@ -103,6 +108,8 @@ struct Settings {
     secret: Option<String>,
     /// The DA txid marker (hex), persisted with the ledger.
     marker: &'static str,
+    /// Where the publisher puts its bundles on a Bitcoin DA.
+    carrier: Carrier,
     publisher: Option<PublisherSettings>,
     vrpc: Option<VrpcSettings>,
     archive: Option<ArchiveSettings>,
@@ -276,12 +283,21 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     let consensus = Consensus::new(max_anchor_age, uniqueness_window);
     consensus.check_bounds()?;
 
+    let carrier = match opts.da_publish.or(file.da_publish).as_deref() {
+        None | Some("annex") => Carrier::Annex,
+        Some("witness") => Carrier::Witness,
+        Some(other) => {
+            anyhow::bail!("unknown da_publish `{other}`, expected `annex` or `witness`")
+        }
+    };
+
     let settings = Settings {
         da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
         consensus,
         publisher_key,
         secret: opts.secret.or(file.secret),
         marker: opts.marker.or(file.marker).unwrap_or_default().leak(),
+        carrier,
         publisher: file
             .publisher
             .enable
@@ -1216,6 +1232,7 @@ async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
         secret_key,
         backend,
         settings.marker,
+        settings.carrier,
     )?));
 
     let services = build_services(&settings, da)?;
@@ -1258,6 +1275,7 @@ mod tests {
             publisher_key: test_publisher().public(),
             secret: None,
             marker: "",
+            carrier: Carrier::Annex,
             publisher: None,
             vrpc: Some(VrpcSettings {
                 addr: String::new(),
