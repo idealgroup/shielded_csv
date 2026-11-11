@@ -939,6 +939,15 @@ function pendingGift() {
   }
 }
 
+// Where a gift stands, read from the ledger and the courier alone (no
+// account is made, nothing is stored): `{ status, amount }`, `status`
+// "claimed", "ready" (its coin proof is at the courier, for `amount`) or
+// "not_ready".
+async function giftStatus(secret) {
+  await ensureReady();
+  return GlassWallet.gift_status({ ...network, courier: DEFAULT_COURIER }, secret);
+}
+
 const claiming = new Map();
 
 // Sweep the gift `secret` into the open wallet and credit it. `onProgress`
@@ -958,6 +967,22 @@ function claimGift(secret, onProgress = () => {}) {
 
 async function sweepGift(secret, onProgress) {
   await ensureReady();
+  // A gift swept already is not swept again, unless the sweep is this
+  // browser's own, still being delivered: its account's keyfile is kept
+  // until then, and finishing it is what the sweep does.
+  const resuming = (() => {
+    try {
+      return localStorage.getItem(`glass_gift_${GlassWallet.gift_address(secret)}`) !== null;
+    } catch {
+      return false;
+    }
+  })();
+  if (!resuming && (await giftStatus(secret).catch(() => null))?.status === "claimed") {
+    try {
+      localStorage.removeItem(PENDING_GIFT_KEY);
+    } catch {}
+    return { alreadyReceived: true };
+  }
   try {
     localStorage.setItem(PENDING_GIFT_KEY, secret);
   } catch {}
@@ -1016,6 +1041,7 @@ export {
   transferCount,
   createWallet,
   faucetRequest,
+  giftStatus,
   giveGift,
   isGiftSecret,
   pendingGift,

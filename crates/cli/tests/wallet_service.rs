@@ -29,7 +29,7 @@ use glass_wallet::courier::Announcement;
 use glass_wallet::publisher::PublisherStatus;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
-    ANNOUNCEMENTS_KEPT, Binding, Delivered, Destination, Error, Event, Gift, Handoff,
+    ANNOUNCEMENTS_KEPT, Binding, Delivered, Destination, Error, Event, Gift, GiftStatus, Handoff,
     LedgerStateAdvance, Origin, REQUESTS_KEPT, RatchetOutcome, Recipient, Source,
 };
 use glass_wallet::storage::{MemoryStorage, Storage};
@@ -2152,6 +2152,19 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
     // The gift is an ordinary payment of Alice's, to the gift account's address.
     assert_eq!(alice.history()[0].coin_code().recipient, gift.address.0);
 
+    // Its status is read with no account: the coin proof waits at the courier.
+    let status = async |network: &Network, gift: &Gift| {
+        WalletService::gift_status(network, ReqwestTransport::shared(), gift).await
+    };
+    assert_eq!(
+        status(&network, &gift).await.unwrap(),
+        GiftStatus::Ready { amount: Value(4) }
+    );
+    assert_eq!(
+        status(&network, &Gift::generate()).await.unwrap(),
+        GiftStatus::NotReady
+    );
+
     // The secret alone names the account: its address and a wallet for it.
     assert_eq!(Gift::from_secret(&gift.secret).unwrap(), gift);
     assert!(matches!(Gift::from_secret("not hex"), Err(Error::BadGift)));
@@ -2174,6 +2187,7 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
     assert!(swept.delivered);
     assert_eq!(gifted.balance(), Value(0));
     assert_eq!(gifted.history().len(), 2);
+    assert_eq!(status(&network, &gift).await.unwrap(), GiftStatus::Claimed);
 
     // Bob's wallet takes the coin as any payment, and is the one it was.
     let receipts = bob.receive(Origin::Courier).await.unwrap();
@@ -2205,6 +2219,31 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
         Err(Error::AlreadySwept)
     ));
     assert!(again.history().is_empty());
+
+    // Under a validator the wallet does not pin the inclusion proof shows
+    // nothing: the sweep is an error to try again, not "received", and
+    // neither it nor the status says the gift is gone.
+    let rogue = Network {
+        validator: Some(ValidatorKey::new(SecretKey::from_slice(&[6u8; 32]).unwrap()).public()),
+        ..network.clone()
+    };
+    let mut doubted = WalletService::open_gift(
+        rogue.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        &gift,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        doubted.sweep(&to, Duration::ZERO, |_| async {}).await,
+        Err(Error::UntrustedRoot | Error::WrongValidator { .. } | Error::Unattested)
+    ));
+    assert!(doubted.history().is_empty());
+    assert!(matches!(
+        status(&rogue, &gift).await,
+        Err(Error::UntrustedRoot | Error::WrongValidator { .. } | Error::Unattested)
+    ));
 
     // An account nobody paid has nothing to sweep.
     let mut empty = account(&Gift::generate()).await;

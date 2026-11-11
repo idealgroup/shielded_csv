@@ -775,6 +775,18 @@ impl Gift {
     }
 }
 
+/// Where a gift stands ([`WalletService::gift_status`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GiftStatus {
+    /// Swept: the gift account's first nullifier is in the ledger.
+    Claimed,
+    /// Not swept, and its coin proof waits at the courier, for `amount` as
+    /// the proof states.
+    Ready { amount: Value },
+    /// Not swept, and no coin proof at the courier yet.
+    NotReady,
+}
+
 /// What a [`WalletService::sweep`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Swept {
@@ -1159,7 +1171,10 @@ impl WalletService {
     /// then pulls from. Called again after an interrupted sweep, it finishes
     /// the payment already made, whatever stage it stopped at, instead of
     /// paying again. An account that never signed but whose first nullifier is
-    /// in the ledger was swept by another copy of it: [`Error::AlreadySwept`].
+    /// in the ledger, as an inclusion proof the pinned validator attests
+    /// shows, was swept by another copy of it: [`Error::AlreadySwept`]. Any
+    /// proof that is missing, invalid or unattested is an ordinary error, to
+    /// try again: the account's state is kept.
     pub async fn sweep<S, F>(
         &mut self,
         to: &PaymentRequest,
@@ -1180,11 +1195,10 @@ impl WalletService {
             // The account's first nullifier in the ledger means another copy
             // of the account swept the gift: nothing this copy signs can
             // publish.
-            if let Some(proofs) = self.proofs()? {
-                let first = self.wallet.next_nullifier();
-                if Self::verified_inclusion(&proofs, &first).await?.is_some() {
-                    return Err(Error::AlreadySwept);
-                }
+            if let Some(proofs) = self.proofs()?
+                && Self::attested_inclusion(&proofs, &self.wallet.next_nullifier()).await?
+            {
+                return Err(Error::AlreadySwept);
             }
             self.receive(Origin::Courier).await?;
             let amount = self.wallet.balance();
@@ -1196,14 +1210,7 @@ impl WalletService {
                 amount: Some(amount),
                 destination: None,
             };
-            let paid = match self.pay(vec![recipient], timeout, sleep).await {
-                // Where the ledger's window no longer shows the nullifier
-                // spent, the range proof still does.
-                Err(Error::Wallet(WalletError::NotLifetimeUnique)) => {
-                    return Err(Error::AlreadySwept);
-                }
-                paid => paid?,
-            };
+            let paid = self.pay(vec![recipient], timeout, sleep).await?;
             return Ok(Swept {
                 delivered: !paid.deliveries.is_empty()
                     && paid.deliveries.iter().all(|(_, d)| d.is_ok()),
@@ -1237,6 +1244,42 @@ impl WalletService {
                 .filter(|t| t.direction == Direction::Sent)
                 .all(|t| t.status == Status::Delivered),
         })
+    }
+
+    /// Where `gift` stands, from the ledger and the courier alone: no account
+    /// is made and nothing is stored. [`GiftStatus::Claimed`] when the
+    /// account's first nullifier is in the ledger, as the pinned validator
+    /// attests; else [`GiftStatus::Ready`] when the gift's coin proof is in
+    /// the courier's mailbox at its address, else [`GiftStatus::NotReady`].
+    /// The amount is what that proof states: it is verified only by the
+    /// sweep, and anyone who can post to the mailbox can name another. A
+    /// proof that cannot be read or a service that cannot be asked is an
+    /// error, to ask again.
+    pub async fn gift_status(
+        network: &Network,
+        transport: SharedTransport,
+        gift: &Gift,
+    ) -> Result<GiftStatus, Error> {
+        if let Some(proofs) = Self::proofs_for(network, &transport)? {
+            let first = Gift::wallet(&gift.secret)?.next_nullifier();
+            if Self::attested_inclusion(&proofs, &first).await? {
+                return Ok(GiftStatus::Claimed);
+            }
+        }
+        let url = network.courier.clone().ok_or(Error::MissingConfig(
+            "courier is required to look for a gift's coin proof",
+        ))?;
+        let client = CourierClient::with_transport(&url, transport);
+        for entry in client.list(&gift.address).await? {
+            if let Some(Mail::Proof(proof)) = client.fetch(&gift.address, &entry.id).await?
+                && proof.coin.recipient == gift.address
+            {
+                return Ok(GiftStatus::Ready {
+                    amount: proof.coin.amount,
+                });
+            }
+        }
+        Ok(GiftStatus::NotReady)
     }
 
     /// Credit the balance out of thin air (bootstrap — no bridge yet).
@@ -2112,6 +2155,20 @@ impl WalletService {
                  are not in order",
             ))?;
         Ok((response.proof, Source::Archive))
+    }
+
+    /// Whether the ledger holds `nullifier`, on a verified inclusion proof
+    /// whose root the pinned validator attests. No proof is `false`; one that
+    /// is invalid or unattested is an error, since it shows nothing.
+    async fn attested_inclusion(proofs: &Proofs, nullifier: &Nullifier) -> Result<bool, Error> {
+        let Some((proof, _)) = Self::verified_inclusion(proofs, nullifier).await? else {
+            return Ok(false);
+        };
+        proofs
+            .validator
+            .attest_relayed(&proof.response.root, proof.attestation.as_ref())
+            .await?;
+        Ok(true)
     }
 
     /// A verified publication proof for `nullifier`: the vRPC's window
