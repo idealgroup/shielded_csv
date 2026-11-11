@@ -648,16 +648,34 @@ async fn an_older_keyfile_is_set_aside_and_the_faucet_starts_afresh() {
     std::fs::write(data_dir.join("claims.json"), b"{}").unwrap();
     drop(faucet);
 
-    // Corrupt, not older: the faucet refuses to touch the directory.
-    let mut corrupt = saved.clone();
-    corrupt[0] ^= 1;
-    std::fs::write(&keyfile, &corrupt).unwrap();
-    let refused = Faucet::open(nodes.network.clone(), &section).await;
-    assert!(
-        format!("{:#}", refused.err().expect("corrupt keyfile"))
-            .contains("keyfile is not a valid wallet")
-    );
-    assert_eq!(std::fs::read(&keyfile).unwrap(), corrupt);
+    // Corrupt with the format intact (a newer format, or a truncated body):
+    // the faucet refuses to touch the directory. Only the leading format
+    // tells older from corrupt, so a corrupted format byte itself would
+    // count as older; nothing is deleted either way.
+    let mut newer = saved.clone();
+    newer[0] ^= 1;
+    for corrupt in [newer, saved[..saved.len() - 1].to_vec()] {
+        std::fs::write(&keyfile, &corrupt).unwrap();
+        let refused = Faucet::open(nodes.network.clone(), &section).await;
+        assert!(
+            format!("{:#}", refused.err().expect("corrupt keyfile"))
+                .contains("keyfile is not a valid wallet")
+        );
+        assert_eq!(std::fs::read(&keyfile).unwrap(), corrupt);
+    }
+
+    // Another faucet starting from the same directory holds the sibling
+    // lock: this one does not get as far as reading the keyfile.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("faucet.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let busy = Faucet::open(nodes.network.clone(), &section).await;
+    assert!(format!("{:#}", busy.err().expect("locked")).contains("another faucet is starting"));
+    drop(lock);
 
     // Older: the directory moves to a `.bak-` sibling and a new wallet is
     // created and minted in a fresh one.

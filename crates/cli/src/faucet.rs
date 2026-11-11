@@ -407,6 +407,42 @@ fn set_aside(dir: &std::path::Path) -> anyhow::Result<PathBuf> {
     Ok(aside)
 }
 
+/// An exclusive lock on `<dir>.lock`, a sibling of the data directory, held
+/// while the faucet opens or sets aside the directory. Fails at once if
+/// another faucet holds it.
+fn lock_sibling(dir: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut name = dir
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "faucet".into());
+    name.push(".lock");
+    let path = dir.with_file_name(name);
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    lock.try_lock().map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => anyhow::anyhow!(
+            "another faucet is starting from {}: it holds {}",
+            dir.display(),
+            path.display()
+        ),
+        std::fs::TryLockError::Error(e) => e.into(),
+    })?;
+    Ok(lock)
+}
+
 impl Faucet {
     /// Open the faucet's wallet in `[faucet] data_dir`, or create it and mint
     /// it `total`, and the providers whose client id and secret are set.
@@ -459,34 +495,44 @@ impl Faucet {
             .unwrap_or_else(|| PathBuf::from(".data/faucet"));
         let keyfile = dir.join("wallet.bin");
         let chain = network.chain;
+        // Held for the rest of this function, so two starts cannot both
+        // find an older keyfile and one rename the other's fresh directory
+        // away. It sits beside the directory, not in it, since the
+        // directory may be renamed under it; the running wallet is then
+        // guarded by its own keyfile lock as usual.
+        let _dir_lock = lock_sibling(&dir)?;
         let mut wallet = if keyfile.exists() {
-            let storage = Box::new(FileStorage::open(&keyfile)?);
-            match WalletService::open(network.clone(), ReqwestTransport::shared(), storage).await {
-                // A keyfile format bump (a protocol change) leaves the
-                // faucet's wallet unreadable, like every other wallet's. It
-                // held demo coins only, so rather than stay down until an
-                // operator moves it aside, set the whole directory aside —
-                // the claims with it — and start afresh, as the node does
-                // with a data directory it cannot resume.
-                Err(Error::Wallet(WalletError::BadKeyfile))
-                    if Wallet::keyfile_is_older(&std::fs::read(&keyfile)?) =>
-                {
-                    let aside = set_aside(&dir)?;
-                    println!(
-                        "the faucet's wallet was saved by an older version; moved {} to {} and \
-                         starting afresh",
-                        dir.display(),
-                        aside.display()
-                    );
-                    WalletService::create(
-                        network,
-                        ReqwestTransport::shared(),
-                        Box::new(FileStorage::open(&keyfile)?),
-                    )
-                    .await?
-                    .0
-                }
-                opened => opened?,
+            // A keyfile format bump (a protocol change) leaves the faucet's
+            // wallet unreadable, like every other wallet's. It held demo
+            // coins only, so rather than stay down until an operator moves
+            // it aside, set the whole directory aside — the claims with it —
+            // and start afresh, as the node does with a data directory it
+            // cannot resume. Only the leading format tells an older keyfile
+            // from a corrupt one: corruption that leaves it intact stops the
+            // faucet, corruption of that one integer cannot be told apart,
+            // and either way nothing is deleted.
+            if Wallet::keyfile_is_older(&std::fs::read(&keyfile)?) {
+                let aside = set_aside(&dir)?;
+                println!(
+                    "the faucet's wallet was saved by an older version; moved {} to {} and \
+                     starting afresh",
+                    dir.display(),
+                    aside.display()
+                );
+                WalletService::create(
+                    network,
+                    ReqwestTransport::shared(),
+                    Box::new(FileStorage::open(&keyfile)?),
+                )
+                .await?
+                .0
+            } else {
+                WalletService::open(
+                    network,
+                    ReqwestTransport::shared(),
+                    Box::new(FileStorage::open(&keyfile)?),
+                )
+                .await?
             }
         } else {
             WalletService::create(

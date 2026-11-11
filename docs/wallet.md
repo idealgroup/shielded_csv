@@ -431,8 +431,11 @@ are worth nothing and nothing limits how many a faucet operator creates. A
 keyfile format bump leaves that keyfile unreadable like every other wallet's;
 since it held demo coins only, the faucet then moves its data directory (the
 claims with it) to a `<data_dir>.bak-<unix seconds>` sibling and starts afresh,
-as the node does with a data directory it cannot resume (`Wallet::keyfile_is_older`;
-a keyfile that is corrupt rather than older still stops it). It
+as the node does with a data directory it cannot resume (`Wallet::keyfile_is_older`),
+under a lock on a `<data_dir>.lock` sibling so two starts cannot both do so.
+Only the keyfile's leading format tells older from corrupt: corruption that
+leaves it intact stops the faucet, corruption of that one integer cannot be
+told from an older version, and either way nothing is deleted. It
 then pays `amount` (₿ 100 by default, in the wallet's unit) to each social
 login — GitHub, Google or X, whichever have their OAuth client id and secret
 configured — at most once every 24 hours. The limit is keyed on the login
