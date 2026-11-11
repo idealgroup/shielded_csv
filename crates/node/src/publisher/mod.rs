@@ -56,6 +56,11 @@ pub mod server;
 /// 161 bytes each.
 pub const MAX_BUNDLE_SIGILS: usize = 2000;
 
+/// The most sigils the queue holds by default. Accepted sigils enter the
+/// ledger's window, which costs far more memory than the queue itself, so a
+/// flood cannot be allowed to fill the queue at the rate it can submit.
+pub const MAX_QUEUE_SIGILS: usize = 10_000;
+
 /// Basename of the queue file in the publisher's data directory.
 const QUEUE_FILE: &str = "queue.bin";
 
@@ -67,6 +72,10 @@ pub struct PublisherConfig {
     /// Sigils per bundle: every bundle takes exactly
     /// `min(queue length, max_bundle_size)` from the front of the queue.
     pub max_bundle_size: usize,
+    /// The most sigils the queue holds: [`Publisher::submit`] refuses with
+    /// [`SubmitError::Backlogged`] once it is full. Does not count the bundle
+    /// in flight.
+    pub max_queue: usize,
     /// Uniqueness window `B` of the internal validator view.
     pub uniqueness_window: u32,
     /// Maximum anchor age `A` of the internal validator view, which also
@@ -91,7 +100,8 @@ pub enum SubmitError {
     /// A different sigil under the same nullifier is queued or in flight.
     Conflict,
     /// So many bundles are ahead of this sigil's that its anchor would no
-    /// longer be admissible when its bundle is ingested. Resend later.
+    /// longer be admissible when its bundle is ingested, or the queue is
+    /// full. Resend later.
     Backlogged,
 }
 
@@ -529,7 +539,9 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         let ahead = u64::from(self.in_flight().is_some())
             + (self.queue.len() / self.config.max_bundle_size) as u64;
         let age = validator.history_leaf_count() - anchor;
-        if ahead + age > u64::from(self.config.max_anchor_age) - 1 {
+        if ahead + age > u64::from(self.config.max_anchor_age) - 1
+            || self.queue.len() >= self.config.max_queue
+        {
             return Err(SubmitError::Backlogged);
         }
         drop(validator);
@@ -708,6 +720,7 @@ mod tests {
     fn config(max_bundle_size: usize) -> PublisherConfig {
         PublisherConfig {
             max_bundle_size,
+            max_queue: 10_000,
             uniqueness_window: 200,
             max_anchor_age: MAX_ANCHOR_AGE,
         }
@@ -854,6 +867,25 @@ mod tests {
         // the bound is the same.
         scan(&mut publisher, 0);
         assert_eq!(publisher.submit(sigil(500)), Err(SubmitError::Backlogged));
+    }
+
+    /// A full queue refuses further sigils, but still answers one it holds.
+    #[test]
+    fn submit_refuses_a_full_queue() {
+        let mut publisher = Publisher::new(
+            MemoryDa::default(),
+            PublisherConfig {
+                max_queue: 3,
+                ..config(8)
+            },
+            glass_core::testing::test_publisher(),
+        );
+        for i in 0..3 {
+            assert!(publisher.submit(sigil(i)).is_ok());
+        }
+        assert_eq!(publisher.submit(sigil(3)), Err(SubmitError::Backlogged));
+        assert!(publisher.submit(sigil(0)).is_ok());
+        assert_eq!(publisher.pending(), 3);
     }
 
     /// One bundle is in flight at a time, of exactly `min(queue,
@@ -1198,6 +1230,7 @@ mod tests {
                     da,
                     PublisherConfig {
                         max_bundle_size: 3,
+                        max_queue: 10_000,
                         uniqueness_window: 200,
                         max_anchor_age: MAX_ANCHOR_AGE,
                     },

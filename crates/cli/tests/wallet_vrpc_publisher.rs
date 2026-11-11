@@ -85,6 +85,7 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
         da.clone(),
         PublisherConfig {
             max_bundle_size: 4,
+            max_queue: 10_000,
             uniqueness_window: WINDOW,
             max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
         },
@@ -199,6 +200,7 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
         da.clone(),
         PublisherConfig {
             max_bundle_size: 1,
+            max_queue: 10_000,
             uniqueness_window: B,
             max_anchor_age: B,
         },
@@ -343,6 +345,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
         da.clone(),
         PublisherConfig {
             max_bundle_size: 4,
+            max_queue: 10_000,
             uniqueness_window: B,
             max_anchor_age: B,
         },
@@ -482,6 +485,7 @@ async fn publish_scan_ingest_attributes_the_configured_publisher() {
         da.clone(),
         PublisherConfig {
             max_bundle_size: 4,
+            max_queue: 10_000,
             uniqueness_window: WINDOW,
             max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
         },

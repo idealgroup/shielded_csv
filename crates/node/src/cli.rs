@@ -46,8 +46,8 @@ use crate::da::memory::MemoryDa;
 use crate::da::{NullifierDa, NullifierScanner, ScannedBlock};
 use crate::explorer;
 use crate::publications::{PublicationIndex, PublicationLedger, PublishedBlock};
-use crate::publisher::MAX_BUNDLE_SIGILS;
 use crate::publisher::server as publisher_server;
+use crate::publisher::{MAX_BUNDLE_SIGILS, MAX_QUEUE_SIGILS};
 use crate::publisher::{Publisher, PublisherConfig, server::SharedPublisher};
 use crate::scan_journal::{PendingScan, ScanJournal};
 use crate::validator::{self as validator_server, Attestations, ValidatorLedger};
@@ -133,6 +133,7 @@ struct Settings {
 struct PublisherSettings {
     addr: String,
     bundle: usize,
+    max_queue: usize,
     interval: u64,
     data_dir: Option<std::path::PathBuf>,
     /// The identity this publisher signs its DA bundles with.
@@ -244,6 +245,11 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         );
     }
 
+    let max_queue = file.publisher.max_queue.unwrap_or(MAX_QUEUE_SIGILS);
+    if max_queue == 0 {
+        anyhow::bail!("[publisher] max_queue must be at least 1");
+    }
+
     let courier = if file.courier.enable.unwrap_or(false) {
         let Some(data_dir) = file.courier.data_dir else {
             anyhow::bail!("[courier] data_dir is required");
@@ -317,6 +323,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                     .addr
                     .unwrap_or_else(|| "127.0.0.1:8080".into()),
                 bundle,
+                max_queue,
                 interval: file.publisher.interval.unwrap_or(2),
                 data_dir: file.publisher.data_dir,
                 key: PublisherKey::new(publisher_secret),
@@ -663,6 +670,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     let index = open_index(data_dir.as_deref())?;
     let publisher_config = |p: &PublisherSettings| PublisherConfig {
         max_bundle_size: p.bundle,
+        max_queue: p.max_queue,
         uniqueness_window: settings.consensus.uniqueness_window,
         max_anchor_age: settings.consensus.max_anchor_age,
     };

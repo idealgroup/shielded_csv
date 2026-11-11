@@ -59,7 +59,8 @@ style. The ledger takes the most capable shape any enabled role needs:
   it accepts is certain to be ingested, and its answer is a signed receipt
   promising so: one sigil per key, one bundle in flight
   at a time, a submission refused when too many bundles are ahead for its
-  anchor to stay admissible, and the queue and a log of published bundles
+  anchor to stay admissible or the queue is full (`[publisher] max_queue`,
+  default 10 000), and the queue and a log of published bundles
   written before it answers or broadcasts (`queue.bin`, `bundles.jsonl`, next
   to the shared ledger's checkpoint: the first `data_dir` of `[archive]`,
   `[vrpc]`, `[publisher]`; back it up). Without any `data_dir` both live in

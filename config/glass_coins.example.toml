@@ -62,6 +62,13 @@ addr = "127.0.0.1:8080"
 # fit one DA payload). Do not lower it while the publisher has a queue: the
 # sigils already accepted were admitted counting the old value.
 #bundle = 2000
+# Sigils the queue holds while they wait for a bundle (default 10000); a
+# submission beyond it is answered `429 backlogged`. It bounds the queue's own
+# memory and the cost of each submission (the queue file is rewritten every
+# time), not the ledger: each bundle's sigils stay in the uniqueness window's
+# memory, so `bundle` times `uniqueness_window` is what an open publisher can
+# fill.
+#max_queue = 10000
 # Seconds between publish attempts
 interval = 2
 # State directory. Leave unset with da = "memory": the in-memory chain is gone

@@ -90,6 +90,9 @@ pub struct PublisherSection {
     /// Maximum sigils per published bundle; defaults to the most that always
     /// fit one DA payload.
     pub bundle: Option<usize>,
+    /// Maximum sigils the queue holds; beyond it submissions are answered
+    /// `429 backlogged`. Defaults to 10 000.
+    pub max_queue: Option<usize>,
     /// Seconds between publish (flush) attempts.
     pub interval: Option<u64>,
     /// Directory to persist validator state in.
@@ -486,6 +489,7 @@ mod tests {
         assert!(full.publisher.addr.is_some());
         assert!(full.publisher.secret.is_some());
         assert!(full.publisher.bundle.is_some());
+        assert!(full.publisher.max_queue.is_some());
         assert!(full.publisher.interval.is_some());
         assert!(full.publisher.data_dir.is_some());
         assert!(full.vrpc.addr.is_some());
