@@ -624,3 +624,72 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
 }
+
+/// A keyfile format bump leaves the faucet's wallet unreadable. One saved by
+/// an older version is set aside, claims and all, and the faucet starts a
+/// fresh minted wallet; one that is merely corrupt still stops it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_keyfile_is_set_aside_and_the_faucet_starts_afresh() {
+    let dir = std::env::temp_dir().join(format!("glass-faucet-older-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nodes = Nodes::spawn(&dir).await;
+    let data_dir = dir.join("faucet");
+    let section = FaucetSection {
+        url: Some("http://127.0.0.1:1".into()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(data_dir.clone()),
+        total: Some(AMOUNT * 3),
+        welcome_addr: Some("127.0.0.1:0".into()),
+        ..Default::default()
+    };
+    let faucet = Faucet::open(nodes.network.clone(), &section).await.unwrap();
+    let keyfile = data_dir.join("wallet.bin");
+    let saved = std::fs::read(&keyfile).unwrap();
+    std::fs::write(data_dir.join("claims.json"), b"{}").unwrap();
+    drop(faucet);
+
+    // Corrupt, not older: the faucet refuses to touch the directory.
+    let mut corrupt = saved.clone();
+    corrupt[0] ^= 1;
+    std::fs::write(&keyfile, &corrupt).unwrap();
+    let refused = Faucet::open(nodes.network.clone(), &section).await;
+    assert!(
+        format!("{:#}", refused.err().expect("corrupt keyfile"))
+            .contains("keyfile is not a valid wallet")
+    );
+    assert_eq!(std::fs::read(&keyfile).unwrap(), corrupt);
+
+    // Older: the directory moves to a `.bak-` sibling and a new wallet is
+    // created and minted in a fresh one.
+    let mut older = saved.clone();
+    older[0] -= 1;
+    std::fs::write(&keyfile, &older).unwrap();
+    let faucet = Arc::new(Faucet::open(nodes.network.clone(), &section).await.unwrap());
+    let url = spawn_router(glass_cli::faucet::router(faucet.clone())).await;
+    let status: serde_json::Value = reqwest::get(format!("{url}/status"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["balance"].as_u64(), Some(AMOUNT * 3));
+    let fresh = std::fs::read(&keyfile).unwrap();
+    assert_ne!(fresh, older);
+    assert!(!data_dir.join("claims.json").exists());
+    let aside: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("faucet.bak-"))
+        })
+        .collect();
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    assert_eq!(std::fs::read(aside[0].join("wallet.bin")).unwrap(), older);
+    assert!(aside[0].join("claims.json").exists());
+    drop(faucet);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}

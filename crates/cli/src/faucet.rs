@@ -69,7 +69,7 @@ use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{Destination, Error, Recipient};
 use glass_wallet::storage::{FileStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
-use glass_wallet::{Direction, Network, Status, WalletError, WalletService};
+use glass_wallet::{Direction, Network, Status, Wallet, WalletError, WalletService};
 
 use crate::wallet::NetworkArgs;
 
@@ -389,6 +389,24 @@ pub fn welcome_router(faucet: Arc<Faucet>) -> Router {
         .with_state(faucet)
 }
 
+/// Rename `dir` to a timestamped `.bak-` sibling, for a data directory the
+/// faucet cannot resume: `<dir>.bak-<unix seconds>`, like the deploy's
+/// `node.bak-<time>`.
+fn set_aside(dir: &std::path::Path) -> anyhow::Result<PathBuf> {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut name = dir
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "faucet".into());
+    name.push(format!(".bak-{secs}"));
+    let aside = dir.with_file_name(name);
+    std::fs::rename(dir, &aside).with_context(|| format!("setting aside {}", dir.display()))?;
+    Ok(aside)
+}
+
 impl Faucet {
     /// Open the faucet's wallet in `[faucet] data_dir`, or create it and mint
     /// it `total`, and the providers whose client id and secret are set.
@@ -441,14 +459,43 @@ impl Faucet {
             .unwrap_or_else(|| PathBuf::from(".data/faucet"));
         let keyfile = dir.join("wallet.bin");
         let chain = network.chain;
-        let exists = keyfile.exists();
-        let storage = Box::new(FileStorage::open(&keyfile)?);
-        let mut wallet = if exists {
-            WalletService::open(network, ReqwestTransport::shared(), storage).await?
+        let mut wallet = if keyfile.exists() {
+            let storage = Box::new(FileStorage::open(&keyfile)?);
+            match WalletService::open(network.clone(), ReqwestTransport::shared(), storage).await {
+                // A keyfile format bump (a protocol change) leaves the
+                // faucet's wallet unreadable, like every other wallet's. It
+                // held demo coins only, so rather than stay down until an
+                // operator moves it aside, set the whole directory aside —
+                // the claims with it — and start afresh, as the node does
+                // with a data directory it cannot resume.
+                Err(Error::Wallet(WalletError::BadKeyfile))
+                    if Wallet::keyfile_is_older(&std::fs::read(&keyfile)?) =>
+                {
+                    let aside = set_aside(&dir)?;
+                    println!(
+                        "the faucet's wallet was saved by an older version; moved {} to {} and \
+                         starting afresh",
+                        dir.display(),
+                        aside.display()
+                    );
+                    WalletService::create(
+                        network,
+                        ReqwestTransport::shared(),
+                        Box::new(FileStorage::open(&keyfile)?),
+                    )
+                    .await?
+                    .0
+                }
+                opened => opened?,
+            }
         } else {
-            WalletService::create(network, ReqwestTransport::shared(), storage)
-                .await?
-                .0
+            WalletService::create(
+                network,
+                ReqwestTransport::shared(),
+                Box::new(FileStorage::open(&keyfile)?),
+            )
+            .await?
+            .0
         };
         // Once, into a wallet that never held coins: a crash between its
         // creation and the mint leaves one.

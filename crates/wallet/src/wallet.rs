@@ -1292,6 +1292,16 @@ impl Wallet {
             .and_then(Self::build)
     }
 
+    /// Whether `bytes` are a keyfile an older version of the wallet saved:
+    /// they start with a format below [`KEYFILE_FORMAT`]. Such a keyfile
+    /// holds nothing this version can spend, so a service may set it aside
+    /// and start afresh; the current format, and anything that is no keyfile
+    /// at all, are not older.
+    pub fn keyfile_is_older(bytes: &[u8]) -> bool {
+        bincode::serde::decode_from_slice::<u32, _>(bytes, bincode::config::standard())
+            .is_ok_and(|(format, _)| format < KEYFILE_FORMAT)
+    }
+
     /// Count a save: each keyfile saved is a later revision of the wallet,
     /// so of two backups of one account the later is the one with the
     /// higher revision.
@@ -2072,6 +2082,14 @@ mod tests {
         let mut bytes = w.to_keyfile();
         // The format is the leading field.
         bytes[0] ^= 1;
+        assert_eq!(Wallet::from_keyfile(&bytes), Err(WalletError::BadKeyfile));
+        // That made the format newer, not older; one below is older, and
+        // the current one or no keyfile at all is not.
+        assert!(!Wallet::keyfile_is_older(&bytes));
+        assert!(!Wallet::keyfile_is_older(&w.to_keyfile()));
+        assert!(!Wallet::keyfile_is_older(&[]));
+        bytes[0] = (KEYFILE_FORMAT - 1) as u8;
+        assert!(Wallet::keyfile_is_older(&bytes));
         assert_eq!(Wallet::from_keyfile(&bytes), Err(WalletError::BadKeyfile));
     }
 

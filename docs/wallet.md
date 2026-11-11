@@ -427,7 +427,12 @@ web app also asks the browser to keep its storage (`navigator.storage.persist()`
 wallet run as a service that gets new users their first coins. On its first
 start it creates its keyfile (`<data_dir>/wallet.bin`) and mints `total`
 into it once: unbacked demo issuance, exactly like `wallet mint`, so its coins
-are worth nothing and nothing limits how many a faucet operator creates. It
+are worth nothing and nothing limits how many a faucet operator creates. A
+keyfile format bump leaves that keyfile unreadable like every other wallet's;
+since it held demo coins only, the faucet then moves its data directory (the
+claims with it) to a `<data_dir>.bak-<unix seconds>` sibling and starts afresh,
+as the node does with a data directory it cannot resume (`Wallet::keyfile_is_older`;
+a keyfile that is corrupt rather than older still stops it). It
 then pays `amount` (₿ 100 by default, in the wallet's unit) to each social
 login — GitHub, Google or X, whichever have their OAuth client id and secret
 configured — at most once every 24 hours. The limit is keyed on the login
