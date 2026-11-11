@@ -3,7 +3,7 @@
 import "./qr-encoder.js";
 
 const SHIELD_ICON = "M480-80q-139-35-229.5-159.5T160-516v-244l320-120 320 120v244q0 152-90.5 276.5T480-80Z";
-export const QR_QUIET = 2;
+export const QR_QUIET = 4;
 
 // The shield at the centre of a QR `size` pixels a side.
 export function qrShield(size) {
@@ -17,8 +17,9 @@ let probe = null;
 
 // A QR on `canvas`, a shield in its centre with no module within about one
 // module of it (level H corrects for the ones left out). `count`: its
-// modules a side, the quiet zone included.
-export function drawQr(text, size, canvas) {
+// modules a side, the quiet zone included. `inverted`: white modules and
+// shield on black, the quiet zone included (for dark mode).
+export function drawQr(text, size, canvas, inverted = false) {
   probe ??= (typeof OffscreenCanvas === "function" ? new OffscreenCanvas(1, 1) : document.createElement("canvas")).getContext("2d");
   const shield = qrShield(size);
   let count = 0;
@@ -30,9 +31,9 @@ export function drawQr(text, size, canvas) {
     probe.lineWidth = 2.8 * unit;
     return probe.isPointInPath(shield, x, y) || probe.isPointInStroke(shield, x, y);
   };
-  globalThis.QrCode.render({ text, radius: 0.5, ecLevel: "H", fill: "#000", background: "#fff", quiet: QR_QUIET, size, clear }, canvas);
+  globalThis.QrCode.render({ text, radius: 0.5, ecLevel: "H", fill: inverted ? "#fff" : "#000", background: inverted ? "#000" : "#fff", quiet: QR_QUIET, size, clear }, canvas);
   const ctx = canvas.getContext("2d");
-  ctx.fillStyle = "#000";
+  ctx.fillStyle = inverted ? "#fff" : "#000";
   ctx.fill(shield);
   return { canvas, count };
 }

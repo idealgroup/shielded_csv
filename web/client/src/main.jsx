@@ -526,18 +526,33 @@ let qrWorker;
 const asked = new Map();
 let asks = 0;
 const drawing = new Map();
+const qrKey = (text, size, dark) => `${dark ? "dark" : "light"}:${size}:${text}`;
 
-function drawOnPage(text, size) {
-  const { canvas, count } = drawQr(text, size, document.createElement("canvas"));
+// Whether the page is in dark mode, as the stylesheet's `dark:` variants decide
+// (the colour-scheme media query), following it as it changes.
+const DARK_MODE = matchMedia("(prefers-color-scheme: dark)");
+
+function useDarkMode() {
+  const [dark, setDark] = useState(DARK_MODE.matches);
+  useEffect(() => {
+    const change = () => setDark(DARK_MODE.matches);
+    DARK_MODE.addEventListener("change", change);
+    return () => DARK_MODE.removeEventListener("change", change);
+  }, []);
+  return dark;
+}
+
+function drawOnPage(text, size, dark) {
+  const { canvas, count } = drawQr(text, size, document.createElement("canvas"), dark);
   if (drawn(canvas)) return { image: canvas, count };
   canvas.width = canvas.height = 0;
   return null;
 }
 
-// The QR for `text`, `size` pixels a side: `{ image, count }`, or null when no
-// canvas could be drawn.
-function renderQr(text, size) {
-  const key = `${size}:${text}`;
+// The QR for `text`, `size` pixels a side, inverted (white on black) for dark
+// mode: `{ image, count }`, or null when no canvas could be drawn.
+function renderQr(text, size, dark) {
+  const key = qrKey(text, size, dark);
   if (drawnQrs.has(key)) return Promise.resolve(drawnQrs.get(key));
   if (drawing.has(key)) return drawing.get(key);
   if (qrWorker === undefined) {
@@ -552,13 +567,13 @@ function renderQr(text, size) {
     }
   }
   const done = new Promise((resolve) => {
-    if (!qrWorker) return void setTimeout(() => resolve(drawOnPage(text, size)), 0);
+    if (!qrWorker) return void setTimeout(() => resolve(drawOnPage(text, size, dark)), 0);
     const id = ++asks;
     asked.set(id, ({ image, count }) => {
       asked.delete(id);
-      resolve(image ? { image, count } : drawOnPage(text, size));
+      resolve(image ? { image, count } : drawOnPage(text, size, dark));
     });
-    qrWorker.postMessage({ id, text, size });
+    qrWorker.postMessage({ id, text, size, inverted: dark });
   }).then((qr) => {
     drawing.delete(key);
     if (qr) keepQr(key, qr);
@@ -574,13 +589,16 @@ let fittedQr = QR_SIZE;
 // shows the placeholder, white with the shield, in the same frame (never the
 // QR it replaces), while it is drawn off the page's thread, and then comes in
 // from each corner. One that only changes size keeps showing, scaled, until
-// it is drawn at the new size. A canvas let go of is emptied at once: Safari
+// it is drawn at the new size; a change of colour scheme starts over, so a
+// QR in the old colours never shows. A canvas let go of is emptied at once: Safari
 // counts it against its canvas memory until then.
 function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
   const ref = useRef(null);
   const reduced = useReducedMotion();
   // The text of the QR the card shows (drawn or coming in), or null.
   const showing = useRef(null);
+  const shownDark = useRef(null);
+  const dark = useDarkMode();
   useEffect(() => {
     const canvas = ref.current;
     return () => void (canvas.width = canvas.height = 0);
@@ -588,6 +606,7 @@ function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
   useLayoutEffect(() => {
     const canvas = ref.current;
     const size = side * Math.ceil(window.devicePixelRatio || 1);
+    if (shownDark.current !== dark) [showing.current, shownDark.current] = [null, dark];
     const resized = !!text && showing.current === text && canvas.width > 0;
     let kept = null;
     if (resized) {
@@ -597,7 +616,7 @@ function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
     }
     canvas.width = canvas.height = size;
     const ctx = canvas.getContext("2d");
-    const ready = text && drawnQrs.get(`${size}:${text}`);
+    const ready = text && drawnQrs.get(qrKey(text, size, dark));
     if (kept) {
       ctx.drawImage(kept, 0, 0, size, size);
       kept.width = kept.height = 0;
@@ -608,18 +627,18 @@ function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
     }
     if (!resized) {
       showing.current = null;
-      ctx.fillStyle = "#fff";
+      ctx.fillStyle = dark ? "#000" : "#fff";
       ctx.fillRect(0, 0, size, size);
-      ctx.fillStyle = "#000";
+      ctx.fillStyle = dark ? "#fff" : "#000";
       ctx.fill(qrShield(size));
     }
     if (!text) return;
     let live = true;
     let frame;
-    renderQr(text, size).then((qr) => {
+    renderQr(text, size, dark).then((qr) => {
       if (!live) return;
       showing.current = text;
-      if (!qr) return void drawQr(text, size, canvas);
+      if (!qr) return void drawQr(text, size, canvas, dark);
       if (reduced || resized) return void ctx.drawImage(qr.image, 0, 0);
       const cells = qrCells(qr.count);
       let start;
@@ -633,10 +652,10 @@ function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
       live = false;
       cancelAnimationFrame(frame);
     };
-  }, [text, side, reduced]);
+  }, [text, side, reduced, dark]);
   return (
-    <PressDepth depth={3} tilt={4} onClick={onClick} aria-label={label} className="h-auto! bg-white! p-2! dark:border-white!">
-      <canvas ref={ref} className="block rounded-[5px]" style={{ width: side, height: side }} />
+    <PressDepth depth={3} tilt={4} onClick={onClick} aria-label={label} className="h-auto! bg-white! p-0! dark:border-white! dark:bg-black!">
+      <canvas ref={ref} className="block rounded-[8px]" style={{ width: side, height: side }} />
     </PressDepth>
   );
 }
@@ -1763,7 +1782,7 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onC
     const fit = () => {
       const { width, height } = el.getBoundingClientRect();
       // In steps of 8: an animated resize redraws it a few times, not each frame.
-      fittedQr = Math.max(QR_SIZE * 0.75, Math.floor(Math.min(width - 22, height - 104, 340) / 8) * 8);
+      fittedQr = Math.max(QR_SIZE * 0.75, Math.floor(Math.min(width - 6, height - 88, 340) / 8) * 8);
       setQrSize(fittedQr);
     };
     fit();
