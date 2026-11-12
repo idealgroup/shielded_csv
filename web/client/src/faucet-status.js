@@ -34,6 +34,7 @@ export function createFaucetRefresher({ onLoading, onUsable, ...options }) {
     };
     onLoading(true);
     onUsable(false);
+    options.onRetry(false);
     try {
       await refreshFaucet({
         ...options,

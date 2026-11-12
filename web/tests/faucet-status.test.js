@@ -123,3 +123,24 @@ test("failed latest status disables actions despite retained status and enabled 
   await third;
   assert.equal(shown.usable, true);
 });
+
+test("fresh status cannot reuse the previous refresh's retry permission", async () => {
+  const { shown, refresh, respond } = controlledRefresh();
+  const first = refresh();
+  respond(0, { providers: [], welcome_available: true });
+  respond(1, { enabled: true });
+  await first;
+  assert.equal(shown.retry, true);
+
+  const second = refresh();
+  assert.equal(shown.retry, false);
+  respond(2, { providers: [], welcome_available: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(shown.usable, true);
+  assert.equal(shown.retry, false);
+  assert.equal(shown.loading, true);
+
+  respond(3, { enabled: false });
+  await second;
+  assert.equal(shown.retry, false);
+});

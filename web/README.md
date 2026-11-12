@@ -135,7 +135,8 @@ checks run independently in parallel; a failed capability check disables only
 welcome retries. Refreshes keep the last successful faucet status visible and
 clear old notices. Only the latest refresh can update the displayed results or
 finish loading. Payment actions stay disabled until that refresh successfully
-checks faucet status, including after a failed refresh.
+checks faucet status, including after a failed refresh. Each refresh also
+turns welcome retries off until its own capability check enables them.
 Deduplication covers the saved recipient address in this browser. Restoring in
 another browser or clearing site data may issue a new address and receive
 another welcome; this is not a per-wallet issuance limit.
