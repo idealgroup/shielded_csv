@@ -22,3 +22,33 @@ export async function refreshFaucet({ faucet, retry, onStatus, onRetry, onError 
     })(),
   ]);
 }
+
+// Only the latest refresh may publish results or finish the loading state.
+// A previous status remains visible, but actions need a successful new check.
+export function createFaucetRefresher({ onLoading, onUsable, ...options }) {
+  let generation = 0;
+  return async () => {
+    const current = ++generation;
+    const latest = callback => value => {
+      if (generation === current) callback(value);
+    };
+    onLoading(true);
+    onUsable(false);
+    try {
+      await refreshFaucet({
+        ...options,
+        onStatus: latest(value => {
+          options.onStatus(value);
+          onUsable(true);
+        }),
+        onRetry: latest(options.onRetry),
+        onError: latest(value => {
+          options.onError(value);
+          onUsable(false);
+        }),
+      });
+    } finally {
+      if (generation === current) onLoading(false);
+    }
+  };
+}

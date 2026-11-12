@@ -7,7 +7,7 @@ import { useState } from "react";
 import { Popover } from "./components/interior/popover";
 import { PressDepth } from "./components/interior/press-depth";
 import { WELCOME_RETRY, retryWelcome as sendWelcomeRetry } from "./captcha.js";
-import { refreshFaucet } from "./faucet-status.js";
+import { createFaucetRefresher } from "./faucet-status.js";
 import { FAUCET } from "./client-wallet.js";
 import { GetCoinsAction, formatBtc } from "./shell.jsx";
 
@@ -23,23 +23,23 @@ export function GetCoins({ request }) {
   const [retryEnabled, setRetryEnabled] = useState(false);
   const [notice, setNotice] = useState("");
   const [loading, setLoading] = useState(false);
-  const load = async () => {
+  const [statusUsable, setStatusUsable] = useState(false);
+  const [refreshStatus] = useState(() => createFaucetRefresher({
+    faucet: FAUCET,
+    retry: WELCOME_RETRY,
+    onStatus: setStatus,
+    onRetry: setRetryEnabled,
+    onError: setError,
+    onLoading: setLoading,
+    onUsable: setStatusUsable,
+  }));
+  const load = () => {
     setError("");
     setNotice("");
-    setLoading(true);
-    try {
-      await refreshFaucet({
-        faucet: FAUCET,
-        retry: WELCOME_RETRY,
-        onStatus: setStatus,
-        onRetry: setRetryEnabled,
-        onError: setError,
-      });
-    } finally {
-      setLoading(false);
-    }
+    return refreshStatus();
   };
   const retryWelcome = async () => {
+    if (!statusUsable) return;
     setLeaving(true);
     setError("");
     setNotice("");
@@ -53,6 +53,7 @@ export function GetCoins({ request }) {
     }
   };
   const signIn = async (provider) => {
+    if (!statusUsable) return;
     setLeaving(true);
     try {
       const to = await request();
@@ -90,12 +91,12 @@ export function GetCoins({ request }) {
         </p>
         {(error || (status && !status.providers.length)) && <PressDepth onClick={load} disabled={leaving || loading}>{loading ? "Checking faucet status…" : "Check faucet status"}</PressDepth>}
         {canRetryWelcome && !empty && (
-          <PressDepth onClick={retryWelcome} disabled={leaving}>{leaving ? "Retrying welcome…" : "Retry welcome"}</PressDepth>
+          <PressDepth onClick={retryWelcome} disabled={leaving || !statusUsable}>{leaving ? "Retrying welcome…" : "Retry welcome"}</PressDepth>
         )}
         {status &&
           !empty &&
           status.providers.map((provider) => (
-            <PressDepth key={provider} onClick={() => signIn(provider)} disabled={leaving} wrapperClassName="w-full" className="w-full">
+            <PressDepth key={provider} onClick={() => signIn(provider)} disabled={leaving || !statusUsable} wrapperClassName="w-full" className="w-full">
               {PROVIDERS[provider] ?? provider}
             </PressDepth>
           ))}
