@@ -2081,7 +2081,7 @@ mod tests {
         let w = wallet(1);
         let mut bytes = w.to_keyfile();
         // The format is the leading field.
-        bytes[0] ^= 1;
+        bytes[0] += 1;
         assert_eq!(Wallet::from_keyfile(&bytes), Err(WalletError::BadKeyfile));
         // That made the format newer, not older; one below is older, and
         // the current one or no keyfile at all is not.
