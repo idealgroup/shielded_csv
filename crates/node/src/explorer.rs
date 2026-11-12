@@ -22,14 +22,15 @@
 //!   it sent and no scanned block holds yet as `{ txids, nullifiers }`
 //!   (`txids` empty until it is broadcast), or `null`. Both empty without a
 //!   co-located publisher.
-//! - `GET /bundle/{txid}` — the Taproot annex a transaction of this
-//!   publisher's carried, decoded: `{ annex: { prefix, tag }, publisher,
-//!   signature, groups: [{ anchor, count, sigils: [{ nullifier, commitment,
-//!   signature }] }], bytes }`, hex throughout, `bytes` the annex length.
-//!   `annex.prefix` and `tag` are the constant framing this node publishes
-//!   with, not read back from the transaction. From the co-located
-//!   publisher's log, so `404` for a transaction it did not send, or without
-//!   a publisher.
+//! - `GET /bundle/{txid}` — the publication a DA transaction carried,
+//!   decoded: `{ carrier, framing, publisher, signature, groups: [{ anchor,
+//!   count, sigils: [{ nullifier, commitment, signature }] }], bytes }`, hex
+//!   throughout. `carrier` is `annex` or `witness`; `framing` the parts
+//!   around the bundle in transaction order (see `da::annex::FramingPart`);
+//!   `bytes` the annex's or the leaf script's length. On Mutinynet read from
+//!   the chain, so `404` for a transaction without our marker or
+//!   publication, `502` if the backend cannot be read; on the memory DA from
+//!   the publisher's log, shown as an annex.
 //! - `GET /publication/{nullifier}`, `GET /publications/{root}` — the
 //!   publication index's lookups, as the vRPC and archive serve them.
 
@@ -47,6 +48,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::da::NullifierDa;
+use crate::da::annex::{AnnexDa, Carried, Carrier, FramingPart};
 use crate::publications::PublicationIndex;
 use crate::publisher::server::SharedPublisher;
 use glass_core::claim::sigil::{anchor_groups, decode_bundle};
@@ -102,13 +104,18 @@ where
     })
 }
 
-/// Where the explorer reads the bundle bytes a transaction carried.
-pub type BundleSource =
-    Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send>> + Send + Sync>;
+/// Where the explorer reads the publication a transaction carried: `None`
+/// when there is none, an error when the source could not be read.
+pub type BundleSource = Arc<
+    dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Option<Carried>, String>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// The bundles in the publisher's log, by the id of a transaction that
 /// carried one: the id is read as a DA handle, which on Mutinynet is its
-/// transaction id.
+/// transaction id. The log does not record the carrier, so each is shown as
+/// an annex: for the memory DA, which has no transactions.
 pub fn bundles_from<D, S>(publisher: SharedPublisher<D, S>) -> BundleSource
 where
     D: NullifierDa + Send + 'static,
@@ -118,8 +125,38 @@ where
     Arc::new(move |txid| {
         let publisher = publisher.clone();
         Box::pin(async move {
-            let handle: D::Handle = serde_json::from_value(serde_json::Value::String(txid)).ok()?;
-            publisher.lock().await.bundle_carried_by(|h| *h == handle)
+            let Ok(handle) = serde_json::from_value::<D::Handle>(serde_json::Value::String(txid))
+            else {
+                return Ok(None);
+            };
+            let bytes = publisher.lock().await.bundle_carried_by(|h| *h == handle);
+            Ok(bytes.map(|payload| Carried {
+                carrier: Carrier::Annex,
+                framing: vec![
+                    FramingPart::AnnexPrefix {
+                        hex: ANNEX_PREFIX.into(),
+                    },
+                    FramingPart::AnnexTag {
+                        hex: ANNEX_DATA_TAG.into(),
+                    },
+                ],
+                bytes: 2 + payload.len(),
+                payload,
+            }))
+        })
+    })
+}
+
+/// The publication in a transaction, read from the DA chain: its carrier and
+/// bytes are what was mined, whoever published it and whatever this node's
+/// `da_publish` is.
+pub fn bundles_from_chain(da: &'static AnnexDa) -> BundleSource {
+    Arc::new(move |txid| {
+        Box::pin(async move {
+            let Ok(txid) = txid.parse() else {
+                return Ok(None);
+            };
+            da.carried(txid).await.map_err(|e| e.to_string())
         })
     })
 }
@@ -212,15 +249,10 @@ struct NumberedBlock {
     block: crate::publications::PublishedBlock,
 }
 
-/// The annex framing a bundle is published in (see `da::annex`).
+/// The annex framing a bundle is published in (see `da::annex`), for a
+/// bundle read from the publisher's log.
 const ANNEX_PREFIX: &str = "50";
 const ANNEX_DATA_TAG: &str = "00";
-
-#[derive(Serialize)]
-struct AnnexView {
-    prefix: &'static str,
-    tag: &'static str,
-}
 
 #[derive(Serialize)]
 struct SigilView {
@@ -238,7 +270,8 @@ struct GroupView {
 
 #[derive(Serialize)]
 struct BundleView {
-    annex: AnnexView,
+    carrier: Carrier,
+    framing: Vec<FramingPart>,
     publisher: String,
     signature: String,
     groups: Vec<GroupView>,
@@ -249,17 +282,17 @@ async fn bundle(State(state): State<ExplorerState>, Path(txid): Path<String>) ->
     let Some(bundles) = &state.bundles else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(bytes) = bundles(txid).await else {
-        return StatusCode::NOT_FOUND.into_response();
+    let carried = match bundles(txid).await {
+        Ok(Some(carried)) => carried,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
     };
-    let Some(bundle) = decode_bundle(&bytes) else {
+    let Some(bundle) = decode_bundle(&carried.payload) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     Json(BundleView {
-        annex: AnnexView {
-            prefix: ANNEX_PREFIX,
-            tag: ANNEX_DATA_TAG,
-        },
+        carrier: carried.carrier,
+        framing: carried.framing,
         publisher: hex::encode(bundle.publisher.to_bytes()),
         signature: hex::encode(bundle.sig.0.serialize()),
         groups: anchor_groups(&bundle.sigils)
@@ -276,7 +309,7 @@ async fn bundle(State(state): State<ExplorerState>, Path(txid): Path<String>) ->
                     .collect(),
             })
             .collect(),
-        bytes: 2 + bytes.len(),
+        bytes: carried.bytes,
     })
     .into_response()
 }

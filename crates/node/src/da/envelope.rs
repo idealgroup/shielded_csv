@@ -33,7 +33,7 @@ use ::bitcoin::{
 };
 
 /// The protocol tag, the envelope's first push.
-const TAG: &[u8] = b"glass";
+pub(super) const TAG: &[u8] = b"glass";
 
 /// The most bytes one push may carry (`MAX_SCRIPT_ELEMENT_SIZE`).
 const MAX_PUSH: usize = 520;
@@ -52,16 +52,21 @@ pub(super) fn script(key: &XOnlyPublicKey, data: &[u8]) -> ScriptBuf {
     builder.push_opcode(OP_ENDIF).into_script()
 }
 
-/// The payload of an envelope leaf script: its data pushes concatenated.
-/// `None` for any script that is not exactly the layout in the module docs,
-/// with any 32-byte key.
-pub(super) fn payload(script: &Script) -> Option<Vec<u8>> {
+/// The parts of an envelope leaf script: its key and its data pushes, in order.
+pub(super) struct Envelope<'a> {
+    pub key: &'a [u8],
+    pub pushes: Vec<&'a [u8]>,
+}
+
+/// The parts of an envelope leaf script. `None` for any script that is not
+/// exactly the layout in the module docs, with any 32-byte key.
+pub(super) fn parse(script: &Script) -> Option<Envelope<'_>> {
     let mut instructions = script.instructions();
     let mut next = || instructions.next()?.ok();
-    match next()? {
-        Instruction::PushBytes(key) if key.len() == 32 => {}
+    let key = match next()? {
+        Instruction::PushBytes(key) if key.len() == 32 => key.as_bytes(),
         _ => return None,
-    }
+    };
     if next()? != Instruction::Op(OP_CHECKSIG) {
         return None;
     }
@@ -76,16 +81,25 @@ pub(super) fn payload(script: &Script) -> Option<Vec<u8>> {
         Instruction::PushBytes(tag) if tag.as_bytes() == TAG => {}
         _ => return None,
     }
-    let mut data = Vec::new();
+    let mut pushes = Vec::new();
     loop {
         match next()? {
-            Instruction::PushBytes(chunk) => data.extend_from_slice(chunk.as_bytes()),
+            Instruction::PushBytes(chunk) => pushes.push(chunk.as_bytes()),
             Instruction::Op(OP_ENDIF) => break,
             Instruction::Op(_) => return None,
         }
     }
     // Nothing may follow, not even bytes that do not parse.
-    instructions.next().is_none().then_some(data)
+    instructions
+        .next()
+        .is_none()
+        .then_some(Envelope { key, pushes })
+}
+
+/// The payload of an envelope leaf script: its data pushes concatenated.
+#[cfg(test)]
+pub(super) fn payload(script: &Script) -> Option<Vec<u8>> {
+    parse(script).map(|envelope| envelope.pushes.concat())
 }
 
 #[cfg(test)]
