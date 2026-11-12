@@ -5,7 +5,7 @@
 
 Shielded CSV is a private payments protocol designed for high throughput and low latency. Accounts keep their state and validity proofs off-chain and exchange coins directly. Each account finalises its state by publishing a short commitment on-chain, preventing it from finalising conflicting histories.
 
-BTC enters through L1 deposits, which consensus finalises as outgoing coins of a public deposit account. The bridge holds the deposited BTC.
+BTC enters through L1 deposits, which consensus finalises as outgoing coins of a public deposit account. BTC leaves through withdrawals: coins addressed to commitments to L1 output scripts. The bridge holds the deposited BTC and pays those scripts once the coins are finalised.
 
 This document specifies a minimum viable Shielded CSV metaprotocol on Bitcoin. It treats cryptographic primitives, including zk-SNARKs, as black boxes.
 
@@ -199,6 +199,18 @@ BTC enters Shielded CSV through an L1 transaction paying $\mathsf{BRIDGE\_SCRIPT
 
 Anyone can construct the deposit coin proof from public data; the recipient needs its outpoint and address opening to recover and credit it. Full nodes recompute each deposit sigil from L1, detecting fabricated, inflated or omitted deposits. Anyone can also check that total credited deposits do not exceed payments to $\mathsf{BRIDGE\_SCRIPT}$.
 
+### Withdrawal flow
+
+A withdrawal is an ordinary payment whose recipient is a **withdrawal commitment** $w$ (see [Data structures](#data-structures)) to an L1 output script $s$ under a salt $r$. The bridge pays $s$ once the coin is finalised. Consensus and the account relations are unchanged.
+
+1. The sender constructs the outgoing coin $(\mathsf{coinTag},v,w)$ with $\mathsf{Send}$, which constrains nothing about the recipient field. It proceeds as in [Payment flow](#payment-flow) steps 1 to 3, obtaining $\pi_{\mathsf{prep}}$ and a receipt.
+2. The sender hands the bridge the **claim**: the handoff of [Payment flow](#payment-flow) step 4, plus the opening $(s,r)$. It may then go offline.
+3. The bridge checks the claim as a recipient checks a handoff. It also checks that $w$ opens to $(s,r)$, that $(s,v)$ meets its conditions (see [Bridge](#bridge)), and that the coin’s withdrawal key is not in its paid set. It returns a signed acknowledgement, which promises payment only on finalisation.
+4. Once the sigil has $D$ L1 confirmations, the bridge completes the coin proof from $\pi_{\mathsf{prep}}$ and its own publication proof, as a recipient would ([Payment flow](#payment-flow), step 6). It verifies the proof.
+5. The bridge records the withdrawal key as paid. It then pays $v$, less its fee, to $s$ from $\mathsf{BRIDGE\_SCRIPT}$, with an $\mathsf{OP\_RETURN}$ output carrying the key. The sender recognises the payout by the key.
+
+If the sigil is never published, the sender may replace it and give the bridge the new $\pi_{\mathsf{prep}}$ (see [Signing and retries](#signing-and-retries)). If it drops the coin instead, nothing is paid. The payout is public on L1; the bridge learns the coin proof’s public fields and the withdrawal opening. A finalised withdrawal cannot be refunded, so the sender trusts the [bridge](#bridge) to pay it. Fees are not otherwise specified in this version.
+
 ### Notation guide
 
 The formal definitions below use the following notation. Ledger heights count L2 blocks unless explicitly labelled L1.
@@ -226,7 +238,7 @@ The specification first defines the [data structures](#data-structures) used in 
 
 ### Data structures
 
-The definitions begin with the [account](#account) and its [ID](#id), [addresses](#address) and [coins](#coin). These describe the private state and the value an account sends or receives. The [sigil](#sigil), its [signature](#signature) and the [sigil bundle](#sigil-bundle) describe what is published.
+The definitions begin with the [account](#account) and its [ID](#id), [addresses](#address) and [coins](#coin). These describe the private state and the value an account sends or receives. The [withdrawal commitment](#withdrawal-commitment) addresses a coin to an L1 payout script. The [sigil](#sigil), its [signature](#signature) and the [sigil bundle](#sigil-bundle) describe what is published.
 
 The [deposit coin](#deposit-coin), [deposit account](#deposit-account) and [deposit sigil](#deposit-sigil) show how L1 deposits fit the same model. [Invoices and payment requests](#invoices-and-payment-requests) define what a recipient gives a payer, and [integer bounds](#integer-bounds) apply throughout the protocol.
 
@@ -290,7 +302,7 @@ A coin contains:
 
 * **$\mathsf{coinTag}$**: A 32-byte identifier chosen by the sender, unique among the coins it sends to one recipient. It need not be globally unique and may be negotiated by sender and recipient.
 * **$\mathsf{value}$**: An integer amount in satoshis, bounded by $\mathsf{MAX\_MONEY}$. Zero is permitted.
-* **$\mathsf{recipient}$**: The recipient’s address.
+* **$\mathsf{recipient}$**: The recipient’s address, or a withdrawal commitment.
 * **$\mathsf{coinID}$**: The identifier under which the recipient records the coin, derived from $\mathsf{coinTag}$ by the coin proof. This field is absent from the immutable outgoing leaf.
 * **$\mathsf{anchor}$**: A ledger root under which the coin is proved finalised. This field is absent from the immutable outgoing leaf and supplied by the coin proof.
 
@@ -315,6 +327,14 @@ The domains are disjoint, so a coin sent by an account never carries the ID of a
 The coin proof supplies the publication root of a sigil that finalises the coin. This may be later than the publication that first finalised it. Outgoing entries never change or leave the account’s accumulator, so every later sigil of the same account finalises them too.
 
 The receiver records the supplied anchor, but replay protection uses only $\mathsf{coinID}$. A later proof of the same coin ID under a different anchor does not make it receivable again.
+
+#### Withdrawal commitment
+
+A **withdrawal commitment** $w=\mathsf{H}_{\mathsf{wd}}(\mathsf{len}(s)\,\|\,s\,\|\,r)$ is a hiding, binding commitment to a raw L1 output script $s$, using a uniformly random 32-byte salt $r$. It replaces an address in the coin’s $\mathsf{recipient}$ field. Domain separation from the address commitment prevents a value from opening as both.
+
+The **withdrawal key** $\mathsf{H}_{\mathsf{wk}}(\mathsf{coinTag},\mathsf{value},\mathsf{recipient})$ is a domain-separated hash of the outgoing leaf. The bridge records paid coins under this key.
+
+The bridge pays each leaf once, using its hash as the withdrawal key. Using $\mathsf{coinID}=\mathsf{H}_{\mathsf{send}}(\mathsf{coinTag})$ instead would allow someone who learned a pending coin’s tag to withdraw a separate coin with the same tag first, blocking the original claim. The salt does not affect this attack. The binding commitment $w$ fixes the script; another leaf paying the same script requires another $\mathsf{Send}$.
 
 #### Sigil
 
@@ -775,7 +795,7 @@ The input must be the exact state committed by the published sigil. Changes to a
    without wraparound and with the result at most $\mathsf{MAX\_MONEY}$.
 8. Preserve all other account fields.
 
-The history check always places the coin anchor in the history of the output account’s ledger root. Only the first case changes that root.
+The history check always places the coin anchor in the history of the output account’s ledger root. Only the first case changes that root. A withdrawal commitment has no opening as an address, so the opening constraint rejects a withdrawal coin for every account.
 
 ### Sigil preparation and coin proofs
 
@@ -967,7 +987,7 @@ The [consensus layers](#consensus-layers) divide responsibility between Shielded
 | Component             | Responsibility                                                                             |
 | --------------------- | ------------------------------------------------------------------------------------------ |
 | Shielded CSV consensus | Validate sigils, enforce the recent uniqueness window, insert deposit sigils, and maintain the ledger accumulator |
-| Multisig bridge       | Hold BTC deposited to $\mathsf{BRIDGE\_SCRIPT}$ and handle withdrawals              |
+| Multisig bridge       | Hold BTC deposited to $\mathsf{BRIDGE\_SCRIPT}$ and pay withdrawals (see [Bridge](#bridge))              |
 | L1 Bitcoin            | Hold the native BTC backing asset and carry deposit transactions                           |
 | DA layer              | Carry published sigil bundles, or under validator sequencing the validator’s L2 blocks; L1 Bitcoin is also the DA layer, and the initial demo uses Mutinynet |
 
@@ -1019,7 +1039,7 @@ An archival node retains historical sigils and the data required to serve older 
 
 #### Trusted parties
 
-The [validator](#validator) enforces consensus and signs ledger roots that light clients trust. The [publisher](#publisher) collects sigils and posts signed bundles. Read their responsibilities alongside the [security considerations](#security-considerations) to distinguish trust in ledger validity from reliance on publication.
+The [validator](#validator) enforces consensus and signs ledger roots that light clients trust. The [publisher](#publisher) collects sigils and posts signed bundles. The [bridge](#bridge) holds deposited BTC and settles withdrawal claims. Read their responsibilities alongside the [security considerations](#security-considerations) to distinguish trust in ledger validity from reliance on publication.
 
 The following parties hold keys the protocol depends on (see [Security considerations](#security-considerations)).
 
@@ -1041,9 +1061,32 @@ Under L1 sequencing, the publisher keeps at most one bundle in flight and admits
 
 In the initial iteration, the publisher and validator are the same party.
 
+<a id="bridge"></a>
+
+**Bridge**
+
+The bridge is a multisig of several signers holding the BTC paid to $\mathsf{BRIDGE\_SCRIPT}$. Like the deposit account, it is a public counterparty with no Shielded CSV account. It never executes $\mathsf{Receive}$ and publishes no sigil. It runs a full node and pays a withdrawal (see [Withdrawal flow](#withdrawal-flow)) only if:
+
+* $s$ is of a type in $\mathsf{WITHDRAWAL\_SCRIPTS}$ and $v\ge\mathsf{MIN\_WITHDRAWAL}$;
+* the coin proof verifies against a ledger root its own node computed. Under a validator-signed root alone, a validator that signed a root containing an invalid sigil could have coins under it paid out in BTC; and
+* the L1 block carrying the sigil, or under validator sequencing the batch containing its block, has $D$ confirmations, $D$ being the bridge’s choice. A preconfirmation or L2 confirmation does not suffice. A reorganised carrying block would let the sender publish a state without the coin and keep both the BTC and its balance.
+
+It records a withdrawal key durably before any signer signs the payout, and every signer checks the paid set independently. A payout the L1 loses is broadcast again unchanged, never rebuilt.
+
+Once completed, the coin proof shows that $v$ was debited in a published valid transition the sender cannot replace. The opening shows that the leaf commits to $s$.
+
+The payout’s withdrawal key does not link to the ledger. Anyone can check from L1 alone that no key is paid twice and that bridge outflow never exceeds inflow.
+
+Withdrawals cannot be refunded, so users trust the bridge both to hold deposits and to pay withdrawals. The acknowledgement and coin proof attribute a failure to pay, but this version defines no penalty. A BitVM bridge would verify the same claim (see [Future work](#future-work)).
+
+The bridge has two deployment parameters:
+
+* $\mathsf{WITHDRAWAL\_SCRIPTS}$: The L1 output script types the bridge pays withdrawals to, fixed per deployment: standard types the L1 relays.
+* $\mathsf{MIN\_WITHDRAWAL}$: The minimum value of a withdrawal coin, fixed per deployment, above the dust limit of every type in $\mathsf{WITHDRAWAL\_SCRIPTS}$ plus the bridge’s fee.
+
 ### Wallet
 
-[Genesis key generation](#genesis-key-generation) covers the account’s initial key and salt. [Deposits](#deposits) covers address privacy, discovery and recovery. [Signing and retries](#signing-and-retries) explains when the wallet may retransmit or replace a candidate sigil. These are client responsibilities in addition to the proof constraints.
+[Genesis key generation](#genesis-key-generation) covers the account’s initial key and salt. [Deposits](#deposits) covers address privacy, discovery and recovery. [Withdrawals](#withdrawals) covers payout scripts, claim openings and bridge acknowledgements. [Signing and retries](#signing-and-retries) explains when the wallet may retransmit or replace a candidate sigil. These are client responsibilities in addition to the proof constraints.
 
 The wallet is the client-side implementation of the account relations. It holds the plaintext account state and keys, and follows these rules, which are not enforced by any circuit.
 
@@ -1056,6 +1099,12 @@ The client generates $P$ and $\mathsf{salt}$ outside the circuit. It should deri
 A deposit is credited by whoever owns the address in its $\mathsf{OP\_RETURN}$, so a wallet is involved on the receiving side even when the depositor is a plain L1 wallet. A deposit output with a malformed $\mathsf{OP\_RETURN}$, or naming an address nobody owns, is unrecoverable. A wallet that is itself the depositor constructs the deposit transaction rather than handing the user a bridge address to pay.
 
 A deposit is public on L1, as in any transparent-to-shielded transfer. The receiving wallet therefore hands out a fresh diversified address for every expected deposit and never reuses it in an ordinary invoice. It discovers deposits by watching L1 for $\mathsf{BRIDGE\_SCRIPT}$ outputs naming its addresses, scans for them on recovery from seed, and builds the deposit coin proof itself.
+
+#### Withdrawals
+
+A paid withdrawal is public on L1. The wallet uses a fresh salt and a script it will not reuse. Before $\mathsf{Send}$, it checks the bridge’s conditions on $s$ and $v$ (see [Bridge](#bridge)); a coin that violates them is spent but unpayable. The wallet retains the opening with the leaf because it cannot derive it from the seed.
+
+Once it has the receipt, the wallet sends the claim to the bridge and verifies the acknowledgement under its pinned bridge key. It reports the withdrawal as acknowledged while it holds a valid acknowledgement, and as paid once an L1 transaction carrying the withdrawal key pays $s$.
 
 #### Signing and retries
 
@@ -1078,15 +1127,17 @@ A receiving wallet verifies the prepared-sigil proof, the coin’s membership at
 
 ### Security considerations
 
-Clients verify every proof they accept; proof-serving services are not trusted for correctness. The protocol still relies on the following parties:
+Clients verify every proof they accept; proof-serving services are not trusted for correctness. The protocol still relies on three parties:
 
 * **[Validator](#validator).** Light clients trust it to enforce the consensus rules and build the accumulator behind the roots it signs, and never to sign two roots at one height. Under validator sequencing they also trust it to post every block it signs to the DA layer. Full nodes reject an invalid sigil and recompute every deposit sigil from L1. Two signed roots at one height are transferable evidence of equivocation. A withheld block shows only as its absence from L1 (see the trust note under [L2 blocks and sequencing](#l2-blocks-and-sequencing)). No penalty in this version.
 * **Admitting party** (see [Preconfirmations](#preconfirmations)). Trusted to publish each receipted sigil before its anchor expires. For anchor height $a$, the deadline is $a+A$. A receipt, an authenticated root at that height, and an exclusion proof covering $(a,a+A]$ demonstrate a broken promise. A proof of a different sigil published under the same nullifier in that interval also suffices. This version defines no penalty.
-* **Bridge.** Trusted with custody of the deposited BTC; the multisig limits what one signer can do.
+* **[Bridge](#bridge).** Trusted with custody of the deposited BTC and to pay every withdrawal it acknowledged. The acknowledgement and the coin proof show an unpaid claim, and L1 alone shows a withdrawal key paid twice or outflow exceeding inflow. No penalty in this version; the multisig limits what one signer can do.
 
 A signed root authenticates the validator’s history; full nodes check its consensus validity, while light clients trust the validator (see [Root authentication](#root-authentication)). A receipt promises inclusion but does not authorise an account transition. Recipients verify self-contained coin proofs and need no further sender participation after the handoff.
 
-On privacy, the DA layer shows each sigil’s publication key, commitment and anchor and nothing of the state. A recipient learns what its coin proof exposes: the sender’s sent-coin accumulator and publication root. The recipients of one finalisation share these and can recognise each other, but learn nothing of the sender’s earlier anchors (see [Coin proofs](#coin-proofs)). Deposits are public on L1, so the wallet never reuses a deposit address (see [Wallet](#wallet)).
+On privacy, the DA layer shows each sigil’s publication key, commitment and anchor and nothing of the state. A recipient learns what its coin proof exposes: the sender’s sent-coin accumulator and publication root. The recipients of one finalisation share these and can recognise each other, but learn nothing of the sender’s earlier anchors (see [Coin proofs](#coin-proofs)). Deposits and withdrawals are public on L1, so the wallet never reuses a deposit address or a withdrawal script (see [Wallet](#wallet)).
+
+The bridge learns the coin proof’s public fields; the payout reveals $s$ and $v$. The commitment $w$ is never opened on the ledger, so it provides no public link between the coin and payout.
 
 ## Future work
 
