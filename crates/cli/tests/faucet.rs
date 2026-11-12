@@ -667,7 +667,7 @@ async fn an_older_keyfile_is_set_aside_and_the_faucet_starts_afresh() {
     // tells older from corrupt, so a corrupted format byte itself would
     // count as older; nothing is deleted either way.
     let mut newer = saved.clone();
-    newer[0] ^= 1;
+    newer[0] += 1;
     for corrupt in [newer, saved[..saved.len() - 1].to_vec()] {
         std::fs::write(&keyfile, &corrupt).unwrap();
         let refused = Faucet::open(nodes.network.clone(), &section).await;
