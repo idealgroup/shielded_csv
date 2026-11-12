@@ -29,6 +29,7 @@ fn settings(scan_start_height: u32, data_dir: Option<PathBuf>) -> Settings {
         }),
         validator_url: None,
         explorer: None,
+        bridge: None,
     }
 }
 

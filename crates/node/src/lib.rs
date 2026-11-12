@@ -2,6 +2,7 @@
 //! for the proof services, plus the `glass node` command.
 
 pub mod archive;
+pub mod bridge;
 pub mod cli;
 pub mod config;
 pub mod courier;

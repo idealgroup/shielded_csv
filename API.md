@@ -2,7 +2,7 @@
 
 One service per config section, each on its own `addr` (defaults: publisher
 `:8080`, vRPC `:8090`, archive `:8100`, courier `:8110`, validator `:8120`,
-explorer `:8130`, and `glass faucet`'s own process `:8140`).
+explorer `:8130`, bridge `:8150`, and `glass faucet`'s own process `:8140`).
 A service closes a connection that takes over 30 s to send the head of a request
 (an idle keep-alive connection included), and answers `503` to a request that
 takes over 60 s: the services share the node's file descriptors, so connections
@@ -135,6 +135,59 @@ claims, including commitments and signatures beside a matching local wallet
 key, even if the server reports `verification: "verified"`. Matching the key
 does not establish that this wallet signed the payload or owns its claimed state.
 The decoder bounds block-count allocation by the supplied payload length.
+
+## Bridge
+
+The party that would hold the deposited BTC and pays withdrawals
+([spec](docs/spec.md#withdrawal-flow)), on default port `:8150`
+(`[bridge] enable`, `addr`; needs `[vrpc]`, whose ledger view it checks claims
+against). This demo has no deposits and no BTC behind the ledger's value, so the
+bridge **records** each payout it would make and broadcasts no L1 transaction;
+the checks, the paid set and the confirmation depth are the real thing. See
+[withdrawals](docs/wallet.md#withdrawals) for the wallet's side.
+
+A claim is a `WithdrawalClaim` (bincode, the hex form decoded): the coin's
+`CoinHandoff`, as the sender would hand a payee, plus the opening of its
+`recipient` field — the raw `scriptPubKey` and a 32-byte salt. The bridge
+verifies the handoff as a payee would, that the opening commits to the coin's
+recipient, that the script's type and the value pass its policy, and that a
+pending coin's receipt is the network's receipt key's; a completed proof's
+anchor must be a root the node's own ledger has had. It answers with its
+**acknowledgement**, a BIP340 signature over `H(0x10 ‖ bridge ‖ key)`, where
+`key` is the coin's **withdrawal key**, `H(0x0f ‖ identifier ‖ recipient ‖
+amount_le)`: a hash of the whole leaf, so one coin is paid once however it is
+proved, and no other coin can take its place. A settlement pass every few
+seconds completes each pending claim's proof from the node's own publication
+proof once the sigil is in its ledger, and once the DA block carrying the
+sigil's block has `[bridge] depth` confirmations (read from the publication
+index, so under validator sequencing once the batch landed) records the key as
+paid and the payout. Every record is appended to `withdrawals.jsonl` under
+`[bridge] data_dir` and synced before it takes effect. Startup truncates only
+an unterminated final record; corrupt complete records still fail startup.
+
+| Route | Returns |
+|---|---|
+| `GET /health` | `200 OK`; `503` after a claim-log write failure, with restart required. |
+| `GET /status` | `{ bridge, receipt_key, depth, scripts, min_value, claims, paid, payouts: "recorded" }`: the bridge's x-only key (hex), the receipt key it checks pending coins against, the depth `D`, the script types it pays (`p2wpkh`, `p2wsh`, `p2tr`, `p2pkh`, `p2sh`), its minimum in satoshis, and how many claims it holds and has paid. |
+| `POST /claims` | Octet-stream body: the claim. `201` acknowledged or `200` already held (including paid claims, returning the stored acknowledgement and payout without another write or payout), JSON `{ key, acknowledgement, new, state, payout? }` (`state` one of `acknowledged`, `paid`, `expired`, `rejected`; hex throughout). `400` not a claim; `422` refused, with the reason as text: the handoff does not verify, the opening is not of the coin's recipient, the script or value fails the policy and the bridge holds no claim for the coin (a key it already holds was admitted under an earlier policy and is not refused under a later one), the receipt is not the network's, the proof's anchor is unknown here, or the attempt cannot replace the held claim. `500` the claim could not be durably logged. |
+| `GET /claims/{key}` | `{ key, script, value, acknowledgement, received_at, state, payout?, reason? }`; `404` unknown. A `paid` claim's `payout` is `{ key, script, value, anchor, height, confirmations, recorded_at }`: what the L1 transaction would carry, the DA block it was recorded against and its confirmations then. |
+| `GET /payouts` | Every payout recorded, oldest first. |
+
+A pending claim with no retained inclusion after its anchor becomes stale is
+`expired`; on a pruned node this does not establish that the sigil never landed.
+Any unpaid pending claim can be replaced with a verified later pending handoff
+or a completed proof. A completed proof can be replaced only when its anchor
+lacks complete publication evidence and the replacement proof's anchor has it;
+different proof bytes alone do not append another claim record. This also
+covers superseded sigils and completed claims waiting for absent or rewound
+publication evidence. Paid claims are final.
+The default depth of 1 gives no reorg margin. `/status` is unsigned, including
+its policy; the pinned bridge key authenticates acknowledgements only.
+The bridge's acknowledgement is a record of what was claimed, which
+the sender keeps; it promises payment only on finalisation. A withdrawal has no
+refund path, so a bridge that never pays strands the coin: the trust deposits
+would place in the bridge's custody, extended to its liveness, and in this
+demo the bridge's entire operation.
 
 ## Courier
 

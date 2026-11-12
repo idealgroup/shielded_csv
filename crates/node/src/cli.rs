@@ -39,6 +39,7 @@ use tokio::task::JoinSet;
 use crate::archive::{self as archive_server, SharedArchive};
 use glass_core::archive::Archive;
 
+use crate::bridge::{self, Bridge, BridgeConfig};
 use crate::config::Config;
 use crate::courier::{self, CourierLimits, CourierStore};
 use crate::da::annex::Carrier;
@@ -137,6 +138,15 @@ struct Settings {
     validator_url: Option<String>,
     /// The explorer API's address, when it runs.
     explorer: Option<String>,
+    bridge: Option<BridgeSettings>,
+}
+
+struct BridgeSettings {
+    addr: String,
+    data_dir: Option<PathBuf>,
+    key: glass_core::claim::withdrawal::BridgeKey,
+    depth: u32,
+    policy: glass_core::claim::withdrawal::WithdrawalPolicy,
 }
 
 struct PublisherSettings {
@@ -396,6 +406,64 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         }
     };
 
+    let bridge = if file.bridge.enable.unwrap_or(false) {
+        use glass_core::claim::withdrawal::{BridgeKey, ScriptType, WithdrawalPolicy};
+        let secret = match file.bridge.secret.clone() {
+            Some(hex) => {
+                SecretKey::from_str(&hex).context("parsing [bridge] secret as a hex key")?
+            }
+            None => {
+                eprintln!(
+                    "warning: [bridge] secret is not set, so the bridge acknowledges claims with \
+                     the public demo key; anyone with the repository can forge its \
+                     acknowledgements. Set [bridge] secret to a private key."
+                );
+                SecretKey::from_slice(&[0x33; 32]).expect("fixed demo key is valid")
+            }
+        };
+        let key = BridgeKey::new(secret);
+        if let Some(hex) = file.bridge.pubkey.as_deref() {
+            let pinned = secp256k1::XOnlyPublicKey::from_str(hex)
+                .map(PublicKey)
+                .context("parsing [bridge] pubkey as an x-only key")?;
+            if pinned != key.public() {
+                anyhow::bail!("[bridge] pubkey does not match [bridge] secret");
+            }
+        }
+        let defaults = WithdrawalPolicy::default();
+        let scripts = match &file.bridge.scripts {
+            Some(names) => names
+                .iter()
+                .map(|name| name.parse::<ScriptType>())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| anyhow::anyhow!("[bridge] scripts: {e}"))?,
+            None => defaults.scripts,
+        };
+        if scripts.is_empty() {
+            anyhow::bail!("[bridge] scripts names no script type the bridge would pay");
+        }
+        Some(BridgeSettings {
+            addr: file
+                .bridge
+                .addr
+                .clone()
+                .unwrap_or_else(|| "127.0.0.1:8150".into()),
+            data_dir: file.bridge.data_dir.clone(),
+            key,
+            depth: file.bridge.depth.unwrap_or(1).max(1),
+            policy: WithdrawalPolicy {
+                scripts,
+                min_value: file
+                    .bridge
+                    .min_value
+                    .map(glass_core::resource::value::Value)
+                    .unwrap_or(defaults.min_value),
+            },
+        })
+    } else {
+        None
+    };
+
     let settings = Settings {
         da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
         consensus,
@@ -460,7 +528,14 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                 .addr
                 .unwrap_or_else(|| "127.0.0.1:8130".into())
         }),
+        bridge,
     };
+    if settings.bridge.is_some() && settings.vrpc.is_none() {
+        anyhow::bail!(
+            "[bridge] checks claims against this node's own ledger view and completes their \
+             proofs from it — enable [vrpc] with it"
+        );
+    }
     if let Some(vrpc) = &settings.vrpc {
         check_retention(vrpc.retention, uniqueness_window)?;
     }
@@ -1651,6 +1726,50 @@ where
     if let Some(cfg) = &s.courier {
         spawn_courier(set, cfg)?;
     }
+    if let (Some(handle), Some(cfg)) = (&services.vrpc, &s.bridge) {
+        // Whoever orders sigils signs their receipts: the publisher under L1
+        // sequencing, the validator under validator sequencing.
+        let receipt_key = match s.consensus.sequencing {
+            Sequencing::L1 => s.publisher_key,
+            Sequencing::Validator => {
+                PublicKey(s.validator_pubkey.expect("set under validator sequencing"))
+            }
+        };
+        let config = BridgeConfig {
+            key: cfg.key.clone(),
+            receipt_key,
+            depth: cfg.depth,
+            policy: cfg.policy.clone(),
+        };
+        let addr = cfg.addr.clone();
+        println!(
+            "bridge listening on http://{addr} (pubkey {}, depth {}, payouts recorded, not broadcast)",
+            hex::encode(cfg.key.public().to_bytes()),
+            cfg.depth
+        );
+        match handle.clone() {
+            WindowHandle::Pruned(v) => {
+                let bridge = Arc::new(Bridge::open(
+                    config,
+                    v,
+                    services.index.clone(),
+                    cfg.data_dir.as_deref(),
+                )?);
+                bridge::spawn_settler(bridge.clone());
+                set.spawn(async move { bridge::serve(bridge, &addr).await });
+            }
+            WindowHandle::Full(v) => {
+                let bridge = Arc::new(Bridge::open(
+                    config,
+                    v,
+                    services.index.clone(),
+                    cfg.data_dir.as_deref(),
+                )?);
+                bridge::spawn_settler(bridge.clone());
+                set.spawn(async move { bridge::serve(bridge, &addr).await });
+            }
+        }
+    }
     if let Some(addr) = &s.explorer {
         let committer = services.committer.clone();
         let scanned: explorer::Source<Option<u32>> = Arc::new(move || {
@@ -2108,6 +2227,7 @@ mod tests {
             validator: None,
             validator_url: None,
             explorer: None,
+            bridge: None,
         };
         let services = build_services(&settings, da.clone()).unwrap();
         start_scan(&services, da).await.unwrap();

@@ -73,6 +73,8 @@ pub struct Config {
     #[serde(default)]
     pub explorer: ExplorerSection,
     #[serde(default)]
+    pub bridge: BridgeSection,
+    #[serde(default)]
     pub faucet: FaucetSection,
 }
 
@@ -163,6 +165,34 @@ pub struct ValidatorSection {
     pub block_time_ms: Option<u64>,
 }
 
+/// The bridge ([`crate::bridge`]): takes withdrawal claims against this
+/// node's own ledger, so it runs beside a vRPC. It pays nothing in this demo:
+/// it records each payout it would make.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeSection {
+    /// Whether the node runs this service.
+    pub enable: Option<bool>,
+    /// Address the bridge binds its REST API on.
+    pub addr: Option<String>,
+    /// The bridge's x-only *public* key (hex) — what the wallet pins
+    /// acknowledgements to.
+    pub pubkey: Option<String>,
+    /// The bridge's *signing* key (hex) — what it acknowledges claims with.
+    /// Unset means the fixed demo key.
+    pub secret: Option<String>,
+    /// `D`: the L1 confirmations the DA block carrying a sigil's block needs
+    /// before its withdrawals are paid; default 1.
+    pub depth: Option<u32>,
+    /// The least value of a withdrawal, in satoshis; default 1000.
+    pub min_value: Option<u64>,
+    /// The output script types paid: any of `p2wpkh`, `p2wsh`, `p2tr`,
+    /// `p2pkh`, `p2sh`; default the three native segwit types.
+    pub scripts: Option<Vec<String>>,
+    /// Where the claim log lives; in memory only without one.
+    pub data_dir: Option<PathBuf>,
+}
+
 /// The block explorer's API ([`crate::explorer`]): it serves from the
 /// publication index of a ledger this node keeps, so it runs beside a
 /// publisher, vRPC or archive.
@@ -209,6 +239,8 @@ pub struct WalletSection {
     pub courier: Option<String>,
     /// Validator endpoint override; defaults to `[validator] addr`.
     pub validator: Option<String>,
+    /// Bridge endpoint override; defaults to `[bridge] addr`.
+    pub bridge: Option<String>,
     /// Path to the wallet keyfile.
     pub keyfile: Option<PathBuf>,
     /// The DA chain's block explorer (e.g. `https://mutinynet.com`), for
@@ -343,6 +375,16 @@ impl Config {
             &self.courier.addr,
             self.courier.enable.unwrap_or(false),
             "127.0.0.1:8110",
+        )
+    }
+
+    /// The bridge a wallet sends withdrawal claims to.
+    pub fn wallet_bridge(&self) -> Option<String> {
+        endpoint(
+            &self.wallet.bridge,
+            &self.bridge.addr,
+            self.bridge.enable.unwrap_or(false),
+            "127.0.0.1:8150",
         )
     }
 }

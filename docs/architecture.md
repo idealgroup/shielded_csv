@@ -116,6 +116,17 @@ style. The ledger takes the most capable shape any enabled role needs:
   a signature was checked against the key its maker used; it cannot itself know that key is the
   pinned one.
 
+- **Bridge** (`crates/node/src/bridge.rs`) — the party that would hold the deposited BTC and pays
+  withdrawals ([spec](spec.md#withdrawal-flow)): takes a `WithdrawalClaim` (a coin's handoff plus
+  the opening of its recipient field to an L1 script), checks it as a payee would against the
+  node's own ledger view (`[vrpc]` is required; a validator's signature alone is never enough),
+  acknowledges it with its own key (`[bridge] secret`), completes the coin proof itself once the
+  sigil is in the ledger, and once the DA block carrying the sigil's block has `[bridge] depth`
+  confirmations records the withdrawal key as paid together with the payout it would make.
+  Every record goes to `withdrawals.jsonl` under `[bridge] data_dir` before it takes effect. The
+  demo has no deposits and no BTC behind its value, so no L1 transaction is broadcast: the payout
+  is recorded, and that is where a real bridge's signers would take over.
+
 HTTP endpoints for these services are listed in [API.md](../API.md).
 
 Config: one `glass_coins.toml`, CLI > file > default, `deny_unknown_fields`. See

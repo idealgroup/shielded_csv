@@ -22,6 +22,7 @@ fn settings(dir: PathBuf) -> Settings {
         validator: None,
         validator_url: None,
         explorer: None,
+        bridge: None,
     }
 }
 
