@@ -194,7 +194,7 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
-const KEYFILE_FORMAT: u32 = 10;
+const KEYFILE_FORMAT: u32 = 11;
 
 /// The nonce an encrypted backup starts with (XChaCha20-Poly1305).
 const BACKUP_NONCE_BYTES: usize = 24;

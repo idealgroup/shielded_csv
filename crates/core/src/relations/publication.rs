@@ -241,4 +241,75 @@ mod tests {
         assert!(publication_gap(0, b).unwrap() < b);
         assert!(publication_gap(0, b + 1).unwrap() >= b);
     }
+
+    /// A publication that landed far outside the window its exclusion evidence
+    /// covers must stay rejected even when its block ordinal is forged.
+    ///
+    /// The composition rule is `1 <= n - t <= B`: a sigil at block `n` is
+    /// sound against evidence covering through block `t` only while fewer than
+    /// `B` blocks separate them, so consensus itself ruled out an intervening
+    /// publication of the key. The real publication here lands `B + 4` blocks
+    /// past the evidence, so honestly it is [`RelationError::StaleExclusion`].
+    ///
+    /// Relabelling the publication block's ordinal shrinks the apparent gap.
+    /// A history MMR with `k` leaves and one with `k'` leaves can bag to the
+    /// same digest if the root does not also bind the count, so before the
+    /// fix the tip of a 9-leaf history passed as the tip of a 3-leaf one
+    /// (ordinal 8 -> 2) and `check_publication` returned `Ok`: an over-window
+    /// publication accepted as fresh, the enabler for a second finalisation of
+    /// one key. Binding the leaf count into the root
+    /// ([`MmrAccumulator::get_root`](crate::ledger::mmr)) defeats the relabel —
+    /// the forged proof no longer verifies at all.
+    #[test]
+    fn a_forged_publication_ordinal_cannot_shrink_the_window_gap() {
+        use crate::claim::sigil::Nullifier;
+        use crate::vrpc::{FullVrpc, VrpcConfig};
+
+        let b = 3u32;
+        // `A > B` is nonsense for a real network; `new_for_testing` skips the
+        // bound check and keeps every anchor fresh across the eight blocks.
+        let mut vrpc = FullVrpc::new_for_testing(VrpcConfig {
+            uniqueness_window: b,
+            max_anchor_age: 100,
+            retention: 100,
+        });
+        // Seven fillers, then the target in the eighth block: the genesis leaf
+        // is ordinal 0, so the target lands at ordinal 8 of nine leaves.
+        let mut target = None;
+        for i in 1..=8u128 {
+            let now = vrpc.non_inclusion(Nullifier::RESERVED).root;
+            let s = crate::testing::sigil_anchored(3_000_000 + i, now);
+            vrpc.ingest_block(i as u32, [crate::testing::bundle(&[s])]);
+            if i == 8 {
+                target = Some(s);
+            }
+        }
+        let target = target.unwrap();
+        let honest = vrpc.inclusion(target.nullifier()).expect("target ingested");
+        let ledger_state = honest.root;
+        assert_eq!(honest.block.ordinal, 8);
+
+        // Evidence covers only the genesis block: the real gap is 8 - 0 - 1 = 7,
+        // well past `B`, so the honest publication is stale.
+        let covered_through = 0;
+        assert!(matches!(
+            check_publication(&target, covered_through, &honest, &ledger_state, b),
+            Err(RelationError::StaleExclusion),
+        ));
+
+        // Forge the block from the tip of nine leaves to the tip of three
+        // (ordinal 8 -> 2), the same sibling digests relabelled. The apparent
+        // gap becomes 2 - 0 - 1 = 1, inside the window.
+        let mut forged = honest.clone();
+        forged.block.ordinal = 2;
+        forged.block.history_proof = honest.block.history_proof.relabelled(2);
+        assert_eq!(forged.block.ordinal - covered_through - 1, 1);
+
+        // The bound root makes the relabelled proof fail verification outright,
+        // so the over-window publication is still refused.
+        assert!(matches!(
+            check_publication(&target, covered_through, &forged, &ledger_state, b),
+            Err(RelationError::Violated("publication proof does not verify")),
+        ));
+    }
 }

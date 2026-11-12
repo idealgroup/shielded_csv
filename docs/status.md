@@ -8,7 +8,8 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 
 - The block-structured history MMR, window SMT, per-block sigil tree, Keccak
   commitments, BIP340 verification, and Merkle/MMR openings are executable.
-  All ledger shapes maintain the same root. Persistence has checkpoint/reopen
+  MMR roots bind their leaf count, so the block ordinals proofs name are
+  bound by the signed root. All ledger shapes maintain the same root. Persistence has checkpoint/reopen
   and crash-recovery tests. See [consensus](consensus.md).
 - The account relations check concrete witnesses and output states in Rust,
   and the wallet runs them on its own transitions and keeps the account proof

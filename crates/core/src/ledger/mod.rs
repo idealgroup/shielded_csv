@@ -371,7 +371,7 @@ const SIDECAR_FILE: &str = "state.bin";
 /// The sidecar's on-disk format version. [`Sidecar::load`] refuses any other
 /// value, so a data directory written by an incompatible version fails with a
 /// clear error instead of a decode artifact.
-const SIDECAR_FORMAT: u32 = 12;
+const SIDECAR_FORMAT: u32 = 13;
 
 /// One retained nullifier-bearing block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2415,6 +2415,41 @@ mod tests {
         }
         assert!(Ledger::<Archival>::open_for_testing(config, dir.clone()).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The layout is unchanged by count-bound MMR roots. The saved consensus
+    /// must reject old-root data before restoration can trim its crash tail.
+    #[test]
+    fn old_root_consensus_is_refused_before_restoring_same_format_files() {
+        let dir = std::env::temp_dir().join("scsv_old_root_consensus_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = LedgerConfig::new(4);
+        let old_config = LedgerConfig {
+            consensus: Consensus {
+                version: 2,
+                ..config.consensus
+            },
+            ..config
+        };
+        Ledger::<Archival>::open_for_testing(old_config, dir.clone())
+            .unwrap()
+            .commit_block(1, [1; 32], [block(&[1])])
+            .unwrap();
+        let path = dir.join("history/mmr_nodes");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&[0xaa; 17])
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let Err(error) = Ledger::<Archival>::open_for_testing(config, dir.clone()) else {
+            panic!("consensus-2 data must not reopen under count-bound roots");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("under consensus"));
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The pinned publisher is part of the checkpoint: reopening a directory

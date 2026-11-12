@@ -324,3 +324,10 @@ entropy. No node or relation reads any of it.
   prover prove these digests with no new domain entry. (BIP340 signatures
   still hash with SHA-256 internally — that is part of the signature scheme,
   not of these preimages.)
+- **Non-empty MMR roots** use application tag `0x0d` (`tag::MMR_ROOT`):
+  `hash_bytes(0x0d ‖ leaf_count_le ‖ bagged_peaks)`. The count is an 8-byte
+  little-endian integer and the bagged-peaks digest is 32 bytes, making a
+  41-byte preimage. Both the ledger-history and sent-coin MMRs use this form
+  (`ledger/mmr.rs`); binding the count prevents a proof from relabelling a
+  leaf's ordinal by claiming another MMR size. This changes every non-empty
+  MMR root, including ledger genesis, and is identified by consensus version 3.
