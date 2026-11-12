@@ -180,16 +180,19 @@ async function welcome(request) {
 // faucet's welcome where there is a faucet: `{ welcome }` when the wallet
 // may be made, `welcome` whether the faucet queued its welcome, else
 // `{ challenge }` to solve and send back as `{ challenge, solution, request }`.
-async function create(req, res) {
+// `/welcome-retry` uses the same exchange, always requiring a challenge
+// rather than consuming a free creation.
+async function create(req, res, retry = false) {
   // A JSON body needs a CORS preflight, which this server never grants, so
   // another site cannot spend a visitor's free creates.
   if (req.headers["content-type"] !== "application/json") return json(res, 415, {});
+  if (retry && !WELCOME_URL) return json(res, 503, { welcome: false });
   const body = await readJson(req);
   const day = new Date().toISOString().slice(0, 10);
   if (creators.day !== day) creators = { day, counts: new Map() };
   const client = crypto.createHmac("sha256", ADDRESS_KEY).update(clientKey(clientAddress(req))).digest("base64");
   const made = creators.counts.get(client) ?? 0;
-  if (made < FREE_CREATES && (made > 0 || creators.counts.size < MAX_CREATORS)) {
+  if (!retry && made < FREE_CREATES && (made > 0 || creators.counts.size < MAX_CREATORS)) {
     creators.counts.set(client, made + 1);
   } else if (!(await solvedOnce(body))) {
     const challenge = await createChallenge({
@@ -282,6 +285,10 @@ async function route(req, res) {
     count(milestone);
     res.writeHead(204);
     return res.end();
+  }
+  if (requestUrl.pathname === "/welcome-retry") {
+    if (req.method === "GET") return json(res, 200, { enabled: Boolean(WELCOME_URL) });
+    if (req.method === "POST") return create(req, res, true);
   }
   if (req.method === "POST" && requestUrl.pathname === "/create") return create(req, res);
   const root = STATIC_ROOT;

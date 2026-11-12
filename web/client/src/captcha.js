@@ -17,19 +17,27 @@ export const CAPTCHA = network.captcha ?? null;
 // Whether Create waits for the server before it makes the wallet.
 export const GATED = Boolean(CAPTCHA && !network.faucet);
 
-// Null when the wallet may be made, else the challenge to solve first;
+// The app server’s separate welcome retry endpoint.
+export const WELCOME_RETRY = CAPTCHA ? new URL("welcome-retry", new URL(CAPTCHA, location.href)).href : null;
+
+// The server response, including a creation challenge or welcome result;
 // `solved` is one solved, `{ challenge, solution }`, and `request` the new
 // wallet's request for the faucet's welcome.
-export async function askCreate(solved, request) {
+async function createAnswer(solved, request, url = CAPTCHA) {
   let answer;
   try {
-    const res = await fetch(CAPTCHA, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...solved, request }) });
+    const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...solved, request }), signal: AbortSignal.timeout(15000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     answer = await res.json();
   } catch {
     throw new Error("Could not reach the server");
   }
-  return answer.challenge ?? null;
+  return answer;
+}
+
+// Null when creation is allowed, otherwise the challenge to solve.
+export async function askCreate(solved, request) {
+  return (await createAnswer(solved, request)).challenge ?? null;
 }
 
 // `{ challenge, solution }`, once a worker has solved `challenge`.
@@ -46,6 +54,14 @@ export function solve(challenge) {
 // `request`, solving the challenge first when it asks for one: a wallet
 // already made has nothing to wait for, so no one is asked to tap.
 export async function welcome(request) {
-  const challenge = await askCreate(undefined, request);
-  if (challenge) await askCreate(await solve(challenge), request);
+  let answer = await createAnswer(undefined, request);
+  if (answer.challenge) answer = await createAnswer(await solve(answer.challenge), request);
+  if (answer.welcome !== true) throw new Error("The faucet could not queue coins. Try again in a minute.");
+}
+
+// Retries always solve a challenge and never spend a free wallet creation.
+export async function retryWelcome(request) {
+  let answer = await createAnswer(undefined, request, WELCOME_RETRY);
+  if (answer.challenge) answer = await createAnswer(await solve(answer.challenge), request, WELCOME_RETRY);
+  if (answer.welcome !== true) throw new Error("The faucet could not queue coins. Refresh faucet status before retrying.");
 }

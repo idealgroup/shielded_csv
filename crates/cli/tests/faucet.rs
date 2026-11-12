@@ -320,7 +320,7 @@ async fn a_login_claims_once_a_day_until_the_faucet_runs_dry() {
         .unwrap();
     assert_eq!(
         status,
-        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"]})
+        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "welcome_amount": null, "welcome_available": false})
     );
 
     // A login started from another site, or typed in, is refused: it could
@@ -518,7 +518,13 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
     let mut wallets = Vec::new();
     for queued in 1..=3 {
         let mut new = wallet(&nodes.network).await;
-        let (status, body) = welcome(&welcomes, &request(&mut new).await).await;
+        let to = request(&mut new).await;
+        let (status, body) = welcome(&welcomes, &to).await;
+        // Simulate losing the first HTTP response and retrying concurrently.
+        let (retry, parallel) = tokio::join!(welcome(&welcomes, &to), welcome(&welcomes, &to));
+        assert_eq!(retry.0, StatusCode::ACCEPTED);
+        assert_eq!(parallel.0, StatusCode::ACCEPTED);
+        assert_eq!(retry.1, serde_json::json!({ "queued": queued }));
         assert_eq!(
             (status, body),
             (
@@ -547,6 +553,14 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
     let mut late = wallet(&nodes.network).await;
     let (status, _) = welcome(&welcomes, &request(&mut late).await).await;
     assert_eq!(status, StatusCode::ACCEPTED);
+    let reserved_status: serde_json::Value = reqwest::get(format!("{public}/status"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reserved_status["welcome_available"], false);
+    assert!(reserved_status["balance"].as_u64().unwrap() >= WELCOME);
     let mut fifth = wallet(&nodes.network).await;
     let (status, body) = welcome(&welcomes, &request(&mut fifth).await).await;
     assert_eq!(
@@ -617,9 +631,14 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
     .await
     .unwrap();
     let to = request(&mut late).await;
-    for _ in 0..MAX_WELCOMES {
-        full.queue_welcome(&to).unwrap();
+    let first = request(&mut late).await;
+    full.queue_welcome(&first).unwrap();
+    for _ in 1..MAX_WELCOMES {
+        let distinct = request(&mut late).await;
+        full.queue_welcome(&distinct).unwrap();
     }
+    // A duplicate still succeeds when the queue has no room for new payees.
+    assert_eq!(full.queue_welcome(&first), Ok(MAX_WELCOMES));
     assert_eq!(full.queue_welcome(&to), Err(Unwelcome::Full));
 
     std::fs::remove_dir_all(&dir).unwrap();
@@ -730,6 +749,149 @@ async fn an_older_keyfile_is_set_aside_and_the_faucet_starts_afresh() {
 
     #[cfg(unix)]
     read_only(false);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// A lost welcome response can be retried after payout and restart. The
+/// wallet's persisted sent history is the deduplication record, even before
+/// the original sigil lands. Changing the memo does not make a new welcome.
+#[tokio::test]
+async fn welcome_retry_after_restart_does_not_pay_twice() {
+    welcome_retry_after_restart(false).await;
+    welcome_retry_after_restart(true).await;
+}
+
+async fn welcome_retry_after_restart(failed_submit: bool) {
+    let dir = std::env::temp_dir().join(format!(
+        "glass-welcome-retry-{}-{failed_submit}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut nodes = Nodes::spawn(&dir).await;
+    let section = FaucetSection {
+        url: Some("http://127.0.0.1:1".into()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("faucet")),
+        total: Some(WELCOME),
+        welcome_addr: Some("127.0.0.1:0".into()),
+        welcome_amount: Some(WELCOME),
+        ..Default::default()
+    };
+    let mut recipient = wallet(&nodes.network).await;
+    let to = request(&mut recipient).await;
+    let faucet = Faucet::open(nodes.network.clone(), &section).await.unwrap();
+    // Restarting before payout loses only the in-memory queue: retry is safe.
+    faucet.queue_welcome(&to).unwrap();
+    drop(faucet);
+    let mut payout_network = nodes.network.clone();
+    if failed_submit {
+        payout_network.publisher = spawn_router(Router::new()).await;
+    }
+    let faucet = Faucet::open(payout_network, &section).await.unwrap();
+    faucet.queue_welcome(&to).unwrap();
+    faucet.pay_welcomes().await;
+    assert_eq!(faucet.queue_welcome(&to), Ok(0));
+    drop(faucet);
+    let faucet = Faucet::open(nodes.network.clone(), &section).await.unwrap();
+    let mut changed =
+        glass_wallet::request::PaymentRequest::parse(&to, nodes.network.chain).unwrap();
+    changed.memo = Some("retry with a different memo".into());
+    assert_eq!(faucet.queue_welcome(&changed.encode().unwrap()), Ok(0));
+    faucet.pay_welcomes().await;
+    if failed_submit {
+        // Retry publication of the persisted coin, rather than paying again.
+        faucet.settle().await;
+    }
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+    assert_eq!(
+        recipient
+            .receive(Origin::Courier)
+            .await
+            .unwrap()
+            .received
+            .len(),
+        1
+    );
+    assert_eq!(recipient.balance(), Value(WELCOME));
+    assert_eq!(faucet.queue_welcome(&to), Ok(0));
+    faucet.pay_welcomes().await;
+    // No new sigil was made, so there is no second DA block to scan.
+    faucet.settle().await;
+    assert!(
+        recipient
+            .receive(Origin::Courier)
+            .await
+            .unwrap()
+            .received
+            .is_empty()
+    );
+    assert_eq!(recipient.balance(), Value(WELCOME));
+    drop(faucet);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// A login payout to an address queued for a welcome takes it off the
+/// queue: the welcome check no longer holds the wallet, so the batch skips
+/// a payee a claim paid since it was queued, and later retries are paid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_paying_a_queued_welcome_address_skips_the_welcome() {
+    let dir = std::env::temp_dir().join(format!("glass-welcome-claim-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut nodes = Nodes::spawn(&dir).await;
+    let provider = spawn_router(provider_router(Provider::default())).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let total = AMOUNT + 2 * WELCOME;
+    let section = FaucetSection {
+        url: Some(url.clone()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("faucet")),
+        total: Some(total),
+        welcome_addr: Some("127.0.0.1:0".into()),
+        welcome_amount: Some(WELCOME),
+        github: ProviderSection {
+            client_id: Some("faucet".into()),
+            client_secret: Some("shh".into()),
+            auth_url: Some(format!("{provider}/authorize")),
+            token_url: Some(format!("{provider}/token")),
+            userinfo_url: Some(format!("{provider}/user")),
+        },
+        ..Default::default()
+    };
+    let faucet = Arc::new(Faucet::open(nodes.network.clone(), &section).await.unwrap());
+    let router = glass_cli::faucet::router(faucet.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let browser = Browser {
+        http: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+        faucet: url.clone(),
+    };
+    let balance = || async {
+        let status: serde_json::Value = reqwest::get(format!("{url}/status"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        status["balance"].as_u64().unwrap()
+    };
+
+    let mut recipient = wallet(&nodes.network).await;
+    let to = request(&mut recipient).await;
+    assert_eq!(faucet.queue_welcome(&to), Ok(1));
+    assert!(browser.claim(&to, 1).await.contains("faucet=paid"));
+    // The claim's payee counts as paid at once, without the wallet.
+    assert_eq!(faucet.queue_welcome(&to), Ok(0));
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+    faucet.pay_welcomes().await;
+    assert_eq!(balance().await, total - AMOUNT);
+
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
 }
