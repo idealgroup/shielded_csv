@@ -17,8 +17,9 @@
 //!   place among all the blocks listed, 1 the oldest. One DA block can be
 //!   listed more than once, one entry per ledger root its bundles were
 //!   accepted under, so pages go by `number`, not `height`.
-//! - `GET /pending` — `{ queued, in_flight }`: the nullifiers the publisher
-//!   accepted, each with a receipt, and has not bundled yet, and the bundle
+//! - `GET /pending` — `{ queued, queued_count, in_flight }`: the first
+//!   [`MAX_PENDING`] nullifiers the publisher accepted, each with a receipt,
+//!   and has not bundled yet, how many it holds in all, and the bundle
 //!   it sent and no scanned block holds yet as `{ txids, nullifiers }`
 //!   (`txids` empty until it is broadcast), or `null`. Both empty without a
 //!   co-located publisher.
@@ -56,6 +57,8 @@ use glass_core::ledger::SigilStore;
 
 const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 100;
+/// The most queued nullifiers `/pending` lists.
+const MAX_PENDING: usize = 100;
 
 /// An async read of node state the explorer serves.
 pub type Source<T> = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = T> + Send>> + Send + Sync>;
@@ -64,6 +67,7 @@ pub type Source<T> = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = T> + Send>> + S
 #[derive(Debug, Default, Serialize)]
 pub struct Pending {
     queued: Vec<String>,
+    queued_count: usize,
     in_flight: Option<InFlightView>,
 }
 
@@ -86,7 +90,13 @@ where
         Box::pin(async move {
             let unconfirmed = publisher.lock().await.unconfirmed();
             Pending {
-                queued: unconfirmed.queued.iter().map(ToString::to_string).collect(),
+                queued: unconfirmed
+                    .queued
+                    .iter()
+                    .take(MAX_PENDING)
+                    .map(ToString::to_string)
+                    .collect(),
+                queued_count: unconfirmed.queued.len(),
                 in_flight: unconfirmed.in_flight.map(|bundle| InFlightView {
                     txids: bundle
                         .handles
@@ -195,6 +205,7 @@ pub fn router(
             bundles,
         })
         .merge(lookups)
+        .layer(crate::rpc::timeout())
         .layer(crate::rpc::cors())
 }
 
@@ -318,5 +329,40 @@ async fn pending_sigils(State(state): State<ExplorerState>) -> impl IntoResponse
     match &state.pending {
         Some(pending) => Json(pending().await),
         None => Json(Pending::default()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::da::memory::MemoryDa;
+    use crate::publisher::{Publisher, PublisherConfig};
+    use glass_core::parameters::MAX_ANCHOR_AGE;
+    use glass_core::testing::{sigil, test_publisher};
+
+    /// `/pending` lists the first `MAX_PENDING` queued nullifiers and counts
+    /// them all.
+    #[tokio::test]
+    async fn pending_lists_a_bounded_queue_and_counts_it() {
+        let mut publisher = Publisher::new(
+            MemoryDa::default(),
+            PublisherConfig {
+                max_bundle_size: 8,
+                max_queue: 10_000,
+                uniqueness_window: 200,
+                max_anchor_age: MAX_ANCHOR_AGE,
+            },
+            test_publisher(),
+        );
+        let total = MAX_PENDING + 50;
+        for i in 0..total {
+            publisher.submit(sigil(i as u128)).unwrap();
+        }
+
+        let pending = pending_from(Arc::new(tokio::sync::Mutex::new(publisher)))().await;
+
+        assert_eq!(pending.queued.len(), MAX_PENDING);
+        assert_eq!(pending.queued_count, total);
+        assert!(pending.in_flight.is_none());
     }
 }

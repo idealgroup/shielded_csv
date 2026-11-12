@@ -59,7 +59,8 @@ style. The ledger takes the most capable shape any enabled role needs:
   it accepts is certain to be ingested, and its answer is a signed receipt
   promising so: one sigil per key, one bundle in flight
   at a time, a submission refused when too many bundles are ahead for its
-  anchor to stay admissible, and the queue and a log of published bundles
+  anchor to stay admissible or the queue is full (`[publisher] max_queue`,
+  default 10 000), and the queue and a log of published bundles
   written before it answers or broadcasts (`queue.bin`, `bundles.jsonl`, next
   to the shared ledger's checkpoint: the first `data_dir` of `[archive]`,
   `[vrpc]`, `[publisher]`; back it up). Without any `data_dir` both live in
@@ -76,7 +77,16 @@ style. The ledger takes the most capable shape any enabled role needs:
   validator role alone. Three distinct keys are in play: the DA *funding* key (`secret`,
   signs the Bitcoin txs — pure plumbing), the publisher identity
   (`[publisher] secret`), and the validator's root-signing key
-  (`[validator] secret`).
+  (`[validator] secret`). The DA key is the `--secret` flag, `secret`, or `GLASS_DA_SECRET` in the environment; the other two
+  may come from `GLASS_PUBLISHER_SECRET` and `GLASS_VALIDATOR_SECRET` instead of the file
+  (the file wins), so a deployment can keep them in a root-owned environment file.
+  The DA key spends every confirmed output of its address and the unconfirmed ones of the
+  transactions this process broadcast, never an unconfirmed payment from anyone else
+  (which its sender could replace, taking a publication with it).
+  It remembers up to 64 distinct successful broadcasts and 64 distinct attempts
+  separately: an error may mean the request was delivered but its response was
+  lost, while rejected retries must not evict successfully broadcast change.
+  These caches are process-local; after a restart, old change must confirm first.
 - **vRPC** (`crates/core/src/vrpc`, HTTP in `crates/node/src/vrpc.rs`) — serves non-inclusion / inclusion /
   range / consistency proofs, each hash-only under the root it names. It holds no key, so anyone can run one. `Vrpc` = `Pruned` (window queries only);
   `FullVrpc` = `Archival`.
@@ -112,5 +122,10 @@ On a Bitcoin DA, `da_publish` chooses where the publisher writes its bundles:
 the Taproot annex (`annex`, the default; Mutinynet relays it, Bitcoin Core does
 not) or a commit-reveal witness (`witness`). Every node reads both
 ([protocol formats](protocol.md#what-a-client-posts)).
+The `mutinynet` DA is whatever the hosted esplora reports: the scanner takes its block
+list, headers and transactions on trust, and checks only that a transaction it fetches has
+the txid it asked for. The txid does not commit to the witness, where a publication's
+payload sits, so a hostile backend can still alter a payload; the pinned publisher
+signature is what then rejects it.
 The Mutinynet config references a **test-only** key that must only ever be funded
 on Mutinynet.

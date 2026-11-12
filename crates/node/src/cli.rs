@@ -46,8 +46,8 @@ use crate::da::memory::MemoryDa;
 use crate::da::{NullifierDa, NullifierScanner, ScannedBlock};
 use crate::explorer;
 use crate::publications::{PublicationIndex, PublicationLedger, PublishedBlock};
-use crate::publisher::MAX_BUNDLE_SIGILS;
 use crate::publisher::server as publisher_server;
+use crate::publisher::{MAX_BUNDLE_SIGILS, MAX_QUEUE_SIGILS};
 use crate::publisher::{Publisher, PublisherConfig, server::SharedPublisher};
 use crate::scan_journal::{PendingScan, ScanJournal};
 use crate::validator::{self as validator_server, Attestations, ValidatorLedger};
@@ -83,7 +83,8 @@ pub struct NodeArgs {
     /// every node.
     #[arg(long)]
     max_anchor_age: Option<u32>,
-    /// Funded secret key (hex) — required for `--da mutinynet`.
+    /// Funded secret key (hex) — required for `--da mutinynet`. Falls back to
+    /// `GLASS_DA_SECRET` in the environment, which keeps it off the command line.
     #[arg(long)]
     secret: Option<String>,
     /// txid marker prefix (hex); empty disables it.
@@ -98,8 +99,8 @@ pub struct NodeArgs {
     /// (default) or `witness` (commit-reveal). The node reads both.
     #[arg(long)]
     da_publish: Option<String>,
-    /// The root-signing key (hex) of the validator service; unset uses the
-    /// fixed demo key.
+    /// The root-signing key (hex) of the validator service; unset reads
+    /// `GLASS_VALIDATOR_SECRET`, then uses the fixed demo key.
     #[arg(long)]
     validator_secret: Option<String>,
 }
@@ -133,6 +134,7 @@ struct Settings {
 struct PublisherSettings {
     addr: String,
     bundle: usize,
+    max_queue: usize,
     interval: u64,
     data_dir: Option<std::path::PathBuf>,
     /// The identity this publisher signs its DA bundles with.
@@ -165,11 +167,29 @@ struct CourierSettings {
     limits: CourierLimits,
 }
 
+/// Where a node that does not keep its keys in the config file reads them:
+/// the unit's `EnvironmentFile`, so they need not sit in a readable config
+/// or on the command line.
+const DA_SECRET_ENV: &str = "GLASS_DA_SECRET";
+const PUBLISHER_SECRET_ENV: &str = "GLASS_PUBLISHER_SECRET";
+const VALIDATOR_SECRET_ENV: &str = "GLASS_VALIDATOR_SECRET";
+
+/// The secret in environment variable `name`, for a service that is enabled.
+fn secret_from_env(name: &str, enabled: Option<bool>) -> Option<String> {
+    enabled
+        .unwrap_or(false)
+        .then(|| std::env::var(name).ok())
+        .flatten()
+}
+
 pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     // Precedence: CLI flag > config file > built-in default.
     let file = Config::load(opts.config.as_deref())?;
 
-    let validator_secret = opts.validator_secret.or(file.validator.secret);
+    let validator_secret = opts
+        .validator_secret
+        .or(file.validator.secret)
+        .or_else(|| secret_from_env(VALIDATOR_SECRET_ENV, file.validator.enable));
     if validator_secret.is_some() && !file.validator.enable.unwrap_or(false) {
         anyhow::bail!(
             "a validator secret is set but the validator is not enabled — set `enable = true` \
@@ -201,7 +221,12 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     // The publisher's protocol identity: what it signs bundles with, and what
     // ingest attributes accepted sigils to. Separate from both the DA funding
     // key (`secret`) and the root-signing `[validator] secret`.
-    let publisher_secret = match file.publisher.secret.clone() {
+    let publisher_secret = match file
+        .publisher
+        .secret
+        .clone()
+        .or_else(|| secret_from_env(PUBLISHER_SECRET_ENV, file.publisher.enable))
+    {
         Some(hex) => {
             SecretKey::from_str(&hex).context("parsing [publisher] secret as a hex key")?
         }
@@ -242,6 +267,11 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             "[publisher] bundle must be between 1 and {MAX_BUNDLE_SIGILS}: a larger bundle may \
              not fit one DA payload"
         );
+    }
+
+    let max_queue = file.publisher.max_queue.unwrap_or(MAX_QUEUE_SIGILS);
+    if max_queue == 0 {
+        anyhow::bail!("[publisher] max_queue must be at least 1");
     }
 
     let courier = if file.courier.enable.unwrap_or(false) {
@@ -303,7 +333,10 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         da: opts.da.or(file.da).unwrap_or_else(|| "memory".into()),
         consensus,
         publisher_key,
-        secret: opts.secret.or(file.secret),
+        secret: opts
+            .secret
+            .or(file.secret)
+            .or_else(|| std::env::var(DA_SECRET_ENV).ok()),
         marker: opts.marker.or(file.marker).unwrap_or_default().leak(),
         scan_start_height: opts.scan_start_height.or(file.scan_start_height),
         carrier,
@@ -317,6 +350,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                     .addr
                     .unwrap_or_else(|| "127.0.0.1:8080".into()),
                 bundle,
+                max_queue,
                 interval: file.publisher.interval.unwrap_or(2),
                 data_dir: file.publisher.data_dir,
                 key: PublisherKey::new(publisher_secret),
@@ -663,6 +697,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     let index = open_index(data_dir.as_deref())?;
     let publisher_config = |p: &PublisherSettings| PublisherConfig {
         max_bundle_size: p.bundle,
+        max_queue: p.max_queue,
         uniqueness_window: settings.consensus.uniqueness_window,
         max_anchor_age: settings.consensus.max_anchor_age,
     };

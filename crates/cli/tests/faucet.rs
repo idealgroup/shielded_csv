@@ -68,6 +68,7 @@ impl Nodes {
             da.clone(),
             PublisherConfig {
                 max_bundle_size: 4,
+                max_queue: 10_000,
                 uniqueness_window: WINDOW,
                 max_anchor_age: MAX_ANCHOR_AGE,
             },

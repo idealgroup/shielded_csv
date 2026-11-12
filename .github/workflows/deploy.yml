@@ -10,14 +10,21 @@
 # If the restarted node does not come up because it exited with status 65
 # (its data directory cannot be resumed, say an older on-disk format), the job
 # moves /var/lib/glasscoins/node to a timestamped backup next to it and starts
-# the node once more from empty. Any other failure fails the job and leaves
-# the data alone.
+# the node once more from empty, except for the courier's directory, which is
+# moved back: mailboxes and account backups are not ledger data, and the
+# courier opens its directory whatever the ledger holds. Any other failure
+# fails the job and leaves the data alone.
 #
 # Repository settings it needs: the DEPLOY_SSH_KEY secret (a private key in
 # root's authorized_keys on the host), the GLASS_DA_SECRET secret (the funded
 # Mutinynet key the publisher pays its DA transactions with) and the
 # DEPLOY_HOST / DEPLOY_HOST_KEY variables (the host's address and its
 # ssh-keyscan line). The runner needs Nix for the wallet's wasm32 C toolchain.
+# Optional: the GLASS_PUBLISHER_SECRET and GLASS_VALIDATOR_SECRET secrets (hex
+# keys for the publisher identity and the root-signing validator), written to
+# /etc/glasscoins/node.env when set. Without them the node signs with the public
+# demo keys; with them, `pubkey` in deploy/glass_coins.toml must be changed to
+# the matching public keys, or the node refuses to start.
 #
 # The repository has more than one self-hosted runner. This job runs only on
 # the one labelled `zerosync` (a label set on that runner in the repository's
@@ -29,7 +36,7 @@ name: Deploy
 
 on:
   push:
-    branches: [main, wallet-lib]
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -37,17 +44,21 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  # The Caddy release the host runs, and the SHA-512 of its linux amd64 tarball
+  # (the release's caddy_<version>_checksums.txt; pinned here so that a changed
+  # asset fails the deploy). Change both together.
   CADDY_VERSION: 2.11.4
+  CADDY_SHA512: 8220d1f013b6f27510247b2360c9e0ca9f018feebd82515f07635318b34ff9777ccc8fd0b6e6f2486ce3a33fe389fbb7db12d05baa474f4587509fb4f5ebf1c9
 
 jobs:
   deploy:
     runs-on: [self-hosted, zerosync]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --release -p glass-cli
 
       - name: Build the browser wallet
@@ -55,7 +66,7 @@ jobs:
           NIX_CONFIG: experimental-features = nix-command flakes
         run: scripts/build-wasm.sh web/client/pkg
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -102,26 +113,52 @@ jobs:
             StrictHostKeyChecking yes
           CFG
 
-      - name: Copy binary, config, units and DA key
+      # Everything the host installs is copied into a directory `mktemp -d`
+      # makes there (0700, root's), whose path the later steps read from
+      # STAGE, so that no other account on the host can place or swap a file
+      # between the copy and the install; a fixed path under /tmp could be
+      # made beforehand by any of them. The DA key is in a file only for the
+      # copy, which is removed whether or not the copy succeeds.
+      - name: Copy binary, config, units, app and DA key
+        env:
+          GLASS_DA_SECRET: ${{ secrets.GLASS_DA_SECRET }}
+          GLASS_PUBLISHER_SECRET: ${{ secrets.GLASS_PUBLISHER_SECRET }}
+          GLASS_VALIDATOR_SECRET: ${{ secrets.GLASS_VALIDATOR_SECRET }}
         run: |
-          printf 'GLASS_DA_SECRET=%s\n' "${{ secrets.GLASS_DA_SECRET }}" > node.env
-          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mkdir -p /tmp/glasscoins-node'
-          scp -F "$RUNNER_TEMP/deploy-ssh/config" target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service deploy/glasscoins-faucet.service node.env deploy:/tmp/glasscoins-node/
-          rm node.env
+          trap 'rm -f node.env' EXIT
+          stage=$(ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mktemp -d')
+          echo "STAGE=$stage" >> "$GITHUB_ENV"
+          # Set this before the shell opens node.env for the redirection below.
+          umask 077
+          (
+            printf 'GLASS_DA_SECRET=%s\n' "$GLASS_DA_SECRET"
+            [ -z "$GLASS_PUBLISHER_SECRET" ] || printf 'GLASS_PUBLISHER_SECRET=%s\n' "$GLASS_PUBLISHER_SECRET"
+            [ -z "$GLASS_VALIDATOR_SECRET" ] || printf 'GLASS_VALIDATOR_SECRET=%s\n' "$GLASS_VALIDATOR_SECRET"
+          ) > node.env
+          scp -F "$RUNNER_TEMP/deploy-ssh/config" \
+            target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service deploy/glasscoins-faucet.service node.env \
+            deploy/glasscoins-prune deploy/glasscoins-prune.service deploy/glasscoins-prune.timer \
+            app.tar.gz deploy/glasscoins-app.service deploy/caddy.service deploy/Caddyfile \
+            "deploy:$stage/"
 
       - name: Install and restart the node
         run: |
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
             set -e
-            install -m 755 /tmp/glasscoins-node/glass /usr/local/bin/glass
+            stage=${{ env.STAGE }}
+            install -m 755 "$stage/glass" /usr/local/bin/glass
             install -d -o glasscoins -g glasscoins /var/lib/glasscoins/node
             install -d /etc/glasscoins
-            install -m 644 /tmp/glasscoins-node/glass_coins.toml /etc/glasscoins/glass_coins.toml
-            install -m 640 -o root -g glasscoins /tmp/glasscoins-node/node.env /etc/glasscoins/node.env
-            install -m 644 /tmp/glasscoins-node/glasscoins-node.service /etc/systemd/system/glasscoins-node.service
-            install -m 644 /tmp/glasscoins-node/glasscoins-faucet.service /etc/systemd/system/glasscoins-faucet.service
-            rm -rf /tmp/glasscoins-node
+            install -m 644 "$stage/glass_coins.toml" /etc/glasscoins/glass_coins.toml
+            install -m 640 -o root -g glasscoins "$stage/node.env" /etc/glasscoins/node.env
+            install -m 644 "$stage/glasscoins-node.service" /etc/systemd/system/glasscoins-node.service
+            install -m 644 "$stage/glasscoins-faucet.service" /etc/systemd/system/glasscoins-faucet.service
+            install -m 755 "$stage/glasscoins-prune" /usr/local/bin/glasscoins-prune
+            install -m 644 "$stage/glasscoins-prune.service" /etc/systemd/system/glasscoins-prune.service
+            install -m 644 "$stage/glasscoins-prune.timer" /etc/systemd/system/glasscoins-prune.timer
+            rm "$stage/node.env"
             systemctl daemon-reload
+            systemctl enable --now glasscoins-prune.timer
             systemctl enable --now glasscoins-node
             healthy() {
               for _ in $(seq 30); do
@@ -143,6 +180,9 @@ jobs:
               systemctl stop glasscoins-faucet 2>/dev/null || true
               [ ! -d /var/lib/glasscoins/faucet ] || mv /var/lib/glasscoins/faucet "/var/lib/glasscoins/faucet.bak-${backup#*.bak-}"
               install -d -o glasscoins -g glasscoins /var/lib/glasscoins/node
+              if [ -d "$backup/courier" ]; then
+                mv "$backup/courier" /var/lib/glasscoins/node/courier
+              fi
               systemctl reset-failed glasscoins-node
               systemctl start glasscoins-node
               healthy
@@ -167,25 +207,22 @@ jobs:
             exit 1
           '
 
-      - name: Copy app, units and Caddyfile
-        run: scp -F "$RUNNER_TEMP/deploy-ssh/config" app.tar.gz deploy/glasscoins-app.service deploy/caddy.service deploy/Caddyfile deploy:/tmp/
-
       # Caddy is started only once the app has moved off port 80, in the next step.
       - name: Install Caddy
         run: |
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
             set -e
+            stage=${{ env.STAGE }}
             if ! /usr/local/bin/caddy version 2>/dev/null | grep -q "^v${{ env.CADDY_VERSION }} "; then
-              curl -fsSL "https://github.com/caddyserver/caddy/releases/download/v${{ env.CADDY_VERSION }}/caddy_${{ env.CADDY_VERSION }}_linux_amd64.tar.gz" |
-                tar xz -C /tmp caddy
-              install -m 755 /tmp/caddy /usr/local/bin/caddy
-              rm -f /tmp/caddy
+              curl -fsSL -o "$stage/caddy.tar.gz" "https://github.com/caddyserver/caddy/releases/download/v${{ env.CADDY_VERSION }}/caddy_${{ env.CADDY_VERSION }}_linux_amd64.tar.gz"
+              echo "${{ env.CADDY_SHA512 }}  $stage/caddy.tar.gz" | sha512sum --check --strict -
+              tar xzf "$stage/caddy.tar.gz" -C "$stage" caddy
+              install -m 755 "$stage/caddy" /usr/local/bin/caddy
             fi
             id caddy >/dev/null 2>&1 || useradd --system --home-dir /var/lib/caddy --create-home --shell /usr/sbin/nologin caddy
             install -d -m 755 /etc/caddy /etc/caddy/sites
-            install -m 644 /tmp/Caddyfile /etc/caddy/Caddyfile
-            install -m 644 /tmp/caddy.service /etc/systemd/system/caddy.service
-            rm -f /tmp/Caddyfile /tmp/caddy.service
+            install -m 644 "$stage/Caddyfile" /etc/caddy/Caddyfile
+            install -m 644 "$stage/caddy.service" /etc/systemd/system/caddy.service
             /usr/local/bin/caddy validate --config /etc/caddy/Caddyfile
           '
 
@@ -193,13 +230,13 @@ jobs:
         run: |
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
             set -e
+            stage=${{ env.STAGE }}
             install -d -o glasscoins -g glasscoins /opt/glasscoins/app
             install -d -o glasscoins -g glasscoins /var/lib/glasscoins/app
             rm -rf /opt/glasscoins/app/*
-            tar xzf /tmp/app.tar.gz -C /opt/glasscoins/app
+            tar xzf "$stage/app.tar.gz" -C /opt/glasscoins/app
             chown -R glasscoins:glasscoins /opt/glasscoins/app
-            install -m 644 /tmp/glasscoins-app.service /etc/systemd/system/glasscoins-app.service
-            rm -f /tmp/app.tar.gz /tmp/glasscoins-app.service
+            install -m 644 "$stage/glasscoins-app.service" /etc/systemd/system/glasscoins-app.service
             systemctl daemon-reload
             systemctl enable --now glasscoins-app
             systemctl restart glasscoins-app
@@ -220,7 +257,13 @@ jobs:
           curl -fsS https://${{ vars.DEPLOY_HOST }}/validator/health
           curl -fsS https://${{ vars.DEPLOY_HOST }}/courier/health
 
-      # Whatever happened above, the runner keeps no copy of the deploy key.
+      # Whatever happened above, the host keeps no staged copy of the files
+      # (the binary, the DA key) ...
+      - name: Remove the staged files from the host
+        if: always() && env.STAGE != ''
+        run: ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'rm -rf ${{ env.STAGE }}'
+
+      # ... and the runner keeps no copy of the deploy key.
       - name: Remove the ssh key and config
         if: always()
         run: rm -rf "$RUNNER_TEMP/deploy-ssh"

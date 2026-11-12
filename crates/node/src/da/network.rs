@@ -170,16 +170,17 @@ impl BitcoinNetwork {
         }
     }
 
-    /// Spendable outputs of `address`, mempool-aware: outputs spent by a
-    /// pending tx are excluded and unconfirmed change is included, so the
-    /// next publish chains off an in-flight tx instead of conflicting with
-    /// it. `descriptor` is the address's `tr(...)` descriptor, used by RPC
-    /// backends to set up their watch-only wallet.
+    /// Outputs of `address` as `(outpoint, sats, confirmed)`, mempool-aware:
+    /// outputs spent by a pending tx are excluded and unconfirmed outputs are
+    /// included, marked so the caller can tell its own change from a payment
+    /// a stranger sent to the address. `descriptor` is the address's
+    /// `tr(...)` descriptor, used by RPC backends to set up their watch-only
+    /// wallet.
     pub async fn spendable_utxos(
         &self,
         address: &Address,
         descriptor: &str,
-    ) -> Result<Vec<(OutPoint, u64)>, DaError> {
+    ) -> Result<Vec<(OutPoint, u64, bool)>, DaError> {
         match self {
             Self::MutinynetEsplora(esplora) => esplora.spendable_utxos(address).await,
             Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
@@ -190,7 +191,13 @@ impl BitcoinNetwork {
                         wallet.list_unspent(Some(0), None, Some(&[&address]), Some(true), None)?;
                     Ok(utxos
                         .into_iter()
-                        .map(|u| (OutPoint::new(u.txid, u.vout), u.amount.to_sat()))
+                        .map(|u| {
+                            (
+                                OutPoint::new(u.txid, u.vout),
+                                u.amount.to_sat(),
+                                u.confirmations > 0,
+                            )
+                        })
                         .collect())
                 })
                 .await
@@ -306,8 +313,8 @@ impl BitcoinNetwork {
         txid: Txid,
         block_hash: Option<&BlockHash>,
     ) -> Result<Option<Transaction>, DaError> {
-        match self {
-            Self::MutinynetEsplora(esplora) => Ok(esplora.client.get_tx(&txid).await?),
+        let tx = match self {
+            Self::MutinynetEsplora(esplora) => esplora.client.get_tx(&txid).await?,
             Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
                 let node = rpc.node().await?;
                 let block_hash = block_hash.copied();
@@ -320,9 +327,21 @@ impl BitcoinNetwork {
                         Err(e) => Err(e.into()),
                     },
                 )
-                .await
+                .await?
             }
-        }
+        };
+        checked(txid, tx)
+    }
+}
+
+/// `tx` if it is the transaction `txid` names. The txid does not commit to
+/// the witness, which carries a publication's payload, so this rejects a
+/// backend that answers with another transaction, not one that alters the
+/// witness.
+fn checked(txid: Txid, tx: Option<Transaction>) -> Result<Option<Transaction>, DaError> {
+    match tx {
+        Some(tx) if tx.compute_txid() != txid => Err(DaError::TxidMismatch(txid)),
+        tx => Ok(tx),
     }
 }
 
@@ -343,9 +362,12 @@ impl EsploraBackend {
     /// instance: it can still list outputs that an unconfirmed tx already
     /// spends. Spending one would double-spend our own in-flight publication
     /// and get rejected as an equal-fee RBF replacement. So drop any outpoint
-    /// consumed by a pending tx on this address; unconfirmed change outputs
-    /// are kept.
-    async fn spendable_utxos(&self, address: &Address) -> Result<Vec<(OutPoint, u64)>, DaError> {
+    /// consumed by a pending tx on this address; unconfirmed outputs are kept
+    /// and marked.
+    async fn spendable_utxos(
+        &self,
+        address: &Address,
+    ) -> Result<Vec<(OutPoint, u64, bool)>, DaError> {
         let spent_in_mempool: HashSet<OutPoint> = self
             .client
             .get_mempool_address_txs(address)
@@ -362,8 +384,14 @@ impl EsploraBackend {
 
         Ok(utxos
             .into_iter()
-            .map(|u| (OutPoint::new(u.txid, u.vout), u.value.to_sat()))
-            .filter(|(outpoint, _)| !spent_in_mempool.contains(outpoint))
+            .map(|u| {
+                (
+                    OutPoint::new(u.txid, u.vout),
+                    u.value.to_sat(),
+                    u.status.confirmed,
+                )
+            })
+            .filter(|(outpoint, _, _)| !spent_in_mempool.contains(outpoint))
             .collect())
     }
 }
@@ -504,5 +532,35 @@ fn rpc_error_code(e: &bitcoincore_rpc::Error) -> Option<i32> {
             Some(rpc.code)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::bitcoin::{absolute::LockTime, transaction::Version};
+
+    fn empty_tx(lock_time: u32) -> Transaction {
+        Transaction {
+            version: Version(1),
+            lock_time: LockTime::from_consensus(lock_time),
+            input: vec![],
+            output: vec![],
+        }
+    }
+
+    /// A transaction other than the one asked for is refused; the one asked
+    /// for, and no transaction, pass.
+    #[test]
+    fn a_transaction_must_be_the_one_asked_for() {
+        let (asked, other) = (empty_tx(0), empty_tx(1));
+        let txid = asked.compute_txid();
+
+        assert!(matches!(
+            checked(txid, Some(other)),
+            Err(DaError::TxidMismatch(t)) if t == txid
+        ));
+        assert_eq!(checked(txid, Some(asked.clone())).unwrap(), Some(asked));
+        assert_eq!(checked(txid, None).unwrap(), None);
     }
 }

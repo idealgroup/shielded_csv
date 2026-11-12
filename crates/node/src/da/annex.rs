@@ -48,6 +48,7 @@ use ::bitcoin::{
     taproot::{ControlBlock, LeafVersion, TaprootBuilder},
     transaction::Version,
 };
+use std::collections::VecDeque;
 use std::time::Duration;
 
 /// Annex prefix byte (BIP-341).
@@ -56,6 +57,11 @@ const ANNEX_PREFIX: u8 = 0x50;
 /// Non-consensus application-data tag (per Peter Todd), distinguishing our
 /// payloads from future consensus-relevant annex fields.
 const ANNEX_DATA_TAG: u8 = 0x00;
+
+/// How many distinct transactions each ownership cache remembers, bounding
+/// the unconfirmed ones it spends: more than a chain of
+/// unconfirmed transactions can be (Bitcoin Core relays 25).
+const OWN_TXIDS: usize = 64;
 
 /// Max nonce values tried when mining the txid marker prefix.
 const MAX_MINING_ATTEMPTS: u32 = 1_000_000;
@@ -177,6 +183,9 @@ pub struct AnnexDa {
     /// instance would each spend the same UTXO and build conflicting
     /// double-spends, so publishing must happen one at a time.
     publish_lock: tokio::sync::Mutex<()>,
+    /// Recent successful broadcasts and possibly delivered attempts: only
+    /// their unconfirmed outputs at the publisher address may be spent.
+    own_txids: std::sync::Mutex<OwnTxids>,
 }
 
 impl AnnexDa {
@@ -198,6 +207,7 @@ impl AnnexDa {
             marker_prefix,
             carrier,
             publish_lock: tokio::sync::Mutex::new(()),
+            own_txids: std::sync::Mutex::new(OwnTxids::default()),
         })
     }
 
@@ -227,13 +237,18 @@ impl AnnexDa {
     }
 
     /// Fetch spendable outputs for the publisher address, mempool-aware:
-    /// outputs spent by pending txs are excluded and unconfirmed change is
-    /// kept, so the next publish chains off an in-flight tx instead of
-    /// conflicting with it. See [`BitcoinNetwork::spendable_utxos`].
+    /// outputs spent by pending txs are excluded and unconfirmed change of
+    /// this instance's own transactions is kept, so the next publish chains
+    /// off an in-flight tx instead of conflicting with it. An unconfirmed
+    /// output anyone else sent to the address is not spent: its sender could
+    /// replace it and take the publication down with it. See
+    /// [`BitcoinNetwork::spendable_utxos`].
     async fn fetch_utxo_outpoints(&self) -> Result<Vec<(OutPoint, u64)>, DaError> {
-        self.backend
+        let utxos = self
+            .backend
             .spendable_utxos(&self.address(), &self.descriptor)
-            .await
+            .await?;
+        Ok(confirmed_or_own(utxos, &self.own_txids.lock().unwrap()))
     }
 
     /// Build and sign the publication transaction: a single key-path spend of
@@ -458,10 +473,11 @@ impl AnnexDa {
             });
         }
 
-        // Spends every UTXO: there is no coin selection, so each publish
-        // consolidates the publisher wallet down to its single change output,
-        // which the next publish then reuses. A funding wallet holding UTXOs
-        // meant for anything else should not be used here.
+        // Spends every confirmed UTXO and every unconfirmed one of our own:
+        // there is no coin selection, so each publish consolidates the
+        // publisher wallet down to its single change output, which the next
+        // publish then reuses. A funding wallet holding UTXOs meant for
+        // anything else should not be used here.
         //
         // Assumes sequential publishing — a second publish before this
         // tx is visible would double-spend the same inputs.
@@ -595,7 +611,12 @@ impl NullifierDa for AnnexDa {
         // unconfirmed envelope output: an ordinary parent and child, which
         // needs no package relay.
         for tx in &txs {
+            let txid = tx.compute_txid();
+            // A failed request may still have reached the backend. Keep these
+            // attempts separately so failures cannot evict accepted change.
+            self.own_txids.lock().unwrap().attempt(txid);
             self.backend.broadcast(tx).await?;
+            self.own_txids.lock().unwrap().accepted(txid);
         }
         let id = AnnexId(txs.last().expect("at least one transaction").compute_txid());
         self.wait_until_ingested(id.0).await?;
@@ -649,6 +670,8 @@ pub enum DaError {
     WalletSetup(String),
     /// A broadcast publication was not ingested within the timeout.
     IngestTimeout(Txid),
+    /// The backend answered a request for a transaction with another one.
+    TxidMismatch(Txid),
 }
 
 impl core::fmt::Display for DaError {
@@ -672,6 +695,12 @@ impl core::fmt::Display for DaError {
             Self::IngestTimeout(txid) => {
                 write!(f, "publication {txid} was not ingested within the timeout")
             }
+            Self::TxidMismatch(txid) => {
+                write!(
+                    f,
+                    "the backend answered a request for {txid} with another transaction"
+                )
+            }
         }
     }
 }
@@ -688,6 +717,49 @@ impl From<bitcoincore_rpc::Error> for DaError {
     fn from(e: bitcoincore_rpc::Error) -> Self {
         Self::Rpc(e)
     }
+}
+
+/// Successful broadcasts and possibly delivered requests have separate bounds:
+/// repeated failures must not displace the change funding the next retry.
+#[derive(Debug, Default)]
+struct OwnTxids {
+    broadcast: VecDeque<Txid>,
+    attempted: VecDeque<Txid>,
+}
+
+impl OwnTxids {
+    fn insert(queue: &mut VecDeque<Txid>, txid: Txid) {
+        queue.retain(|held| *held != txid);
+        if queue.len() == OWN_TXIDS {
+            queue.pop_front();
+        }
+        queue.push_back(txid);
+    }
+
+    fn attempt(&mut self, txid: Txid) {
+        Self::insert(&mut self.attempted, txid);
+    }
+
+    fn accepted(&mut self, txid: Txid) {
+        self.attempted.retain(|held| *held != txid);
+        Self::insert(&mut self.broadcast, txid);
+    }
+
+    fn contains(&self, txid: &Txid) -> bool {
+        self.broadcast.contains(txid) || self.attempted.contains(txid)
+    }
+}
+
+/// The outputs a publication may spend: the confirmed ones, and the
+/// unconfirmed ones whose transaction is in `own`. Anyone can pay to the
+/// publisher address, and a payment still in the mempool can be replaced by
+/// its sender, which would evict a publication built on it.
+fn confirmed_or_own(utxos: Vec<(OutPoint, u64, bool)>, own: &OwnTxids) -> Vec<(OutPoint, u64)> {
+    utxos
+        .into_iter()
+        .filter(|(outpoint, _, confirmed)| *confirmed || own.contains(&outpoint.txid))
+        .map(|(outpoint, sats, _)| (outpoint, sats))
+        .collect()
 }
 
 /// Whether `txid`'s displayed (big-endian) form starts with `marker`. An empty
@@ -1021,6 +1093,69 @@ mod tests {
         (0..n)
             .map(|i| (OutPoint::new(Txid::all_zeros(), i as u32), 100_000_000))
             .collect()
+    }
+
+    #[test]
+    fn failed_broadcasts_preserve_accepted_change_and_ambiguous_attempts() {
+        let txid = |n: u8| Txid::from_byte_array([n; 32]);
+        let mut own = OwnTxids::default();
+        own.accepted(txid(0));
+        for _ in 0..OWN_TXIDS * 2 {
+            own.attempt(txid(1));
+        }
+        assert_eq!(own.attempted.len(), 1);
+        for n in 2..=OWN_TXIDS as u8 + 2 {
+            own.attempt(txid(n));
+        }
+        assert_eq!(own.attempted.len(), OWN_TXIDS);
+        let change = OutPoint::new(txid(0), 0);
+        let ambiguous = OutPoint::new(txid(OWN_TXIDS as u8 + 2), 0);
+        assert_eq!(
+            confirmed_or_own(
+                vec![(change, 100_000, false), (ambiguous, 50_000, false)],
+                &own
+            ),
+            vec![(change, 100_000), (ambiguous, 50_000)]
+        );
+        own.accepted(ambiguous.txid);
+        assert!(!own.attempted.contains(&ambiguous.txid));
+        assert!(own.broadcast.contains(&ambiguous.txid));
+    }
+
+    #[test]
+    fn successful_broadcast_cache_is_bounded_and_deduplicated() {
+        let mut own = OwnTxids::default();
+        for n in 0..=OWN_TXIDS as u8 {
+            own.accepted(Txid::from_byte_array([n; 32]));
+        }
+        let newest = Txid::from_byte_array([OWN_TXIDS as u8; 32]);
+        for _ in 0..OWN_TXIDS * 2 {
+            own.accepted(newest);
+        }
+        assert_eq!(own.broadcast.len(), OWN_TXIDS);
+        assert!(!own.contains(&Txid::from_byte_array([0; 32])));
+        assert!(own.contains(&Txid::from_byte_array([1; 32])));
+    }
+
+    /// A stranger's unconfirmed payment to the publisher address is not
+    /// spent; confirmed outputs and the unconfirmed change of our own
+    /// transactions are.
+    #[test]
+    fn confirmed_or_own_skips_strangers_unconfirmed_outputs() {
+        let txid = |n: u8| Txid::from_byte_array([n; 32]);
+        let utxo = |n: u8, confirmed| (OutPoint::new(txid(n), 0), u64::from(n), confirmed);
+        let mut own = OwnTxids::default();
+        own.accepted(txid(2));
+
+        let spendable = confirmed_or_own(vec![utxo(1, true), utxo(2, false), utxo(3, false)], &own);
+
+        assert_eq!(
+            spendable,
+            vec![
+                (OutPoint::new(txid(1), 0), 1),
+                (OutPoint::new(txid(2), 0), 2)
+            ]
+        );
     }
 
     /// The payload must round-trip through the annex of input 0: the witness's
@@ -1468,7 +1603,7 @@ mod tests {
             )
             .expect("config validates")
         };
-        let (annex_da, witness_da) = (da(Carrier::Annex), da(Carrier::Witness));
+        let mut annex_da = da(Carrier::Annex);
         let address = annex_da.address();
         println!("regtest publisher address: {address}");
 
@@ -1485,7 +1620,8 @@ mod tests {
         let annex_id = annex_da.publish(&in_annex).await.expect("publish annex");
         println!("published {annex_id} in an annex");
         // Chains off the annex transaction's unconfirmed change.
-        let reveal_id = witness_da
+        annex_da.carrier = Carrier::Witness;
+        let reveal_id = annex_da
             .publish(&in_witness)
             .await
             .expect("publish commit-reveal");

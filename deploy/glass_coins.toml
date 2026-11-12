@@ -1,6 +1,6 @@
 # glass_coins.toml for the public demo node deployed by .github/workflows/deploy.yml.
-# The DA layer is Mutinynet; the funded key is not in this file but passed as
-# `--secret` from /etc/glasscoins/node.env (the GLASS_DA_SECRET repository
+# The DA layer is Mutinynet; the funded key is not in this file but read from
+# GLASS_DA_SECRET in /etc/glasscoins/node.env (the GLASS_DA_SECRET repository
 # secret). The services bind on loopback only: Caddy serves them over HTTPS
 # under /publisher, /vrpc, /archive, /validator and /courier (deploy/Caddyfile), the
 # paths the app's network.json names.
@@ -20,8 +20,11 @@ enable = true
 addr = "127.0.0.1:8080"
 # No `secret` is set, so the publisher signs with the public demo key and pins
 # it: anyone with the repository can sign bundles this network accepts, and the
-# publisher is not actually permissioned. Set `secret` (hex) to a private key
-# to make the pin protect anything, and `pubkey` to its public key.
+# publisher is not actually permissioned. To make the pin protect anything, give
+# the node a private key and set `pubkey` to its public key. Do not put the key
+# in this file, which is installed world-readable and rewritten on every
+# deploy: set GLASS_PUBLISHER_SECRET (hex) in /etc/glasscoins/node.env, which
+# the deploy job writes from the repository secret of that name when it is set.
 # The publisher identity's public key, which wallets check receipts against.
 pubkey = "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27"
 interval = 5
@@ -42,6 +45,9 @@ persist_snapshots = true
 [validator]
 enable = true
 addr = "127.0.0.1:8120"
+# Likewise no `secret`: the validator signs roots with the public demo key. A
+# private key goes in GLASS_VALIDATOR_SECRET (the repository secret of that
+# name, through node.env), and `pubkey` becomes its public key.
 pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 
 [courier]
