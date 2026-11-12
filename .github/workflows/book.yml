@@ -29,10 +29,14 @@ jobs:
           tool: mdbook@0.5.3,mdbook-katex@0.10.0,mdbook-tikz@0.2.8
 
       # The spec's figures are TikZ, rendered to inline SVG at build time.
+      # Some hosted runners intermittently cannot resolve the Ubuntu mirrors;
+      # apt then retries for about 25 minutes before failing. Retry briefly
+      # and fail within minutes so the job can simply be re-run.
       - name: Install TeX and pdf2svg
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=5 update
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
             texlive-latex-base texlive-latex-extra texlive-pictures \
             texlive-fonts-recommended lmodern pdf2svg
 
