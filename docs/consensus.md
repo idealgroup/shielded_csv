@@ -271,9 +271,12 @@ Version 4 adds the sequencing mode to the consensus wire identity and the
 validator-batch ingest rule, on top of version 3's counted MMR roots. Both
 sequencing modes use that identity. Version 9 restricts deferred replay to the
 configured scan origin; version 10 adds prepared sigils and binds their signed
-anchors to exclusion endpoints. Both modes now report version 10. Earlier-version data directories are
-refused (exit 65) and must be rebuilt; wallets and services must run matching
-versions. Hash preimages and MMR root values are unchanged by this version bump.
+anchors to exclusion endpoints. Version 11 adds withdrawal commitments, claims
+and bridge acknowledgements; both modes now report version 11. Earlier-version
+data directories are refused (exit 65) and must be rebuilt; wallets and services
+must run matching versions. Existing MMR roots retain version 3's counted
+encoding; withdrawal hash domains are specified in
+[protocol formats](protocol.md#withdrawals).
 
 The consensus travels with every root a wallet relies on and every status:
 
@@ -583,7 +586,7 @@ checks each opening against the permanent history MMR before using its sigil
 root. This allows pruned nodes to index complete L2 batches larger than
 retention, including after a crash/reopen, without retaining their sigils.
 Open requires the checkpointed prefix, refuses missing/short files, and
-truncates uncheckpointed tails. Sidecar format 21 and consensus version 10 refuse
+truncates uncheckpointed tails. Sidecar format 21 and consensus version 11 refuse
 older data. Version 5 introduced the DA-order candidate-selection rule; version 6 added
 durable replay-chain context and stable publication ordinals to persisted node
 state. Version 9 enforces the explicit scan origin during deferred replay and

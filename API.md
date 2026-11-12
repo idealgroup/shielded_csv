@@ -32,8 +32,9 @@ The publisher, vRPC and archive report their node's consensus in `/status` as
 empty when unset), and `scan_start_height`, the inclusive historical replay
 origin or `null` when fresh ledgers start at the live tip. An explicit `0`
 replays from DA genesis. Existing ledgers always resume their saved cursor.
-This layer reports consensus version 10, combining the origin-bound replay rule
-of version 9 with prepared sigils and recipient-completed coin proofs. Versions 7 and 8 already identified
+This layer reports consensus version 11: origin-bound replay from version 9,
+prepared sigils from version 10, and withdrawal commitments, claims and bridge
+acknowledgements. Versions 7 and 8 already identified
 earlier prepared-payment and withdrawal networks and are refused, as is version 6
 replay history that may contain publications before its configured scan origin.
 The sidecar remains format 21; older data directories must be re-synced.

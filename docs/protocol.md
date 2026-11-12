@@ -362,6 +362,34 @@ with the key as associated data, of the bincode `{ format, account }`: the
 keyfile format and the keyfile's account record, without the seed or its
 entropy. No node or relation reads any of it.
 
+## Withdrawals
+
+A withdrawal ([wallet](wallet.md#withdrawals), [spec](spec.md#withdrawal-flow))
+uses three more tags (`glass_core::claim::withdrawal`; pinned in tests):
+
+```
+withdrawal commitment = H(0x0e ‖ len(script)_le16 ‖ script ‖ salt)   // the coin's recipient field
+withdrawal key        = H(0x0f ‖ identifier ‖ recipient ‖ amount_le)  // 1 + 32 + 32 + 8 bytes
+acknowledgement       = H(0x10 ‖ bridge ‖ key)                         // 1 + 32 + 32 bytes, signed BIP340
+```
+
+The commitment is a hiding, binding commitment to a raw `scriptPubKey` (at
+most 10 000 bytes, length-prefixed) under a 32-byte salt, in a domain apart
+from `H(0x04 ‖ identity ‖ blind)`, so no value opens as both. The key hashes
+the same bytes as the coin's outgoing leaf under its own tag: a function of
+the leaf alone, it names one coin however many sigils finalise it, and links
+the payout that carries it to nothing on the ledger. The acknowledgement is
+the bridge's BIP340 signature (no auxiliary randomness) over its own x-only
+key and the withdrawal key.
+
+A **claim** is `WithdrawalClaim { handoff: CoinHandoff, opening: { script,
+salt } }` (bincode, hex on the command line), and the bridge's answers are
+JSON ([API](../API.md#bridge)). The implementation's coin identifier already
+binds the post-debit state, index, recipient and amount
+([status](status.md)), so keying the bridge's paid set by the leaf rather
+than by the identifier changes nothing here; it is the spec's choice, where
+`coinTag` is the sender's.
+
 ## Hashing
 
 - **Hashing is MORPS Keccak everywhere** — `crates/core/src/hash.rs` (`hash_bytes` /
