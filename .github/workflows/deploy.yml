@@ -128,8 +128,9 @@ jobs:
           trap 'rm -f node.env' EXIT
           stage=$(ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mktemp -d')
           echo "STAGE=$stage" >> "$GITHUB_ENV"
+          # Set this before the shell opens node.env for the redirection below.
+          umask 077
           (
-            umask 077
             printf 'GLASS_DA_SECRET=%s\n' "$GLASS_DA_SECRET"
             [ -z "$GLASS_PUBLISHER_SECRET" ] || printf 'GLASS_PUBLISHER_SECRET=%s\n' "$GLASS_PUBLISHER_SECRET"
             [ -z "$GLASS_VALIDATOR_SECRET" ] || printf 'GLASS_VALIDATOR_SECRET=%s\n' "$GLASS_VALIDATOR_SECRET"

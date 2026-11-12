@@ -83,6 +83,10 @@ style. The ledger takes the most capable shape any enabled role needs:
   The DA key spends every confirmed output of its address and the unconfirmed ones of the
   transactions this process broadcast, never an unconfirmed payment from anyone else
   (which its sender could replace, taking a publication with it).
+  It remembers up to 64 distinct successful broadcasts and 64 distinct attempts
+  separately: an error may mean the request was delivered but its response was
+  lost, while rejected retries must not evict successfully broadcast change.
+  These caches are process-local; after a restart, old change must confirm first.
 - **vRPC** (`crates/core/src/vrpc`, HTTP in `crates/node/src/vrpc.rs`) — serves non-inclusion / inclusion /
   range / consistency proofs, each hash-only under the root it names. It holds no key, so anyone can run one. `Vrpc` = `Pruned` (window queries only);
   `FullVrpc` = `Archival`.
