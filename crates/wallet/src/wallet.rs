@@ -177,6 +177,8 @@ pub struct Wallet {
     /// How many times the wallet has been saved, which orders its backups
     /// ([`Self::count_revision`]).
     revision: u64,
+    /// Next publication-key position to refresh, across wallet reopen.
+    publication_cursor: u64,
 }
 
 /// Redacted: the seed, its entropy and the state blind are never printed.
@@ -194,7 +196,7 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
-const KEYFILE_FORMAT: u32 = 11;
+const KEYFILE_FORMAT: u32 = 13;
 
 /// The nonce an encrypted backup starts with (XChaCha20-Poly1305).
 const BACKUP_NONCE_BYTES: usize = 24;
@@ -207,7 +209,8 @@ const BACKUP_NONCE_BYTES: usize = 24;
 pub struct Pending {
     pub sigil: Sigil,
     pub exclusion: RangeNonInclusionResponse,
-    /// The publisher's receipt for the sigil, once it accepted it: its
+    /// The receipt for the sigil, once it was admitted (the publisher's under
+    /// L1 sequencing, the validator's under validator sequencing): its
     /// promise that the sigil will be ingested.
     pub receipt: Option<Signature>,
 }
@@ -249,6 +252,8 @@ struct Backup {
 struct AccountRecord {
     /// How many times the wallet has been saved.
     revision: u64,
+    /// Next publication-key position to refresh, across wallet reopen.
+    publication_cursor: u64,
     index: u32,
     /// The state-commitment blind (address blinds derive from the seed).
     state_blind: u128,
@@ -354,6 +359,7 @@ impl Wallet {
             entropy: Some(entropy),
             account: AccountRecord {
                 revision: 0,
+                publication_cursor: 0,
                 index: 0,
                 state_blind: rng.random(),
                 state,
@@ -423,6 +429,7 @@ impl Wallet {
             received_coins: p.received_coins,
             sent_coins: p.sent_coins,
             revision: p.revision,
+            publication_cursor: p.publication_cursor,
         };
         // The identity and every key in the state are functions of the seed,
         // the ID accumulator and the rotation counter, so re-derive them: a
@@ -679,6 +686,7 @@ impl Wallet {
             counterparty: coin.recipient,
             coin: coin.identifier,
             nullifier: None,
+            anchor: Some(coin.anchor),
             status: Status::Confirmed,
             timestamp: None,
             txid: None,
@@ -697,7 +705,10 @@ impl Wallet {
     pub fn unconfirmed_payments(&self) -> impl Iterator<Item = &Transfer> {
         self.history.iter().filter(|t| {
             t.direction == Direction::Sent
-                && matches!(t.status, Status::Pending | Status::Published)
+                && matches!(
+                    t.status,
+                    Status::Pending | Status::Published | Status::L2Confirmed
+                )
         })
     }
 
@@ -784,10 +795,80 @@ impl Wallet {
         }
     }
 
+    /// Link every coin received at the time `anchor` to the DA transaction
+    /// that carried its sender's finalising sigil.
+    pub fn link_received(&mut self, anchor: &StateRoot, txid: &str) {
+        for t in &mut self.history {
+            if t.direction == Direction::Received && t.anchor == Some(*anchor) {
+                t.txid = Some(txid.to_string());
+            }
+        }
+    }
+
+    pub(crate) fn publication_cursor(&self) -> u64 {
+        self.publication_cursor
+    }
+
+    pub(crate) fn set_publication_cursor(&mut self, cursor: u64) -> bool {
+        let changed = self.publication_cursor != cursor;
+        self.publication_cursor = cursor;
+        changed
+    }
+
+    pub(crate) fn refresh_publication(
+        &mut self,
+        nullifier: &Nullifier,
+        txid: Option<&str>,
+    ) -> bool {
+        self.refresh_links(
+            |t| t.direction == Direction::Sent && t.nullifier == Some(*nullifier),
+            txid,
+        )
+    }
+
+    pub(crate) fn refresh_received(&mut self, anchor: &StateRoot, txid: Option<&str>) -> bool {
+        self.refresh_links(
+            |t| t.direction == Direction::Received && t.anchor == Some(*anchor),
+            txid,
+        )
+    }
+
+    fn refresh_links(&mut self, matches: impl Fn(&Transfer) -> bool, txid: Option<&str>) -> bool {
+        let mut changed = false;
+        for transfer in self.history.iter_mut().filter(|t| matches(t)) {
+            if transfer.txid.as_deref() != txid {
+                transfer.txid = txid.map(str::to_owned);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Record that the publisher holds the sigil `nullifier` exposes: every
     /// payment it finalises is published.
     pub fn mark_published(&mut self, nullifier: &Nullifier) {
         self.set_status(nullifier, Status::Published);
+    }
+
+    /// Record that a publication proof for the pending sigil `nullifier`
+    /// exposes verified under a validator-attested root: every payment it
+    /// finalises is L2-confirmed, though not yet ratcheted on. True when
+    /// that changed a status.
+    pub fn mark_l2_confirmed(&mut self, nullifier: &Nullifier) -> bool {
+        if self.pending_sigil().map(Sigil::nullifier) != Some(*nullifier) {
+            return false;
+        }
+        let mut changed = false;
+        for t in &mut self.history {
+            if t.direction == Direction::Sent
+                && t.nullifier == Some(*nullifier)
+                && matches!(t.status, Status::Pending | Status::Published)
+            {
+                t.status = Status::L2Confirmed;
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn set_status(&mut self, nullifier: &Nullifier, status: Status) {
@@ -884,12 +965,12 @@ impl Wallet {
         self.pending.as_ref().map(|pending| &pending.sigil)
     }
 
-    /// The publisher's receipt for the pending sigil, if it accepted it.
+    /// The receipt for the pending sigil, if it was admitted.
     pub fn pending_receipt(&self) -> Option<&Signature> {
         self.pending.as_ref()?.receipt.as_ref()
     }
 
-    /// Keep the publisher's receipt for the pending sigil; the caller has
+    /// Keep the receipt for the pending sigil; the caller has
     /// verified it.
     pub fn set_receipt(&mut self, receipt: Signature) {
         if let Some(pending) = &mut self.pending {
@@ -985,6 +1066,7 @@ impl Wallet {
             coin: coin.identifier,
             // The key that will finalise it: stable until the ratchet.
             nullifier: Some(self.next_nullifier()),
+            anchor: None,
             status: Status::Pending,
             timestamp: None,
             txid: None,
@@ -1263,6 +1345,7 @@ impl Wallet {
     fn account_record(&self) -> AccountRecord {
         AccountRecord {
             revision: self.revision,
+            publication_cursor: self.publication_cursor,
             index: self.index,
             state_blind: self.state_blind,
             state: self.state.clone(),
@@ -1820,6 +1903,7 @@ mod tests {
             entropy: None,
             account: AccountRecord {
                 revision: 0,
+                publication_cursor: 0,
                 index: 0,
                 state_blind,
                 state,
@@ -1880,6 +1964,16 @@ mod tests {
         w.send(to, Value(2)).unwrap();
         w.send(to, Value(1)).unwrap();
         let tx = w.sign().unwrap();
+        w.mark_published(&tx.sigil.nullifier());
+        // A verified publication L2-confirms the pending sigil's payments,
+        // and only that sigil's; they stay unconfirmed until the ratchet.
+        assert!(!w.mark_l2_confirmed(&wallet(3).next_nullifier()));
+        assert!(w.history().iter().all(|t| t.status == Status::Published));
+        assert!(w.mark_l2_confirmed(&tx.sigil.nullifier()));
+        assert!(!w.mark_l2_confirmed(&tx.sigil.nullifier()));
+        assert!(w.history().iter().all(|t| t.status == Status::L2Confirmed));
+        assert_eq!(w.unconfirmed_payments().count(), 2);
+        assert_eq!(Wallet::from_keyfile(&w.to_keyfile()).unwrap(), w);
         land(&mut w, &mut archive, 0, &tx);
         assert!(w.history().iter().all(|t| t.status == Status::Confirmed));
         assert_eq!(w.unconfirmed_payments().count(), 0);
@@ -2079,6 +2173,15 @@ mod tests {
         assert_eq!(format!("{seed:?}"), "IDSeed(..)");
         // The keyfile, by contrast, holds the seed.
         assert!(w.to_keyfile().windows(32).any(|window| window == w.seed));
+    }
+
+    #[test]
+    fn main_format_eleven_with_transfer_history_is_recognised_as_older() {
+        // Generated by origin/main (format 11), using a seeded test RNG,
+        // a demo mint and one outgoing payment. This is not a real wallet.
+        let bytes = include_bytes!("../tests/fixtures/main-format11-history.bin");
+        assert!(Wallet::keyfile_is_older(bytes));
+        assert_eq!(Wallet::from_keyfile(bytes), Err(WalletError::BadKeyfile));
     }
 
     #[test]
@@ -3990,5 +4093,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(w.state.ledger_state, root3);
+    }
+    #[test]
+    fn publication_cursor_round_trips_without_changing_pending_signed_state() {
+        let mut wallet = build_at([3; 32], 1, StateRoot::genesis().digest());
+        wallet.mint(Value(5)).unwrap();
+        wallet
+            .send(super::tests::wallet(2).address(), Value(2))
+            .unwrap();
+        let signed = wallet.sign().unwrap();
+        wallet.set_receipt(glass_core::testing::test_validator().receipt(&signed.sigil));
+        let pending = wallet.pending.clone();
+        wallet.set_publication_cursor(5);
+        let restored = Wallet::from_keyfile(&wallet.to_keyfile()).unwrap();
+        assert_eq!(restored.publication_cursor(), 5);
+        assert_eq!(restored.pending, pending);
+        assert_eq!(restored, wallet);
+        let mut old = wallet.to_keyfile();
+        old[0] = 12;
+        assert!(Wallet::keyfile_is_older(&old));
+        assert!(Wallet::from_keyfile(&old).is_err());
     }
 }

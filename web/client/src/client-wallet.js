@@ -62,6 +62,9 @@ const KEYFILE_KEY = "glass_wallet_keyfile";
 // out one address twice. The list an older version kept for all tabs goes.
 const NEXT_REQUEST_KEY = "glass_next_request";
 localStorage.removeItem(NEXT_REQUEST_KEY);
+// Under validator sequencing a block takes seconds, not a Bitcoin block, so
+// the wallet looks for its payments' blocks more often.
+const BACKGROUND_MS_VALIDATOR_SEQUENCED = 1000;
 
 let wallet = null;
 let ready = null;
@@ -284,7 +287,8 @@ function startBackground() {
       if (backups) await backUp();
       localStorage.setItem(CYCLED_KEY, String(Date.now()));
     }
-    if (run === backgroundRun) backgroundTimer = setTimeout(tick, BACKGROUND_MS);
+    const every = network.sequencing === "validator" ? BACKGROUND_MS_VALIDATOR_SEQUENCED : BACKGROUND_MS;
+    if (run === backgroundRun) backgroundTimer = setTimeout(tick, every);
   };
   tick();
   emitWalletEvent({ type: "stream_connected" });
@@ -654,9 +658,11 @@ async function getHistory(limit = 20) {
         ? "Not delivered, retrying"
         : t.status === "confirmed" && !t.courier && !incoming
           ? "Share the proof"
-          : t.status === "published" && receipt
-            ? "Preconfirmed"
-            : null,
+          : t.status === "l2_confirmed"
+            ? "L2 confirmed"
+            : t.status === "published" && receipt
+              ? "Preconfirmed"
+              : null,
     };
   });
   // Requests sent to this wallet, found in its mailboxes this session.

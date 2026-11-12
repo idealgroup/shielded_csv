@@ -105,6 +105,11 @@ pub struct NetworkArgs {
     /// file. Only set this to talk to a network running a different `A`.
     #[arg(long)]
     max_anchor_age: Option<u32>,
+    /// The sequencing mode (`l1` or `validator`), overriding `sequencing` in
+    /// the config file. Under `validator`, `publish` checks receipts against
+    /// `--validator`.
+    #[arg(long)]
+    sequencing: Option<String>,
     /// Archive REST endpoint. Optional fallback for proofs the vRPC has
     /// pruned: the archive serves the full history.
     #[arg(long)]
@@ -157,7 +162,11 @@ impl NetworkArgs {
                 self.uniqueness_window
                     .or(file.uniqueness_window)
                     .unwrap_or(UNIQUENESS_WINDOW),
-            ),
+            )
+            .with_sequencing(match self.sequencing.or(file.sequencing.clone()) {
+                Some(name) => name.parse().map_err(|e: String| anyhow::anyhow!(e))?,
+                None => glass_core::parameters::Sequencing::L1,
+            }),
             explorer: self.explorer.or(file.wallet.explorer.clone()),
         })
     }
@@ -307,6 +316,7 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
         println!("  pending:           {}", status.pending);
         println!("  uniqueness window: {}", status.uniqueness_window);
         println!("  max anchor age:    {}", status.max_anchor_age);
+        println!("  sequencing:        {}", status.sequencing);
         return Ok(());
     }
     let storage = Box::new(FileStorage::open(&keyfile)?);
@@ -478,6 +488,8 @@ fn history(wallet: &WalletService) {
             match t.status {
                 // Accepted by the publisher, whose receipt promises it lands.
                 Status::Published if wallet.holds_receipt() => "preconfirmed".to_string(),
+                // In a validator-signed root, not ratcheted on yet.
+                Status::L2Confirmed => "l2-confirmed".to_string(),
                 status => format!("{status:?}").to_lowercase(),
             },
             hex::encode(t.counterparty.to_bytes()),
@@ -668,7 +680,7 @@ fn print_published(
     } else {
         writeln!(
             out,
-            "state published (preconfirmed: the publisher's receipt promises it lands)"
+            "state published (preconfirmed: the receipt promises it lands)"
         )?;
     }
     writeln!(out, "  nullifier: {}", published.nullifier)

@@ -778,6 +778,106 @@ async fn an_in_ledger_answer_is_checked_against_the_sigil_that_landed() {
     ));
     assert!(spent.ratchet_pending());
     assert_eq!(spent.history()[0].status, Status::Pending);
+
+    // The same publication cannot confirm this copy's different payment
+    // through ratchet either. Its status, revision and signed state stay put.
+    let before = spent.wallet().clone();
+    assert!(matches!(
+        spent.ratchet().await,
+        Err(Error::Wallet(WalletError::NotOurPublication))
+    ));
+    assert_eq!(spent.wallet(), &before);
+    let restored = glass_wallet::Wallet::from_keyfile(&spent.wallet().to_keyfile()).unwrap();
+    assert_eq!(restored.history()[0].status, Status::Pending);
+    assert_eq!(restored.pending_sigil(), before.pending_sigil());
+}
+
+/// A genuine publication is persisted as L2-confirmed before a retryable
+/// consistency fetch, while the signed pending state remains available for
+/// the next ratchet, including after the keyfile is reopened.
+#[tokio::test]
+async fn l2_confirmation_survives_a_failed_consistency_fetch_and_reopen() {
+    use axum::response::IntoResponse;
+    use glass_wallet::storage::FileStorage;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut nodes = Nodes::start().await;
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, alice.address());
+    alice.create_outgoing_coin(&to, Value(3)).await.unwrap();
+    alice.publish().await.unwrap();
+    let pending = *alice.wallet().pending_sigil().unwrap();
+    let anchor = alice.wallet().anchor();
+
+    let dir = std::env::temp_dir().join(format!("glass-l2-confirmed-retry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("wallet");
+    let storage = FileStorage::open(path.clone()).unwrap();
+    storage.save(&alice.wallet().to_keyfile()).await.unwrap();
+    drop(alice);
+    nodes.flush_and_scan().await;
+
+    let fail_consistency = Arc::new(AtomicBool::new(true));
+    let fail_once = fail_consistency.clone();
+    let vrpc = glass_node::vrpc::router(
+        nodes.vrpc.clone(),
+        nodes.index.clone(),
+        Attestations::remote(
+            nodes.network.validator_url.as_deref().unwrap(),
+            CONSENSUS,
+            "",
+        ),
+    )
+    .layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let fail_once = fail_once.clone();
+            async move {
+                if request.uri().path().starts_with("/consistency-roots/")
+                    && fail_once.swap(false, Ordering::SeqCst)
+                {
+                    return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                next.run(request).await
+            }
+        },
+    ));
+    let network = Network {
+        vrpc: Some(spawn_router(vrpc).await),
+        ..nodes.network.clone()
+    };
+    let mut alice = WalletService::open(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(alice.ratchet().await, Err(Error::Rpc(_))));
+    assert!(!fail_consistency.load(Ordering::SeqCst));
+    assert_eq!(alice.history()[0].status, Status::L2Confirmed);
+    assert_eq!(alice.wallet().pending_sigil(), Some(&pending));
+    assert_eq!(alice.wallet().anchor(), anchor);
+    drop(alice);
+
+    let mut reopened = WalletService::open(
+        network,
+        ReqwestTransport::shared(),
+        Box::new(FileStorage::open(path).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened.history()[0].status, Status::L2Confirmed);
+    assert_eq!(reopened.wallet().pending_sigil(), Some(&pending));
+    assert_eq!(reopened.wallet().anchor(), anchor);
+    assert!(matches!(
+        reopened.ratchet().await,
+        Ok(RatchetOutcome::Landed(_))
+    ));
+    assert_eq!(reopened.history()[0].status, Status::Confirmed);
+    assert!(!reopened.ratchet_pending());
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A sigil that never reached the publisher goes stale once its anchor
@@ -1791,6 +1891,7 @@ async fn stub_publisher(
                     pending: 0,
                     uniqueness_window: consensus.uniqueness_window,
                     max_anchor_age: consensus.max_anchor_age,
+                    sequencing: consensus.sequencing,
                 })
             }),
         )
@@ -2652,4 +2753,146 @@ async fn landed_gift_sweeps_resume_before_at_and_after_anchor_expiry() {
             .is_empty()
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Under validator sequencing the validator signs the receipt, and a payment
+/// confirms as soon as the validator sequences its block: the wallet ratchets
+/// on a validator-signed root before any batch reaches the DA layer. The
+/// batch is posted afterwards.
+#[tokio::test]
+async fn pays_under_validator_sequencing_before_anything_is_posted() {
+    use glass_core::ledger::{Archival, Ledger, LedgerConfig, share};
+    use glass_core::parameters::Sequencing;
+    use glass_core::vrpc::FullVrpc;
+
+    let consensus = CONSENSUS.with_sequencing(Sequencing::Validator);
+    let da = MemoryDa::default();
+    let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
+    let publisher_key = PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap());
+    // One node: publisher, vRPC, archive and validator over one ledger.
+    let ledger = share(Ledger::<Archival>::new(LedgerConfig {
+        consensus,
+        publisher: Some(publisher_key.public()),
+        validator: Some(validator.public()),
+        ..LedgerConfig::unbounded_retention(B)
+    }));
+    let publisher = Arc::new(Mutex::new(
+        Publisher::with_ledger(
+            da.clone(),
+            PublisherConfig {
+                max_bundle_size: 4,
+                uniqueness_window: B,
+                max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+                max_queue: 10_000,
+            },
+            publisher_key,
+            ledger.clone(),
+        )
+        .sequencing_with(validator.clone()),
+    ));
+    let node = Arc::new(Mutex::new(FullVrpc::with_ledger(
+        VrpcConfig {
+            uniqueness_window: B,
+            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+            retention: B,
+        },
+        ledger.clone(),
+    )));
+    let index = PublicationIndex::default();
+    let validators_ledger = ValidatorLedger::Full(ledger.clone());
+    let attestations = || Attestations::local(validator.clone(), validators_ledger.clone());
+    let network = Network {
+        publisher: spawn_router(glass_node::publisher::server::router(publisher.clone())).await,
+        vrpc: Some(
+            spawn_router(glass_node::vrpc::router(
+                node.clone(),
+                index.clone(),
+                attestations(),
+            ))
+            .await,
+        ),
+        archive: Some(
+            spawn_router(glass_node::archive::router(
+                node.clone(),
+                index.clone(),
+                attestations(),
+            ))
+            .await,
+        ),
+        courier: None,
+        backup: None,
+        chain: Chain::Local,
+        validator: Some(validator.public()),
+        // Nothing the publisher signs is needed under validator sequencing.
+        publisher_key: None,
+        validator_url: Some(
+            spawn_router(glass_node::validator::router(
+                validator.clone(),
+                validators_ledger.clone(),
+            ))
+            .await,
+        ),
+        consensus,
+        explorer: None,
+    };
+    let wallet = || async {
+        WalletService::create(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+        )
+        .await
+        .unwrap()
+        .0
+    };
+    let mut alice = wallet().await;
+    let mut bob = wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, bob.new_address().await.unwrap());
+
+    // Published: the validator's receipt preconfirms it.
+    alice.create_outgoing_coin(&to, Value(3)).await.unwrap();
+    alice.publish().await.unwrap();
+    assert!(alice.holds_receipt());
+    assert_eq!(alice.history()[0].status, Status::Published);
+
+    // Each wait is one tick of the validator's sequencing loop.
+    let sequencer = publisher.clone();
+    let paid = alice
+        .pay(
+            vec![recipient(&to, Some(2), Some(Destination::FileDownload))],
+            Duration::from_secs(60),
+            |_| {
+                let publisher = sequencer.clone();
+                async move {
+                    publisher.lock().await.sequence();
+                }
+            },
+        )
+        .await
+        .unwrap();
+    // The first payment's sigil and then this one's, each ratcheted on.
+    assert_eq!(paid.ratcheted.as_ref().unwrap().confirmed.len(), 1);
+    assert!(
+        alice
+            .history()
+            .iter()
+            .all(|t| matches!(t.status, Status::Confirmed | Status::Delivered))
+    );
+    assert_eq!(
+        da.tip_height().await.unwrap(),
+        None,
+        "confirmed on L2 with nothing posted to the DA layer"
+    );
+    let Some((_, Ok(Delivered::Download(proof)))) = paid.deliveries.into_iter().next() else {
+        panic!("the payment's proof is handed back");
+    };
+    bob.receive(Origin::Handoff(Handoff::Proof(proof)))
+        .await
+        .unwrap();
+    assert_eq!(bob.balance(), Value(2));
+
+    // The blocks go to the DA layer afterwards, in one batch.
+    assert_eq!(publisher.lock().await.flush().await.unwrap().len(), 1);
+    assert!(da.tip_height().await.unwrap().is_some());
 }

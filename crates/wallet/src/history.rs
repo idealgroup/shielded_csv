@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::CoinCode;
 use glass_core::claim::sigil::Nullifier;
+use glass_core::ledger::StateRoot;
 use glass_core::resource::{id::Address, value::Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,8 +18,11 @@ pub enum Direction {
 /// credited only against a verified proof. A sent payment starts `Pending`
 /// (the coin is in `sentCoins`, its finalisation not yet accepted by the
 /// publisher), becomes `Published` once the publisher holds the sigil that
-/// finalises it, and `Confirmed` once the account has ratcheted on that
-/// sigil's publication — the coin is timed and provable from then on.
+/// finalises it, `L2Confirmed` once a publication proof for that sigil
+/// verifies under a validator-attested root, and `Confirmed` once the
+/// account has ratcheted on that publication — the coin is timed and
+/// provable from then on. The ratchet runs right after the publication
+/// verifies, so `L2Confirmed` lasts only while the ratchet cannot complete.
 /// A sent, confirmed payment becomes `Delivered` once its proof is handed
 /// over — to a courier, a file or the platform's download — or
 /// `DeliveryFailed` when a courier delivery failed. The service does not
@@ -31,6 +35,8 @@ pub enum Status {
     Confirmed,
     Delivered,
     DeliveryFailed,
+    /// Last, so the other variants keep their persisted encodings.
+    L2Confirmed,
 }
 
 /// One transfer. A sent record carries everything `deliver` needs, so
@@ -50,13 +56,21 @@ pub struct Transfer {
     /// ratchet — so a ratchet can look the publication up. Payments sent
     /// between two ratchets share one. `None` for a received coin.
     pub nullifier: Option<Nullifier>,
+    /// For a received coin, its time ([`Coin::anchor`]): the ledger root
+    /// whose block carries the sender's finalising sigil, so the block's DA
+    /// transaction can be looked up after the fact. `None` for a sent
+    /// payment, whose sigil is looked up by `nullifier`.
+    ///
+    /// [`Coin::anchor`]: glass_core::claim::coin::Coin::anchor
+    pub anchor: Option<StateRoot>,
     pub status: Status,
     /// Unix seconds, if the platform supplied a clock.
     pub timestamp: Option<u64>,
     /// The DA transaction carrying the sigil (display hex), once a node has
-    /// located it: for a sent payment the finalising sigil, at the ratchet;
-    /// for a received coin the sender's sigil at the coin proof's anchor,
-    /// when that block carries exactly one publication.
+    /// located it: for a sent payment the finalising sigil, at the ratchet or
+    /// a later ledger-state update; for a received coin the sender's sigil
+    /// at the coin's time, at receipt or a later update, when that block
+    /// carries exactly one publication.
     pub txid: Option<String>,
     /// For a sent payment, the courier its proof goes to — the one its
     /// request named, or the payer's choice for a bare address. `None` for a
@@ -97,6 +111,8 @@ mod tests {
         assert_eq!(glass_core::wire::encode(&Status::Pending), vec![0]);
         assert_eq!(glass_core::wire::encode(&Status::Published), vec![1]);
         assert_eq!(glass_core::wire::encode(&Status::Confirmed), vec![2]);
+        assert_eq!(glass_core::wire::encode(&Status::DeliveryFailed), vec![4]);
+        assert_eq!(glass_core::wire::encode(&Status::L2Confirmed), vec![5]);
         assert_eq!(
             glass_core::wire::decode_exact::<Status>(&[2]),
             Some(Status::Confirmed)
