@@ -1569,6 +1569,7 @@ impl WalletService {
                     .consensus
                     .same_as(&Consensus {
                         version: status.consensus_version,
+                        sequencing: glass_core::parameters::Sequencing::L1,
                         max_anchor_age: status.max_anchor_age,
                         uniqueness_window: status.uniqueness_window,
                     })

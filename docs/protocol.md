@@ -230,6 +230,29 @@ roots, and a genesis-anchored sigil is itself valid on both networks, so the
 receipt adds no reach the sigil lacks. Pin a distinct publisher key per network;
 adding a network identifier to the preimage would need a new protocol concept.
 
+Under validator sequencing the validator signs the receipt instead
+(`ValidatorKey::receipt`, same message with the validator's key in place of the
+publisher's), and wallets check it against the validator key they pin for
+roots. A nonempty MMR root is the `hash_bytes` of the 41-byte counted preimage
+(tag, leaf count, bagged peaks), while a receipt is over the `hash_bytes` of
+193 bytes, so neither can pass for the other short of a hash
+collision.
+
+## Batches
+
+Under validator sequencing the validator posts its ledger blocks to the DA
+layer in batches (`crates/core/src/ledger/batch.rs`; **protocol format**):
+
+```
+batch = 0xc2 ‖ count u16 ‖ block ×count
+block = ordinal u64 ‖ publisher 32 ‖ n u16 ‖ sigil ×n ‖ root 32 ‖ sig 64
+```
+
+Integers are little-endian, each sigil is in its 160-byte `canonical_bytes`
+form, and `sig` is the validator's root signature over `root`. The encoding is
+unique: at least one block, ordinals consecutive, every block non-empty,
+nothing trailing. A block's ordinal is also its height under this mode.
+
 ## Payment requests
 
 What a payee hands a payer (`glass_wallet::request`), modelled on Taproot

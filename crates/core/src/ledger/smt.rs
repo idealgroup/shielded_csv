@@ -49,6 +49,14 @@ pub struct SmtAccumulator {
     tree: Smt,
 }
 
+impl Clone for SmtAccumulator {
+    fn clone(&self) -> Self {
+        Self {
+            tree: Smt::new(*self.tree.root(), self.tree.store().clone()),
+        }
+    }
+}
+
 /// Proof that no item is stored under a key: a Merkle path showing the key's
 /// leaf is the zero value under the claimed root.
 #[derive(Debug, Clone)]
