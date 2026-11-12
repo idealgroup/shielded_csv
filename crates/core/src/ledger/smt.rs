@@ -233,8 +233,8 @@ impl SmtAccumulator {
     /// snapshot can be persisted and later reloaded via
     /// [`Self::from_snapshot_bytes`] without re-inserting (and re-
     /// hashing) its items. Reloading is orders of magnitude cheaper than a
-    /// rebuild: inserts cost dozens of hashes each; a reload hashes
-    /// nothing.
+    /// rebuild: inserts cost dozens of hashes each; a reload hashes only
+    /// one value per leaf and two per fork, for the store's read caches.
     pub fn to_snapshot_bytes(&self) -> Vec<u8> {
         let store = self.tree.store();
         let mut leaves: Vec<([u8; 32], [u8; 32])> = store
@@ -265,7 +265,8 @@ impl SmtAccumulator {
     /// or `None` if they don't decode. The claimed root is *not* re-derived
     /// from the nodes — the caller must authenticate it externally (against a
     /// recorded history leaf); undetected node corruption only yields proofs
-    /// that fail to verify client-side.
+    /// that fail to verify client-side. A node set with the wrong number of
+    /// forks for its leaves is refused.
     pub fn from_snapshot_bytes(bytes: &[u8]) -> Option<Self> {
         let repr: SnapshotRepr = crate::wire::decode_exact(bytes)?;
         let mut store = CompactStore::default();
@@ -285,7 +286,7 @@ impl SmtAccumulator {
                 )
                 .expect("in-memory store");
         }
-        Some(Self {
+        store.is_complete().then(|| Self {
             tree: Smt::new(to_h256(&repr.root), store),
         })
     }
@@ -568,6 +569,26 @@ mod tests {
         // Only the four forks stay, so it saves as a native snapshot does.
         assert_eq!(restored.to_snapshot_bytes(), acc.to_snapshot_bytes());
         assert!(restored.to_snapshot_bytes().len() < old.len() / 10);
+    }
+
+    #[test]
+    fn snapshot_without_its_forks_is_refused() {
+        let mut acc = SmtAccumulator::new();
+        acc.batch_append((0..5).map(item));
+        let full: SnapshotRepr = crate::wire::decode_exact(&acc.to_snapshot_bytes()).unwrap();
+        assert!(full.leaves.len() >= 2 && !full.branches.is_empty());
+
+        let no_branches = crate::wire::encode(&SnapshotRepr {
+            root: full.root,
+            leaves: full.leaves.clone(),
+            branches: Vec::new(),
+        });
+        assert!(SmtAccumulator::from_snapshot_bytes(&no_branches).is_none());
+
+        let mut missing_one = full;
+        missing_one.branches.pop();
+        let missing_one = crate::wire::encode(&missing_one);
+        assert!(SmtAccumulator::from_snapshot_bytes(&missing_one).is_none());
     }
 
     #[test]

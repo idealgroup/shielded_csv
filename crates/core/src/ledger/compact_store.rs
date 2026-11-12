@@ -24,26 +24,54 @@ use std::collections::{BTreeMap, HashMap};
 use sparse_merkle_tree::{
     BranchKey, BranchNode, H256,
     error::Error,
-    merge::{MergeValue, merge},
+    merge::{MergeValue, hash_base_node, merge},
     traits::{StoreReadOps, StoreWriteOps},
 };
 
 use crate::hash::KeccakSmtHasher;
 
+/// A leaf with the hash its chain starts from, so reading a node above it
+/// does not hash again.
+struct Leaf {
+    value: H256,
+    /// `hash_base_node(0, parent_path(0), value)`: the one hash the crate's
+    /// `merge` makes when it first merges a leaf with a zero sibling.
+    base: H256,
+}
+
+/// A branch with two non-zero children, and the hash the chain above it
+/// starts from.
+struct Fork {
+    node: BranchNode,
+    /// The branch's merged value, which is a plain hash since neither child
+    /// is zero.
+    merged: H256,
+    /// `hash_base_node(height + 1, parent_path(height + 1), merged)`, the hash
+    /// of the first merge above the fork with a zero sibling. Zero for the
+    /// root, which has nothing above it.
+    base: H256,
+}
+
 #[derive(Default)]
 pub struct CompactStore {
-    leaves: BTreeMap<H256, H256>,
+    leaves: BTreeMap<H256, Leaf>,
     /// Only branches whose two children are both non-zero.
-    forks: HashMap<BranchKey, BranchNode>,
+    forks: HashMap<BranchKey, Fork>,
 }
 
 impl CompactStore {
     pub fn leaves(&self) -> impl Iterator<Item = (&H256, &H256)> {
-        self.leaves.iter()
+        self.leaves.iter().map(|(key, leaf)| (key, &leaf.value))
     }
 
     pub fn forks(&self) -> impl Iterator<Item = (&BranchKey, &BranchNode)> {
-        self.forks.iter()
+        self.forks.iter().map(|(key, fork)| (key, &fork.node))
+    }
+
+    /// Whether there is one fork per leaf but one, which every tree the crate
+    /// builds has. Reading a store without that panics.
+    pub fn is_complete(&self) -> bool {
+        self.forks.len() == self.leaves.len().saturating_sub(1)
     }
 
     /// The merged value at `height` of the subtree whose keys agree with
@@ -62,69 +90,54 @@ impl CompactStore {
         }
 
         let mut leaves = self.leaves.range(low..=H256::from(high));
-        let Some((first, value)) = leaves.next() else {
+        let Some((first, leaf)) = leaves.next() else {
             return MergeValue::zero();
         };
         match leaves.next_back() {
-            None => chain(MergeValue::from_h256(*value), first, 0, height),
+            None if height == 0 => MergeValue::from_h256(leaf.value),
+            None => chain(leaf.base, first, 0, height),
             Some((last, _)) => {
                 let fork_height = first.fork_height(last);
                 debug_assert!(fork_height < height);
-                let fork_key = first.parent_path(fork_height);
                 let fork = self
                     .forks
-                    .get(&BranchKey::new(fork_height, fork_key))
+                    .get(&BranchKey::new(fork_height, first.parent_path(fork_height)))
                     .expect("two leaves under a node have a fork between them");
-                let fork_value =
-                    merge::<KeccakSmtHasher>(fork_height, &fork_key, &fork.left, &fork.right);
-                chain(fork_value, first, fork_height + 1, height)
+                if height == fork_height + 1 {
+                    MergeValue::from_h256(fork.merged)
+                } else {
+                    chain(fork.base, first, fork_height + 1, height)
+                }
             }
         }
     }
 }
 
-/// `node` merged up from height `from` to `to` with a zero sibling at each
-/// step, on the side `key` takes there. A `Value` is hashed once by the
-/// crate's `merge`; merging a `MergeWithZero` with zero only sets the step's
-/// bit in `zero_bits` (when the node is the right child) and counts it, so
-/// the remaining steps are applied at once instead of one `merge` per height.
-fn chain(node: MergeValue, key: &H256, mut from: u8, to: u8) -> MergeValue {
-    let mut node = node;
-    if from < to && matches!(node, MergeValue::Value(_)) {
-        let parent_key = key.parent_path(from);
-        node = if key.is_right(from) {
-            merge::<KeccakSmtHasher>(from, &parent_key, &MergeValue::zero(), &node)
-        } else {
-            merge::<KeccakSmtHasher>(from, &parent_key, &node, &MergeValue::zero())
-        };
-        from += 1;
+/// The value of a chain of single-child merges from height `from` up to `to`
+/// (`from < to`) whose first merge hashed to `base`, on the side `key` takes
+/// at each step. Merging a `MergeWithZero` with zero only sets the step's bit
+/// in `zero_bits` (when the node is the right child) and counts it, so the
+/// steps are applied at once instead of one `merge` per height.
+fn chain(base: H256, key: &H256, from: u8, to: u8) -> MergeValue {
+    let key_bytes: [u8; 32] = (*key).into();
+    let mut zero_bits = [0u8; 32];
+    for byte in from / 8..=(to - 1) / 8 {
+        let start = from.saturating_sub(byte * 8).min(8) as u32;
+        let end = (to - byte * 8).min(8) as u32;
+        let mask = ((1u16 << end) - 1) & !((1u16 << start) - 1);
+        zero_bits[byte as usize] = key_bytes[byte as usize] & mask as u8;
     }
-    match &mut node {
-        MergeValue::MergeWithZero {
-            zero_bits,
-            zero_count,
-            ..
-        } if from < to => {
-            let key_bytes: [u8; 32] = (*key).into();
-            let mut bits: [u8; 32] = (*zero_bits).into();
-            for byte in from / 8..=(to - 1) / 8 {
-                let start = from.saturating_sub(byte * 8).min(8) as u32;
-                let end = (to - byte * 8).min(8) as u32;
-                let mask = ((1u16 << end) - 1) & !((1u16 << start) - 1);
-                bits[byte as usize] |= key_bytes[byte as usize] & mask as u8;
-            }
-            *zero_bits = bits.into();
-            *zero_count = zero_count.wrapping_add(to - from);
-        }
-        _ => {}
+    MergeValue::MergeWithZero {
+        base_node: base,
+        zero_bits: zero_bits.into(),
+        zero_count: to - from,
     }
-    node
 }
 
 impl StoreReadOps<H256> for CompactStore {
     fn get_branch(&self, branch_key: &BranchKey) -> Result<Option<BranchNode>, Error> {
         if let Some(fork) = self.forks.get(branch_key) {
-            return Ok(Some(fork.clone()));
+            return Ok(Some(fork.node.clone()));
         }
         let left = self.child(branch_key.height, &branch_key.node_key, false);
         let right = self.child(branch_key.height, &branch_key.node_key, true);
@@ -132,7 +145,7 @@ impl StoreReadOps<H256> for CompactStore {
     }
 
     fn get_leaf(&self, leaf_key: &H256) -> Result<Option<H256>, Error> {
-        Ok(self.leaves.get(leaf_key).copied())
+        Ok(self.leaves.get(leaf_key).map(|leaf| leaf.value))
     }
 }
 
@@ -143,13 +156,32 @@ impl StoreWriteOps<H256> for CompactStore {
         if branch.left.is_zero() || branch.right.is_zero() {
             self.forks.remove(&branch_key);
         } else {
-            self.forks.insert(branch_key, branch);
+            let BranchKey { height, node_key } = branch_key;
+            let merged = merge::<KeccakSmtHasher>(height, &node_key, &branch.left, &branch.right)
+                .hash::<KeccakSmtHasher>();
+            let base = match height {
+                u8::MAX => H256::zero(),
+                _ => hash_base_node::<KeccakSmtHasher>(
+                    height + 1,
+                    &node_key.parent_path(height + 1),
+                    &merged,
+                ),
+            };
+            self.forks.insert(
+                BranchKey::new(height, node_key),
+                Fork {
+                    node: branch,
+                    merged,
+                    base,
+                },
+            );
         }
         Ok(())
     }
 
     fn insert_leaf(&mut self, leaf_key: H256, leaf: H256) -> Result<(), Error> {
-        self.leaves.insert(leaf_key, leaf);
+        let base = hash_base_node::<KeccakSmtHasher>(0, &leaf_key.parent_path(0), &leaf);
+        self.leaves.insert(leaf_key, Leaf { value: leaf, base });
         Ok(())
     }
 
@@ -301,6 +333,14 @@ mod tests {
             }
         }
         assert!(compact.is_empty());
+
+        // A lone leaf at either end of the key space, and at bit 0.
+        for k in [key(&[255]), key(&[]), key(&[0])] {
+            let mut reference = Reference::default();
+            let mut compact = Compact::default();
+            update(&mut reference, &mut compact, k, value(1));
+            check_proof(&reference, &compact, k);
+        }
     }
 
     #[test]
