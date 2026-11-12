@@ -1,0 +1,59 @@
+import { transferProgress } from "./transfer-progress.js";
+
+// A time a courier lists may be anything; one that is no Unix time would make
+// toISOString throw and freeze the Activity refresh.
+function isoTime(seconds) {
+  const date = new Date(Number(seconds) * 1000);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+// Map a wallet snapshot to Activity without changing verification candidates.
+export function activityHistory({ history, receipt, incoming, requests }, limit = 20) {
+  // Handed over by their payers once preconfirmed, verified; not in the
+  // balance until their sigils land and the wallet completes their proofs.
+  // A payment may have several prepared candidates. Show its latest retained
+  // candidate once, preserving all candidates for the wallet's verification.
+  const seenIncoming = new Set();
+  const announced = [...incoming].reverse().filter((i) => {
+    if (seenIncoming.has(i.coin)) return false;
+    seenIncoming.add(i.coin);
+    return true;
+  }).map((i) => ({
+    id: `incoming-${i.coin}`,
+    direction: "INCOMING",
+    amount: Number(i.amount),
+    counterparty: i.address,
+    status: "PRECONFIRMED",
+    type: "TRANSFER",
+    created: i.timestamp ? isoTime(i.timestamp) : null,
+    memo: "Not yet in balance",
+  }));
+  const transfers = history.map((t) => {
+    const incoming = t.direction === "received";
+    return {
+      id: String(t.id),
+      direction: incoming ? "INCOMING" : "OUTGOING",
+      amount: Number(t.amount),
+      status: transferProgress(t, receipt).status,
+      courier: t.courier ?? null,
+      counterparty: t.counterparty,
+      // The key the sigil finalising a sent payment exposes: public, on
+      // chain, and how the explorer finds this wallet's own sigils.
+      nullifier: t.nullifier ?? null,
+      type: "TRANSFER",
+      created: t.timestamp ? isoTime(t.timestamp) : null,
+      memo: transferProgress(t, receipt).memo,
+    };
+  });
+  // Requests sent to this wallet, found in its mailboxes this session.
+  const requested = requests.map((r) => ({
+    request: r.request,
+    address: r.address,
+    signer: r.signer ?? null,
+    amount: r.amount ? Number(r.amount) : null,
+    memo: r.memo ?? "",
+    created: isoTime(r.timestamp) ?? new Date().toISOString(),
+    paid: r.paid,
+  }));
+  return { transfers: [...announced, ...transfers].slice(0, limit), requested };
+}
