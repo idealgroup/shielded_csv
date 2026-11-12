@@ -177,6 +177,8 @@ impl ValidatorNode {
             ),
             consensus: CONSENSUS,
             explorer: Some("https://explorer.test/".into()),
+            bridge: None,
+            bridge_key: None,
         };
         Self {
             publisher,

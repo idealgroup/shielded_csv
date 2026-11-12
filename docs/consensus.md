@@ -598,12 +598,13 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
-Wallet keyfile and backup format 19 combine prepared handoffs and independent
-confirmation and completed-proof delivery with the link-refresh cursor, retry attempt counts and next eligible
-lookup times introduced in format 14.
+Wallet keyfile and backup format 20 add withdrawal openings and outcomes to
+format 19's prepared handoffs, independent confirmation and delivery tracking,
+plus the link-refresh cursor, retry attempt counts and next eligible lookup
+times introduced in format 14.
 Unlinked transfers retry with exponential backoff, then once every six hours;
 successful links discard their retry records. Retry-only saves preserve local
-progress without making a backup upload due. Formats 18 and earlier are refused
+progress without making a backup upload due. Formats 19 and earlier are refused
 without migration; the retry metadata itself changes no protocol encoding.
 
 Fresh validator-sequenced followers require an explicit `scan_start_height`,

@@ -1583,6 +1583,8 @@ mod tests {
             validator_url: None,
             consensus: Consensus::new(MAX_ANCHOR_AGE, MAX_ANCHOR_AGE),
             explorer: None,
+            bridge: None,
+            bridge_key: None,
         };
         let section = FaucetSection {
             url: Some("http://127.0.0.1:1".into()),

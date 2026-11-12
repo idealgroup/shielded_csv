@@ -123,6 +123,14 @@ pub struct NetworkArgs {
     /// links the transactions carrying the sigils.
     #[arg(long)]
     explorer: Option<String>,
+    /// Bridge REST endpoint: where `withdraw` sends its claim. Defaults to
+    /// `[bridge] addr`.
+    #[arg(long)]
+    bridge: Option<String>,
+    /// The bridge's x-only pubkey (hex, 32 bytes): `withdraw` checks the
+    /// bridge's acknowledgement against it. Defaults to `[bridge] pubkey`.
+    #[arg(long)]
+    bridge_key: Option<String>,
 }
 
 impl NetworkArgs {
@@ -168,6 +176,12 @@ impl NetworkArgs {
                 None => glass_core::parameters::Sequencing::L1,
             }),
             explorer: self.explorer.or(file.wallet.explorer.clone()),
+            bridge: self.bridge.or(file.wallet_bridge()),
+            bridge_key: self
+                .bridge_key
+                .or(file.bridge.pubkey.clone())
+                .map(|key| parse_key("--bridge-key", &key))
+                .transpose()?,
         })
     }
 }

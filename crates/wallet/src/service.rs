@@ -36,6 +36,7 @@ use std::time::Duration;
 use secp256k1::XOnlyPublicKey;
 
 use crate::archive::ArchiveClient;
+use crate::bridge::{self, BridgeClient};
 use crate::courier::{self, CourierClient, Mail};
 use crate::publisher::{self, PublisherClient, PublisherStatus};
 use crate::request::{Chain, PaymentRequest, RequestError};
@@ -45,9 +46,13 @@ use crate::transport::SharedTransport;
 use crate::validator::{AttestError, ValidatorClient};
 use crate::vrpc::VrpcClient;
 use crate::wallet::PublicationKey;
-use crate::{CoinCode, CoinProof, Direction, Status, Transfer, Wallet, WalletError};
+use crate::{
+    CoinCode, CoinProof, Direction, Status, Transfer, Wallet, WalletError, Withdrawal,
+    WithdrawalOutcome,
+};
 use glass_core::account::BalanceError;
 use glass_core::claim::sigil::{Nullifier, verify_receipt};
+use glass_core::claim::withdrawal::{PolicyError, WithdrawalOpening, verify_acknowledgement};
 use glass_core::hash::{Digest, ZERO_DIGEST, hash_bytes};
 use glass_core::ledger::{
     StateRoot,
@@ -126,6 +131,12 @@ pub struct Network {
     /// The block explorer of the DA chain, e.g. [`MUTINYNET_EXPLORER`], for
     /// [`WalletService::explorer_url`]; `None` links nothing.
     pub explorer: Option<String>,
+    /// The bridge REST endpoint withdrawal claims go to
+    /// ([`WalletService::withdraw`]); `None` withdraws nothing.
+    pub bridge: Option<String>,
+    /// The bridge's x-only key, which its acknowledgements are checked
+    /// against. Required to withdraw.
+    pub bridge_key: Option<XOnlyPublicKey>,
 }
 
 impl Network {
@@ -364,6 +375,31 @@ pub struct Ratcheted {
     pub confirmed: Vec<Transfer>,
 }
 
+/// A withdrawal made ([`WalletService::withdraw`]).
+#[derive(Debug, Clone)]
+pub struct Withdrawn {
+    /// The payment's history id.
+    pub id: u64,
+    /// The withdrawal key: what the bridge records the payout under, and
+    /// what its L1 payout would carry.
+    pub key: Digest,
+    /// The output script withdrawn to.
+    pub script: Vec<u8>,
+    pub published: Finalised,
+    /// The bridge's acknowledgement, when the claim reached it: as the
+    /// pending coin as soon as the receipt was held, else as the proof once
+    /// ratcheted. `None` if an ordinary bridge request failed (see
+    /// `claim_error`), or neither was to hand by the timeout;
+    /// `claim_withdrawal` finishes it.
+    pub acknowledged: Option<bridge::Acknowledged>,
+    /// The last ordinary bridge failure, if the claim still needs retrying.
+    /// The coin has already been created and published; retry the existing
+    /// withdrawal with `claim_withdrawal`, never repeat `withdraw`.
+    pub claim_error: Option<String>,
+    /// `None` when the sigil had not landed by the timeout.
+    pub ratcheted: Option<Ratcheted>,
+}
+
 /// A coin proof assembled.
 #[derive(Debug, Clone)]
 pub struct Proven {
@@ -444,6 +480,25 @@ pub enum Error {
     Rpc(rpc::ClientError),
     Publisher(publisher::ClientError),
     Courier(courier::ClientError),
+    Bridge(bridge::ClientError),
+    /// The script or amount fails the bridge's withdrawal policy: a coin to
+    /// it would be spent and unpayable, so none is made.
+    Policy(PolicyError),
+    /// The bridge's acknowledgement does not verify under the pinned
+    /// `bridge_key`.
+    BadAcknowledgement,
+    /// The unsigned status advertises a key other than the configured key.
+    BridgeKeyMismatch,
+    /// The bridge answered with another claim's key.
+    WrongClaim,
+    /// The reported payout does not match the withdrawal's key, script or value.
+    WrongPayout,
+    /// An error after a withdrawal was persisted; retains its recovery handle.
+    WithdrawalAfterSpend {
+        id: u64,
+        key: Digest,
+        cause: Box<Error>,
+    },
     Request(RequestError),
     Wallet(WalletError),
     Balance(BalanceError),
@@ -539,6 +594,26 @@ impl std::fmt::Display for Error {
             Error::Rpc(e) => e.fmt(f),
             Error::Publisher(e) => e.fmt(f),
             Error::Courier(e) => e.fmt(f),
+            Error::Bridge(e) => e.fmt(f),
+            Error::Policy(e) => write!(f, "the bridge would not pay this withdrawal: {e}"),
+            Error::BridgeKeyMismatch => write!(
+                f,
+                "the bridge status key differs from the pinned bridge key"
+            ),
+            Error::BadAcknowledgement => write!(
+                f,
+                "the bridge's acknowledgement does not verify under the pinned bridge key"
+            ),
+            Error::WrongClaim => write!(f, "the bridge acknowledged another claim"),
+            Error::WrongPayout => write!(
+                f,
+                "the bridge payout does not match this withdrawal's key, script and value"
+            ),
+            Error::WithdrawalAfterSpend { id, key, cause } => write!(
+                f,
+                "withdrawal {id} (key {}) is already recorded in this wallet; publication may be incomplete: {cause}; do not repeat withdraw; recover this withdrawal with `wallet publish`, `wallet ratchet`, then `wallet withdrawals`",
+                hex::encode(key)
+            ),
             Error::Request(e) => e.fmt(f),
             Error::Wallet(e) => e.fmt(f),
             Error::Balance(e) => e.fmt(f),
@@ -674,6 +749,11 @@ impl From<publisher::ClientError> for Error {
 impl From<courier::ClientError> for Error {
     fn from(e: courier::ClientError) -> Self {
         Error::Courier(e)
+    }
+}
+impl From<bridge::ClientError> for Error {
+    fn from(e: bridge::ClientError) -> Self {
+        Error::Bridge(e)
     }
 }
 impl From<RequestError> for Error {
@@ -1645,6 +1725,288 @@ impl WalletService {
             ratcheted,
             deliveries,
         })
+    }
+
+    /// Withdraw `amount` to the L1 output script `script`: the spec's
+    /// withdrawal flow. The bridge's policy is fetched and the script and
+    /// amount checked against it before any coin is made, since a coin to a
+    /// script the bridge does not pay is spent and unpayable. Then one coin
+    /// to a fresh withdrawal commitment, one [`Self::publish`], and the
+    /// claim — the coin's handoff plus the opening — handed to the bridge as
+    /// soon as the receipt is held, so the wallet may go offline; the bridge
+    /// completes the proof itself once the sigil lands and records the
+    /// payout once its block has depth. The sigil is then awaited up to
+    /// `timeout` and ratcheted on, as [`Self::pay`] does; a claim not yet
+    /// acknowledged is made again with the proof.
+    ///
+    /// Needs `bridge` and `bridge_key` in the [`Network`]. An earlier
+    /// finalisation still pending is ratcheted on first.
+    pub async fn withdraw<S, F>(
+        &mut self,
+        script: Vec<u8>,
+        amount: Value,
+        timeout: Duration,
+        mut sleep: S,
+    ) -> Result<Withdrawn, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        let bridge = self.bridge()?;
+        let mut waited = Duration::ZERO;
+        if self.wallet.ratchet_pending()
+            && self
+                .ratchet_until(timeout, &mut waited, &mut sleep)
+                .await?
+                .is_none()
+        {
+            return Err(WalletError::PublicationPending.into());
+        }
+        let status = bridge.status().await?;
+        if Some(status.bridge.0) != self.network.bridge_key {
+            return Err(Error::BridgeKeyMismatch);
+        }
+        status
+            .policy
+            .check(&script, amount)
+            .map_err(Error::Policy)?;
+        if amount > self.wallet.balance() {
+            return Err(Error::Balance(BalanceError::InsufficientBalance));
+        }
+        let mut rng: rand::rngs::StdRng = rand::make_rng();
+        let opening = WithdrawalOpening {
+            script: script.clone(),
+            salt: rand::RngExt::random(&mut rng),
+        };
+        self.wallet.withdraw(opening, amount)?;
+        let now = self.now();
+        self.wallet.stamp_last_transfer(now);
+        let id = self.wallet.last_transfer().expect("just recorded").id;
+        let key = self.wallet.withdrawal_key(id).expect("a withdrawal");
+        self.persist().await?;
+        self.emit(Event::BalanceUpdate(self.wallet.balance()));
+
+        let after_spend = |cause| Error::WithdrawalAfterSpend {
+            id,
+            key,
+            cause: Box::new(cause),
+        };
+        let published = loop {
+            match self.publish().await {
+                Err(Error::PublisherBacklogged | Error::NotOnLedger) if waited < timeout => {
+                    let step = self.poll().min(timeout - waited);
+                    sleep(step).await;
+                    waited += step;
+                }
+                result => break result.map_err(after_spend)?,
+            }
+        };
+        // With the receipt held the claim goes to the bridge pending the
+        // sigil, like a payee's coin; the bridge completes it.
+        // A bridge outage is a delivery failure, not a second opportunity to
+        // spend. Even a bad acknowledgement must not skip ratcheting.
+        let first_claim = if self.holds_receipt() {
+            self.try_withdrawal_claim(id).await
+        } else {
+            Ok((None, None))
+        };
+        let ratcheted = if timeout.is_zero() {
+            None
+        } else {
+            self.ratchet_until(timeout, &mut waited, &mut sleep)
+                .await
+                .map_err(after_spend)?
+        };
+        let (mut acknowledged, mut claim_error) = first_claim.map_err(after_spend)?;
+        if acknowledged.is_none()
+            && self
+                .transfer(id)
+                .is_some_and(|t| matches!(t.status, Status::Confirmed | Status::Delivered))
+        {
+            (acknowledged, claim_error) =
+                self.try_withdrawal_claim(id).await.map_err(after_spend)?;
+        }
+        Ok(Withdrawn {
+            id,
+            key,
+            script,
+            published,
+            acknowledged,
+            claim_error,
+            ratcheted,
+        })
+    }
+
+    /// Keep ordinary bridge failures reviewable in the withdrawal result.
+    /// Authentication, local wallet and persistence failures remain hard errors.
+    async fn try_withdrawal_claim(
+        &mut self,
+        payment: u64,
+    ) -> Result<(Option<bridge::Acknowledged>, Option<String>), Error> {
+        match self.claim_withdrawal(payment).await {
+            Ok(acknowledged) => Ok((Some(acknowledged), None)),
+            Err(Error::Bridge(error)) => Ok((None, Some(error.to_string()))),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Hand the bridge the claim for withdrawal `payment`: the coin's
+    /// handoff — pending, with the receipt, or its proof once ratcheted on —
+    /// and the opening. The acknowledgement is checked under the pinned
+    /// `bridge_key` and kept; the bridge answers with the same one for a
+    /// claim it already holds. A settled claim's outcome is recorded too.
+    /// For an expired attempt, re-publish a pending finalisation (proving
+    /// death before replacement); clear expiry only after the bridge's new
+    /// acknowledgement verifies. Failed requests remain retryable.
+    pub async fn claim_withdrawal(&mut self, payment: u64) -> Result<bridge::Acknowledged, Error> {
+        let bridge = self.bridge()?;
+        let key = self.network.bridge_key.ok_or(Error::MissingConfig(
+            "bridge_key is required to withdraw: the bridge's acknowledgement is checked against it",
+        ))?;
+        if self.wallet.withdrawal(payment).is_some_and(|w| {
+            matches!(
+                w.outcome,
+                Some(WithdrawalOutcome::Expired | WithdrawalOutcome::Rejected(_))
+            )
+        }) && self.wallet.ratchet_pending()
+        {
+            // publish proves the old candidate dead before re-signing and
+            // persists the replacement before submitting it. A failed
+            // bridge request must retain both it and the expired outcome.
+            self.publish().await?;
+        }
+        let claim = self
+            .wallet
+            .withdrawal_claim(payment, self.network.consensus.uniqueness_window)?;
+        let expected = claim.key();
+        let acknowledged = bridge.submit(&claim).await?;
+        if acknowledged.key != expected {
+            return Err(Error::WrongClaim);
+        }
+        if !verify_acknowledgement(&PublicKey(key), &expected, &acknowledged.acknowledgement) {
+            return Err(Error::BadAcknowledgement);
+        }
+        let outcome = self.withdrawal_outcome(payment, &acknowledged.state)?;
+        self.wallet
+            .mark_claimed(payment, acknowledged.acknowledgement);
+        if let Some(outcome) = outcome {
+            self.wallet.mark_settled(payment, outcome);
+        }
+        // Handed over, as a payee's coin is on delivery. Match the shared
+        // delivery contract: retries never emit a second handoff notification.
+        let transfer = self.transfer(payment).expect("existing payment");
+        self.wallet.mark_delivered(payment);
+        self.wallet.count_revision();
+        let snapshot = self.wallet.to_keyfile();
+        // Keep delivery retryable if saving fails or the caller cancels it.
+        self.wallet.restore_delivery(&transfer);
+        self.save_snapshot(&snapshot).await?;
+        self.wallet.mark_delivered(payment);
+        if !transfer.handoff_delivered {
+            self.emit(Event::PaymentDelivered(
+                self.transfer(payment).expect("existing payment"),
+            ));
+        }
+        Ok(acknowledged)
+    }
+
+    /// Ask the bridge where every claimed, unsettled withdrawal stands, and
+    /// record the outcomes it reports. Process all withdrawals and save valid
+    /// outcomes before returning the first per-withdrawal error, if any.
+    /// On success, return every withdrawal, oldest first, as it stands after.
+    pub async fn refresh_withdrawals(&mut self) -> Result<Vec<Withdrawal>, Error> {
+        let bridge = self.bridge()?;
+        let open: Vec<u64> = self
+            .wallet
+            .withdrawals()
+            .iter()
+            .filter(|w| w.claimed() && w.outcome.is_none())
+            .map(|w| w.payment)
+            .collect();
+        let mut changed = false;
+        let mut first_error = None;
+        for payment in open {
+            // A failed request or invalid reply affects only this withdrawal.
+            let result = async {
+                let key = self.wallet.withdrawal_key(payment).expect("a withdrawal");
+                let Some(record) = bridge.claim(&key).await? else {
+                    return Ok(None);
+                };
+                if record.key != key {
+                    return Err(Error::WrongClaim);
+                }
+                let bridge_key = self.network.bridge_key.ok_or(Error::MissingConfig(
+                    "bridge_key is required to poll withdrawals: the bridge's acknowledgement is checked against it",
+                ))?;
+                if !verify_acknowledgement(&PublicKey(bridge_key), &key, &record.acknowledgement) {
+                    return Err(Error::BadAcknowledgement);
+                }
+                self.withdrawal_outcome(payment, &record.state)
+            }.await;
+            match result {
+                Ok(Some(outcome)) => {
+                    self.wallet.mark_settled(payment, outcome);
+                    changed = true;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        // Valid outcomes must survive reload even when another reply failed.
+        // A storage error takes precedence over a per-withdrawal error.
+        if changed {
+            self.persist().await?;
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(self.wallet.withdrawals().to_vec())
+    }
+
+    /// Bind a reported payout to the coin before making it terminal locally.
+    /// Used for both claim acknowledgements and subsequent status polling.
+    fn withdrawal_outcome(
+        &self,
+        payment: u64,
+        state: &bridge::ClaimState,
+    ) -> Result<Option<WithdrawalOutcome>, Error> {
+        if let bridge::ClaimState::Paid { payout } = state {
+            let key = self
+                .wallet
+                .withdrawal_key(payment)
+                .ok_or(WalletError::NotAWithdrawal)?;
+            let withdrawal = self
+                .wallet
+                .withdrawal(payment)
+                .ok_or(WalletError::NotAWithdrawal)?;
+            let transfer = self
+                .wallet
+                .history()
+                .get(payment as usize)
+                .ok_or(WalletError::NotAWithdrawal)?;
+            if hex::decode(&payout.key).ok().as_deref() != Some(key.as_slice())
+                || hex::decode(&payout.script).ok().as_deref()
+                    != Some(withdrawal.opening.script.as_slice())
+                || payout.value != transfer.amount.0
+            {
+                return Err(Error::WrongPayout);
+            }
+        }
+        Ok(outcome_of(state))
+    }
+
+    /// The withdrawals made, oldest first, as last known.
+    pub fn withdrawals(&self) -> &[Withdrawal] {
+        self.wallet.withdrawals()
+    }
+
+    fn bridge(&self) -> Result<BridgeClient, Error> {
+        let url = self.network.bridge.as_deref().ok_or(Error::MissingConfig(
+            "bridge is required to withdraw: the claim goes to it",
+        ))?;
+        Ok(BridgeClient::with_transport(url, self.transport.clone()))
     }
 
     /// [`Self::ratchet`] until the sigil lands or `timeout` has been waited,
@@ -3279,4 +3641,20 @@ fn default_clock() -> Option<Clock> {
 #[cfg(target_arch = "wasm32")]
 fn default_clock() -> Option<Clock> {
     None
+}
+
+/// The wallet's record of how the bridge settled a claim, if it has.
+fn outcome_of(state: &bridge::ClaimState) -> Option<WithdrawalOutcome> {
+    match state {
+        bridge::ClaimState::Acknowledged => None,
+        bridge::ClaimState::Paid { payout } => Some(WithdrawalOutcome::Paid {
+            height: payout.height,
+            confirmations: payout.confirmations,
+            recorded_at: payout.recorded_at,
+        }),
+        bridge::ClaimState::Expired => Some(WithdrawalOutcome::Expired),
+        bridge::ClaimState::Rejected { reason } => {
+            Some(WithdrawalOutcome::Rejected(reason.clone()))
+        }
+    }
 }

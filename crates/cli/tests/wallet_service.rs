@@ -122,6 +122,8 @@ impl Nodes {
             validator_url: Some(validator_url),
             consensus: CONSENSUS,
             explorer: Some("https://explorer.test/".into()),
+            bridge: None,
+            bridge_key: None,
         };
         Self {
             da,
@@ -3318,6 +3320,8 @@ async fn pays_under_validator_sequencing_before_anything_is_posted() {
         ),
         consensus,
         explorer: None,
+        bridge: None,
+        bridge_key: None,
     };
     let wallet = || async {
         WalletService::create(

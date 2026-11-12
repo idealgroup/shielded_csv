@@ -122,6 +122,7 @@ use serde::{Deserialize, Serialize};
 use glass_core::account::{AccountState, BalanceError};
 use glass_core::claim::coin::{Coin, CoinId};
 use glass_core::claim::sigil::{AccountStateCommitment, Nullifier, Sigil, Signature};
+use glass_core::claim::withdrawal::{WithdrawalClaim, WithdrawalOpening, withdrawal_key};
 use glass_core::hash::Digest;
 use glass_core::ledger::StateRoot;
 use glass_core::ledger::mmr::MmrInclusionProof;
@@ -200,6 +201,9 @@ pub struct Wallet {
     /// coin proof's opening is made. Those below `state.finalised_index`
     /// are finalised.
     sent_coins: Vec<Coin>,
+    /// The sent coins that are withdrawals ([`Self::withdraw`]), with the
+    /// openings the bridge pays against, oldest first.
+    withdrawals: Vec<Withdrawal>,
     /// How many times the wallet has been saved, which orders its backups
     /// ([`Self::count_revision`]).
     revision: u64,
@@ -224,11 +228,11 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
-// Format 19 also remembers a successful handoff across later proof failures.
-// Format 18 tracks completed-proof delivery separately from pending delivery.
-// Format 17 combines prepared handoffs with persisted publication retries.
-// Formats 15 (old handoffs) and 16 (old withdrawals) lacked those retries.
-const KEYFILE_FORMAT: u32 = 19;
+// Format 20 adds withdrawal openings and outcomes to format 19's
+// prepared handoffs, publication retries and independent delivery tracking.
+// Formats 18 and 19 track completed-proof and successful-handoff delivery;
+// neither includes withdrawal state. Older formats are refused without migration.
+const KEYFILE_FORMAT: u32 = 20;
 
 /// Retried display lookups never affect payment or proof validity.
 const PUBLICATION_BACKOFF_STEPS: u8 = 12;
@@ -285,6 +289,46 @@ pub struct IncomingCoin {
     pub pending: PendingCoin,
     /// When the courier took it, in Unix seconds, if it came through one.
     pub posted_at: Option<u64>,
+}
+
+/// A withdrawal this wallet made: a sent payment whose recipient field is a
+/// withdrawal commitment, with the opening the bridge needs to pay it. The
+/// opening is not derivable from the seed, since the script is the user's
+/// choice, so it is kept here beside the payment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Withdrawal {
+    /// The history id of the payment: the coin paid to the commitment.
+    pub payment: u64,
+    pub opening: WithdrawalOpening,
+    /// The bridge's acknowledgement of the claim, once it was handed over
+    /// and the bridge answered.
+    pub acknowledgement: Option<Signature>,
+    /// How the bridge settled it, once it has.
+    pub outcome: Option<WithdrawalOutcome>,
+}
+
+impl Withdrawal {
+    /// Whether the claim is with the bridge.
+    pub fn claimed(&self) -> bool {
+        self.acknowledgement.is_some()
+    }
+}
+
+/// How the bridge settled a withdrawal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WithdrawalOutcome {
+    /// Paid: the bridge recorded the payout to the script, in the DA block
+    /// `height` with `confirmations`, at `recorded_at` (Unix seconds).
+    Paid {
+        height: u32,
+        confirmations: u32,
+        recorded_at: u64,
+    },
+    /// No retained inclusion was found before the anchor became stale.
+    /// On a pruned node this does not establish that it never landed.
+    Expired,
+    /// The bridge could not complete the coin's proof from the landed sigil.
+    Rejected(String),
 }
 
 /// The persisted form of a wallet: the seed and the account it resumes.
@@ -355,6 +399,8 @@ struct AccountRecord {
     /// The plaintext coins behind the state's accumulator roots.
     received_coins: Vec<Coin>,
     sent_coins: Vec<Coin>,
+    /// The withdrawals among the sent coins, with their openings.
+    withdrawals: Vec<Withdrawal>,
 }
 
 impl Wallet {
@@ -452,6 +498,7 @@ impl Wallet {
                 history: Vec::new(),
                 received_coins: Vec::new(),
                 sent_coins: Vec::new(),
+                withdrawals: Vec::new(),
             },
         })
         .expect("a freshly generated wallet is consistent")
@@ -511,6 +558,7 @@ impl Wallet {
             state: p.state,
             received_coins: p.received_coins,
             sent_coins: p.sent_coins,
+            withdrawals: p.withdrawals,
             revision: p.revision,
             publication_cursor: p.publication_cursor,
             publication_retries: p.publication_retries,
@@ -568,6 +616,18 @@ impl Wallet {
         if wallet.incoming.iter().any(|incoming| {
             !incoming.pending.verify()
                 || wallet.blind_for(incoming.pending.coin.recipient).is_none()
+        }) {
+            return Err(WalletError::BadKeyfile);
+        }
+        // Every withdrawal names a sent payment of this wallet whose
+        // recipient its opening opens: the opening is what the bridge pays
+        // against, so it has to be the coin's own.
+        if wallet.withdrawals.iter().any(|w| {
+            !wallet.history.get(w.payment as usize).is_some_and(|t| {
+                t.id == w.payment
+                    && t.direction == Direction::Sent
+                    && w.opening.opens(&t.counterparty)
+            })
         }) {
             return Err(WalletError::BadKeyfile);
         }
@@ -1336,6 +1396,103 @@ impl Wallet {
         Ok(coin)
     }
 
+    /// Withdraw `amount` to the L1 script `opening` commits to: a
+    /// [`Self::send`] to the withdrawal commitment, the opening kept so the
+    /// claim can be made ([`Self::withdrawal_claim`]). The caller checks the
+    /// script and amount against the bridge's policy first: a coin to a
+    /// script the bridge does not pay is spent and unpayable.
+    pub fn withdraw(
+        &mut self,
+        opening: WithdrawalOpening,
+        amount: Value,
+    ) -> Result<Coin, WalletError> {
+        if opening.script.len() > glass_core::claim::withdrawal::MAX_SCRIPT_BYTES {
+            return Err(WalletError::WithdrawalScriptTooLong);
+        }
+        let coin = self.send(opening.commitment(), amount)?;
+        let payment = self.last_transfer().expect("just recorded").id;
+        self.withdrawals.push(Withdrawal {
+            payment,
+            opening,
+            acknowledgement: None,
+            outcome: None,
+        });
+        Ok(coin)
+    }
+
+    /// The withdrawals made, oldest first.
+    pub fn withdrawals(&self) -> &[Withdrawal] {
+        &self.withdrawals
+    }
+
+    /// The withdrawal that payment `payment` is, if it is one.
+    pub fn withdrawal(&self, payment: u64) -> Option<&Withdrawal> {
+        self.withdrawals.iter().find(|w| w.payment == payment)
+    }
+
+    /// The withdrawal key of payment `payment`: what the bridge records its
+    /// payout under.
+    pub fn withdrawal_key(&self, payment: u64) -> Option<Digest> {
+        let withdrawal = self.withdrawal(payment)?;
+        let transfer = self.history.get(withdrawal.payment as usize)?;
+        self.sent_coins
+            .iter()
+            .find(|c| c.identifier == transfer.coin)
+            .map(withdrawal_key)
+    }
+
+    /// What to hand the bridge for the withdrawal `payment`: the coin's
+    /// handoff ([`Self::handoff`]) and the opening.
+    pub fn withdrawal_claim(
+        &self,
+        payment: u64,
+        uniqueness_window: u32,
+    ) -> Result<WithdrawalClaim, WalletError> {
+        let withdrawal = self
+            .withdrawal(payment)
+            .ok_or(WalletError::NotAWithdrawal)?;
+        let transfer = self
+            .history
+            .get(payment as usize)
+            .ok_or(WalletError::NotAWithdrawal)?;
+        Ok(WithdrawalClaim {
+            handoff: self.handoff(&transfer.coin_code(), uniqueness_window)?,
+            opening: withdrawal.opening.clone(),
+        })
+    }
+
+    /// Record the bridge's acknowledgement of withdrawal `payment`'s claim;
+    /// false if it is no withdrawal.
+    pub fn mark_claimed(&mut self, payment: u64, acknowledgement: Signature) -> bool {
+        match self.withdrawals.iter_mut().find(|w| w.payment == payment) {
+            Some(withdrawal) => {
+                withdrawal.acknowledgement = Some(acknowledgement);
+                // A replacement claim was accepted. Do not keep the old
+                // attempt terminal locally or refresh will never poll it.
+                if matches!(
+                    withdrawal.outcome,
+                    Some(WithdrawalOutcome::Expired | WithdrawalOutcome::Rejected(_))
+                ) {
+                    withdrawal.outcome = None;
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Record how the bridge settled withdrawal `payment`; false if it is no
+    /// withdrawal.
+    pub fn mark_settled(&mut self, payment: u64, outcome: WithdrawalOutcome) -> bool {
+        match self.withdrawals.iter_mut().find(|w| w.payment == payment) {
+            Some(withdrawal) => {
+                withdrawal.outcome = Some(outcome);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Finalise the current state: sign the sigil that publishes it — every
     /// coin sent since the last ratchet included — and return the
     /// [`Transaction`] to submit. The key does not move here; the ratchet
@@ -1722,6 +1879,7 @@ impl Wallet {
             history: self.history.clone(),
             received_coins: self.received_coins.clone(),
             sent_coins: self.sent_coins.clone(),
+            withdrawals: self.withdrawals.clone(),
         }
     }
 
@@ -2050,6 +2208,9 @@ pub enum WalletError {
     Balance(BalanceError),
     /// The spec relation for the transition refused it.
     Relation(RelationError),
+    /// [`Wallet::withdrawal_claim`] for a payment that is no withdrawal.
+    NotAWithdrawal,
+    WithdrawalScriptTooLong,
 }
 
 impl std::fmt::Display for WalletError {
@@ -2109,6 +2270,14 @@ impl std::fmt::Display for WalletError {
             WalletError::Unfinalised => write!(f, "coin has not been finalised by its sender"),
             WalletError::Balance(e) => write!(f, "{e}"),
             WalletError::Relation(e) => write!(f, "the transition violates its relation: {e}"),
+            WalletError::WithdrawalScriptTooLong => {
+                write!(
+                    f,
+                    "withdrawal script exceeds {} bytes",
+                    glass_core::claim::withdrawal::MAX_SCRIPT_BYTES
+                )
+            }
+            WalletError::NotAWithdrawal => write!(f, "this payment is not a withdrawal"),
             WalletError::NotFinalised => write!(
                 f,
                 "coin is not among this wallet's finalised payments — not sent by it, or its \
@@ -2140,6 +2309,51 @@ mod tests {
 
     fn wallet(secret: u8) -> Wallet {
         build_at([secret; 32], secret as u128, StateRoot::genesis().digest())
+    }
+
+    #[test]
+    fn oversized_withdrawal_script_is_refused_before_spending() {
+        let mut wallet = wallet(23);
+        let before = wallet.to_keyfile();
+        assert!(matches!(
+            wallet.withdraw(
+                WithdrawalOpening {
+                    script: vec![0; glass_core::claim::withdrawal::MAX_SCRIPT_BYTES + 1],
+                    salt: [0; 32],
+                },
+                Value(1)
+            ),
+            Err(WalletError::WithdrawalScriptTooLong)
+        ));
+        assert!(
+            wallet.to_keyfile() == before,
+            "oversized withdrawal mutated wallet"
+        );
+    }
+
+    #[test]
+    fn an_acknowledged_replacement_resumes_polling_after_rejection() {
+        let mut wallet = wallet(24);
+        wallet.mint(Value(10)).unwrap();
+        wallet
+            .withdraw(
+                WithdrawalOpening {
+                    script: vec![0; 22],
+                    salt: [24; 32],
+                },
+                Value(5),
+            )
+            .unwrap();
+        let key = wallet.withdrawal_key(0).unwrap();
+        let acknowledgement = glass_core::claim::withdrawal::BridgeKey::new(
+            secp256k1::SecretKey::from_slice(&[24; 32]).unwrap(),
+        )
+        .acknowledge(&key);
+        wallet.mark_settled(0, WithdrawalOutcome::Rejected("superseded".into()));
+        wallet.mark_claimed(0, acknowledgement);
+        assert_eq!(wallet.withdrawal(0).unwrap().outcome, None);
+        assert!(wallet.withdrawal(0).unwrap().claimed());
+        assert_eq!(wallet.balance(), Value(5));
     }
 
     impl Wallet {
@@ -2325,6 +2539,7 @@ mod tests {
                 history: Vec::new(),
                 received_coins: Vec::new(),
                 sent_coins: Vec::new(),
+                withdrawals: Vec::new(),
             },
         })
         .unwrap()
@@ -2527,7 +2742,7 @@ mod tests {
                 .unwrap();
             [&nonce[..], &sealed].concat()
         };
-        for format in [14, 15, 16, KEYFILE_FORMAT - 1] {
+        for format in 14..KEYFILE_FORMAT {
             assert_eq!(w.open_backup(&seal(format)), Err(WalletError::OlderBackup));
         }
         assert_eq!(
@@ -2623,7 +2838,7 @@ mod tests {
         assert!(!Wallet::keyfile_is_older(&[]));
         // Refuse both earlier branches' schemas, even if their trailing
         // fields cannot decode as the current wallet.
-        for format in [14, 15, 16, KEYFILE_FORMAT - 1] {
+        for format in 14..KEYFILE_FORMAT {
             let prefix = glass_core::wire::encode(&format);
             assert!(Wallet::keyfile_is_older(&prefix));
             assert_eq!(Wallet::from_keyfile(&prefix), Err(WalletError::BadKeyfile));

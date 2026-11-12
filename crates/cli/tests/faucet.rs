@@ -97,6 +97,8 @@ impl Nodes {
             validator_url: Some(validator_url),
             consensus: Consensus::new(MAX_ANCHOR_AGE, WINDOW),
             explorer: None,
+            bridge: None,
+            bridge_key: None,
         };
         Self {
             da,

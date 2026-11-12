@@ -739,6 +739,129 @@ so this never stops deliveries. A wallet no session opens for a year loses its
 backup; its keyfile, or a saved copy of it, still holds the whole wallet. The
 web app also asks the browser to keep its storage (`navigator.storage.persist()`).
 
+## Withdrawals
+
+A withdrawal ([spec](spec.md#withdrawal-flow)) is an ordinary payment whose
+recipient is not an account: `WalletService::withdraw` pays a coin to a
+**withdrawal commitment**, `H(0x0e ‖ len(script)_le16 ‖ script ‖ salt)` over the
+L1 `scriptPubKey` and a fresh random salt
+(`glass_core::claim::withdrawal::WithdrawalOpening`), in a hash domain apart
+from addresses, so no account can ever receive it and the bridge can never pay
+an account's coin. `Send` constrains nothing about the recipient field, so the
+account relations are untouched; the wallet keeps the opening beside the
+payment (`Wallet::withdrawals`, in the keyfile and the backup: the script is
+the user's choice, so nothing re-derives it from the seed).
+
+Before the coin is made the wallet fetches the bridge's policy
+(`GET /status`), checks that the bridge's key is the pinned `bridge_key`, and
+checks the script's type and the amount against the policy and the script's
+dust limit: a coin to a script the bridge will not pay is spent and unpayable,
+like a deposit with a malformed `OP_RETURN`. Then one coin, one `publish`, and
+as soon as the receipt is held the **claim** — the coin's `CoinHandoff`, the
+pending coin exactly as a payee would get it, plus the opening — goes to the
+bridge (`POST /claims`; `WalletService::claim_withdrawal`), so the wallet may
+go offline: the bridge completes the proof itself once the sigil lands, as a
+payee does. The bridge's acknowledgement, its signature over the coin's
+**withdrawal key** `H(0x0f ‖ identifier ‖ recipient ‖ amount_le)`, is checked
+under `bridge_key` and kept; the payment is marked `Delivered`, as a payee's
+coin is on delivery. A wallet that held no receipt, or could not reach the
+bridge, claims later with the proof once ratcheted (`wallet withdrawals` does
+so for every unclaimed withdrawal). The wallet's own `ratchet` is independent
+of the claim, as for any payment.
+
+`WalletService::refresh_withdrawals` asks the bridge where each claimed
+withdrawal stands (`GET /claims/{key}`). Before recording an outcome it checks
+that the returned key is the requested withdrawal's and verifies the returned
+acknowledgement under the pinned `bridge_key`. A wrong key or invalid
+acknowledgement is a hard error and leaves that withdrawal retryable, including
+after reload. A paid reply, from polling or claim submission, must also name the
+withdrawal's own payout key, script and value; a mismatch returns `WrongPayout`
+before recording the acknowledgement or outcome. Hex fields are compared as
+decoded bytes. Polling continues past failed requests and invalid replies, saves
+valid outcomes for the other withdrawals, then returns the first error. A save
+failure takes precedence over reply errors. The acknowledgement authenticates
+the claim key; the reported outcome still relies on the configured endpoint's
+transport integrity.
+The recorded outcome is **paid**, with
+the DA height and confirmations the bridge recorded the payout at; **expired**,
+no retained inclusion was found and the anchor is now stale (on a pruned
+node the sigil may have landed earlier); or **rejected**, the bridge could not
+complete the proof from the landed sigil. An unpaid pending claim, including an
+acknowledged or rejected one, may be replaced by a verified pending handoff at a
+later exclusion ordinal, or a completed proof of the same coin. A held completed
+proof may be replaced by a different verified completed proof only when the
+held anchor lacks complete publication evidence and the replacement anchor has
+it. Merely changing proof bytes does not append another synced claim record.
+The withdrawal key stays the same; replay replaces that key's unpaid record,
+so reopening preserves one claim and a paid key can never be replaced. A
+verified retry of a paid coin returns the stored acknowledgement and paid
+outcome with `new: false`, without writing another record or paying again.
+This lets `wallet withdrawals` recover an acknowledgement lost before payment,
+including after wallet reload, using either the pending handoff or its completed
+proof; the wallet verifies and persists that acknowledgement and outcome.
+The script policy is an admission check on a coin the bridge holds no claim
+for. Once the bridge holds a claim for a coin, that key was admitted under the
+policy in force when the coin was spent: after a restart with a raised minimum
+or a removed script type, an identical retry still returns the stored
+acknowledgement, an expired or rejected attempt can still be replaced and paid,
+and a paid outcome can still be recovered. Such retries keep the handoff,
+opening, receipt and ledger-anchor checks; a coin with no held claim meets the
+current policy.
+Unpaid-claim replacement reuses the existing claimed-log encoding. The
+recovery changes introduce no additional hash preimage, consensus rule, or
+keyfile encoding change.
+The CLI's `wallet withdrawals` refreshes outcomes before selecting retries,
+including acknowledged, expired and rejected claims.
+`WalletService::claim_withdrawal` re-publishes an expired or rejected pending
+finalisation through the usual authenticated death check;
+only a verified bridge acknowledgement clears an old unpaid outcome. Failed
+publication or claim requests keep the replacement signed state and the
+expired outcome retryable across reload. A successful replacement resumes
+outcome polling and does not debit the coin again.
+Until then a claimed withdrawal awaits the sigil's depth.
+Claims with completed proofs wait for complete publication evidence; if that
+evidence is absent or rewound, the claim stays unpaid and may be replaced by
+a verified proof whose anchor has complete publication evidence. No timeout
+can establish that the coin never landed.
+The claim log syncs every record before applying it, recovers an unterminated
+last line on startup, and refuses malformed complete lines. A log write failure
+blocks further appends until restart and makes `/health` return HTTP 503.
+Depth counts only from a verified L1 location carrying the complete canonical
+block at the coin proof's anchor. A pending handoff must also name a sigil in
+that block; partial carriers and orphaned locations do not count.
+The default depth is 1: this provides no reorg margin, and a paid record is
+final. Configure a larger depth for a confirmation margin. Bridge policy from
+`/status` is unsigned and depends on the configured endpoint's transport integrity;
+the pinned key authenticates acknowledgements, not policy. Ordinary bridge claim
+failures return a `Withdrawn` result with its id, key and `claim_error`, and
+ratcheting still runs. The CLI displays the failure and tells the user to retry
+the existing claim with `wallet withdrawals`, never repeat `withdraw`. A retry
+with the completed proof after ratcheting clears the failure if it succeeds.
+Bad acknowledgements and wrong claim keys remain hard errors, as do local
+wallet and persistence failures. Once the withdrawal is persisted, publication
+errors also carry its id and key and explicitly warn against repeating
+`withdraw`: run `wallet publish`, `wallet ratchet`, then `wallet withdrawals`
+to recover the existing payment. A publication error does not establish whether
+the publisher accepted the sigil. The opening and signed state remain persisted;
+a publication retry resends that signed state rather than creating another coin.
+The CLI is `wallet withdraw --to <address|hex script> --amount <sats>` and
+`wallet withdrawals`; an address is checked against the DA chain's network
+(mainnet for `scsv`, signet for `tscsv`, any for a local ledger).
+
+Withdrawal protocol compatibility: consensus version 11 adds the three withdrawal
+hash domains and claim/acknowledgement encodings over version 10. Sigil ingestion
+rules are unchanged, but repository versioning policy versions these protocol
+formats together: all wallets and services must match, and existing node data
+directories must be rebuilt. Keyfile format 20 adds withdrawal state to format
+19; older formats are refused.
+
+What a successful withdrawal demonstrates has the same limits as a payment:
+the coin proof's account validity rests on the PCD stub
+([status](status.md)), and this demo's bridge records the payout it would
+make rather than paying BTC, since nothing backs the ledger's value. The
+wallet trusts the bridge for liveness as deposits would trust it for custody;
+the acknowledgement and the coin proof are its evidence of an unpaid claim.
+
 ## Faucet
 
 `glass faucet` (`crates/cli/src/faucet.rs`, `[faucet]` in the config) is a
@@ -945,17 +1068,13 @@ Get coins status notices do not create Activity transactions. Wallet-recorded
 transfers and checked incoming handoffs populate Activity; a
 request acceptance or duplicate proof does not create another received entry.
 
-Wallet keyfile and backup format 19 combine the publication-refresh cursor,
-per-publication retry counts and next eligible lookup times with prepared
-sigils, pending incoming candidates and independent transfer confirmation
-progress, plus independent completed-proof and successful-handoff delivery.
-Linking removes the corresponding retry record. Format 14 introduced
-the retry metadata; earlier formats 15 and 16 used different account records
-without this combined recovery state. Format 18 added the completed-proof
-delivery flag; format 19 also preserves successful handoff delivery across later
-proof failures.
-All formats through 18 are recognised as older from their format prefix and refused;
-there is no migration. The retry metadata changes no account proof, signed
-pending sigil, receipt or coin witness. Keyfiles and encrypted backups use the
-same versioned account record. The deterministic format-11 history fixture in
-`crates/wallet/tests/fixtures` also covers refusal of older history encodings.
+Wallet keyfile and backup format 20 add withdrawal openings and settlement
+outcomes to format 19's prepared sigils, pending incoming candidates, independent
+confirmation progress, completed-proof and successful-handoff delivery, and
+per-publication retry metadata. Formats 18 and 19 introduced the independent
+delivery flags; older formats lack the combined recovery state. All formats
+through 19 are recognised as older from their format prefix and refused without
+migration. Keyfiles and encrypted backups use the same versioned account record.
+Retry metadata and the refresh cursor change no account proof, signed pending
+sigil, receipt or coin witness. The deterministic format-11 history fixture in
+`crates/wallet/tests/fixtures` covers refusal of earlier history encodings.
