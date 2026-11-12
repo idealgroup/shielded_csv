@@ -264,10 +264,14 @@ hand. The payee pulls its issued
 addresses' mailboxes from its own courier — `receive(Origin::Courier)` lists
 every issued address, since a request carries no expiry and a payment may
 arrive on an old one. An entry that fails for a reason of its own (a coin
-that overflows the balance, a proof that does not verify, junk) is counted
-rejected and skipped, so one bad entry never blocks the entries after it;
-only a failure of the wallet's own services, storage or configuration ends
-the pull, as the entry says nothing about those. A payment to a bare address, or a request without a
+that overflows the balance, an invalid sender coin proof, or junk) is counted
+rejected and skipped, so one bad entry never blocks the entries after it.
+These entry-specific failures are classified explicitly. A failure of the
+wallet's own services, storage or configuration ends the pull without consuming
+the entry. This includes invalid history consistency proofs from a vRPC or
+archive: neither a failed sender-anchor check nor a failed receiver-history
+advance makes a valid payment invalid. Corrected proofs can credit it on the
+next pull in the same session. A payment to a bare address, or a request without a
 courier, goes to a file (`Destination::File`) or the platform's download
 (`Destination::FileDownload`; in the web app the payer shares it from the
 payment's history row). A payer may also choose a file over the request's

@@ -1811,28 +1811,33 @@ impl WalletService {
                         self.seen.insert(entry.id);
                     }
                     Err(Error::Pruned(_) | Error::Unattested) => receipts.deferred += 1,
-                    // A failure of the wallet's own services, storage or
-                    // configuration says nothing about the entry: it ends the
-                    // pull, so a good payment is not dropped with it.
+                    // Only failures intrinsic to the entry consume it. In
+                    // particular, a failed node-supplied history proof must
+                    // remain retryable even though it is a WalletError.
                     Err(
-                        e @ (Error::Storage(_)
-                        | Error::Rpc(_)
-                        | Error::Publisher(_)
-                        | Error::MissingConfig(_)
-                        | Error::UntrustedRoot
-                        | Error::NotAValidator
-                        | Error::WrongValidator { .. }
-                        | Error::OtherConsensus(_)
-                        | Error::Courier(
-                            courier::ClientError::Http(_) | courier::ClientError::Rejected { .. },
-                        )),
-                    ) => return Err(e),
-                    // Any other failure comes from the entry itself; skip it
-                    // so one bad entry cannot block the rest of the mailbox.
-                    Err(_) => {
+                        Error::Courier(courier::ClientError::Malformed)
+                        | Error::Wallet(
+                            WalletError::BadCoinProof
+                            | WalletError::CoinProofRejected
+                            | WalletError::Unfinalised
+                            | WalletError::Balance(
+                                BalanceError::WrongRecipient
+                                | BalanceError::AlreadyReceived
+                                | BalanceError::Overflow,
+                            ),
+                        )
+                        | Error::Balance(
+                            BalanceError::WrongRecipient
+                            | BalanceError::AlreadyReceived
+                            | BalanceError::Overflow,
+                        ),
+                    ) => {
                         self.seen.insert(entry.id);
                         receipts.rejected += 1;
                     }
+                    // Service, storage and proof-verification failures say
+                    // nothing about this entry. Keep it for a later pull.
+                    Err(e) => return Err(e),
                 }
             }
         }
@@ -2047,9 +2052,7 @@ impl WalletService {
             return Err(WalletError::PublicationPending.into());
         }
         if !proof.verify() {
-            return Err(Error::InvalidProof(
-                "the sender's coin proof failed verification — not crediting",
-            ));
+            return Err(WalletError::CoinProofRejected.into());
         }
         let ledger_state = self.attest_anchor(&proof).await?;
         let tie = self.place_coin_time(&proof).await?;
