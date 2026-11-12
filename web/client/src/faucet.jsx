@@ -7,6 +7,7 @@ import { useState } from "react";
 import { Popover } from "./components/interior/popover";
 import { PressDepth } from "./components/interior/press-depth";
 import { WELCOME_RETRY, retryWelcome as sendWelcomeRetry } from "./captcha.js";
+import { refreshFaucet } from "./faucet-status.js";
 import { FAUCET } from "./client-wallet.js";
 import { GetCoinsAction, formatBtc } from "./shell.jsx";
 
@@ -21,19 +22,21 @@ export function GetCoins({ request }) {
   const [leaving, setLeaving] = useState(false);
   const [retryEnabled, setRetryEnabled] = useState(false);
   const [notice, setNotice] = useState("");
+  const [loading, setLoading] = useState(false);
   const load = async () => {
     setError("");
     setNotice("");
-    setStatus(null);
-    setRetryEnabled(false);
+    setLoading(true);
     try {
-      const capability = WELCOME_RETRY && await fetch(WELCOME_RETRY, { signal: AbortSignal.timeout(8000) }).catch(() => null);
-      setRetryEnabled(Boolean(capability?.ok && (await capability.json()).enabled));
-      const res = await fetch(`${FAUCET}/status`, { signal: AbortSignal.timeout(8000) });
-      if (!res.ok) throw new Error();
-      setStatus(await res.json());
-    } catch {
-      setError("The faucet did not answer");
+      await refreshFaucet({
+        faucet: FAUCET,
+        retry: WELCOME_RETRY,
+        onStatus: setStatus,
+        onRetry: setRetryEnabled,
+        onError: setError,
+      });
+    } finally {
+      setLoading(false);
     }
   };
   const retryWelcome = async () => {
@@ -85,7 +88,7 @@ export function GetCoins({ request }) {
                   ? canRetryWelcome ? "Retry this wallet’s missed welcome. This browser reuses its saved address; only that address is protected against repeat payments." : status.welcome_amount != null && !status.welcome_available ? "The faucet has no room for another welcome yet" : "This faucet has no sign-in"
                   : `Sign in to get ${formatBtc(status.amount)}, once a day per account`)}
         </p>
-        {!leaving && <PressDepth onClick={load} disabled={leaving}>Check faucet status</PressDepth>}
+        {(error || (status && !status.providers.length)) && <PressDepth onClick={load} disabled={leaving || loading}>{loading ? "Checking faucet status…" : "Check faucet status"}</PressDepth>}
         {canRetryWelcome && !empty && (
           <PressDepth onClick={retryWelcome} disabled={leaving}>{leaving ? "Retrying welcome…" : "Retry welcome"}</PressDepth>
         )}

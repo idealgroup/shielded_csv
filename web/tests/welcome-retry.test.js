@@ -3,6 +3,10 @@ import { spawn } from "node:child_process";
 import http from "node:http";
 import { once } from "node:events";
 import test from "node:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 async function app(t, welcomeUrl) {
   const reserve = http.createServer();
@@ -10,12 +14,20 @@ async function app(t, welcomeUrl) {
   await once(reserve, "listening");
   const port = reserve.address().port;
   await new Promise(resolve => reserve.close(resolve));
-  const child = spawn(process.execPath, ["server.js"], {
-    cwd: new URL("../", import.meta.url),
-    env: { ...process.env, HOST: "127.0.0.1", PORT: String(port), FAUCET_WELCOME_URL: welcomeUrl ?? "" },
+  const cwd = await mkdtemp(path.join(tmpdir(), "glass-welcome-test-"));
+  const child = spawn(process.execPath, [fileURLToPath(new URL("../server.js", import.meta.url))], {
+    cwd,
+    env: { HOST: "127.0.0.1", PORT: String(port), FAUCET_WELCOME_URL: welcomeUrl ?? "" },
     stdio: ["ignore", "pipe", "pipe"],
   });
-  t.after(() => { child.kill(); });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, "exit");
+      child.kill();
+      await exited;
+    }
+    await rm(cwd, { recursive: true, force: true });
+  });
   await new Promise((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error("server startup timed out")), 5000);
     child.stdout.on("data", data => {

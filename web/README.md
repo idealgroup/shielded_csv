@@ -130,7 +130,10 @@ Welcome retries use `GET /welcome-retry` to check whether the app server has
 and challenge exchange as `/create`. Every retry requires a proof-of-work
 challenge and leaves the daily free-create count unchanged. Get coins offers
 this action only when the faucet status reports `welcome_available`, accounting
-for queued reservations and queue capacity. Status checks clear old notices.
+for queued reservations and queue capacity. Faucet status and retry capability
+checks run independently in parallel; a failed capability check disables only
+welcome retries. Refreshes keep the last successful faucet status visible and
+clear old notices.
 Deduplication covers the saved recipient address in this browser. Restoring in
 another browser or clearing site data may issue a new address and receive
 another welcome; this is not a per-wallet issuance limit.
