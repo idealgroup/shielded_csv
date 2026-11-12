@@ -42,6 +42,7 @@
 pub mod accumulator;
 mod block_log;
 pub mod block_tree;
+mod compact_store;
 pub mod mmr;
 pub mod sigil_log;
 pub mod smt;

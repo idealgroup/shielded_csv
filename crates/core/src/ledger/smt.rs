@@ -18,13 +18,14 @@
 use serde::{Deserialize, Serialize};
 use sparse_merkle_tree::{
     BranchKey, BranchNode, CompiledMerkleProof, H256, MerkleProof, SparseMerkleTree,
-    default_store::DefaultStore, merge::MergeValue, traits::StoreWriteOps,
+    merge::MergeValue, traits::StoreWriteOps,
 };
 
 use super::accumulator::{Accumulator, NonInclusionAccumulator, RemovableAccumulator};
+use super::compact_store::CompactStore;
 use crate::hash::{Digest, KeccakSmtHasher, hash_bytes};
 
-type Smt = SparseMerkleTree<KeccakSmtHasher, H256, DefaultStore<H256>>;
+type Smt = SparseMerkleTree<KeccakSmtHasher, H256, CompactStore>;
 
 /// Derive the SMT key under which `item` is stored.
 pub fn key_of(item: &Digest) -> Digest {
@@ -221,7 +222,9 @@ struct SnapshotRepr {
     root: [u8; 32],
     /// `(key, value)` leaves.
     leaves: Vec<([u8; 32], [u8; 32])>,
-    /// `(height, node_key, left, right)` branch nodes.
+    /// `(height, node_key, left, right)` fork nodes: the branches with two
+    /// non-zero children. Loading also accepts a snapshot that lists every
+    /// branch and keeps only the forks.
     branches: Vec<(u8, [u8; 32], MergeValueRepr, MergeValueRepr)>,
 }
 
@@ -235,14 +238,12 @@ impl SmtAccumulator {
     pub fn to_snapshot_bytes(&self) -> Vec<u8> {
         let store = self.tree.store();
         let mut leaves: Vec<([u8; 32], [u8; 32])> = store
-            .leaves_map()
-            .iter()
+            .leaves()
             .map(|(key, value)| (to_digest(key), to_digest(value)))
             .collect();
         leaves.sort_unstable_by_key(|(key, _)| *key);
         let mut branches: Vec<(u8, [u8; 32], MergeValueRepr, MergeValueRepr)> = store
-            .branches_map()
-            .iter()
+            .forks()
             .map(|(key, node)| {
                 (
                     key.height,
@@ -267,7 +268,7 @@ impl SmtAccumulator {
     /// that fail to verify client-side.
     pub fn from_snapshot_bytes(bytes: &[u8]) -> Option<Self> {
         let repr: SnapshotRepr = crate::wire::decode_exact(bytes)?;
-        let mut store = DefaultStore::default();
+        let mut store = CompactStore::default();
         for (key, value) in &repr.leaves {
             store
                 .insert_leaf(to_h256(key), to_h256(value))
@@ -505,6 +506,68 @@ mod tests {
 
         // Garbage does not decode.
         assert!(SmtAccumulator::from_snapshot_bytes(&[0xde, 0xad]).is_none());
+    }
+
+    #[test]
+    fn snapshot_listing_every_branch_loads_as_forks_only() {
+        use sparse_merkle_tree::default_store::DefaultStore;
+
+        let mut acc = SmtAccumulator::new();
+        acc.batch_append((0..5).map(item));
+        let root = acc.get_root();
+
+        // What a `DefaultStore` tree wrote: a branch node at every level.
+        let mut full: SparseMerkleTree<KeccakSmtHasher, H256, DefaultStore<H256>> =
+            SparseMerkleTree::default();
+        for i in 0..5 {
+            full.update(to_h256(&key_of(&item(i))), to_h256(&item(i)))
+                .unwrap();
+        }
+        assert_eq!(to_digest(full.root()), root);
+        let mut leaves: Vec<([u8; 32], [u8; 32])> = full
+            .store()
+            .leaves_map()
+            .iter()
+            .map(|(key, value)| (to_digest(key), to_digest(value)))
+            .collect();
+        leaves.sort_unstable();
+        let branches: Vec<_> = full
+            .store()
+            .branches_map()
+            .iter()
+            .map(|(key, node)| {
+                (
+                    key.height,
+                    to_digest(&key.node_key),
+                    (&node.left).into(),
+                    (&node.right).into(),
+                )
+            })
+            .collect();
+        assert!(branches.len() > 5 * 200);
+        let old = crate::wire::encode(&SnapshotRepr {
+            root,
+            leaves,
+            branches,
+        });
+
+        let restored = SmtAccumulator::from_snapshot_bytes(&old).unwrap();
+        assert_eq!(restored.get_root(), root);
+        let absent = key_of(&item(42));
+        let proof = restored.get_non_inclusion_proof(&absent).compile(&absent);
+        assert!(SmtAccumulator::verify_compiled_non_inclusion(
+            &root, &absent, &proof
+        ));
+        let membership = restored.compiled_inclusion_proof(&item(3)).unwrap();
+        assert!(SmtAccumulator::verify_compiled_inclusion(
+            &root,
+            &item(3),
+            &membership
+        ));
+
+        // Only the four forks stay, so it saves as a native snapshot does.
+        assert_eq!(restored.to_snapshot_bytes(), acc.to_snapshot_bytes());
+        assert!(restored.to_snapshot_bytes().len() < old.len() / 10);
     }
 
     #[test]
