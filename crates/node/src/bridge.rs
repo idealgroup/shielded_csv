@@ -1,7 +1,11 @@
 //! The bridge: the party that would hold the deposited BTC and pays
 //! withdrawals (the spec's withdrawal flow). This demo has no deposits and
-//! no BTC behind the ledger's value, so the bridge **records** each payout
-//! it would make instead of broadcasting an L1 transaction.
+//! no BTC behind the ledger's value, so by default the bridge **records**
+//! each payout it would make instead of broadcasting an L1 transaction.
+//! Given a funded L1 key ([`Bridge::with_payer`]) it also makes the payout:
+//! one Bitcoin transaction per withdrawal, from that key's own balance
+//! ([`crate::payout`]). That balance is whatever was sent to the key, not
+//! deposits the ledger accounts for.
 //! Claim validity still rests on stub PCD proofs. In particular, completed
 //! claims have no receipt: the stub accepts a self-consistent opening under
 //! a sent root without establishing that an account ever committed that root.
@@ -22,7 +26,11 @@
 //!   its own publication proof ([`PendingCoin::complete`]), as a payee would;
 //! - once the DA block carrying the sigil's block has [`BridgeConfig::depth`]
 //!   confirmations, records the withdrawal key as paid and the payout it
-//!   would make, writing the key before anything else.
+//!   would make, writing the key before anything else;
+//! - with a payer, signs the payout transaction, logs it, and only then
+//!   broadcasts it ([`Bridge::pay`]). A logged payout the chain does not
+//!   have is broadcast again unchanged, never rebuilt, so a withdrawal has
+//!   at most one transaction whatever fails in between.
 //!
 //! The paid set is keyed by the withdrawal key, a hash of the coin's whole
 //! leaf ([`glass_core::claim::withdrawal::withdrawal_key`]), so one coin is
@@ -40,8 +48,10 @@
 //!   `{ key, acknowledgement, new, state }`; `400` undecodable; `422`
 //!   refused, with the reason as text.
 //! - `GET /claims/{key}` — the claim's record: its state, script, value and
-//!   payout if any (JSON); `404` unknown.
-//! - `GET /payouts` — every payout recorded, oldest first (JSON).
+//!   payout if any, and the payout transaction's `txid`, `fee` and `paid`
+//!   once it is signed (JSON); `404` unknown.
+//! - `GET /payouts` — every payout recorded, oldest first, each with its
+//!   transaction once signed (JSON).
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -60,8 +70,11 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
+use crate::payout::{Payer, PayoutError, SignedPayout};
 use crate::publications::{BlockPublications, PublicationIndex};
 use crate::rpc::parse_hex32;
+use ::bitcoin::Txid;
+use ::bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use glass_core::claim::sigil::{Nullifier, Signature, verify_receipt};
 use glass_core::claim::withdrawal::{
     BridgeKey, ClaimError, ScriptType, WithdrawalClaim, WithdrawalPolicy,
@@ -71,6 +84,7 @@ use glass_core::ledger::{SigilStore, StateRoot, mmr::MmrConsistencyProof};
 use glass_core::relations::coin::{CoinHandoff, CoinProof};
 use glass_core::resource::id::PublicKey;
 use glass_core::vrpc::VrpcService;
+use std::collections::HashSet;
 
 /// Basename of the JSON-lines log the bridge persists to.
 pub const LOG_FILE: &str = "withdrawals.jsonl";
@@ -96,15 +110,16 @@ pub struct BridgeConfig {
     pub policy: WithdrawalPolicy,
 }
 
-/// A payout the bridge recorded: what the L1 transaction it does not make
-/// would carry.
+/// A payout the bridge recorded: what its L1 transaction carries, whether
+/// or not this bridge makes one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Payout {
     /// The withdrawal key, hex: what the payout's `OP_RETURN` would carry.
     pub key: String,
     /// The `scriptPubKey` paid, hex.
     pub script: String,
-    /// Satoshis paid: the coin's value in full, since no fee is specified.
+    /// The coin's value in satoshis: what the payout takes from the bridge.
+    /// A payout transaction pays the script this less its fee.
     pub value: u64,
     /// The ledger root the sigil's publication verified under, hex: the
     /// coin's time.
@@ -142,6 +157,9 @@ pub struct Record {
     /// Unix seconds when the claim was acknowledged.
     pub received_at: u64,
     pub state: ClaimState,
+    /// The signed payout transaction of a paid claim, once a bridge with a
+    /// payer has logged it. It is the only one this withdrawal ever has.
+    pub transaction: Option<SignedPayout>,
 }
 
 /// One line of the log.
@@ -159,6 +177,14 @@ enum LogEntry {
         key: String,
         #[serde(flatten)]
         state: ClaimState,
+    },
+    /// The payout transaction of a paid claim, signed: written before its
+    /// first broadcast.
+    Signed {
+        key: String,
+        /// The transaction, consensus-encoded, hex.
+        transaction: String,
+        fee: u64,
     },
 }
 
@@ -246,7 +272,28 @@ impl Store {
                     acknowledgement,
                     received_at,
                     state: ClaimState::Acknowledged,
+                    transaction: None,
                 });
+            }
+            LogEntry::Signed {
+                key,
+                transaction,
+                fee,
+            } => {
+                let key = parse_digest(&key).ok_or_else(|| invalid("bad key"))?;
+                let tx = deserialize_hex(&transaction).map_err(|_| invalid("bad transaction"))?;
+                let record = self
+                    .records
+                    .iter_mut()
+                    .find(|r| r.key == key)
+                    .ok_or_else(|| invalid("payout of an unknown claim"))?;
+                if !matches!(record.state, ClaimState::Paid { .. }) {
+                    return Err(invalid("payout of an unpaid claim"));
+                }
+                if record.transaction.is_some() {
+                    return Err(invalid("a second payout of one claim"));
+                }
+                record.transaction = Some(SignedPayout { tx, fee });
             }
             LogEntry::Settled { key, state } => {
                 let key = parse_digest(&key).ok_or_else(|| invalid("bad key"))?;
@@ -373,6 +420,13 @@ pub struct Bridge<S: SigilStore> {
     ledger: Arc<Mutex<VrpcService<S>>>,
     index: PublicationIndex,
     store: std::sync::Mutex<Store>,
+    /// The L1 key payouts are made from; without one they are recorded only.
+    payer: Option<Payer>,
+    /// One payout pass at a time: two would spend the same outputs.
+    paying: Mutex<()>,
+    /// Paid claims whose transaction this process has seen in a block: not
+    /// asked about again until restart.
+    confirmed: std::sync::Mutex<HashSet<Digest>>,
 }
 
 /// A shared bridge handle.
@@ -392,7 +446,22 @@ impl<S: SigilStore> Bridge<S> {
             ledger,
             index,
             store: std::sync::Mutex::new(Store::open(dir)?),
+            payer: None,
+            paying: Mutex::new(()),
+            confirmed: std::sync::Mutex::new(HashSet::new()),
         })
+    }
+
+    /// Make the payouts as well as record them: each paid claim gets one
+    /// transaction from `payer`'s address ([`Bridge::pay`]).
+    pub fn with_payer(mut self, payer: Payer) -> Self {
+        self.payer = Some(payer);
+        self
+    }
+
+    /// The L1 key payouts are made from, if this bridge makes them.
+    pub fn payer(&self) -> Option<&Payer> {
+        self.payer.as_ref()
     }
 
     pub fn config(&self) -> &BridgeConfig {
@@ -525,6 +594,7 @@ impl<S: SigilStore> Bridge<S> {
             acknowledgement,
             received_at,
             state: ClaimState::Acknowledged,
+            transaction: None,
         });
         Ok(Acknowledged {
             key,
@@ -682,6 +752,96 @@ impl<S: SigilStore> Bridge<S> {
         }
         Ok(settled)
     }
+
+    /// One payout pass, for a bridge with a payer; a no-op without one.
+    ///
+    /// First every signed payout this process has not seen confirmed is
+    /// looked up, and broadcast again, unchanged, if the chain has it
+    /// neither in a block nor in the mempool. Then each paid claim without
+    /// a transaction gets one: built from the bridge's spendable outputs,
+    /// logged, and only then broadcast. A crash between the log and the
+    /// broadcast leaves a logged transaction the next pass broadcasts; one
+    /// before the log leaves nothing outside this process, so building anew
+    /// is safe. The pass stops at the first chain or log failure and at a
+    /// shortfall of funds, leaving the rest for the next pass; a claim whose
+    /// value cannot cover its own fee is skipped and stays unpaid on L1.
+    ///
+    /// Returns the txids broadcast for the first time.
+    pub async fn pay(&self) -> Result<Vec<Txid>, PayoutError> {
+        let Some(payer) = &self.payer else {
+            return Ok(Vec::new());
+        };
+        let _one_pass = self.paying.lock().await;
+        let paid: Vec<Record> = self
+            .records()
+            .into_iter()
+            .filter(|r| matches!(r.state, ClaimState::Paid { .. }))
+            .collect();
+        // The bridge's own transactions: their unconfirmed change is spendable.
+        let mut own: HashSet<Txid> = HashSet::new();
+        for record in &paid {
+            let Some(signed) = &record.transaction else {
+                continue;
+            };
+            let txid = signed.txid();
+            own.insert(txid);
+            if self.confirmed.lock().unwrap().contains(&record.key) {
+                continue;
+            }
+            if payer.is_confirmed(txid).await? {
+                self.confirmed.lock().unwrap().insert(record.key);
+            } else if !payer.is_ingested(txid).await? {
+                payer.broadcast(&signed.tx).await?;
+                payer.wait_until_ingested(txid).await?;
+                println!(
+                    "bridge: broadcast payout {txid} again for withdrawal {}",
+                    hex::encode(record.key)
+                );
+            }
+        }
+        let mut sent = Vec::new();
+        for record in paid.iter().filter(|r| r.transaction.is_none()) {
+            let utxos = payer.utxos(&own).await?;
+            let signed = match payer.build(
+                &utxos,
+                &record.claim.opening.script,
+                record.claim.coin().amount.0,
+                &record.key,
+            ) {
+                Ok(signed) => signed,
+                Err(e @ PayoutError::BelowDust { .. }) => {
+                    eprintln!(
+                        "bridge: withdrawal {} has no payout: {e}",
+                        hex::encode(record.key)
+                    );
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let txid = signed.txid();
+            {
+                let mut store = self.store.lock().unwrap();
+                store
+                    .append(&LogEntry::Signed {
+                        key: hex::encode(record.key),
+                        transaction: serialize_hex(&signed.tx),
+                        fee: signed.fee,
+                    })
+                    .map_err(PayoutError::Log)?;
+                let held = store
+                    .records
+                    .iter_mut()
+                    .find(|r| r.key == record.key)
+                    .expect("paid records are never removed");
+                held.transaction = Some(signed.clone());
+            }
+            own.insert(txid);
+            payer.broadcast(&signed.tx).await?;
+            payer.wait_until_ingested(txid).await?;
+            sent.push(txid);
+        }
+        Ok(sent)
+    }
 }
 
 enum Outcome {
@@ -703,8 +863,12 @@ struct StatusResponse {
     min_value: u64,
     claims: usize,
     paid: usize,
-    /// This demo records payouts; it broadcasts no L1 transaction.
+    /// `recorded`: no L1 transaction is made. `broadcast`: each payout is
+    /// a transaction from `address`.
     payouts: &'static str,
+    /// The address payouts are made from, when they are broadcast.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    address: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -726,6 +890,36 @@ struct RecordResponse {
     received_at: u64,
     #[serde(flatten)]
     state: ClaimState,
+    #[serde(flatten)]
+    transaction: Option<TransactionResponse>,
+}
+
+/// A paid claim's payout transaction, once signed.
+#[derive(Serialize)]
+struct TransactionResponse {
+    txid: String,
+    /// Satoshis of fee, taken from the withdrawal's value.
+    fee: u64,
+    /// Satoshis the script receives.
+    paid: u64,
+}
+
+impl TransactionResponse {
+    fn of(record: &Record) -> Option<Self> {
+        record.transaction.as_ref().map(|signed| Self {
+            txid: signed.txid().to_string(),
+            fee: signed.fee,
+            paid: signed.paid(),
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct PayoutResponse {
+    #[serde(flatten)]
+    payout: Payout,
+    #[serde(flatten)]
+    transaction: Option<TransactionResponse>,
 }
 
 fn record_response(record: &Record) -> RecordResponse {
@@ -736,6 +930,7 @@ fn record_response(record: &Record) -> RecordResponse {
         acknowledgement: hex::encode(record.acknowledgement.0.serialize()),
         received_at: record.received_at,
         state: record.state.clone(),
+        transaction: TransactionResponse::of(record),
     }
 }
 
@@ -765,7 +960,7 @@ where
     axum::serve(listener, router(bridge)).await
 }
 
-/// Run a settlement pass every [`SETTLE_SECS`].
+/// Run a settlement pass every [`SETTLE_SECS`], and a payout pass after it.
 pub fn spawn_settler<S>(bridge: SharedBridge<S>)
 where
     S: SigilStore + Send + 'static,
@@ -780,6 +975,14 @@ where
                     }
                 }
                 Err(e) => eprintln!("bridge: settlement failed: {e}"),
+            }
+            match bridge.pay().await {
+                Ok(sent) => {
+                    for txid in sent {
+                        println!("bridge: broadcast payout {txid}");
+                    }
+                }
+                Err(e) => eprintln!("bridge: payout failed: {e}"),
             }
         }
     });
@@ -822,7 +1025,12 @@ where
             .iter()
             .filter(|r| matches!(r.state, ClaimState::Paid { .. }))
             .count(),
-        payouts: "recorded",
+        payouts: if bridge.payer.is_some() {
+            "broadcast"
+        } else {
+            "recorded"
+        },
+        address: bridge.payer.as_ref().map(|p| p.address().to_string()),
     })
 }
 
@@ -878,7 +1086,18 @@ async fn payouts<S>(State(bridge): State<SharedBridge<S>>) -> impl IntoResponse
 where
     S: SigilStore + Send + 'static,
 {
-    Json(bridge.payouts())
+    let payouts: Vec<PayoutResponse> = bridge
+        .records()
+        .iter()
+        .filter_map(|record| match &record.state {
+            ClaimState::Paid { payout } => Some(PayoutResponse {
+                payout: payout.clone(),
+                transaction: TransactionResponse::of(record),
+            }),
+            _ => None,
+        })
+        .collect();
+    Json(payouts)
 }
 
 #[cfg(test)]

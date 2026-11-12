@@ -110,3 +110,10 @@ Use memory DA for development (the default in
 [the example config](config/glass_coins.example.toml)).
 [Mutinynet config](config/mutinynet.toml) and [deployment](.github/workflows/deploy.yml)
 perform real external operations; running tests does not authorize either.
+`da = "regtest"` runs against a local `bitcoind -regtest` instead (`[bitcoind]`
+in the config). One ignored test starts its own `bitcoind` (it must be on the
+`PATH`) and takes a withdrawal through to a mined payout transaction:
+
+```sh
+cargo test -p glass-cli --test regtest_withdrawal -- --ignored --nocapture
+```

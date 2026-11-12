@@ -124,8 +124,12 @@ style. The ledger takes the most capable shape any enabled role needs:
   sigil is in the ledger, and once the DA block carrying the sigil's block has `[bridge] depth`
   confirmations records the withdrawal key as paid together with the payout it would make.
   Every record goes to `withdrawals.jsonl` under `[bridge] data_dir` before it takes effect. The
-  demo has no deposits and no BTC behind its value, so no L1 transaction is broadcast: the payout
-  is recorded, and that is where a real bridge's signers would take over.
+  demo has no deposits and no BTC behind its value, so by default no L1 transaction is broadcast:
+  the payout is recorded, and that is where a real bridge's signers would take over. With
+  `[bridge] payout_secret` on a Bitcoin DA (`mutinynet` or `regtest`) one hot key stands in for
+  them (`crates/node/src/payout.rs`): each paid claim gets one transaction from that key's own
+  balance, logged before it is broadcast and broadcast again unchanged if the chain loses it
+  ([API](../API.md#payout-transactions)).
 
 HTTP endpoints for these services are listed in [API.md](../API.md).
 

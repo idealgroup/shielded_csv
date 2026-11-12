@@ -151,6 +151,23 @@ impl BitcoinNetwork {
         Self::Regtest(RpcBackend::new(config))
     }
 
+    /// The same chain through a watch-only wallet of its own, named `wallet`
+    /// on RPC backends (esplora has none). An RPC backend's wallet is set up
+    /// once, for one descriptor, and `listunspent` on it is the outputs of
+    /// that descriptor; a second key on the same node, the bridge's beside
+    /// the publisher's, needs a second wallet.
+    pub fn with_watch_wallet(&self, wallet: &str) -> Self {
+        match self {
+            Self::MutinynetEsplora(esplora) => Self::MutinynetEsplora(esplora.clone()),
+            Self::MutinynetRpc(rpc) => {
+                Self::MutinynetRpc(RpcBackend::new(rpc.config.clone().with_wallet(wallet)))
+            }
+            Self::Regtest(rpc) => {
+                Self::Regtest(RpcBackend::new(rpc.config.clone().with_wallet(wallet)))
+            }
+        }
+    }
+
     /// The bitcoin network of this backend (address encoding etc.).
     pub fn network(&self) -> Network {
         match self {
@@ -261,6 +278,31 @@ impl BitcoinNetwork {
                         }
                         Err(e) => Err(e.into()),
                     }
+                })
+                .await
+            }
+        }
+    }
+
+    /// Whether `txid` is in a block of the best chain. `address`/`descriptor`
+    /// identify the key whose watch-only wallet an RPC backend answers from,
+    /// so the transaction must pay to or spend from that address.
+    pub async fn is_confirmed(
+        &self,
+        txid: Txid,
+        address: &Address,
+        descriptor: &str,
+    ) -> Result<bool, DaError> {
+        match self {
+            Self::MutinynetEsplora(esplora) => {
+                Ok(esplora.client.get_tx_status(&txid).await?.confirmed)
+            }
+            Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+                let wallet = rpc.wallet(descriptor, address).await?;
+                blocking(move || match wallet.get_transaction(&txid, Some(true)) {
+                    Ok(tx) => Ok(tx.info.confirmations > 0),
+                    Err(e) if rpc_error_code(&e) == Some(RPC_INVALID_ADDRESS_OR_KEY) => Ok(false),
+                    Err(e) => Err(e.into()),
                 })
                 .await
             }

@@ -46,6 +46,7 @@ use crate::da::annex::Carrier;
 use crate::da::memory::MemoryDa;
 use crate::da::{NullifierDa, NullifierScanner, ScannedBlock};
 use crate::explorer;
+use crate::payout::Payer;
 use crate::publications::{PublicationIndex, PublicationLedger, PublishedBlock};
 use crate::publisher::server as publisher_server;
 use crate::publisher::{MAX_BUNDLE_SIGILS, MAX_QUEUE_SIGILS};
@@ -72,7 +73,8 @@ pub struct NodeArgs {
     /// override the shared top-level settings.
     #[arg(long)]
     config: Option<std::path::PathBuf>,
-    /// DA backend: `memory` (offline, default) or `mutinynet`.
+    /// DA backend: `memory` (offline, default), `mutinynet`, or `regtest`
+    /// (a local `bitcoind -regtest`; see `[bitcoind]` in the config).
     #[arg(long)]
     da: Option<String>,
     /// Consensus uniqueness window `B`, in nullifier-bearing blocks
@@ -139,6 +141,8 @@ struct Settings {
     /// The explorer API's address, when it runs.
     explorer: Option<String>,
     bridge: Option<BridgeSettings>,
+    /// How `da = "regtest"` reaches its bitcoind.
+    bitcoind: crate::da::network::RpcConfig,
 }
 
 struct BridgeSettings {
@@ -147,6 +151,8 @@ struct BridgeSettings {
     key: glass_core::claim::withdrawal::BridgeKey,
     depth: u32,
     policy: glass_core::claim::withdrawal::WithdrawalPolicy,
+    /// The funded L1 key payouts are broadcast from; recorded only without.
+    payout_key: Option<SecretKey>,
 }
 
 struct PublisherSettings {
@@ -194,6 +200,7 @@ struct CourierSettings {
 const DA_SECRET_ENV: &str = "GLASS_DA_SECRET";
 const PUBLISHER_SECRET_ENV: &str = "GLASS_PUBLISHER_SECRET";
 const VALIDATOR_SECRET_ENV: &str = "GLASS_VALIDATOR_SECRET";
+const BRIDGE_PAYOUT_SECRET_ENV: &str = "GLASS_BRIDGE_PAYOUT_SECRET";
 
 /// The secret in environment variable `name`, for a service that is enabled.
 fn secret_from_env(name: &str, enabled: Option<bool>) -> Option<String> {
@@ -459,9 +466,38 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                     .map(glass_core::resource::value::Value)
                     .unwrap_or(defaults.min_value),
             },
+            payout_key: file
+                .bridge
+                .payout_secret
+                .clone()
+                .or_else(|| std::env::var(BRIDGE_PAYOUT_SECRET_ENV).ok())
+                .map(|hex| {
+                    SecretKey::from_str(&hex).context("parsing [bridge] payout_secret as a hex key")
+                })
+                .transpose()?,
         })
     } else {
         None
+    };
+
+    let bitcoind = {
+        use crate::da::network::{ImportRescan, RpcAuth, RpcConfig};
+        let section = file.bitcoind;
+        let auth = match (section.cookie, section.user, section.password) {
+            (Some(cookie), None, None) => RpcAuth::CookieFile(cookie),
+            (None, Some(user), Some(password)) => RpcAuth::UserPass(user, password),
+            (None, None, None) => RpcAuth::None,
+            _ => anyhow::bail!("[bitcoind] takes either `cookie`, or `user` and `password`"),
+        };
+        // A full rescan, so funds sent before the node's first start are
+        // seen: instant on a regtest chain.
+        RpcConfig::new(
+            section
+                .url
+                .unwrap_or_else(|| "http://127.0.0.1:18443".into()),
+        )
+        .with_auth(auth)
+        .with_rescan(ImportRescan::Full)
     };
 
     let settings = Settings {
@@ -529,7 +565,26 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                 .unwrap_or_else(|| "127.0.0.1:8130".into())
         }),
         bridge,
+        bitcoind,
     };
+    if let Some(payout_key) = settings.bridge.as_ref().and_then(|b| b.payout_key) {
+        if settings.da == "memory" {
+            anyhow::bail!(
+                "[bridge] payout_secret broadcasts payouts on the DA chain, and da = \"memory\" \
+                 has none: unset it to record payouts, or run on a Bitcoin DA"
+            );
+        }
+        let da_key = settings
+            .secret
+            .as_deref()
+            .and_then(|hex| SecretKey::from_str(hex).ok());
+        if da_key == Some(payout_key) {
+            anyhow::bail!(
+                "[bridge] payout_secret is the DA `secret`: payouts and publications would \
+                 spend the same outputs; give the bridge a key of its own"
+            );
+        }
+    }
     if settings.bridge.is_some() && settings.vrpc.is_none() {
         anyhow::bail!(
             "[bridge] checks claims against this node's own ledger view and completes their \
@@ -570,8 +625,17 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
 
     let result = match settings.da.clone().as_str() {
         "memory" => run_memory(settings).await,
-        "mutinynet" => run_mutinynet(settings).await,
-        other => anyhow::bail!("unknown da `{other}`, expected `memory` or `mutinynet`"),
+        "mutinynet" => {
+            let backend = crate::da::network::BitcoinNetwork::mutinynet_esplora()?;
+            run_bitcoin(settings, backend).await
+        }
+        "regtest" => {
+            let backend = crate::da::network::BitcoinNetwork::regtest(settings.bitcoind.clone());
+            run_bitcoin(settings, backend).await
+        }
+        other => {
+            anyhow::bail!("unknown da `{other}`, expected `memory`, `mutinynet` or `regtest`")
+        }
     };
     finish_startup(result)
 }
@@ -1655,6 +1719,7 @@ fn spawn_servers<D>(
     services: &Services<D>,
     s: &Settings,
     chain_bundles: Option<explorer::BundleSource>,
+    payer: Option<Payer>,
 ) -> std::io::Result<()>
 where
     D: NullifierDa + Send + 'static,
@@ -1743,28 +1808,40 @@ where
         };
         let addr = cfg.addr.clone();
         println!(
-            "bridge listening on http://{addr} (pubkey {}, depth {}, payouts recorded, not broadcast)",
+            "bridge listening on http://{addr} (pubkey {}, depth {}, {})",
             hex::encode(cfg.key.public().to_bytes()),
-            cfg.depth
+            cfg.depth,
+            match &payer {
+                Some(payer) => format!(
+                    "payouts broadcast from {}: fund it; nothing backs it",
+                    payer.address()
+                ),
+                None => "payouts recorded, not broadcast".into(),
+            }
         );
+        fn paying<S: glass_core::ledger::SigilStore>(
+            bridge: Bridge<S>,
+            payer: Option<Payer>,
+        ) -> Arc<Bridge<S>> {
+            Arc::new(match payer {
+                Some(payer) => bridge.with_payer(payer),
+                None => bridge,
+            })
+        }
         match handle.clone() {
             WindowHandle::Pruned(v) => {
-                let bridge = Arc::new(Bridge::open(
-                    config,
-                    v,
-                    services.index.clone(),
-                    cfg.data_dir.as_deref(),
-                )?);
+                let bridge = paying(
+                    Bridge::open(config, v, services.index.clone(), cfg.data_dir.as_deref())?,
+                    payer,
+                );
                 bridge::spawn_settler(bridge.clone());
                 set.spawn(async move { bridge::serve(bridge, &addr).await });
             }
             WindowHandle::Full(v) => {
-                let bridge = Arc::new(Bridge::open(
-                    config,
-                    v,
-                    services.index.clone(),
-                    cfg.data_dir.as_deref(),
-                )?);
+                let bridge = paying(
+                    Bridge::open(config, v, services.index.clone(), cfg.data_dir.as_deref())?,
+                    payer,
+                );
                 bridge::spawn_settler(bridge.clone());
                 set.spawn(async move { bridge::serve(bridge, &addr).await });
             }
@@ -1944,20 +2021,27 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
     spawn_scan(services.clone(), da);
 
     let mut set = JoinSet::new();
-    spawn_servers(&mut set, &services, &settings, None)?;
+    spawn_servers(&mut set, &services, &settings, None, None)?;
     join_servers(set).await
 }
 
-async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
+/// Run on a Bitcoin chain reached through `backend`: Mutinynet or regtest.
+async fn run_bitcoin(
+    settings: Settings,
+    backend: crate::da::network::BitcoinNetwork,
+) -> anyhow::Result<()> {
     use crate::da::annex::AnnexDa;
-    use crate::da::network::BitcoinNetwork;
 
     let secret = settings
         .secret
         .as_deref()
-        .context("`secret` (hex) is required for da = \"mutinynet\"")?;
+        .with_context(|| format!("`secret` (hex) is required for da = \"{}\"", settings.da))?;
     let secret_key = SecretKey::from_str(secret).context("parsing secret as a hex key")?;
-    let backend = BitcoinNetwork::mutinynet_esplora()?;
+    let payer = settings
+        .bridge
+        .as_ref()
+        .and_then(|bridge| bridge.payout_key)
+        .map(|key| Payer::new(key, &backend));
     let da: &'static AnnexDa = Box::leak(Box::new(AnnexDa::new(
         secret_key,
         backend,
@@ -1992,6 +2076,7 @@ async fn run_mutinynet(settings: Settings) -> anyhow::Result<()> {
         &services,
         &settings,
         Some(explorer::bundles_from_chain(da)),
+        payer,
     )?;
     join_servers(set).await
 }
@@ -2228,6 +2313,7 @@ mod tests {
             validator_url: None,
             explorer: None,
             bridge: None,
+            bitcoind: crate::da::network::RpcConfig::new("http://127.0.0.1:18443"),
         };
         let services = build_services(&settings, da.clone()).unwrap();
         start_scan(&services, da).await.unwrap();

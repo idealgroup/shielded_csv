@@ -65,9 +65,13 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   withdrawal commitment (`claim::withdrawal`), the claim handed to the node's
   bridge service as the pending coin with its opening, the bridge completing
   the proof from its own ledger, a paid set keyed by the leaf, the
-  confirmation depth read from the publication index, and a recorded payout
-  in place of an L1 transaction. See [wallet](wallet.md#withdrawals) and
-  [API](../API.md#bridge).
+  confirmation depth read from the publication index, and a recorded payout.
+  Given a funded key (`[bridge] payout_secret`) the bridge also broadcasts the
+  payout: one logged transaction per withdrawal, paying the script the value
+  less its fee with the withdrawal key in an `OP_RETURN`. An ignored test runs
+  the whole flow against a local `bitcoind -regtest`
+  (`crates/cli/tests/regtest_withdrawal.rs`). See
+  [wallet](wallet.md#withdrawals) and [API](../API.md#bridge).
 - Publisher bundles authenticate attribution, and ingest accepts only the
   configured publisher's bundles. The Bitcoin
   DA implementation can publish to Mutinynet, in the annex or in a commit-reveal
@@ -89,12 +93,16 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   the publisher cannot authenticate a client-chosen account anchor without PCD.
   Tiled range evidence is an unbounded `Vec`; recursive folding into a fixed-size
   proof is future work. See [lifetime uniqueness](consensus.md#lifetime-uniqueness-range-non-inclusion).
-- **No deposits, no L1 payouts, no fees.** The [spec's deposit flow](spec.md#deposit-flow) (per-block
+- **No deposits, no backed L1 payouts, no fees.** The [spec's deposit flow](spec.md#deposit-flow) (per-block
   deposit account, consensus-inserted deposit sigil, deposit case of the coin
   proof) is not implemented; the ledger has no deposit extraction and
   `CoinProof` has no deposit case. The bridge records the payout a withdrawal
-  earns and broadcasts no L1 transaction: nothing backs the ledger's value, and
-  the multisig that would sign is outside this demo. `mint` creates demo value without a deposit. **TODO:** remove `mint` once deposits land. Publishers have no accounts or fee-coin completion flow.
+  earns, and broadcasts it only when given a funded key of its own: nothing
+  backs the ledger's value, so such a payout spends whatever was sent to that
+  key, for value that was minted, and the multisig that would sign is outside
+  this demo (a single hot key signs). Payouts are not rolled back after a
+  reorganisation, the fee rate is fixed at 1 sat/vB, and the wallet does not
+  record the payout's txid; the bridge's API reports it. `mint` creates demo value without a deposit. **TODO:** remove `mint` once deposits land. Publishers have no accounts or fee-coin completion flow.
   Publisher attribution is present, but payment to that publisher is not
   implemented. A fee flow needs the recipient-completed coin proof below:
   the publisher is paid in the state its sigil commits to and must finish

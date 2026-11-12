@@ -141,10 +141,12 @@ The decoder bounds block-count allocation by the supplied payload length.
 The party that would hold the deposited BTC and pays withdrawals
 ([spec](docs/spec.md#withdrawal-flow)), on default port `:8150`
 (`[bridge] enable`, `addr`; needs `[vrpc]`, whose ledger view it checks claims
-against). This demo has no deposits and no BTC behind the ledger's value, so the
-bridge **records** each payout it would make and broadcasts no L1 transaction;
-the checks, the paid set and the confirmation depth are the real thing. See
-[withdrawals](docs/wallet.md#withdrawals) for the wallet's side.
+against). This demo has no deposits and no BTC behind the ledger's value, so by
+default the bridge **records** each payout it would make and broadcasts no L1
+transaction; the checks, the paid set and the confirmation depth are the real
+thing. With `[bridge] payout_secret` on a Bitcoin DA it also **broadcasts** each
+payout from that key's own balance (see [payout transactions](#payout-transactions)).
+See [withdrawals](docs/wallet.md#withdrawals) for the wallet's side.
 
 A claim is a `WithdrawalClaim` (bincode, the hex form decoded): the coin's
 `CoinHandoff`, as the sender would hand a payee, plus the opening of its
@@ -168,10 +170,38 @@ an unterminated final record; corrupt complete records still fail startup.
 | Route | Returns |
 |---|---|
 | `GET /health` | `200 OK`; `503` after a claim-log write failure, with restart required. |
-| `GET /status` | `{ bridge, receipt_key, depth, scripts, min_value, claims, paid, payouts: "recorded" }`: the bridge's x-only key (hex), the receipt key it checks pending coins against, the depth `D`, the script types it pays (`p2wpkh`, `p2wsh`, `p2tr`, `p2pkh`, `p2sh`), its minimum in satoshis, and how many claims it holds and has paid. |
+| `GET /status` | `{ bridge, receipt_key, depth, scripts, min_value, claims, paid, payouts, address? }`: the bridge's x-only key (hex), the receipt key it checks pending coins against, the depth `D`, the script types it pays (`p2wpkh`, `p2wsh`, `p2tr`, `p2pkh`, `p2sh`), its minimum in satoshis, and how many claims it holds and has paid. `payouts` is `"recorded"`, or `"broadcast"` with the `address` payouts are made from. |
 | `POST /claims` | Octet-stream body: the claim. `201` acknowledged or `200` already held (including paid claims, returning the stored acknowledgement and payout without another write or payout), JSON `{ key, acknowledgement, new, state, payout? }` (`state` one of `acknowledged`, `paid`, `expired`, `rejected`; hex throughout). `400` not a claim; `422` refused, with the reason as text: the handoff does not verify, the opening is not of the coin's recipient, the script or value fails the policy and the bridge holds no claim for the coin (a key it already holds was admitted under an earlier policy and is not refused under a later one), the receipt is not the network's, the proof's anchor is unknown here, or the attempt cannot replace the held claim. `500` the claim could not be durably logged. |
-| `GET /claims/{key}` | `{ key, script, value, acknowledgement, received_at, state, payout?, reason? }`; `404` unknown. A `paid` claim's `payout` is `{ key, script, value, anchor, height, confirmations, recorded_at }`: what the L1 transaction would carry, the DA block it was recorded against and its confirmations then. |
-| `GET /payouts` | Every payout recorded, oldest first. |
+| `GET /claims/{key}` | `{ key, script, value, acknowledgement, received_at, state, payout?, reason?, txid?, fee?, paid? }`; `404` unknown. A `paid` claim's `payout` is `{ key, script, value, anchor, height, confirmations, recorded_at }`: what the L1 transaction carries, the DA block it was recorded against and its confirmations then. Once a broadcasting bridge has signed the payout transaction, `txid` names it, `fee` is its fee and `paid` what the script receives, in satoshis. |
+| `GET /payouts` | Every payout recorded, oldest first; each with `txid`, `fee` and `paid` once its transaction is signed. |
+
+### Payout transactions
+
+A bridge with `[bridge] payout_secret` pays from that key's P2TR key-path
+address, which stands in for the spec's bridge script: it is a single hot key,
+and its balance is whatever was sent to it, unrelated to the ledger's unbacked
+value. After each settlement pass it makes one transaction per paid claim:
+
+| Output | Script | Value |
+|---|---|---|
+| 0 | the withdrawal's script | the coin's value less the transaction's fee (1 sat/vB) |
+| 1 | `OP_RETURN` and the 32-byte withdrawal key | 0 |
+| 2 | the bridge's address | the change, omitted when it would be dust and left to the fee |
+
+So a payout takes the coin's value out of the bridge's balance, not more. It
+spends confirmed outputs and the unconfirmed change of its own payouts. The
+signed transaction is appended to `withdrawals.jsonl` (a `signed` event) before
+its first broadcast. Every pass looks up each logged payout that this process
+has not yet seen in a block and broadcasts the same transaction again if the
+chain has it in neither a block nor the mempool; a payout is never rebuilt, so
+a withdrawal has at most one transaction across failures and restarts. A pass
+stops when the address cannot fund the next payout or the chain backend fails,
+and resumes on the next. A claim whose value cannot cover the fee and the
+script's dust limit stays recorded without a transaction. Payouts are not
+rolled back: a reorganisation that removes a paid sigil's block leaves the
+transaction standing, and one that conflicts a logged payout's inputs needs an
+operator. On an RPC backend the bridge keeps its own watch-only wallet,
+`glass-coins-bridge`, for the address.
 
 A pending claim with no retained inclusion after its anchor becomes stale is
 `expired`; on a pruned node this does not establish that the sigil never landed.

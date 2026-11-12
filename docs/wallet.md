@@ -857,8 +857,12 @@ directories must be rebuilt. Keyfile format 20 adds withdrawal state to format
 
 What a successful withdrawal demonstrates has the same limits as a payment:
 the coin proof's account validity rests on the PCD stub
-([status](status.md)), and this demo's bridge records the payout it would
-make rather than paying BTC, since nothing backs the ledger's value. The
+([status](status.md)), and this demo's bridge by default records the payout
+it would make rather than paying BTC, since nothing backs the ledger's value.
+A bridge run with a funded payout key does broadcast it, from that key's own
+balance ([API](../API.md#payout-transactions)); the wallet's `withdrawals`
+still reports the recorded payout, and the transaction's id is read from the
+bridge (`GET /claims/{key}`). The
 wallet trusts the bridge for liveness as deposits would trust it for custody;
 the acknowledgement and the coin proof are its evidence of an unpaid claim.
 

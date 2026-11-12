@@ -705,6 +705,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "bitcoin",
+ "bitcoincore-rpc",
  "clap",
  "glass-core",
  "glass-node",
