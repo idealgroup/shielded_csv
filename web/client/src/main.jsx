@@ -472,7 +472,6 @@ const ADD_ICON = "M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z";
 const MESSAGE_ICON = "M80-80v-720q0-33 23.5-56.5T160-880h640q33 0 56.5 23.5T880-800v480q0 33-23.5 56.5T800-240H240L80-80Zm126-240h594v-480H160v525l46-45Zm-46 0v-480 480Z";
 const COURIER_ICON = "M240-160q-50 0-85-35t-35-85H40v-440q0-33 23.5-56.5T120-800h560v160h120l120 160v200h-80q0 50-35 85t-85 35q-50 0-85-35t-35-85H360q0 50-35 85t-85 35Zm0-80q17 0 28.5-11.5T280-280q0-17-11.5-28.5T240-320q-17 0-28.5 11.5T200-280q0 17 11.5 28.5T240-240ZM120-360h32q17-18 39-29t49-11q27 0 49 11t39 29h272v-360H120v360Zm600 120q17 0 28.5-11.5T760-280q0-17-11.5-28.5T720-320q-17 0-28.5 11.5T680-280q0 17 11.5 28.5T720-240Zm-40-200h170l-90-120h-80v120ZM360-540Z";
 const CHEVRON_LEFT_ICON = "M560-240 320-480l240-240 56 56-184 184 184 184-56 56Z";
-const CHEVRON_RIGHT_ICON = "M504-480 320-664l56-56 240 240-240 240-56-56 184-184Z";
 const CLOSE_ICON = "m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z";
 const EDIT_ICON = "M200-200h57l391-391-57-57-391 391v57Zm-80 80v-170l528-527q12-11 26.5-17t30.5-6q16 0 31 6t26 18l55 56q12 11 17.5 26t5.5 30q0 16-5.5 30.5T817-647L290-120H120Zm640-584-56-56 56 56Zm-141 85-28-29 57 57-29-28Z";
 const BACKSPACE_ICON = "m456-320 104-104 104 104 56-56-104-104 104-104-56-56-104 104-104-104-56 56 104 104-104 104 56 56Zm-96 160q-19 0-36-8.5T296-192L80-480l216-288q11-15 28-23.5t36-8.5h440q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H360ZM180-480l180 240h440v-480H360L180-480Zm400 0Z";
@@ -904,117 +903,97 @@ function namedContacts(contacts) {
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
-// Send's address book, in a modal like the backup words: a tap on a contact
-// pays it, its pen edits it, and Add contact takes a name and a payment
-// request typed or pasted. One with no request to pay (named in Activity on
-// one of this wallet's own addresses, or its request cleared) is edited by
-// a tap instead. Share my contact shows this wallet's own contact card. A
-// contact link opened, scanned or pasted (`offer`) opens the form with it
-// filled in, once (`onOffered`). The list and the views cross-fade.
+// Send's contacts, listed on its first step: a tap on a contact pays it,
+// its pen edits it in a modal like the backup words, and Add contact takes
+// a name and a payment request typed or pasted. One with no request to pay
+// (named in Activity on one of this wallet's own addresses, or its request
+// cleared) is edited by a tap instead. Share my contact shows this wallet's
+// own contact card. A contact link opened, scanned or pasted (`offer`)
+// opens the form with it filled in, once (`onOffered`).
 function ContactBook({ contacts, offer, onOffered, onPick, onChange }) {
   const [open, setOpen] = useState(false);
-  // The contact being edited, {} for a new one, or null for the list.
+  // The contact being edited, {} for a new one, or null for the card.
   const [editing, setEditing] = useState(null);
-  const [sharing, setSharing] = useState(false);
   const nameField = useRef(null);
   const named = namedContacts(contacts);
   useEffect(() => {
     if (!offer) return;
-    setSharing(false);
     setEditing(offer);
     setOpen(true);
     onOffered();
   }, [offer]);
-  const view = editing ? (editing.address ? "edit" : "add") : sharing ? "card" : "list";
+  const view = editing ? (editing.address ? "edit" : "add") : "card";
   // The form's name field focused in the tap that opens it, keyboard and
   // all: iOS raises the keyboard only for a focus within the tap.
   const edit = (contact) => {
-    flushSync(() => setEditing(contact));
+    flushSync(() => {
+      setEditing(contact);
+      setOpen(true);
+    });
     nameField.current?.focus({ preventScroll: true });
   };
+  const close = () => setOpen(false);
   return (
     <>
-      <PressDepth
-        aria-label="Contacts"
-        onClick={() => {
-          setEditing(null);
-          setSharing(false);
-          setOpen(true);
-        }}
-      >
-        <Icon path={PERSON_ICON} className="size-[18px]" />
-      </PressDepth>
+      <div className="no-scrollbar flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto">
+        {named.length ? (
+          named.map((c) => (
+            <div key={c.address} className="flex items-center gap-2">
+              <PressDepth
+                onClick={() => (c.request ? onPick(c.request) : edit(c))}
+                wrapperClassName="min-w-0 flex-1"
+                className="h-auto! w-full flex-col! items-start! gap-0! py-1.5! text-left"
+              >
+                <span className="w-full truncate text-[14px] font-semibold">{c.name}</span>
+                <span className="w-full truncate text-[11.5px] font-normal tabular-nums">
+                  {c.request ? shortAddress(c.address) : "No payment request"}
+                </span>
+              </PressDepth>
+              <PressDepth aria-label={`Edit ${c.name}`} onClick={() => edit(c)} className="w-10! px-0!">
+                <Icon path={EDIT_ICON} className="size-[16px]" />
+              </PressDepth>
+            </div>
+          ))
+        ) : (
+          <p className="py-6 text-center text-[13px]">No contacts yet. Add one with their contact link or payment request, or name a payee in Activity.</p>
+        )}
+      </div>
+      <div className="mt-2 flex justify-between gap-2">
+        <PressDepth
+          onClick={() => {
+            setEditing(null);
+            setOpen(true);
+          }}
+        >
+          <Icon path={SHARE_ICON} className="size-[16px]" />
+          Share my contact
+        </PressDepth>
+        <PressDepth onClick={() => edit({})}>
+          <Icon path={ADD_ICON} className="size-[16px]" />
+          Add contact
+        </PressDepth>
+      </div>
       {/* Left as it is while it closes, so it fades out whole. */}
-      <Modal
-        open={open}
-        onClose={() => setOpen(false)}
-        title={<Swap id={view}>{{ edit: "Edit contact", add: "Add contact", card: "Share my contact", list: "Contacts" }[view]}</Swap>}
-      >
-        <div className="relative">
-          <AnimatePresence initial={false} mode="popLayout">
-            {sharing && !editing ? (
-              <motion.div key="card" {...FADE}>
-                <MyContact onBack={() => setSharing(false)} />
-              </motion.div>
-            ) : editing ? (
-              <motion.div key="form" {...FADE}>
-                <ContactForm
-                  contact={editing}
-                  contacts={contacts}
-                  nameField={nameField}
-                  onSave={(address, contact) => {
-                    if (editing.address && editing.address !== address) onChange(editing.address, null);
-                    onChange(address, contact);
-                    setEditing(null);
-                  }}
-                  onDelete={() => {
-                    onChange(editing.address, null);
-                    setEditing(null);
-                  }}
-                  onBack={() => setEditing(null)}
-                />
-              </motion.div>
-            ) : (
-              <motion.div key="list" {...FADE} className="flex flex-col gap-2">
-                {named.length ? (
-                  named.map((c) => (
-                    <div key={c.address} className="flex items-center gap-2">
-                      <PressDepth
-                        onClick={() => {
-                          if (!c.request) return edit(c);
-                          setOpen(false);
-                          onPick(c.request);
-                        }}
-                        wrapperClassName="min-w-0 flex-1"
-                        className="h-auto! w-full flex-col! items-start! gap-0! py-1.5! text-left"
-                      >
-                        <span className="w-full truncate text-[14px] font-semibold">{c.name}</span>
-                        <span className="w-full truncate text-[11.5px] font-normal tabular-nums">
-                          {c.request ? shortAddress(c.address) : "No payment request"}
-                        </span>
-                      </PressDepth>
-                      <PressDepth aria-label={`Edit ${c.name}`} onClick={() => edit(c)} className="w-10! px-0!">
-                        <Icon path={EDIT_ICON} className="size-[16px]" />
-                      </PressDepth>
-                    </div>
-                  ))
-                ) : (
-                  <p>No contacts yet. Add one with their contact link or payment request, or name a payee in Activity.</p>
-                )}
-                <div className="mt-1 flex justify-between gap-2">
-                  <PressDepth onClick={() => setSharing(true)}>
-                    <Icon path={SHARE_ICON} className="size-[16px]" />
-                    Share my contact
-                  </PressDepth>
-                  <PressDepth onClick={() => edit({})}>
-                    <Icon path={ADD_ICON} className="size-[16px]" />
-                    Add contact
-                  </PressDepth>
-                </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
-        </div>
+      <Modal open={open} onClose={close} title={{ edit: "Edit contact", add: "Add contact", card: "Share my contact" }[view]}>
+        {editing ? (
+          <ContactForm
+            contact={editing}
+            contacts={contacts}
+            nameField={nameField}
+            onSave={(address, contact) => {
+              if (editing.address && editing.address !== address) onChange(editing.address, null);
+              onChange(address, contact);
+              close();
+            }}
+            onDelete={() => {
+              onChange(editing.address, null);
+              close();
+            }}
+            onBack={close}
+          />
+        ) : (
+          <MyContact onBack={close} />
+        )}
       </Modal>
     </>
   );
@@ -1206,16 +1185,26 @@ function Steps({ items }) {
   );
 }
 
-// Send: the number pad straight away, with the request it pays in the top
-// section above the tab bar (typed, pasted or scanned), then slide to send;
-// or, for a gift, the amount alone, and the link it makes.
+// A mode's place in Send, so a change of mode slides forward (from the
+// right) or back.
+const SEND_ORDER = { to: 0, pad: 1, scan: 2, gift: 2, link: 3 };
+
+// Send, in two steps: first who to pay (a payment request typed, pasted or
+// scanned, or a contact), then the amount on the number pad, and slide to
+// send. + beside 0 keeps that payment and begins again for another; the
+// payments kept are listed in the top section above the tab bar, every one
+// paid by the slide. Or, for a gift, the amount alone, and the link it makes.
 function SendFlow({ start, balance, price, header, contacts, onContact, onSend, onGift, onGiftLink, onDone }) {
   const reduced = useReducedMotion();
-  // "pad", "scan", "gift" (the pad making a gift) or "link" (the gift made).
-  const [mode, setMode] = useState("pad");
+  // "to" (the first step), "pad" (the second), "scan", "gift" (the pad
+  // making a gift) or "link" (the gift made), and the side the view it
+  // brought came in from.
+  const [view, setView] = useState({ mode: start.address ? "pad" : "to", side: 1 });
+  const { mode, side } = view;
+  const go = (next) => setView((v) => ({ mode: next, side: reduced ? 0 : SEND_ORDER[next] < SEND_ORDER[v.mode] ? -1 : 1 }));
   // The gift link being made, a promise.
   const [gift, setGift] = useState(null);
-  const [address, setAddress] = useState("");
+  const [address, setAddress] = useState(start.address ?? "");
   // The parsed request, or `{ link: true }` for a payment link; null while
   // there is none.
   const [recipient, setRecipient] = useState(null);
@@ -1236,10 +1225,13 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
   const [status, setStatus] = useState("");
   const [requested, setRequested] = useState(null);
   const [sent, setSent] = useState(false);
-  // Every payment the slide makes, all on one sigil: `[{ address, amount }]`,
-  // the one at `at` on the pad, which holds its request and amount while
-  // it is on show (its entry here is updated when the pad moves on).
-  const [payments, setPayments] = useState([{ address: "", amount: 0 }]);
+  // Every payment the slide makes, all on one sigil: `[{ id, address,
+  // amount, recipient }]`, the one at `at` on the pad (or on the first step,
+  // being chosen), which holds its request and amount while it is on show;
+  // its entry here is updated when the pad moves on.
+  const ids = useRef(1);
+  const fresh = () => ({ id: ids.current++, address: "", amount: 0, recipient: null });
+  const [payments, setPayments] = useState(() => [fresh()]);
   const [at, setAt] = useState(0);
   const many = payments.length > 1;
   const others = payments.reduce((sum, p, i) => (i === at ? sum : sum + p.amount), 0);
@@ -1259,6 +1251,8 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
   const { sats, shake } = amount;
 
   // Read what was typed, pasted or scanned: a payment link or a request.
+  // One that reads moves on to the pad (true); one that does not stays on
+  // the first step with the reason (false).
   const resolve = async (value) => {
     const read = ++reads.current;
     dropPending();
@@ -1272,12 +1266,13 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
       setRecipient(null);
       onGiftLink(gift);
       onDone();
-      return;
+      return true;
     }
     const link = payLinkRoom(value);
     if (link) {
       setAddress(String(value).trim());
       setRecipient({ link: true });
+      go("pad");
       const arriving = awaitPaymentLink(link);
       pending.current = arriving;
       arriving.then(
@@ -1291,16 +1286,17 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
           setRecipient(null);
           setTouched(true);
           setRecipientError(uiError(e, "This payment link has expired"));
+          go("to");
         },
       );
-      return;
+      return true;
     }
     const card = contactFromLink(value);
     if (card) setOffer(card);
     const normalized = normalizeScannedPayment(value);
     setAddress(normalized);
     setRecipient(null);
-    if (!normalized) return;
+    if (!normalized) return false;
     try {
       const request = await wallet.parseRequest(normalized);
       if (read !== reads.current) return;
@@ -1314,8 +1310,13 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
       setStatus(named ? `To ${named}` : "");
       setRecipientError("");
       setRecipient(request);
+      go("pad");
+      return true;
     } catch (e) {
-      if (read === reads.current) setRecipientError("Not a payment request");
+      if (read !== reads.current) return;
+      setRecipientError("Not a payment request");
+      go("to");
+      return false;
     }
   };
 
@@ -1327,13 +1328,14 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
   // cannot be paid (`together`: with others on one sigil).
   const ready = (together = many) => {
     if (recipient?.link && together) {
-      setTouched(true);
-      setRecipientError("A payment link is paid on its own");
+      setStatus("A payment link is paid on its own");
+      shake();
       return false;
     }
     if (!recipient) {
       setTouched(true);
       if (!recipientError) setRecipientError("Enter a payment request");
+      go("to");
       field.current?.focus();
       return false;
     }
@@ -1351,10 +1353,16 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
   };
 
   // The payments with the pad's own taken in.
-  const withPad = () => payments.map((p, i) => (i === at ? { address, amount: sats } : p));
+  const withPad = () => payments.map((p, i) => (i === at ? { ...p, address, amount: sats, recipient } : p));
+
+  // The payments as they stand, for the list: the pad's own as it is, and
+  // on the first step the one being chosen as it was kept, if it was.
+  const standing = mode === "pad" ? withPad() : payments;
+  const listed = standing.map((p, i) => ({ ...p, i })).filter((p) => p.address);
 
   // Put payment `i` of `list` on the pad: its request read again (and its
-  // amount fixed if the request names one), its amount on the pad.
+  // amount fixed if the request names one), its amount on the pad; one
+  // without a request yet goes to the first step.
   const show = (i, list) => {
     setPayments(list);
     setAt(i);
@@ -1367,27 +1375,49 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
     setRecipient(null);
     setAddress(list[i].address);
     amount.set(list[i].amount);
+    go(list[i].address ? "pad" : "to");
     if (list[i].address) resolve(list[i].address);
   };
 
-  // "+": the payment on the pad is kept, and a new one comes on the pad.
+  // +: the payment on the pad is kept, and a new one is begun.
   const addAnother = () => {
     if (!ready(true)) return;
-    const list = [...withPad(), { address: "", amount: 0 }];
+    const list = [...withPad(), fresh()];
     show(list.length - 1, list);
   };
 
-  // ‹ ›: step to another payment to check or change it, once the one on the
-  // pad can be paid (or is still empty), so every payment kept can be.
-  const step = (by) => {
-    if ((address || sats) && !ready(true)) return;
-    show(at + by, withPad());
+  // A payment listed, tapped: it comes onto the pad to check or change,
+  // once the one on the pad can be paid, so every payment kept can be. On
+  // the first step the one being chosen is left as it was kept, or dropped
+  // if it never was.
+  const pick = (i) => {
+    if (mode === "pad") {
+      if (i === at) return;
+      if (!ready(true)) return;
+      show(i, withPad());
+      return;
+    }
+    if (payments[at].address) return show(i, payments);
+    const list = payments.filter((_, j) => j !== at);
+    show(i > at ? i - 1 : i, list);
   };
 
-  // ×: drop the payment on the pad.
-  const drop = () => {
-    const list = payments.filter((_, i) => i !== at);
+  // ×: the payment listed is dropped; the pad's own gives way to the next.
+  const drop = (i) => {
+    const list = (mode === "pad" ? withPad() : payments).filter((_, j) => j !== i);
+    if (i !== at) {
+      setPayments(list);
+      if (i < at) setAt(at - 1);
+      return;
+    }
+    if (!list.length) list.push(fresh());
     show(Math.min(at, list.length - 1), list);
+  };
+
+  // ‹ on the pad: back to the first step, to change the payee.
+  const back = () => {
+    setPayments(withPad());
+    go("to");
   };
 
   // Pay the gift account; the link shows once the payment is made.
@@ -1403,13 +1433,13 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
       return false;
     }
     setGift(onGift(sats));
-    setMode("link");
+    go("link");
     return true;
   };
 
   const confirm = () => {
+    if (!ready()) return false;
     if (!many) {
-      if (!ready()) return false;
       // The send waits for a link's request itself, so Send closing no longer stops it.
       const to = recipient.link ? pending.current : address;
       pending.current = null;
@@ -1417,73 +1447,48 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
       setSent(true);
       return true;
     }
-    // A payment begun on the pad must be complete; an empty one is left out.
     // The others were checked as the pad moved on from them.
-    if ((address || sats) && !ready()) return false;
     onSend({ batch: withPad().filter((p) => p.address && p.amount) });
     setSent(true);
     return true;
   };
 
-  // Scanning and gifts come in from the right, the pad back from the
-  // left; with reduced motion they only fade.
-  const side = reduced ? 0 : mode === "pad" ? -1 : 1;
+  // A listed payment's name: its contact's, or the address it pays.
+  const label = (p) => {
+    if (p.recipient?.link) return "Payment link";
+    const to = p.recipient?.address;
+    return (to && contacts[to]?.name) || shortAddress(to || p.address);
+  };
+
   const top =
-    mode === "pad" ? (
-      <Slide key="pad" dir={side} className="absolute inset-0 flex items-start gap-2">
-        <FloatingLabelInput
-          label={many ? `Payment ${at + 1} of ${payments.length}` : "Payment request"}
-          value={address}
-          inputRef={field}
-          onChange={(value) => {
-            setTouched(false);
-            resolve(value);
-          }}
-          onBlur={() => setTouched(true)}
-          autoComplete="off"
-          hint={touched ? recipientError : ""}
-          invalid={touched && !!recipientError}
-          trailing={
-            (many || (!address && navigator.clipboard?.readText)) && (
-              <span className="flex items-center gap-1">
-                {!address && navigator.clipboard?.readText && (
-                  <PasteButton
-                    compact
-                    onPaste={(text) => {
-                      setTouched(true);
-                      resolve(text.trim());
-                    }}
-                  />
-                )}
-                {many && (
-                  <PressDepth depth={2} aria-label="Remove this payment" onClick={drop} className="h-6! w-6! px-0!">
-                    <Icon path={CLOSE_ICON} className="size-[12px]" />
-                  </PressDepth>
-                )}
-              </span>
-            )
-          }
-          className="min-w-0 flex-1"
-        />
-        <div className="flex gap-1.5 pt-[20px]">
-          <ContactBook
-            contacts={contacts}
-            offer={offer}
-            onOffered={() => setOffer(null)}
-            onChange={onContact}
-            onPick={(request) => {
-              setTouched(true);
-              resolve(request);
-            }}
-          />
-          <PressDepth aria-label="Scan QR code" onClick={() => setMode("scan")}>
-            <Icon path={SCAN_ICON} className="size-[18px]" />
-          </PressDepth>
-          <PressDepth aria-label="Send a gift link" onClick={() => setMode("gift")}>
-            <Icon path={QR_ICON} className="size-[18px]" />
-          </PressDepth>
-        </div>
-      </Slide>
+    mode === "to" || mode === "pad" ? (
+      listed.length ? (
+        <Slide key="list" dir={side} className="no-scrollbar absolute inset-0 flex flex-col gap-1 overflow-y-auto">
+          <AnimatePresence initial={false} mode="popLayout">
+            {listed.map((p) => (
+              <motion.div key={p.id} {...FADE} className="flex shrink-0 items-center gap-1">
+                <PressDepth
+                  depth={0}
+                  aria-label={`Change the payment to ${label(p)}`}
+                  onClick={() => pick(p.i)}
+                  wrapperClassName="min-w-0 flex-1"
+                  className={`h-7! w-full justify-between! border-0! px-1.5! text-[12.5px]! ${p.i === at ? "font-semibold!" : "font-normal!"}`}
+                >
+                  <span className="truncate">{label(p)}</span>
+                  <span className="shrink-0 tabular-nums">{formatBtc(p.amount)}</span>
+                </PressDepth>
+                <PressDepth depth={0} aria-label={`Remove the payment to ${label(p)}`} onClick={() => drop(p.i)} className="h-7! w-7! border-0! px-0!">
+                  <Icon path={CLOSE_ICON} className="size-[12px]" />
+                </PressDepth>
+              </motion.div>
+            ))}
+          </AnimatePresence>
+        </Slide>
+      ) : (
+        <Slide key="hint" dir={side} className="absolute inset-0 grid place-items-center pb-4">
+          <Steps items={["Paste or scan a payment request, or pick a contact", "Pick the amount and slide to send"]} />
+        </Slide>
+      )
     ) : (
       <Slide key={mode} dir={side} className="absolute inset-0 grid place-items-center pb-4">
         <div className="flex flex-col items-center gap-3">
@@ -1496,7 +1501,7 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
                   : ["Send the link or show the QR", "Their wallet opens and takes the coins", "Treat the link like cash"]
             }
           />
-          {mode === "gift" && <PressDepth onClick={() => setMode("pad")}>Back</PressDepth>}
+          {mode === "gift" && <PressDepth onClick={() => go("to")}>Back</PressDepth>}
         </div>
       </Slide>
     );
@@ -1511,16 +1516,68 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
           header,
         )}
       <AnimatePresence initial={false} mode="popLayout" custom={side}>
+        {mode === "to" && (
+          <Slide key="to" dir={side} className="flex min-h-0 flex-1 flex-col">
+            <div className="flex items-start gap-2 pb-2">
+              <FloatingLabelInput
+                label="Payment request"
+                value={address}
+                inputRef={field}
+                onChange={(value) => {
+                  setTouched(false);
+                  resolve(value);
+                }}
+                onBlur={() => setTouched(true)}
+                autoComplete="off"
+                hint={touched ? recipientError : ""}
+                invalid={touched && !!recipientError}
+                trailing={
+                  !address &&
+                  navigator.clipboard?.readText && (
+                    <PasteButton
+                      compact
+                      onPaste={(text) => {
+                        setTouched(true);
+                        resolve(text.trim());
+                      }}
+                    />
+                  )
+                }
+                className="min-w-0 flex-1"
+              />
+              <div className="flex gap-1.5 pt-[20px]">
+                <PressDepth aria-label="Scan QR code" onClick={() => go("scan")}>
+                  <Icon path={SCAN_ICON} className="size-[18px]" />
+                </PressDepth>
+                {/* A gift is made on its own, not among payments kept. */}
+                {!many && (
+                  <PressDepth aria-label="Send a gift link" onClick={() => go("gift")}>
+                    <Icon path={QR_ICON} className="size-[18px]" />
+                  </PressDepth>
+                )}
+              </div>
+            </div>
+            <ContactBook
+              contacts={contacts}
+              offer={offer}
+              onOffered={() => setOffer(null)}
+              onChange={onContact}
+              onPick={(request) => {
+                setTouched(true);
+                resolve(request);
+              }}
+            />
+          </Slide>
+        )}
         {mode === "scan" && (
           <Slide key="scan" dir={side}>
             <Scanner
-              onBack={() => setMode("pad")}
-              onResult={(value) => {
-                setMode("pad");
-                resolve(value);
+              onBack={() => go("to")}
+              onResult={async (value) => {
+                if ((await resolve(value)) === false) setTouched(true);
               }}
               onCancel={(message) => {
-                setMode("pad");
+                go("to");
                 if (message) {
                   setTouched(true);
                   setRecipientError(message);
@@ -1531,59 +1588,28 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
         )}
         {mode === "link" && (
           <Slide key="link" dir={side} className="flex flex-1 flex-col">
-            <GiftQr gift={gift} onBack={() => setMode("pad")} />
+            <GiftQr gift={gift} onBack={() => go("to")} />
           </Slide>
         )}
         {(mode === "pad" || mode === "gift") && (
           <Slide key="pad" dir={side} className="flex min-h-0 flex-1 flex-col justify-end">
-            <div className="flex min-h-0 flex-1 flex-col justify-center overflow-hidden">
-              {recipient?.address && (
-                <Swap id={`${recipient.address}:${recipient.courier}:${recipient.memo}`} className="max-w-full">
-                  <RequestDetails request={recipient} />
-                </Swap>
+            <div className="flex min-h-0 flex-1 flex-col items-start justify-center overflow-hidden">
+              {/* The payee, and the way back to change it. */}
+              {mode === "pad" && (
+                <PressDepth depth={0} aria-label="Change the payee" onClick={back} className="h-auto! max-w-full gap-2! border-0! px-1! py-1! font-normal!">
+                  <Icon path={CHEVRON_LEFT_ICON} className="size-[18px] shrink-0" />
+                  <Swap id={recipient?.address ? `${recipient.address}:${recipient.courier}:${recipient.memo}` : "link"} className="min-w-0">
+                    {recipient?.address ? <RequestDetails request={recipient} /> : <span className="text-[13px]">Payment link</span>}
+                  </Swap>
+                </PressDepth>
               )}
             </div>
             <AmountLine
               amount={amount}
               price={price}
-              side={
-                // Two buttons: ‹ back to the payment before, once there is
-                // one; and + for another payee once the one on the pad has a
-                // request and an amount, which is › to the next one while
-                // the pad is not on the last.
-                <span className="flex shrink-0 items-center gap-1.5">
-                  <AnimatePresence initial={false} mode="popLayout">
-                    {at > 0 && (
-                      <motion.span key="back" {...FADE} className="flex">
-                        <PressDepth aria-label="Previous payment" onClick={() => step(-1)} className="h-10! w-10! px-0!">
-                          <Icon path={CHEVRON_LEFT_ICON} className="size-[18px]" />
-                        </PressDepth>
-                      </motion.span>
-                    )}
-                    {at < payments.length - 1 ? (
-                      <motion.span key="next" {...FADE} className="flex">
-                        <PressDepth aria-label="Next payment" onClick={() => step(1)} className="h-10! w-10! px-0!">
-                          <Icon path={CHEVRON_RIGHT_ICON} className="size-[18px]" />
-                        </PressDepth>
-                      </motion.span>
-                    ) : (
-                      recipient &&
-                      !recipient.link &&
-                      sats > 0 && (
-                        <motion.span key="add" {...FADE} className="flex">
-                          <PressDepth aria-label="Add another payee" onClick={addAnother} className="h-10! w-10! px-0!">
-                            <Icon path={ADD_ICON} className="size-[16px]" />
-                          </PressDepth>
-                        </motion.span>
-                      )
-                    )}
-                  </AnimatePresence>
-                </span>
-              }
               sub={
                 // With several payments, the total in place of the pad's
-                // other currency; which payment is on the pad is the field's
-                // label, and × beside it drops it.
+                // other currency.
                 many ? (
                   <span className="truncate">
                     <Swap id={status || "many"}>{status || `${formatBtc(sats + others)} total`}</Swap>
@@ -1597,11 +1623,11 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
                 )
               }
             />
-            <Keypad onPress={amount.press} />
+            <Keypad onPress={amount.press} onAdd={mode === "pad" ? addAnother : undefined} compact />
             <div className="mt-2">
               <SlideToConfirm
                 onConfirm={mode === "gift" ? makeGift : confirm}
-                label={mode === "gift" ? "Slide to send a gift" : "Slide to send"}
+                label={mode === "gift" ? "Slide to send a gift" : many ? `Slide to send ${payments.length} payments` : "Slide to send"}
                 confirmedLabel={mode === "gift" ? "Made" : "Sent"}
               />
             </div>
@@ -1705,9 +1731,11 @@ function AmountLine({ amount, price, side, sub }) {
 
 const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
 
-// `compact` keys are a little shorter. `onDone` puts a check key in the
-// empty corner beside 0, styled like delete: Request's way back to its QR.
-function Keypad({ onPress, onDone, compact }) {
+// `compact` keys are a little shorter. The empty corner beside 0 takes a
+// check key (`onDone`: Request's way back to its QR) or a + key (`onAdd`:
+// Send's next payment), styled like delete.
+function Keypad({ onPress, onDone, onAdd, compact }) {
+  const corner = onDone ? { label: "Done", icon: CHECK_ICON, onClick: onDone } : onAdd ? { label: "Add another payment", icon: ADD_ICON, onClick: onAdd } : null;
   return (
     <div className="grid grid-cols-3 gap-2">
       {KEYS.map((key) =>
@@ -1720,9 +1748,9 @@ function Keypad({ onPress, onDone, compact }) {
           >
             {key === "del" ? <Icon path={BACKSPACE_ICON} className="size-6" /> : key}
           </PressDepth>
-        ) : onDone ? (
-          <PressDepth key="done" aria-label="Done" onClick={onDone} className={`${compact ? "h-9!" : "h-10!"} w-full`}>
-            <Icon path={CHECK_ICON} className="size-6" />
+        ) : corner ? (
+          <PressDepth key="corner" aria-label={corner.label} onClick={corner.onClick} className={`${compact ? "h-9!" : "h-10!"} w-full`}>
+            <Icon path={corner.icon} className="size-6" />
           </PressDepth>
         ) : (
           <span key="blank" />
