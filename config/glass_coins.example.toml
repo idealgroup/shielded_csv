@@ -14,6 +14,16 @@ da = "memory"
 uniqueness_window = 200
 max_anchor_age = 100
 
+# Sequencing mode, a protocol parameter like A and B: "l1" (the default) or
+# "validator". Under l1 a ledger block is the sigils accepted from one DA
+# block, so blocks come no faster than DA blocks and the publisher signs
+# receipts. Under validator the validator orders sigils into blocks itself
+# every [validator] block_time_ms, signs each root at once, signs receipts,
+# and posts the blocks to the DA layer afterwards, one transaction at a time;
+# a node that publishes must then run the validator, and one that does not
+# must name it by [validator] pubkey.
+#sequencing = "validator"
+
 # txid marker prefix (hex); empty disables marker mining. This is the protocol
 # version marker: a breaking DA-format change picks a new prefix, so old and new
 # scanners never see each other's publications. "5c05" = sigil-bundle v5
@@ -123,6 +133,9 @@ pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 # consensus or marker than its own. A node that runs the validator signs
 # in-process; unset, proofs go out unsigned and wallets ask the validator.
 #url = "http://127.0.0.1:8120"
+# Under validator sequencing: the minimum time between ledger blocks, in
+# milliseconds (default 2000). Local to the validator; no other node checks it.
+#block_time_ms = 2000
 
 [courier]
 # Run this service: true | false

@@ -1,7 +1,7 @@
 //! Protocol-wide constants (`protocol.md`, "System parameters").
 //!
 //! A network is identified by its [`Consensus`]: the [`CONSENSUS_VERSION`]
-//! plus its `A` and `B`. Any change to a hash preimage, wire or persistence
+//! plus its `A`, `B` and [`Sequencing`] mode. Any change to a hash preimage, wire or persistence
 //! format, ingest rule or relation bumps [`CONSENSUS_VERSION`].
 
 use serde::{Deserialize, Serialize};
@@ -18,32 +18,89 @@ pub const MAX_ANCHOR_AGE: u32 = 100;
 pub const UNIQUENESS_WINDOW: u32 = 10000;
 
 /// The version of the consensus rules this build runs.
-pub const CONSENSUS_VERSION: u32 = 3;
+// Version 6 preserves replay-chain identity and stable publication metadata.
+// Version 5 removes cache-dependent candidate selection. Version 4 adds sequencing to the consensus wire identity and validator
+// batches as an alternative ingest rule; version 3 introduced counted MMR roots.
+pub const CONSENSUS_VERSION: u32 = 6;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);
 
+/// Who orders sigils into ledger (L2) blocks: a network's sequencing mode,
+/// fixed per deployment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Sequencing {
+    /// The L1 block producers: a ledger block is the sigils accepted from
+    /// one DA block's bundles, so ledger blocks come no faster than DA
+    /// blocks. The publisher signs receipts.
+    #[default]
+    L1,
+    /// The validator: it orders admitted sigils into ledger blocks at its
+    /// own pace, signs each root at once, and posts the blocks to the DA
+    /// layer afterwards in batches (`ledger::batch`). It signs receipts.
+    Validator,
+}
+
+impl Sequencing {
+    /// The name configuration files and `/status` use.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Sequencing::L1 => "l1",
+            Sequencing::Validator => "validator",
+        }
+    }
+}
+
+impl std::str::FromStr for Sequencing {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "l1" => Ok(Sequencing::L1),
+            "validator" => Ok(Sequencing::Validator),
+            other => Err(format!(
+                "sequencing must be \"l1\" or \"validator\", not \"{other}\""
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for Sequencing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// The consensus a node or wallet runs: the rules' version and the network's
-/// `A` and `B`. Two parties agree on which sigils the ledger accepts, and so
-/// on every root, only if they run the same one.
+/// `A`, `B` and sequencing mode. Two parties agree on which sigils the
+/// ledger accepts, and so on every root, only if they run the same one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Consensus {
     pub version: u32,
     pub max_anchor_age: u32,
     pub uniqueness_window: u32,
+    pub sequencing: Sequencing,
 }
 
 impl Consensus {
     /// This build's version with the default `A` and `B`.
     pub const DEFAULT: Self = Self::new(MAX_ANCHOR_AGE, UNIQUENESS_WINDOW);
 
-    /// This build's version with a network's `A` and `B`.
+    /// This build's version with a network's `A` and `B`, under L1
+    /// sequencing.
     pub const fn new(max_anchor_age: u32, uniqueness_window: u32) -> Self {
         Self {
             version: CONSENSUS_VERSION,
             max_anchor_age,
             uniqueness_window,
+            sequencing: Sequencing::L1,
         }
+    }
+
+    /// This consensus under `sequencing`.
+    pub const fn with_sequencing(self, sequencing: Sequencing) -> Self {
+        Self { sequencing, ..self }
     }
 
     /// Require `1 <= A <= B`.
@@ -75,8 +132,8 @@ impl std::fmt::Display for Consensus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "(version {}, A={}, B={})",
-            self.version, self.max_anchor_age, self.uniqueness_window
+            "(version {}, A={}, B={}, {} sequencing)",
+            self.version, self.max_anchor_age, self.uniqueness_window, self.sequencing
         )
     }
 }
@@ -155,7 +212,7 @@ mod tests {
     }
 
     #[test]
-    fn a_consensus_is_the_same_only_in_version_a_and_b() {
+    fn a_consensus_is_the_same_only_in_version_a_b_and_sequencing() {
         let ours = Consensus::new(100, 200);
         assert_eq!(ours.same_as(&Consensus::new(100, 200)), Ok(()));
         let theirs = Consensus {
@@ -167,12 +224,25 @@ mod tests {
         assert_eq!(
             mismatch.to_string(),
             format!(
-                "consensus (version {CONSENSUS_VERSION}, A=100, B=200) but the peer runs \
-                 (version {}, A=100, B=200)",
+                "consensus (version {CONSENSUS_VERSION}, A=100, B=200, l1 sequencing) but the \
+                 peer runs (version {}, A=100, B=200, l1 sequencing)",
                 CONSENSUS_VERSION + 1
             )
         );
         assert!(ours.same_as(&Consensus::new(99, 200)).is_err());
         assert!(ours.same_as(&Consensus::new(100, 201)).is_err());
+        assert!(
+            ours.same_as(&ours.with_sequencing(Sequencing::Validator))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn sequencing_names_round_trip() {
+        for mode in [Sequencing::L1, Sequencing::Validator] {
+            assert_eq!(mode.name().parse::<Sequencing>(), Ok(mode));
+        }
+        assert!("l2".parse::<Sequencing>().is_err());
+        assert_eq!(Sequencing::default(), Sequencing::L1);
     }
 }

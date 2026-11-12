@@ -1617,6 +1617,7 @@ impl WalletService {
                         version: status.consensus_version,
                         max_anchor_age: status.max_anchor_age,
                         uniqueness_window: status.uniqueness_window,
+                        sequencing: glass_core::parameters::Sequencing::L1,
                     })
                     .map_err(Error::OtherConsensus)?;
                 self.consensus_checked = true;

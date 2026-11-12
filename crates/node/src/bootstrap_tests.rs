@@ -10,6 +10,7 @@ fn settings(scan_start_height: u32, data_dir: Option<PathBuf>) -> Settings {
         da: "memory".into(),
         consensus: Consensus::new(8, 8),
         publisher_key: test_publisher().public(),
+        validator_pubkey: None,
         secret: None,
         marker: "",
         carrier: Carrier::Annex,
@@ -660,4 +661,676 @@ async fn startup_waits_for_an_empty_lagging_backend() {
         .unwrap()
         .unwrap();
     assert_eq!(services.committer.cursor().await.unwrap().height, 0);
+}
+
+#[tokio::test]
+async fn the_deployed_l2_origin_rebuilds_batches_after_a_data_reset() {
+    use glass_core::ledger::batch::Batch;
+    let deployed: Config =
+        toml::from_str(include_str!("../../../deploy/glass_coins_l2.toml")).unwrap();
+    let dir = std::env::temp_dir().join(format!("glass-l2-origin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let key = validator_key(5);
+    let mut cfg = settings(0, Some(dir.clone()));
+    cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
+    cfg.validator_pubkey = Some(key.public());
+    cfg.scan_start_height = deployed.scan_start_height;
+    let mut sequencer = Ledger::<Pruned>::new(LedgerConfig {
+        consensus: cfg.consensus,
+        publisher: Some(test_publisher().public()),
+        validator: Some(key.public()),
+        ..LedgerConfig::new(8)
+    });
+    let first = sequencer
+        .sequence_block(test_publisher().public(), &[sigil(600)], &key)
+        .unwrap();
+    let da = MemoryDa::default();
+    da.mine(vec![
+        Batch {
+            blocks: vec![first],
+        }
+        .encode(),
+    ]);
+    let initial = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&initial, &da).await.unwrap();
+    caught_up(&initial, &da).await;
+    assert_eq!(root(&initial), sequencer.root());
+    drop(initial);
+    // The deploy moves incompatible ledger data aside. A replacement
+    // directory must recover every predecessor, not seed at the live tip.
+    std::fs::remove_dir_all(&dir).unwrap();
+    let second = sequencer
+        .sequence_block(
+            test_publisher().public(),
+            &[sigil_anchored(601, sequencer.root())],
+            &key,
+        )
+        .unwrap();
+    da.mine(vec![
+        Batch {
+            blocks: vec![second],
+        }
+        .encode(),
+    ]);
+    let rebuilt = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&rebuilt, &da).await.unwrap();
+    caught_up(&rebuilt, &da).await;
+    assert_eq!(root(&rebuilt), sequencer.root());
+    drop(rebuilt);
+    let reopened = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&reopened, &da).await.unwrap();
+    caught_up(&reopened, &da).await;
+    assert_eq!(root(&reopened), sequencer.root());
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_fresh_validator_follower_requires_a_replay_origin() {
+    let da = MemoryDa::default();
+    let mut cfg = settings(0, None);
+    cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
+    cfg.validator_pubkey = Some(validator_key(5).public());
+    cfg.scan_start_height = None;
+    let services = build_services(&cfg, da.clone()).unwrap();
+    let error = start_scan(&services, &da).await.unwrap_err();
+    assert!(error.to_string().contains("scan_start_height"));
+    assert!(services.committer.cursor().await.is_none());
+    cfg.scan_start_height = Some(0);
+    let services = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    caught_up(&services, &da).await;
+}
+
+#[tokio::test]
+async fn a_replay_keeps_shallow_reorg_recovery_after_the_source_ages_out() {
+    use glass_core::ledger::batch::Batch;
+    let da = MemoryDa::default();
+    let dir = std::env::temp_dir().join(format!("glass-replay-reorg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cfg = settings(0, Some(dir.clone()));
+    cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
+    cfg.validator_pubkey = Some(validator_key(5).public());
+    let mut source = Ledger::<Pruned>::new(LedgerConfig {
+        consensus: cfg.consensus,
+        publisher: Some(test_publisher().public()),
+        validator: cfg.validator_pubkey,
+        ..LedgerConfig::new(8)
+    });
+    let first = source
+        .sequence_block(test_publisher().public(), &[sigil(700)], &validator_key(5))
+        .unwrap();
+    let second = source
+        .sequence_block(test_publisher().public(), &[sigil(701)], &validator_key(5))
+        .unwrap();
+    for _ in 0..10 {
+        da.mine(vec![]);
+    }
+    da.mine(vec![
+        Batch {
+            blocks: vec![second],
+        }
+        .encode(),
+    ]);
+    for _ in 11..100 {
+        da.mine(vec![]);
+    }
+    da.mine(vec![
+        Batch {
+            blocks: vec![first],
+        }
+        .encode(),
+    ]);
+    let services = build_services(&cfg, da.clone()).unwrap();
+    // Drive commits directly so the test can interrupt precisely when
+    // replay rewinds to the old, long-expired DA source.
+    let mut scanner = da.scanner(0);
+    for _ in 0..=100 {
+        let block = scanner.next_block().await.unwrap();
+        services
+            .committer
+            .commit(block.height, block.hash(), &block.payloads)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        services
+            .committer
+            .with_trail(|ledger| ledger.replay_from())
+            .await
+            .unwrap(),
+        Some(10)
+    );
+    restore_replay_trail(&services, &da).await.unwrap();
+    da.reorg(8);
+    da.mine(vec![]);
+    da.mine(vec![]);
+    assert_eq!(fork_point(&services, &da).await.unwrap(), Some(8));
+    drop(services);
+    let reopened = build_services(&cfg, da.clone()).unwrap();
+    assert_eq!(fork_point(&reopened, &da).await.unwrap(), Some(8));
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[derive(Clone)]
+struct FailOnceDa {
+    inner: MemoryDa,
+    fail: Arc<AtomicBool>,
+    failures: Arc<AtomicUsize>,
+    // Cap the backend's visible chain without changing its eventual contents:
+    // None is an empty replica, Some(u32::MAX) exposes the complete chain.
+    visible_tip: Arc<std::sync::Mutex<Option<u32>>>,
+}
+struct FallibleScanner(MemoryScanner);
+impl NullifierScanner for FallibleScanner {
+    type Error = &'static str;
+    type Block = MemoryBlock;
+    async fn next_block(&mut self) -> Result<MemoryBlock, Self::Error> {
+        Ok(self.0.next_block().await.unwrap())
+    }
+    async fn try_next_block(&mut self) -> Result<Option<MemoryBlock>, Self::Error> {
+        Ok(self.0.try_next_block().await.unwrap())
+    }
+}
+impl NullifierDa for FailOnceDa {
+    type Error = &'static str;
+    type Handle = MemoryHandle;
+    type Scanner = FallibleScanner;
+    // Pin this fixture to the production network backend's shorter-tip policy.
+    const MAY_LAG: bool = <crate::da::annex::AnnexDa as NullifierDa>::MAY_LAG;
+    async fn publish(&self, bytes: &[u8]) -> Result<MemoryHandle, Self::Error> {
+        Ok(self.inner.publish(bytes).await.unwrap())
+    }
+    async fn known(&self, handle: &MemoryHandle) -> Result<bool, Self::Error> {
+        Ok(self.inner.known(handle).await.unwrap())
+    }
+    async fn tip_height(&self) -> Result<Option<u32>, Self::Error> {
+        let visible = *self.visible_tip.lock().unwrap();
+        Ok(self
+            .inner
+            .tip_height()
+            .await
+            .unwrap()
+            .zip(visible)
+            .map(|(tip, limit)| tip.min(limit)))
+    }
+    async fn block_hash(&self, height: u32) -> Result<Option<[u8; 32]>, Self::Error> {
+        if self.fail.swap(false, Ordering::SeqCst) {
+            self.failures.fetch_add(1, Ordering::SeqCst);
+            return Err("simulated Esplora timeout");
+        }
+        if self
+            .visible_tip
+            .lock()
+            .unwrap()
+            .is_none_or(|limit| height > limit)
+        {
+            return Ok(None);
+        }
+        Ok(self.inner.block_hash(height).await.unwrap())
+    }
+    fn scanner(&self, from: u32) -> Self::Scanner {
+        FallibleScanner(self.inner.scanner(from))
+    }
+}
+
+#[tokio::test]
+async fn replay_predecessor_timeout_retries_without_invalidating_saved_state() {
+    let da = FailOnceDa {
+        inner: MemoryDa::default(),
+        fail: Arc::new(AtomicBool::new(false)),
+        failures: Arc::new(AtomicUsize::new(0)),
+        visible_tip: Arc::new(std::sync::Mutex::new(Some(u32::MAX))),
+    };
+    for _ in 0..30 {
+        da.inner.mine(vec![]);
+    }
+    let mut cfg = settings(0, None);
+    cfg.scan_start_height = None;
+    let services = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    let cursor = services.committer.cursor().await;
+    da.fail.store(true, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(2), restore_replay_trail(&services, &da))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(da.failures.load(Ordering::SeqCst), 1);
+    assert_eq!(services.committer.cursor().await, cursor);
+    assert_eq!(fork_point(&services, &da).await.unwrap(), Some(29));
+    assert_eq!(
+        scan_exit_status(&anyhow::anyhow!("transport or I/O failure")),
+        1
+    );
+    assert_eq!(
+        scan_exit_status(&anyhow::Error::new(StaleScan("deep reorg".into()))),
+        65
+    );
+}
+
+#[tokio::test]
+async fn too_late_follower_origin_reports_the_missing_first_block() {
+    use glass_core::ledger::batch::Batch;
+    let da = MemoryDa::default();
+    let mut cfg = settings(1, None);
+    cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
+    cfg.validator_pubkey = Some(validator_key(5).public());
+    let mut source = Ledger::<Pruned>::new(LedgerConfig {
+        consensus: cfg.consensus,
+        publisher: Some(cfg.publisher_key),
+        validator: cfg.validator_pubkey,
+        ..LedgerConfig::new(8)
+    });
+    for i in 1..=2 {
+        let block = source
+            .sequence_block(cfg.publisher_key, &[sigil(i)], &validator_key(5))
+            .unwrap();
+        da.mine(vec![
+            Batch {
+                blocks: vec![block],
+            }
+            .encode(),
+        ]);
+    }
+    let services = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    caught_up(&services, &da).await;
+    assert!(ledger(&services).lock().unwrap().missing_bootstrap_block());
+    assert_eq!(root(&services), StateRoot::genesis());
+    cfg.scan_start_height = Some(0);
+    let complete = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&complete, &da).await.unwrap();
+    caught_up(&complete, &da).await;
+    assert_eq!(root(&complete), source.root());
+}
+
+#[tokio::test]
+async fn copied_future_block_before_genesis_does_not_stop_a_follower() {
+    use glass_core::ledger::batch::Batch;
+    let da = MemoryDa::default();
+    let mut cfg = settings(0, None);
+    cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
+    cfg.validator_pubkey = Some(validator_key(5).public());
+    let mut source = Ledger::<Pruned>::new(LedgerConfig {
+        consensus: cfg.consensus,
+        publisher: Some(cfg.publisher_key),
+        validator: cfg.validator_pubkey,
+        ..LedgerConfig::new(8)
+    });
+    let first = source
+        .sequence_block(cfg.publisher_key, &[sigil(901)], &validator_key(5))
+        .unwrap();
+    let copied = glass_core::ledger::batch::L2Block {
+        ordinal: 99,
+        ..first.clone()
+    };
+    da.mine(vec![
+        Batch {
+            blocks: vec![copied],
+        }
+        .encode(),
+    ]);
+    let services = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    caught_up(&services, &da).await;
+    assert_eq!(root(&services), StateRoot::genesis());
+    da.mine(vec![
+        Batch {
+            blocks: vec![first],
+        }
+        .encode(),
+    ]);
+    caught_up(&services, &da).await;
+    assert_eq!(root(&services), source.root());
+}
+
+/// Replay preserves the *old live* chain identity independently of the older
+/// replay cursor. Otherwise the replacement chain is parent-contiguous from
+/// the rewind point and leaves orphaned locations looking confirmed forever.
+#[tokio::test]
+async fn deferred_replay_reconciles_a_reorg_above_its_rewound_cursor() {
+    use glass_core::ledger::batch::Batch;
+    for (case, restart, advance_replay, replacement_tip) in [
+        (0, false, false, 101),
+        (1, true, false, 101),
+        (2, false, true, 95),
+        (3, true, true, 101),
+        (4, false, true, 90),
+        (5, true, false, 95),
+        (6, true, true, 90),
+    ] {
+        let dir = std::env::temp_dir().join(format!(
+            "glass-replay-live-chain-{case}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let memory = MemoryDa::default();
+        let da = FailOnceDa {
+            inner: memory.clone(),
+            fail: Arc::new(AtomicBool::new(false)),
+            failures: Arc::new(AtomicUsize::new(0)),
+            visible_tip: Arc::new(std::sync::Mutex::new(Some(u32::MAX))),
+        };
+        let mut cfg = settings(0, Some(dir.clone()));
+        cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
+        cfg.validator_pubkey = Some(validator_key(5).public());
+        let mut source = Ledger::<Pruned>::new(LedgerConfig {
+            consensus: cfg.consensus,
+            publisher: Some(cfg.publisher_key),
+            validator: cfg.validator_pubkey,
+            ..LedgerConfig::new(8)
+        });
+        let first = source
+            .sequence_block(cfg.publisher_key, &[sigil(1901)], &validator_key(5))
+            .unwrap();
+        let second = source
+            .sequence_block(cfg.publisher_key, &[sigil(1902)], &validator_key(5))
+            .unwrap();
+        for _ in 0..10 {
+            memory.mine(vec![]);
+        }
+        memory.mine(vec![
+            Batch {
+                blocks: vec![second.clone()],
+            }
+            .encode(),
+        ]);
+        for _ in 11..100 {
+            memory.mine(vec![]);
+        }
+        memory.mine(vec![
+            Batch {
+                blocks: vec![first.clone()],
+            }
+            .encode(),
+        ]);
+        let old_hash = memory.block_hash(100).await.unwrap().unwrap();
+        let mut services = build_services(&cfg, da.clone()).unwrap();
+        start_scan(&services, &da).await.unwrap();
+        let mut scanner = da.scanner(0);
+        for _ in 0..=100 {
+            let block = scanner.next_block().await.unwrap();
+            commit_scanned(
+                &services,
+                &PendingScan {
+                    height: block.height,
+                    block_hash: block.hash,
+                    publications: block.publications(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            services
+                .index
+                .publications_at(&first.root)
+                .unwrap()
+                .block_hash,
+            hex::encode(old_hash)
+        );
+        assert_eq!(
+            services
+                .committer
+                .with_trail(|ledger| ledger.replay_from())
+                .await
+                .unwrap(),
+            Some(10)
+        );
+        if advance_replay {
+            restore_replay_trail(&services, &da).await.unwrap();
+            let mut scanner = da.scanner(10);
+            for _ in 10..=95 {
+                let block = scanner.next_block().await.unwrap();
+                commit_scanned(
+                    &services,
+                    &PendingScan {
+                        height: block.height,
+                        block_hash: block.hash,
+                        publications: block.publications(),
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    services
+                        .committer
+                        .with_trail(|ledger| ledger.replay_from())
+                        .await
+                        .unwrap(),
+                    None
+                );
+            }
+            services
+                .committer
+                .with_trail(|ledger| ledger.checkpoint())
+                .await
+                .unwrap();
+        }
+        if restart {
+            drop(services);
+            services = build_services(&cfg, da.clone()).unwrap();
+            start_scan(&services, &da).await.unwrap();
+        }
+        assert_eq!(
+            services
+                .committer
+                .with_trail(|ledger| ledger.replay_chain_trail().last().copied())
+                .await,
+            Some(Cursor {
+                height: 100,
+                block_hash: old_hash
+            })
+        );
+        if case == 5 {
+            // A genuinely lagging network replica has no overlap with any
+            // saved replay-chain anchor. Neither an empty replica nor a tip
+            // below the oldest anchor authorizes discarding indexed landings.
+            let cursor = services.committer.cursor().await;
+            let trail = services
+                .committer
+                .with_trail(|ledger| ledger.replay_chain_trail())
+                .await;
+            let old_location = services.index.publications_at(&first.root);
+            for visible in [None, Some(5)] {
+                *da.visible_tip.lock().unwrap() = visible;
+                assert!(
+                    tokio::time::timeout(
+                        Duration::from_millis(150),
+                        reconcile_replay_chain(&services, &da),
+                    )
+                    .await
+                    .is_err(),
+                    "a backend behind every saved anchor must wait, not infer a reorg"
+                );
+                assert_eq!(services.committer.cursor().await, cursor);
+                assert_eq!(
+                    services
+                        .committer
+                        .with_trail(|ledger| ledger.replay_chain_trail())
+                        .await,
+                    trail
+                );
+                assert_eq!(services.index.publications_at(&first.root), old_location);
+            }
+            *da.visible_tip.lock().unwrap() = Some(u32::MAX);
+            assert_eq!(reconcile_replay_chain(&services, &da).await.unwrap(), None);
+            assert_eq!(services.index.publications_at(&first.root), old_location);
+        }
+        memory.reorg(90);
+        for _ in 91..=replacement_tip {
+            memory.mine(vec![]);
+        }
+        if case == 1 {
+            // A transport error checking the old live tip retries before any
+            // new candidate or scan boundary can be considered.
+            da.fail.store(true, Ordering::SeqCst);
+            assert_eq!(
+                reconcile_replay_chain(&services, &da).await.unwrap(),
+                Some(10)
+            );
+            assert_eq!(da.failures.load(Ordering::SeqCst), 1);
+        }
+        caught_up(&services, &da).await;
+        assert_eq!(root(&services), source.root());
+        assert_eq!(
+            services.committer.cursor().await.unwrap().height,
+            replacement_tip
+        );
+        assert!(
+            services.index.publications_at(&first.root).is_none(),
+            "orphaned complete location survived case {case}"
+        );
+        assert!(
+            services
+                .index
+                .publication(&first.sigils[0].nullifier().0)
+                .is_none(),
+            "orphaned individual location survived case {case}"
+        );
+        assert_eq!(
+            services.index.publications_at(&second.root).unwrap().height,
+            10
+        );
+        assert!(
+            services
+                .committer
+                .with_trail(|ledger| ledger.replay_chain_trail())
+                .await
+                .is_empty()
+        );
+        drop(services);
+        let reopened = build_services(&cfg, da.clone()).unwrap();
+        start_scan(&reopened, &da).await.unwrap();
+        assert!(reopened.index.publications_at(&first.root).is_none());
+        assert!(
+            reopened
+                .index
+                .publication(&first.sigils[0].nullifier().0)
+                .is_none()
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_reorg_ending_at_the_fork_services_ready_replay_without_a_new_da_block() {
+    use glass_core::ledger::batch::Batch;
+    let da = MemoryDa::default();
+    let mut cfg = settings(0, None);
+    cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
+    cfg.validator_pubkey = Some(validator_key(5).public());
+    let mut source = Ledger::<Pruned>::new(LedgerConfig {
+        consensus: cfg.consensus,
+        publisher: Some(cfg.publisher_key),
+        validator: cfg.validator_pubkey,
+        ..LedgerConfig::new(8)
+    });
+    source
+        .sequence_block(cfg.publisher_key, &[sigil(1991)], &validator_key(5))
+        .unwrap();
+    let future = source
+        .sequence_block(cfg.publisher_key, &[sigil(1992)], &validator_key(5))
+        .unwrap();
+    for _ in 0..10 {
+        da.mine(vec![]);
+    }
+    da.mine(vec![
+        Batch {
+            blocks: vec![future],
+        }
+        .encode(),
+    ]);
+    for _ in 11..=100 {
+        da.mine(vec![]);
+    }
+    let services = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    caught_up(&services, &da).await;
+    assert!(
+        !services
+            .committer
+            .with_trail(|ledger| ledger.has_replay())
+            .await
+    );
+    da.reorg(90);
+    caught_up(&services, &da).await;
+    assert_eq!(services.committer.cursor().await.unwrap().height, 90);
+    assert!(
+        !services
+            .committer
+            .with_trail(|ledger| ledger.has_replay())
+            .await,
+        "finish the ready replay pass before waiting for a nonexistent block 91"
+    );
+    assert_eq!(root(&services), StateRoot::genesis());
+}
+
+/// Forward and replay callers use the same classification for their supplied
+/// anchors; only their subsequent cursor transitions differ.
+#[tokio::test]
+async fn chain_classification_preserves_fork_lag_stale_and_retry_boundaries() {
+    let da = FailOnceDa {
+        inner: MemoryDa::default(),
+        fail: Arc::new(AtomicBool::new(false)),
+        failures: Arc::new(AtomicUsize::new(0)),
+        visible_tip: Arc::new(std::sync::Mutex::new(Some(u32::MAX))),
+    };
+    for _ in 0..=8 {
+        da.inner.mine(vec![]);
+    }
+    let mut anchors = Vec::new();
+    for height in [2, 5, 8] {
+        anchors.push(Cursor {
+            height,
+            block_hash: da.block_hash(height).await.unwrap().unwrap(),
+        });
+    }
+    assert_eq!(
+        classify_chain(&da, &[]).await.unwrap(),
+        ChainView::SameChain
+    );
+    assert_eq!(
+        classify_chain(&da, &anchors).await.unwrap(),
+        ChainView::SameChain
+    );
+    da.inner.reorg(5);
+    da.inner.mine(vec![]);
+    let fork = ChainView::Fork {
+        point: anchors[1],
+        tip: Some(6),
+    };
+    assert_eq!(classify_chain(&da, &anchors).await.unwrap(), fork);
+    da.fail.store(true, Ordering::SeqCst);
+    assert_eq!(
+        classify_chain(&da, &anchors).await.unwrap_err(),
+        "simulated Esplora timeout"
+    );
+    assert_eq!(classify_chain(&da, &anchors).await.unwrap(), fork);
+    for tip in [None, Some(1)] {
+        *da.visible_tip.lock().unwrap() = tip;
+        assert_eq!(
+            classify_chain(&da, &anchors).await.unwrap(),
+            ChainView::Behind
+        );
+    }
+    // The same empty source is stale for an in-process backend that cannot
+    // lag; treating it as a replica would wait forever for another publisher.
+    assert_eq!(
+        classify_chain(&MemoryDa::default(), &anchors)
+            .await
+            .unwrap(),
+        ChainView::Stale
+    );
+    *da.visible_tip.lock().unwrap() = Some(u32::MAX);
+    da.inner.reorg(0);
+    for _ in 1..=8 {
+        da.inner.mine(vec![]);
+    }
+    assert_eq!(
+        classify_chain(&da, &anchors).await.unwrap(),
+        ChainView::Stale
+    );
 }
