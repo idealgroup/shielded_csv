@@ -845,9 +845,17 @@ impl Wallet {
     }
 
     /// Record that the publisher holds the sigil `nullifier` exposes: every
-    /// payment it finalises is published.
+    /// payment it finalises is at least published. Retrying a submission
+    /// cannot undo a verified publication or a completed ratchet or handoff.
     pub fn mark_published(&mut self, nullifier: &Nullifier) {
-        self.set_status(nullifier, Status::Published);
+        for t in &mut self.history {
+            if t.direction == Direction::Sent
+                && t.nullifier == Some(*nullifier)
+                && t.status == Status::Pending
+            {
+                t.status = Status::Published;
+            }
+        }
     }
 
     /// Record that a publication proof for the pending sigil `nullifier`
@@ -1972,11 +1980,19 @@ mod tests {
         assert!(w.mark_l2_confirmed(&tx.sigil.nullifier()));
         assert!(!w.mark_l2_confirmed(&tx.sigil.nullifier()));
         assert!(w.history().iter().all(|t| t.status == Status::L2Confirmed));
+        w.mark_published(&tx.sigil.nullifier());
+        assert!(w.history().iter().all(|t| t.status == Status::L2Confirmed));
         assert_eq!(w.unconfirmed_payments().count(), 2);
         assert_eq!(Wallet::from_keyfile(&w.to_keyfile()).unwrap(), w);
         land(&mut w, &mut archive, 0, &tx);
+        w.mark_published(&tx.sigil.nullifier());
         assert!(w.history().iter().all(|t| t.status == Status::Confirmed));
         assert_eq!(w.unconfirmed_payments().count(), 0);
+        assert!(w.mark_delivered(0));
+        assert!(w.mark_delivery_failed(1));
+        w.mark_published(&tx.sigil.nullifier());
+        assert_eq!(w.history()[0].status, Status::Delivered);
+        assert_eq!(w.history()[1].status, Status::DeliveryFailed);
         // A received coin is recorded confirmed, with no nullifier.
         let mut r = wallet(2);
         let coin = w.send(r.address(), Value(1)).unwrap();

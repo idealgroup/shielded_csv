@@ -169,15 +169,21 @@ reorganisation. If only the cursor advances, the wallet saves that local
 metadata and increments its revision for backup ordering, without making a new
 backup upload due. Restoring an older backup can repeat some lookups but loses
 no payment state. It refreshes existing links as well as missing ones:
-a reposted batch replaces an orphaned transaction. A successful index lookup
-reporting no carrier falls back to the configured archive. Any source may
-supply a usable link; clearing requires every configured source to report no
-usable carrier. An absent location from one source and a failure from another
-preserve the saved link for a later retry. Link changes are saved even when
-the ledger root is unchanged. Transaction links are convenience metadata,
-not evidence of finality. A ratchet that fails after that point leaves them
-`L2Confirmed`,
-and the next `ratchet` finishes the job. With a receipt in hand,
+a reposted batch replaces an orphaned transaction. The configured vRPC is
+authoritative for this display metadata: a successful answer reporting no
+carrier clears the link immediately, even if a lagging archive still reports
+the orphaned carrier. A receive or ratchet also respects that absence rather
+than introducing an archive link. The archive supplies a fallback only when
+the vRPC lookup fails or returns unusable data; if both lookups fail, the saved
+link remains for a later retry. A primary index with less historical coverage
+can therefore hide an archive's older links. Link changes are saved even when
+the ledger root is unchanged and remain cleared after reopening the wallet.
+Transaction links are convenience metadata, not evidence of finality;
+refreshing them does not change the payment's verification or account state.
+A ratchet that fails after recording `L2Confirmed` leaves that status and
+the signed pending sigil intact. A manual `publish` preserves `L2Confirmed`
+and settled or delivered statuses; the next `ratchet` finishes the job.
+With a receipt in hand,
 `WalletService::announce` posts each payee an announcement — the coin code
 (identifier, payee, amount), the sigil and the receipt — to the courier its
 request named, the mailbox the proof goes to later, so the payee learns of the

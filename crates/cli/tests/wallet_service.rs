@@ -794,7 +794,7 @@ async fn an_in_ledger_answer_is_checked_against_the_sigil_that_landed() {
 
 /// A genuine publication is persisted as L2-confirmed before a retryable
 /// consistency fetch, while the signed pending state remains available for
-/// the next ratchet, including after the keyfile is reopened.
+/// a manual republish and the next ratchet, including after the keyfile is reopened.
 #[tokio::test]
 async fn l2_confirmation_survives_a_failed_consistency_fetch_and_reopen() {
     use axum::response::IntoResponse;
@@ -860,6 +860,23 @@ async fn l2_confirmation_survives_a_failed_consistency_fetch_and_reopen() {
     assert_eq!(alice.wallet().anchor(), anchor);
     drop(alice);
 
+    let mut reopened = WalletService::open(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(FileStorage::open(path.clone()).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened.history()[0].status, Status::L2Confirmed);
+    assert_eq!(reopened.wallet().pending_sigil(), Some(&pending));
+    assert_eq!(reopened.wallet().anchor(), anchor);
+    let published = reopened.publish().await.unwrap();
+    assert!(published.already_published);
+    assert!(published.resubmitted);
+    assert_eq!(reopened.history()[0].status, Status::L2Confirmed);
+    assert_eq!(reopened.wallet().pending_sigil(), Some(&pending));
+    assert_eq!(reopened.wallet().anchor(), anchor);
+    drop(reopened);
     let mut reopened = WalletService::open(
         network,
         ReqwestTransport::shared(),
@@ -2063,6 +2080,82 @@ async fn pay_resends_a_backlogged_sigil_until_its_timeout() {
     assert!(matches!(paid, Err(Error::PublisherBacklogged)));
     assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > 1, "resent");
     assert!(alice.ratchet_pending());
+}
+
+/// Exhausted ephemeral signed-history capacity cannot recover by retrying.
+/// `pay` returns the permanent publisher error after one submission, keeping
+/// the exact signed transaction durable for recovery with publisher storage.
+#[tokio::test]
+async fn pay_does_not_retry_a_publisher_that_requires_persistent_storage() {
+    use glass_wallet::storage::FileStorage;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let nodes = Nodes::start().await;
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    let (url, hits) = stub_publisher(
+        CONSENSUS,
+        axum::http::StatusCode::INSUFFICIENT_STORAGE,
+        "persistence-required: ephemeral validator signed-history capacity is exhausted; configure durable publisher storage without discarding signed state",
+    )
+    .await;
+    let network = Network {
+        publisher: url,
+        ..nodes.network.clone()
+    };
+    let dir = std::env::temp_dir().join(format!(
+        "glass-publisher-persistence-required-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("wallet");
+    let storage = FileStorage::open(path.clone()).unwrap();
+    storage.save(&alice.wallet().to_keyfile()).await.unwrap();
+    drop(alice);
+    let mut alice = WalletService::open(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    let to = PaymentRequest::new(Chain::Local, alice.address());
+    let waits = AtomicUsize::new(0);
+    let paid = alice
+        .pay(
+            vec![recipient(&to, Some(1), Some(Destination::FileDownload))],
+            Duration::from_secs(60),
+            |_| {
+                waits.fetch_add(1, Ordering::SeqCst);
+                async {}
+            },
+        )
+        .await;
+    assert!(matches!(paid, Err(Error::Publisher(e)) if e.is_persistence_required()));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(waits.load(Ordering::SeqCst), 0);
+    assert_eq!(alice.history()[0].status, Status::Pending);
+    assert!(alice.wallet().pending_receipt().is_none());
+    let pending = alice.wallet().pending_transaction().unwrap().to_bytes();
+    let anchor = alice.wallet().anchor();
+    drop(alice);
+
+    let reopened = WalletService::open(
+        network,
+        ReqwestTransport::shared(),
+        Box::new(FileStorage::open(path).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened.history()[0].status, Status::Pending);
+    assert_eq!(reopened.wallet().anchor(), anchor);
+    assert_eq!(
+        reopened.wallet().pending_transaction().unwrap().to_bytes(),
+        pending
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A vRPC's invalid consistency proof says nothing about a valid courier

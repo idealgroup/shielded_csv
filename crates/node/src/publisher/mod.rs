@@ -134,6 +134,9 @@ pub enum SubmitError {
     /// longer be admissible when its bundle is ingested, or the queue is
     /// full. Resend later.
     Backlogged,
+    /// Ephemeral signed history is full. Operator action is required; retrying
+    /// later cannot free this capacity and restarting would lose local state.
+    PersistenceRequired,
 }
 
 /// The sigils a publisher accepted that no ingested block holds yet, by
@@ -952,7 +955,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                 + queued * glass_core::claim::sigil::SIGIL_BYTES
                 + blocks * glass_core::ledger::batch::BLOCK_OVERHEAD;
             if projected > self.memory_history_limit {
-                return Err(SubmitError::Backlogged);
+                return Err(SubmitError::PersistenceRequired);
             }
         }
         // The bundles ingested before this sigil's: the one in flight, then
@@ -2116,6 +2119,87 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
+    /// Incompatible caches need no migrations: refusing them must preserve
+    /// the signed source records, and removing only the cache must recover
+    /// exactly the same blocks, batch bytes, broadcast handles and queue.
+    #[tokio::test]
+    async fn incompatible_index_rebuilds_from_the_retained_log_without_resigning() {
+        use glass_core::testing::{sigil_anchored, test_publisher, test_validator};
+        for version in [Some(0), Some(1), Some(2), Some(99), None] {
+            let base = std::env::temp_dir().join(format!(
+                "glass-index-rebuild-{}-{}",
+                std::process::id(),
+                version.map_or_else(|| "corrupt".to_owned(), |v| v.to_string())
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            let log_dir = base.join("log");
+            let da = MemoryDa::default();
+            let mut publisher = sequencing_publisher(&da, &base.join("ledger"), &log_dir);
+            publisher.submit(sigil(1)).unwrap();
+            let first = publisher.sequence().unwrap();
+            let handles = publisher.flush().await.unwrap();
+            publisher.submit(sigil_anchored(2, first.root)).unwrap();
+            let second = publisher.sequence().unwrap();
+            let pending = sigil_anchored(3, second.root);
+            publisher.submit(pending).unwrap();
+            let config = publisher.validator.lock().unwrap().config().to_owned();
+            let expected_blocks = publisher.sequenced_blocks(None, 10);
+            let expected_batches = publisher.watched();
+            let carried = publisher.bundle_carried_by(&handles[0]).unwrap();
+            let signed_log = std::fs::read(log_dir.join(LOG_FILE)).unwrap();
+            let signed_queue = std::fs::read(log_dir.join(QUEUE_FILE)).unwrap();
+            drop(publisher);
+
+            let cache = log_dir.join("publisher-index.sqlite");
+            if let Some(version) = version {
+                let db = rusqlite::Connection::open(&cache).unwrap();
+                db.pragma_update(None, "user_version", version).unwrap();
+                drop(db);
+            } else {
+                std::fs::write(&cache, b"corrupt cache").unwrap();
+            }
+            let original_cache = std::fs::read(&cache).unwrap();
+            let mut refused = Publisher::with_ledger(
+                da.clone(),
+                self::config(8),
+                test_publisher(),
+                share(Ledger::<Pruned>::new(config)),
+            )
+            .sequencing_with(test_validator());
+            assert!(refused.persist(&log_dir).is_err());
+            drop(refused);
+            assert_eq!(std::fs::read(&cache).unwrap(), original_cache);
+            assert_eq!(std::fs::read(log_dir.join(LOG_FILE)).unwrap(), signed_log);
+            assert_eq!(
+                std::fs::read(log_dir.join(QUEUE_FILE)).unwrap(),
+                signed_queue
+            );
+
+            // Explicit operator recovery, with every connection closed: the
+            // signed log and queue remain in place while only the derived
+            // cache is removed. A fresh ledger must recover from those bytes.
+            std::fs::remove_file(&cache).unwrap();
+            let mut recovered = sequencing_publisher(&da, &base.join("recovered-ledger"), &log_dir);
+            assert!(recovered.replayed_log_events > 0);
+            assert_eq!(root(&recovered), second.root);
+            assert_eq!(recovered.queue, vec![pending]);
+            assert_eq!(recovered.sequenced_blocks(None, 10), expected_blocks);
+            assert_eq!(recovered.watched(), expected_batches);
+            assert_eq!(recovered.bundle_carried_by(&handles[0]), Some(carried));
+            assert_eq!(std::fs::read(log_dir.join(LOG_FILE)).unwrap(), signed_log);
+            assert_eq!(
+                std::fs::read(log_dir.join(QUEUE_FILE)).unwrap(),
+                signed_queue
+            );
+            let third = recovered.sequence().unwrap();
+            assert_eq!(third.ordinal, 3);
+            assert_eq!(third.sigils, vec![pending]);
+            assert_eq!(recovered.sequenced_blocks(Some(3), 2)[0].block, second);
+            drop(recovered);
+            std::fs::remove_dir_all(base).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn ephemeral_history_budget_reserves_and_sequences_every_admitted_sigil() {
         use glass_core::testing::{test_publisher, test_validator};
@@ -2133,7 +2217,10 @@ mod tests {
         let first = publisher.submit(sigil(1)).unwrap();
         publisher.submit(sigil(2)).unwrap();
         let third = publisher.submit(sigil(3)).unwrap();
-        assert_eq!(publisher.submit(sigil(4)), Err(SubmitError::Backlogged));
+        assert_eq!(
+            publisher.submit(sigil(4)),
+            Err(SubmitError::PersistenceRequired)
+        );
         assert_eq!(publisher.pending(), 3);
         assert_eq!(
             publisher.submit(sigil(1)),
@@ -2147,7 +2234,10 @@ mod tests {
             Ok(third),
             "remaining queue still owns its reservation"
         );
-        assert_eq!(publisher.submit(sigil(4)), Err(SubmitError::Backlogged));
+        assert_eq!(
+            publisher.submit(sigil(4)),
+            Err(SubmitError::PersistenceRequired)
+        );
         assert_eq!(publisher.sequence().unwrap().sigils, vec![sigil(3)]);
         assert_eq!(
             publisher.memory_history_bytes,
@@ -2160,12 +2250,15 @@ mod tests {
             Err(SubmitError::Spent),
             "the history cap must not hide an already-sequenced publication on retry"
         );
-        assert_eq!(publisher.submit(sigil(4)), Err(SubmitError::Backlogged));
+        assert_eq!(
+            publisher.submit(sigil(4)),
+            Err(SubmitError::PersistenceRequired)
+        );
         publisher.flush().await.unwrap();
         scan(&mut publisher, 0);
         assert_eq!(
             publisher.submit(sigil(4)),
-            Err(SubmitError::Backlogged),
+            Err(SubmitError::PersistenceRequired),
             "posting is not permission to retain unbounded signed history"
         );
     }

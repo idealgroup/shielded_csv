@@ -16,7 +16,7 @@
 // DA blocks since), and opening one lays out the batch that carries it, or
 // the block alone until one does.
 
-import { refreshBlockPages, publicationPosition, rawBatchNotice } from "./explorer-data.js";
+import { refreshBlockPages, publicationPosition, rawBatchNotice, bundleParts, sigilParts } from "./explorer-data.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from "motion/react";
@@ -59,9 +59,6 @@ function stateLabel(block) {
       return null;
   }
 }
-
-// A little-endian integer of `bytes` bytes as hex, as it is encoded.
-const le = (n, bytes) => BigInt(n).toString(16).padStart(bytes * 2, "0").match(/../g).reverse().join("");
 
 async function get(path) {
   const res = await fetch(`${API}${path}`);
@@ -296,65 +293,6 @@ const OPS = {
   OP_ENDIF: "Closes the branch.",
 };
 
-// The payload's own parts, in order. Another account's sigil shows its first
-// bytes; this browser's own are shown field by field. A bundle (L1
-// sequencing) is the publisher's key and signature, then its anchor groups; a
-// batch (validator sequencing) is its tag and count, then each block as
-// `blockParts` lays it out; a block alone is one the validator signed that
-// no batch carries yet, with no framing around it.
-function bundleParts(payload, mine) {
-  if (payload.kind === "batch") {
-    return [
-      { key: "batch", text: payload.tag, title: "Batch tag", meaning: "Marks a batch of the validator's blocks, so it can never be read as a bundle." },
-      { key: "count", text: le(payload.count, 2), title: "Block count", meaning: "How many consecutive blocks this batch carries." },
-      ...payload.blocks.flatMap((block) => blockParts(block, mine)),
-    ];
-  }
-  if (payload.kind === "block") return blockParts(payload, mine);
-  const bundle = payload;
-  const parts = [
-    { key: "publisher", hex: bundle.publisher, title: "Publisher key", meaning: "The publisher that signed this bundle." },
-    { key: "signature", hex: bundle.signature, title: "Bundle signature", meaning: "The publisher's signature over the whole bundle." },
-  ];
-  bundle.groups.forEach((group, g) => {
-    parts.push({ key: `anchor-${g}`, hex: group.anchor, title: "Anchor", meaning: "The ledger root these sigils were made against." });
-    parts.push({ key: `count-${g}`, text: group.count.toString(16).padStart(2, "0"), title: "Sigil count", meaning: "How many sigils share this anchor." });
-    group.sigils.forEach((sigil) => parts.push(...sigilTokens(sigil, mine, false)));
-  });
-  return parts;
-}
-
-// One sigil as its tokens: another account's by its first bytes, this
-// browser's own field by field. In a bundle the anchor is its group's, shown
-// once before the group; in a block each sigil carries its own (`anchored`).
-function sigilTokens(sigil, mine, anchored) {
-  if (!mine.has(sigil.nullifier)) {
-    const whole = sigil.nullifier + sigil.commitment + (anchored ? sigil.anchor : "") + sigil.signature;
-    return [{ key: `o-${sigil.nullifier}`, hex: whole, head: 6, tail: 0, title: "Another account's sigil", meaning: "Its key, state commitment and signature: nothing in them says whose it is." }];
-  }
-  return [
-    { key: `n-${sigil.nullifier}`, hex: sigil.nullifier, title: "Your sigil's nullifier", meaning: "The key your account spent: it can never be spent again." },
-    { key: `c-${sigil.nullifier}`, hex: sigil.commitment, title: "Your state commitment", meaning: "Hides your account's new state." },
-    ...(anchored ? [{ key: `a-${sigil.nullifier}`, hex: sigil.anchor, title: "Anchor", meaning: "The ledger root your sigil was made against." }] : []),
-    { key: `s-${sigil.nullifier}`, hex: sigil.signature, title: "Your sigil's signature", meaning: "Your account's signature with the spent key." },
-  ];
-}
-
-// A validator-sequenced block as it is encoded in a batch: ordinal,
-// publisher, sigil count, the sigils (each key, commitment, anchor and
-// signature), the root and the validator's signature over it.
-function blockParts(block, mine) {
-  const o = block.ordinal;
-  return [
-    { key: `ord-${o}`, text: le(block.ordinal, 8), title: `Block ${formatDigits(block.ordinal)}`, meaning: "The ordinal encoded in the block. Raw DA decoding alone does not establish acceptance." },
-    { key: `pub-${o}`, hex: block.publisher, title: "Publisher key", meaning: "The publisher that submitted this block's sigils." },
-    { key: `cnt-${o}`, text: le(block.count, 2), title: "Sigil count", meaning: "How many sigils this block holds." },
-    ...block.sigils.flatMap((sigil) => sigilTokens(sigil, mine, true)),
-    { key: `root-${o}`, hex: block.root, title: "Ledger root", meaning: "The claimed ledger root after this block. Raw DA decoding does not verify its signature or acceptance." },
-    { key: `sig-${o}`, hex: block.signature, title: "Validator's signature", meaning: "Claimed validator signature bytes. Raw DA decoding does not verify them." },
-  ];
-}
-
 // A transaction's publication (a bundle or a batch) as the DA chain carried
 // it, read by the node, or a validator-sequenced block no batch carries yet;
 // null when the node finds none. An annex holds the bundle after two
@@ -364,7 +302,7 @@ function blockParts(block, mine) {
 function Publication({ bundle, mine }) {
   if (bundle === null) return <p className="mt-2.5 text-[12px]">Publication not held by this node</p>;
   const framing = framingParts(bundle);
-  const parts = bundleParts(bundle, mine);
+  const parts = bundleParts(bundle, mine, formatDigits);
   if (bundle.carrier === "witness") {
     return (
       <>
@@ -416,31 +354,6 @@ function Parts({ parts, trailing }) {
       {trailing && <span className="self-center pl-1 font-sans text-[11.5px] tabular-nums">{trailing}</span>}
     </div>
   );
-}
-
-// The sigils a payload holds: a bundle's groups', a batch's blocks', or a
-// block's own.
-function payloadSigils(payload) {
-  if (!payload) return [];
-  if (payload.kind === "batch") return payload.blocks.flatMap((block) => block.sigils);
-  if (payload.kind === "block") return payload.sigils;
-  return payload.groups.flatMap((group) => group.sigils);
-}
-
-// One of this wallet's sigils as its parts: the key it spends, alone until
-// it is in a block, then, from the payload that carries it, the anchor it
-// was made against, its state commitment and its signature's two halves.
-function sigilParts(nullifier, payload) {
-  const key = { key: "key", hex: nullifier, title: "Your spent key", meaning: "The one-time key your account spent (the nullifier): it can never be spent again." };
-  const sigil = payloadSigils(payload).find((s) => s.nullifier === nullifier);
-  if (!sigil) return [key];
-  return [
-    { key: "anchor", hex: sigil.anchor, title: "Anchor", meaning: "The ledger root your sigil was made against." },
-    key,
-    { key: "commitment", hex: sigil.commitment, title: "Your state commitment", meaning: "Hides your account's new state." },
-    { key: "nonce", hex: sigil.signature.slice(0, 64), title: "Signature nonce (R)", meaning: "The first half of the signature: the x-coordinate of its one-time nonce's public point." },
-    { key: "s", hex: sigil.signature.slice(64), title: "Signature (s)", meaning: "The second half, which only the spent key could make for this nonce." },
-  ];
 }
 
 // One transaction: its id, whether it carries one of this wallet's sigils,
@@ -676,6 +589,7 @@ function Yours({ mine, blocks, pending, focus }) {
               <AnimatePresence initial={false}>
                 {open === n && ready(n) && (
                   <Collapse key="sigil">
+                    {rawBatchNotice(bundles[pathOf(n)]) && <p className="mt-2 text-[12px]">{rawBatchNotice(bundles[pathOf(n)])}</p>}
                     <Parts parts={sigilParts(n, bundles[pathOf(n)])} />
                   </Collapse>
                 )}

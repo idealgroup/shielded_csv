@@ -12,6 +12,8 @@ const RECONCILE_ABOVE_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM batches WHERE m
 const RECONCILE_ANY_QUERY: &str =
     "SELECT EXISTS(SELECT 1 FROM batches WHERE max_landing IS NOT NULL)";
 
+const INDEX_FORMAT: u32 = 3;
+
 pub(super) struct Index(Connection);
 fn io<T>(result: rusqlite::Result<T>) -> io::Result<T> {
     result.map_err(|e| io::Error::other(format!("publisher index: {e}")))
@@ -45,52 +47,34 @@ impl Index {
     pub fn open(dir: &Path) -> io::Result<Self> {
         let mut db = io(Connection::open(dir.join("publisher-index.sqlite")))?;
         let version: u32 = io(db.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
-        if version > 3 {
+        let initialized: bool = io(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%')",
+            [],
+            |r| r.get(0),
+        ))?;
+        if (initialized && version != INDEX_FORMAT) || (!initialized && version != 0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "unsupported publisher index schema",
+                "incompatible derived publisher index; retain bundles.jsonl and queue.bin, and rebuild only the index from that audit log (never discard the signed log or queue)",
             ));
         }
-        io(db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
-            CREATE TABLE IF NOT EXISTS progress (id INTEGER PRIMARY KEY CHECK(id=1), offset INTEGER NOT NULL);
-            INSERT OR IGNORE INTO progress VALUES (1,0);
-            CREATE TABLE IF NOT EXISTS blocks (ordinal INTEGER PRIMARY KEY, body BLOB NOT NULL, batch TEXT);
-            CREATE INDEX IF NOT EXISTS unposted ON blocks(batch,ordinal);
-            CREATE TABLE IF NOT EXISTS sigils (body BLOB PRIMARY KEY) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS batches (id INTEGER PRIMARY KEY, bid TEXT UNIQUE, body BLOB, handles TEXT NOT NULL DEFAULT '[]', landed TEXT NOT NULL DEFAULT '[]', ingested INTEGER NOT NULL DEFAULT 0, on_chain INTEGER NOT NULL DEFAULT 1);
-            CREATE INDEX IF NOT EXISTS watched_active ON batches(id) WHERE ingested=0 OR on_chain=0;
-            CREATE TABLE IF NOT EXISTS carriers(handle TEXT PRIMARY KEY, batch INTEGER NOT NULL);"))?;
-        if version < 3 {
+        io(db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;"))?;
+        if !initialized {
+            // Only create the current derived schema. Signed events and the
+            // pending queue remain the sources of truth, never migration inputs.
             let tx = io(db.transaction())?;
-            // Legacy keys preserved a serializer's property order. Rebuild
-            // just the handle metadata once, without loading batch bodies.
-            io(tx.execute("DELETE FROM carriers", []))?;
-            {
-                let mut statement = io(tx.prepare("SELECT id,handles FROM batches ORDER BY id"))?;
-                let mut rows = io(statement.query([]))?;
-                while let Some(row) = io(rows.next())? {
-                    let batch: i64 = io(row.get(0))?;
-                    let handles: String = io(row.get(1))?;
-                    let handles: Vec<serde_json::Value> =
-                        serde_json::from_str(&handles).map_err(io::Error::other)?;
-                    for handle in handles {
-                        io(tx.execute(
-                            "INSERT OR REPLACE INTO carriers(handle,batch) VALUES (?,?)",
-                            params![carrier_key(&handle)?, batch],
-                        ))?;
-                    }
-                }
-            }
-            if version < 2 {
-                io(tx.execute_batch(
-                    "ALTER TABLE batches ADD COLUMN max_landing INTEGER;
-                    UPDATE batches SET max_landing=(SELECT MAX(value) FROM json_each(landed));",
-                ))?;
-            }
-            io(tx.execute_batch("PRAGMA user_version=3;"))?;
+            io(tx.execute_batch("CREATE TABLE progress (id INTEGER PRIMARY KEY CHECK(id=1), offset INTEGER NOT NULL);
+                INSERT INTO progress VALUES (1,0);
+                CREATE TABLE blocks (ordinal INTEGER PRIMARY KEY, body BLOB NOT NULL, batch TEXT);
+                CREATE INDEX unposted ON blocks(batch,ordinal);
+                CREATE TABLE sigils (body BLOB PRIMARY KEY) WITHOUT ROWID;
+                CREATE TABLE batches (id INTEGER PRIMARY KEY, bid TEXT UNIQUE, body BLOB, handles TEXT NOT NULL DEFAULT '[]', landed TEXT NOT NULL DEFAULT '[]', ingested INTEGER NOT NULL DEFAULT 0, on_chain INTEGER NOT NULL DEFAULT 1, max_landing INTEGER);
+                CREATE INDEX watched_active ON batches(id) WHERE ingested=0 OR on_chain=0;
+                CREATE INDEX landed_height ON batches(max_landing) WHERE max_landing IS NOT NULL;
+                CREATE TABLE carriers(handle TEXT PRIMARY KEY, batch INTEGER NOT NULL);"))?;
+            io(tx.pragma_update(None, "user_version", INDEX_FORMAT))?;
             io(tx.commit())?;
         }
-        io(db.execute_batch("CREATE INDEX IF NOT EXISTS landed_height ON batches(max_landing) WHERE max_landing IS NOT NULL;"))?;
         Ok(Self(db))
     }
     pub fn offset(&self) -> io::Result<u64> {
@@ -403,22 +387,15 @@ mod tests {
     use super::*;
     use crate::da::memory::MemoryHandle;
 
-    fn legacy_index(tag: &str, version: u32) -> (std::path::PathBuf, String, MemoryHandle) {
-        let dir = std::env::temp_dir().join(format!(
-            "glass-publisher-index-{tag}-{}",
-            std::process::id()
-        ));
+    fn populated_index(tag: &str) -> (std::path::PathBuf, String, MemoryHandle) {
+        let dir = std::env::temp_dir().join(format!("glass-index-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let db = Connection::open(dir.join("publisher-index.sqlite")).unwrap();
-        // This is the old schema, including its superseded non-partial index.
-        db.execute_batch("CREATE TABLE batches (id INTEGER PRIMARY KEY, bid TEXT UNIQUE, body BLOB, handles TEXT NOT NULL DEFAULT '[]', landed TEXT NOT NULL DEFAULT '[]', ingested INTEGER NOT NULL DEFAULT 0, on_chain INTEGER NOT NULL DEFAULT 1);
-            CREATE INDEX watched ON batches(ingested,on_chain);
-            CREATE TABLE carriers(handle TEXT PRIMARY KEY, batch INTEGER NOT NULL);").unwrap();
+        let index = Index::open(&dir).unwrap();
         let string_handle = "txid containing \\\"quotes\\\" and Unicode 硬币".to_string();
         let object_handle = MemoryHandle {
-            height: 42,
-            hash: [9; 32],
+            height: 4,
+            hash: [4; 32],
         };
         let handles = [
             serde_json::to_string(&vec![string_handle.clone()]).unwrap(),
@@ -426,24 +403,18 @@ mod tests {
             serde_json::to_string(&vec![string_handle.clone()]).unwrap(),
         ];
         for (i, (handles, landed)) in handles.iter().zip(["[10,3]", "[]", "[4]"]).enumerate() {
-            db.execute("INSERT INTO batches(id,bid,body,handles,landed,ingested,on_chain) VALUES (?,?,?,?,?,1,1)",
-                params![i + 1, hex::encode([i as u8;32]), vec![i as u8], handles, landed]).unwrap();
+            index.0.execute("INSERT INTO batches(id,bid,body,handles,landed,ingested,on_chain,max_landing) VALUES (?,?,?,?,?,1,1,?)",params![i+1,hex::encode([i as u8;32]),vec![i as u8],handles,landed, [Some(10),None,Some(4)][i]]).unwrap();
         }
-        if version >= 1 {
-            // Version 1 already maintained carrier keys on each broadcast.
-            for (handle, batch) in [
-                (serde_json::to_string(&string_handle).unwrap(), 3),
-                (serde_json::to_string(&object_handle).unwrap(), 2),
-            ] {
-                db.execute("INSERT INTO carriers VALUES (?,?)", params![handle, batch])
-                    .unwrap();
-            }
+        for (handle, batch) in [
+            (carrier_key(&string_handle).unwrap(), 3),
+            (carrier_key(&object_handle).unwrap(), 2),
+        ] {
+            index
+                .0
+                .execute("INSERT INTO carriers VALUES (?,?)", params![handle, batch])
+                .unwrap();
         }
-        if version >= 2 {
-            db.execute_batch("ALTER TABLE batches ADD COLUMN max_landing INTEGER; UPDATE batches SET max_landing=(SELECT MAX(value) FROM json_each(landed));").unwrap();
-        }
-        db.pragma_update(None, "user_version", version).unwrap();
-        drop(db);
+        drop(index);
         (dir, string_handle, object_handle)
     }
 
@@ -457,68 +428,50 @@ mod tests {
     }
 
     #[test]
-    fn legacy_schema_migration_backfills_string_and_object_carriers_and_landing_maxima() {
-        for version in [0, 1, 2] {
-            let (dir, string_handle, object_handle) =
-                legacy_index(&format!("migration-{version}"), version);
-            let index = Index::open(&dir).unwrap();
+    fn incompatible_and_corrupt_indices_are_refused_without_mutating_any_state() {
+        for version in [0, 1, 2, 99] {
+            let (dir, _, _) = populated_index(&format!("refuse-{version}"));
+            let log = dir.join(LOG_FILE);
+            let queue = dir.join(QUEUE_FILE);
+            std::fs::write(&log, b"signed audit log must survive").unwrap();
+            std::fs::write(&queue, b"pending signed state must survive").unwrap();
+            let path = dir.join("publisher-index.sqlite");
+            let db = Connection::open(&path).unwrap();
+            db.pragma_update(None, "user_version", version).unwrap();
+            drop(db);
+            let before = std::fs::read(&path).unwrap();
+            let error = Index::open(&dir)
+                .err()
+                .expect("incompatible cache must be refused");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("derived publisher index"));
+            assert!(error.to_string().contains("audit log"));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
             assert_eq!(
-                index.carried(&string_handle),
-                Some(vec![2]),
-                "latest batch wins a duplicate handle"
+                std::fs::read(&log).unwrap(),
+                b"signed audit log must survive"
             );
             assert_eq!(
-                index.carried(&object_handle),
-                Some(vec![1]),
-                "object field order must match serialized DA handles"
+                std::fs::read(&queue).unwrap(),
+                b"pending signed state must survive"
             );
-            assert!(index.carried(&"missing transaction").is_none());
+            std::fs::write(&path, b"corrupt cache").unwrap();
+            assert!(Index::open(&dir).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"corrupt cache");
             assert_eq!(
-                index
-                    .0
-                    .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
-                    .unwrap(),
-                3
+                std::fs::read(&log).unwrap(),
+                b"signed audit log must survive"
             );
             assert_eq!(
-                index
-                    .0
-                    .query_row("SELECT max_landing FROM batches WHERE id=1", [], |r| r
-                        .get::<_, u32>(0))
-                    .unwrap(),
-                10,
-                "use actual max, not last array element"
+                std::fs::read(&queue).unwrap(),
+                b"pending signed state must survive"
             );
-            assert_eq!(
-                index
-                    .0
-                    .query_row("SELECT max_landing FROM batches WHERE id=2", [], |r| r
-                        .get::<_, Option<
-                        u32,
-                    >>(
-                        0
-                    ))
-                    .unwrap(),
-                None
-            );
-            assert_eq!(
-                index
-                    .0
-                    .query_row("SELECT COUNT(*) FROM carriers", [], |r| r.get::<_, u32>(0))
-                    .unwrap(),
-                2
-            );
-            drop(index);
-            let reopened = Index::open(&dir).unwrap();
-            assert_eq!(reopened.carried(&string_handle), Some(vec![2]));
-            assert_eq!(reopened.carried(&object_handle), Some(vec![1]));
-            drop(reopened);
             std::fs::remove_dir_all(dir).unwrap();
         }
     }
 
     #[test]
-    fn carrier_keys_ignore_recursive_object_member_order_on_broadcast_and_migration() {
+    fn carrier_keys_ignore_recursive_object_member_order_on_broadcast_and_reopen() {
         #[derive(Serialize)]
         struct Left {
             z: u32,
@@ -536,7 +489,7 @@ mod tests {
             serde_json::to_string(&right).unwrap()
         );
         assert_eq!(carrier_key(&left).unwrap(), carrier_key(&right).unwrap());
-        let (dir, _, _) = legacy_index("canonical-carriers", 2);
+        let (dir, _, _) = populated_index("canonical-carriers");
         let db = Connection::open(dir.join("publisher-index.sqlite")).unwrap();
         db.execute(
             "INSERT INTO batches(id,bid,body,handles) VALUES (4,?,X'04',?)",
@@ -548,10 +501,19 @@ mod tests {
         .unwrap();
         drop(db);
         let mut index = Index::open(&dir).unwrap();
+        index
+            .apply::<serde_json::Value>(
+                Event::Broadcast {
+                    bid: hex::encode([4; 32]),
+                    handle: serde_json::to_value(&left).unwrap(),
+                },
+                0,
+            )
+            .unwrap();
         assert_eq!(
             index.carried(&right),
             Some(vec![4]),
-            "migrate property order before indexed lookup"
+            "indexed lookup ignores member order"
         );
         let first: std::collections::HashMap<String, serde_json::Value> = [
             ("nested".into(), serde_json::json!({"z":2,"a":1})),
@@ -591,7 +553,7 @@ mod tests {
 
     #[test]
     fn production_hot_queries_use_carrier_active_and_landing_indexes() {
-        let (dir, string_handle, _) = legacy_index("query-plans", 0);
+        let (dir, string_handle, _) = populated_index("query-plans");
         let index = Index::open(&dir).unwrap();
         // These constants are the exact SQL used by carried(), watched(), and
         // needs_reconcile(), so changing a production query changes this test.
@@ -647,7 +609,7 @@ mod tests {
 
     #[test]
     fn out_of_order_landings_and_reconciliation_maintain_the_indexed_maximum() {
-        let (dir, _, _) = legacy_index("reconcile-max", 0);
+        let (dir, _, _) = populated_index("reconcile-max");
         let mut index = Index::open(&dir).unwrap();
         let bid = hex::encode([0; 32]);
         index

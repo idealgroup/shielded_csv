@@ -1987,8 +1987,11 @@ impl WalletService {
     /// their time ([`Transfer::anchor`]), and links them once the batch
     /// carrying the block has landed and the node indexed it. Best effort,
     /// like the lookups at the ratchet and at receipt; true when a saved link
-    /// changed. Index absence clears orphaned links; transport failure preserves
-    /// them. The node already learnt the nullifiers at the ratchet.
+    /// changed. A successful vRPC answer is authoritative for this display
+    /// metadata, including absence; the archive is used only when the vRPC
+    /// lookup fails or returns unusable data. Both lookups failing preserves
+    /// a saved link.
+    /// The node already learnt the nullifiers at the ratchet.
     async fn link_landed_publications(&mut self, proofs: &Proofs) -> (bool, bool) {
         if self.network.consensus.sequencing != Sequencing::Validator {
             return (false, false);
@@ -2387,21 +2390,11 @@ impl WalletService {
     }
 
     /// The DA transaction carrying the sigil with `nullifier`, from the
-    /// vRPC's index or the archive's. A link is a convenience, so a node
-    /// that cannot answer — offline, or on a DA layer without
-    /// transactions — leaves it unset rather than failing the flow.
+    /// vRPC's index, falling back to the archive only when that lookup fails
+    /// or returns unusable data. A link is a convenience, so a node that
+    /// cannot answer leaves it unset rather than failing the flow.
     async fn locate_publication(proofs: &Proofs, nullifier: &Nullifier) -> Option<String> {
-        if let Ok(Some(location)) = proofs.vrpc.publication(nullifier).await
-            && is_txid(&location.txid)
-        {
-            return Some(location.txid);
-        }
-        let location = proofs.archive.as_ref()?.publication(nullifier).await;
-        location
-            .ok()
-            .flatten()
-            .map(|l| l.txid)
-            .filter(|txid| is_txid(txid))
+        Self::publication_link(proofs, nullifier).await.flatten()
     }
 
     // Outer None means the lookup failed: preserve any saved location.
@@ -2417,42 +2410,28 @@ impl WalletService {
                 Some(_) => None,
                 None => Some(None),
             });
-        if matches!(primary, Some(Some(_))) {
+        if primary.is_some() {
             return primary;
         }
-        let Some(archive) = &proofs.archive else {
-            return primary;
-        };
-        let secondary =
-            archive
-                .publication(nullifier)
-                .await
-                .ok()
-                .and_then(|location| match location {
-                    Some(location) if is_txid(&location.txid) => Some(Some(location.txid)),
-                    Some(_) => None,
-                    None => Some(None),
-                });
-        merge_publication_links(primary, secondary)
+        proofs
+            .archive
+            .as_ref()?
+            .publication(nullifier)
+            .await
+            .ok()
+            .and_then(|location| match location {
+                Some(location) if is_txid(&location.txid) => Some(Some(location.txid)),
+                Some(_) => None,
+                None => Some(None),
+            })
     }
 
     /// The DA transaction carrying the sender's block, when unambiguous.
     async fn locate_sender_publication(&self, anchor: &StateRoot) -> Option<String> {
         let proofs = self.proofs().ok()??;
-        let block = match proofs.vrpc.publications_at(anchor).await {
-            Ok(Some(block)) => Some(block),
-            _ => proofs
-                .archive
-                .as_ref()?
-                .publications_at(anchor)
-                .await
-                .ok()
-                .flatten(),
-        }?;
-        match block.txids.as_slice() {
-            [txid] if is_txid(txid) => Some(txid.clone()),
-            _ => None,
-        }
+        Self::sender_publication_link(&proofs, anchor)
+            .await
+            .flatten()
     }
 
     async fn sender_publication_link(
@@ -2473,14 +2452,16 @@ impl WalletService {
             .await
             .ok()
             .and_then(usable);
-        if matches!(primary, Some(Some(_))) {
+        if primary.is_some() {
             return primary;
         }
-        let Some(archive) = &proofs.archive else {
-            return primary;
-        };
-        let secondary = archive.publications_at(anchor).await.ok().and_then(usable);
-        merge_publication_links(primary, secondary)
+        proofs
+            .archive
+            .as_ref()?
+            .publications_at(anchor)
+            .await
+            .ok()
+            .and_then(usable)
     }
 
     /// The spec's coin proof for a sent payment: the coin, its opening in
@@ -2702,20 +2683,6 @@ impl WalletService {
         self.backup_due = true;
         self.backup_too_large = false;
         Ok(())
-    }
-}
-
-// Any configured source may supply a usable location. Clearing requires
-// every configured source to answer with no usable location; a failed lookup
-// cannot turn another source's absence into evidence of orphaning.
-fn merge_publication_links(
-    primary: Option<Option<String>>,
-    secondary: Option<Option<String>>,
-) -> Option<Option<String>> {
-    match (primary, secondary) {
-        (Some(Some(txid)), _) | (_, Some(Some(txid))) => Some(Some(txid)),
-        (Some(None), Some(None)) => Some(None),
-        _ => None,
     }
 }
 

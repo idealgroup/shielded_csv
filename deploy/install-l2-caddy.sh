@@ -6,6 +6,12 @@ config_dir=${2:-/etc/caddy}
 caddy=${CADDY_BIN:-/usr/local/bin/caddy}
 exec 9>"${CADDY_LOCK_FILE:-/run/lock/glasscoins-caddy.lock}"
 flock 9
+# Main installation and activation happen in separate SSH phases. Its saved
+# generation must stay coherent until activation or rollback finishes.
+if [ -e "${CADDY_ROLLBACK_DIR:-/var/lib/caddy-deploy/rollback}" ] || [ -e "${CADDY_RESTART_MARKER:-/etc/caddy/restart-required}" ]; then
+  echo "main Caddy deployment is pending; finish or recover it before deploying L2" >&2
+  exit 1
+fi
 systemctl is-active --quiet caddy || { echo "Caddy must already be running" >&2; exit 1; }
 [ -f "$config_dir/Caddyfile" ] || exit 1
 if [ "$(systemctl show -p CanReload --value caddy)" != yes ] || [ ! -S "${CADDY_ADMIN_SOCK:-/run/caddy/admin.sock}" ]; then

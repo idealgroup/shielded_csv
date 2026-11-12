@@ -517,8 +517,14 @@ seeks to that offset and streams only subsequent complete events. It checks the
 ledger's tip against the indexed signed root, applies missing consecutive
 blocks, and reconciles only the bounded pending queue through indexed exact
 sigil lookups. A missing derived index is rebuilt by streaming the full event
-log. A rebuilt ledger still replays all missing signed blocks: rebuilding
-history necessarily costs work proportional to that history. An unterminated
+log. The derived SQLite cache accepts only schema 3; older or unknown schemas
+are refused without changing the cache, signed audit log or queue. An unreadable
+SQLite header also refuses startup. Stop the node before removing only `publisher-index.sqlite` and its SQLite WAL/SHM
+companions to rebuild the cache from the retained `bundles.jsonl`. Preserve
+`queue.bin` and the audit log throughout; the cache cannot replace either.
+There are no migrations from older cache schemas. A rebuilt ledger still
+replays all missing signed blocks: rebuilding history necessarily costs work
+proportional to that history. An unterminated
 log tail is discarded; a missing committed prefix or conflicting signed block
 refuses startup. Keep the audit log and queue during any reset.
 
@@ -529,8 +535,10 @@ most the requested count, releasing the publisher mutex between requests.
 Constructing and resending an active batch still reads its complete bytes.
 Ephemeral validator publishers reserve space for every admitted queued sigil
 and stop accepting new work before their encoded signed-body history exceeds
-8 MiB. Already admitted work can still sequence; signed history is never dropped
-to make room. This is a demo limit: configure a data directory for a network
+8 MiB. Further new submissions return `507 persistence-required`, an operator
+action rather than a transient backlog; wallets retain the signed pending
+transaction and do not retry automatically. Already admitted work can still
+sequence; signed history is never dropped to make room. This is a demo limit: configure a data directory for a network
 that must keep progressing. Persisted validators use the disk index instead.
 The index, audit log and history grow on disk. Watched-batch queries use a partial
 index containing only active batches, and carrier lookups use a unique serialized

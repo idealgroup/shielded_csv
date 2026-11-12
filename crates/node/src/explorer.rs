@@ -542,6 +542,7 @@ struct GroupView {
 
 #[derive(Serialize)]
 struct BundleView {
+    verification: &'static str,
     kind: &'static str,
     carrier: Carrier,
     framing: Vec<FramingPart>,
@@ -610,6 +611,7 @@ async fn bundle(State(state): State<ExplorerState>, Path(txid): Path<String>) ->
     };
     if let Some(bundle) = decode_bundle(&carried.payload) {
         return Json(BundleView {
+            verification: "not_checked",
             kind: "bundle",
             carrier: carried.carrier,
             framing: carried.framing,
@@ -835,7 +837,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn raw_batch_route_explicitly_reports_unverified_bytes() {
+    async fn raw_bundle_and_batch_routes_explicitly_report_unverified_bytes() {
         use glass_core::ledger::{Ledger, LedgerConfig, Pruned, batch::Batch};
         use glass_core::parameters::Consensus;
         use glass_core::testing::test_validator;
@@ -854,7 +856,13 @@ mod tests {
             blocks: vec![block],
         }
         .encode();
-        for (payload, decodes) in [(payload, true), (vec![BATCH_TAG, 0xff, 0xff], false)] {
+        let raw_bundle =
+            glass_core::claim::sigil::encode_bundle(&test_publisher().sign(vec![sigil(1)]));
+        for (payload, kind) in [
+            (payload, Some("batch")),
+            (raw_bundle, Some("bundle")),
+            (vec![BATCH_TAG, 0xff, 0xff], None),
+        ] {
             let state = ExplorerState {
                 index: PublicationIndex::default(),
                 marker: String::new(),
@@ -875,7 +883,7 @@ mod tests {
                 })),
             };
             let response = bundle(State(state), Path("tx".into())).await;
-            if !decodes {
+            if kind.is_none() {
                 assert_eq!(response.status(), StatusCode::NOT_FOUND);
                 continue;
             }
@@ -883,6 +891,7 @@ mod tests {
                 .await
                 .unwrap();
             let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["kind"], kind.unwrap());
             assert_eq!(value["verification"], "not_checked");
             assert!(value.get("state").is_none());
         }

@@ -629,7 +629,7 @@ async fn link_refresh_remains_fair_across_reopen_and_reorganisation() {
 }
 
 #[tokio::test]
-async fn archive_links_survive_a_missing_vrpc_location_and_lookup_outage() {
+async fn primary_index_absence_clears_lagging_archive_links_and_survives_reopen() {
     let dir = std::env::temp_dir().join(format!(
         "glass-archive-link-fallback-{}",
         std::process::id()
@@ -638,8 +638,10 @@ async fn archive_links_survive_a_missing_vrpc_location_and_lookup_outage() {
     let da = MemoryDa::default();
     da.mine(vec![]);
     let mut node = ValidatorNode::start(&da, &dir).await;
-    // Independent services can have different publication coverage. The
-    // vRPC supplies valid proofs but has no indexed historical carriers.
+    // The independent vRPC supplies valid proofs and an empty location index.
+    // While its link endpoints are unavailable, the archive supplies links.
+    let primary_offline = Arc::new(AtomicBool::new(true));
+    let primary_availability = primary_offline.clone();
     let ledger = node.ledger.clone();
     let vrpc = Arc::new(Mutex::new(FullVrpc::with_ledger(
         VrpcConfig {
@@ -649,16 +651,35 @@ async fn archive_links_survive_a_missing_vrpc_location_and_lookup_outage() {
         },
         ledger.clone(),
     )));
-    let (vrpc_url, task) = serve(glass_node::vrpc::router(
-        vrpc,
-        PublicationIndex::default(),
-        Attestations::local(validator_key(), ValidatorLedger::Full(ledger)),
-    ))
+    let (vrpc_url, task) = serve(
+        glass_node::vrpc::router(
+            vrpc,
+            PublicationIndex::default(),
+            Attestations::local(validator_key(), ValidatorLedger::Full(ledger)),
+        )
+        .layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let primary_availability = primary_availability.clone();
+                async move {
+                    if request.uri().path().starts_with("/publication")
+                        && primary_availability.load(Ordering::SeqCst)
+                    {
+                        return axum::response::IntoResponse::into_response(
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        );
+                    }
+                    next.run(request).await
+                }
+            },
+        )),
+    )
     .await;
     node.network.vrpc = Some(vrpc_url);
     node.servers.push(task);
-    let mut alice = create_wallet(&node.network, &dir.join("alice.bin")).await;
-    let mut bob = create_wallet(&node.network, &dir.join("bob.bin")).await;
+    let alice_key = dir.join("alice.bin");
+    let bob_key = dir.join("bob.bin");
+    let mut alice = create_wallet(&node.network, &alice_key).await;
+    let mut bob = create_wallet(&node.network, &bob_key).await;
     alice.mint(Value(10)).await.unwrap();
     let id = pay(&mut alice, &mut bob, 3, &node).await;
     node.flush().await;
@@ -669,19 +690,79 @@ async fn archive_links_survive_a_missing_vrpc_location_and_lookup_outage() {
         wallet.update_ledger_state().await.unwrap();
         assert_eq!(wallet.history()[0].txid, Some(fake_txid(1)));
     }
-    // One source's absence plus another source's failure cannot clear a
-    // link. Only positive absence from both configured services clears it.
-    node.index.rewind_after(0).unwrap();
+    // Neither endpoint answering says nothing about the saved link.
     node.links_offline.store(true, Ordering::SeqCst);
     for wallet in [&mut alice, &mut bob] {
         wallet.update_ledger_state().await.unwrap();
         assert_eq!(wallet.history()[0].txid, Some(fake_txid(1)));
     }
     node.links_offline.store(false, Ordering::SeqCst);
+    // The DA carrier is orphaned. The vRPC now answers absence, while the
+    // lagging archive still has its old positive location. The primary's
+    // explicit answer must clear both the sender and receiver display links.
+    da.reorg(0);
+    node.publisher.lock().await.reorganised(0);
+    primary_offline.store(false, Ordering::SeqCst);
+    let states: Vec<_> = [&alice, &bob]
+        .into_iter()
+        .map(|wallet| {
+            (
+                wallet.balance(),
+                wallet.history()[0].status,
+                wallet.wallet().anchor(),
+            )
+        })
+        .collect();
     for wallet in [&mut alice, &mut bob] {
         wallet.update_ledger_state().await.unwrap();
         assert!(wallet.history()[0].txid.is_none());
     }
+    assert!(
+        node.index.publication(&nullifier.0).is_some(),
+        "archive still lags"
+    );
+    drop((alice, bob));
+    let mut alice = open_wallet(&node.network, &alice_key).await;
+    let mut bob = open_wallet(&node.network, &bob_key).await;
+    for (wallet, (balance, status, anchor)) in [&mut alice, &mut bob].into_iter().zip(states) {
+        assert!(wallet.history()[0].txid.is_none(), "clear was persisted");
+        wallet.update_ledger_state().await.unwrap();
+        assert!(
+            wallet.history()[0].txid.is_none(),
+            "archive cannot reintroduce it"
+        );
+        assert_eq!(wallet.history()[0].status, status);
+        assert_eq!(wallet.balance(), balance);
+        assert_eq!(wallet.wallet().anchor(), anchor);
+    }
+
+    // Initial ratchet/receive lookups use the same authority rule. Even a
+    // positive archive location must not override a successful primary 404.
+    let to = PaymentRequest::new(Chain::Local, bob.new_address().await.unwrap());
+    alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
+    alice.publish().await.unwrap();
+    node.publisher.lock().await.sequence();
+    node.flush().await;
+    node.scan(&da, 1, &mut []).await;
+    let nullifier = alice.wallet().pending_sigil().unwrap().nullifier();
+    assert!(node.index.publication(&nullifier.0).is_some());
+    assert!(matches!(
+        alice.ratchet().await.unwrap(),
+        glass_wallet::service::RatchetOutcome::Landed(_)
+    ));
+    let sent = alice.history().last().unwrap();
+    assert!(sent.txid.is_none());
+    let id = sent.id;
+    let Delivered::Download(proof) = alice.deliver(id, Destination::FileDownload).await.unwrap()
+    else {
+        panic!("the payment's proof is handed back");
+    };
+    bob.receive(glass_wallet::service::Origin::Handoff(
+        glass_wallet::service::Handoff::Proof(proof),
+    ))
+    .await
+    .unwrap();
+    assert!(bob.history().last().unwrap().txid.is_none());
     drop((alice, bob));
     node.stop().await;
     std::fs::remove_dir_all(dir).unwrap();

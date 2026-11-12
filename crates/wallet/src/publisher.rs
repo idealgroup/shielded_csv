@@ -69,6 +69,13 @@ impl ClientError {
         matches!(self, ClientError::Rejected { status: 429, .. })
     }
 
+    /// Whether an ephemeral publisher requires operator action to retain more
+    /// signed history. This is permanent capacity exhaustion, not retryable
+    /// congestion; the wallet keeps its pending signed transaction.
+    pub fn is_persistence_required(&self) -> bool {
+        matches!(self, ClientError::Rejected { status: 507, message } if message.starts_with("persistence-required"))
+    }
+
     /// Whether the publisher rejected the transaction with
     /// `422 Unprocessable Entity` — its anchor is older than the ledger's
     /// last `A` roots, so no block will ever accept it. The wallet must
@@ -162,5 +169,32 @@ impl PublisherClient {
             });
         }
         serde_json::from_slice(&res.body).map_err(|_| ClientError::Malformed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistence_required_is_distinct_from_retryable_publisher_rejections() {
+        let error=ClientError::Rejected {status:507,message:"persistence-required: configure durable publisher storage without discarding signed state".into()};
+        assert!(error.is_persistence_required());
+        assert!(!error.is_backlogged());
+        assert!(!error.is_unknown_anchor());
+        assert!(!error.is_stale_anchor());
+        assert!(!error.is_in_ledger());
+        assert!(
+            error
+                .to_string()
+                .contains("configure durable publisher storage")
+        );
+        assert!(
+            !ClientError::Rejected {
+                status: 429,
+                message: "backlogged".into()
+            }
+            .is_persistence_required()
+        );
     }
 }

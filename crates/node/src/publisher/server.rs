@@ -146,6 +146,7 @@ fn submit_error_status(e: SubmitError) -> StatusCode {
         SubmitError::StaleAnchor => StatusCode::UNPROCESSABLE_ENTITY,
         SubmitError::Spent | SubmitError::Conflict => StatusCode::CONFLICT,
         SubmitError::Backlogged => StatusCode::TOO_MANY_REQUESTS,
+        SubmitError::PersistenceRequired => StatusCode::INSUFFICIENT_STORAGE,
     }
 }
 
@@ -165,5 +166,91 @@ fn submit_error_message(e: SubmitError) -> &'static str {
         SubmitError::Backlogged => {
             "backlogged: the queue is too long for this anchor to stay admissible; resend later"
         }
+        SubmitError::PersistenceRequired => {
+            "persistence-required: ephemeral validator signed-history capacity is exhausted; configure durable publisher storage without discarding signed state"
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::da::memory::MemoryDa;
+    use crate::publisher::PublisherConfig;
+    use glass_core::ledger::{Ledger, LedgerConfig, share};
+    use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE, Sequencing};
+    use glass_core::testing::{sigil, test_publisher, test_validator};
+    use glass_core::transaction::TxProof;
+
+    async fn submit(
+        publisher: &SharedPublisher<MemoryDa>,
+        transaction: &Transaction,
+    ) -> (StatusCode, Vec<u8>) {
+        let response = submit_tx(
+            State(AppState {
+                publisher: publisher.clone(),
+            }),
+            Bytes::from(transaction.to_bytes()),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        (status, body.to_vec())
+    }
+
+    #[tokio::test]
+    async fn ephemeral_capacity_has_a_permanent_http_error_without_revoking_admissions() {
+        let config = PublisherConfig {
+            max_bundle_size: 1,
+            max_queue: 10,
+            uniqueness_window: 200,
+            max_anchor_age: MAX_ANCHOR_AGE,
+        };
+        let ledger = Ledger::<Pruned>::new(LedgerConfig {
+            consensus: Consensus::new(MAX_ANCHOR_AGE, 200).with_sequencing(Sequencing::Validator),
+            publisher: Some(test_publisher().public()),
+            validator: Some(test_validator().public()),
+            ..LedgerConfig::new(200)
+        });
+        let mut publisher =
+            Publisher::with_ledger(MemoryDa::default(), config, test_publisher(), share(ledger))
+                .sequencing_with(test_validator());
+        publisher.memory_history_limit =
+            glass_core::claim::sigil::SIGIL_BYTES + glass_core::ledger::batch::BLOCK_OVERHEAD;
+        let shared = Arc::new(Mutex::new(publisher));
+        let admitted = Transaction::new(sigil(1), TxProof);
+        let refused = Transaction::new(sigil(2), TxProof);
+        let receipt = submit(&shared, &admitted).await;
+        assert_eq!(receipt.0, StatusCode::OK);
+        assert_eq!(receipt.1.len(), 64);
+        assert_eq!(submit(&shared, &admitted).await, receipt);
+        let (status, reason) = submit(&shared, &refused).await;
+        assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(
+            reason,
+            submit_error_message(SubmitError::PersistenceRequired).as_bytes()
+        );
+        {
+            let mut publisher = shared.lock().await;
+            assert_eq!(publisher.queue, vec![admitted.sigil]);
+            assert_eq!(publisher.sequence().unwrap().sigils, vec![admitted.sigil]);
+        }
+        let spent = submit(&shared, &admitted).await;
+        assert_eq!(spent.0, StatusCode::CONFLICT);
+        assert!(spent.1.starts_with(b"in-ledger:"));
+        assert_eq!(
+            submit(&shared, &refused).await.0,
+            StatusCode::INSUFFICIENT_STORAGE,
+            "sequencing cannot free signed history, so resend later is not useful"
+        );
+
+        let mut transient = Publisher::new(MemoryDa::default(), config, test_publisher());
+        transient.config.max_queue = 0;
+        let (status, reason) = submit(&Arc::new(Mutex::new(transient)), &refused).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(reason.starts_with(b"backlogged:"));
     }
 }
