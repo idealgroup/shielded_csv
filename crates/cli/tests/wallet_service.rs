@@ -3569,6 +3569,193 @@ async fn pending_delivery_save_failure_keeps_confirmation_and_event_retryable() 
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A P2WPKH output script: `OP_0 <20 bytes>`.
+fn p2wpkh(byte: u8) -> Vec<u8> {
+    let mut script = vec![0x00, 0x14];
+    script.extend_from_slice(&[byte; 20]);
+    script
+}
+
+/// A withdrawal end to end: the wallet checks the bridge's policy, pays a
+/// coin to a withdrawal commitment, publishes, and hands the bridge the
+/// claim pending the sigil; the bridge completes the proof itself once the
+/// sigil lands and records the payout once the block has depth; the wallet
+/// learns the outcome from the bridge and keeps it in its keyfile.
+#[tokio::test]
+async fn a_withdrawal_is_claimed_and_paid_through_the_bridge() {
+    use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy, verify_acknowledgement};
+    use glass_node::bridge::{Bridge, BridgeConfig, ClaimState};
+    use glass_wallet::WithdrawalOutcome;
+
+    let mut nodes = Nodes::start().await;
+    let bridge_key = BridgeKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap());
+    let bridge = Arc::new(
+        Bridge::open(
+            BridgeConfig {
+                key: bridge_key.clone(),
+                // L1 sequencing: the publisher signs receipts.
+                receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                depth: 1,
+                policy: WithdrawalPolicy::default(),
+            },
+            nodes.vrpc.clone(),
+            nodes.index.clone(),
+            None,
+        )
+        .unwrap(),
+    );
+    nodes.network.bridge = Some(spawn_router(glass_node::bridge::router(bridge.clone())).await);
+    nodes.network.bridge_key = Some(bridge_key.public().0);
+
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(10_000)).await.unwrap();
+
+    // Refused by the bridge's policy before any coin is made: a legacy
+    // script, and an amount below the minimum.
+    let p2pkh = [&[0x76, 0xa9, 0x14][..], &[1u8; 20], &[0x88, 0xac]].concat();
+    assert!(matches!(
+        alice
+            .withdraw(p2pkh, Value(5_000), Duration::ZERO, |_| async {})
+            .await,
+        Err(Error::Policy(_))
+    ));
+    assert!(matches!(
+        alice
+            .withdraw(p2wpkh(1), Value(500), Duration::ZERO, |_| async {})
+            .await,
+        Err(Error::Policy(_))
+    ));
+    assert!(alice.history().is_empty());
+    assert_eq!(alice.balance(), Value(10_000));
+
+    // Withdrawn: published, and claimed pending the sigil since the receipt
+    // is held. The wallet could go offline here.
+    let withdrawn = alice
+        .withdraw(p2wpkh(1), Value(5_000), Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(withdrawn.id, 0);
+    assert_eq!(withdrawn.script, p2wpkh(1));
+    assert!(withdrawn.ratcheted.is_none());
+    let acknowledged = withdrawn.acknowledged.expect("claimed with the receipt");
+    assert!(acknowledged.new);
+    assert_eq!(acknowledged.key, withdrawn.key);
+    assert!(verify_acknowledgement(
+        &bridge_key.public(),
+        &withdrawn.key,
+        &acknowledged.acknowledgement
+    ));
+    assert_eq!(alice.balance(), Value(5_000));
+    assert_eq!(alice.history()[0].status, Status::Delivered);
+    assert_eq!(
+        alice.history()[0].counterparty,
+        alice.withdrawals()[0].opening.commitment()
+    );
+    assert_eq!(alice.withdrawals()[0].payment, 0);
+    assert!(alice.withdrawals()[0].claimed());
+    assert_eq!(alice.withdrawals()[0].outcome, None);
+    assert_eq!(alice.wallet().withdrawal_key(0), Some(withdrawn.key));
+    let record = bridge.record(&withdrawn.key).unwrap();
+    assert_eq!(record.state, ClaimState::Acknowledged);
+    assert_eq!(record.claim.coin().amount, Value(5_000));
+
+    // Not landed: the bridge waits. Landed and scanned: at depth 1 it
+    // completes the proof from its own ledger and records the payout.
+    assert_eq!(bridge.settle().await.unwrap().waiting, 1);
+    nodes.flush_and_scan().await;
+    let settled = bridge.settle().await.unwrap();
+    assert_eq!(settled.paid, vec![withdrawn.key]);
+    let payouts = bridge.payouts();
+    assert_eq!(payouts.len(), 1);
+    assert_eq!(payouts[0].script, hex::encode(p2wpkh(1)));
+    assert_eq!(payouts[0].value, 5_000);
+    assert_eq!(payouts[0].height, 0);
+
+    // The wallet learns the outcome from the bridge and keeps it; its own
+    // ratchet is independent.
+    let withdrawals = alice.refresh_withdrawals().await.unwrap();
+    assert!(matches!(
+        withdrawals[0].outcome,
+        Some(WithdrawalOutcome::Paid {
+            height: 0,
+            confirmations: 1,
+            ..
+        })
+    ));
+    let RatchetOutcome::Landed(_) = alice.ratchet().await.unwrap() else {
+        panic!("the sigil landed");
+    };
+    assert_eq!(alice.history()[0].status, Status::Delivered);
+
+    // A proof retry of the paid coin returns its stored acknowledgement and
+    // outcome; it neither replaces the claim nor produces another payout.
+    let duplicate = alice.claim_withdrawal(0).await.unwrap();
+    assert!(!duplicate.new);
+    assert!(matches!(
+        duplicate.state,
+        glass_wallet::bridge::ClaimState::Paid { .. }
+    ));
+    assert_eq!(bridge.payouts().len(), 1);
+
+    // The opening and outcome survive the keyfile.
+    let storage = MemoryStorage::new();
+    storage.save(&alice.wallet().to_keyfile()).await.unwrap();
+    let reopened = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened.withdrawals(), alice.withdrawals());
+
+    // A wallet pinning another bridge key refuses the advertised status key, and
+    // one with no bridge configured cannot withdraw at all.
+    let (mut carol, _) = nodes.wallet().await;
+    carol.mint(Value(10_000)).await.unwrap();
+    let other = Network {
+        bridge_key: Some(
+            BridgeKey::new(SecretKey::from_slice(&[4u8; 32]).unwrap())
+                .public()
+                .0,
+        ),
+        ..nodes.network.clone()
+    };
+    let storage = MemoryStorage::new();
+    storage.save(&carol.wallet().to_keyfile()).await.unwrap();
+    let mut carol = WalletService::open(other, ReqwestTransport::shared(), Box::new(storage))
+        .await
+        .unwrap();
+    assert!(matches!(
+        carol
+            .withdraw(p2wpkh(2), Value(5_000), Duration::ZERO, |_| async {})
+            .await,
+        Err(Error::BridgeKeyMismatch)
+    ));
+    assert!(
+        carol.history().is_empty(),
+        "refused before any coin is made"
+    );
+    let (dave, _) = nodes.wallet().await;
+    let storage = MemoryStorage::new();
+    storage.save(&dave.wallet().to_keyfile()).await.unwrap();
+    let mut dave = WalletService::open(
+        Network {
+            bridge: None,
+            ..nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        dave.withdraw(p2wpkh(3), Value(5_000), Duration::ZERO, |_| async {})
+            .await,
+        Err(Error::MissingConfig(_))
+    ));
+}
+
 #[derive(Clone)]
 struct SavedPendingStorage(Arc<MemoryStorage>);
 impl Storage for SavedPendingStorage {
@@ -3924,6 +4111,291 @@ async fn a_pending_coin_expires_only_after_a_verified_absence_range() {
     assert_eq!(result.rejected, 1);
     assert_eq!(result.pending, 0);
     assert_eq!(bob.balance(), Value(0));
+}
+
+#[tokio::test]
+async fn an_expired_withdrawal_reclaims_after_failure_and_reload_without_another_debit() {
+    use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy};
+    use glass_node::bridge::{Bridge, BridgeConfig};
+    use glass_wallet::WithdrawalOutcome;
+    let mut nodes = Nodes::start().await;
+    let key = BridgeKey::new(SecretKey::from_slice(&[3; 32]).unwrap());
+    let bridge = Arc::new(
+        Bridge::open(
+            BridgeConfig {
+                key: key.clone(),
+                receipt_key: PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap()).public(),
+                depth: 1,
+                policy: WithdrawalPolicy::default(),
+            },
+            nodes.vrpc.clone(),
+            nodes.index.clone(),
+            None,
+        )
+        .unwrap(),
+    );
+    nodes.network.bridge = Some(spawn_router(glass_node::bridge::router(bridge.clone())).await);
+    nodes.network.bridge_key = Some(key.public().0);
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(10_000)).await.unwrap();
+    let withdrawn = alice
+        .withdraw(p2wpkh(23), Value(5_000), Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    let old = *alice.wallet().pending_sigil().unwrap();
+    // Deliberately model a publisher losing its accepted queue. Honest
+    // admission alone does not promise expiry; authenticated history must
+    // establish it before this wallet replaces its signed candidate.
+    {
+        let mut publisher = nodes.publisher.lock().await;
+        *publisher = Publisher::with_ledger(
+            nodes.da.clone(),
+            *publisher.config(),
+            PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap()),
+            publisher.validator().clone(),
+        );
+    }
+    for height in 0..=glass_core::parameters::MAX_ANCHOR_AGE {
+        let root = nodes
+            .vrpc
+            .lock()
+            .await
+            .non_inclusion(Nullifier::RESERVED)
+            .root;
+        nodes
+            .publisher
+            .lock()
+            .await
+            .submit(glass_core::testing::sigil_anchored(
+                95_000 + u128::from(height),
+                root,
+            ))
+            .unwrap();
+        nodes.flush_and_scan().await;
+    }
+    assert_eq!(bridge.settle().await.unwrap().expired, vec![withdrawn.key]);
+    assert!(matches!(
+        alice.refresh_withdrawals().await.unwrap()[0].outcome,
+        Some(WithdrawalOutcome::Expired)
+    ));
+    let storage = SavedPendingStorage(Arc::new(MemoryStorage::new()));
+    storage.save(&alice.wallet().to_keyfile()).await.unwrap();
+    let offline = Network {
+        bridge: Some("http://127.0.0.1:1".into()),
+        ..nodes.network.clone()
+    };
+    let mut retry = WalletService::open(
+        offline,
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        retry.claim_withdrawal(withdrawn.id).await,
+        Err(Error::Bridge(_))
+    ));
+    let replacement = *retry.wallet().pending_sigil().unwrap();
+    assert_ne!(replacement.anchor, old.anchor);
+    assert_eq!(replacement.nullifier(), old.nullifier());
+    assert!(matches!(
+        retry.withdrawals()[0].outcome,
+        Some(WithdrawalOutcome::Expired)
+    ));
+    assert_eq!(retry.balance(), Value(5_000));
+    drop(retry);
+    let mut retry = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retry.wallet().pending_sigil(), Some(&replacement));
+    assert!(retry.claim_withdrawal(withdrawn.id).await.unwrap().new);
+    assert_eq!(retry.withdrawals()[0].outcome, None);
+    assert_eq!(retry.balance(), Value(5_000));
+    assert_eq!(retry.history().len(), 1);
+    drop(retry);
+    let mut retry = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retry.withdrawals()[0].outcome, None);
+    assert!(!retry.claim_withdrawal(withdrawn.id).await.unwrap().new);
+    nodes.flush_and_scan().await;
+    assert_eq!(bridge.settle().await.unwrap().paid, vec![withdrawn.key]);
+    assert!(matches!(
+        retry.refresh_withdrawals().await.unwrap()[0].outcome,
+        Some(WithdrawalOutcome::Paid { .. })
+    ));
+    retry.ratchet().await.unwrap();
+    assert_eq!(retry.balance(), Value(5_000));
+    assert_eq!(bridge.records().len(), 1);
+    assert_eq!(bridge.payouts().len(), 1);
+    assert!(bridge.settle().await.unwrap().paid.is_empty());
+}
+
+/// Claim delivery failures must not turn a published withdrawal into an
+/// anonymous error or prevent ratcheting. Authentication failures stay hard,
+/// with the already-spent payment's recovery handle attached.
+#[tokio::test]
+async fn withdrawal_claim_failures_preserve_the_result_and_ratchet() {
+    use axum::{
+        body::{Body, to_bytes},
+        extract::Request,
+        middleware::{self, Next},
+        response::IntoResponse,
+    };
+    use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy};
+    use glass_node::bridge::{Bridge, BridgeConfig};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for mode in ["offline", "offline-zero", "once", "bad-ack", "wrong-key"] {
+        let mut nodes = Nodes::start().await;
+        let bridge_key = BridgeKey::new(SecretKey::from_slice(&[3; 32]).unwrap());
+        let bridge = Arc::new(
+            Bridge::open(
+                BridgeConfig {
+                    key: bridge_key.clone(),
+                    receipt_key: PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap())
+                        .public(),
+                    depth: 1,
+                    policy: WithdrawalPolicy::default(),
+                },
+                nodes.vrpc.clone(),
+                nodes.index.clone(),
+                None,
+            )
+            .unwrap(),
+        );
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = attempts.clone();
+        let router = glass_node::bridge::router(bridge.clone()).layer(middleware::from_fn(
+            move |request: Request, next: Next| {
+                let count = count.clone();
+                async move {
+                    if request.uri().path() != "/claims" {
+                        return next.run(request).await;
+                    }
+                    let attempt = count.fetch_add(1, Ordering::SeqCst);
+                    if mode.starts_with("offline") || (mode == "once" && attempt == 0) {
+                        return (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            "bridge unavailable",
+                        )
+                            .into_response();
+                    }
+                    let response = next.run(request).await;
+                    if mode == "once" {
+                        return response;
+                    }
+                    let (parts, body) = response.into_parts();
+                    let bytes = to_bytes(body, 64 * 1024).await.unwrap();
+                    let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    if mode == "wrong-key" {
+                        json["key"] = hex::encode([0; 32]).into();
+                    } else {
+                        let wrong = BridgeKey::new(SecretKey::from_slice(&[4; 32]).unwrap());
+                        json["acknowledgement"] =
+                            hex::encode(wrong.acknowledge(&[0; 32]).0.serialize()).into();
+                    }
+                    axum::response::Response::from_parts(
+                        parts,
+                        Body::from(serde_json::to_vec(&json).unwrap()),
+                    )
+                }
+            },
+        ));
+        nodes.network.bridge = Some(spawn_router(router).await);
+        nodes.network.bridge_key = Some(bridge_key.public().0);
+        let storage = SavedPendingStorage(Arc::new(MemoryStorage::new()));
+        let (mut alice, _) = WalletService::create(
+            nodes.network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(storage.clone()),
+        )
+        .await
+        .unwrap();
+        alice.mint(Value(10_000)).await.unwrap();
+        let network = nodes.network.clone();
+        let nodes = Arc::new(Mutex::new(nodes));
+        let result = alice
+            .withdraw(
+                p2wpkh(29),
+                Value(5_000),
+                Duration::from_secs(if mode == "offline-zero" { 0 } else { 5 }),
+                |_| {
+                    let nodes = nodes.clone();
+                    async move {
+                        nodes.lock().await.flush_and_scan().await;
+                    }
+                },
+            )
+            .await;
+        let id = 0;
+        let key = alice.wallet().withdrawal_key(id).unwrap();
+        match mode {
+            "offline" | "offline-zero" | "once" => {
+                let withdrawn = result.unwrap();
+                assert_eq!(withdrawn.id, id);
+                assert_eq!(withdrawn.key, key);
+                assert_eq!(
+                    withdrawn.ratcheted.is_some(),
+                    mode != "offline-zero",
+                    "claim failure skipped ratcheting"
+                );
+                assert_eq!(withdrawn.acknowledged.is_some(), mode == "once");
+                assert_eq!(withdrawn.claim_error.is_some(), mode.starts_with("offline"));
+                assert_eq!(
+                    attempts.load(Ordering::SeqCst),
+                    if mode == "offline-zero" { 1 } else { 2 }
+                );
+            }
+            _ => {
+                let error = result.unwrap_err();
+                let message = error.to_string();
+                assert!(message.contains("already recorded"));
+                assert!(message.contains(&hex::encode(key)));
+                assert!(message.contains("do not repeat withdraw"));
+                let Error::WithdrawalAfterSpend {
+                    id: saved_id,
+                    key: saved_key,
+                    cause,
+                } = error
+                else {
+                    panic!("missing post-spend context");
+                };
+                assert_eq!(saved_id, id);
+                assert_eq!(saved_key, key);
+                assert!(matches!(
+                    (mode, *cause),
+                    ("bad-ack", Error::BadAcknowledgement) | ("wrong-key", Error::WrongClaim)
+                ));
+            }
+        }
+        assert_eq!(alice.wallet().ratchet_pending(), mode == "offline-zero");
+        assert_eq!(alice.balance(), Value(5_000));
+        assert_eq!(alice.history().len(), 1);
+        drop(alice);
+        let mut reopened =
+            WalletService::open(network, ReqwestTransport::shared(), Box::new(storage))
+                .await
+                .unwrap();
+        assert_eq!(reopened.balance(), Value(5_000));
+        assert_eq!(reopened.wallet().withdrawal_key(id), Some(key));
+        assert_eq!(reopened.wallet().ratchet_pending(), mode == "offline-zero");
+        if mode.starts_with("offline") {
+            assert!(matches!(
+                reopened.claim_withdrawal(id).await,
+                Err(Error::Bridge(_))
+            ));
+            assert_eq!(reopened.history().len(), 1);
+        }
+    }
 }
 
 async fn open_saved_wallet(network: Network, keyfile: &[u8]) -> WalletService {
@@ -4624,4 +5096,491 @@ async fn sweep_reports_success_when_completed_delivery_recovers_a_failed_pending
             .delivered
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A rejected submission and a lost response after acceptance both leave one
+/// persisted withdrawal. Recover its exact signed state instead of spending again.
+#[tokio::test]
+async fn withdrawal_publication_errors_keep_the_existing_payment_recoverable() {
+    use axum::{
+        extract::Request,
+        middleware::{self, Next},
+        response::IntoResponse,
+    };
+    use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy};
+    use glass_node::bridge::{Bridge, BridgeConfig};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for (accepted, status) in [(false, 502), (true, 502), (false, 429), (false, 503)] {
+        let mut nodes = Nodes::start().await;
+        let fail = Arc::new(AtomicBool::new(true));
+        nodes.network.publisher = spawn_router(
+            glass_node::publisher::server::router(nodes.publisher.clone()).layer(
+                middleware::from_fn(move |request: Request, next: Next| {
+                    let fail = fail.clone();
+                    async move {
+                        if request.uri().path() == "/tx" && fail.swap(false, Ordering::SeqCst) {
+                            if accepted {
+                                next.run(request).await;
+                            }
+                            return (
+                                axum::http::StatusCode::from_u16(status).unwrap(),
+                                "submit response unavailable",
+                            )
+                                .into_response();
+                        }
+                        next.run(request).await
+                    }
+                }),
+            ),
+        )
+        .await;
+        let key = BridgeKey::new(SecretKey::from_slice(&[3; 32]).unwrap());
+        let bridge = Arc::new(
+            Bridge::open(
+                BridgeConfig {
+                    key: key.clone(),
+                    receipt_key: PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap())
+                        .public(),
+                    depth: 1,
+                    policy: WithdrawalPolicy::default(),
+                },
+                nodes.vrpc.clone(),
+                nodes.index.clone(),
+                None,
+            )
+            .unwrap(),
+        );
+        nodes.network.bridge = Some(spawn_router(glass_node::bridge::router(bridge.clone())).await);
+        nodes.network.bridge_key = Some(key.public().0);
+        let storage = SavedPendingStorage(Arc::new(MemoryStorage::new()));
+        let (mut alice, _) = WalletService::create(
+            nodes.network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(storage.clone()),
+        )
+        .await
+        .unwrap();
+        alice.mint(Value(10_000)).await.unwrap();
+        let error = alice
+            .withdraw(p2wpkh(30), Value(5_000), Duration::ZERO, |_| async {})
+            .await
+            .unwrap_err();
+        let withdrawal_key = alice.wallet().withdrawal_key(0).unwrap();
+        let message = error.to_string();
+        assert!(
+            message.contains("already recorded"),
+            "missing post-spend context"
+        );
+        assert!(message.contains(&hex::encode(withdrawal_key)));
+        assert!(message.contains("do not repeat withdraw"));
+        assert!(message.contains("wallet publish"));
+        let Error::WithdrawalAfterSpend { id, key, cause } = error else {
+            panic!("publication failure omitted the existing withdrawal's recovery handle");
+        };
+        assert_eq!(id, 0);
+        assert_eq!(key, withdrawal_key);
+        assert!(matches!(
+            (status, *cause),
+            (502, Error::Publisher(_))
+                | (429, Error::PublisherBacklogged)
+                | (503, Error::PublisherBehind)
+        ));
+        let pending = *alice.wallet().pending_sigil().unwrap();
+        drop(alice);
+
+        let mut retry = WalletService::open(
+            nodes.network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(storage),
+        )
+        .await
+        .unwrap();
+        assert_eq!(retry.balance(), Value(5_000));
+        assert_eq!(retry.history().len(), 1);
+        assert_eq!(retry.wallet().withdrawal_key(id), Some(key));
+        assert_eq!(retry.wallet().pending_sigil(), Some(&pending));
+        assert!(retry.publish().await.unwrap().resubmitted);
+        assert_eq!(retry.wallet().pending_sigil(), Some(&pending));
+        nodes.flush_and_scan().await;
+        assert!(matches!(
+            retry.ratchet().await.unwrap(),
+            RatchetOutcome::Landed(_)
+        ));
+        retry.claim_withdrawal(id).await.unwrap();
+        assert_eq!(bridge.settle().await.unwrap().paid, vec![key]);
+        retry.refresh_withdrawals().await.unwrap();
+        assert_eq!(retry.balance(), Value(5_000));
+        assert_eq!(retry.history().len(), 1);
+        assert_eq!(bridge.payouts().len(), 1);
+        assert_eq!(bridge.payouts()[0].value, 5_000);
+    }
+}
+
+/// The bridge pays after accepting a claim whose acknowledgement was lost.
+/// Pending and completed retries must recover its stored outcome after reload.
+#[tokio::test]
+async fn a_paid_withdrawal_recovers_after_a_lost_acknowledgement_and_reload() {
+    use axum::{
+        extract::Request,
+        middleware::{self, Next},
+        response::IntoResponse,
+    };
+    use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy};
+    use glass_node::bridge::{Bridge, BridgeConfig};
+    use glass_wallet::WithdrawalOutcome;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // A failed persistence attempt must not consume the delivery notification.
+    #[derive(Clone)]
+    struct FailNextSave {
+        inner: SavedPendingStorage,
+        fail: Arc<AtomicBool>,
+    }
+    impl Storage for FailNextSave {
+        fn load(
+            &self,
+        ) -> glass_wallet::transport::BoxFuture<
+            '_,
+            Result<Option<Vec<u8>>, glass_wallet::storage::StorageError>,
+        > {
+            self.inner.load()
+        }
+        fn save<'a>(
+            &'a self,
+            bytes: &'a [u8],
+        ) -> glass_wallet::transport::BoxFuture<'a, Result<(), glass_wallet::storage::StorageError>>
+        {
+            Box::pin(async move {
+                if self.fail.swap(false, Ordering::SeqCst) {
+                    return Err(
+                        std::io::Error::other("controlled bridge claim save failure").into(),
+                    );
+                }
+                self.inner.save(bytes).await
+            })
+        }
+        fn describe(&self) -> String {
+            "controlled bridge claim storage".into()
+        }
+    }
+
+    for completed in [false, true] {
+        let mut nodes = Nodes::start().await;
+        let notifications = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let subscribe = |wallet: &mut WalletService| {
+            let notifications = notifications.clone();
+            wallet.subscribe(Box::new(move |event| {
+                if matches!(event, Event::PaymentDelivered(_)) {
+                    notifications.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        };
+        let key = BridgeKey::new(SecretKey::from_slice(&[3; 32]).unwrap());
+        let bridge = Arc::new(
+            Bridge::open(
+                BridgeConfig {
+                    key: key.clone(),
+                    receipt_key: PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap())
+                        .public(),
+                    depth: 1,
+                    policy: WithdrawalPolicy::default(),
+                },
+                nodes.vrpc.clone(),
+                nodes.index.clone(),
+                None,
+            )
+            .unwrap(),
+        );
+        let lose_ack = Arc::new(AtomicBool::new(true));
+        let tampered_field = Arc::new(std::sync::Mutex::new(None::<&str>));
+        let tamper = tampered_field.clone();
+        let router = glass_node::bridge::router(bridge.clone()).layer(middleware::from_fn(
+            move |request: Request, next: Next| {
+                let lose_ack = lose_ack.clone();
+                let tamper = tamper.clone();
+                async move {
+                    let is_claim = request.uri().path() == "/claims";
+                    let response = next.run(request).await;
+                    if is_claim
+                        && response.status().is_success()
+                        && lose_ack.swap(false, Ordering::SeqCst)
+                    {
+                        return (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            "lost acknowledgement",
+                        )
+                            .into_response();
+                    }
+                    let field = *tamper.lock().unwrap();
+                    if is_claim
+                        && response.status().is_success()
+                        && let Some(field) = field
+                    {
+                        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                            .await
+                            .unwrap();
+                        let mut body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        body["payout"][field] = match field {
+                            "key" => hex::encode([42u8; 32]).into(),
+                            "script" => hex::encode(p2wpkh(42)).into(),
+                            "value" => 1.into(),
+                            _ => unreachable!(),
+                        };
+                        return axum::Json(body).into_response();
+                    }
+                    response
+                }
+            },
+        ));
+        nodes.network.bridge = Some(spawn_router(router).await);
+        nodes.network.bridge_key = Some(key.public().0);
+        let storage = FailNextSave {
+            inner: SavedPendingStorage(Arc::new(MemoryStorage::new())),
+            fail: Arc::new(AtomicBool::new(false)),
+        };
+        let (mut alice, _) = WalletService::create(
+            nodes.network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(storage.clone()),
+        )
+        .await
+        .unwrap();
+        subscribe(&mut alice);
+        alice.mint(Value(10_000)).await.unwrap();
+        let result = alice
+            .withdraw(p2wpkh(31), Value(5_000), Duration::ZERO, |_| async {})
+            .await
+            .unwrap();
+        assert!(result.acknowledged.is_none());
+        assert!(result.claim_error.is_some());
+        assert!(!alice.withdrawals()[0].claimed());
+        nodes.flush_and_scan().await;
+        assert_eq!(bridge.settle().await.unwrap().paid, vec![result.key]);
+        let paid_record = bridge.record(&result.key).unwrap();
+        if completed {
+            alice.ratchet().await.unwrap();
+        }
+        drop(alice);
+
+        let mut retry = WalletService::open(
+            nodes.network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(storage.clone()),
+        )
+        .await
+        .unwrap();
+        subscribe(&mut retry);
+        assert_eq!(notifications.load(Ordering::SeqCst), 0);
+        assert!(!retry.withdrawals()[0].claimed());
+        let before = storage.load().await.unwrap();
+        for field in ["key", "script", "value"] {
+            *tampered_field.lock().unwrap() = Some(field);
+            assert!(matches!(
+                retry.claim_withdrawal(result.id).await,
+                Err(Error::WrongPayout)
+            ));
+            assert!(!retry.withdrawals()[0].claimed());
+            assert_eq!(retry.withdrawals()[0].outcome, None);
+            assert_eq!(storage.load().await.unwrap(), before);
+            assert_eq!(bridge.payouts().len(), 1);
+        }
+        assert_eq!(notifications.load(Ordering::SeqCst), 0);
+        *tampered_field.lock().unwrap() = None;
+        storage.fail.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            retry.claim_withdrawal(result.id).await,
+            Err(Error::Storage(_))
+        ));
+        assert!(!retry.history()[0].handoff_delivered);
+        assert_eq!(storage.load().await.unwrap(), before);
+        assert_eq!(notifications.load(Ordering::SeqCst), 0);
+        let recovered = retry.claim_withdrawal(result.id).await.unwrap();
+        assert!(!recovered.new);
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+        assert_eq!(recovered.key, result.key);
+        assert_eq!(recovered.acknowledgement, paid_record.acknowledgement);
+        assert!(matches!(
+            recovered.state,
+            glass_wallet::bridge::ClaimState::Paid { .. }
+        ));
+        assert!(retry.withdrawals()[0].claimed());
+        assert!(matches!(
+            retry.withdrawals()[0].outcome,
+            Some(WithdrawalOutcome::Paid { .. })
+        ));
+        assert_eq!(retry.balance(), Value(5_000));
+        assert_eq!(retry.history().len(), 1);
+        assert_eq!(bridge.record(&result.key).unwrap(), paid_record);
+        assert!(bridge.settle().await.unwrap().paid.is_empty());
+        assert_eq!(bridge.payouts().len(), 1);
+        assert!(!retry.claim_withdrawal(result.id).await.unwrap().new);
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+        drop(retry);
+        let mut reopened = WalletService::open(
+            nodes.network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(storage),
+        )
+        .await
+        .unwrap();
+        assert!(reopened.withdrawals()[0].claimed());
+        assert!(matches!(
+            reopened.withdrawals()[0].outcome,
+            Some(WithdrawalOutcome::Paid { .. })
+        ));
+        assert_eq!(reopened.balance(), Value(5_000));
+        subscribe(&mut reopened);
+        assert!(!reopened.claim_withdrawal(result.id).await.unwrap().new);
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// A bad reply must leave only its own withdrawal retryable, while valid
+/// outcomes before and after it are saved even though refresh returns an error.
+#[tokio::test]
+async fn withdrawal_polling_isolates_invalid_replies_and_checks_payouts() {
+    use axum::{extract::Path, http::StatusCode, response::IntoResponse};
+    use glass_core::claim::withdrawal::{BridgeKey, WithdrawalOpening};
+    use glass_wallet::WithdrawalOutcome;
+
+    let mut nodes = Nodes::start().await;
+    let bridge_key = BridgeKey::new(SecretKey::from_slice(&[3; 32]).unwrap());
+    let other_key = BridgeKey::new(SecretKey::from_slice(&[4; 32]).unwrap());
+    let mut alice = glass_wallet::Wallet::generate(&mut rand::make_rng());
+    alice.mint(Value(30_000)).unwrap();
+    let mut valid = std::collections::HashMap::new();
+    for payment in 0..3 {
+        let script = p2wpkh(payment + 1);
+        let amount = 5_000 + u64::from(payment);
+        alice
+            .withdraw(
+                WithdrawalOpening {
+                    script: script.clone(),
+                    salt: [payment; 32],
+                },
+                Value(amount),
+            )
+            .unwrap();
+        let key = alice.withdrawal_key(u64::from(payment)).unwrap();
+        let acknowledgement = bridge_key.acknowledge(&key);
+        alice.mark_claimed(u64::from(payment), acknowledgement);
+        valid.insert(
+            hex::encode(key),
+            serde_json::json!({
+                "key": hex::encode(key),
+                "acknowledgement": hex::encode(acknowledgement.0.serialize()),
+                "received_at": 0, "state": "paid",
+                "payout": {"key": hex::encode(key), "script": hex::encode(script),
+                    "value": amount, "anchor": hex::encode([0u8; 32]),
+                    "height": 1, "confirmations": 1, "recorded_at": 0}
+            }),
+        );
+    }
+    let responses = Arc::new(std::sync::Mutex::new(valid.clone()));
+    let served = responses.clone();
+    nodes.network.bridge = Some(
+        spawn_router(axum::Router::new().route(
+            "/claims/{key}",
+            axum::routing::get(move |Path(key): Path<String>| {
+                let response = served.lock().unwrap()[&key].clone();
+                async move {
+                    if response.is_null() {
+                        StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    } else {
+                        axum::Json(response).into_response()
+                    }
+                }
+            }),
+        ))
+        .await,
+    );
+    nodes.network.bridge_key = Some(bridge_key.public().0);
+    let original = alice.to_keyfile();
+    for mode in [
+        "wrong-key",
+        "bad-ack",
+        "payout-key",
+        "payout-script",
+        "payout-value",
+        "unavailable",
+        "malformed",
+    ] {
+        for failed in 0..3 {
+            let expected = alice.withdrawal_key(failed).unwrap();
+            let key = hex::encode(expected);
+            let mut invalid = valid[&key].clone();
+            match mode {
+                "wrong-key" => {
+                    invalid["key"] = hex::encode([42u8; 32]).into();
+                    invalid["acknowledgement"] =
+                        hex::encode(bridge_key.acknowledge(&[42u8; 32]).0.serialize()).into();
+                }
+                "bad-ack" => {
+                    invalid["acknowledgement"] =
+                        hex::encode(other_key.acknowledge(&expected).0.serialize()).into()
+                }
+                "payout-key" => invalid["payout"]["key"] = hex::encode([42u8; 32]).into(),
+                "payout-script" => invalid["payout"]["script"] = hex::encode(p2wpkh(42)).into(),
+                "payout-value" => invalid["payout"]["value"] = 1.into(),
+                "unavailable" => invalid = serde_json::Value::Null,
+                "malformed" => invalid = serde_json::json!({}),
+                _ => unreachable!(),
+            }
+            *responses.lock().unwrap() = valid.clone();
+            responses.lock().unwrap().insert(key, invalid);
+            let storage = SavedPendingStorage(Arc::new(MemoryStorage::new()));
+            storage.save(&original).await.unwrap();
+            let mut wallet = WalletService::open(
+                nodes.network.clone(),
+                ReqwestTransport::shared(),
+                Box::new(storage.clone()),
+            )
+            .await
+            .unwrap();
+            let error = wallet.refresh_withdrawals().await.unwrap_err();
+            assert!(matches!(
+                (mode, error),
+                ("wrong-key", Error::WrongClaim)
+                    | ("bad-ack", Error::BadAcknowledgement)
+                    | (
+                        "payout-key" | "payout-script" | "payout-value",
+                        Error::WrongPayout
+                    )
+                    | ("unavailable" | "malformed", Error::Bridge(_))
+            ));
+            for row in wallet.withdrawals() {
+                assert_eq!(
+                    row.outcome.is_none(),
+                    row.payment == failed,
+                    "{mode}, {failed}"
+                );
+            }
+            drop(wallet);
+            let mut reopened = WalletService::open(
+                nodes.network.clone(),
+                ReqwestTransport::shared(),
+                Box::new(storage.clone()),
+            )
+            .await
+            .unwrap();
+            for row in reopened.withdrawals() {
+                assert_eq!(
+                    row.outcome.is_none(),
+                    row.payment == failed,
+                    "saved: {mode}, {failed}"
+                );
+            }
+            // Repair the reply; the failed withdrawal still polls after reload.
+            *responses.lock().unwrap() = valid.clone();
+            let rows = reopened.refresh_withdrawals().await.unwrap();
+            assert!(
+                rows.iter().all(|row| matches!(
+                    row.outcome,
+                    Some(WithdrawalOutcome::Paid { height: 1, .. })
+                ))
+            );
+            assert_eq!(reopened.balance(), Value(14_997));
+        }
+    }
 }

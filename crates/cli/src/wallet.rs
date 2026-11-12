@@ -45,10 +45,12 @@ use clap::{ArgAction, ArgMatches, Args, Subcommand};
 
 use secp256k1::XOnlyPublicKey;
 
+use glass_core::claim::withdrawal::{L1Network, script_of_address};
 use glass_core::ledger::StateRoot;
 use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE, UNIQUENESS_WINDOW};
 use glass_core::resource::value::Value;
 use glass_node::config::Config;
+use glass_wallet::WithdrawalOutcome;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
     Binding, Delivered, Destination, Error, Handoff, Incoming, LedgerStateAdvance, Origin,
@@ -279,6 +281,27 @@ enum Commands {
         payment: String,
         destination: Option<String>,
     },
+    /// Withdraw to an L1 address: pay a coin to a commitment to its output
+    /// script, publish, and hand the bridge the claim — the coin's handoff
+    /// and the opening — as soon as the receipt is held. The bridge completes
+    /// the proof once the sigil lands and records the payout once the block
+    /// has its depth (this demo broadcasts no L1 transaction). The script
+    /// and amount are checked against the bridge's policy before the coin
+    /// is made. `withdrawals` shows where each claim stands.
+    Withdraw {
+        /// A Bitcoin address of the DA chain's network, or a `scriptPubKey`
+        /// as hex.
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        amount: u64,
+        /// Seconds to wait for the sigil's block.
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+    },
+    /// List every withdrawal and ask the bridge where each claim stands; a
+    /// withdrawal whose claim never reached the bridge is claimed now.
+    Withdrawals,
     /// Credit a coin someone sent to this account: from their coin proof —
     /// the string itself or a file holding it — or, without one, every new
     /// proof in this wallet's courier mailboxes.
@@ -376,6 +399,12 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
             destination,
         } => deliver(&mut wallet, &payment, destination.as_deref()).await,
         Commands::Receive { proof } => receive(&mut wallet, proof.as_deref()).await,
+        Commands::Withdraw {
+            to,
+            amount,
+            timeout,
+        } => withdraw(&mut wallet, &to, amount, timeout).await,
+        Commands::Withdrawals => withdrawals(&mut wallet).await,
         Commands::History => {
             history(&wallet);
             Ok(())
@@ -785,6 +814,143 @@ async fn deliver(
     };
     let delivered = wallet.deliver(transfer.id, destination).await?;
     print_delivered(transfer.id, &delivered);
+    Ok(())
+}
+
+/// The L1 network addresses are checked against: Mutinynet is a signet;
+/// a local ledger has none, so any network's address is taken.
+fn l1_network(chain: Chain) -> Option<L1Network> {
+    match chain {
+        Chain::Main => Some(L1Network::Bitcoin),
+        Chain::Test => Some(L1Network::Signet),
+        Chain::Local => None,
+    }
+}
+
+async fn withdraw(
+    wallet: &mut WalletService,
+    to: &str,
+    amount: u64,
+    timeout: u64,
+) -> anyhow::Result<()> {
+    let script = script_of_address(to, l1_network(wallet.network().chain))
+        .with_context(|| format!("--to {to}"))?;
+    let withdrawn = wallet
+        .withdraw(
+            script,
+            Value(amount),
+            Duration::from_secs(timeout),
+            tokio::time::sleep,
+        )
+        .await?;
+    let mut out = std::io::stdout();
+    print_published(&mut out, &withdrawn.published)?;
+    println!(
+        "withdrawal {} of {amount} to {}",
+        withdrawn.id,
+        hex::encode(&withdrawn.script)
+    );
+    println!("  key:       {}", hex::encode(withdrawn.key));
+    match &withdrawn.acknowledged {
+        Some(acknowledged) => println!(
+            "  claim:     acknowledged by the bridge ({}); it pays once the sigil's block has \
+             its depth — `withdrawals` to check",
+            state_name(&acknowledged.state)
+        ),
+        None => println!(
+            "  claim:     not with the bridge yet — `withdrawals` claims it once the payment is \
+             published or ratcheted"
+        ),
+    }
+    if let Some(error) = &withdrawn.claim_error {
+        eprintln!(
+            "withdrawal {} is already created and published: {error}; do not repeat withdraw; run `wallet withdrawals` to retry this claim",
+            withdrawn.id
+        );
+    }
+    match &withdrawn.ratcheted {
+        Some(ratcheted) => println!(
+            "ratcheted on {} at root {}",
+            ratcheted.nullifier,
+            hex::encode(ratcheted.anchored_at.digest())
+        ),
+        None => println!(
+            "published, not on the ledger after {timeout}s; run `ratchet` once it lands, \
+             and `withdrawals` to retry or check the claim"
+        ),
+    }
+    println!("  balance:   {}", wallet.balance().0);
+    Ok(())
+}
+
+fn state_name(state: &glass_wallet::bridge::ClaimState) -> &'static str {
+    match state {
+        glass_wallet::bridge::ClaimState::Acknowledged => "acknowledged",
+        glass_wallet::bridge::ClaimState::Paid { .. } => "paid",
+        glass_wallet::bridge::ClaimState::Expired => "expired",
+        glass_wallet::bridge::ClaimState::Rejected { .. } => "rejected",
+    }
+}
+
+async fn withdrawals(wallet: &mut WalletService) -> anyhow::Result<()> {
+    // Learn expiry before choosing retries. The service proves a pending
+    // candidate dead and re-signs before claiming its replacement.
+    wallet.refresh_withdrawals().await?;
+    let unclaimed: Vec<u64> = wallet
+        .withdrawals()
+        .iter()
+        .filter(|w| {
+            !matches!(
+                w.outcome,
+                Some(glass_wallet::WithdrawalOutcome::Paid { .. })
+            )
+        })
+        .map(|w| w.payment)
+        .collect();
+    for payment in unclaimed {
+        match wallet.claim_withdrawal(payment).await {
+            Ok(_) => eprintln!("withdrawal {payment}: claim handed to the bridge"),
+            Err(e) => eprintln!("withdrawal {payment}: not claimed ({e})"),
+        }
+    }
+    let withdrawals = wallet.refresh_withdrawals().await?;
+    if withdrawals.is_empty() {
+        println!("no withdrawals yet");
+    }
+    for w in withdrawals {
+        let transfer = wallet
+            .history()
+            .iter()
+            .find(|t| t.id == w.payment)
+            .cloned()
+            .context("a withdrawal's payment is in the history")?;
+        let standing = match (&w.outcome, w.claimed()) {
+            (
+                Some(WithdrawalOutcome::Paid {
+                    height,
+                    confirmations,
+                    ..
+                }),
+                _,
+            ) => format!("paid (recorded at DA height {height}, {confirmations} confirmations)"),
+            (Some(WithdrawalOutcome::Expired), _) => {
+                "expired: no retained inclusion; retry with a later handoff or completed proof"
+                    .to_string()
+            }
+            (Some(WithdrawalOutcome::Rejected(reason)), _) => format!("rejected: {reason}"),
+            (None, true) => "claimed, awaiting the sigil's depth".to_string(),
+            (None, false) => "unclaimed".to_string(),
+        };
+        println!(
+            "{:>3}  {:<8} to {}  {standing}",
+            w.payment,
+            transfer.amount.0,
+            hex::encode(&w.opening.script)
+        );
+        if let Some(key) = wallet.wallet().withdrawal_key(w.payment) {
+            println!("{:>3}  key {}", "", hex::encode(key));
+        }
+    }
     Ok(())
 }
 

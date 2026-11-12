@@ -19,6 +19,7 @@ use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{FullVrpc, VrpcConfig};
 use glass_node::da::memory::MemoryDa;
 use glass_node::da::{NullifierDa, NullifierScanner};
+use glass_node::publications::{PublicationIndex, PublishedBlock};
 use glass_node::publisher::{Publisher, PublisherConfig, server as publisher_server};
 use glass_wallet::Wallet;
 use tokio::sync::Mutex;
@@ -37,6 +38,9 @@ struct Nodes {
     vrpc_url: String,
     validator: String,
     validator_url: String,
+    /// Where each scanned block's publications sit, as the scan loop would
+    /// record them: what a bridge reads a sigil's DA height from.
+    index: PublicationIndex,
     scanned: u32,
 }
 
@@ -62,9 +66,10 @@ impl Nodes {
             },
             PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
         )));
+        let index = PublicationIndex::default();
         let vrpc_url = serve(vrpc_server::router(
             vrpc.clone(),
-            Default::default(),
+            index.clone(),
             Default::default(),
         ))
         .await;
@@ -77,6 +82,7 @@ impl Nodes {
             vrpc_url,
             validator: validator_hex,
             validator_url,
+            index,
             scanned: 0,
         }
     }
@@ -92,11 +98,21 @@ impl Nodes {
             .await
             .commit_block(block.height, [0u8; 32], block.payloads.clone())
             .unwrap();
-        self.vrpc
-            .lock()
-            .await
-            .commit_block(block.height, [0u8; 32], block.payloads)
+        let mut vrpc = self.vrpc.lock().await;
+        vrpc.commit_block(block.height, [0u8; 32], block.payloads.clone())
             .unwrap();
+        let indexed = PublishedBlock::scanned(
+            block.height,
+            [0u8; 32],
+            block
+                .payloads
+                .iter()
+                .map(|p| (format!("{:064x}", block.height), p.as_slice())),
+            &*vrpc.ledger().lock().unwrap(),
+        );
+        for indexed in indexed {
+            self.index.record(indexed).unwrap();
+        }
         self.scanned = block.height + 1;
     }
 
@@ -448,6 +464,165 @@ async fn pay_takes_a_group_per_recipient() {
     let (ok, out, err) = glass(&dir, &alice_key, &flags, &["update-ledger-state"]).await;
     assert!(ok, "{err}");
     assert!(out.contains("ledger state"), "{out}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A withdrawal through the binary: `withdraw` checks the bridge's policy,
+/// pays a coin to a withdrawal commitment, publishes and hands the bridge
+/// the claim pending the sigil; `withdrawals` shows it paid once the block
+/// is scanned and the bridge has settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawal_goes_through_the_binary() {
+    use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy};
+    use glass_node::bridge::{self, Bridge, BridgeConfig};
+
+    let mut nodes = Nodes::spawn().await;
+    nodes.filler_block(1).await;
+    let bridge_key = BridgeKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap());
+    let bridge = Arc::new(
+        Bridge::open(
+            BridgeConfig {
+                key: bridge_key.clone(),
+                receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                depth: 1,
+                policy: WithdrawalPolicy::default(),
+            },
+            nodes.vrpc.clone(),
+            nodes.index.clone(),
+            None,
+        )
+        .unwrap(),
+    );
+    let bridge_url = serve(bridge::router(bridge.clone())).await;
+    let mut flags = nodes.flags();
+    flags.extend([
+        "--bridge".to_string(),
+        bridge_url,
+        "--bridge-key".to_string(),
+        hex::encode(bridge_key.public().to_bytes()),
+    ]);
+    let dir = scratch("withdraw");
+    let alice_key = dir.join("alice.bin");
+    let mut rng: rand::rngs::StdRng = rand::make_rng();
+    let mut alice = Wallet::generate(&mut rng);
+    alice.mint(Value(10_000)).unwrap();
+    std::fs::write(&alice_key, alice.to_keyfile()).unwrap();
+
+    // A legacy address fails the bridge's policy before any coin is made;
+    // so does an address of no network at all.
+    let (ok, _, err) = glass(
+        &dir,
+        &alice_key,
+        &flags,
+        &[
+            "withdraw",
+            "--to",
+            "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2",
+            "--amount",
+            "5000",
+        ],
+    )
+    .await;
+    assert!(!ok);
+    assert!(err.contains("would not pay this withdrawal"), "{err}");
+    let (ok, _, err) = glass(
+        &dir,
+        &alice_key,
+        &flags,
+        &["withdraw", "--to", "nonsense", "--amount", "5000"],
+    )
+    .await;
+    assert!(!ok);
+    assert!(err.contains("not a Bitcoin address"), "{err}");
+    assert_eq!(load(&alice_key).balance(), Value(10_000));
+    assert!(load(&alice_key).withdrawals().is_empty());
+
+    // A signet P2WPKH address: the ledger is local, so any network's address
+    // is taken. Published and claimed pending the sigil, no wait.
+    let (ok, out, err) = glass(
+        &dir,
+        &alice_key,
+        &flags,
+        &[
+            "withdraw",
+            "--to",
+            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+            "--amount",
+            "5000",
+            "--timeout",
+            "0",
+        ],
+    )
+    .await;
+    assert!(ok, "{err}");
+    assert!(out.contains("state published"), "{out}");
+    assert!(out.contains("acknowledged by the bridge"), "{out}");
+    assert!(out.contains("not on the ledger after 0s"), "{out}");
+    let saved = load(&alice_key);
+    assert_eq!(saved.balance(), Value(5_000));
+    assert_eq!(saved.withdrawals().len(), 1);
+    assert!(saved.withdrawals()[0].claimed());
+    assert_eq!(bridge.records().len(), 1);
+
+    // Before the block: claimed, awaiting depth.
+    let (ok, out, err) = glass(&dir, &alice_key, &flags, &["withdrawals"]).await;
+    assert!(ok, "{err}");
+    assert!(out.contains("claimed, awaiting the sigil's depth"), "{out}");
+
+    // Model lost publisher queue state, then let authenticated history
+    // prove the old candidate dead. One `withdrawals` command must learn
+    // expiry, re-publish and re-claim, rather than skip the claimed coin.
+    let old = *saved.pending_sigil().unwrap();
+    {
+        let mut publisher = nodes.publisher.lock().await;
+        *publisher = Publisher::with_ledger(
+            nodes.da.clone(),
+            *publisher.config(),
+            PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap()),
+            publisher.validator().clone(),
+        );
+    }
+    for height in 0..=glass_core::parameters::MAX_ANCHOR_AGE {
+        let root = nodes
+            .vrpc
+            .lock()
+            .await
+            .non_inclusion(glass_core::claim::sigil::Nullifier::RESERVED)
+            .root;
+        nodes
+            .publisher
+            .lock()
+            .await
+            .submit(glass_core::testing::sigil_anchored(
+                85_000 + u128::from(height),
+                root,
+            ))
+            .unwrap();
+        nodes.flush_and_scan().await;
+    }
+    assert_eq!(bridge.settle().await.unwrap().expired.len(), 1);
+    let (ok, out, err) = glass(&dir, &alice_key, &flags, &["withdrawals"]).await;
+    assert!(ok, "{err}");
+    assert!(err.contains("claim handed to the bridge"), "{err}");
+    assert!(out.contains("claimed, awaiting the sigil's depth"), "{out}");
+    let retry = load(&alice_key);
+    assert_eq!(retry.withdrawals()[0].outcome, None);
+    assert_ne!(retry.pending_sigil().unwrap().anchor, old.anchor);
+    assert_eq!(retry.balance(), Value(5_000));
+    assert_eq!(retry.history().len(), 1);
+
+    // The block lands and is scanned; the bridge settles at depth 1.
+    nodes.flush_and_scan().await;
+    let settled = bridge.settle().await.unwrap();
+    assert_eq!(settled.paid.len(), 1);
+    let (ok, out, err) = glass(&dir, &alice_key, &flags, &["withdrawals"]).await;
+    assert!(ok, "{err}");
+    assert!(out.contains("paid (recorded at DA height"), "{out}");
+    assert!(out.contains(&hex::encode(settled.paid[0])), "{out}");
+    let (ok, out, err) = glass(&dir, &alice_key, &flags, &["ratchet"]).await;
+    assert!(ok, "{err}");
+    assert!(out.contains("ratcheted"), "{out}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

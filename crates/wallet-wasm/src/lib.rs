@@ -345,6 +345,9 @@ struct NetworkConfig {
     sequencing: Option<String>,
     /// The DA chain's block explorer, e.g. `https://mutinynet.com`.
     explorer: Option<String>,
+    /// The bridge withdrawal claims go to, and its x-only key.
+    bridge: Option<String>,
+    bridge_key: Option<String>,
 }
 
 fn parse_network(config: JsValue) -> Result<Network, JsValue> {
@@ -363,6 +366,14 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         .map(|hex| {
             secp256k1::XOnlyPublicKey::from_slice(&parse_hash32(hex)?)
                 .map_err(|_| error("publisher_key is not a valid x-only public key"))
+        })
+        .transpose()?;
+    let bridge_key = config
+        .bridge_key
+        .as_deref()
+        .map(|hex| {
+            secp256k1::XOnlyPublicKey::from_slice(&parse_hash32(hex)?)
+                .map_err(|_| error("bridge_key is not a valid x-only public key"))
         })
         .transpose()?;
     let sequencing = match config.sequencing.as_deref() {
@@ -391,6 +402,8 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         )
         .with_sequencing(sequencing),
         explorer: config.explorer,
+        bridge: config.bridge,
+        bridge_key,
     })
 }
 
