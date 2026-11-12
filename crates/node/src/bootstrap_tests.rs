@@ -1,0 +1,663 @@
+use super::*;
+use crate::da::memory::{MemoryBlock, MemoryHandle, MemoryScanner};
+use glass_core::ledger::StateRoot;
+use glass_core::testing::{bundle, sigil, sigil_anchored, test_publisher, validator_key};
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+fn settings(scan_start_height: u32, data_dir: Option<PathBuf>) -> Settings {
+    Settings {
+        da: "memory".into(),
+        consensus: Consensus::new(8, 8),
+        publisher_key: test_publisher().public(),
+        secret: None,
+        marker: "",
+        carrier: Carrier::Annex,
+        scan_start_height: Some(scan_start_height),
+        publisher: None,
+        vrpc: Some(VrpcSettings {
+            addr: String::new(),
+            retention: 16,
+            data_dir,
+        }),
+        archive: None,
+        courier: None,
+        validator: Some(ValidatorSettings {
+            addr: String::new(),
+            key: validator_key(5),
+        }),
+        validator_url: None,
+        explorer: None,
+    }
+}
+
+fn ledger<D: NullifierDa>(services: &Services<D>) -> SharedLedger<Pruned> {
+    let Some(ValidatorLedger::Pruned(ledger)) = &services.validator else {
+        panic!("bootstrap fixtures run a pruned validator ledger");
+    };
+    ledger.clone()
+}
+
+fn root<D: NullifierDa>(services: &Services<D>) -> StateRoot {
+    ledger(services).lock().unwrap().root()
+}
+
+async fn caught_up<D: NullifierDa + Clone>(services: &Services<D>, da: &D) {
+    tokio::time::timeout(Duration::from_secs(5), catch_up(services, da))
+        .await
+        .expect("historical catch-up should finish at the captured tip")
+        .unwrap();
+}
+
+#[derive(Clone)]
+struct HighTipDa {
+    height: u32,
+    hash_calls: Arc<AtomicUsize>,
+}
+
+struct NoHistoricalFetch;
+
+impl NullifierScanner for NoHistoricalFetch {
+    type Error = Infallible;
+    type Block = MemoryBlock;
+
+    async fn next_block(&mut self) -> Result<Self::Block, Self::Error> {
+        panic!("an unconfigured fresh node must not fetch historical blocks");
+    }
+
+    async fn try_next_block(&mut self) -> Result<Option<Self::Block>, Self::Error> {
+        panic!("an unconfigured fresh node must not fetch historical blocks");
+    }
+}
+
+impl NullifierDa for HighTipDa {
+    type Handle = MemoryHandle;
+    type Error = Infallible;
+    type Scanner = NoHistoricalFetch;
+    const MAY_LAG: bool = false;
+
+    async fn publish(&self, _: &[u8]) -> Result<Self::Handle, Self::Error> {
+        panic!("startup must not publish");
+    }
+
+    async fn known(&self, _: &Self::Handle) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+
+    async fn tip_height(&self) -> Result<Option<u32>, Self::Error> {
+        Ok(Some(self.height))
+    }
+
+    async fn block_hash(&self, height: u32) -> Result<Option<[u8; 32]>, Self::Error> {
+        self.hash_calls.fetch_add(1, Ordering::SeqCst);
+        assert!(height > self.height - SCAN_TRAIL_LEN as u32);
+        assert!(height <= self.height);
+        let mut hash = [0; 32];
+        hash[..4].copy_from_slice(&height.to_le_bytes());
+        Ok(Some(hash))
+    }
+
+    fn scanner(&self, from_height: u32) -> Self::Scanner {
+        assert_eq!(from_height, self.height + 1);
+        NoHistoricalFetch
+    }
+}
+
+#[tokio::test]
+async fn shipped_unset_origin_seeds_a_high_tip_without_historical_requests() {
+    let deployed: Config =
+        toml::from_str(include_str!("../../../deploy/glass_coins.toml")).unwrap();
+    let mut cfg = settings(0, None);
+    cfg.scan_start_height = deployed.scan_start_height;
+    assert_eq!(cfg.scan_start_height, None);
+    let da = HighTipDa {
+        height: 2_000_000,
+        hash_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let services = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    caught_up(&services, &da).await;
+    assert_eq!(services.committer.cursor().await.unwrap().height, da.height);
+    assert_eq!(root(&services), StateRoot::genesis());
+    assert!(da.hash_calls.load(Ordering::SeqCst) <= SCAN_TRAIL_LEN + 3);
+}
+
+#[tokio::test]
+async fn unset_origin_resumes_the_saved_tip_instead_of_skipping_downtime() {
+    let dir = std::env::temp_dir().join(format!("glass-unset-origin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cfg = settings(0, Some(dir.clone()));
+    cfg.scan_start_height = None;
+    let da = MemoryDa::default();
+    da.mine(vec![bundle(&[sigil(70)])]);
+    let services = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    caught_up(&services, &da).await;
+    assert_eq!(root(&services), StateRoot::genesis());
+    assert_eq!(services.index.publication(&sigil(70).nullifier().0), None);
+    drop(services);
+
+    da.mine(vec![bundle(&[sigil(71)])]);
+    let resumed = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&resumed, &da).await.unwrap();
+    assert_eq!(resumed.committer.cursor().await.unwrap().height, 0);
+    caught_up(&resumed, &da).await;
+    assert_ne!(root(&resumed), StateRoot::genesis());
+    assert_eq!(
+        resumed
+            .index
+            .publication(&sigil(71).nullifier().0)
+            .unwrap()
+            .height,
+        1
+    );
+    drop(resumed);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn unset_origin_on_an_empty_chain_scans_its_first_publication() {
+    let mut cfg = settings(0, None);
+    cfg.scan_start_height = None;
+    let da = MemoryDa::default();
+    let services = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    caught_up(&services, &da).await;
+    da.mine(vec![bundle(&[sigil(72)])]);
+    caught_up(&services, &da).await;
+    assert_ne!(root(&services), StateRoot::genesis());
+    assert_eq!(services.committer.cursor().await.unwrap().height, 0);
+}
+
+#[tokio::test]
+async fn unset_empty_origin_survives_restart_before_the_first_publication() {
+    let dir = std::env::temp_dir().join(format!("glass-empty-unset-origin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cfg = settings(0, Some(dir.clone()));
+    cfg.scan_start_height = None;
+    let da = MemoryDa::default();
+    let initial = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&initial, &da).await.unwrap();
+    caught_up(&initial, &da).await;
+    assert!(initial.committer.cursor().await.is_none());
+    drop(initial);
+
+    da.mine(vec![bundle(&[sigil(73)])]);
+    let restarted = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&restarted, &da).await.unwrap();
+    assert!(restarted.committer.cursor().await.is_none());
+    caught_up(&restarted, &da).await;
+    assert_ne!(root(&restarted), StateRoot::genesis());
+    assert_eq!(
+        restarted
+            .index
+            .publication(&sigil(73).nullifier().0)
+            .unwrap()
+            .height,
+        0
+    );
+    drop(restarted);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_late_joiner_reconstructs_the_running_nodes_pinned_history() {
+    let da = MemoryDa::default();
+    let cfg = settings(0, None);
+    let running = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&running, &da).await.unwrap();
+    assert_eq!(running.committer.cursor().await, None);
+
+    da.mine(vec![bundle(&[sigil(1)])]);
+    caught_up(&running, &da).await;
+    let first_root = root(&running);
+    let second = sigil_anchored(2, first_root);
+    da.mine(vec![bundle(&[second])]);
+    caught_up(&running, &da).await;
+    let expected = root(&running);
+
+    let late = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&late, &da).await.unwrap();
+    assert_eq!(root(&late), StateRoot::genesis());
+    caught_up(&late, &da).await;
+    assert_eq!(root(&late), expected);
+    let cursor = late.committer.cursor().await.unwrap();
+    assert_eq!(cursor.height, 1);
+    assert_eq!(Some(cursor.block_hash), da.block_hash(1).await.unwrap());
+
+    let state = ledger(&late);
+    let state = state.lock().unwrap();
+    let signed = validator_key(5).attest(&state, &expected).unwrap();
+    assert_eq!(
+        signed.checked_root(&validator_key(5).public()),
+        Some(expected)
+    );
+    drop(state);
+    assert_eq!(
+        late.index
+            .publication(&sigil(1).nullifier().0)
+            .unwrap()
+            .height,
+        0
+    );
+    assert_eq!(
+        late.index
+            .publication(&second.nullifier().0)
+            .unwrap()
+            .height,
+        1
+    );
+    assert_eq!(late.index.publications_at(&expected).unwrap().height, 1);
+}
+
+#[tokio::test]
+async fn a_configured_network_height_skips_earlier_publications() {
+    let da = MemoryDa::default();
+    da.mine(vec![bundle(&[sigil(10)])]);
+    da.mine(vec![]);
+    let included = bundle(&[sigil(11)]);
+    da.mine(vec![included.clone()]);
+    let cfg = settings(2, None);
+    let services = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    assert_eq!(root(&services), StateRoot::genesis());
+    let start = services.committer.cursor().await.unwrap();
+    assert_eq!(start.height, 1);
+    assert_eq!(Some(start.block_hash), da.block_hash(1).await.unwrap());
+    caught_up(&services, &da).await;
+
+    let mut expected = Ledger::<Pruned>::new(LedgerConfig {
+        consensus: cfg.consensus,
+        publisher: Some(cfg.publisher_key),
+        scan_start_height: Some(2),
+        ..LedgerConfig::new(8)
+    });
+    assert_eq!(expected.ingest_block(2, [included]).accepted, 1);
+    assert_eq!(root(&services), expected.root());
+    assert_eq!(services.index.publication(&sigil(10).nullifier().0), None);
+    assert_eq!(
+        services
+            .index
+            .publication(&sigil(11).nullifier().0)
+            .unwrap()
+            .height,
+        2
+    );
+    let Some(WindowHandle::Pruned(vrpc)) = &services.vrpc else {
+        unreachable!("bootstrap fixture uses a pruned vRPC");
+    };
+    let url = crate::testing::spawn_router(vrpc_server::router(
+        vrpc.clone(),
+        services.index.clone(),
+        Attestations::None,
+    ))
+    .await;
+    let status: serde_json::Value = reqwest::get(format!("{url}/status"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["scan_start_height"].as_u64(), Some(2));
+}
+
+#[tokio::test]
+async fn restart_replays_publications_mined_during_downtime() {
+    let dir = std::env::temp_dir().join(format!("glass-bootstrap-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let da = MemoryDa::default();
+    let first = bundle(&[sigil(20)]);
+    da.mine(vec![first.clone()]);
+    let cfg = settings(0, Some(dir.clone()));
+    let initial = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&initial, &da).await.unwrap();
+    caught_up(&initial, &da).await;
+    let before = root(&initial);
+    ledger(&initial).lock().unwrap().checkpoint().unwrap();
+    drop(initial);
+
+    da.mine(vec![]);
+    let during_downtime = sigil_anchored(21, before);
+    let later = bundle(&[during_downtime]);
+    da.mine(vec![later.clone()]);
+    let resumed = build_services(&cfg, da.clone()).unwrap();
+    assert_eq!(resumed.committer.cursor().await.unwrap().height, 0);
+    start_scan(&resumed, &da).await.unwrap();
+    assert_eq!(resumed.committer.cursor().await.unwrap().height, 0);
+    caught_up(&resumed, &da).await;
+
+    let mut expected = Ledger::<Pruned>::new(LedgerConfig {
+        consensus: cfg.consensus,
+        publisher: Some(cfg.publisher_key),
+        ..LedgerConfig::new(8)
+    });
+    expected.ingest_block(0, [first]);
+    expected.ingest_block(2, [later]);
+    assert_eq!(root(&resumed), expected.root());
+    assert_ne!(root(&resumed), before);
+    assert_eq!(resumed.committer.cursor().await.unwrap().height, 2);
+    assert_eq!(
+        resumed
+            .index
+            .publication(&during_downtime.nullifier().0)
+            .unwrap()
+            .height,
+        2
+    );
+    drop(resumed);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[derive(Clone)]
+struct PausedDa {
+    inner: MemoryDa,
+    paused: Arc<AtomicBool>,
+    entered: Arc<tokio::sync::Notify>,
+    max_scan_height: Option<u32>,
+    empty_tip: Arc<AtomicBool>,
+}
+
+struct PausedScanner {
+    inner: MemoryScanner,
+    paused: Arc<AtomicBool>,
+    entered: Arc<tokio::sync::Notify>,
+    next_height: u32,
+    max_scan_height: Option<u32>,
+}
+
+impl NullifierScanner for PausedScanner {
+    type Error = Infallible;
+    type Block = MemoryBlock;
+
+    async fn next_block(&mut self) -> Result<Self::Block, Self::Error> {
+        loop {
+            if let Some(block) = self.try_next_block().await? {
+                return Ok(block);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn try_next_block(&mut self) -> Result<Option<Self::Block>, Self::Error> {
+        assert!(
+            self.max_scan_height
+                .is_none_or(|max| self.next_height <= max),
+            "startup requested a block beyond its captured tip"
+        );
+        self.entered.notify_one();
+        if self.paused.load(Ordering::SeqCst) {
+            Ok(None)
+        } else {
+            let block = self.inner.try_next_block().await?;
+            if block.is_some() {
+                self.next_height += 1;
+            }
+            Ok(block)
+        }
+    }
+}
+
+impl NullifierDa for PausedDa {
+    type Handle = MemoryHandle;
+    type Error = Infallible;
+    type Scanner = PausedScanner;
+    const MAY_LAG: bool = true;
+
+    async fn publish(&self, data: &[u8]) -> Result<Self::Handle, Self::Error> {
+        self.inner.publish(data).await
+    }
+
+    async fn known(&self, handle: &Self::Handle) -> Result<bool, Self::Error> {
+        self.inner.known(handle).await
+    }
+
+    async fn tip_height(&self) -> Result<Option<u32>, Self::Error> {
+        if self.empty_tip.load(Ordering::SeqCst) {
+            self.entered.notify_one();
+            Ok(None)
+        } else {
+            self.inner.tip_height().await
+        }
+    }
+
+    async fn block_hash(&self, height: u32) -> Result<Option<[u8; 32]>, Self::Error> {
+        self.inner.block_hash(height).await
+    }
+
+    fn scanner(&self, from_height: u32) -> Self::Scanner {
+        PausedScanner {
+            inner: self.inner.scanner(from_height),
+            paused: self.paused.clone(),
+            entered: self.entered.clone(),
+            next_height: from_height,
+            max_scan_height: self.max_scan_height,
+        }
+    }
+}
+
+#[tokio::test]
+async fn foreground_catch_up_waits_until_historical_state_and_index_are_ready() {
+    let inner = MemoryDa::default();
+    inner.mine(vec![bundle(&[sigil(30)])]);
+    let da = PausedDa {
+        inner,
+        paused: Arc::new(AtomicBool::new(true)),
+        entered: Arc::new(tokio::sync::Notify::new()),
+        empty_tip: Arc::new(AtomicBool::new(false)),
+        max_scan_height: None,
+    };
+    let services = build_services(&settings(0, None), da.clone()).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    let waiting = services.clone();
+    let source = da.clone();
+    let task = tokio::spawn(async move { catch_up(&waiting, &source).await });
+    tokio::time::timeout(Duration::from_secs(5), da.entered.notified())
+        .await
+        .expect("catch-up should attempt the captured historical block");
+    assert!(
+        !task.is_finished(),
+        "an unavailable historical block is not caught up"
+    );
+    assert_eq!(root(&services), StateRoot::genesis());
+    assert_eq!(services.index.publication(&sigil(30).nullifier().0), None);
+    // Extensions after the snapshot belong to the next pass. Catch-up has
+    // a finite target rather than chasing a chain that keeps growing.
+    da.inner.mine(vec![bundle(&[sigil(32)])]);
+    da.paused.store(false, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("catch-up should finish after the block is available")
+        .unwrap()
+        .unwrap();
+    let root = root(&services);
+    assert_ne!(root, StateRoot::genesis());
+    assert_eq!(services.committer.cursor().await.unwrap().height, 0);
+    assert_eq!(
+        services
+            .index
+            .publication(&sigil(30).nullifier().0)
+            .unwrap()
+            .height,
+        0
+    );
+    assert_eq!(services.index.publications_at(&root).unwrap().height, 0);
+    assert_eq!(services.index.publication(&sigil(32).nullifier().0), None);
+    caught_up(&services, &da).await;
+    assert_eq!(services.committer.cursor().await.unwrap().height, 1);
+    assert!(
+        services
+            .index
+            .publication(&sigil(32).nullifier().0)
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn foreground_catch_up_refuses_a_changed_tip_snapshot() {
+    let inner = MemoryDa::default();
+    inner.mine(vec![]);
+    inner.mine(vec![bundle(&[sigil(40)])]);
+    let da = PausedDa {
+        inner,
+        paused: Arc::new(AtomicBool::new(true)),
+        entered: Arc::new(tokio::sync::Notify::new()),
+        empty_tip: Arc::new(AtomicBool::new(false)),
+        max_scan_height: None,
+    };
+    let services = build_services(&settings(0, None), da.clone()).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    let waiting = services.clone();
+    let source = da.clone();
+    let task = tokio::spawn(async move { catch_up(&waiting, &source).await });
+    tokio::time::timeout(Duration::from_secs(5), da.entered.notified())
+        .await
+        .expect("catch-up captured the historical tip before scanning");
+    da.inner.reorg(0);
+    da.inner.mine(vec![bundle(&[sigil(41)])]);
+    da.paused.store(false, Ordering::SeqCst);
+    let error = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("a replaced snapshot must stop startup")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("changed during initial catch-up"),
+        "{error}"
+    );
+    assert!(
+        finish_startup(Err(error)).is_err(),
+        "a replaced snapshot is restartable"
+    );
+    assert_eq!(services.index.publication(&sigil(40).nullifier().0), None);
+}
+
+#[tokio::test]
+async fn foreground_catch_up_does_not_fetch_beyond_its_captured_tip() {
+    let inner = MemoryDa::default();
+    inner.mine(vec![bundle(&[sigil(50)])]);
+    let da = PausedDa {
+        inner,
+        paused: Arc::new(AtomicBool::new(false)),
+        entered: Arc::new(tokio::sync::Notify::new()),
+        empty_tip: Arc::new(AtomicBool::new(false)),
+        max_scan_height: Some(0),
+    };
+    let services = build_services(&settings(0, None), da.clone()).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    caught_up(&services, &da).await;
+    let ready = root(&services);
+    assert_ne!(ready, StateRoot::genesis());
+    assert_eq!(services.committer.cursor().await.unwrap().height, 0);
+    assert_eq!(
+        services
+            .index
+            .publication(&sigil(50).nullifier().0)
+            .unwrap()
+            .height,
+        0
+    );
+    assert_eq!(services.index.publications_at(&ready).unwrap().height, 0);
+    // Resuming an already caught-up node must also finish without asking
+    // the backend for the unavailable next block.
+    caught_up(&services, &da).await;
+    assert_eq!(root(&services), ready);
+}
+
+#[tokio::test]
+async fn network_height_cannot_skip_past_the_next_da_block() {
+    let empty = MemoryDa::default();
+    let services = build_services(&settings(0, None), empty.clone()).unwrap();
+    start_scan(&services, &empty).await.unwrap();
+    caught_up(&services, &empty).await;
+    assert_eq!(services.committer.cursor().await, None);
+    let too_far = build_services(&settings(1, None), empty.clone()).unwrap();
+    assert!(start_scan(&too_far, &empty).await.is_err());
+
+    let da = MemoryDa::default();
+    da.mine(vec![]);
+    da.mine(vec![]);
+    let too_far = build_services(&settings(3, None), da.clone()).unwrap();
+    assert!(start_scan(&too_far, &da).await.is_err());
+    let at_next = build_services(&settings(2, None), da.clone()).unwrap();
+    start_scan(&at_next, &da).await.unwrap();
+    caught_up(&at_next, &da).await;
+    assert_eq!(at_next.committer.cursor().await.unwrap().height, 1);
+    assert_eq!(root(&at_next), StateRoot::genesis());
+    da.mine(vec![bundle(&[sigil(31)])]);
+    caught_up(&at_next, &da).await;
+    assert_ne!(root(&at_next), StateRoot::genesis());
+}
+
+#[test]
+fn startup_stale_scan_exits_65() {
+    const CHILD: &str = "GLASS_TEST_STARTUP_STALE_SCAN";
+    if let Ok(case) = std::env::var(CHILD) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let result = runtime.block_on(async {
+            let da = MemoryDa::default();
+            for _ in 0..SCAN_TRAIL_LEN + 2 {
+                da.mine(vec![]);
+            }
+            let services = build_services(&settings(0, None), da.clone()).unwrap();
+            start_scan(&services, &da).await.unwrap();
+            caught_up(&services, &da).await;
+            // A fresh memory backend cannot recover the saved chain. Exercise
+            // both an empty replacement and a replacement with no fork point.
+            let replacement = MemoryDa::default();
+            if case == "deep" {
+                replacement.mine(vec![]);
+            }
+            catch_up(&services, &replacement).await
+        });
+        finish_startup(result.context("initial replay")).unwrap();
+        panic!("stale startup must exit");
+    }
+    for case in ["empty", "deep"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::bootstrap_tests::startup_stale_scan_exits_65",
+                "--nocapture",
+            ])
+            .env(CHILD, case)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(EXIT_STALE_DATA), "{output:?}");
+    }
+    // A changed snapshot or backend request failure must remain restartable.
+    assert!(finish_startup(Err(anyhow::anyhow!("temporary backend failure"))).is_err());
+}
+
+#[tokio::test]
+async fn startup_waits_for_an_empty_lagging_backend() {
+    let inner = MemoryDa::default();
+    inner.mine(vec![bundle(&[sigil(80)])]);
+    let mut da = PausedDa {
+        inner,
+        paused: Arc::new(AtomicBool::new(false)),
+        entered: Arc::new(tokio::sync::Notify::new()),
+        max_scan_height: None,
+        empty_tip: Arc::new(AtomicBool::new(false)),
+    };
+    let services = build_services(&settings(0, None), da.clone()).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    caught_up(&services, &da).await;
+    da.entered = Arc::new(tokio::sync::Notify::new());
+    da.empty_tip.store(true, Ordering::SeqCst);
+    let source = da.clone();
+    let resumed = services.clone();
+    let task = tokio::spawn(async move { catch_up(&resumed, &source).await });
+    tokio::time::timeout(Duration::from_secs(5), da.entered.notified())
+        .await
+        .unwrap();
+    assert!(!task.is_finished());
+    da.empty_tip.store(false, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(services.committer.cursor().await.unwrap().height, 0);
+}

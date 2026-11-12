@@ -105,7 +105,7 @@ they outweigh the retained blocks; then the retained blocks are written to
 the next `blocks.<n+1>.log`, synced, the sidecar switched to it, and only
 then the old file removed. Open removes whichever of the two a crash left
 behind. An unbounded-retention archive never drops a block, so it never
-rewrites the log. This layout is sidecar format 15; a directory written in an
+rewrites the log. This layout is sidecar format 16; a directory written in an
 earlier format is refused like any other and re-synced, not migrated.
 The saved consensus is checked before opening the backing files, so
 incompatible MMR root encodings are refused independently of the layout version.
@@ -194,14 +194,17 @@ format, ingest rule or relation bumps, together with its `A` and `B`. Two partie
 agree on which sigils the ledger accepts, and so on every root, only if all
 three match. On chain, networks are already kept apart by the DA txid marker
 (`marker`): a node scans only transactions whose txid starts with it, so the
-ledger and its roots do not commit to the consensus. The marker is node-only
-DA identity: nodes scanning different markers see different transactions and
-diverge, so a node treats it like the consensus; wallets never see it.
+ledger and its roots do not commit to the consensus. The marker and configured
+optional replay origin (`scan_start_height`) are node-only DA identity:
+changing which publications are scanned can change
+the ledger history. Nodes record both with their data directory; wallets
+rely on their pinned validator rather than configuring the scan origin.
 
 The consensus travels with every root a wallet relies on and every status:
 
-- The ledger sidecar records the consensus and the marker, and `Ledger::open`
-  refuses a data directory written under another version, `A`, `B` or marker.
+- The ledger sidecar records the consensus, marker and `scan_start_height`, and
+  `Ledger::open` refuses a data directory written under another version, `A`,
+  `B`, marker or start height.
   `glass node` then exits 65 and the deploy moves the data directory aside and
   re-syncs, so a version bump re-syncs every node.
 - The validator answers `GET /root/{root}` with a `RootAttestation`: the signed
@@ -219,8 +222,9 @@ The consensus travels with every root a wallet relies on and every status:
   A relayed signature thus never reaches a wallet from a validator on another
   network, and a wallet on another consensus is refused by the proof itself.
 - The publisher, vRPC and archive report `consensus_version`, `max_anchor_age`,
-  `uniqueness_window` and `marker` in `/status`. `WalletService::publish`
-  compares the publisher's consensus with the wallet's once per process, after
+  `uniqueness_window`, `marker` and `scan_start_height` in `/status`.
+  `WalletService::publish` compares the publisher's consensus with the wallet's
+  once per process, after
   signing and before its first submission, and refuses a mismatch
   (`Error::OtherConsensus`).
 
@@ -265,14 +269,37 @@ Rescanning is safe because a bundle scanned a second time changes nothing.
 Every sigil in it was accepted the first time, at ledger block `n` with anchor
 height `a`, `1 ≤ n − a ≤ A`. At a later block `m`, either `m − n < B` and the
 sigil is still in the window, or `m − n ≥ B ≥ A` and its anchor is too old —
-which is why nodes refuse `B ≤ A`.
+which is why nodes require `A ≤ B`.
 
-A fresh node records the DA tip as its scan start before any service answers
-(`Ledger::start_trail`), seeding the trail with the DA's last `SCAN_TRAIL_LEN`
-block hashes so even the first blocks scanned have a fork point, and every
-start resumes after the newest trail entry, never at the current tip, so a
-block mined while the node was down is still scanned. Making orphaned bundles
-available on the new chain is the publisher's job.
+Historical replay is opt-in: set `scan_start_height` at the top level or use
+`--scan-start-height` for an inclusive origin (`0` means DA genesis). Set the
+same verified origin on nodes reconstructing a network, no later than its first
+publication. With no origin configured, a fresh ledger seeds its cursor at the
+live tip and skips earlier publications. This preserves bounded startup for
+existing deployments, but does not reconstruct an existing ledger. The node
+catches up through a captured DA tip before starting its HTTP services or
+publisher.
+Newer blocks are left to the live scan; replacing the captured tip stops
+startup before services are enabled; this remains a restartable failure.
+An unrecoverable saved scan trail exits 65 during startup as it does during
+live scanning, allowing the supervisor to rebuild the directory. A network
+backend reporting an empty chain while a saved cursor exists is treated as
+lagging and retried; an empty in-process DA instead requires a fresh directory.
+A saved
+ledger instead resumes after its newest scanned height, so blocks mined while
+the node was down are still processed. The scan cursor is that saved height
+and block hash; the surrounding trail provides reorganisation fork points.
+An initialized empty chain resumes at height `0`, so a first publication mined
+during downtime is not skipped by choosing a new tip.
+The configured policy is persisted: changing between unset and an explicit
+origin, including `0`, requires a fresh data directory. Sidecar format 16
+refuses the earlier format-15 encoding that required a numeric origin.
+
+Historical scanning follows the current DA chain. It cannot recover blocks
+that existed only on an orphaned branch, or reproduce the original validator
+history after those blocks changed its append-only ledger. Making orphaned
+bundles available on the new chain is the publisher's job; account migration
+between divergent histories remains unresolved.
 
 A bundle that re-lands is not ingested again, but the publication index
 (`/publication`, `/publications`) follows it to its new block. The index lists,

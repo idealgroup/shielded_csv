@@ -26,6 +26,12 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   uniqueness window `B`: a sigil may land up to `A` blocks after its anchor, and
   the wallet cannot ratchet one landing more than `B` blocks after its stored
   range. See [consensus](consensus.md#system-parameters-and-the-two-windows).
+- Historical replay is opt-in: fresh nodes with `scan_start_height` set replay
+  from that inclusive height (`0` means DA genesis) before serving or publishing.
+  With no origin configured they seed at the live tip, skipping earlier
+  publications. Persisted nodes always resume their saved cursor; the sidecar
+  pins the configured replay policy and origin.
+  See [historical scanning](consensus.md#da-reorganisations-the-ledger-never-rolls-back).
 - Publisher bundles authenticate attribution, and ingest accepts only the
   configured publisher's bundles. The Bitcoin
   DA implementation can publish to Mutinynet, in the annex or in a commit-reveal
@@ -64,8 +70,9 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   blocks from orphaned DA blocks stay, and rescanned bundles change nothing.
   The ledger is therefore the validator's scan history, not a function of the
   best chain: a separately scanning node can diverge after a reorganisation,
-  and rebuilding the ledger from the DA chain alone is not supported. Account
-  rollback/migration across ledger forks remains future work.
+  and a fresh historical scan of the current DA chain may not reproduce a
+  validator history that included orphaned blocks. Account rollback/migration
+  across ledger forks remains future work.
 - **Validator trust remains.** Wallets pin the validator key and authenticate
   roots outside the relations. Only the validator role holds that key: vRPCs
   and archives are keyless and anyone can run one, but every root a wallet

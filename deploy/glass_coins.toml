@@ -12,6 +12,8 @@ marker = "5c05"
 # Bundles ride in a commit-reveal script-path witness, which Bitcoin Core relays
 # under default policy; the annex does not.
 da_publish = "witness"
+# Historical replay is opt-in. Leave scan_start_height unset for tip-seeded
+# demo startup; reconstructing prior history requires a verified network origin.
 
 [publisher]
 enable = true

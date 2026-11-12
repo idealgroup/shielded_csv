@@ -23,6 +23,14 @@ max_anchor_age = 100
 # data directory written under another (exit 65); wallets ignore it.
 marker = "5c05"
 
+# Optional historical replay origin, inclusive; 0 scans from DA genesis.
+# Unset starts a fresh ledger at the live tip and skips older publications.
+# To reconstruct a network, set its verified origin on every node, no later
+# than its first publication. Existing ledgers resume their saved cursor.
+# Changing between unset and an explicit origin requires a fresh directory
+# (exit 65), like changing the marker.
+#scan_start_height = 0
+
 # Where the publisher puts its bundles on a Bitcoin DA (da = "mutinynet"):
 # annex | witness. "annex" writes each bundle into the Taproot annex of one
 # transaction, which Mutinynet relays but Bitcoin Core does not; "witness"
