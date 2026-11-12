@@ -157,7 +157,8 @@ url = "http://127.0.0.1:8140"
 # The wallet app, where a claim returns with ?faucet=<outcome>. A login starts
 # only from a page on the faucet's site: localhost and 127.0.0.1 are not one.
 app = "http://127.0.0.1:3000/"
-# The faucet's keyfile (wallet.bin) and its record of claims (claims.json)
+# The faucet's directory: its keyfile and record of claims in wallet/, older
+# wallets set aside as wallet.bak-<unix seconds>, and its start-up lock
 data_dir = ".data/faucet"
 # Minted once into a new faucet wallet: unbacked demo issuance, like
 # `wallet mint` (default 2100000000000000, 21 million BTC)

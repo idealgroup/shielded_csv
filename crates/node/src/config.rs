@@ -211,7 +211,8 @@ pub struct FaucetSection {
     pub url: Option<String>,
     /// The wallet app's URL, where a claim returns with its result.
     pub app: Option<String>,
-    /// Directory holding the faucet's keyfile and its record of claims.
+    /// Directory holding the faucet's keyfile and record of claims (in
+    /// `wallet/`), any older wallets it set aside, and its start-up lock.
     pub data_dir: Option<PathBuf>,
     /// What a new faucet wallet is minted, once (unbacked demo issuance).
     pub total: Option<u64>,
