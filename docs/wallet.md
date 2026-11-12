@@ -313,7 +313,22 @@ that carries the account's secret.
   the proof goes to the courier, as it does for any payee, where the gift
   account pulls its address's mailbox. The caller makes and keeps the gift
   first, since a payment made but not confirmed published still belongs to that
-  account.
+  account. The browser saves the secret synchronously before paying and refuses
+  to pay if that save fails. Once saved, the secret stays in Activity even if
+  paying fails: a signed or submitted payment may exist despite an error, and
+  a failed wallet-state read cannot prove otherwise. This can leave an
+  unfunded gift entry, which the giver can remove explicitly. Each giver gift
+  is stored separately (`glass_given_gift:<id>`, with a random record id);
+  status replies write only
+  independent status markers, never a tab's cached list of secrets. Status
+  markers advance monotonically even when replies arrive out of order.
+  Older `glass_gifts` arrays remain readable without being rewritten. Their
+  record ids are domain-separated SHA-256 digests of the gift secret, used only
+  for local UI storage, so reordering or compacting an old array cannot move a
+  removal or status marker to another gift. Old index-based markers are ignored:
+  their gift can no longer be identified safely, so a previously hidden older
+  row may reappear. New stable removal markers survive reorder and reload.
+  A late status reply cannot recreate a removed gift.
 - The giver sends the recipient the secret, in a link (the web app puts it in
   the URL fragment, never the query, so it reaches no server or log) or its
   QR.
@@ -326,11 +341,45 @@ that carries the account's secret.
   sweep is an ordinary payment, so it needs the publisher and lands as a sigil.
   Keep the gift account's storage until `sweep` reports it delivered: called
   again after an interruption, `sweep` finishes the payment already signed
-  (publish, ratchet, deliver) and never signs the account's state twice. An
-  account opened afresh whose first nullifier is in the ledger already was
+  (ratchet a landed sigil, otherwise publish and wait, then deliver),
+  resubmitting the identical saved sigil when the first submit never reached
+  the publisher, and never signs the account's state twice. Recovery checks
+  publication before resubmission: a sigil that already landed can still
+  ratchet after its signing anchor expires. The same attested publication
+  check distinguishes a losing signed copy from the winner even after expiry.
+  If payment creation stopped before signing, an attested spent key also makes
+  the unsigned losing copy terminal; a lifetime-proof failure alone does not.
+  Once a sweep landed, its recovery needs the proof services and courier, but
+  not a running publisher. The browser stops waiting after 15 minutes even if the service
+  keeps reporting an unlanded sweep; opening the link again resumes the saved
+  state. Recovery entries are kept separately per gift address, so completing
+  one claim cannot erase another; a reload resumes every pending claim. Older
+  single-gift recovery entries remain readable until that gift finishes.
+  Sweep requests explicitly name the network's default courier, even when the
+  receiving wallet normally requests payment by file or uses another courier.
+  A network with no default courier refuses a gift sweep before it starts.
+  In the browser, delivery alone does not complete the claim: `sweep_gift`
+  returns the sweep's coin identifier and retains its keyfile. The app pulls
+  from the default courier, restoring the wallet's ordinary courier afterward,
+  and checks that exact identifier in the destination's received history.
+  Failed or deferred receipt keeps the claim pending across reloads; unrelated
+  credits do not complete it. Only a verified credit clears the gift keyfile
+  (`clear_gift`) and recovery entry and shows "Gift received". An exact credit
+  already recorded by the background cycle or another tab also completes it.
+  The claimed-status check runs under the gift lock so it cannot discard
+  another tab's saved sweep while waiting for that credit. Terminal sweep
+  errors cross the WASM boundary with a `giftCode` set from the service's
+  `AlreadySwept` or `NothingToSweep` variant; courier-supplied error text can
+  never select a terminal verdict or erase a pending claim.
+  An account opened afresh whose first nullifier is in the ledger already was
   swept by another copy of it (a link opened twice, or in a second tab): `sweep`
   reports `AlreadySwept` before signing anything, so the caller drops the
-  account's storage. That verdict rests on a verified inclusion proof of the
+  account's storage. If distinct copies signed different sweeps before either
+  landed, the loser reports the same terminal verdict once verified
+  publication shows another sigil spent its key under a validator-attested
+  root. A queued
+  `PublisherConflict` alone is not final and keeps signed recovery state. That
+  verdict rests on a verified inclusion proof of the
   nullifier whose root the pinned validator attests, as everywhere else: a
   proof that is missing, invalid or unattested, and a failing lifetime-range
   proof, is an ordinary error to try again, and the account's storage and the
@@ -341,8 +390,10 @@ that carries the account's secret.
   above), else `Ready { amount }` (a coin proof for the gift's address waits in
   the courier's mailbox; the amount is what that proof states, verified only
   by the sweep, and anyone who can post to the mailbox can name another), else
-  `NotReady`. A service that cannot be asked, or an unattested proof, is an
-  error. The web app asks it on the landing (below) and for the giver's rows.
+  `NotReady`. Unrecognizable mailbox entries are skipped, as on a courier
+  pull, so an opaque post cannot hide a readable gift proof behind it. A
+  service that cannot be asked, or an unattested proof, remains an error.
+  The web app asks it on the landing (below) and for the giver's rows.
 - The web app does not make a wallet for a gift link by itself. Where the
   browser holds none it shows a landing first, with the choices "I have a wallet
   on this phone" (copy the link, open the wallet and paste it into Send, which

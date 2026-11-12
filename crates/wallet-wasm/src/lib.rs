@@ -138,8 +138,8 @@ impl Storage for BrowserStorage {
 }
 
 /// A gift account's keyfile in the page's `localStorage`, hex under
-/// `glass_gift_<address>`, kept until its sweep is delivered so an
-/// interrupted sweep resumes from the same signed state.
+/// `glass_gift_<address>`, kept until the destination wallet credits the
+/// sweep coin so an interrupted sweep resumes from the same signed state.
 struct GiftStorage(String);
 
 impl GiftStorage {
@@ -194,6 +194,21 @@ fn js_error(value: JsValue) -> StorageError {
 
 fn error<E: std::fmt::Display>(e: E) -> JsValue {
     js_sys::Error::new(&e.to_string()).into()
+}
+
+// Terminal gift verdicts come only from service variants, never from text
+// that a courier or another network peer can put in an error message.
+fn gift_error(e: glass_wallet::service::Error) -> JsValue {
+    let code = match &e {
+        glass_wallet::service::Error::AlreadySwept => Some("AlreadySwept"),
+        glass_wallet::service::Error::NothingToSweep => Some("NothingToSweep"),
+        _ => None,
+    };
+    let value = js_sys::Error::new(&e.to_string());
+    if let Some(code) = code {
+        let _ = js_sys::Reflect::set(&value, &"giftCode".into(), &code.into());
+    }
+    value.into()
 }
 
 fn parse_hash32(s: &str) -> Result<[u8; 32], JsValue> {
@@ -1125,11 +1140,15 @@ impl GlassWallet {
     /// (a request from `new_request`, which names its courier), as `pay`
     /// waits for `timeout_ms`; the receiving wallet then pulls with
     /// `receive`. Static: the gift account has a keyfile of its own, kept in
-    /// this browser until the sweep is delivered, so a sweep cut short is
-    /// finished by calling this again. Returns `{ delivered }`; refused when
+    /// this browser through delivery and destination credit, so a sweep cut
+    /// short is finished by calling this again. Returns `{ delivered, coin }`, where
+    /// `coin` is the sweep payment's identifier (hex). Even after delivery the
+    /// keyfile stays until the caller verifies credit in the destination
+    /// wallet and calls `clear_gift`. Refused when
     /// the gift holds no coin (`NothingToSweep`) or was received already
     /// (`AlreadySwept`, "this gift was already received"), which also clears
-    /// its keyfile.
+    /// its keyfile. Those two errors carry `giftCode` (`"NothingToSweep"` or
+    /// `"AlreadySwept"`); callers must not classify errors by message text.
     pub async fn sweep_gift(
         network: JsValue,
         secret: String,
@@ -1156,21 +1175,35 @@ impl GlassWallet {
             )
             .await;
         match &swept {
-            Ok(swept) if swept.delivered => storage.clear(),
             Err(
                 glass_wallet::service::Error::NothingToSweep
                 | glass_wallet::service::Error::AlreadySwept,
             ) => storage.clear(),
             _ => {}
         }
-        let swept = swept.map_err(error)?;
+        let swept = swept.map_err(gift_error)?;
         #[derive(Serialize)]
         struct View {
             delivered: bool,
+            coin: Option<String>,
         }
         to_js(&View {
             delivered: swept.delivered,
+            coin: account
+                .history()
+                .iter()
+                .find(|t| t.direction == Direction::Sent)
+                .map(|t| hex::encode(t.coin)),
         })
+    }
+
+    /// Remove the gift account's saved keyfile after verifying the sweep coin
+    /// was credited in the destination wallet. Until then, retain it so a
+    /// reload can resume delivery and receipt of that exact coin.
+    pub fn clear_gift(secret: String) -> Result<(), JsValue> {
+        let gift = Gift::from_secret(&secret).map_err(error)?;
+        GiftStorage::new(&gift).clear();
+        Ok(())
     }
 
     /// Create the coin paying `amount` to `to` without publishing, so

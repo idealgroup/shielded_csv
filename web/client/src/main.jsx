@@ -16,6 +16,7 @@ import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useAnimate, useIsPresent, useReducedMotion } from "motion/react";
 import * as wallet from "./client-wallet.js";
 import * as rendezvous from "./rendezvous.js";
+import { createGivenGiftStore } from "./given-gifts.js";
 import { milestone } from "./metrics.js";
 import { QR_QUIET, drawQr, drawn, qrShield } from "./qr-draw.js";
 import { useCopyToClipboard } from "./components/interior/copy-button";
@@ -55,13 +56,13 @@ const CONTACTS_KEY = "glass_contacts";
 const CARD_KEY = "glass_contact_card";
 // Payments to send again later: `[{ id, address, amount, created }]`.
 const QUEUED_KEY = "glass_queued";
-// Gifts this wallet made, kept from before they are paid until the giver
-// removes them or the courier's 7 days are up, so the link can be copied
-// again: `[{ secret, amount, created, status }]`, `status` where the gift
-// stands (`giftStatus`), only ever forward. The secret is the gift's cash.
-const GIFTS_KEY = "glass_gifts";
+// Each giver gift and its status have independent storage entries, so no
+// tab writes another gift's secret from its cached Activity state.
+const givenGiftStore = createGivenGiftStore(localStorage);
 const GIFT_KEPT_MS = 7 * 24 * 3600 * 1000;
-const GIFT_RANK = { not_ready: 0, ready: 1, claimed: 2 };
+function readGifts() {
+  return givenGiftStore.list().filter((g) => Date.now() - Date.parse(g.created) < GIFT_KEPT_MS);
+}
 const GIFT_CHECK_MS = 20000;
 const WALLET_EVENT_REFRESH_DELAY_MS = 300;
 const WALLET_FALLBACK_POLL_MS = 60000;
@@ -311,7 +312,7 @@ function randomToken(bytes) {
 function getGiftLink() {
   const secret = giftFromLink(location.href);
   if (secret) return { secret };
-  const pending = wallet.pendingGift();
+  const [pending] = wallet.pendingGifts();
   return pending && wallet.hasStoredWallet() ? { secret: pending } : null;
 }
 
@@ -2255,11 +2256,11 @@ function hostOf(url) {
 // gift was paid to, as a QR and to copy or share. Whoever holds it can take
 // the coins, and the giver can still spend them until it is taken.
 function GiftQr({ gift, onBack }) {
+  const room = useRef(null);
+  const [size, slot] = useQrSize(room);
   const copier = useCopyToClipboard();
   const [link, setLink] = useState("");
   const [status, setStatus] = useState("");
-  const room = useRef(null);
-  const [size, slot] = useQrSize(room);
 
   useLayoutEffect(() => {
     let live = true;
@@ -2308,7 +2309,9 @@ function useGift() {
         setNotice(
           stage === "waiting"
             ? { title: "Waiting for your gift", description: "It arrives once the sender's payment is on the ledger" }
-            : { title: "Moving your gift into your wallet" },
+            : stage === "receiving"
+              ? { title: "Verifying your gift" }
+              : { title: "Moving your gift into your wallet" },
         ),
       );
       setNotice({ title: alreadyReceived ? "This gift was already received" : "Gift received" });
@@ -2318,7 +2321,10 @@ function useGift() {
   };
 
   useEffect(() => {
-    if (giftLink && !freshGift) take(giftLink.secret);
+    if (freshGift || !wallet.hasStoredWallet()) return;
+    const pending = new Set(wallet.pendingGifts());
+    if (giftLink) pending.add(giftLink.secret);
+    for (const secret of pending) take(secret);
   }, []);
 
   const create = () => {
@@ -2721,7 +2727,7 @@ function History({ transfers, queued, gifts, requests, requested, price, contact
     queued: q,
   }));
   const given = [...gifts].reverse().map((g) => ({
-    id: `gift-${g.created}`,
+    id: `gift-${g.id}`,
     direction: "OUTGOING",
     amount: g.amount,
     status: "GIFT",
@@ -2819,14 +2825,13 @@ function App() {
       if (next !== list) writeJson(QUEUED_KEY, next);
       return next;
     });
-  const [gifts, setGifts] = useState(() => readJson(GIFTS_KEY, []).filter((g) => Date.now() - Date.parse(g.created) < GIFT_KEPT_MS));
-  useStoredBy(GIFTS_KEY, setGifts, []);
-  const updateGifts = (change) =>
-    setGifts((list) => {
-      const next = change(list);
-      if (next !== list) writeJson(GIFTS_KEY, next);
-      return next;
-    });
+  const [gifts, setGifts] = useState(readGifts);
+  const syncGifts = () => setGifts(readGifts());
+  useEffect(() => {
+    const sync = (event) => givenGiftStore.handlesStorageEvent(event) && syncGifts();
+    addEventListener("storage", sync);
+    return () => removeEventListener("storage", sync);
+  }, []);
   const [request, setRequest] = useState("");
   // A payment came in since the request was taken: it may have paid it.
   const requestUsed = useRef(false);
@@ -2926,11 +2931,12 @@ function App() {
   const checkGifts = async () => {
     if (Date.now() - giftsChecked.current < GIFT_CHECK_MS) return;
     giftsChecked.current = Date.now();
-    for (const g of readJson(GIFTS_KEY, [])) {
+    for (const g of readGifts()) {
       if (g.status === "claimed" || Date.now() - Date.parse(g.created) >= GIFT_KEPT_MS) continue;
       try {
         const { status } = await wallet.giftStatus(g.secret);
-        updateGifts((list) => list.map((e) => (e.secret === g.secret && GIFT_RANK[status] > (GIFT_RANK[e.status] ?? -1) ? { ...e, status } : e)));
+        givenGiftStore.advance(g.id, status);
+        syncGifts();
       } catch {}
     }
   };
@@ -3129,19 +3135,16 @@ function App() {
     await opened;
     // Kept before it is paid: a reload before the link is copied would
     // otherwise strand the coins.
-    let kept = null;
-    try {
-      const secret = await wallet.giveGift(amount, (fresh) => {
-        kept = fresh;
-        updateGifts((list) => [...list, { secret: fresh, amount, created: new Date().toISOString() }]);
-      });
-      refresh().then(() => wallet.announce());
-      return giftUrl(secret);
-    } catch (e) {
-      // Nothing was paid.
-      if (kept) updateGifts((list) => list.filter((g) => g.secret !== kept));
-      throw e;
-    }
+    // Keep the saved entry on any error: the payment may already be signed
+    // or submitted, and a failed recovery read cannot establish otherwise.
+    // Unfunded attempts can be removed explicitly from Activity.
+    const secret = await wallet.giveGift(amount, (fresh) => {
+      // Persist this gift before paying. A storage error aborts the payment.
+      givenGiftStore.add({ secret: fresh, amount, created: new Date().toISOString() });
+      syncGifts();
+    });
+    refresh().then(() => wallet.announce());
+    return giftUrl(secret);
   };
 
   // While the last payment lands, the payees can be queued, one row each;
@@ -3415,7 +3418,7 @@ function App() {
                                   onPay={(request) => openSend(request)}
                                   onResend={(q) => openSend(q.address, q.amount, q.id)}
                                   onRemove={(q) => updateQueued((list) => list.filter((item) => item.id !== q.id))}
-                                  onRemoveGift={(g) => updateGifts((list) => list.filter((item) => item.secret !== g.secret))}
+                                  onRemoveGift={(g) => { givenGiftStore.remove(g.id); syncGifts(); }}
                                   onShowRequest={(entry) => {
                                     setShownRequest(entry.request);
                                     selectTab("request");

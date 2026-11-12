@@ -2103,7 +2103,7 @@ async fn a_bad_node_consistency_proof_does_not_consume_a_courier_payment() {
 #[tokio::test]
 async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
     let nodes = Nodes::start().await;
-    let (url, _courier, dir) = nodes.courier_url().await;
+    let (url, courier_store, dir) = nodes.courier_url().await;
     let courier = url.clone();
     let network = Network {
         courier: Some(url),
@@ -2134,6 +2134,16 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
         }
     };
     let gift = Gift::generate();
+    // A courier accepts opaque posts from anyone. An older malformed entry
+    // must not hide the actual gift proof that arrives behind it.
+    let posted_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .saturating_sub(1);
+    courier_store
+        .post(&gift.address, b"not a coin proof", posted_at)
+        .unwrap();
     let paid = alice
         .give(
             &gift,
@@ -2160,10 +2170,22 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
         status(&network, &gift).await.unwrap(),
         GiftStatus::Ready { amount: Value(4) }
     );
+    let junk_only = Gift::generate();
+    courier_store
+        .post(&junk_only.address, b"also not a coin proof", posted_at)
+        .unwrap();
     assert_eq!(
-        status(&network, &Gift::generate()).await.unwrap(),
+        status(&network, &junk_only).await.unwrap(),
         GiftStatus::NotReady
     );
+    let no_courier = Network {
+        courier: Some("http://127.0.0.1:1".into()),
+        ..network.clone()
+    };
+    assert!(matches!(
+        status(&no_courier, &junk_only).await,
+        Err(Error::Courier(_))
+    ));
 
     // The secret alone names the account: its address and a wallet for it.
     assert_eq!(Gift::from_secret(&gift.secret).unwrap(), gift);
@@ -2265,15 +2287,44 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
         )
         .await
         .unwrap();
-    let storage = MemoryStorage::new();
     let mut gifted = account(&gift).await;
+    gifted.receive(Origin::Courier).await.unwrap();
+    gifted.create_outgoing_coin(&to, Value(2)).await.unwrap();
+    // Sign with the publisher offline: the frozen sigil is saved, but never
+    // submitted. A reopened sweep must resend it, not only poll for it.
+    let storage = MemoryStorage::new();
     storage.save(&gifted.wallet().to_keyfile()).await.unwrap();
+    let mut offline = WalletService::open_gift(
+        Network {
+            publisher: "http://127.0.0.1:1".into(),
+            ..network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(storage),
+        &gift,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(offline.publish().await, Err(Error::Publisher(_))));
+    let signed = *offline.wallet().pending_sigil().unwrap();
+    let storage = MemoryStorage::new();
+    storage.save(&offline.wallet().to_keyfile()).await.unwrap();
+    drop(offline);
+    let mut gifted = WalletService::open_gift(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage),
+        &gift,
+    )
+    .await
+    .unwrap();
     let swept = gifted
         .sweep(&to, Duration::ZERO, |_| async {})
         .await
         .unwrap();
     assert!(!swept.delivered);
-    assert!(gifted.ratchet_pending());
+    assert_eq!(gifted.wallet().pending_sigil(), Some(&signed));
+    assert_eq!(nodes.lock().await.publisher.lock().await.pending(), 1);
     nodes.lock().await.flush_and_scan().await;
     let swept = gifted
         .sweep(&to, Duration::ZERO, |_| async {})
@@ -2286,5 +2337,318 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
         Value(2)
     );
     assert_eq!(bob.balance(), Value(7));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The first of two simultaneous gift copies may publish while the other
+/// already holds a signed sweep. Only attested inclusion of the winner makes
+/// the loser terminal; an unconfirmed publisher conflict is still retryable.
+#[tokio::test]
+async fn a_losing_gift_copy_is_terminal_only_after_verified_publication() {
+    let mut nodes = Nodes::start().await;
+    let (courier, _, dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(courier.clone()),
+        ..nodes.network.clone()
+    };
+    let (mut giver, _) = nodes.wallet().await;
+    let (mut recipient, _) = nodes.wallet().await;
+    recipient.set_courier(Some(courier.clone()));
+    let mut to = recipient.new_request(None, None).await.unwrap();
+    to.courier = Some(courier.clone());
+    giver.mint(Value(10)).await.unwrap();
+    let gift = Gift::generate();
+    let paid = giver
+        .give(
+            &gift,
+            courier.clone(),
+            Value(4),
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    giver.ratchet().await.unwrap();
+    giver
+        .deliver(paid.ids[0], Destination::Courier(courier))
+        .await
+        .unwrap();
+
+    let open = async |network: &Network, saved: Option<&[u8]>| {
+        let storage = MemoryStorage::new();
+        if let Some(bytes) = saved {
+            storage.save(bytes).await.unwrap();
+        }
+        WalletService::open_gift(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(storage),
+            &gift,
+        )
+        .await
+        .unwrap()
+    };
+    let mut winner = open(&network, None).await;
+    let mut loser = open(&network, None).await;
+    assert!(
+        !winner
+            .sweep(&to, Duration::ZERO, |_| async {})
+            .await
+            .unwrap()
+            .delivered
+    );
+    assert!(matches!(
+        loser.sweep(&to, Duration::ZERO, |_| async {}).await,
+        Err(Error::PublisherConflict)
+    ));
+    assert!(loser.ratchet_pending());
+    let signed = *loser.wallet().pending_sigil().unwrap();
+    let saved = loser.wallet().to_keyfile();
+
+    nodes.flush_and_scan().await;
+    assert!(
+        winner
+            .sweep(&to, Duration::ZERO, |_| async {})
+            .await
+            .unwrap()
+            .delivered
+    );
+    assert_eq!(
+        WalletService::gift_status(&network, ReqwestTransport::shared(), &gift)
+            .await
+            .unwrap(),
+        GiftStatus::Claimed
+    );
+
+    // A different validator key must not turn the same publication into a
+    // terminal verdict. The frozen signature is preserved for a safe retry.
+    let wrong_validator = Network {
+        validator: Some(ValidatorKey::new(SecretKey::from_slice(&[6u8; 32]).unwrap()).public()),
+        ..network.clone()
+    };
+    let mut doubted = open(&wrong_validator, Some(&saved)).await;
+    assert!(matches!(
+        doubted.sweep(&to, Duration::ZERO, |_| async {}).await,
+        Err(Error::UntrustedRoot | Error::WrongValidator { .. } | Error::Unattested)
+    ));
+    assert_eq!(doubted.wallet().pending_sigil(), Some(&signed));
+
+    // Both the live loser and a reloaded copy receive the gift-specific
+    // terminal verdict once the pinned validator verifies the winning sigil.
+    assert!(matches!(
+        loser.sweep(&to, Duration::ZERO, |_| async {}).await,
+        Err(Error::AlreadySwept)
+    ));
+    let mut reloaded = open(&network, Some(&saved)).await;
+    assert!(matches!(
+        reloaded.sweep(&to, Duration::ZERO, |_| async {}).await,
+        Err(Error::AlreadySwept)
+    ));
+    assert_eq!(
+        recipient
+            .receive(Origin::Courier)
+            .await
+            .unwrap()
+            .received
+            .len(),
+        1
+    );
+    assert_eq!(recipient.balance(), Value(4));
+    assert!(
+        recipient
+            .receive(Origin::Courier)
+            .await
+            .unwrap()
+            .received
+            .is_empty()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A sweep may land while its browser is closed, then be resumed after the
+/// signing anchor has expired. Its inclusion must be ratcheted before trying
+/// publication again; a losing copy is terminal only on authenticated evidence.
+#[tokio::test]
+async fn landed_gift_sweeps_resume_before_at_and_after_anchor_expiry() {
+    let mut nodes = Nodes::start().await;
+    let (courier, _, dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(courier.clone()),
+        ..nodes.network.clone()
+    };
+    let (mut giver, _) = nodes.wallet().await;
+    let (mut recipient, _) = nodes.wallet().await;
+    recipient.set_courier(Some(courier.clone()));
+    let mut to = recipient.new_request(None, None).await.unwrap();
+    to.courier = Some(courier.clone());
+    giver.mint(Value(10)).await.unwrap();
+    let gift = Gift::generate();
+    let paid = giver
+        .give(
+            &gift,
+            courier.clone(),
+            Value(4),
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    giver.ratchet().await.unwrap();
+    giver
+        .deliver(paid.ids[0], Destination::Courier(courier))
+        .await
+        .unwrap();
+
+    let open = async |network: &Network, saved: Option<&[u8]>| {
+        let storage = MemoryStorage::new();
+        if let Some(bytes) = saved {
+            storage.save(bytes).await.unwrap();
+        }
+        WalletService::open_gift(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(storage),
+            &gift,
+        )
+        .await
+        .unwrap()
+    };
+    let mut winner = open(&network, None).await;
+    let mut loser = open(&network, None).await;
+    // A third copy persisted its outgoing coin, but closed before signing.
+    // A spent first key must be terminal for this recovery stage as well.
+    let mut unsigned = open(&network, None).await;
+    unsigned.receive(Origin::Courier).await.unwrap();
+    unsigned.create_outgoing_coin(&to, Value(4)).await.unwrap();
+    assert!(!unsigned.ratchet_pending());
+    let unsigned_saved = unsigned.wallet().to_keyfile();
+    drop(unsigned);
+    assert!(
+        !winner
+            .sweep(&to, Duration::ZERO, |_| async {})
+            .await
+            .unwrap()
+            .delivered
+    );
+    assert!(matches!(
+        loser.sweep(&to, Duration::ZERO, |_| async {}).await,
+        Err(Error::PublisherConflict)
+    ));
+    // Both browsers close before the winning sweep lands. Keep their exact
+    // signed state to exercise reload rather than an already-ratcheted wallet.
+    let winning_saved = winner.wallet().to_keyfile();
+    let losing_saved = loser.wallet().to_keyfile();
+    let signed = *winner.wallet().pending_sigil().unwrap();
+    drop(winner);
+    drop(loser);
+    nodes.flush_and_scan().await;
+
+    let max_age = glass_core::parameters::MAX_ANCHOR_AGE;
+    let mut age = 1u32; // The sweep's own publication is one block after its anchor.
+    let mut filler = 0u32;
+    let wrong_validator = Network {
+        validator: Some(ValidatorKey::new(SecretKey::from_slice(&[6u8; 32]).unwrap()).public()),
+        ..network.clone()
+    };
+    for target_age in [max_age - 1, max_age, max_age + 1] {
+        while age < target_age {
+            let root = nodes
+                .vrpc
+                .lock()
+                .await
+                .non_inclusion(Nullifier::RESERVED)
+                .root;
+            nodes
+                .publisher
+                .lock()
+                .await
+                .submit(glass_core::testing::sigil_anchored(
+                    30_000 + u128::from(filler),
+                    root,
+                ))
+                .unwrap();
+            nodes.flush_and_scan().await;
+            age += 1;
+            filler += 1;
+        }
+        // A wrong validator cannot authorize recovery or discarding the
+        // frozen sigil, even after its publication anchor becomes stale.
+        let mut doubted = open(&wrong_validator, Some(&winning_saved)).await;
+        assert!(matches!(
+            doubted.sweep(&to, Duration::ZERO, |_| async {}).await,
+            Err(Error::UntrustedRoot | Error::WrongValidator { .. } | Error::Unattested)
+        ));
+        assert_eq!(doubted.wallet().pending_sigil(), Some(&signed));
+        let mut doubted_unsigned = open(&wrong_validator, Some(&unsigned_saved)).await;
+        assert!(matches!(
+            doubted_unsigned
+                .sweep(&to, Duration::ZERO, |_| async {})
+                .await,
+            Err(Error::UntrustedRoot | Error::WrongValidator { .. } | Error::Unattested)
+        ));
+        assert!(!doubted_unsigned.ratchet_pending());
+        assert_eq!(doubted_unsigned.history().len(), 2);
+        assert_eq!(doubted_unsigned.balance(), Value(0));
+
+        let mut recovered = open(&network, Some(&winning_saved)).await;
+        let result = recovered.sweep(&to, Duration::ZERO, |_| async {}).await;
+        assert!(
+            matches!(result, Ok(swept) if swept.delivered),
+            "landed sweep must resume at anchor age {target_age}: {result:?}"
+        );
+        assert!(!recovered.ratchet_pending());
+
+        let mut unsigned = open(&network, Some(&unsigned_saved)).await;
+        assert!(
+            matches!(
+                unsigned.sweep(&to, Duration::ZERO, |_| async {}).await,
+                Err(Error::AlreadySwept)
+            ),
+            "an unsigned losing copy is terminal at anchor age {target_age}"
+        );
+
+        let mut lost = open(&network, Some(&losing_saved)).await;
+        assert!(
+            matches!(
+                lost.sweep(&to, Duration::ZERO, |_| async {}).await,
+                Err(Error::AlreadySwept)
+            ),
+            "a verified losing copy is terminal at anchor age {target_age}"
+        );
+    }
+    // Once the sweep landed, recovery needs proof services and its courier,
+    // not a live publisher. This must still work after the anchor expired.
+    let offline_publisher = Network {
+        publisher: "http://127.0.0.1:1".into(),
+        ..network.clone()
+    };
+    let mut recovered = open(&offline_publisher, Some(&winning_saved)).await;
+    assert!(
+        recovered
+            .sweep(&to, Duration::ZERO, |_| async {})
+            .await
+            .unwrap()
+            .delivered
+    );
+    assert_eq!(
+        recipient
+            .receive(Origin::Courier)
+            .await
+            .unwrap()
+            .received
+            .len(),
+        1
+    );
+    assert_eq!(recipient.balance(), Value(4));
+    assert!(
+        recipient
+            .receive(Origin::Courier)
+            .await
+            .unwrap()
+            .received
+            .is_empty()
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
