@@ -282,6 +282,54 @@ installers must hold the same host lock and refuse changes while a recovery
 snapshot exists. The main deployment owns the transition from an older
 admin-off host. See [Caddy's admin documentation](https://caddyserver.com/docs/caddyfile/options#admin).
 
+**The validator-sequenced network.** On the `validator-demo` branch, [the deploy workflow](../.github/workflows/deploy-l2.yml) is a second workflow beside main's: a standalone demo of validator sequencing, triggered only by that branch (and by hand), running in the `l2-demo` GitHub Environment and rolling out only a second network beside the first on the same host. It never installs or restarts the first network's node, app, faucet, config or data, and only adds the site import to `/etc/caddy/Caddyfile` if absent, so a push to that branch cannot change the web wallet main deploys. It installs: a second node ([`deploy/glass_coins_l2.toml`](../deploy/glass_coins_l2.toml), [`glasscoins-node-l2.service`](../deploy/glasscoins-node-l2.service), the binary as `/usr/local/bin/glass-l2`) running `sequencing = "validator"` with a two-second block time, its own data directory under `/var/lib/glasscoins/node-l2`, its own DA marker and its services on `127.0.0.2:9280`–`9330` (a loopback address of its own, so the other nodes on the host, all on `127.0.0.1`, cannot take its ports; the job refuses to install while any of them is held by another process); a build of this app with a `network.json` of its own (`"sequencing": "validator"`, that network's validator and publisher keys, every endpoint under `https://<host>:8443`), served by a second `server.js` on `127.0.0.2:3001` ([`glasscoins-app-l2.service`](../deploy/glasscoins-app-l2.service), its own metrics file under `/var/lib/glasscoins/app-l2`, no faucet: new wallets mint their starting coins in the browser); and Caddy's site for both on port 8443 of the same address ([`deploy/l2.caddy`](../deploy/l2.caddy)), installed as `/etc/caddy/sites/l2.caddy`. That site shares the first site's certificate (the ACME challenges still run on 80 and 443), and the host's firewall has to let 8443 in.
+
+The L2 site installer saves the shared main config and existing L2 site,
+validates the replacement, and gracefully reloads Caddy. Failure restores both
+files and reloads the old configuration. It never restarts Caddy and refuses a
+host without the private admin socket, a reload-capable unit, or with a pending
+main recovery snapshot.
+
+The `l2-demo` Environment holds everything the job uses: `DEPLOY_HOST` and `DEPLOY_HOST_KEY`, `DEPLOY_SSH_KEY`, the `L2_VALIDATOR_PUBKEY` and `L2_PUBLISHER_PUBKEY` variables (x-only public keys, hex), the `GLASS_L2_VALIDATOR_SECRET` and `GLASS_L2_PUBLISHER_SECRET` secrets they derive from (32-byte secrets, hex), and `GLASS_L2_DA_SECRET`, a funded Mutinynet key of this network's own; the job's first step fails naming whatever is unset. The keys are this network's own, never the demo keys. A key pair can be made with `openssl ecparam -name secp256k1 -genkey -noout | openssl ec -text -noout`: the secret is `priv`'s 32 bytes (drop a leading `00`), the x-only public key the 32 bytes after `pub`'s leading `04`. The workflow passes all three secrets through `node-l2.env`, installed as root with group `glasscoins` and mode 0640. The node reads them from its environment; they never enter its command-line arguments. Config substitution handles public keys alone. Local staging uses a private temporary directory and an EXIT cleanup trap; all remote install inputs (the binary, app, config and units) share a root-owned `mktemp` directory removed by an always-run cleanup step, including after failed copies or installs. The job expects a host `main`'s deploy has set up (the `glasscoins` user, Caddy and the certificate) and fails before touching anything otherwise.
+
+Setup requires the operator's SSH client to trust the target host. Before
+writing GitHub Environment settings or secrets, it reads the server's Ed25519
+public host key through that authenticated SSH connection with strict host
+checking, validates the key, and pins it for the runner's target host. It
+never trusts a fresh unauthenticated key scan or blindly copies another
+deployment's host pin. A failed read or invalid key stops setup before any
+GitHub mutation.
+
+The workflow requires `L2_SCAN_START_HEIGHT` in the `l2-demo` Environment and
+substitutes it into `scan_start_height`. Set it to the verified first-batch
+height (or an earlier origin); for a new network, choose a height before its
+first publication. Do not replace an existing network's origin with the current
+tip. `deploy/setup-l2-demo.sh --scan-start-height HEIGHT` sets it, and subsequent
+runs reuse the saved variable. The workflow waits up to 30 minutes for node
+readiness. Exit errors or repeated systemd restarts fail promptly, including
+non-65 auto-restart loops; a slow, uninterrupted catch-up may use the full
+30-minute deadline. The L2 workflow uses its own concurrency group.
+Setup on another machine refuses to generate replacement keys for an existing
+network, and both setup and install reject origin or public-key changes.
+
+Exit-65 recovery stops the node and rebuilds the shared `archive/` ledger in
+place. It retains the signed publisher log (`bundles.jsonl`) and pending queue
+(`queue.bin`), moves the other ledger files into a unique backup directory, and
+leaves courier mailboxes and backups untouched. Retained blocks, including
+unposted blocks, are replayed before sequencing resumes. An incompatible signed
+log stops startup rather than being discarded. This applies to format and
+consensus upgrades as well as reorganisation recovery.
+
+No deployment is performed by the local regression checks:
+`python3 -m unittest discover -s deploy/tests` exercises staging with fake SSH
+and SCP commands, literal remote stdin payloads, copy failure, cleanup,
+identity guards, simulated clocks and systemd restarts, the exact exit-65 gate,
+stop-before-reset ordering, dated backups, and Caddy reload/rollback.
+`node --test client/src/explorer-data.test.mjs` checks refresh of older explorer
+pages and prevents a DA landing count from being labelled an L2 ordinal.
+Explorer polling refreshes every opened page; byte-limited short pages do not
+imply the end of history.
+
 Upgrade the publisher before the wallets. A publisher without receipts answers `200 accepted`, which a receipt-aware wallet rejects as malformed after the publisher has queued the sigil. Nothing is lost: the wallet keeps the sigil pending and resends it on every `publish`. But every retry fails the same way until the publisher is upgraded (then it answers with a receipt) or the sigil lands (then it answers `409 in-ledger`), and until then the payments show as pending.
 
 Gift recovery regression checks (no services or browser required):

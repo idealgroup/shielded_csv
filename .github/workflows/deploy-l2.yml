@@ -1,0 +1,236 @@
+# Deploy only the validator-sequenced demo, beside the main network.
+# The l2-demo Environment supplies separate signing/funding keys and a verified
+# L2_SCAN_START_HEIGHT. Existing network identities cannot be replaced by a deploy.
+# Services bind 127.0.0.2:9280-9330 and the app uses 127.0.0.2:3001/HTTPS 8443.
+# Main provides the glasscoins user, certificate and a reload-capable Caddy
+# with a private Unix admin socket. L2 reloads Caddy without a restart and
+# restores both config files after any validation/reload failure.
+# Exit-65 resets retain signed publisher state in archive/ and move only the
+# ledger/cache files into dated backups matched by glasscoins-prune.
+# Remote shell payloads travel over literal stdin; secrets only through env
+# values and the private staged environment file. No secrets enter shell source.
+name: Deploy the validator-sequenced demo
+
+on:
+  push:
+    branches: [validator-demo]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-l2
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, zerosync]
+    environment: l2-demo
+    steps:
+      - name: Check the Environment's settings
+        env:
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+          DEPLOY_HOST_KEY: ${{ vars.DEPLOY_HOST_KEY }}
+          L2_VALIDATOR_PUBKEY: ${{ vars.L2_VALIDATOR_PUBKEY }}
+          L2_PUBLISHER_PUBKEY: ${{ vars.L2_PUBLISHER_PUBKEY }}
+          L2_SCAN_START_HEIGHT: ${{ vars.L2_SCAN_START_HEIGHT }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          GLASS_L2_VALIDATOR_SECRET: ${{ secrets.GLASS_L2_VALIDATOR_SECRET }}
+          GLASS_L2_PUBLISHER_SECRET: ${{ secrets.GLASS_L2_PUBLISHER_SECRET }}
+          GLASS_L2_DA_SECRET: ${{ secrets.GLASS_L2_DA_SECRET }}
+        run: |
+          missing=
+          for name in DEPLOY_HOST DEPLOY_HOST_KEY L2_VALIDATOR_PUBKEY L2_PUBLISHER_PUBKEY L2_SCAN_START_HEIGHT DEPLOY_SSH_KEY GLASS_L2_VALIDATOR_SECRET GLASS_L2_PUBLISHER_SECRET GLASS_L2_DA_SECRET; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          [ -z "$missing" ] || { echo "::error::the l2-demo Environment lacks:$missing"; exit 1; }
+          for name in L2_VALIDATOR_PUBKEY L2_PUBLISHER_PUBKEY; do
+            [[ "${!name}" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "::error::invalid $name"; exit 1; }
+          done
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - run: cargo build --release -p glass-cli
+
+      - name: Build the browser wallet
+        env:
+          NIX_CONFIG: experimental-features = nix-command flakes
+        run: scripts/build-wasm.sh web/client/pkg
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # The app for this network alone: its network.json names the network's
+      # services under the 8443 origin, its sequencing mode and its own
+      # validator and publisher keys. No faucet.
+      - name: Build the web app for the validator-sequenced network
+        working-directory: web
+        run: |
+          npm ci
+          sed -i -e 's#http://127.0.0.1:8080#https://${{ vars.DEPLOY_HOST }}:8443/publisher#' \
+                 -e 's#http://127.0.0.1:8090#https://${{ vars.DEPLOY_HOST }}:8443/vrpc#' \
+                 -e 's#http://127.0.0.1:8100#https://${{ vars.DEPLOY_HOST }}:8443/archive#' \
+                 -e 's#http://127.0.0.1:8110#https://${{ vars.DEPLOY_HOST }}:8443/courier#' \
+                 -e 's#http://127.0.0.1:8120#https://${{ vars.DEPLOY_HOST }}:8443/validator#' \
+                 -e 's#http://127.0.0.1:8130#https://${{ vars.DEPLOY_HOST }}:8443/explorer-api#' \
+                 -e 's#"validator": "[0-9a-f]*"#"validator": "${{ vars.L2_VALIDATOR_PUBKEY }}"#' \
+                 -e 's#"publisher_key": "[0-9a-f]*"#"publisher_key": "${{ vars.L2_PUBLISHER_PUBKEY }}"#' \
+                 -e 's#"chain": "local"#"chain": "test", "sequencing": "validator", "metrics": "https://${{ vars.DEPLOY_HOST }}:8443/metrics", "captcha": "https://${{ vars.DEPLOY_HOST }}:8443/create"#' client/network.json
+          cat client/network.json
+          npm run build
+          npm prune --omit=dev
+          tar czf ../app-l2.tar.gz dist server.js package.json package-lock.json node_modules
+          sed -i 's#https://DEPLOY_HOST#https://${{ vars.DEPLOY_HOST }}#g' ../deploy/l2.caddy
+
+      # The key, the host's key and the `deploy` alias live in this job's own
+      # temporary directory, and every ssh and scp below reads only that
+      # config (-F), so nothing in the runner's ~/.ssh can send the job to
+      # another host. Only DEPLOY_HOST_KEY is trusted, so a different host
+      # fails the job.
+      - name: Set up ssh
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST_KEY: ${{ vars.DEPLOY_HOST_KEY }}
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+        run: |
+          d="$RUNNER_TEMP/deploy-ssh"
+          rm -rf "$d" && mkdir -m 700 "$d"
+          printf "%s\n" "$DEPLOY_SSH_KEY" > "$d/key"
+          chmod 600 "$d/key"
+          printf "%s\n" "$DEPLOY_HOST_KEY" > "$d/known_hosts"
+          cat > "$d/config" <<CFG
+          Host deploy
+            HostName $DEPLOY_HOST
+            User root
+            IdentityFile $d/key
+            IdentitiesOnly yes
+            UserKnownHostsFile $d/known_hosts
+            GlobalKnownHostsFile /dev/null
+            StrictHostKeyChecking yes
+          CFG
+
+      # Stage all install inputs in a private remote directory. Secrets are
+      # environment-file entries, never substitutions into executable shell
+      # source or node arguments. Remove the local copy on success or failure.
+      - name: Copy the binary, config, units, app and keys
+        env:
+          GLASS_DA_SECRET: ${{ secrets.GLASS_L2_DA_SECRET }}
+          GLASS_PUBLISHER_SECRET: ${{ secrets.GLASS_L2_PUBLISHER_SECRET }}
+          GLASS_VALIDATOR_SECRET: ${{ secrets.GLASS_L2_VALIDATOR_SECRET }}
+          L2_PUBLISHER_PUBKEY: ${{ vars.L2_PUBLISHER_PUBKEY }}
+          L2_VALIDATOR_PUBKEY: ${{ vars.L2_VALIDATOR_PUBKEY }}
+          L2_SCAN_START_HEIGHT: ${{ vars.L2_SCAN_START_HEIGHT }}
+        run: |
+          [[ "$L2_SCAN_START_HEIGHT" =~ ^(0|[1-9][0-9]*)$ ]] && [ "$L2_SCAN_START_HEIGHT" -le 4294967295 ] || { echo "invalid L2_SCAN_START_HEIGHT"; exit 1; }
+          umask 077
+          local_stage=$(mktemp -d "$RUNNER_TEMP/l2-inputs.XXXXXXXX")
+          trap 'rm -rf "$local_stage"' EXIT
+          stage=$(ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mktemp -d')
+          echo "L2_STAGE=$stage" >> "$GITHUB_ENV"
+          sed -e "s#L2_VALIDATOR_PUBKEY#$L2_VALIDATOR_PUBKEY#" \
+              -e "s#L2_PUBLISHER_PUBKEY#$L2_PUBLISHER_PUBKEY#" \
+              -e "s#scan_start_height = 0#scan_start_height = $L2_SCAN_START_HEIGHT#" \
+              deploy/glass_coins_l2.toml > "$local_stage/glass_coins_l2.toml"
+          (
+            printf 'GLASS_DA_SECRET=%s\n' "$GLASS_DA_SECRET"
+            printf 'GLASS_PUBLISHER_SECRET=%s\n' "$GLASS_PUBLISHER_SECRET"
+            printf 'GLASS_VALIDATOR_SECRET=%s\n' "$GLASS_VALIDATOR_SECRET"
+          ) > "$local_stage/node-l2.env"
+          scp -F "$RUNNER_TEMP/deploy-ssh/config" \
+            target/release/glass "$local_stage/glass_coins_l2.toml" \
+            deploy/glasscoins-node-l2.service "$local_stage/node-l2.env" \
+            app-l2.tar.gz deploy/glasscoins-app-l2.service deploy/l2.caddy deploy/rebuild-l2-ledger.sh deploy/wait-l2-ready.sh deploy/restart-l2-node.sh deploy/install-l2-caddy.sh deploy/verify-l2-network.py \
+            "deploy:$stage/"
+
+      - name: Install and restart the node
+        run: |
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "${{ env.L2_STAGE }}" <<'REMOTE'
+            set -e
+            stage=$1
+            id glasscoins >/dev/null 2>&1 || { echo "the host has no glasscoins user: deploy main first"; exit 1; }
+            # The host is shared: refuse to install while any port of this
+            # node is held by anything but this node (ss matches the port on
+            # every address, so a process bound to 0.0.0.0 counts too).
+            for port in 9280 9290 9300 9310 9320 9330; do
+              pid=$(ss -Hltnp "sport = :$port" | grep -oE "pid=[0-9]+" | head -n 1 | cut -d= -f2)
+              [ -z "$pid" ] && continue
+              [ "$(ps -o unit= -p "$pid")" = glasscoins-node-l2.service ] && continue
+              echo "port $port is held by pid $pid ($(ps -o unit=,args= -p "$pid")); choose other ports in deploy/glass_coins_l2.toml"
+              exit 1
+            done
+            python3 "$stage/verify-l2-network.py" /etc/glasscoins/glass_coins_l2.toml "$stage/glass_coins_l2.toml"
+            install -m 755 "$stage/glass" /usr/local/bin/glass-l2
+            install -d -o glasscoins -g glasscoins /var/lib/glasscoins/node-l2
+            install -d /etc/glasscoins
+            install -m 640 -o root -g glasscoins "$stage/glass_coins_l2.toml" /etc/glasscoins/glass_coins_l2.toml
+            install -m 640 -o root -g glasscoins "$stage/node-l2.env" /etc/glasscoins/node-l2.env
+            install -m 644 "$stage/glasscoins-node-l2.service" /etc/systemd/system/glasscoins-node-l2.service
+            rm "$stage/node-l2.env"
+            systemctl daemon-reload
+            systemctl reset-failed glasscoins-node-l2 2>/dev/null || true
+            systemctl enable glasscoins-node-l2
+            bash "$stage/restart-l2-node.sh" "$stage"
+
+          REMOTE
+
+      - name: Install and restart the app
+        run: |
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "${{ env.L2_STAGE }}" <<'REMOTE'
+            set -e
+            stage=$1
+            pid=$(ss -Hltnp "sport = :3001" | grep -oE "pid=[0-9]+" | head -n 1 | cut -d= -f2)
+            if [ -n "$pid" ] && [ "$(ps -o unit= -p "$pid")" != glasscoins-app-l2.service ]; then
+              echo "port 3001 is held by pid $pid ($(ps -o unit=,args= -p "$pid")); choose another in deploy/glasscoins-app-l2.service and deploy/l2.caddy"
+              exit 1
+            fi
+            install -d -o glasscoins -g glasscoins /opt/glasscoins/app-l2
+            install -d -o glasscoins -g glasscoins /var/lib/glasscoins/app-l2
+            rm -rf /opt/glasscoins/app-l2/*
+            tar xzf "$stage/app-l2.tar.gz" -C /opt/glasscoins/app-l2
+            chown -R glasscoins:glasscoins /opt/glasscoins/app-l2
+            install -m 644 "$stage/glasscoins-app-l2.service" /etc/systemd/system/glasscoins-app-l2.service
+            rm -f "$stage/app-l2.tar.gz" "$stage/glasscoins-app-l2.service"
+            systemctl daemon-reload
+            systemctl enable --now glasscoins-app-l2
+            systemctl restart glasscoins-app-l2
+            sleep 2
+            systemctl is-active glasscoins-app-l2
+            curl -fsS -o /dev/null http://127.0.0.2:3001/network.json
+          REMOTE
+
+      # The 8443 site is a file of its own under /etc/caddy/sites, imported by
+      # one line in the Caddyfile main's deploy writes. That line is appended
+      # only if it is missing; if Caddy refuses the result, the Caddyfile is
+      # put back byte for byte, the site file removed, and the job fails
+      # without reloading Caddy.
+      - name: Install the Caddy site
+        run: |
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "${{ env.L2_STAGE }}" <<'REMOTE'
+            set -e
+            stage=$1
+            bash "$stage/install-l2-caddy.sh" "$stage"
+
+          REMOTE
+
+      # The certificate is the first site's, already issued; a short retry
+      # covers the reload.
+      - name: Check HTTPS
+        run: |
+          curl -fsS --retry 10 --retry-delay 3 --retry-all-errors -o /dev/null https://${{ vars.DEPLOY_HOST }}:8443/network.json
+          curl -fsS https://${{ vars.DEPLOY_HOST }}:8443/vrpc/health
+          curl -fsS https://${{ vars.DEPLOY_HOST }}:8443/validator/health
+          curl -fsS https://${{ vars.DEPLOY_HOST }}:8443/courier/health
+          curl -fsS https://${{ vars.DEPLOY_HOST }}:8443/explorer-api/status
+
+      - name: Remove the remote staging directory
+        if: always() && env.L2_STAGE != ''
+        run: ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'rm -rf "${{ env.L2_STAGE }}"'
+
+      # Whatever happened above, the runner keeps no copy of the deploy key.
+      - name: Remove the ssh key and config
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/deploy-ssh"
