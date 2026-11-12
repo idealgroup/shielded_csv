@@ -34,11 +34,12 @@
 //! ```
 //!
 //! The server asks only for a wallet its captcha let be made; the faucet
-//! cannot tell who made it, and limits nothing itself beyond the queue's
-//! length. Welcomes are paid in batches, many payees on one sigil, each
+//! cannot tell who made it. It pays at most one welcome per recipient
+//! address (a previous login payout to that address also counts), and bounds
+//! the queue's length. Welcomes are paid in batches, many payees on one sigil, each
 //! time no payout is landing and no claim is waiting.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -63,6 +64,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Notify};
 
 use glass_core::account::BalanceError;
+use glass_core::hash::Digest as AddressDigest;
 use glass_core::resource::value::Value;
 use glass_node::config::{Config, FaucetSection, ProviderSection};
 use glass_wallet::request::{Chain, PaymentRequest};
@@ -285,6 +287,28 @@ pub enum Unwelcome {
     Full,
 }
 
+/// The welcome queue and the addresses the faucet's wallet has paid: its
+/// sent history, kept as a set so a welcome checks it without the wallet.
+/// One lock covers both, so a payout moves a payee from the queue to `paid`
+/// at once and a retry crossing it sees one or the other.
+#[derive(Default)]
+struct Welcomes {
+    queue: VecDeque<PaymentRequest>,
+    paid: HashSet<AddressDigest>,
+}
+
+impl Welcomes {
+    /// Record the payees of `wallet`'s sent transfers from position `from`.
+    fn record_paid(&mut self, wallet: &WalletService, from: usize) {
+        self.paid.extend(
+            wallet.history()[from..]
+                .iter()
+                .filter(|t| t.direction == Direction::Sent)
+                .map(|t| t.counterparty.0),
+        );
+    }
+}
+
 pub struct Faucet {
     wallet: Mutex<WalletService>,
     /// The wallet's balance after its last payout, for `/status` to read
@@ -298,8 +322,10 @@ pub struct Faucet {
     chain: Chain,
     amount: Value,
     /// Welcomes queued, to be paid `welcome_amount` each by
-    /// [`Self::pay_welcomes`], which `welcomed` wakes.
-    welcomes: std::sync::Mutex<VecDeque<PaymentRequest>>,
+    /// [`Self::pay_welcomes`], which `welcomed` wakes, and the addresses
+    /// already paid. Never held across an await, so a welcome is answered
+    /// at once even while a payout holds the wallet.
+    welcomes: std::sync::Mutex<Welcomes>,
     welcomed: Notify,
     welcome_amount: Value,
     welcome_addr: Option<SocketAddr>,
@@ -333,6 +359,7 @@ struct StatusBody {
     amount: u64,
     balance: u64,
     providers: Vec<&'static str>,
+    welcome_amount: Option<u64>,
 }
 
 pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
@@ -570,6 +597,8 @@ impl Faucet {
                 None => "no welcomes".into(),
             }
         );
+        let mut welcomes = Welcomes::default();
+        welcomes.record_paid(&wallet, 0);
         Ok(Self {
             balance: AtomicU64::new(wallet.balance().0),
             wallet: Mutex::new(wallet),
@@ -586,7 +615,7 @@ impl Faucet {
                 .build()?,
             chain,
             amount,
-            welcomes: Default::default(),
+            welcomes: std::sync::Mutex::new(welcomes),
             welcomed: Notify::new(),
             welcome_amount,
             welcome_addr,
@@ -736,6 +765,11 @@ impl Faucet {
                 .pay(vec![recipient], Duration::ZERO, tokio::time::sleep)
                 .await;
             let paid = wallet.history().len() > made;
+            if paid {
+                // Before the wallet is released, so a welcome batch after
+                // this claim skips its payee.
+                self.welcomes.lock().unwrap().record_paid(&wallet, made);
+            }
             self.balance.store(wallet.balance().0, Ordering::Relaxed);
             match result {
                 Ok(_) => {
@@ -762,25 +796,38 @@ impl Faucet {
 
     /// Queue a welcome paying `request`, if the faucet holds enough for it
     /// and every welcome queued before it; how many are queued with it.
+    /// Retries for an address already queued or paid are accepted without
+    /// another payment. Sent history persists this decision across restarts.
+    /// Never waits for the wallet: a payout under way does not delay it.
     pub fn queue_welcome(&self, request: &str) -> Result<usize, Unwelcome> {
         let request = self
             .payable(request, self.welcome_amount)
             .ok_or(Unwelcome::Request)?;
         // Under the queue's lock, which a batch paid holds while it takes
-        // its welcomes off the queue and their coins off the balance.
+        // its welcomes off the queue into `paid`.
         let mut welcomes = self.welcomes.lock().unwrap();
-        if welcomes.len() >= MAX_WELCOMES {
+        if welcomes.paid.contains(&request.address.0) {
+            return Ok(0);
+        }
+        if welcomes
+            .queue
+            .iter()
+            .any(|to| to.address == request.address)
+        {
+            return Ok(welcomes.queue.len());
+        }
+        if welcomes.queue.len() >= MAX_WELCOMES {
             return Err(Unwelcome::Full);
         }
         let reserved = self
             .welcome_amount
             .0
-            .saturating_mul(welcomes.len() as u64 + 1);
+            .saturating_mul(welcomes.queue.len() as u64 + 1);
         if self.balance.load(Ordering::Relaxed) < reserved {
             return Err(Unwelcome::Empty);
         }
-        welcomes.push_back(request);
-        let queued = welcomes.len();
+        welcomes.queue.push_back(request);
+        let queued = welcomes.queue.len();
         drop(welcomes);
         self.welcomed.notify_one();
         Ok(queued)
@@ -800,15 +847,18 @@ impl Faucet {
         let affordable =
             usize::try_from(wallet.balance().0 / self.welcome_amount.0).unwrap_or(usize::MAX);
         let recipients: Vec<_> = {
-            let mut welcomes = self.welcomes.lock().unwrap();
-            if affordable == 0 && !welcomes.is_empty() {
+            let mut guard = self.welcomes.lock().unwrap();
+            let Welcomes { queue, paid } = &mut *guard;
+            // A claim may have paid a payee since it was queued.
+            queue.retain(|to| !paid.contains(&to.address.0));
+            if affordable == 0 && !queue.is_empty() {
                 eprintln!(
                     "faucet: too few coins left; {} welcomes dropped",
-                    welcomes.len()
+                    queue.len()
                 );
-                welcomes.clear();
+                queue.clear();
             }
-            welcomes
+            queue
                 .iter()
                 .take(WELCOME_BATCH.min(affordable))
                 .map(|to| Recipient {
@@ -828,7 +878,8 @@ impl Faucet {
             .await;
         {
             let mut welcomes = self.welcomes.lock().unwrap();
-            welcomes.drain(..count);
+            welcomes.queue.drain(..count);
+            welcomes.record_paid(&wallet, made);
             self.balance.store(wallet.balance().0, Ordering::Relaxed);
         }
         match result {
@@ -927,6 +978,7 @@ async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
         amount: faucet.amount.0,
         balance: faucet.balance.load(Ordering::Relaxed),
         providers: faucet.providers.iter().map(|p| p.name).collect(),
+        welcome_amount: faucet.welcome_addr.map(|_| faucet.welcome_amount.0),
     })
 }
 

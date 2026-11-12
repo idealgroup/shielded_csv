@@ -6,6 +6,7 @@
 import { useState } from "react";
 import { Popover } from "./components/interior/popover";
 import { PressDepth } from "./components/interior/press-depth";
+import { CAPTCHA, welcome } from "./captcha.js";
 import { FAUCET } from "./client-wallet.js";
 import { GetCoinsAction, formatBtc } from "./shell.jsx";
 
@@ -18,6 +19,7 @@ export function GetCoins({ request }) {
   const [status, setStatus] = useState(null);
   const [error, setError] = useState("");
   const [leaving, setLeaving] = useState(false);
+  const [notice, setNotice] = useState("");
   const load = async () => {
     setError("");
     try {
@@ -26,6 +28,19 @@ export function GetCoins({ request }) {
       setStatus(await res.json());
     } catch {
       setError("The faucet did not answer");
+    }
+  };
+  const retryWelcome = async () => {
+    setLeaving(true);
+    setError("");
+    setNotice("");
+    try {
+      await welcome(await request());
+      setNotice("Welcome retry accepted. A previous payment is not paid again.");
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLeaving(false);
     }
   };
   const signIn = async (provider) => {
@@ -38,7 +53,8 @@ export function GetCoins({ request }) {
       setError("This wallet could not make a request");
     }
   };
-  const empty = status && status.balance < status.amount;
+  const canRetryWelcome = CAPTCHA && status && !status.providers.length && status.welcome_amount != null;
+  const empty = status && status.balance < (canRetryWelcome ? status.welcome_amount : status.amount);
   return (
     <Popover
       label="Get coins"
@@ -54,15 +70,19 @@ export function GetCoins({ request }) {
     >
       <div className="flex flex-col gap-2">
         <p className="text-[12.5px] leading-snug">
-          {error ||
+          {error || notice ||
             (!status
               ? "Asking the faucet…"
               : empty
                 ? "The faucet is empty"
                 : !status.providers.length
-                  ? "This faucet has no sign-in: new wallets get their coins as they are made"
+                  ? canRetryWelcome ? "Retry this wallet’s missed welcome. Wallets already paid get no new coins." : "This faucet has no sign-in"
                   : `Sign in to get ${formatBtc(status.amount)}, once a day per account`)}
         </p>
+        {error && <PressDepth onClick={load} disabled={leaving}>Refresh faucet status</PressDepth>}
+        {canRetryWelcome && !empty && (
+          <PressDepth onClick={retryWelcome} disabled={leaving}>{leaving ? "Retrying welcome…" : "Retry welcome"}</PressDepth>
+        )}
         {status &&
           !empty &&
           status.providers.map((provider) => (

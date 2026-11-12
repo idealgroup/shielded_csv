@@ -641,7 +641,20 @@ it lets be made: `POST /welcome` with the wallet's payment request, on a
 listener of its own that binds only a loopback address (the faucet refuses to
 start otherwise), apart from the public API a proxy serves. The faucet checks
 the request as a claim's (this network, its own courier, no other amount)
-and queues it, answering at once; it limits nothing else, and cannot tell
+and queues it. A retry of an address already queued is accepted without another
+entry; a retry of an address in persisted sent history is accepted without
+another payment (a previous login payout also counts). The faucet keeps its
+sent history's payees as a set beside the queue, under the queue's own lock,
+so a welcome is checked and queued without waiting for the wallet, which a
+payout holds across its network calls. A batch moves its payees from the queue
+to the set under that lock, and a login payout adds its payee before it
+releases the wallet; a batch also skips any queued payee a login has paid
+since. Concurrent requests and a payout crossing the checks cannot pay twice. Deduplication uses
+the address, not the request text: changing its memo does not bypass it. The existing sent history
+preserves the decision across restarts, including pending publication and
+failed delivery. An unpaid queue lost on restart can be requested again. This
+is per address and per faucet wallet lifetime, not per person; resetting the
+faucet wallet resets its history. It cannot tell
 the app from a script: the server's limit (three wallets a day per client
 address, then a proof-of-work captcha) is the only one, and it is a speed
 bump. The queue holds at most 1,000; beyond that it refuses, and also when
@@ -658,5 +671,7 @@ queue is in memory only, so a restart drops what it held. Each welcome grows
 the faucet's keyfile as a claim does (a coin and a history row, and a
 ratchet per sigil), so a courier backup of it, which the faucet does not
 keep, would pass the courier's 1 MiB within some 4,000 payouts, welcomes
-and claims alike. A faucet with welcomes needs no login provider.
+and claims alike. A faucet with welcomes needs no login provider. Retrying a welcome only queues
+a payment if its recipient has not already been paid; it does not re-deliver
+an expired courier proof.
 
