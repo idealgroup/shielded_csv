@@ -9,6 +9,9 @@ da = "mutinynet"
 uniqueness_window = 200
 max_anchor_age = 100
 marker = "5c05"
+# Bundles ride in a commit-reveal script-path witness, which Bitcoin Core relays
+# under default policy; the annex does not.
+da_publish = "witness"
 
 [publisher]
 enable = true
