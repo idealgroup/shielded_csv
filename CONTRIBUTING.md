@@ -53,6 +53,7 @@ Anything added to `SUMMARY.md` or linked from a page in it becomes public.
 | CLI handoff | `cargo test --locked -p glass-cli --test cli_flow --test cli_receive` | Full payment, `pay`'s `--to` groups, and bare-code rejection through the binary |
 | Faucet | `cargo test --locked -p glass-cli --lib --test faucet faucet` | Once-a-day limit per login, login state and cookie, payout through the courier, an empty faucet |
 | Publisher / HTTP / DA | `cargo test --locked -p glass-node` | Submit error classes, publisher identity, scanning and config |
+| Service latency, node memory | `load/profile.sh vrpc -e MODE=ramp` ([load/README.md](load/README.md)) | p95 per VU level against the thresholds, RSS and fds per run; needs k6 |
 
 Reuse [core fixtures](crates/core/src/testing.rs) and
 [node fixtures](crates/node/src/testing.rs) through their `testing` features.

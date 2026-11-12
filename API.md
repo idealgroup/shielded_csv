@@ -3,6 +3,10 @@
 One service per config section, each on its own `addr` (defaults: publisher
 `:8080`, vRPC `:8090`, archive `:8100`, courier `:8110`, validator `:8120`,
 explorer `:8130`, and `glass faucet`'s own process `:8140`).
+A service closes a connection that takes over 30 s to send the head of a request
+(an idle keep-alive connection included), and answers `503` to a request that
+takes over 60 s: the services share the node's file descriptors, so connections
+that send nothing must not be able to hold them all.
 `/status` is JSON; proof endpoints return bincode `*Response` types
 (`crates/core/src/vrpc/mod.rs`, `crates/core/src/archive/mod.rs`) that name the
 root they verify under. The vRPC and archive hold no key and sign nothing: a

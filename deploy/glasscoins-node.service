@@ -10,6 +10,8 @@ WorkingDirectory=/var/lib/glasscoins/node
 EnvironmentFile=/etc/glasscoins/node.env
 ExecStart=/usr/local/bin/glass node --config /etc/glasscoins/glass_coins.toml --secret ${GLASS_DA_SECRET}
 Restart=always
+# Every service's connections are descriptors; systemd's default limit is 1024.
+LimitNOFILE=65536
 RestartSec=2
 # 65: the data directory cannot be resumed; restarting will not fix it, so
 # stop and leave it to the deploy job, which starts over from fresh data.

@@ -128,7 +128,7 @@ pub async fn serve<A: ArchiveApi + Send + 'static>(
     addr: &str,
 ) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(archive, index, attestations)).await
+    crate::rpc::serve(listener, router(archive, index, attestations)).await
 }
 
 async fn health() -> &'static str {

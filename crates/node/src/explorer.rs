@@ -201,7 +201,7 @@ pub fn router(
 /// Bind `addr` and serve `router` until the process exits.
 pub async fn serve(router: Router, addr: &str) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router).await
+    crate::rpc::serve(listener, router).await
 }
 
 #[derive(Serialize)]
