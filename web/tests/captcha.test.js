@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 globalThis.document = { getElementById: () => ({ textContent: JSON.stringify({ captcha: "/create", faucet: "/faucet" }) }) };
-const { welcome, askCreate } = await import("../client/src/captcha.js");
+globalThis.location = { href: "https://wallet.test/" };
+const { welcome, askCreate, retryWelcome } = await import("../client/src/captcha.js");
 
 test("a failed offline welcome can be retried for the same wallet request", async () => {
   const requests = [];
@@ -32,7 +33,8 @@ test("a challenge is solved before confirming the queued welcome", async () => {
     postMessage() { this.onmessage({ data: { counter: 1 } }); }
     terminate() { terminated = true; }
   };
-  globalThis.fetch = async (_url, options) => {
+  globalThis.fetch = async (url, options) => {
+    assert.equal(url, "https://wallet.test/welcome-retry");
     const body = JSON.parse(options.body);
     assert.equal(body.request, "request");
     if (++calls === 1) return { ok: true, json: async () => ({ challenge }) };
@@ -40,7 +42,16 @@ test("a challenge is solved before confirming the queued welcome", async () => {
     assert.deepEqual(body.solution, { counter: 1 });
     return { ok: true, json: async () => ({ welcome: true }) };
   };
-  await welcome("request");
+  await retryWelcome("request");
   assert.equal(calls, 2);
   assert.equal(terminated, true);
+});
+
+test("welcome retries use their own endpoint", async () => {
+  globalThis.fetch = async (url, options) => {
+    assert.equal(url, "https://wallet.test/welcome-retry");
+    assert.equal(JSON.parse(options.body).request, "saved-address");
+    return { ok: true, json: async () => ({ welcome: true }) };
+  };
+  await retryWelcome("saved-address");
 });

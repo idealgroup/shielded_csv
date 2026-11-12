@@ -294,6 +294,7 @@ pub enum Unwelcome {
 #[derive(Default)]
 struct Welcomes {
     queue: VecDeque<PaymentRequest>,
+    queued: HashSet<AddressDigest>,
     paid: HashSet<AddressDigest>,
 }
 
@@ -360,6 +361,7 @@ struct StatusBody {
     balance: u64,
     providers: Vec<&'static str>,
     welcome_amount: Option<u64>,
+    welcome_available: bool,
 }
 
 pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
@@ -809,11 +811,7 @@ impl Faucet {
         if welcomes.paid.contains(&request.address.0) {
             return Ok(0);
         }
-        if welcomes
-            .queue
-            .iter()
-            .any(|to| to.address == request.address)
-        {
+        if welcomes.queued.contains(&request.address.0) {
             return Ok(welcomes.queue.len());
         }
         if welcomes.queue.len() >= MAX_WELCOMES {
@@ -826,6 +824,7 @@ impl Faucet {
         if self.balance.load(Ordering::Relaxed) < reserved {
             return Err(Unwelcome::Empty);
         }
+        welcomes.queued.insert(request.address.0);
         welcomes.queue.push_back(request);
         let queued = welcomes.queue.len();
         drop(welcomes);
@@ -848,15 +847,21 @@ impl Faucet {
             usize::try_from(wallet.balance().0 / self.welcome_amount.0).unwrap_or(usize::MAX);
         let recipients: Vec<_> = {
             let mut guard = self.welcomes.lock().unwrap();
-            let Welcomes { queue, paid } = &mut *guard;
+            let Welcomes {
+                queue,
+                queued,
+                paid,
+            } = &mut *guard;
             // A claim may have paid a payee since it was queued.
             queue.retain(|to| !paid.contains(&to.address.0));
+            queued.retain(|address| !paid.contains(address));
             if affordable == 0 && !queue.is_empty() {
                 eprintln!(
                     "faucet: too few coins left; {} welcomes dropped",
                     queue.len()
                 );
                 queue.clear();
+                queued.clear();
             }
             queue
                 .iter()
@@ -878,7 +883,10 @@ impl Faucet {
             .await;
         {
             let mut welcomes = self.welcomes.lock().unwrap();
-            welcomes.queue.drain(..count);
+            for _ in 0..count {
+                let to = welcomes.queue.pop_front().unwrap();
+                welcomes.queued.remove(&to.address.0);
+            }
             welcomes.record_paid(&wallet, made);
             self.balance.store(wallet.balance().0, Ordering::Relaxed);
         }
@@ -974,7 +982,15 @@ fn now() -> u64 {
 }
 
 async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
+    let welcomes = faucet.welcomes.lock().unwrap();
+    let reserved = faucet
+        .welcome_amount
+        .0
+        .saturating_mul(welcomes.queue.len() as u64 + 1);
     Json(StatusBody {
+        welcome_available: faucet.welcome_addr.is_some()
+            && welcomes.queue.len() < MAX_WELCOMES
+            && faucet.balance.load(Ordering::Relaxed) >= reserved,
         amount: faucet.amount.0,
         balance: faucet.balance.load(Ordering::Relaxed),
         providers: faucet.providers.iter().map(|p| p.name).collect(),

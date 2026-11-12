@@ -320,7 +320,7 @@ async fn a_login_claims_once_a_day_until_the_faucet_runs_dry() {
         .unwrap();
     assert_eq!(
         status,
-        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "welcome_amount": null})
+        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "welcome_amount": null, "welcome_available": false})
     );
 
     // A login started from another site, or typed in, is refused: it could
@@ -553,6 +553,14 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
     let mut late = wallet(&nodes.network).await;
     let (status, _) = welcome(&welcomes, &request(&mut late).await).await;
     assert_eq!(status, StatusCode::ACCEPTED);
+    let reserved_status: serde_json::Value = reqwest::get(format!("{public}/status"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reserved_status["welcome_available"], false);
+    assert!(reserved_status["balance"].as_u64().unwrap() >= WELCOME);
     let mut fifth = wallet(&nodes.network).await;
     let (status, body) = welcome(&welcomes, &request(&mut fifth).await).await;
     assert_eq!(
