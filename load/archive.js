@@ -1,8 +1,7 @@
 // Archive: full-history inclusion and range requests, the ones that walk
 // history (an anchor far behind the tip, and an end root between).
-import { U, plan, expect, prng, pick, get, chain, hex32 } from './lib.js';
+import { U, plan, prng, pick, get, chain, hex32 } from './lib.js';
 
-expect(200, 404);
 const rand = prng(__VU);
 
 export const options = plan(['archive inclusion', 'archive range', 'archive range-end', 'archive consistency', 'archive status']);

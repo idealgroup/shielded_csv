@@ -4,9 +4,8 @@
 // with a proof-of-work challenge it has to compute.
 import http from 'k6/http';
 import { check } from 'k6';
-import { U, plan, expect, prng, get } from './lib.js';
+import { U, plan, prng, get } from './lib.js';
 
-expect(200);
 const rand = prng(__VU);
 
 export const options = plan(['web GET /', 'web GET /metrics', 'web POST /create']);
@@ -19,6 +18,7 @@ export function run() {
     const res = http.post(`${U.web}/create`, JSON.stringify({ request: 'load' }), {
       headers: { 'Content-Type': 'application/json' },
       tags: { name: 'web POST /create' },
+      responseCallback: http.expectedStatuses(200),
     });
     check(res, { 'create answers': (x) => x.status === 200 });
   }

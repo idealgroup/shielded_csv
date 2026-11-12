@@ -4,7 +4,7 @@
 // together for DURATION seconds, while a canary asks each service's cheap
 // /health 20 times a second. Thresholds: the canary's p99 and every route's p95.
 // Run it with COURIER_VUS=0 for the baseline and again with the courier.
-import { expect, get, prng, U } from './lib.js';
+import { get, prng, U } from './lib.js';
 import { run as vrpcRun } from './vrpc.js';
 import { run as archiveRun } from './archive.js';
 import { run as validatorRun } from './validator.js';
@@ -13,7 +13,6 @@ import { run as courierRun } from './courier.js';
 import { run as publisherRun } from './publisher.js';
 import { chain } from './lib.js';
 
-expect(200, 201, 404, 409, 429, 507);
 const rand = prng(__VU);
 const duration = `${__ENV.DURATION || 30}s`;
 const courierVus = Number(__ENV.COURIER_VUS ?? 32);
@@ -28,7 +27,12 @@ const scenarios = {
 };
 if (courierVus > 0) scenarios.courier = { executor: 'constant-vus', vus: courierVus, duration, exec: 'courier' };
 
-const thresholds = { http_req_failed: [`rate<${__ENV.ERR_RATE || 0.01}`] };
+const thresholds = {
+  http_req_failed: [`rate<${__ENV.ERR_RATE || 0.01}`],
+  checks: ['rate==1'],
+  dropped_iterations: ['count==0'],
+};
+if (courierVus > 0) thresholds.corrupt_entries = ['count==0'];
 for (const s of services) thresholds[`http_req_duration{name:health ${s}}`] = [`p(99)<${canaryP99}`];
 for (const name of [
   'vrpc non-inclusion', 'vrpc inclusion', 'vrpc range', 'archive inclusion', 'archive range', 'archive range-end',

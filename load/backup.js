@@ -9,9 +9,8 @@ import exec from 'k6/execution';
 import { check } from 'k6';
 import { Counter } from 'k6/metrics';
 import { SharedArray } from 'k6/data';
-import { U, DATA, plan, expect, prng, unhex, get } from './lib.js';
+import { U, DATA, plan, prng, unhex, get } from './lib.js';
 
-expect(204, 409, 507, 200);
 const cas = new SharedArray('cas', () => JSON.parse(open(`${DATA}/cas.json`)));
 const fillRows = new SharedArray('fill', () => JSON.parse(open(`${DATA}/fill.json`)));
 const casKeys = Number(__ENV.CAS_KEYS || 64);
@@ -31,7 +30,7 @@ export const options = fill
       thresholds: { backup_507: ['count>0'], corrupt_backups: ['count==0'], http_req_failed: ['rate==0'] },
       summaryTrendStats: ['avg', 'med', 'p(95)', 'p(99)', 'max'],
     }
-  : plan(['backup PUT cas', 'backup GET backup']);
+  : plan(['backup PUT cas', 'backup GET backup'], 'run', { checks: ['rate==1'], corrupt_backups: ['count==0'] });
 
 function upload(previous, signature, length) {
   const body = new Uint8Array(96 + length);
@@ -57,6 +56,7 @@ export function run() {
     const [, , previous, signature, length] = cas[index * casSteps + step];
     const res = http.put(`${U.courier}/backup/${key}`, upload(previous, signature, length), {
       tags: { name: 'backup PUT cas' },
+      responseCallback: http.expectedStatuses(204, 409),
     });
     if (res.status === 204) {
       won.add(1);
@@ -79,6 +79,7 @@ export function fillStore() {
   const [key, signature, length] = fillRows[exec.scenario.iterationInTest];
   const res = http.put(`${U.courier}/backup/${key}`, upload('00'.repeat(32), signature, length), {
     tags: { name: 'backup PUT fill' },
+    responseCallback: http.expectedStatuses(204, 507),
   });
   if (res.status === 507) full.add(1);
   if (res.status === 204) {

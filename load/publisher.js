@@ -9,21 +9,21 @@ import exec from 'k6/execution';
 import { check } from 'k6';
 import { Counter } from 'k6/metrics';
 import { SharedArray } from 'k6/data';
-import { U, DATA, plan, expect, unhex, get } from './lib.js';
+import { U, DATA, plan, unhex, get } from './lib.js';
 
-expect(200, 409, 429);
 const sigils = new SharedArray('sigils', () => JSON.parse(open(`${DATA}/sigils.json`)));
 const first = Number(__ENV.FIRST_SIGIL || 5000); // the seed script uses the first 3000
 const backlogged = new Counter('backlogged');
 const resent = new Counter('resent_409');
 const accepted = new Counter('accepted');
 
-export const options = plan(['publisher POST /tx', 'publisher GET /status', 'publisher GET /health']);
+export const options = plan(['publisher POST /tx', 'publisher GET /status', 'publisher GET /health'], 'run', { checks: ['rate==1'] });
 
 export function run() {
   const n = first + Number(__ENV.LEVEL_BASE || 0) + exec.scenario.iterationInTest;
   const res = http.post(`${U.publisher}/tx`, unhex(sigils[n % sigils.length][1]).buffer, {
     tags: { name: 'publisher POST /tx' },
+    responseCallback: http.expectedStatuses(200, 409, 429),
     responseType: 'binary',
   });
   if (res.status === 429) backlogged.add(1);

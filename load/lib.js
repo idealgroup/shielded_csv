@@ -22,10 +22,10 @@ const ERR_RATE = Number(__ENV.ERR_RATE || 0.01);
 // LEVELS, each with its own thresholds, so the summary says which levels held;
 // MODE=steady: a constant arrival rate of RATE iterations/s for DURATION s.
 // `routes` are the request names a steady run reports separately.
-export function plan(routes = [], exec = 'run') {
+export function plan(routes = [], exec = 'run', correctness = {}) {
   const mode = __ENV.MODE || 'ramp';
   const scenarios = {};
-  const thresholds = {};
+  const thresholds = { ...correctness };
   if (mode === 'steady') {
     const rate = Number(__ENV.RATE || 100);
     const max = Number(__ENV.VUS_MAX || 500);
@@ -45,19 +45,23 @@ export function plan(routes = [], exec = 'run') {
   } else {
     const levels = (__ENV.LEVELS || '1,4,16,64,128,256').split(',').map(Number);
     const step = Number(__ENV.STEP_SECS || 10);
+    const grace = Number(__ENV.GRACE_SECS || 30);
     levels.forEach((vus, i) => {
       const name = `vus${vus}`;
       scenarios[name] = {
         executor: 'constant-vus',
         vus,
         duration: `${step}s`,
-        startTime: `${i * (step + 2)}s`,
+        gracefulStop: `${grace}s`,
+        startTime: `${i * (step + grace + 2)}s`,
         exec,
         // Distinct sigils per level for the publisher script.
         env: { LEVEL_BASE: String(i * Number(__ENV.LEVEL_STRIDE || 15000)) },
       };
       thresholds[`http_req_failed{scenario:${name}}`] = [`rate<${ERR_RATE}`];
       thresholds[`http_req_duration{scenario:${name}}`] = [`p(95)<${P95_MS}`];
+      // Include measured per-level request counts in the exported summary.
+      thresholds[`http_reqs{scenario:${name}}`] = ['count>=0'];
     });
   }
   return {
@@ -65,11 +69,6 @@ export function plan(routes = [], exec = 'run') {
     thresholds,
     summaryTrendStats: ['avg', 'min', 'med', 'p(90)', 'p(95)', 'p(99)', 'max'],
   };
-}
-
-// Statuses a script counts as answers rather than errors.
-export function expect(...codes) {
-  http.setResponseCallback(http.expectedStatuses(...codes));
 }
 
 // A small seeded PRNG (mulberry32): the same seed and VU give the same picks.
@@ -98,15 +97,15 @@ export function hex32(n) {
   return n.toString(16).padStart(64, '0');
 }
 
-export function get(url, name, params = {}) {
-  return http.get(url, { ...params, tags: { name } });
+export function get(url, name, params = {}, codes = [200]) {
+  return http.get(url, { responseCallback: http.expectedStatuses(...codes), ...params, tags: { name } });
 }
 
 // What the chain holds, from the explorer: blocks' roots, the nullifiers they
 // accepted and the transactions that carried them. Seed the node first
 // (`k6 run load/seed.js`).
 export function chain() {
-  const res = http.get(`${U.explorer}/blocks?limit=100`, { tags: { name: 'setup' } });
+  const res = get(`${U.explorer}/blocks?limit=100`, 'setup');
   const blocks = res.status === 200 ? res.json() : [];
   if (blocks.length < 2) fail('the node has no blocks: run `k6 run load/seed.js` first');
   const txs = blocks.flatMap((b) => b.txs);

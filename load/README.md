@@ -27,13 +27,17 @@ seed, so two runs send the same bytes. `load/runs` is not tracked.
 ## Scripts
 
 Each takes `-e MODE=ramp` (default) or `-e MODE=steady`. **Ramp**: constant VUs
-at each of `LEVELS` (default `1,4,16,64,128,256,512`) for `STEP_SECS` (10)
+at each of `LEVELS` (default `1,4,16,64,128,256`) for `STEP_SECS` (10)
 each, every level with its own thresholds: p95 under `P95_MS` (500) and failed
 requests under `ERR_RATE` (1%); the highest level that holds is the number of
 parallel requests the service takes. **Steady**: `RATE` iterations per second
 for `DURATION` seconds; thresholds p95 under 500 ms, p99 under 2 s, no dropped
 iterations. A VU has one request in flight, so a ramp level's VUs are its
-parallel requests. `table.sh` prints either as a table.
+parallel requests. Each ramp level has `GRACE_SECS` (default 30) to finish
+in-flight iterations, followed by a two-second gap before the next level.
+`table.sh` prints either as a table. Ramp rows show measured request counts;
+older summaries without per-level counts show `n/a`. The final line reports
+k6's measured overall request rate across the whole run, including gaps.
 
 | Script | Requests | Needs |
 |---|---|---|
@@ -58,6 +62,22 @@ that is already running set `COURIER`, `VRPC`, `ARCHIVE`, `VALIDATOR`,
 `EXPLORER`, `PUBLISHER` (URLs) and run `k6 run load/<script>.js` directly.
 Compare two runs by running `table.sh` on both summaries.
 
+`profile.sh` collects and prints profiling results even when k6 fails, then
+returns a nonzero status for a failed load test. `restart.sh` fails if a
+preparation or post-restart load test fails, a saved file is lost or changed,
+or an interrupted write remains after reopening. Request failures during the
+deliberate outage are expected and do not fail the restart check.
+Both runners stop waiting for startup after `STARTUP_TIMEOUT` seconds
+(default 30), or sooner if the node exits, and point to `node.log` on failure.
+
+Courier and backup ramp/steady runs, publisher runs, and mixed runs fail on
+failed content checks; courier/backup corruption counters must stay zero.
+Mixed runs also require no dropped iterations. GET requests require 200
+unless the route explicitly exercises a missing resource. Seeding waits for
+both the queue and the in-flight bundle to clear before read workloads start.
+Each write request has its own expected status codes, so composing scripts in
+the mixed workload does not change which responses count as successful.
+
 ## Memory
 
 `profile.sh` runs the node under heaptrack when it is on `PATH` (`PROFILER=none`
@@ -78,8 +98,13 @@ Release build of `courier-stress`, memory DA, node limited to 1024 fds.
 **ZeroSync**: Ryzen 7 3700X 8c/16t, 62 GB, NVMe RAID, k6 and node on one host.
 **Desktop**: Ryzen 5 3600 6c/12t, 15 GB, NVMe. Ramp rows: the highest level
 within the thresholds, then the next.
+These historical ramp runs used the original schedule, whose grace periods
+could overlap later levels under overload. Their per-level request rates
+were inferred from VUs divided by mean HTTP duration, so they are estimates,
+not measured throughput. Re-run with the current scripts for isolated levels
+and measured counts.
 
-| Service (host) | VUs within threshold | req/s there | p50 / p95 / p99 ms | next level |
+| Service (host) | VUs within threshold | estimated req/s | p50 / p95 / p99 ms | next level |
 |---|---|---|---|---|
 | courier mixed (ZeroSync) | 64 | 329 | 164 / 379 / 616 | 128: p95 770 |
 | backup PUT (ZeroSync) | 16 | 52 | 310 / 330 / 342 | 64: p95 1114 |

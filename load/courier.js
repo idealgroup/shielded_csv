@@ -8,9 +8,8 @@ import http from 'k6/http';
 import exec from 'k6/execution';
 import { check } from 'k6';
 import { Counter } from 'k6/metrics';
-import { U, plan, expect, prng, pick, hex32, get } from './lib.js';
+import { U, plan, prng, pick, hex32, get } from './lib.js';
 
-expect(200, 201, 507);
 const ADDRS = Number(__ENV.ADDRS || 500);
 const PROOF = new Uint8Array(Number(__ENV.PROOF_KB || 200) * 1024);
 const NOTE = new Uint8Array(1024);
@@ -37,7 +36,7 @@ export const options = mode === 'fill'
       scenarios: { hot: { executor: 'constant-vus', vus: 32, duration: `${__ENV.DURATION || 10}s`, exec: 'hotMailbox' } },
       thresholds: { hot_created: ['count==64'], corrupt_entries: ['count==0'], http_req_failed: ['rate==0'] },
     }
-  : plan(names);
+  : plan(names, 'run', { checks: ['rate==1'], corrupt_entries: ['count==0'] });
 
 export function setup() {
   return { hot: hex32(Math.floor(Date.now() / 1000) * 1000 + 7) };
@@ -52,7 +51,11 @@ function body(buf) {
 }
 
 function post(address, buf, name) {
-  const res = http.post(`${U.courier}/${address}`, body(buf), { tags: { name } });
+  const res = http.post(`${U.courier}/${address}`, body(buf), {
+    tags: { name },
+    // A repeated body is a successful deduplicated post (200).
+    responseCallback: http.expectedStatuses(200, 201, 507),
+  });
   if (res.status === 507) {
     refused.add(1);
     if (res.body.includes('store full')) storeFull.add(1);

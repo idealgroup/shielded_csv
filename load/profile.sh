@@ -19,6 +19,7 @@ set -euo pipefail
 script=${1:?usage: load/profile.sh <script> [k6 args...]}
 shift
 here=$(cd "$(dirname "$0")" && pwd)
+source "$here/ready.sh"
 root=$(dirname "$here")
 GLASS=${GLASS:-${CARGO_TARGET_DIR:-$root/target}/release/glass}
 RUN_DIR=${RUN_DIR:-$here/runs/$script-$(date +%Y%m%d-%H%M%S)}
@@ -49,9 +50,7 @@ cd "$RUN_DIR"
 launcher=$!
 trap 'kill "${pid:-$launcher}" 2>/dev/null || true; [ -n "${sampler:-}" ] && kill "$sampler" 2>/dev/null || true' EXIT
 
-for port in 18080 18090 18100 18110 18120 18130; do
-  for _ in $(seq 100); do curl -sf -o /dev/null "localhost:$port/health" && break; sleep 0.3; done
-done
+wait_for_services "$launcher"
 # The node's own pid: heaptrack's launcher starts it as a child.
 pid=$(pgrep -n -f "^[^ ]*/glass node --config node.toml" || true)
 [ -n "$pid" ] || { echo "node did not start; see $RUN_DIR/node.log" >&2; exit 1; }
@@ -74,7 +73,10 @@ if [ -z "${NOSEED:-}" ] && [ "$script" != publisher ] && [ "$script" != courier 
 fi
 sleep 2
 echo "rss at start: $(awk -F, 'NR==2{printf "%.0f MiB", $2/1024}' samples.csv)"
-"${k6[@]}" --summary-export="$RUN_DIR/summary.json" "$@" "$here/$script.js" | tee k6.log | grep -E "✓|✗|http_reqs|vus_max|accepted|backlogged|cas_|backup_|hot_|refused|corrupt" || true
+# Finish collecting the profile even when k6 fails, then return its status.
+# grep finding no summary lines is not a load-test failure.
+load_status=0
+"${k6[@]}" --summary-export="$RUN_DIR/summary.json" "$@" "$here/$script.js" | tee k6.log | { grep -E "✓|✗|http_reqs|vus_max|accepted|backlogged|cas_|backup_|hot_|refused|corrupt" || true; } || load_status=$?
 
 kill "$sampler" 2>/dev/null || true
 sampler=
@@ -96,3 +98,4 @@ for f in "$RUN_DIR"/heaptrack*.zst "$RUN_DIR"/heaptrack*.gz; do
          printf "%8.1f MiB  %s\n", n / 1048576, s }' stacks.txt | sort -rn | head -8 | tee heaptrack-peak.txt
 done
 echo "results in $RUN_DIR"
+exit "$load_status"
