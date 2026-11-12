@@ -33,6 +33,8 @@ A payment link meets through the node's courier (`client/src/rendezvous.js`), so
 
 `/explorer` (`client/explorer.html`, `client/src/explorer.jsx`, linked from Activity and from a sent payment's row) shows what the node's [explorer service](../API.md#explorer) serves, in the wallet's style: its top reads "N Blocks", the Shielded CSV blocks (blocks whose transactions carried sigils), with the DA blocks scanned under it. Landed lists the Shielded CSV blocks alone, newest first, numbered among themselves, each with its DA block height beside it (a DA block whose bundles were accepted under two ledger roots, as after a reorganisation, is listed once per root, so the list pages by number). A transaction shows its whole id, linking to the DA chain's explorer (a small arrow after it marks the link), and Yours when it carries a sigil of this browser's wallet (other sigils' keys are not listed), and tapping a block opens its transactions' publications (closing the one open before), as the node reads them from the DA chain, laid out as tappable parts, the length in bytes of the annex or leaf script after them. An annex shows its prefix and data tag; a commit-reveal reveal shows its witness: the signature, the leaf script's key, `OP_CHECKSIG`, `OP_FALSE`, `OP_IF`, the `glass` tag and one token per data push (the commit, which carries no data, is not shown), `OP_ENDIF` and the control block, with the bundle's parts in a second row. The bundle's parts are the same for both: the publisher key and its bundle signature, then per anchor group the anchor and its one-byte count, each other account's sigil shown by its first bytes, and this browser's own sigil split field by field (nullifier, state commitment, signature), in the same style as every other part; tapping a part opens a popover saying what it is, with Copy for its bytes; a value shortened with dots shows whole in a hint, tapping it copies it, and copying a selection that takes in any of it copies it whole; Pending, the bundle in the mempool and the sigils the publisher accepted, each with a receipt, that no bundle holds yet (preconfirmed); and Yours, where each sigil this browser's wallet signed stands (its Shielded CSV block), opening like a block into its parts: the anchor it was made against, the key it spent, its state commitment and its signature's two halves (the nonce point R and s). Only public data is shown: a sigil is a nullifier, a hiding commitment, an anchor and a signature, with no amount, address, payer or payee. Which sigils are yours comes from this browser alone: the wallet keeps its sent payments' nullifiers with its cached history (`glass_app_cache`), and the explorer page reads them there and finds them in the bundles, mempool and blocks it loads like any viewer. Only one in none of those is looked up in the publication index (`/publication/{nullifier}`), once per page load, and that lookup does tell the explorer service the nullifier (the node learns it anyway when the wallet ratchets).
 
+Under validator sequencing (`"sequencing": "validator"` in `network.json`, which the explorer reads from the service's `/status`) the blocks are the ledger's own, which exist before any DA block carries them, so the first tab reads Blocks and lists them by ordinal, each Sequenced (the validator signed it; no batch carries it yet), Posted (its batch is in the mempool, its transaction listed) or L1-confirmed (n) (its batch landed, n the DA blocks since, with the DA block beside it); a block's row counts its sigils from the block itself. Opening a posted or landed block lays out the batch that carries it the way a bundle is laid out: its framing (the annex prefix and data tag, or the reveal's witness), the batch tag and block count, then each block's ordinal, publisher key, sigil count, sigils (another account's by its first bytes, this browser's own split into nullifier, state commitment, anchor and signature), ledger root and the validator's signature over it; a sequenced block opens as the block alone (`/block/{ordinal}`), with its length inside a batch. Pending then holds only the sigils accepted and not yet sequenced, and Yours says which block each of this wallet's sigils is in and where that block stands. Until a batch lands the validator is the only source of its blocks: Sequenced and Posted are its word.
+
 ## Get coins
 
 If `client/network.json` names a `faucet` (the `glass faucet` service, see [the faucet](../docs/wallet.md#faucet)), a new wallet starts at ₿ 0, is paid ₿ 5 by the faucet as it is made where there is also a [captcha](#captcha) (the welcome), and Activity has Get coins between Hold for backup and Explorer (`client/src/faucet.jsx`). It opens a popover upward that asks the faucet's `/status` and lists its logins (GitHub, Google, X), or says the faucet is empty, or that it has no sign-in (a faucet with welcomes only); a login opens `<faucet>/login/<provider>?request=…` with the request the faucet pays. The faucet sends the browser back with `?faucet=<outcome>`, which a banner on Activity reads once: the coins are on the way (they show as Announced from Faucet as soon as the payout is preconfirmed, and in the balance once its proof arrives), the account already claimed today (and in how many hours it can again), the faucet is empty, or what failed.
@@ -111,6 +113,53 @@ This is a speed bump, not a limit: `mint` is unbacked demo issuance, which the C
 
 [The deploy workflow](../.github/workflows/deploy.yml) builds the app with the node and rolls both out to the demo host; units and Caddyfile are in [`deploy/`](../deploy). It sets `metrics`, `captcha` and `faucet` in the `network.json` it builds to the demo host's `/metrics`, `/create` and `/faucet`, and the app's unit keeps the counts in `/var/lib/glasscoins/app/metrics.json`, outside the app directory each deploy replaces. It also runs [the faucet](../docs/wallet.md#faucet) ([`deploy/glasscoins-faucet.service`](../deploy/glasscoins-faucet.service), configured by the `[faucet]` section of [`deploy/glass_coins.toml`](../deploy/glass_coins.toml)) in welcomes-only mode: no login provider is configured, so new wallets are paid ₿ 5 through its welcome listener on `127.0.0.1:8141` (which Caddy does not proxy; the app unit's `FAUCET_WELCOME_URL` names it) and Get coins says the faucet has no sign-in. The first start mints the faucet's own balance, and a node data directory that has to start over takes the faucet's with it. Offering a login needs an OAuth app, which needs a domain name: add `[faucet.github]`, `[faucet.google]` or `[faucet.x]` with its `client_id` to `deploy/glass_coins.toml` and its secret to `/etc/glasscoins/faucet.env` on the host.
 
+**The validator-sequenced network.** On the `validator-demo` branch, [the deploy workflow](../.github/workflows/deploy-l2.yml) is a second workflow beside main's: a standalone demo of validator sequencing, triggered only by that branch (and by hand), running in the `l2-demo` GitHub Environment and rolling out only a second network beside the first on the same host. It never installs or restarts the first network's node, app, faucet, config or data, and only adds the site import to `/etc/caddy/Caddyfile` if absent, so a push to that branch cannot change the web wallet main deploys. It installs: a second node ([`deploy/glass_coins_l2.toml`](../deploy/glass_coins_l2.toml), [`glasscoins-node-l2.service`](../deploy/glasscoins-node-l2.service), the binary as `/usr/local/bin/glass-l2`) running `sequencing = "validator"` with a two-second block time, its own data directory under `/var/lib/glasscoins/node-l2`, its own DA marker and its services on `127.0.0.2:9280`–`9330` (a loopback address of its own, so the other nodes on the host, all on `127.0.0.1`, cannot take its ports; the job refuses to install while any of them is held by another process); a build of this app with a `network.json` of its own (`"sequencing": "validator"`, that network's validator and publisher keys, every endpoint under `https://<host>:8443`), served by a second `server.js` on `127.0.0.2:3001` ([`glasscoins-app-l2.service`](../deploy/glasscoins-app-l2.service), its own metrics file under `/var/lib/glasscoins/app-l2`, no faucet: new wallets mint their starting coins in the browser); and Caddy's site for both on port 8443 of the same address ([`deploy/l2.caddy`](../deploy/l2.caddy)), installed as `/etc/caddy/sites/l2.caddy`. That site shares the first site's certificate (the ACME challenges still run on 80 and 443), and the host's firewall has to let 8443 in.
+
+Caddy imports `/etc/caddy/sites/*.caddy` in the shared main configuration.
+The L2 installer saves the main config and existing L2 site, validates the
+replacement, and gracefully reloads. A validation or reload failure restores
+both files and reloads the previous configuration. L2 never restarts Caddy. Main marks binary or unit replacements durably before
+installation and restarts those upgrades; configuration-only changes reload.
+A failed activation retains the restart marker for the next deployment.
+The main deployment's Caddy unit must first provide its reload command and
+private Unix admin socket (`/run/caddy/admin.sock`, in a mode-0700 runtime
+directory). L2 refuses an older admin-off host; the main deployment owns the
+one-time restart needed to enable graceful reloads. The admin endpoint exposes
+no TCP listener. See [Caddy's admin documentation](https://caddyserver.com/docs/caddyfile/options#admin).
+
+
+The `l2-demo` Environment holds everything the job uses: `DEPLOY_HOST` and `DEPLOY_HOST_KEY`, `DEPLOY_SSH_KEY`, the `L2_VALIDATOR_PUBKEY` and `L2_PUBLISHER_PUBKEY` variables (x-only public keys, hex), the `GLASS_L2_VALIDATOR_SECRET` and `GLASS_L2_PUBLISHER_SECRET` secrets they derive from (32-byte secrets, hex), and `GLASS_L2_DA_SECRET`, a funded Mutinynet key of this network's own; the job's first step fails naming whatever is unset. The keys are this network's own, never the demo keys. A key pair can be made with `openssl ecparam -name secp256k1 -genkey -noout | openssl ec -text -noout`: the secret is `priv`'s 32 bytes (drop a leading `00`), the x-only public key the 32 bytes after `pub`'s leading `04`. The workflow passes all three secrets through `node-l2.env`, installed as root with group `glasscoins` and mode 0640. The node reads them from its environment; they never enter its command-line arguments. Config substitution handles public keys alone. Local staging uses a private temporary directory and an EXIT cleanup trap; all remote install inputs (the binary, app, config and units) share a root-owned `mktemp` directory removed by an always-run cleanup step, including after failed copies or installs. The job expects a host `main`'s deploy has set up (the `glasscoins` user, Caddy and the certificate) and fails before touching anything otherwise.
+
+The workflow requires `L2_SCAN_START_HEIGHT` in the `l2-demo` Environment and
+substitutes it into `scan_start_height`. Set it to the verified first-batch
+height (or an earlier origin); for a new network, choose a height before its
+first publication. Do not replace an existing network's origin with the current
+tip. `deploy/setup-l2-demo.sh --scan-start-height HEIGHT` sets it, and subsequent
+runs reuse the saved variable. The workflow waits up to 30 minutes for node
+readiness. Exit errors or repeated systemd restarts fail promptly, including
+non-65 auto-restart loops; a slow, uninterrupted catch-up may use the full
+30-minute deadline. The L2 workflow uses its own concurrency group.
+Setup on another machine refuses to generate replacement keys for an existing
+network, and both setup and install reject origin or public-key changes.
+
+Exit-65 recovery stops the node and rebuilds the shared `archive/` ledger in
+place. It retains the signed publisher log (`bundles.jsonl`) and pending queue
+(`queue.bin`), moves the other ledger files into a unique backup directory, and
+leaves courier mailboxes and backups untouched. Retained blocks, including
+unposted blocks, are replayed before sequencing resumes. An incompatible signed
+log stops startup rather than being discarded. This applies to format and
+consensus upgrades as well as reorganisation recovery.
+
+No deployment is performed by the local regression checks:
+`python3 -m unittest discover -s deploy/tests` exercises staging with fake SSH
+and SCP commands, literal remote stdin payloads, copy failure, cleanup,
+identity guards, simulated clocks and systemd restarts, the exact exit-65 gate,
+stop-before-reset ordering, dated backups, and Caddy reload/rollback.
+`node --test client/src/explorer-data.test.mjs` checks refresh of older explorer
+pages and prevents a DA landing count from being labelled an L2 ordinal.
+Explorer polling refreshes every opened page; byte-limited short pages do not
+imply the end of history.
+
 Upgrade the publisher before the wallets. A publisher without receipts answers `200 accepted`, which a receipt-aware wallet rejects as malformed after the publisher has queued the sigil. Nothing is lost: the wallet keeps the sigil pending and resends it on every `publish`. But every retry fails the same way until the publisher is upgraded (then it answers with a receipt) or the sigil lands (then it answers `409 in-ledger`), and until then the payments show as pending.
 
 Gift recovery regression checks (no services or browser required):
@@ -124,3 +173,9 @@ After building the WASM package, verify the actual gift error boundary as CI doe
 ```sh
 node --test web/client/src/gift-wasm.test.mjs
 ```
+
+Explorer polling preserves the oldest opened ordinal when new blocks arrive,
+including after the reader has reached the end of history. Scan-only validator
+nodes list canonical L2 ordinals independently of DA carrier replay order and
+apply the same per-page body budget. Raw batch payloads carry an explicit
+unverified notice; decoded signature bytes are not evidence of acceptance.

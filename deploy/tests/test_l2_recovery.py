@@ -1,0 +1,289 @@
+"""Execute deploy control flow with a stateful systemd/clock/HTTP stand-in."""
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+from test_l2_staging import ROOT, WORKFLOW, step_script
+
+MOCK = r'''#!/usr/bin/env python3
+import json, os, pathlib, sys
+p=pathlib.Path(os.environ['HOST_STATE'])
+s=json.loads(p.read_text()); name=pathlib.Path(sys.argv[0]).name; args=sys.argv[1:]
+s['calls'].append([name,*args]); out=''; code=0
+if name=='date':
+    if args[-1]=='+%s':
+        s['clock']+=int(os.environ.get('CLOCK_STEP','1')); out=str(s['clock'])
+    elif args[-1]=='+%Y%m%d': out='20261105'
+    else: out='20261112T000000Z'
+elif name=='curl':
+    s['curls']+=1
+    code=0 if s.get('recovered') or (int(os.environ.get('EXIT_STATUS','0'))==0 and s['curls']>int(os.environ.get('READY_AFTER','0'))) else 1
+elif name=='systemctl':
+    if args[0]=='show':
+        if 'CanReload' in args: out='yes'
+        if 'ExecMainStatus' in args: out='0' if s.get('recovered') else os.environ.get('EXIT_STATUS','0')
+        if 'NRestarts' in args:
+            if os.environ.get('RESTART_LOOP'): s['restarts']+=1
+            out=str(s['restarts'])
+    elif args[0]=='is-failed': code=1
+    elif args[0]=='is-active': code=0 if args[-1]=='caddy' or s.get('running',True) else 3
+    elif args[0]=='stop': s['running']=False
+    elif args[0]=='start': s['running']=True; s['recovered']=True
+    elif args[0]=='restart':
+        if args[-1]=='caddy' and os.environ.get('FAIL_CADDY_RESTART'): code=1
+        else: s['running']=True
+    elif args[0]=='reload':
+        site=pathlib.Path(os.environ.get('MOCK_CADDY_DIR','/nonexistent'))/'sites/l2.caddy'
+        code=1 if os.environ.get('FAIL_RELOAD') and site.exists() and site.read_text()=='new site' else 0
+elif name=='caddy':
+    code=1 if os.environ.get('FAIL_VALIDATE') and (pathlib.Path(os.environ['MOCK_CADDY_DIR'])/'sites/l2.caddy').read_text()=='new site' else 0
+p.write_text(json.dumps(s))
+if out: print(out)
+sys.exit(code)
+'''
+
+class Host:
+    def __init__(self, base):
+        self.base=base; self.bin=base/'bin'; self.bin.mkdir()
+        self.state=base/'state.json'; self.state.write_text(json.dumps(dict(calls=[],clock=0,curls=0,restarts=0,running=True)))
+        for name in ['date','curl','systemctl','journalctl','sleep','caddy','flock']:
+            path=self.bin/name; path.write_text(MOCK); path.chmod(0o755)
+        self.env={**os.environ,'PATH':f"{self.bin}:{os.environ['PATH']}",'HOST_STATE':str(self.state)}
+    def run(self, path, *args, **env):
+        return subprocess.run(['bash',str(path),*map(str,args)],env={**self.env,**env},capture_output=True,text=True,timeout=20)
+    def read(self): return json.loads(self.state.read_text())
+
+class Recovery(unittest.TestCase):
+    def test_default_deadline_and_delayed_readiness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host=Host(Path(tmp))
+            result=host.run(ROOT/'deploy/wait-l2-ready.sh',READY_AFTER='31')
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertGreater(host.read()['curls'],31)
+        with tempfile.TemporaryDirectory() as tmp:
+            host=Host(Path(tmp))
+            result=host.run(ROOT/'deploy/wait-l2-ready.sh',READY_AFTER='99999',CLOCK_STEP='100')
+            self.assertEqual(result.returncode,1,result.stderr)
+            self.assertGreaterEqual(host.read()['clock'],1800)
+            self.assertLessEqual(host.read()['clock'],2100)
+
+    def test_non65_startup_failure_and_restart_loop_fail_promptly(self):
+        for env in [dict(EXIT_STATUS='1'),dict(RESTART_LOOP='1',READY_AFTER='99999')]:
+            with self.subTest(env=env),tempfile.TemporaryDirectory() as tmp:
+                host=Host(Path(tmp)); result=host.run(ROOT/'deploy/wait-l2-ready.sh',**env)
+                self.assertEqual(result.returncode,1,result.stderr)
+                self.assertLess(host.read()['clock'],10)
+
+    def recovery(self, base, status, script=None):
+        host=Host(base); stage=base/'stage'; stage.mkdir(); node=base/'node-l2'; archive=node/'archive'; archive.mkdir(parents=True)
+        for name in ['restart-l2-node.sh','wait-l2-ready.sh','rebuild-l2-ledger.sh']:
+            shutil.copy2(ROOT/'deploy'/name,stage/name)
+        if script: (stage/'restart-l2-node.sh').write_text(script)
+        (archive/'state.bin').write_text('old ledger')
+        (archive/'bundles.jsonl').write_text('signed unposted blocks')
+        (archive/'queue.bin').write_text('signed pending sigil')
+        result=host.run(stage/'restart-l2-node.sh',stage,node,EXIT_STATUS=str(status))
+        return host,node,result
+
+    def test_only65_rebuilds_and_node_is_stopped_before_reset(self):
+        for status in [1,65]:
+            with self.subTest(status=status),tempfile.TemporaryDirectory() as tmp:
+                host,node,result=self.recovery(Path(tmp),status)
+                self.assertEqual(result.returncode,0 if status==65 else 1,result.stderr)
+                self.assertEqual((node/'archive/state.bin').exists(),status!=65)
+                self.assertEqual((node/'archive/bundles.jsonl').read_text(),'signed unposted blocks')
+                self.assertEqual((node/'archive/queue.bin').read_text(),'signed pending sigil')
+                actions=[call[1] for call in host.read()['calls'] if call[0]=='systemctl']
+                if status==65:
+                    self.assertLess(actions.index('stop'),actions.index('start'))
+                    backups=list(node.parent.glob('node-l2.bak-20261112T000000Z.*'))
+                    self.assertEqual(len(backups),1)
+                    self.assertEqual((backups[0]/'state.bin').read_text(),'old ledger')
+                else: self.assertNotIn('stop',actions)
+
+    def test_reported_recovery_mutants_are_detected(self):
+        original=(ROOT/'deploy/restart-l2-node.sh').read_text()
+        for mutation,status in [
+            (original.replace('= 65 ] || exit 1','= 65 ] || true'),1),
+            (original.replace('  systemctl stop "$unit"\n',''),65),
+        ]:
+            with tempfile.TemporaryDirectory() as tmp:
+                host,node,result=self.recovery(Path(tmp),status,mutation)
+                # Each mutation violates a specific assertion of the test above.
+                if status==1: self.assertFalse((node/'archive/state.bin').exists())
+                else: self.assertNotEqual(result.returncode,0)
+
+    def test_caddy_reload_rolls_back_both_files_without_restart(self):
+        for failure in ['FAIL_VALIDATE','FAIL_RELOAD',None]:
+            with self.subTest(failure=failure),tempfile.TemporaryDirectory() as tmp:
+                base=Path(tmp); host=Host(base); stage=base/'stage'; stage.mkdir(); (stage/'l2.caddy').write_text('new site')
+                config=base/'caddy'; (config/'sites').mkdir(parents=True)
+                (config/'Caddyfile').write_text('main site\n'); (config/'sites/l2.caddy').write_text('old site')
+                admin_socket=socket.socket(socket.AF_UNIX); admin_socket.bind(str(base/'admin.sock'))
+                self.addCleanup(admin_socket.close)
+                result=host.run(ROOT/'deploy/install-l2-caddy.sh',stage,config,CADDY_LOCK_FILE=str(base/'caddy.lock'),CADDY_ADMIN_SOCK=str(base/'admin.sock'),CADDY_BIN=str(host.bin/'caddy'),MOCK_CADDY_DIR=str(config),**({failure:'1'} if failure else {}))
+                self.assertEqual(result.returncode,1 if failure else 0,result.stderr)
+                calls=host.read()['calls']
+                self.assertFalse(any(c[0]=='systemctl' and c[1] in ['restart','reload-or-restart','start'] for c in calls))
+                if failure:
+                    self.assertEqual((config/'Caddyfile').read_text(),'main site\n')
+                    self.assertEqual((config/'sites/l2.caddy').read_text(),'old site')
+                else: self.assertEqual((config/'sites/l2.caddy').read_text(),'new site')
+
+    def test_existing_network_identity_cannot_trigger_an_automatic_rebuild(self):
+        source=(ROOT/'deploy/glass_coins_l2.toml').read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp); old=base/'old'; new=base/'new'; old.write_text(source)
+            for text in [source.replace('scan_start_height = 0','scan_start_height = 1'), source.replace('L2_VALIDATOR_PUBKEY','another validator'),source.replace('L2_PUBLISHER_PUBKEY','another publisher')]:
+                new.write_text(text)
+                result=subprocess.run(['python3',str(ROOT/'deploy/verify-l2-network.py'),str(old),str(new)],capture_output=True,text=True)
+                self.assertNotEqual(result.returncode,0)
+                self.assertIn('refusing automatic network identity change',result.stderr)
+            new.write_text(source)
+            subprocess.run(['python3',str(ROOT/'deploy/verify-l2-network.py'),str(old),str(new)],check=True)
+
+    def test_ssh_uses_literal_stdin_payloads(self):
+        for name in ['Install and restart the node','Install and restart the app','Install the Caddy site']:
+            script=step_script(name).replace('${{ env.L2_STAGE }}','/tmp/stage')
+            expected=script.split("<<'REMOTE'\n",1)[1].rsplit('\nREMOTE',1)[0]+'\n'
+            with tempfile.TemporaryDirectory() as tmp:
+                base=Path(tmp); output=base/'payload'; argv=base/'args'
+                (base/'ssh').write_text('#!/usr/bin/env python3\nimport json,os,pathlib,sys\npathlib.Path(os.environ["ARGS"]).write_text(json.dumps(sys.argv[1:]))\npathlib.Path(os.environ["PAYLOAD"]).write_text(sys.stdin.read())\n')
+                (base/'ssh').chmod(0o755)
+                result=subprocess.run(['bash','-e','-c',script],env={**os.environ,'PATH':f'{base}:{os.environ["PATH"]}','RUNNER_TEMP':str(base),'ARGS':str(argv),'PAYLOAD':str(output)},capture_output=True,text=True)
+                self.assertEqual(result.returncode,0,result.stderr)
+                self.assertEqual(output.read_text(),expected)
+                self.assertEqual(json.loads(argv.read_text())[-4:],['bash','-s','--','/tmp/stage'])
+                checked=subprocess.run(['bash','-n'],input=expected,capture_output=True,text=True)
+                self.assertEqual(checked.returncode,0,checked.stderr)
+                # Apostrophes travel verbatim to the remote parser, including
+                # an even pair that used to terminate the outer SSH quote.
+                self.assertIn("stage=$1",expected)
+
+    def test_secret_expressions_never_enter_shell_source(self):
+        for section in WORKFLOW.read_text().split('      - name: ')[1:]:
+            name=section.split('\n',1)[0]
+            self.assertNotIn('${{ secrets.',step_script(name),name)
+
+    def test_setup_on_second_machine_refuses_to_replace_keys_or_origin(self):
+        for changed_origin in [False, True]:
+            with self.subTest(changed_origin=changed_origin),tempfile.TemporaryDirectory() as tmp:
+                base=Path(tmp); bin_dir=base/'bin'; bin_dir.mkdir(); log=base/'commands'
+                (bin_dir/'gh').write_text('''#!/usr/bin/env python3
+import os,pathlib,sys
+with pathlib.Path(os.environ['SETUP_LOG']).open('a') as f: f.write(' '.join(sys.argv[1:])+'\\n')
+if sys.argv[1:3]==['repo','view']: print('owner/repo')
+elif sys.argv[1:3]==['variable','get']:
+    print({'L2_SCAN_START_HEIGHT':'100','L2_VALIDATOR_PUBKEY':'11'*32,'L2_PUBLISHER_PUBKEY':'22'*32}.get(sys.argv[3],''))
+''')
+                # None of these may execute before identity is established.
+                for name in ['openssl','ssh','ssh-keygen','ssh-keyscan','curl']:
+                    (bin_dir/name).write_text('#!/bin/sh\necho unexpected external action >&2\nexit 77\n')
+                for path in bin_dir.iterdir(): path.chmod(0o755)
+                key_dir=base/'new-machine'
+                result=subprocess.run(['bash',str(ROOT/'deploy/setup-l2-demo.sh'),'--host','example.test','--scan-start-height','101' if changed_origin else '100','--no-deploy'],env={**os.environ,'PATH':f'{bin_dir}:{os.environ["PATH"]}','SETUP_LOG':str(log),'L2_DEMO_DIR':str(key_dir)},capture_output=True,text=True)
+                self.assertNotEqual(result.returncode,0)
+                self.assertIn('refusing to change' if changed_origin else 'refusing to generate replacement keys',result.stderr)
+                self.assertFalse(key_dir.exists())
+                self.assertNotIn('variable set',log.read_text())
+                self.assertNotIn('secret set',log.read_text())
+
+    def test_dated_l2_backups_are_actually_pruned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp); host=Host(base)
+            old=base/'node-l2.bak-20260101T000000Z.ABCDEFGH'; old.mkdir()
+            recent=base/'node-l2.bak-20261112T000000Z.ABCDEFGH'; recent.mkdir()
+            (old/'state.bin').write_text('old ledger')
+            script=base/'prune'; script.write_text((ROOT/'deploy/glasscoins-prune').read_text().replace('/var/lib/glasscoins',str(base)))
+            result=host.run(script)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertFalse(old.exists())
+            self.assertTrue(recent.exists())
+
+    def test_private_caddy_admin_socket_and_reload_unit_are_shipped(self):
+        config=(ROOT/'deploy/Caddyfile').read_text()
+        unit=(ROOT/'deploy/caddy.service').read_text()
+        self.assertIn('admin unix//run/caddy/admin.sock',config)
+        self.assertIn('RuntimeDirectoryMode=0700',unit)
+        self.assertIn('ExecReload=/usr/local/bin/caddy reload',unit)
+        self.assertIn('--address unix//run/caddy/admin.sock',unit)
+
+    def main_caddy_install_fixture(self, base, binary_changed, unit_changed):
+        # Execute the real workflow body with only host paths and external
+        # artifact commands redirected; the version/unit decision is unchanged.
+        workflow=(ROOT/'.github/workflows/deploy.yml').read_text()
+        section=workflow.split('      - name: Install Caddy\n',1)[1].split('\n      - ',1)[0]
+        body=textwrap.dedent(section.split('        run: |\n',1)[1])
+        remote=body.split("deploy '\n",1)[1].rsplit("\n'",1)[0]
+        host=Host(base)
+        stage=base/'stage'; stage.mkdir()
+        config=base/'config'; config.mkdir()
+        unit=base/'installed-caddy.service'
+        current_unit=(ROOT/'deploy/caddy.service').read_text()
+        unit.write_text('old unit' if unit_changed else current_unit)
+        (stage/'caddy.service').write_text(current_unit)
+        (stage/'Caddyfile').write_text('new config')
+        installed=base/'installed-caddy'
+        next_binary=base/'next-caddy'
+        def binary(version):
+            return '#!/bin/sh\nif [ "$1" = version ]; then echo "v'+version+' fixture"; fi\n'
+        installed.write_text(binary('2.11.0' if binary_changed else '2.11.1')); installed.chmod(0o755)
+        next_binary.write_text(binary('2.11.1')); next_binary.chmod(0o755)
+        # Simulate downloading/verifying/extracting the already verified
+        # artifact; `install` itself copies the replacement executable.
+        (host.bin/'curl').write_text('#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\nprintf artifact > "$2"\n')
+        (host.bin/'sha512sum').write_text('#!/bin/sh\ncat >/dev/null\n')
+        (host.bin/'id').write_text('#!/bin/sh\nexit 0\n')
+        (host.bin/'tar').write_text("#!/usr/bin/env python3\nimport os,pathlib,shutil,sys\nshutil.copy2(os.environ['CADDY_NEXT_BINARY'],pathlib.Path(sys.argv[sys.argv.index('-C')+1])/'caddy')\n")
+        for name in ['curl','sha512sum','id','tar']: (host.bin/name).chmod(0o755)
+        replacements={
+            '${{ env.STAGE }}':str(stage), '${{ env.CADDY_VERSION }}':'2.11.1',
+            '${{ env.CADDY_SHA512 }}':'fixture', '/usr/local/bin/caddy':str(installed),
+            '/etc/systemd/system/caddy.service':str(unit), '/etc/caddy':str(config),
+            '/run/lock/glasscoins-caddy.lock':str(base/'caddy.lock'),
+        }
+        for old,new in replacements.items(): remote=remote.replace(old,new)
+        script=base/'install-caddy'; script.write_text(remote)
+        result=host.run(script,CADDY_NEXT_BINARY=str(next_binary))
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('v2.11.1',installed.read_text())
+        admin_socket=socket.socket(socket.AF_UNIX); admin_socket.bind(str(base/'admin.sock'))
+        self.addCleanup(admin_socket.close)
+        return host,config/'restart-required',base/'admin.sock',script,next_binary
+
+    def test_main_caddy_activates_binary_and_unit_changes_but_reloads_config(self):
+        workflow=(ROOT/'.github/workflows/deploy.yml').read_text()
+        self.assertIn('deploy/activate-caddy.sh',workflow)
+        self.assertIn('bash "$stage/activate-caddy.sh"',workflow)
+        for binary_changed,unit_changed in [(True,False),(False,True),(False,False)]:
+            with self.subTest(binary=binary_changed,unit=unit_changed),tempfile.TemporaryDirectory() as tmp:
+                host,marker,admin,_,_=self.main_caddy_install_fixture(Path(tmp),binary_changed,unit_changed)
+                self.assertEqual(marker.exists(),binary_changed or unit_changed)
+                result=host.run(ROOT/'deploy/activate-caddy.sh',marker,CADDY_ADMIN_SOCK=str(admin))
+                self.assertEqual(result.returncode,0,result.stderr)
+                actions=[c[1] for c in host.read()['calls'] if c[0]=='systemctl' and c[-1]=='caddy']
+                expected='restart' if binary_changed or unit_changed else 'reload'
+                self.assertIn(expected,actions)
+                self.assertNotIn('reload' if expected=='restart' else 'restart',actions)
+                self.assertFalse(marker.exists())
+
+    def test_main_caddy_upgrade_marker_survives_failure_and_next_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host,marker,admin,install_script,next_binary=self.main_caddy_install_fixture(Path(tmp),True,False)
+            result=host.run(ROOT/'deploy/activate-caddy.sh',marker,CADDY_ADMIN_SOCK=str(admin),FAIL_CADDY_RESTART='1')
+            self.assertNotEqual(result.returncode,0)
+            self.assertTrue(marker.exists())
+            # Next deployment sees matching files on disk, but must still
+            # activate the upgrade which the running daemon never picked up.
+            result=host.run(install_script,CADDY_NEXT_BINARY=str(next_binary))
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertTrue(marker.exists())
+            result=host.run(ROOT/'deploy/activate-caddy.sh',marker,CADDY_ADMIN_SOCK=str(admin))
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertFalse(marker.exists())

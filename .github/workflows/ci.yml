@@ -24,6 +24,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
+      - name: Deployment staging regressions
+        run: python3 -m unittest discover -s deploy/tests
+
       - name: Test
         run: cargo test --locked
 
@@ -53,5 +56,5 @@ jobs:
         working-directory: web
         run: |
           npm ci
-          node --test client/src/gifts.test.mjs client/src/given-gifts.test.mjs client/src/gift-wasm.test.mjs
+          node --test client/src/explorer-data.test.mjs client/src/gifts.test.mjs client/src/given-gifts.test.mjs client/src/gift-wasm.test.mjs
           npm run build
