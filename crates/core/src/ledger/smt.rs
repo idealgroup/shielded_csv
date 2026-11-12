@@ -18,13 +18,14 @@
 use serde::{Deserialize, Serialize};
 use sparse_merkle_tree::{
     BranchKey, BranchNode, CompiledMerkleProof, H256, MerkleProof, SparseMerkleTree,
-    default_store::DefaultStore, merge::MergeValue, traits::StoreWriteOps,
+    merge::MergeValue, traits::StoreWriteOps,
 };
 
 use super::accumulator::{Accumulator, NonInclusionAccumulator, RemovableAccumulator};
+use super::compact_store::CompactStore;
 use crate::hash::{Digest, KeccakSmtHasher, hash_bytes};
 
-type Smt = SparseMerkleTree<KeccakSmtHasher, H256, DefaultStore<H256>>;
+type Smt = SparseMerkleTree<KeccakSmtHasher, H256, CompactStore>;
 
 /// Derive the SMT key under which `item` is stored.
 pub fn key_of(item: &Digest) -> Digest {
@@ -221,7 +222,9 @@ struct SnapshotRepr {
     root: [u8; 32],
     /// `(key, value)` leaves.
     leaves: Vec<([u8; 32], [u8; 32])>,
-    /// `(height, node_key, left, right)` branch nodes.
+    /// `(height, node_key, left, right)` fork nodes: the branches with two
+    /// non-zero children. Loading also accepts a snapshot that lists every
+    /// branch and keeps only the forks.
     branches: Vec<(u8, [u8; 32], MergeValueRepr, MergeValueRepr)>,
 }
 
@@ -230,19 +233,17 @@ impl SmtAccumulator {
     /// snapshot can be persisted and later reloaded via
     /// [`Self::from_snapshot_bytes`] without re-inserting (and re-
     /// hashing) its items. Reloading is orders of magnitude cheaper than a
-    /// rebuild: inserts cost dozens of hashes each; a reload hashes
-    /// nothing.
+    /// rebuild: inserts cost dozens of hashes each; a reload hashes only
+    /// one value per leaf and two per fork, for the store's read caches.
     pub fn to_snapshot_bytes(&self) -> Vec<u8> {
         let store = self.tree.store();
         let mut leaves: Vec<([u8; 32], [u8; 32])> = store
-            .leaves_map()
-            .iter()
+            .leaves()
             .map(|(key, value)| (to_digest(key), to_digest(value)))
             .collect();
         leaves.sort_unstable_by_key(|(key, _)| *key);
         let mut branches: Vec<(u8, [u8; 32], MergeValueRepr, MergeValueRepr)> = store
-            .branches_map()
-            .iter()
+            .forks()
             .map(|(key, node)| {
                 (
                     key.height,
@@ -264,10 +265,12 @@ impl SmtAccumulator {
     /// or `None` if they don't decode. The claimed root is *not* re-derived
     /// from the nodes — the caller must authenticate it externally (against a
     /// recorded history leaf); undetected node corruption only yields proofs
-    /// that fail to verify client-side.
+    /// that fail to verify client-side. Fork positions must exactly match the
+    /// splits implied by the leaves; an invalid topology is refused before
+    /// any proof can read it.
     pub fn from_snapshot_bytes(bytes: &[u8]) -> Option<Self> {
         let repr: SnapshotRepr = crate::wire::decode_exact(bytes)?;
-        let mut store = DefaultStore::default();
+        let mut store = CompactStore::default();
         for (key, value) in &repr.leaves {
             store
                 .insert_leaf(to_h256(key), to_h256(value))
@@ -284,7 +287,7 @@ impl SmtAccumulator {
                 )
                 .expect("in-memory store");
         }
-        Some(Self {
+        store.is_complete().then(|| Self {
             tree: Smt::new(to_h256(&repr.root), store),
         })
     }
@@ -505,6 +508,180 @@ mod tests {
 
         // Garbage does not decode.
         assert!(SmtAccumulator::from_snapshot_bytes(&[0xde, 0xad]).is_none());
+    }
+
+    #[test]
+    fn snapshot_listing_every_branch_loads_as_forks_only() {
+        use sparse_merkle_tree::default_store::DefaultStore;
+
+        let mut acc = SmtAccumulator::new();
+        acc.batch_append((0..5).map(item));
+        let root = acc.get_root();
+
+        // What a `DefaultStore` tree wrote: a branch node at every level.
+        let mut full: SparseMerkleTree<KeccakSmtHasher, H256, DefaultStore<H256>> =
+            SparseMerkleTree::default();
+        for i in 0..5 {
+            full.update(to_h256(&key_of(&item(i))), to_h256(&item(i)))
+                .unwrap();
+        }
+        assert_eq!(to_digest(full.root()), root);
+        let mut leaves: Vec<([u8; 32], [u8; 32])> = full
+            .store()
+            .leaves_map()
+            .iter()
+            .map(|(key, value)| (to_digest(key), to_digest(value)))
+            .collect();
+        leaves.sort_unstable();
+        let branches: Vec<_> = full
+            .store()
+            .branches_map()
+            .iter()
+            .map(|(key, node)| {
+                (
+                    key.height,
+                    to_digest(&key.node_key),
+                    (&node.left).into(),
+                    (&node.right).into(),
+                )
+            })
+            .collect();
+        assert!(branches.len() > 5 * 200);
+        let old = crate::wire::encode(&SnapshotRepr {
+            root,
+            leaves,
+            branches,
+        });
+
+        let restored = SmtAccumulator::from_snapshot_bytes(&old).unwrap();
+        assert_eq!(restored.get_root(), root);
+        let absent = key_of(&item(42));
+        let proof = restored.get_non_inclusion_proof(&absent).compile(&absent);
+        assert!(SmtAccumulator::verify_compiled_non_inclusion(
+            &root, &absent, &proof
+        ));
+        let membership = restored.compiled_inclusion_proof(&item(3)).unwrap();
+        assert!(SmtAccumulator::verify_compiled_inclusion(
+            &root,
+            &item(3),
+            &membership
+        ));
+
+        // Only the four forks stay, so it saves as a native snapshot does.
+        assert_eq!(restored.to_snapshot_bytes(), acc.to_snapshot_bytes());
+        assert!(restored.to_snapshot_bytes().len() < old.len() / 10);
+    }
+
+    #[test]
+    fn snapshot_without_its_forks_is_refused() {
+        let mut acc = SmtAccumulator::new();
+        acc.batch_append((0..5).map(item));
+        let full: SnapshotRepr = crate::wire::decode_exact(&acc.to_snapshot_bytes()).unwrap();
+        assert!(full.leaves.len() >= 2 && !full.branches.is_empty());
+
+        let no_branches = crate::wire::encode(&SnapshotRepr {
+            root: full.root,
+            leaves: full.leaves.clone(),
+            branches: Vec::new(),
+        });
+        assert!(SmtAccumulator::from_snapshot_bytes(&no_branches).is_none());
+
+        let mut missing_one = full;
+        missing_one.branches.pop();
+        let missing_one = crate::wire::encode(&missing_one);
+        assert!(SmtAccumulator::from_snapshot_bytes(&missing_one).is_none());
+    }
+
+    #[test]
+    fn snapshot_with_correct_fork_count_but_wrong_positions_is_refused() {
+        let mut acc = SmtAccumulator::new();
+        for i in [0, 1, 128, 129] {
+            let mut key = [0; 32];
+            key[0] = i;
+            acc.insert(&key, &hash_bytes(&[i]));
+        }
+        // Two low forks, in different prefixes, plus their shared ancestor.
+        // Moving one preserves the count and the claimed (authenticated) root.
+        for wrong_height in [false, true] {
+            let mut repr: SnapshotRepr =
+                crate::wire::decode_exact(&acc.to_snapshot_bytes()).unwrap();
+            assert_eq!(repr.branches.len(), repr.leaves.len() - 1);
+            assert_eq!(repr.branches[0].0, 0);
+            if wrong_height {
+                repr.branches[0].0 = 1;
+            } else {
+                // Still a canonical parent path, but not a fork of these leaves.
+                repr.branches[0].1[0] = 4;
+            }
+            assert!(SmtAccumulator::from_snapshot_bytes(&crate::wire::encode(&repr)).is_none());
+        }
+    }
+
+    #[test]
+    fn malformed_snapshot_topology_rebuilds_or_returns_unavailable() {
+        use crate::ledger::{Archival, Ledger, LedgerConfig, StateRoot};
+        use crate::testing::{bundle, sigil};
+
+        for retention in [2, u32::MAX] {
+            let dir = std::env::temp_dir().join(format!(
+                "smt-topology-recovery-{}-{retention}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let config = LedgerConfig {
+                retention,
+                persist_snapshots: true,
+                ..LedgerConfig::new(2)
+            };
+            let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
+            for i in 1..=8 {
+                node.commit_block(i, [i as u8; 32], [bundle(&[sigil(i as u128)])])
+                    .unwrap();
+            }
+            let path = dir.join("snapshots/0000000000000003.smt");
+            let (height, sigil_root, bytes): (u32, Digest, Vec<u8>) =
+                crate::wire::decode_exact(&std::fs::read(&path).unwrap()).unwrap();
+            let mut repr: SnapshotRepr = crate::wire::decode_exact(&bytes).unwrap();
+            assert_eq!(repr.branches.len(), 1);
+            // A parent path always clears bit 0. Keep the root and fork count.
+            repr.branches[0].1[0] ^= 1;
+            let bad = crate::wire::encode(&repr);
+            assert!(SmtAccumulator::from_snapshot_bytes(&bad).is_none());
+            std::fs::write(path, crate::wire::encode(&(height, sigil_root, bad))).unwrap();
+
+            let fresh = sigil(99).nullifier();
+            let range = node.range_non_inclusion(&fresh, &StateRoot::genesis(), &node.root());
+            if retention == 2 {
+                assert!(range.is_none(), "the damaged snapshot is outside retention");
+            } else {
+                assert!(range.unwrap().verify(
+                    &node.root().digest(),
+                    &fresh,
+                    &StateRoot::genesis(),
+                    2
+                ));
+            }
+            drop(node);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn empty_and_single_leaf_snapshots_remain_valid() {
+        let mut acc = SmtAccumulator::new();
+        for populated in [false, true] {
+            if populated {
+                acc.append(item(1));
+            }
+            let restored = SmtAccumulator::from_snapshot_bytes(&acc.to_snapshot_bytes()).unwrap();
+            let absent = key_of(&item(2));
+            let proof = restored.get_non_inclusion_proof(&absent).compile(&absent);
+            assert!(SmtAccumulator::verify_compiled_non_inclusion(
+                &acc.get_root(),
+                &absent,
+                &proof
+            ));
+        }
     }
 
     #[test]

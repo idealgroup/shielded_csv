@@ -105,10 +105,16 @@ they outweigh the retained blocks; then the retained blocks are written to
 the next `blocks.<n+1>.log`, synced, the sidecar switched to it, and only
 then the old file removed. Open removes whichever of the two a crash left
 behind. An unbounded-retention archive never drops a block, so it never
-rewrites the log. This layout is sidecar format 13; a directory written in an
+rewrites the log. This layout is sidecar format 15; a directory written in an
 earlier format is refused like any other and re-synced, not migrated.
 The saved consensus is checked before opening the backing files, so
 incompatible MMR root encodings are refused independently of the layout version.
+
+Snapshot loading validates the compact SMT's fork positions against its sorted
+leaf keys, not just the fork count. A malformed topology is treated as a cache
+miss: proof serving rebuilds from retained history when available, otherwise
+the proof is unavailable. The snapshot's claimed root is still authenticated
+against the recorded history leaf; this structural check does not replace it.
 
 ### System parameters and the two windows
 

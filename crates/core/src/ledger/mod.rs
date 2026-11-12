@@ -42,6 +42,7 @@
 pub mod accumulator;
 mod block_log;
 pub mod block_tree;
+mod compact_store;
 pub mod mmr;
 pub mod sigil_log;
 pub mod smt;
@@ -371,7 +372,7 @@ const SIDECAR_FILE: &str = "state.bin";
 /// The sidecar's on-disk format version. [`Sidecar::load`] refuses any other
 /// value, so a data directory written by an incompatible version fails with a
 /// clear error instead of a decode artifact.
-const SIDECAR_FORMAT: u32 = 13;
+const SIDECAR_FORMAT: u32 = 15;
 
 /// One retained nullifier-bearing block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
