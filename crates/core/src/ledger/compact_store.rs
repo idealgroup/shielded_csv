@@ -68,10 +68,21 @@ impl CompactStore {
         self.forks.iter().map(|(key, fork)| (key, &fork.node))
     }
 
-    /// Whether there is one fork per leaf but one, which every tree the crate
-    /// builds has. Reading a store without that panics.
+    /// Whether the stored forks have exactly the positions the leaves require.
+    /// Each pair of adjacent keys in path order crosses a distinct fork;
+    /// together these pairs identify all `leaves - 1` forks of the tree.
+    /// A count alone cannot detect a missing fork replaced by an unrelated one.
     pub fn is_complete(&self) -> bool {
         self.forks.len() == self.leaves.len().saturating_sub(1)
+            && self
+                .leaves
+                .keys()
+                .zip(self.leaves.keys().skip(1))
+                .all(|(left, right)| {
+                    let height = left.fork_height(right);
+                    self.forks
+                        .contains_key(&BranchKey::new(height, left.parent_path(height)))
+                })
     }
 
     /// The merged value at `height` of the subtree whose keys agree with

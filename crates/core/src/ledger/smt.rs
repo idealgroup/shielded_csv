@@ -265,8 +265,9 @@ impl SmtAccumulator {
     /// or `None` if they don't decode. The claimed root is *not* re-derived
     /// from the nodes — the caller must authenticate it externally (against a
     /// recorded history leaf); undetected node corruption only yields proofs
-    /// that fail to verify client-side. A node set with the wrong number of
-    /// forks for its leaves is refused.
+    /// that fail to verify client-side. Fork positions must exactly match the
+    /// splits implied by the leaves; an invalid topology is refused before
+    /// any proof can read it.
     pub fn from_snapshot_bytes(bytes: &[u8]) -> Option<Self> {
         let repr: SnapshotRepr = crate::wire::decode_exact(bytes)?;
         let mut store = CompactStore::default();
@@ -589,6 +590,98 @@ mod tests {
         missing_one.branches.pop();
         let missing_one = crate::wire::encode(&missing_one);
         assert!(SmtAccumulator::from_snapshot_bytes(&missing_one).is_none());
+    }
+
+    #[test]
+    fn snapshot_with_correct_fork_count_but_wrong_positions_is_refused() {
+        let mut acc = SmtAccumulator::new();
+        for i in [0, 1, 128, 129] {
+            let mut key = [0; 32];
+            key[0] = i;
+            acc.insert(&key, &hash_bytes(&[i]));
+        }
+        // Two low forks, in different prefixes, plus their shared ancestor.
+        // Moving one preserves the count and the claimed (authenticated) root.
+        for wrong_height in [false, true] {
+            let mut repr: SnapshotRepr =
+                crate::wire::decode_exact(&acc.to_snapshot_bytes()).unwrap();
+            assert_eq!(repr.branches.len(), repr.leaves.len() - 1);
+            assert_eq!(repr.branches[0].0, 0);
+            if wrong_height {
+                repr.branches[0].0 = 1;
+            } else {
+                // Still a canonical parent path, but not a fork of these leaves.
+                repr.branches[0].1[0] = 4;
+            }
+            assert!(SmtAccumulator::from_snapshot_bytes(&crate::wire::encode(&repr)).is_none());
+        }
+    }
+
+    #[test]
+    fn malformed_snapshot_topology_rebuilds_or_returns_unavailable() {
+        use crate::ledger::{Archival, Ledger, LedgerConfig, StateRoot};
+        use crate::testing::{bundle, sigil};
+
+        for retention in [2, u32::MAX] {
+            let dir = std::env::temp_dir().join(format!(
+                "smt-topology-recovery-{}-{retention}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let config = LedgerConfig {
+                retention,
+                persist_snapshots: true,
+                ..LedgerConfig::new(2)
+            };
+            let mut node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
+            for i in 1..=8 {
+                node.commit_block(i, [i as u8; 32], [bundle(&[sigil(i as u128)])])
+                    .unwrap();
+            }
+            let path = dir.join("snapshots/0000000000000003.smt");
+            let (height, sigil_root, bytes): (u32, Digest, Vec<u8>) =
+                crate::wire::decode_exact(&std::fs::read(&path).unwrap()).unwrap();
+            let mut repr: SnapshotRepr = crate::wire::decode_exact(&bytes).unwrap();
+            assert_eq!(repr.branches.len(), 1);
+            // A parent path always clears bit 0. Keep the root and fork count.
+            repr.branches[0].1[0] ^= 1;
+            let bad = crate::wire::encode(&repr);
+            assert!(SmtAccumulator::from_snapshot_bytes(&bad).is_none());
+            std::fs::write(path, crate::wire::encode(&(height, sigil_root, bad))).unwrap();
+
+            let fresh = sigil(99).nullifier();
+            let range = node.range_non_inclusion(&fresh, &StateRoot::genesis(), &node.root());
+            if retention == 2 {
+                assert!(range.is_none(), "the damaged snapshot is outside retention");
+            } else {
+                assert!(range.unwrap().verify(
+                    &node.root().digest(),
+                    &fresh,
+                    &StateRoot::genesis(),
+                    2
+                ));
+            }
+            drop(node);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn empty_and_single_leaf_snapshots_remain_valid() {
+        let mut acc = SmtAccumulator::new();
+        for populated in [false, true] {
+            if populated {
+                acc.append(item(1));
+            }
+            let restored = SmtAccumulator::from_snapshot_bytes(&acc.to_snapshot_bytes()).unwrap();
+            let absent = key_of(&item(2));
+            let proof = restored.get_non_inclusion_proof(&absent).compile(&absent);
+            assert!(SmtAccumulator::verify_compiled_non_inclusion(
+                &acc.get_root(),
+                &absent,
+                &proof
+            ));
+        }
     }
 
     #[test]
