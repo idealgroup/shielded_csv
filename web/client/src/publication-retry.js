@@ -1,0 +1,48 @@
+// Retry policy is browser metadata, separate from the signed wallet keyfile.
+// A permanent refusal applies to one pending key at one pinned publisher.
+const PREFIX = "glass_publication_pause:";
+const MESSAGE = "This network's publisher needs durable storage. Your signed payment is saved and automatic publication retries are paused. Contact the network operator, then retry this publication.";
+
+export function createPublicationRetries({ storage, network, changed = () => {} }) {
+  const unsaved = new Set();
+  const key = (w) => {
+    if (!w.ratchet_pending()) return null;
+    const pending = w.history().findLast((t) => t.direction === "sent" && ["pending", "published", "l2_confirmed"].includes(t.status) && t.nullifier);
+    return pending ? PREFIX + JSON.stringify([w.identity(), network.chain, network.publisher, network.publisher_key, network.validator, network.sequencing, pending.nullifier]) : null;
+  };
+  const read = (id) => {
+    if (!id) return false;
+    if (unsaved.has(id)) return true;
+    try { return storage.getItem(id) === "persistence-required"; } catch { return false; }
+  };
+  const remove = (id) => {
+    if (!id) return;
+    unsaved.delete(id);
+    try { storage.removeItem(id); } catch {}
+    changed();
+  };
+  return {
+    record(w, error) {
+      if (error?.publisherCode !== "PersistenceRequired") return false;
+      const id = key(w);
+      if (!id) return false;
+      unsaved.add(id);
+      try {
+        storage.setItem(id, "persistence-required");
+        unsaved.delete(id);
+      } catch {}
+      changed();
+      return true;
+    },
+    failure(w) {
+      const id = key(w);
+      if (!read(id)) return null;
+      if (w.holds_receipt()) {
+        remove(id);
+        return null;
+      }
+      return MESSAGE + (unsaved.has(id) ? " This browser could not save the retry pause; keep this tab open." : "");
+    },
+    clear(w) { remove(key(w)); },
+  };
+}

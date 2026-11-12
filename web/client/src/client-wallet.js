@@ -28,6 +28,7 @@ import init, { GlassWallet } from "../pkg/glass_wallet.js";
 import wasmUrl from "../pkg/glass_wallet_bg.wasm";
 import { startingBalance } from "./demo.js";
 import { milestone } from "./metrics.js";
+import { createPublicationRetries } from "./publication-retry.js";
 
 const network = JSON.parse(document.getElementById("network").textContent);
 // The courier this wallet's requests name: the network's by default, one
@@ -77,6 +78,10 @@ const eventSubscribers = new Set();
 let backups = false;
 // Why the last backup failed, until one succeeds; null when it did not.
 let backupFailure = null;
+const publicationRetries = createPublicationRetries({
+  storage: localStorage, network,
+  changed: () => emitWalletEvent({ type: "publication_changed" }),
+});
 
 function isLocalDebugOrigin() {
   const host = globalThis.location?.hostname || "";
@@ -201,7 +206,18 @@ async function ensureReady() {
 
 // Run `fn` after every earlier wallet call has finished, holding the lock.
 function serialized(fn) {
-  const call = () => locked(fn);
+  const call = () => locked(async () => {
+    try {
+      return await fn();
+    } catch (e) {
+      // Classify the refusal while this same wallet still holds the lock.
+      // Neither another tab nor a replacement wallet can inherit its pause.
+      if (wallet && e?.publisherCode === "PersistenceRequired") {
+        publicationRetries.record(wallet, e);
+      }
+      throw e;
+    }
+  });
   const run = queue.then(call, call);
   queue = run.catch(() => {});
   return run;
@@ -334,7 +350,8 @@ function stopBackground() {
 // One background cycle, in the spec's payment-flow order: ratchet on a
 // publication that landed, move the ledger state up, hand confirmed payments'
 // proofs to their couriers, and credit what this wallet's courier holds.
-// Nothing moves while a publication awaits its ratchet. A failed delivery is
+// Ledger/account changes wait for ratcheting, but confirmed deliveries keep
+// running even when publication or ratcheting fails. A failed delivery is
 // retried on every cycle until it lands; the history shows "Not delivered"
 // meanwhile. A payment with no courier is the user's
 // to hand on, from its history row (`shareProof`): a download from here
@@ -360,14 +377,19 @@ async function cycle() {
     // A payment whose publisher never confirmed taking it (its answer was
     // lost): the same sigil is sent again, which a publisher that has it
     // answers with its receipt.
-    if (!(await step(() => w.holds_receipt()))) await step(() => w.publish()).catch(() => {});
-    await step(() => w.ratchet());
+    if (!(await step(() => w.holds_receipt())) && !(await step(() => publicationRetries.failure(w)))) await step(() => w.publish()).catch(() => {});
+    await step(() => w.ratchet()).catch(async (e) => {
+      // A settled in-memory account whose save failed is not safe to deliver
+      // from. Only an unchanged pending account can continue maintenance.
+      if (!(await step(() => w.ratchet_pending()))) throw e;
+    });
   }
   if (await step(() => w.ratchet_pending())) {
     // Tell the payees, once the publisher's receipt is in hand.
-    await step(() => w.announce());
-    return;
+    await step(() => w.announce()).catch(() => {});
   }
+  // These service calls still enforce the pending-publication guard. A refused
+  // ledger update or receive must not prevent delivering older settled coins.
   // Confirmed payments' proofs come from the saved wallet alone, so they are
   // delivered even when the ledger state cannot move up.
   await step(() => w.update_ledger_state()).catch(() => {});
@@ -399,6 +421,18 @@ async function cycle() {
     });
     if ((await mail()) !== before) emitWalletEvent({ type: "mail_arrived" });
   }
+}
+
+// Explicit operator-recovery retry. Keep a permanent pause on another refusal
+// or a transport failure; clear it only after submission succeeds.
+function retryPublication() {
+  return serialized(async () => {
+    const w = requireWallet();
+    if (!w.ratchet_pending()) return;
+    const published = await w.publish();
+    publicationRetries.clear(w);
+    return published;
+  });
 }
 
 // Save a coin proof as a file the payer hands the payee, who receives it.
@@ -624,9 +658,9 @@ function isoTime(seconds) {
 }
 
 async function getHistory(limit = 20) {
-  const { history, receipt, incoming, requests } = await serialized(() => {
+  const { history, receipt, incoming, requests, publicationFailure } = await serialized(() => {
     const w = requireWallet();
-    return { history: w.history(), receipt: w.holds_receipt(), incoming: w.incoming(), requests: w.requests() };
+    return { history: w.history(), receipt: w.holds_receipt(), incoming: w.incoming(), requests: w.requests(), publicationFailure: publicationRetries.failure(w) };
   });
   // Announced by their payers once preconfirmed; not in the balance until
   // their proofs arrive.
@@ -675,7 +709,7 @@ async function getHistory(limit = 20) {
     created: isoTime(r.timestamp) ?? new Date().toISOString(),
     paid: r.paid,
   }));
-  return { transfers: [...announced, ...transfers].slice(0, limit), requested };
+  return { transfers: [...announced, ...transfers].slice(0, limit), requested, publicationFailure };
 }
 
 // Payment requests issued ahead, for this network: a few are kept in this
@@ -935,6 +969,9 @@ async function giveGift(sats, onSecret) {
     try {
       await w.give(secret, DEFAULT_COURIER, BigInt(amount), 0);
     } catch (e) {
+      // The link remains saved, but the permanent refusal must reach the
+      // serialized turn so it records the pause and the UI shows the reason.
+      if (e?.publisherCode === "PersistenceRequired") throw e;
       let after;
       try {
         after = sent();
@@ -1057,6 +1094,9 @@ async function sweepGift(secret, onProgress) {
       if (await sweep()) break;
       if (Date.now() > deadline) throw new Error("This gift is still landing. Open the link again to finish receiving it.");
     } catch (e) {
+      // Operator action cannot be recovered by polling. Keep the gift's
+      // saved account and recovery entry for a later explicit claim.
+      if (e?.publisherCode === "PersistenceRequired") throw e;
       if (e?.giftCode === "AlreadySwept") {
         try {
           forgetGift(secret);
@@ -1100,6 +1140,7 @@ export {
   isGiftSecret,
   pendingGifts,
   restoreKeyfile,
+  retryPublication,
   saveKeyfile,
   getBalance,
   getHistory,

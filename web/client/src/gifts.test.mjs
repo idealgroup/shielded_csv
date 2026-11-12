@@ -391,3 +391,19 @@ test("a gift made before submit failure still returns its recovery link", async 
   assert.equal(await context.giveGift(4, () => {}), SECRET_A);
   assert.equal(turns, 1);
 });
+
+
+test("a permanent publisher refusal stops gift polling and retains signed recovery state", async () => {
+  const stored = new Map();
+  let attempts = 0;
+  const error = Object.assign(new Error("publisher needs durable storage"), { publisherCode: "PersistenceRequired" });
+  const context = giftContext({ stored, sweep: async () => {
+    attempts++;
+    stored.set("glass_gift_address-a", "signed pending gift state");
+    throw error;
+  } });
+  await assert.rejects(context.sweepGift(SECRET_A, () => {}), (failure) => failure === error);
+  assert.equal(attempts, 1, "operator action is required, so polling cannot help");
+  assert.equal(stored.get("glass_gift_address-a"), "signed pending gift state");
+  assert.deepEqual(Array.from(context.pendingGifts()), [SECRET_A]);
+});

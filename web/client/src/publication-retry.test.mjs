@@ -1,0 +1,220 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import test from "node:test";
+import vm from "node:vm";
+import { createPublicationRetries } from "./publication-retry.js";
+
+// Execute the production browser orchestration, substituting only its browser
+// storage and WASM boundaries. Pending account operations reject just as the
+// Rust service does; a confirmed payment can still be delivered.
+const client = fs.readFileSync(new URL("./client-wallet.js", import.meta.url), "utf8");
+const NETWORK = { publisher: "https://publisher.example", chain: "local", validator: "11".repeat(32), publisher_key: "22".repeat(32), sequencing: "validator", courier: "https://courier.example" };
+const NULLIFIER = "33".repeat(32);
+const SECRET_BYTES = "signed-state-must-not-change-or-enter-retry-metadata";
+const persistenceError = () => Object.assign(new Error("peer-controlled error detail must not enter retry metadata"), { publisherCode: "PersistenceRequired" });
+const transientError = () => Object.assign(new Error("publisher rejected (429): backlogged"), { publisherStatus: 429 });
+
+function storage(map = new Map(), broken = false) {
+  return {
+    getItem(key) { if (broken) throw new Error("storage unavailable"); return map.get(key) ?? null; },
+    setItem(key, value) { if (broken) throw new Error("storage unavailable"); map.set(key, String(value)); },
+    removeItem(key) { if (broken) throw new Error("storage unavailable"); map.delete(key); },
+    get length() { return map.size; },
+    key(index) { return [...map.keys()][index] ?? null; },
+  };
+}
+
+function wasmWallet({ pending = true, identity = "wallet-a", reject = persistenceError } = {}) {
+  const state = { pending, receipt: false, nullifier: NULLIFIER, identity, bytes: pending ? SECRET_BYTES : null, reject, landed: false };
+  const calls = { publish: 0, pay: 0, give: 0, ratchet: 0, update: 0, deliver: 0, receive: 0, announce: 0 };
+  const rows = [{ id: 0, direction: "sent", status: "confirmed", courier: NETWORK.courier, amount: 2, coin: "old-coin" }];
+  const addPending = () => {
+    state.pending = true;
+    state.bytes = SECRET_BYTES;
+    rows.push({ id: rows.length, direction: "sent", status: "pending", amount: 1, nullifier: state.nullifier, coin: "new-coin" });
+  };
+  if (pending) addPending();
+  const w = {
+    state, calls,
+    identity: () => state.identity,
+    ratchet_pending: () => state.pending,
+    holds_receipt: () => state.receipt,
+    history: () => rows.map((row) => row.status === "pending" ? { ...row, nullifier: state.nullifier } : { ...row }),
+    async publish() {
+      calls.publish++;
+      if (state.reject) throw state.reject();
+      state.receipt = true;
+      return { ids: [rows.length - 1], already_published: false };
+    },
+    async pay() { calls.pay++; addPending(); return w.publish(); },
+    async give() { calls.give++; addPending(); return w.publish(); },
+    async ratchet() {
+      calls.ratchet++;
+      if (!state.landed) throw new Error("not (yet) on the ledger");
+      state.pending = false;
+      state.receipt = false;
+      for (const row of rows) if (row.status === "pending") row.status = "confirmed";
+      return { landed: true };
+    },
+    async update_ledger_state() { calls.update++; if (state.pending) throw new Error("PublicationPending"); },
+    async deliver() { calls.deliver++; rows[0].status = "delivered"; },
+    async receive() { calls.receive++; if (state.pending) throw new Error("PublicationPending"); },
+    async announce() { calls.announce++; },
+    incoming: () => [], requests: () => [], set_courier: () => {},
+  };
+  return w;
+}
+
+function functionSource(name, source = client) {
+  const found = new RegExp(`^(?:async )?function ${name}\\(`, "m").exec(source);
+  assert.ok(found, `production function ${name} exists`);
+  const next = /^(?:async )?function /gm;
+  next.lastIndex = found.index + found[0].length;
+  return source.slice(found.index, next.exec(source)?.index ?? source.indexOf("\nexport {", found.index));
+}
+
+function browser({ w = wasmWallet(), map = new Map(), network = NETWORK, brokenStorage = false, source = client } = {}) {
+  const localStorage = storage(map, brokenStorage);
+  const changes = [];
+  const publicationRetries = createPublicationRetries({ storage: localStorage, network, changed: (...args) => changes.push(args) });
+  const context = vm.createContext({
+    wallet: w, network, queue: Promise.resolve(), publicationRetries,
+    localStorage, locked: async (fn) => fn(), emitWalletEvent: () => {},
+    couriersUsed: () => [network.courier], DEFAULT_COURIER: network.courier,
+    ensureReady: async () => {}, parseRequest: async () => ({ courier: network.courier }),
+    GlassWallet: { gift_secret: () => "44".repeat(16) },
+    BigInt, Date, console,
+  });
+  // The queue and its error handler are part of this test, rather than a mock:
+  // it must record initial pay/gift refusals before another turn takes over.
+  for (const name of ["serialized", "requireWallet", "cycle", "pay", "payMany", "giveGift", "getHistory", "isoTime"]) {
+    vm.runInContext(functionSource(name, source), context);
+  }
+  if (/^(?:async )?function retryPublication\(/m.test(source)) vm.runInContext(functionSource("retryPublication", source), context);
+  return { context, w, map, publicationRetries, changes };
+}
+
+for (const method of ["pay", "payMany", "giveGift"]) {
+  test(`initial ${method} 507 is visible and is not resent by cycles or a reopened tab`, async () => {
+    const b = browser({ w: wasmWallet({ pending: false }) });
+    const args = method === "pay" ? ["request", 1] : method === "payMany" ? [[{ to: "request", amount: 1 }]] : [1, () => {}];
+    await assert.rejects(b.context[method](...args), (error) => error.publisherCode === "PersistenceRequired");
+    const failed = (await b.context.getHistory()).publicationFailure;
+    assert.equal(typeof failed, "string", "the UI receives the operator-action failure");
+    assert.ok(failed.length > 0);
+    assert.equal(b.w.calls.publish, 1);
+    for (let i = 0; i < 3; i++) await b.context.cycle();
+    const reopened = browser({ w: b.w, map: b.map });
+    await reopened.context.cycle();
+    assert.equal(b.w.calls.publish, 1, "no automatic resubmission after a permanent refusal");
+    assert.equal((await reopened.context.getHistory()).publicationFailure, failed);
+    assert.equal(b.w.state.bytes, SECRET_BYTES);
+    assert.equal(b.w.calls.deliver, 1, "an older confirmed payment is still delivered");
+    assert.equal(b.w.calls.update, 4, "ledger maintenance is reached despite ratchet failure");
+    assert.equal(b.w.calls.receive, 4, "courier work is reached; pending account credits remain deferred");
+    assert.equal(b.w.state.pending, true);
+    const saved = JSON.stringify([...b.map]);
+    assert.ok(!saved.includes(SECRET_BYTES));
+    assert.ok(!saved.includes("peer-controlled"));
+  });
+}
+
+test("a background 507 is submitted once, then remains visible while maintenance continues", async () => {
+  const b = browser();
+  for (let i = 0; i < 3; i++) await b.context.cycle().catch(() => {});
+  assert.equal(b.w.calls.publish, 1);
+  assert.equal(typeof (await b.context.getHistory()).publicationFailure, "string");
+  assert.equal(b.w.calls.deliver, 1);
+  assert.equal(b.w.calls.update, 3);
+  assert.equal(b.w.calls.receive, 3);
+  assert.equal(b.w.state.bytes, SECRET_BYTES);
+});
+
+test("a ratchet save failure after account mutation stops the unsafe cycle", async () => {
+  const b = browser();
+  b.w.ratchet = async () => {
+    b.w.state.pending = false;
+    throw new Error("could not durably save ratcheted account");
+  };
+  await assert.rejects(b.context.cycle(), /durably save/);
+  assert.equal(b.w.calls.deliver, 0, "never hand off proofs from an unsaved account");
+  assert.equal(b.w.calls.update, 0);
+  assert.equal(b.w.calls.receive, 0);
+});
+
+test("transient backlog and untyped peer text do not disable automatic publication", async () => {
+  for (const reject of [transientError, () => new Error("507 persistence-required")]) {
+    const b = browser({ w: wasmWallet({ reject }) });
+    for (let i = 0; i < 3; i++) await b.context.cycle().catch(() => {});
+    assert.equal(b.w.calls.publish, 3);
+    assert.equal(b.publicationRetries.failure(b.w), null);
+  }
+});
+
+test("manual retry resubmits the existing publication once and clears failure only on success", async () => {
+  const b = browser();
+  await b.context.cycle();
+  assert.ok(b.publicationRetries.failure(b.w));
+  await assert.rejects(b.context.retryPublication(), (e) => e.publisherCode === "PersistenceRequired");
+  assert.ok(b.publicationRetries.failure(b.w));
+  assert.equal(b.w.calls.publish, 2);
+  await b.context.cycle();
+  assert.equal(b.w.calls.publish, 2);
+  b.w.state.reject = () => new Error("network request failed");
+  await assert.rejects(b.context.retryPublication(), /network request failed/);
+  assert.ok(b.publicationRetries.failure(b.w), "a failed manual retry cannot silently resume polling");
+  await b.context.cycle();
+  assert.equal(b.w.calls.publish, 3);
+  b.w.state.reject = null;
+  await b.context.retryPublication();
+  assert.equal(b.w.calls.publish, 4);
+  assert.equal(b.publicationRetries.failure(b.w), null);
+  assert.equal(b.w.calls.pay, 0);
+  assert.equal(b.w.calls.give, 0);
+  assert.equal(b.w.state.bytes, SECRET_BYTES);
+  b.w.state.landed = true;
+  await b.context.cycle();
+  assert.equal(b.w.state.pending, false);
+  assert.equal(b.w.calls.publish, 4, "the accepted publication is not sent again");
+});
+
+test("another tab's receipt or completed ratchet clears stale suppression", async () => {
+  for (const completion of ["receipt", "landed"]) {
+    const b = browser();
+    b.publicationRetries.record(b.w, persistenceError());
+    assert.ok(b.publicationRetries.failure(b.w));
+    if (completion === "receipt") b.w.state.receipt = true;
+    else {
+      b.w.state.landed = true;
+      await b.w.ratchet();
+    }
+    const other = browser({ w: b.w, map: b.map });
+    assert.equal(other.publicationRetries.failure(b.w), null);
+    await other.context.cycle();
+    assert.equal(b.w.calls.publish, 0, "a receipt or completed ratchet prevents resubmission");
+    if (completion === "receipt") b.w.state.receipt = false;
+    assert.equal(b.publicationRetries.failure(b.w), null, "a cleared shared marker cannot survive in another tab");
+  }
+});
+
+test("suppression belongs only to the same wallet, network and pending nullifier", () => {
+  const b = browser();
+  b.publicationRetries.record(b.w, persistenceError());
+  assert.ok(b.publicationRetries.failure(b.w));
+  assert.equal(b.publicationRetries.failure(wasmWallet({ identity: "wallet-b" })), null);
+  const another = wasmWallet(); another.state.nullifier = "55".repeat(32);
+  assert.equal(b.publicationRetries.failure(another), null);
+  for (const change of [{ publisher: "https://other.example" }, { chain: "test" }, { validator: "66".repeat(32) }, { publisher_key: "77".repeat(32) }, { sequencing: "l1" }]) {
+    const retries = createPublicationRetries({ storage: storage(b.map), network: { ...NETWORK, ...change } });
+    assert.equal(retries.failure(b.w), null);
+  }
+  assert.ok(b.publicationRetries.failure(b.w));
+});
+
+test("unavailable browser storage still suppresses retries for this session", async () => {
+  const b = browser({ brokenStorage: true });
+  for (let i = 0; i < 3; i++) await b.context.cycle();
+  assert.equal(b.w.calls.publish, 1);
+  assert.equal(typeof (await b.context.getHistory()).publicationFailure, "string");
+  assert.equal(b.w.calls.deliver, 1);
+});

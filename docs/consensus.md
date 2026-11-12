@@ -536,8 +536,11 @@ Constructing and resending an active batch still reads its complete bytes.
 Ephemeral validator publishers reserve space for every admitted queued sigil
 and stop accepting new work before their encoded signed-body history exceeds
 8 MiB. Further new submissions return `507 persistence-required`, an operator
-action rather than a transient backlog; wallets retain the signed pending
-transaction and do not retry automatically. Already admitted work can still
+action rather than a transient backlog. `WalletService::pay` retains the signed
+pending transaction and returns without retrying. The browser background
+cycle shares its retry pause
+across tabs and reopen, surfaces the operator-action error, and allows an
+explicit retry of that same pending transaction. Already admitted work can still
 sequence; signed history is never dropped to make room. This is a demo limit: configure a data directory for a network
 that must keep progressing. Persisted validators use the disk index instead.
 The index, audit log and history grow on disk. Watched-batch queries use a partial

@@ -212,7 +212,16 @@ from an older backup, published first — the pending sigil can never land and
 `publish` fails (`Error::SpentByAnotherCopy`); a vRPC that does not serve the
 publication yet leaves the sigil pending (`Error::NotOnLedger`). A
 `409 conflict` (a different sigil under the key, e.g. from an old keyfile) is
-an error. `429 backlogged` leaves the sigil pending, and `pay` resends it
+an error. `507 persistence-required` retains the signed pending transaction and
+returns an operator-action error without automatic retries. The browser stores
+a retry pause for that wallet, publisher and pending nullifier across tabs and
+reopen, shows a persistent publication error, and offers an explicit retry of
+the same pending transaction. It continues confirmed deliveries and backups;
+ledger advancement and coin receipt remain guarded while publication is
+pending. Gift claims stop their current polling loop on this refusal and keep recovery
+state; saved claims are tried again when the app reopens, separately from the
+main wallet's persisted publication pause.
+`429 backlogged` leaves the sigil pending, and `pay` resends it
 until its timeout, as it does after `Error::NotOnLedger`. The subsequent `ratchet` must still match the accepted
 publication to the exact pending sigil.
 The publisher refuses a stale-anchored sigil at `submit`

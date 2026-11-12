@@ -57,6 +57,8 @@
 // builds stay green.
 #![cfg(target_arch = "wasm32")]
 
+mod errors;
+
 use std::cell::{Ref, RefCell, RefMut};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -196,6 +198,17 @@ fn error<E: std::fmt::Display>(e: E) -> JsValue {
     js_sys::Error::new(&e.to_string()).into()
 }
 
+// Payment refusal codes come from the service error's origin and status,
+// never text supplied by a courier or another network peer. The browser uses
+// this code to pause automatic submission while retaining signed pending state.
+fn service_error(e: glass_wallet::service::Error) -> JsValue {
+    let value = js_sys::Error::new(&e.to_string());
+    if let Some(code) = errors::publisher_code(&e) {
+        let _ = js_sys::Reflect::set(&value, &"publisherCode".into(), &code.into());
+    }
+    value.into()
+}
+
 // Terminal gift verdicts come only from service variants, never from text
 // that a courier or another network peer can put in an error message.
 fn gift_error(e: glass_wallet::service::Error) -> JsValue {
@@ -204,11 +217,11 @@ fn gift_error(e: glass_wallet::service::Error) -> JsValue {
         glass_wallet::service::Error::NothingToSweep => Some("NothingToSweep"),
         _ => None,
     };
-    let value = js_sys::Error::new(&e.to_string());
+    let value = service_error(e);
     if let Some(code) = code {
         let _ = js_sys::Reflect::set(&value, &"giftCode".into(), &code.into());
     }
-    value.into()
+    value
 }
 
 fn parse_hash32(s: &str) -> Result<[u8; 32], JsValue> {
@@ -1048,7 +1061,7 @@ impl GlassWallet {
                 |d| sleep(d.as_millis().try_into().unwrap_or(u32::MAX)),
             )
             .await
-            .map_err(error)?;
+            .map_err(service_error)?;
         #[derive(Serialize)]
         struct View {
             ids: Vec<u64>,
@@ -1102,7 +1115,7 @@ impl GlassWallet {
                 |d| sleep(d.as_millis().try_into().unwrap_or(u32::MAX)),
             )
             .await
-            .map_err(error)?;
+            .map_err(service_error)?;
         #[derive(Serialize)]
         struct View {
             ids: Vec<u64>,
@@ -1249,7 +1262,11 @@ impl GlassWallet {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
-        let finalised = service.borrow_mut().publish().await.map_err(error)?;
+        let finalised = service
+            .borrow_mut()
+            .publish()
+            .await
+            .map_err(service_error)?;
         #[derive(Serialize)]
         struct View {
             nullifier: String,
