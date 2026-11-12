@@ -44,7 +44,7 @@ use crate::storage::{Storage, StorageError};
 use crate::transport::SharedTransport;
 use crate::validator::{AttestError, ValidatorClient};
 use crate::vrpc::VrpcClient;
-use crate::{CoinCode, CoinProof, Direction, Transfer, Wallet, WalletError};
+use crate::{CoinCode, CoinProof, Direction, Status, Transfer, Wallet, WalletError};
 use glass_core::account::BalanceError;
 use glass_core::claim::sigil::{Nullifier, verify_receipt};
 use glass_core::hash::{Digest, ZERO_DIGEST, hash_bytes};
@@ -469,6 +469,13 @@ pub enum Error {
     },
     /// A handoff file could not be read or written.
     Io(std::io::Error),
+    /// A gift secret that is not 32 hex digits.
+    BadGift,
+    /// The gift account holds no coin and has paid nothing out.
+    NothingToSweep,
+    /// Another copy swept the gift, on validator-attested inclusion evidence:
+    /// either this copy never signed, or a different sigil spent its key.
+    AlreadySwept,
 }
 
 impl std::fmt::Display for Error {
@@ -559,6 +566,12 @@ impl std::fmt::Display for Error {
                  reaches it"
             ),
             Error::Io(e) => write!(f, "handoff file: {e}"),
+            Error::BadGift => write!(f, "a gift secret is 32 hex digits"),
+            Error::NothingToSweep => write!(
+                f,
+                "the gift account holds no coin: its proof has not reached the courier yet"
+            ),
+            Error::AlreadySwept => write!(f, "this gift was already received"),
             Error::BadHandoff => write!(
                 f,
                 "the handoff is neither a coin code (from the sender's `create-coin`) nor a coin \
@@ -707,6 +720,80 @@ pub const ANNOUNCEMENTS_KEPT: usize = 50;
 
 /// How long [`WalletService::pay`] waits between asks for its sigil.
 const POLL: Duration = Duration::from_secs(5);
+
+/// A gift account: a throwaway account whose 16-byte secret travels to the
+/// recipient in a link. The account is the one the secret's 12 BIP39 words
+/// derive, bound to the genesis root so that nothing but the secret is needed
+/// to derive it again; its first address is where the gift is paid.
+///
+/// Whoever holds the secret holds the gift: the giver keeps it until the
+/// recipient sweeps, so the giver can spend the gift again, and anyone who
+/// reads the secret on the way can sweep first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gift {
+    /// The secret as 32 hex digits.
+    pub secret: String,
+    /// The account's first address.
+    pub address: Address,
+}
+
+impl Gift {
+    /// A fresh gift account.
+    pub fn generate() -> Self {
+        let mut rng: rand::rngs::StdRng = rand::make_rng();
+        let entropy: [u8; 16] = rand::RngExt::random(&mut rng);
+        Self::from_secret(&hex::encode(entropy)).expect("32 hex digits")
+    }
+
+    /// The gift account `secret` names.
+    pub fn from_secret(secret: &str) -> Result<Self, Error> {
+        let secret = secret.to_ascii_lowercase();
+        let address = Self::wallet(&secret)?.address();
+        Ok(Self { secret, address })
+    }
+
+    fn wallet(secret: &str) -> Result<Wallet, Error> {
+        let entropy = hex::decode(secret)
+            .ok()
+            .filter(|e| e.len() == 16)
+            .ok_or(Error::BadGift)?;
+        let mnemonic = bip39::Mnemonic::from_entropy(&entropy).map_err(|_| Error::BadGift)?;
+        let mut rng: rand::rngs::StdRng = rand::make_rng();
+        Ok(Wallet::from_mnemonic(
+            &mut rng,
+            &mnemonic,
+            StateRoot::genesis(),
+        ))
+    }
+
+    /// The request that pays the gift account, naming `courier` for its proof.
+    pub fn request(&self, chain: Chain, courier: Option<String>) -> PaymentRequest {
+        PaymentRequest {
+            courier,
+            ..PaymentRequest::new(chain, self.address)
+        }
+    }
+}
+
+/// Where a gift stands ([`WalletService::gift_status`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GiftStatus {
+    /// Swept: the gift account's first nullifier is in the ledger.
+    Claimed,
+    /// Not swept, and its coin proof waits at the courier, for `amount` as
+    /// the proof states.
+    Ready { amount: Value },
+    /// Not swept, and no coin proof at the courier yet.
+    NotReady,
+}
+
+/// What a [`WalletService::sweep`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Swept {
+    /// Whether the gift account's payment has landed and its proof is in the
+    /// courier; if not, sweeping again finishes it.
+    pub delivered: bool,
+}
 
 impl WalletService {
     /// Create a new wallet in `storage`, which must be empty.
@@ -1025,6 +1112,214 @@ impl WalletService {
     /// account is refused meanwhile.
     pub fn ratchet_pending(&self) -> bool {
         self.wallet.ratchet_pending()
+    }
+
+    /// Pay `amount` to the [`Gift`] account as an ordinary payment, its proof
+    /// going to `courier`, where the gift account pulls it from (the courier
+    /// the recipient's app opens the gift at, which may not be this
+    /// wallet's own); as [`Self::pay`] does for `timeout`: with a zero timeout the payment
+    /// is published and left to this wallet's ratchet and delivery. The
+    /// caller makes the gift ([`Gift::generate`]) and keeps it first: a
+    /// payment that fails after it was made still belongs to that account.
+    pub async fn give<S, F>(
+        &mut self,
+        gift: &Gift,
+        courier: String,
+        amount: Value,
+        timeout: Duration,
+        sleep: S,
+    ) -> Result<Paid, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        let recipient = Recipient {
+            to: gift.request(self.network.chain, Some(courier)),
+            amount: Some(amount),
+            destination: None,
+        };
+        self.pay(vec![recipient], timeout, sleep).await
+    }
+
+    /// The service for the account `gift` names, kept in `storage`: the
+    /// account saved there when there is one, else a new one. Keep `storage`
+    /// until [`Self::sweep`] reports the gift delivered, so a sweep cut
+    /// short is finished by the same signed state and never signed twice.
+    pub async fn open_gift(
+        network: Network,
+        transport: SharedTransport,
+        storage: Box<dyn Storage>,
+        gift: &Gift,
+    ) -> Result<Self, Error> {
+        network.consensus.check_bounds()?;
+        if let Some(bytes) = storage.load().await? {
+            let wallet = Wallet::from_keyfile(&bytes)?;
+            if wallet.address() == gift.address {
+                return Ok(Self::new(wallet, network, transport, storage));
+            }
+            return Err(Error::WalletExists(storage.describe()));
+        }
+        let mut service = Self::new(Gift::wallet(&gift.secret)?, network, transport, storage);
+        service.persist().await?;
+        Ok(service)
+    }
+
+    /// Sweep this gift account (from [`Self::open_gift`]) into the wallet
+    /// `to` names: pull the gift's proof from the courier, then pay the whole
+    /// balance to `to` as an ordinary payment, which needs the publisher and
+    /// lands as a sigil. `to` must name a courier, which the receiving wallet
+    /// then pulls from. Called again after an interrupted sweep, it finishes
+    /// the payment already made, whatever stage it stopped at, instead of
+    /// paying again. An account that never signed but whose first nullifier is
+    /// in the ledger, as an inclusion proof the pinned validator attests
+    /// shows, was swept by another copy of it: [`Error::AlreadySwept`]. Any
+    /// proof that is missing, invalid or unattested is an ordinary error, to
+    /// try again: the account's state is kept. A copy that already signed also
+    /// reports `AlreadySwept` once publication verifies that another sigil
+    /// spent its key. An unconfirmed publisher conflict is not that evidence.
+    pub async fn sweep<S, F>(
+        &mut self,
+        to: &PaymentRequest,
+        timeout: Duration,
+        mut sleep: S,
+    ) -> Result<Swept, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        // Both publication paths authenticate inclusion under the pinned
+        // validator before reporting a different sigil under this key.
+        // Generic proof failures and unconfirmed conflicts are not final.
+        let sweep_error = |e| match e {
+            Error::SpentByAnotherCopy | Error::Wallet(WalletError::NotOurPublication) => {
+                Error::AlreadySwept
+            }
+            e => e,
+        };
+        let sent = |s: &Self| {
+            s.wallet
+                .history()
+                .iter()
+                .any(|t| t.direction == Direction::Sent)
+        };
+        if !sent(self) {
+            // The account's first nullifier in the ledger means another copy
+            // of the account swept the gift: nothing this copy signs can
+            // publish.
+            if let Some(proofs) = self.proofs()?
+                && Self::attested_inclusion(&proofs, &self.wallet.next_nullifier()).await?
+            {
+                return Err(Error::AlreadySwept);
+            }
+            self.receive(Origin::Courier).await?;
+            let amount = self.wallet.balance();
+            if amount == Value::default() {
+                return Err(Error::NothingToSweep);
+            }
+            let recipient = Recipient {
+                to: to.clone(),
+                amount: Some(amount),
+                destination: None,
+            };
+            let paid = self
+                .pay(vec![recipient], timeout, sleep)
+                .await
+                .map_err(sweep_error)?;
+            return Ok(Swept {
+                delivered: !paid.deliveries.is_empty()
+                    && paid.deliveries.iter().all(|(_, d)| d.is_ok()),
+            });
+        }
+        let mut waited = Duration::ZERO;
+        if self.wallet.ratchet_pending() {
+            // A landed sigil remains ratchetable after its signing anchor
+            // expires. Resubmitting first would get StaleAnchor, then fail
+            // to prove that this already-published sigil can be abandoned.
+            if let RatchetOutcome::NotLanded { .. } = self.ratchet().await.map_err(sweep_error)? {
+                // A previous submit may have failed after signing. Resend
+                // the identical saved state only when it has not landed.
+                self.publish().await.map_err(sweep_error)?;
+            }
+        } else if self.wallet.unconfirmed_payments().next().is_some() {
+            // pay may have saved the outgoing coin but failed before signing.
+            // Another copy could have spent the key in the meantime, so do
+            // not infer terminality from a failed lifetime-exclusion proof.
+            if let Some(proofs) = self.proofs()?
+                && Self::attested_inclusion(&proofs, &self.wallet.next_nullifier()).await?
+            {
+                return Err(Error::AlreadySwept);
+            }
+            self.publish().await.map_err(sweep_error)?;
+        }
+        if self.wallet.ratchet_pending() {
+            self.ratchet_until(timeout, &mut waited, &mut sleep)
+                .await
+                .map_err(sweep_error)?;
+        }
+        let retry: Vec<(u64, String)> = self
+            .wallet
+            .history()
+            .iter()
+            .filter(|t| {
+                t.direction == Direction::Sent
+                    && matches!(t.status, Status::Confirmed | Status::DeliveryFailed)
+            })
+            .filter_map(|t| Some((t.id, t.courier.clone()?)))
+            .collect();
+        for (id, courier) in retry {
+            self.deliver(id, Destination::Courier(courier)).await?;
+        }
+        Ok(Swept {
+            delivered: self
+                .wallet
+                .history()
+                .iter()
+                .filter(|t| t.direction == Direction::Sent)
+                .all(|t| t.status == Status::Delivered),
+        })
+    }
+
+    /// Where `gift` stands, from the ledger and the courier alone: no account
+    /// is made and nothing is stored. [`GiftStatus::Claimed`] when the
+    /// account's first nullifier is in the ledger, as the pinned validator
+    /// attests; else [`GiftStatus::Ready`] when the gift's coin proof is in
+    /// the courier's mailbox at its address, else [`GiftStatus::NotReady`].
+    /// The amount is what that proof states: it is verified only by the
+    /// sweep, and anyone who can post to the mailbox can name another.
+    /// Unrecognizable mailbox entries are skipped, as in a courier pull;
+    /// HTTP, transport and proof-service failures remain errors to ask again.
+    pub async fn gift_status(
+        network: &Network,
+        transport: SharedTransport,
+        gift: &Gift,
+    ) -> Result<GiftStatus, Error> {
+        if let Some(proofs) = Self::proofs_for(network, &transport)? {
+            let first = Gift::wallet(&gift.secret)?.next_nullifier();
+            if Self::attested_inclusion(&proofs, &first).await? {
+                return Ok(GiftStatus::Claimed);
+            }
+        }
+        let url = network.courier.clone().ok_or(Error::MissingConfig(
+            "courier is required to look for a gift's coin proof",
+        ))?;
+        let client = CourierClient::with_transport(&url, transport);
+        for entry in client.list(&gift.address).await? {
+            // Courier mailboxes accept opaque posts. One malformed entry
+            // must not hide a readable gift proof later in the mailbox.
+            let mail = match client.fetch(&gift.address, &entry.id).await {
+                Ok(mail) => mail,
+                Err(courier::ClientError::Malformed) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if let Some(Mail::Proof(proof)) = mail
+                && proof.coin.recipient == gift.address
+            {
+                return Ok(GiftStatus::Ready {
+                    amount: proof.coin.amount,
+                });
+            }
+        }
+        Ok(GiftStatus::NotReady)
     }
 
     /// Credit the balance out of thin air (bootstrap — no bridge yet).
@@ -1900,6 +2195,20 @@ impl WalletService {
                  are not in order",
             ))?;
         Ok((response.proof, Source::Archive))
+    }
+
+    /// Whether the ledger holds `nullifier`, on a verified inclusion proof
+    /// whose root the pinned validator attests. No proof is `false`; one that
+    /// is invalid or unattested is an error, since it shows nothing.
+    async fn attested_inclusion(proofs: &Proofs, nullifier: &Nullifier) -> Result<bool, Error> {
+        let Some((proof, _)) = Self::verified_inclusion(proofs, nullifier).await? else {
+            return Ok(false);
+        };
+        proofs
+            .validator
+            .attest_relayed(&proof.response.root, proof.attestation.as_ref())
+            .await?;
+        Ok(true)
     }
 
     /// A verified publication proof for `nullifier`: the vRPC's window

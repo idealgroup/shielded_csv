@@ -1,4 +1,4 @@
-// Rendezvous over the courier: an invite or a payment link passes a message
+// Rendezvous over the courier: a payment link passes a message
 // each way between two browsers through this network's courier, so the app
 // needs no server of its own. A link carries a random secret, after the `#`
 // so it never reaches a server. The secret names one courier mailbox per
@@ -9,7 +9,7 @@
 // so neither side has to be online when the other writes.
 //
 // Directions: "payer", what the payer reads (the payee's request); "payee",
-// what the payee reads (that it was paid).
+// what the payee reads.
 
 const network = JSON.parse(document.getElementById("network").textContent);
 const POLL_MS = 1500;

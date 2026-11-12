@@ -308,7 +308,7 @@ function backupError() {
   return backupFailure;
 }
 
-// Create, an invite or a page opening the stored wallet takes it as the
+// Create, a gift link or a page opening the stored wallet takes it as the
 // user's: it is backed up, and no restore replaces it. Whether it was still
 // unused: another tab may have taken this browser's wallet first, or restored
 // another over it, and then that is the wallet open here.
@@ -556,7 +556,7 @@ async function saveKeyfile() {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-// A new wallet, unused until Create or an invite takes it (`takeWallet`): on
+// A new wallet, unused until Create or a gift link takes it (`takeWallet`): on
 // the login screen it is made before the user chooses (`ahead`). `mint`:
 // whether it gets the starting coins.
 async function createWallet({ ahead = false, mint = true } = {}) {
@@ -895,6 +895,183 @@ async function importProof(file) {
   return receive(text);
 }
 
+// Gifts: a throwaway account the giver pays and whose secret travels in a
+// link (docs/wallet.md#gifts). Both sides use the network's own courier, the
+// one a link's reader has too, not the one this browser chose.
+const PENDING_GIFT_KEY = "glass_pending_gift"; // Earlier versions kept one secret here.
+const PENDING_GIFT_PREFIX = "glass_pending_gift_";
+const GIFT_SECRET = /^[0-9a-f]{32}$/i;
+// How long a gift is waited for: the giver's payment has to land first.
+const GIFT_WAIT_MS = 15 * 60 * 1000;
+const GIFT_RETRY_MS = 5000;
+
+function isGiftSecret(value) {
+  return GIFT_SECRET.test(String(value || ""));
+}
+
+// Pay `sats` to a new gift account; returns its secret. Published at once, the
+// background cycle delivers the proof. A payment made but not confirmed
+// published still counts: the secret is the link to hand out. `onSecret`
+// hears the secret before anything is paid, so the caller can keep it.
+async function giveGift(sats, onSecret) {
+  const amount = Number(sats || 0);
+  if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("an amount is required");
+  if (!DEFAULT_COURIER) throw new Error("This network has no courier to send a gift through");
+  await ensureReady();
+  const secret = GlassWallet.gift_secret();
+  onSecret(secret);
+  return serialized(async () => {
+    // Keep the baseline, payment and failure check in one wallet turn.
+    // Another tab's unrelated payment must not look like this gift's send.
+    const w = requireWallet();
+    const sent = () => w.history().filter((t) => t.direction === "sent").length;
+    const before = sent();
+    try {
+      await w.give(secret, DEFAULT_COURIER, BigInt(amount), 0);
+    } catch (e) {
+      let after;
+      try {
+        after = sent();
+      } catch {
+        // The outcome is unknown. Surface the original error; the giver's
+        // saved entry remains available rather than claiming success.
+        throw e;
+      }
+      if (after <= before) throw e;
+    }
+    return secret;
+  });
+}
+
+// Each gift has its own recovery entry. Different gifts never overwrite or
+// remove one another, even across tabs; the per-address sweep lock below
+// protects the gift account's signed state.
+function pendingGifts() {
+  try {
+    const secrets = [];
+    const legacy = localStorage.getItem(PENDING_GIFT_KEY);
+    if (isGiftSecret(legacy)) secrets.push(legacy);
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key?.startsWith(PENDING_GIFT_PREFIX)) continue;
+      const secret = localStorage.getItem(key);
+      if (isGiftSecret(secret)) secrets.push(secret);
+    }
+    return [...new Set(secrets)];
+  } catch {
+    return [];
+  }
+}
+
+function rememberGift(secret) {
+  localStorage.setItem(`${PENDING_GIFT_PREFIX}${GlassWallet.gift_address(secret)}`, secret);
+}
+
+function forgetGift(secret) {
+  localStorage.removeItem(`${PENDING_GIFT_PREFIX}${GlassWallet.gift_address(secret)}`);
+  if (localStorage.getItem(PENDING_GIFT_KEY) === secret) localStorage.removeItem(PENDING_GIFT_KEY);
+}
+
+// Where a gift stands, read from the ledger and the courier alone (no
+// account is made, nothing is stored): `{ status, amount }`, `status`
+// "claimed", "ready" (its coin proof is at the courier, for `amount`) or
+// "not_ready".
+async function giftStatus(secret) {
+  await ensureReady();
+  return GlassWallet.gift_status({ ...network, courier: DEFAULT_COURIER }, secret);
+}
+
+const claiming = new Map();
+
+// Sweep the gift `secret` into the open wallet and credit it. `onProgress`
+// hears "waiting" (the gift has not arrived) and "sweeping". Retries until
+// the gift arrives or is waited for long enough. One claim per secret.
+// Resolves `{ alreadyReceived: true }` for a gift swept before, which needs
+// no retry.
+function claimGift(secret, onProgress = () => {}) {
+  if (!claiming.has(secret)) {
+    claiming.set(
+      secret,
+      sweepGift(secret, onProgress).finally(() => claiming.delete(secret)),
+    );
+  }
+  return claiming.get(secret);
+}
+
+async function sweepGift(secret, onProgress) {
+  await ensureReady();
+  if (!DEFAULT_COURIER) throw new Error("This network has no courier to receive a gift through");
+  rememberGift(secret);
+  const issued = takeIssuedRequest() ?? (await createLightningInvoice()).encoded_invoice;
+  const request = GlassWallet.with_courier(network, issued, DEFAULT_COURIER);
+  // Tabs sweep one at a time: the account signs its state once, and a second
+  // tab then finds the first one's keyfile.
+  const lockName = `glass-gift-${GlassWallet.gift_address(secret)}`;
+  let delivered = false;
+  let alreadyReceived = false;
+  const sweep = () => {
+    const body = async () => {
+      // Read under the gift lock: another tab may have started its sweep
+      // while this one waited. Its saved keyfile must survive until credit.
+      const resuming = localStorage.getItem(`glass_gift_${GlassWallet.gift_address(secret)}`) !== null;
+      if (!resuming && (await giftStatus(secret).catch(() => null))?.status === "claimed") {
+        alreadyReceived = true;
+        return true;
+      }
+      const result = await GlassWallet.sweep_gift({ ...network, courier: DEFAULT_COURIER }, secret, request, 120_000);
+      if (!result.delivered) return false;
+      delivered = true;
+      if (!result.coin) throw new Error("The gift's delivered payment has no coin identifier");
+      onProgress("receiving");
+      const credited = await serialized(async () => {
+        const w = requireWallet();
+        const received = () => w.history().some((t) => t.direction === "received" && t.coin === result.coin);
+        // A background pull or another tab may have credited it already.
+        if (received()) return true;
+        try {
+          w.set_courier(DEFAULT_COURIER);
+          await w.receive();
+        } finally {
+          w.set_courier(network.courier ?? undefined);
+        }
+        return received();
+      });
+      if (!credited) throw new Error("Gift delivered; waiting for your wallet to verify it");
+      // Retain the gift keyfile until credit is verified, including across
+      // reloads after delivery. The next retry must identify the same coin.
+      GlassWallet.clear_gift(secret);
+      return true;
+    };
+    return navigator.locks ? navigator.locks.request(lockName, body) : body();
+  };
+  const deadline = Date.now() + GIFT_WAIT_MS;
+  for (;;) {
+    try {
+      onProgress("sweeping");
+      if (await sweep()) break;
+      if (Date.now() > deadline) throw new Error("This gift is still landing. Open the link again to finish receiving it.");
+    } catch (e) {
+      if (e?.giftCode === "AlreadySwept") {
+        try {
+          forgetGift(secret);
+        } catch {}
+        return { alreadyReceived: true };
+      }
+      if (Date.now() > deadline) {
+        const empty = e?.giftCode === "NothingToSweep";
+        if (empty) forgetGift(secret);
+        throw new Error(empty ? "This gift has not arrived, or its 7 days at the courier are up" : e?.message || String(e));
+      }
+      onProgress(delivered ? "receiving" : "waiting");
+    }
+    await new Promise((resolve) => setTimeout(resolve, GIFT_RETRY_MS));
+  }
+  try {
+    forgetGift(secret);
+  } catch {}
+  return { alreadyReceived };
+}
+
 ensureReady().catch(() => {});
 
 export {
@@ -912,6 +1089,10 @@ export {
   transferCount,
   createWallet,
   faucetRequest,
+  giftStatus,
+  giveGift,
+  isGiftSecret,
+  pendingGifts,
   restoreKeyfile,
   saveKeyfile,
   getBalance,
@@ -922,6 +1103,7 @@ export {
   initialize,
   parseRequest,
   announce,
+  claimGift,
   contactRequest,
   sendRequest,
   pay,

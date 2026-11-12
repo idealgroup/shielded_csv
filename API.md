@@ -124,7 +124,7 @@ existing ones. Expiry is checked on mailbox access and by an hourly sweep;
 
 An address is the read capability for its mailbox: anyone holding it can list
 and fetch every proof posted to it, and coin proofs are stored in plaintext.
-Hand each payer its own address (`wallet address --new`). Posting is open and
+Hand each payer its own address (`wallet address --new`). A gift (see [gifts](docs/wallet.md#gifts)) is a payment to the address of a throwaway account whose secret is in a link: the courier holds that mailbox like any other, and whoever has the link reads it. Posting is open and
 unpriced, so anyone can fill the store, after which deliveries are refused
 (`507`) until entries expire. A wallet pulling lists every address it has
 issued from one client, so the courier can link them.
