@@ -2,20 +2,20 @@
 //! carried each sigil, and the block each ledger root came out of. Wallets
 //! link their transfers to a block explorer through it.
 //!
-//! The scan loop records one [`PublishedBlock`] per ledger root a scanned
-//! block carries accepted sigils of; the index is persisted as JSON lines
-//! under the node's data dir and reloaded on start. The memory DA has no
-//! transactions, so a node running on it leaves the index empty and every
-//! lookup answers `404`.
+//! The scan loop records individual sigil locations and separately verifies
+//! whether their carriers contain a complete canonical ledger block. Only
+//! complete locations satisfy a root-level lookup. The JSON-lines index also
+//! records reorganisation rewinds, so orphaned locations stay invalid after
+//! restart. The memory DA supplies synthetic publication handles rather than
+//! Bitcoin transaction IDs.
 //!
 //! Routes (merged into the vRPC and archive routers, JSON):
 //! - `GET /publication/{nullifier}` — `{ txid, height, block_hash }` of the
 //!   transaction carrying the sigil with that nullifier.
 //! - `GET /publications/{root}` — `{ height, block_hash, txids }` of the
-//!   block whose commit produced the ledger root `root`: one transaction per
-//!   bundle accepted there.
+//!   complete canonical ledger block whose publication root is `root`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -32,8 +32,26 @@ use serde::{Deserialize, Serialize};
 
 use crate::rpc::parse_nullifier;
 use glass_core::claim::sigil::decode_bundle;
-use glass_core::ledger::StateRoot;
+use glass_core::hash::{Digest, hash_bytes};
 use glass_core::ledger::sigil_log::SigilRecord;
+use glass_core::ledger::{Ledger, SigilStore, StateRoot};
+
+/// The canonical ledger facts needed to distinguish individual sigil
+/// locations from publication of a complete block.
+pub trait PublicationLedger {
+    fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot>;
+    fn complete_block_records(&self, root: &StateRoot, records: &[SigilRecord]) -> bool;
+}
+
+impl<I: SigilStore> PublicationLedger for Ledger<I> {
+    fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot> {
+        Ledger::accepted_root(self, record)
+    }
+
+    fn complete_block_records(&self, root: &StateRoot, records: &[SigilRecord]) -> bool {
+        Ledger::complete_block_records(self, root, records)
+    }
+}
 
 /// Basename of the JSON-lines file the index persists to.
 pub const INDEX_FILE: &str = "publications.jsonl";
@@ -47,6 +65,10 @@ pub struct PublishedBlock {
     /// The ledger root after this block, hex.
     pub root: String,
     pub txs: Vec<PublishedTx>,
+    /// These carriers contain the complete canonical block, not merely
+    /// some accepted sigils. Old index entries do not establish completeness.
+    #[serde(default)]
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,33 +80,35 @@ pub struct PublishedTx {
 }
 
 impl PublishedBlock {
-    /// Index a scanned block: one entry per ledger root its bundles' sigils
-    /// were accepted under (`accepted_root`) — this block's own root for
-    /// sigils it accepted now, an older root for bundles a DA reorganisation
-    /// re-landed here — so the lookups answer with the block that carries
-    /// them now. Only sigils the ledger accepted are listed; a bundle that
-    /// merely reuses a nullifier, or that the ledger rejected, is not.
-    ///
-    /// Only the pinned publisher's records match (`accepted_root`), but
-    /// anyone can post a byte-identical copy of its bundle: a third party's
-    /// replay moves the receipts to the replayer's transaction. That is
-    /// accepted, since the bundle and its sigils are the ledger's own either
-    /// way.
+    /// Index carriers in this DA block against the node's accepted history.
+    /// L1 bundles can relocate individual accepted sigils; complete ordered
+    /// coverage is required before the entry certifies the whole block.
+    /// Exact replays remain valid carriers without reapplying their blocks.
     pub fn scanned<'a>(
         height: u32,
         block_hash: [u8; 32],
         publications: impl IntoIterator<Item = (String, &'a [u8])>,
-        accepted_root: impl Fn(&SigilRecord) -> Option<StateRoot>,
+        ledger: &(impl PublicationLedger + ?Sized),
     ) -> Vec<Self> {
         let mut blocks: Vec<Self> = Vec::new();
+        let mut records_by_root: HashMap<[u8; 32], Vec<SigilRecord>> = HashMap::new();
         for (txid, payload) in publications {
             let Some(bundle) = decode_bundle(payload).filter(|bundle| bundle.verify()) else {
                 continue;
             };
-            for sigil in &bundle.sigils {
-                let Some(root) = accepted_root(&SigilRecord::of(sigil, bundle.publisher)) else {
+            let records = bundle
+                .sigils
+                .iter()
+                .filter(|sigil| sigil.verify(&sigil.sig))
+                .map(|sigil| SigilRecord::of(sigil, bundle.publisher));
+            for record in records {
+                let Some(root) = ledger.accepted_root(&record) else {
                     continue;
                 };
+                let accepted = records_by_root.entry(root.digest()).or_default();
+                if !accepted.contains(&record) {
+                    accepted.push(record);
+                }
                 let root = hex::encode(root.digest());
                 let at = match blocks.iter().position(|block| block.root == root) {
                     Some(at) => at,
@@ -94,6 +118,7 @@ impl PublishedBlock {
                             block_hash: hex::encode(block_hash),
                             root,
                             txs: Vec::new(),
+                            complete: false,
                         });
                         blocks.len() - 1
                     }
@@ -109,8 +134,30 @@ impl PublishedBlock {
                         txs.len() - 1
                     }
                 };
-                txs[tx].nullifiers.push(hex::encode(sigil.nullifier().0));
+                let nullifier = hex::encode(record.nullifier.0);
+                if !txs[tx].nullifiers.contains(&nullifier) {
+                    txs[tx].nullifiers.push(nullifier);
+                }
             }
+        }
+        for block in &mut blocks {
+            // Keep the latest byte-identical carrier's location when a DA
+            // block includes more than one copy of the same accepted sigils.
+            let mut unique: Vec<PublishedTx> = Vec::new();
+            for tx in block.txs.drain(..).rev() {
+                if !unique.iter().any(|later| later.nullifiers == tx.nullifiers) {
+                    unique.push(tx);
+                }
+            }
+            unique.reverse();
+            block.txs = unique;
+            let root = StateRoot(
+                hex::decode(&block.root)
+                    .expect("root is hex")
+                    .try_into()
+                    .expect("root is 32 bytes"),
+            );
+            block.complete = ledger.complete_block_records(&root, &records_by_root[&root.digest()]);
         }
         blocks
     }
@@ -127,11 +174,8 @@ pub struct PublicationLocation {
     pub number: usize,
 }
 
-/// `GET /publications/{root}`: the publications of the block a root came
-/// out of, one transaction per bundle whose sigils it accepted: the latest
-/// scanned transaction carrying that bundle — after a reorganisation the one
-/// that re-landed or republished it, or a byte-identical copy posted later —
-/// at the latest block one of them was scanned in.
+/// `GET /publications/{root}`: the latest verified DA location carrying the
+/// complete canonical ledger block whose publication root is `root`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockPublications {
     pub height: u32,
@@ -139,12 +183,28 @@ pub struct BlockPublications {
     pub txids: Vec<String>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum IndexRecord {
+    Publication(PublishedBlock),
+    Rewind {
+        #[serde(deserialize_with = "rewind_height")]
+        rewind_after: Option<u32>,
+    },
+}
+
+fn rewind_height<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<u32>, D::Error> {
+    Option::<u32>::deserialize(value)
+}
+
 #[derive(Default)]
 struct Inner {
     blocks: Vec<PublishedBlock>,
-    /// Root hex → (block, tx) indices, one per bundle accepted under the
-    /// root; the latest transaction carrying the bundle wins.
-    by_root: HashMap<String, Vec<(usize, usize)>>,
+    /// Local idempotence keys, not protocol commitments.
+    seen: HashSet<Digest>,
+    /// Root hex → the latest entry carrying the complete canonical block.
+    /// Individual sigil relocations cannot replace that evidence.
+    by_root: HashMap<String, usize>,
     /// Nullifier hex → (block, tx) indices; the latest publication wins.
     by_nullifier: HashMap<String, (usize, usize)>,
     /// The blocks that hold a bundle landing there now, in order: block
@@ -171,27 +231,84 @@ impl PublicationIndex {
         let path: PathBuf = dir.join(INDEX_FILE);
         std::fs::create_dir_all(dir)?;
         let mut inner = Inner::default();
-        if let Ok(file) = File::open(&path) {
-            for line in BufReader::new(file).lines() {
-                let block = serde_json::from_str(&line?)
+        let existed = path.exists();
+        let mut truncate_to = None;
+        let existing = match File::open(&path) {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        if let Some(file) = existing {
+            let mut reader = BufReader::new(file);
+            let mut complete = 0u64;
+            loop {
+                let mut line = Vec::new();
+                let read = reader.read_until(b'\n', &mut line)?;
+                if read == 0 {
+                    break;
+                }
+                // Every committed event has a newline. A crash can leave
+                // only its final event incomplete; earlier corruption is
+                // still an error rather than silently discarded history.
+                if line.last() != Some(&b'\n') {
+                    truncate_to = Some(complete);
+                    break;
+                }
+                let record = serde_json::from_slice(&line)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                inner.insert(block);
+                match record {
+                    IndexRecord::Publication(block) => inner.insert(block),
+                    IndexRecord::Rewind { rewind_after } => inner.rewind_to(rewind_after),
+                }
+                complete += read as u64;
             }
         }
-        inner.file = Some(OpenOptions::new().append(true).create(true).open(&path)?);
+        let file = OpenOptions::new().append(true).create(true).open(&path)?;
+        if let Some(complete) = truncate_to {
+            file.set_len(complete)?;
+            file.sync_data()?;
+        }
+        if !existed {
+            file.sync_data()?;
+            sync_dir(dir)?;
+        }
+        inner.file = Some(file);
         Ok(Self(Arc::new(Mutex::new(inner))))
     }
 
     /// Record a committed block, appending it to the file when persisted.
     pub fn record(&self, block: PublishedBlock) -> io::Result<()> {
         let mut inner = self.0.lock().unwrap();
-        if let Some(file) = &mut inner.file {
-            let mut line = serde_json::to_string(&block)?;
-            line.push('\n');
-            file.write_all(line.as_bytes())?;
-            file.flush()?;
+        if inner.seen.contains(&publication_id(&block)) {
+            return Ok(());
         }
+        inner.append(&IndexRecord::Publication(block.clone()))?;
         inner.insert(block);
+        Ok(())
+    }
+
+    /// Forget locations in orphaned DA blocks before the scan trail is
+    /// rewound. An orphaned complete block must not satisfy confirmation depth.
+    pub fn rewind_after(&self, height: u32) -> io::Result<()> {
+        self.rewind_to(Some(height))
+    }
+
+    /// Discard index writes beyond the durable scan cursor on recovery.
+    /// `None` means no scan was checkpointed, including possible height-zero
+    /// index writes, so every location must be replayed.
+    pub fn rewind_to(&self, height: Option<u32>) -> io::Result<()> {
+        let mut inner = self.0.lock().unwrap();
+        if !inner
+            .blocks
+            .iter()
+            .any(|block| height.is_none_or(|height| block.height > height))
+        {
+            return Ok(());
+        }
+        inner.append(&IndexRecord::Rewind {
+            rewind_after: height,
+        })?;
+        inner.rewind_to(height);
         Ok(())
     }
 
@@ -208,18 +325,16 @@ impl PublicationIndex {
         })
     }
 
-    /// The publications of the block whose commit produced `root`.
+    /// A DA block carrying the complete canonical ledger block at `root`.
+    /// Partial sigil relocations do not establish this fact.
     pub fn publications_at(&self, root: &StateRoot) -> Option<BlockPublications> {
         let inner = self.0.lock().unwrap();
-        let at_root = inner.by_root.get(&hex::encode(root.digest()))?;
-        let latest = &inner.blocks[at_root.iter().map(|&(b, _)| b).max()?];
+        let &at = inner.by_root.get(&hex::encode(root.digest()))?;
+        let block = &inner.blocks[at];
         Some(BlockPublications {
-            height: latest.height,
-            block_hash: latest.block_hash.clone(),
-            txids: at_root
-                .iter()
-                .map(|&(b, t)| inner.blocks[b].txs[t].txid.clone())
-                .collect(),
+            height: block.height,
+            block_hash: block.block_hash.clone(),
+            txids: block.txs.iter().map(|tx| tx.txid.clone()).collect(),
         })
     }
 
@@ -254,13 +369,14 @@ impl PublicationIndex {
             .map(|(i, &b)| {
                 let number = i + 1;
                 let block = &inner.blocks[b];
-                let txs = (0..block.txs.len())
+                let txs: Vec<_> = (0..block.txs.len())
                     .filter(|&t| inner.lands_at(b, t))
                     .map(|t| block.txs[t].clone())
                     .collect();
                 (
                     number,
                     PublishedBlock {
+                        complete: block.complete && txs.len() == block.txs.len(),
                         txs,
                         ..block.clone()
                     },
@@ -285,6 +401,31 @@ impl PublicationIndex {
 }
 
 impl Inner {
+    fn append(&mut self, record: &IndexRecord) -> io::Result<()> {
+        if let Some(file) = &mut self.file {
+            let mut line = serde_json::to_string(record)?;
+            line.push('\n');
+            file.write_all(line.as_bytes())?;
+            file.sync_data()?;
+        }
+        Ok(())
+    }
+
+    fn rewind_to(&mut self, height: Option<u32>) {
+        let retained: Vec<_> = self
+            .blocks
+            .drain(..)
+            .filter(|block| height.is_some_and(|height| block.height <= height))
+            .collect();
+        self.by_root.clear();
+        self.by_nullifier.clear();
+        self.landed.clear();
+        self.seen.clear();
+        for block in retained {
+            self.insert(block);
+        }
+    }
+
     /// Whether transaction `t` of block `b` is where its bundle lands now.
     fn lands_at(&self, b: usize, t: usize) -> bool {
         self.blocks[b].txs[t]
@@ -299,27 +440,21 @@ impl Inner {
     }
 
     fn insert(&mut self, block: PublishedBlock) {
+        if !self.seen.insert(publication_id(&block)) {
+            return;
+        }
         let b = self.blocks.len();
         self.blocks.push(block);
         let block = &self.blocks[b];
-        let at_root = self.by_root.entry(block.root.clone()).or_default();
+        if block.complete {
+            self.by_root.insert(block.root.clone(), b);
+        }
         // Earlier blocks a bundle here lands again, which may no longer hold
         // one that lands there.
         let mut relanded = Vec::new();
         for (t, tx) in block.txs.iter().enumerate() {
-            // A bundle is identified by the nullifiers accepted from it under
-            // this root: each is accepted once, and every copy of the bundle
-            // lists the same ones. A re-land, a republish or a copy replaces
-            // the bundle's transaction, while a different bundle is listed
-            // beside it — so a wallet linking a root's single transaction
-            // never gets one that lacks its sigil.
-            let bundle = at_root
-                .iter()
-                .position(|&(b, t)| self.blocks[b].txs[t].nullifiers == tx.nullifiers);
-            match bundle {
-                Some(at) => at_root[at] = (b, t),
-                None => at_root.push((b, t)),
-            }
+            // Individual locations may move independently. They never
+            // replace the complete-block evidence stored in by_root.
             for nullifier in &tx.nullifiers {
                 if let Some((earlier, _)) = self.by_nullifier.insert(nullifier.clone(), (b, t))
                     && earlier < b
@@ -339,6 +474,18 @@ impl Inner {
             self.landed.push(b);
         }
     }
+}
+
+fn publication_id(block: &PublishedBlock) -> Digest {
+    hash_bytes(&serde_json::to_vec(block).expect("publication metadata serialises"))
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 async fn publication(
@@ -376,7 +523,45 @@ async fn publications_at(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glass_core::testing::{bundle, sigil};
+    use glass_core::ledger::{Archival, LedgerConfig};
+    use glass_core::parameters::Consensus;
+    use glass_core::testing::{bundle, sigil, test_publisher};
+
+    struct TestLedger(Vec<(SigilRecord, StateRoot)>);
+
+    impl TestLedger {
+        fn new(entries: &[(u128, u8)]) -> Self {
+            Self(
+                entries
+                    .iter()
+                    .map(|&(i, root)| {
+                        (
+                            SigilRecord::of(&sigil(i), test_publisher().public()),
+                            StateRoot([root; 32]),
+                        )
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    impl PublicationLedger for TestLedger {
+        fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot> {
+            self.0
+                .iter()
+                .find(|(accepted, _)| accepted == record)
+                .map(|(_, root)| *root)
+        }
+
+        fn complete_block_records(&self, root: &StateRoot, records: &[SigilRecord]) -> bool {
+            self.0
+                .iter()
+                .filter(|(_, accepted_root)| accepted_root == root)
+                .map(|(record, _)| *record)
+                .collect::<Vec<_>>()
+                == records
+        }
+    }
 
     /// A block whose one transaction carries a bundle of `sigil(height)`,
     /// accepted under `root`.
@@ -386,7 +571,7 @@ mod tests {
             height,
             [height as u8; 32],
             [(format!("{height:064x}"), payload.as_slice())],
-            |_| Some(StateRoot([root; 32])),
+            &TestLedger::new(&[(height as u128, root)]),
         );
         indexed.pop().unwrap()
     }
@@ -425,15 +610,7 @@ mod tests {
             2,
             [2u8; 32],
             [2, 3].map(|tx| (format!("{tx:064x}"), payload[tx - 2].as_slice())),
-            |record| {
-                Some(StateRoot(
-                    [if record.nullifier == sigil(2).nullifier() {
-                        0xa1
-                    } else {
-                        0xa2
-                    }; 32],
-                ))
-            },
+            &TestLedger::new(&[(2, 0xa1), (3, 0xa2)]),
         );
         assert_eq!(siblings.len(), 2);
         for sibling in siblings {
@@ -482,23 +659,27 @@ mod tests {
         assert_eq!(index.publications_at(&StateRoot([0; 32])), None);
     }
 
-    /// A root's bundles, re-landed one by one after a reorganisation, stay
-    /// listed one transaction each.
+    /// Individual locations can move while complete-block evidence keeps
+    /// pointing to carriers known to contain every committed sigil.
     #[test]
-    fn publications_at_a_root_merge_over_blocks() {
+    fn partial_relocations_do_not_replace_complete_block_evidence() {
         let index = PublicationIndex::default();
         let mut carried = block(1, 0xa1);
         carried.txs.extend(block(2, 0xa1).txs);
         index.record(carried).unwrap();
-        index.record(block(3, 0xa1)).unwrap();
-        index.record(block(2, 0xa1)).unwrap();
+        let mut partial = block(3, 0xa1);
+        partial.complete = false;
+        index.record(partial).unwrap();
+        let mut partial = block(2, 0xa1);
+        partial.complete = false;
+        index.record(partial).unwrap();
 
         assert_eq!(
             index.publications_at(&StateRoot([0xa1; 32])),
             Some(BlockPublications {
-                height: 2,
-                block_hash: hex::encode([2u8; 32]),
-                txids: [1, 2, 3].map(|tx| format!("{tx:064x}")).to_vec(),
+                height: 1,
+                block_hash: hex::encode([1u8; 32]),
+                txids: [1, 2].map(|tx| format!("{tx:064x}")).to_vec(),
             })
         );
     }
@@ -514,7 +695,7 @@ mod tests {
             5,
             [5u8; 32],
             [5, 6].map(|tx| (format!("{tx:064x}"), payload.as_slice())),
-            |_| Some(StateRoot([0xa1; 32])),
+            &TestLedger::new(&[(1, 0xa1)]),
         );
         for copy in copies {
             index.record(copy).unwrap();
@@ -611,5 +792,241 @@ mod tests {
             2
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn ledger() -> Ledger<Archival> {
+        Ledger::new(LedgerConfig {
+            consensus: Consensus::new(8, 8),
+            publisher: Some(test_publisher().public()),
+            ..LedgerConfig::new(8)
+        })
+    }
+
+    #[test]
+    fn a_publisher_signature_cannot_relocate_a_sigil_with_an_invalid_anchor_signature() {
+        let mut ledger = ledger();
+        let valid = sigil(1);
+        let original = bundle(std::slice::from_ref(&valid));
+        ledger.ingest_block(1, [&original]);
+        let root = ledger.root();
+        let mut changed = valid;
+        changed.anchor = [0x55; 32];
+        assert!(!changed.verify(&changed.sig));
+        // The accepted leaf omits the anchor, so matching it cannot replace
+        // verification of the sigil's signature over that anchor.
+        assert_eq!(
+            SigilRecord::of(&changed, test_publisher().public()),
+            SigilRecord::of(&valid, test_publisher().public())
+        );
+        let malformed = bundle(&[changed]);
+        assert!(decode_bundle(&malformed).unwrap().verify());
+        assert!(
+            PublishedBlock::scanned(
+                2,
+                [2; 32],
+                [("changed-anchor".into(), malformed.as_slice())],
+                &ledger,
+            )
+            .is_empty()
+        );
+
+        let index = PublicationIndex::default();
+        for indexed in PublishedBlock::scanned(
+            3,
+            [3; 32],
+            [("original".into(), original.as_slice())],
+            &ledger,
+        ) {
+            index.record(indexed).unwrap();
+        }
+        assert_eq!(index.publications_at(&root).unwrap().txids, ["original"]);
+        assert_eq!(index.publication(&valid.nullifier().0).unwrap().height, 3);
+    }
+
+    #[test]
+    fn a_partial_l1_carrier_preserves_its_sigil_location_without_certifying_the_block() {
+        let mut ledger = ledger();
+        let complete = bundle(&[sigil(1), sigil(2)]);
+        ledger.ingest_block(1, [&complete]);
+        let root = ledger.root();
+        let partial = bundle(&[sigil(1)]);
+        let index = PublicationIndex::default();
+        let indexed = PublishedBlock::scanned(
+            2,
+            [2; 32],
+            [("partial".into(), partial.as_slice())],
+            &ledger,
+        );
+        assert_eq!(indexed.len(), 1);
+        assert!(!indexed[0].complete);
+        index.record(indexed[0].clone()).unwrap();
+        assert_eq!(
+            index.publication(&sigil(1).nullifier().0).unwrap().txid,
+            "partial"
+        );
+        assert!(index.publication(&sigil(2).nullifier().0).is_none());
+        assert!(index.publications_at(&root).is_none());
+
+        for indexed in PublishedBlock::scanned(
+            3,
+            [3; 32],
+            [("complete".into(), complete.as_slice())],
+            &ledger,
+        ) {
+            assert!(indexed.complete);
+            index.record(indexed).unwrap();
+        }
+        assert_eq!(
+            index.publications_at(&root).unwrap().txids,
+            vec!["complete"]
+        );
+        for indexed in PublishedBlock::scanned(
+            4,
+            [4; 32],
+            [("partial-again".into(), partial.as_slice())],
+            &ledger,
+        ) {
+            index.record(indexed).unwrap();
+        }
+        assert_eq!(
+            index.publication(&sigil(1).nullifier().0).unwrap().txid,
+            "partial-again"
+        );
+        assert_eq!(index.publications_at(&root).unwrap().height, 3);
+    }
+
+    #[test]
+    fn a_reorganisation_removes_complete_locations_durably() {
+        let dir = std::env::temp_dir().join(format!("publication-rewind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ledger = ledger();
+        let payload = bundle(&[sigil(1)]);
+        ledger.ingest_block(1, [&payload]);
+        let root = ledger.root();
+        let index = PublicationIndex::open(&dir).unwrap();
+        for indexed in PublishedBlock::scanned(
+            10,
+            [10; 32],
+            [("orphaned".into(), payload.as_slice())],
+            &ledger,
+        ) {
+            index.record(indexed).unwrap();
+        }
+        assert!(index.publications_at(&root).is_some());
+        index.rewind_after(9).unwrap();
+        assert!(index.publications_at(&root).is_none());
+        assert!(index.publication(&sigil(1).nullifier().0).is_none());
+        drop(index);
+        let index = PublicationIndex::open(&dir).unwrap();
+        assert!(index.publications_at(&root).is_none());
+        for indexed in PublishedBlock::scanned(
+            11,
+            [11; 32],
+            [("relocated".into(), payload.as_slice())],
+            &ledger,
+        ) {
+            index.record(indexed).unwrap();
+        }
+        assert_eq!(index.publications_at(&root).unwrap().height, 11);
+        drop(index);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_index_entries_do_not_claim_complete_block_evidence() {
+        let mut json = serde_json::to_value(block(1, 1)).unwrap();
+        json.as_object_mut().unwrap().remove("complete");
+        let old: PublishedBlock = serde_json::from_value(json).unwrap();
+        assert!(!old.complete);
+        let index = PublicationIndex::default();
+        index.record(old).unwrap();
+        assert!(index.publication(&sigil(1).nullifier().0).is_some());
+        assert!(index.publications_at(&StateRoot([1; 32])).is_none());
+    }
+
+    #[test]
+    fn exact_record_recovery_is_idempotent_across_reopen() {
+        let dir =
+            std::env::temp_dir().join(format!("publication-idempotence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = block(1, 1);
+        let index = PublicationIndex::open(&dir).unwrap();
+        index.record(first.clone()).unwrap();
+        let size = std::fs::metadata(dir.join(INDEX_FILE)).unwrap().len();
+        index.record(first.clone()).unwrap();
+        assert_eq!(std::fs::metadata(dir.join(INDEX_FILE)).unwrap().len(), size);
+        drop(index);
+        let index = PublicationIndex::open(&dir).unwrap();
+        index.record(first.clone()).unwrap();
+        assert_eq!(std::fs::metadata(dir.join(INDEX_FILE)).unwrap().len(), size);
+        assert_eq!(index.landed_blocks(), 1);
+        index.rewind_after(0).unwrap();
+        assert!(index.publications_at(&StateRoot([1; 32])).is_none());
+        index.record(first).unwrap();
+        assert_eq!(
+            index.publications_at(&StateRoot([1; 32])).unwrap().height,
+            1
+        );
+        drop(index);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reopen_discards_only_a_truncated_final_record() {
+        let dir = std::env::temp_dir().join(format!("publication-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let index = PublicationIndex::open(&dir).unwrap();
+        index.record(block(1, 1)).unwrap();
+        drop(index);
+        let path = dir.join(INDEX_FILE);
+        let complete_size = std::fs::metadata(&path).unwrap().len();
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{\"height\":2,\"root\":").unwrap();
+        file.sync_data().unwrap();
+        drop(file);
+        let index = PublicationIndex::open(&dir).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), complete_size);
+        assert!(index.publications_at(&StateRoot([1; 32])).is_some());
+        index.record(block(2, 2)).unwrap();
+        drop(index);
+        let index = PublicationIndex::open(&dir).unwrap();
+        assert!(index.publications_at(&StateRoot([1; 32])).is_some());
+        assert!(index.publications_at(&StateRoot([2; 32])).is_some());
+        drop(index);
+        // A newline means an earlier event claimed to be complete. Corruption
+        // there must not silently erase already-committed index history.
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"not-json\n")
+            .unwrap();
+        assert!(
+            matches!(PublicationIndex::open(&dir), Err(error) if error.kind() == io::ErrorKind::InvalidData)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_empty_scan_checkpoint_clears_height_zero_locations_durably() {
+        let dir = std::env::temp_dir().join(format!("publication-zero-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let index = PublicationIndex::open(&dir).unwrap();
+        let mut zero = block(1, 1);
+        zero.height = 0;
+        index.record(zero).unwrap();
+        assert!(index.publications_at(&StateRoot([1; 32])).is_some());
+        index.rewind_to(None).unwrap();
+        assert!(index.publications_at(&StateRoot([1; 32])).is_none());
+        assert!(index.publication(&sigil(1).nullifier().0).is_none());
+        drop(index);
+        let index = PublicationIndex::open(&dir).unwrap();
+        assert_eq!(index.landed_blocks(), 0);
+        assert!(index.publications_at(&StateRoot([1; 32])).is_none());
+        drop(index);
+        std::fs::remove_dir_all(dir).unwrap();
+        // A rewind event requires its explicit key, even when its value is
+        // null; malformed complete JSON cannot silently clear the index.
+        assert!(serde_json::from_str::<IndexRecord>("{}").is_err());
     }
 }

@@ -105,7 +105,7 @@ they outweigh the retained blocks; then the retained blocks are written to
 the next `blocks.<n+1>.log`, synced, the sidecar switched to it, and only
 then the old file removed. Open removes whichever of the two a crash left
 behind. An unbounded-retention archive never drops a block, so it never
-rewrites the log. This layout is sidecar format 16; a directory written in an
+rewrites the log. This layout is sidecar format 17; a directory written in an
 earlier format is refused like any other and re-synced, not migrated.
 The saved consensus is checked before opening the backing files, so
 incompatible MMR root encodings are refused independently of the layout version.
@@ -302,24 +302,42 @@ bundles available on the new chain is the publisher's job; account migration
 between divergent histories remains unresolved.
 
 A bundle that re-lands is not ingested again, but the publication index
-(`/publication`, `/publications`) follows it to its new block. The index lists,
-for every scanned block, the sigils the ledger itself accepted
-(`Ledger::accepted_root`) under the root they were accepted at: the block's own
-root for what it accepted, an older root for what a reorganisation re-landed
-there. A bundle the ledger rejected, including one that merely reuses an
-accepted nullifier, is not listed and does not move the receipt. Only the
-pinned publisher's records can match, but a byte-identical replay of its bundle
-by a third party moves the receipt to the replayer's transaction.
+(`/publication`, `/publications`) follows its sigils to their new locations.
+Each indexed sigil must have a valid signature, appear in a publisher-signed
+bundle and exactly match a record accepted by the node's ledger. A different
+sigil under an accepted nullifier is not that publication.
 
-Under a root, the index keeps one transaction per bundle, identified by the
-nullifiers accepted from it there: each nullifier is accepted once, and every
-copy of a bundle lists the same ones. The latest scanned transaction carrying
-the bundle wins, so a re-land, a republish in a new transaction (once the DA
-no longer knows the old one), or a third party's copy replaces the bundle's
-transaction, while the root's other bundles stay listed beside it. A wallet
-links the sender's transaction only when a root lists exactly one: the root's
-block then accepted sigils from one bundle, and the listed transaction carries
-a copy of it — possibly a third party's, never one without the sender's sigil.
+Individual sigil locations and complete-block availability are separate
+facts. `/publication/{nullifier}` can name a partial carrier. A root-level
+`/publications/{root}` lookup requires the scanned carriers' complete ordered
+sigil set to match the canonical block's sigil-tree commitment. It cannot
+certify the whole block from one recognised sigil, or combine partial records
+from different DA heights. A wallet links the sender's transaction only when
+that complete-block lookup lists one transaction. Old index entries retain
+individual locations but default to unknown completeness until re-indexed.
+Historical missing entries and unknown legacy completeness can only be
+recovered by replaying the original DA history. The journal only protects
+scans made by this build and cannot reconstruct metadata lost before it was
+introduced.
+
+A reorganisation durably removes index locations above its fork point before
+the ledger's scan trail is rewound. An exact replay can establish a new
+complete location without applying the ledger block again.
+
+The scan loop writes public DA inputs to `publication-scan.json` before the
+ledger can checkpoint past them. Index records are synced before that journal
+is cleared. On restart, index writes beyond the saved scan cursor are
+invalidated; a pending journal matching the checkpointed height and hash is
+re-indexed. Otherwise the saved scan boundary or configured bootstrap policy
+determines where scanning resumes. An initialized empty boundary still replays
+from height `0`; a leftover journal on a fresh ledger does not override
+tip-seeding when the origin is unset. Recovery runs before startup can return
+from its saved-checkpoint check. Exact index records are idempotent.
+The append-only index log also persists rewind
+events and discards only a truncated final record after a crash; malformed
+complete records remain errors. These local metadata changes leave consensus
+and proof encodings unchanged. An older build cannot read the new rewind log
+events, so downgrading also requires a fresh data directory.
 
 ## Lifetime uniqueness (range non-inclusion)
 

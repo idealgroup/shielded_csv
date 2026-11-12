@@ -381,7 +381,7 @@ const SIDECAR_FILE: &str = "state.bin";
 /// The sidecar's on-disk format version. [`Sidecar::load`] refuses any other
 /// value, so a data directory written by an incompatible version fails with a
 /// clear error instead of a decode artifact.
-const SIDECAR_FORMAT: u32 = 16;
+const SIDECAR_FORMAT: u32 = 17;
 
 /// One retained nullifier-bearing block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1021,6 +1021,28 @@ impl<I: SigilStore> Ledger<I> {
             .iter()
             .position(|entry| entry.records.contains(record))?;
         self.root_after(deque_start + idx as u64)
+    }
+
+    /// Whether `records` are the complete ordered contents of the block
+    /// whose publication root is `root`. Matching individual records does
+    /// not establish that every committed sigil is available at a DA location.
+    /// Returns false when this node no longer retains the block commitment.
+    pub fn complete_block_records(&self, root: &StateRoot, records: &[SigilRecord]) -> bool {
+        let Some(ordinal) = self
+            .window
+            .leaf_count_of(&root.0)
+            .and_then(|n| n.checked_sub(1))
+        else {
+            return false;
+        };
+        if ordinal == 0 || records.is_empty() {
+            return false;
+        }
+        let Some(block) = self.retained_block_commitment(ordinal) else {
+            return false;
+        };
+        let leaves: Vec<_> = records.iter().map(SigilRecord::inclusion_leaf).collect();
+        block_tree::root(&leaves) == block.sigil_root
     }
 
     pub fn last_height(&self) -> Option<u32> {
