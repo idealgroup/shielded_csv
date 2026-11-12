@@ -239,8 +239,8 @@ pub enum Origin {
 #[derive(Debug, Default, Clone)]
 pub struct Receipts {
     pub received: Vec<Received>,
-    /// Courier entries that can never be credited; not fetched again this
-    /// session.
+    /// Courier entries that failed for a reason of their own; not fetched
+    /// again this session.
     pub rejected: usize,
     /// Courier entries whose anchor or coin time no configured proof service
     /// can chain yet; tried again on the next pull.
@@ -1685,7 +1685,8 @@ impl WalletService {
     /// Hand sent payment `payment`'s coin proof over: the spec's payment-flow
     /// steps 5 and 6. The proof is built from the keyfile once the payment is
     /// ratcheted on, and the payment is marked delivered — or, when a courier
-    /// does not take it, `DeliveryFailed`, which nothing retries on its own.
+    /// does not take it, `DeliveryFailed`, which the service does not retry
+    /// on its own: the caller delivers again.
     /// A delivered payment can be delivered again.
     pub async fn deliver(
         &mut self,
@@ -1728,10 +1729,11 @@ impl WalletService {
 
     /// Pull every issued address's mailbox from this wallet's courier and
     /// credit what verifies; announcements and payment requests found there
-    /// are listed ([`Self::incoming`], [`Self::requests`]). An entry that can never be credited is counted
-    /// rejected and not fetched again this session; one whose anchor or time
-    /// no proof service can chain yet is counted deferred. A courier that
-    /// cannot list a mailbox ends the pull.
+    /// are listed ([`Self::incoming`], [`Self::requests`]). An entry that
+    /// fails for a reason of its own is counted rejected and not fetched
+    /// again this session; one whose anchor or time no proof service can
+    /// chain yet is counted deferred. A courier that cannot list a mailbox,
+    /// or a failure of the wallet's own services or storage, ends the pull.
     async fn pull(&mut self) -> Result<Receipts, Error> {
         let url = self.network.courier.clone().ok_or(Error::MissingConfig(
             "courier is required to pull coin proofs",
@@ -1808,20 +1810,33 @@ impl WalletService {
                         receipts.received.push(received);
                         self.seen.insert(entry.id);
                     }
+                    Err(Error::Pruned(_) | Error::Unattested) => receipts.deferred += 1,
+                    // Only failures intrinsic to the entry consume it. In
+                    // particular, a failed node-supplied history proof must
+                    // remain retryable even though it is a WalletError.
                     Err(
                         Error::Courier(courier::ClientError::Malformed)
-                        | Error::InvalidProof(_)
                         | Error::Wallet(
                             WalletError::BadCoinProof
                             | WalletError::CoinProofRejected
-                            | WalletError::Balance(BalanceError::WrongRecipient),
+                            | WalletError::Unfinalised
+                            | WalletError::Balance(
+                                BalanceError::WrongRecipient
+                                | BalanceError::AlreadyReceived
+                                | BalanceError::Overflow,
+                            ),
                         )
-                        | Error::Balance(BalanceError::WrongRecipient),
+                        | Error::Balance(
+                            BalanceError::WrongRecipient
+                            | BalanceError::AlreadyReceived
+                            | BalanceError::Overflow,
+                        ),
                     ) => {
                         self.seen.insert(entry.id);
                         receipts.rejected += 1;
                     }
-                    Err(Error::Pruned(_) | Error::Unattested) => receipts.deferred += 1,
+                    // Service, storage and proof-verification failures say
+                    // nothing about this entry. Keep it for a later pull.
                     Err(e) => return Err(e),
                 }
             }
@@ -1930,11 +1945,17 @@ impl WalletService {
     /// that cannot answer — offline, or on a DA layer without
     /// transactions — leaves it unset rather than failing the flow.
     async fn locate_publication(proofs: &Proofs, nullifier: &Nullifier) -> Option<String> {
-        if let Ok(Some(location)) = proofs.vrpc.publication(nullifier).await {
+        if let Ok(Some(location)) = proofs.vrpc.publication(nullifier).await
+            && is_txid(&location.txid)
+        {
             return Some(location.txid);
         }
         let location = proofs.archive.as_ref()?.publication(nullifier).await;
-        location.ok().flatten().map(|l| l.txid)
+        location
+            .ok()
+            .flatten()
+            .map(|l| l.txid)
+            .filter(|txid| is_txid(txid))
     }
 
     /// The DA transaction carrying the sender's sigil at `anchor`: the
@@ -1953,7 +1974,7 @@ impl WalletService {
                 .flatten(),
         }?;
         match block.txids.as_slice() {
-            [txid] => Some(txid.clone()),
+            [txid] if is_txid(txid) => Some(txid.clone()),
             _ => None,
         }
     }
@@ -2031,9 +2052,7 @@ impl WalletService {
             return Err(WalletError::PublicationPending.into());
         }
         if !proof.verify() {
-            return Err(Error::InvalidProof(
-                "the sender's coin proof failed verification — not crediting",
-            ));
+            return Err(WalletError::CoinProofRejected.into());
         }
         let ledger_state = self.attest_anchor(&proof).await?;
         let tie = self.place_coin_time(&proof).await?;
@@ -2180,6 +2199,12 @@ impl WalletService {
         self.backup_too_large = false;
         Ok(())
     }
+}
+
+/// A DA transaction id as a node serves it: 32 bytes of hex. What a node
+/// serves is stored in the keyfile and its backup, so nothing else is kept.
+fn is_txid(txid: &str) -> bool {
+    txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[cfg(not(target_arch = "wasm32"))]

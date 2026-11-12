@@ -331,7 +331,8 @@ function stopBackground() {
 // publication that landed, move the ledger state up, hand confirmed payments'
 // proofs to their couriers, and credit what this wallet's courier holds.
 // Nothing moves while a publication awaits its ratchet. A failed delivery is
-// not retried; the history shows it. A payment with no courier is the user's
+// retried on every cycle until it lands; the history shows "Not delivered"
+// meanwhile. A payment with no courier is the user's
 // to hand on, from its history row (`shareProof`): a download from here
 // would need no tap, which browsers block, and it would count as delivered
 // whether or not the file was saved.
@@ -367,7 +368,7 @@ async function cycle() {
   // delivered even when the ledger state cannot move up.
   await step(() => w.update_ledger_state()).catch(() => {});
   const history = await step(() => w.history());
-  for (const t of history.filter((t) => t.direction === "sent" && t.status === "confirmed" && t.courier)) {
+  for (const t of history.filter((t) => t.direction === "sent" && ["confirmed", "delivery_failed"].includes(t.status) && t.courier)) {
     try {
       await step(() => w.deliver(BigInt(t.id), { courier: t.courier }));
     } catch {
@@ -611,6 +612,13 @@ async function getBalance() {
   return { available, owned: available, incoming: 0 };
 }
 
+// A time a courier lists may be anything; one that is no Unix time would make
+// toISOString throw and freeze the Activity refresh.
+function isoTime(seconds) {
+  const date = new Date(Number(seconds) * 1000);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
 async function getHistory(limit = 20) {
   const { history, receipt, incoming, requests } = await serialized(() => {
     const w = requireWallet();
@@ -625,7 +633,7 @@ async function getHistory(limit = 20) {
     counterparty: i.address,
     status: "PRECONFIRMED",
     type: "TRANSFER",
-    created: new Date(Number(i.timestamp) * 1000).toISOString(),
+    created: isoTime(i.timestamp) ?? new Date().toISOString(),
     memo: "Not yet in balance",
   }));
   const transfers = history.map((t) => {
@@ -641,9 +649,9 @@ async function getHistory(limit = 20) {
       // chain, and how the explorer finds this wallet's own sigils.
       nullifier: t.nullifier ?? null,
       type: "TRANSFER",
-      created: t.timestamp ? new Date(Number(t.timestamp) * 1000).toISOString() : null,
+      created: t.timestamp ? isoTime(t.timestamp) : null,
       memo: t.status === "delivery_failed"
-        ? "Not delivered"
+        ? "Not delivered, retrying"
         : t.status === "confirmed" && !t.courier && !incoming
           ? "Share the proof"
           : t.status === "published" && receipt
@@ -658,7 +666,7 @@ async function getHistory(limit = 20) {
     signer: r.signer ?? null,
     amount: r.amount ? Number(r.amount) : null,
     memo: r.memo ?? "",
-    created: new Date(Number(r.timestamp) * 1000).toISOString(),
+    created: isoTime(r.timestamp) ?? new Date().toISOString(),
     paid: r.paid,
   }));
   return { transfers: [...announced, ...transfers].slice(0, limit), requested };

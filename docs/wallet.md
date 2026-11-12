@@ -257,11 +257,21 @@ naming its own courier; the payer's sent `Transfer` keeps that courier, and
 `WalletService::deliver` posts the coin proof there once the payment is
 confirmed (`pay` does so for its recipients once the sigil lands). That
 courier is the payee's choice and may never answer: a failed delivery marks
-the payment `DeliveryFailed`, and nothing retries it on its own — the user
-delivers again or hands the proof over by hand. The payee pulls its issued
+the payment `DeliveryFailed`, and the service does not retry it on its own —
+the caller delivers again (the web app's background cycle does so every cycle
+until it lands, as the faucet's settle loop does) or hands the proof over by
+hand. The payee pulls its issued
 addresses' mailboxes from its own courier — `receive(Origin::Courier)` lists
 every issued address, since a request carries no expiry and a payment may
-arrive on an old one. A payment to a bare address, or a request without a
+arrive on an old one. An entry that fails for a reason of its own (a coin
+that overflows the balance, an invalid sender coin proof, or junk) is counted
+rejected and skipped, so one bad entry never blocks the entries after it.
+These entry-specific failures are classified explicitly. A failure of the
+wallet's own services, storage or configuration ends the pull without consuming
+the entry. This includes invalid history consistency proofs from a vRPC or
+archive: neither a failed sender-anchor check nor a failed receiver-history
+advance makes a valid payment invalid. Corrected proofs can credit it on the
+next pull in the same session. A payment to a bare address, or a request without a
 courier, goes to a file (`Destination::File`) or the platform's download
 (`Destination::FileDownload`; in the web app the payer shares it from the
 payment's history row). A payer may also choose a file over the request's

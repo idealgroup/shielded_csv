@@ -382,6 +382,11 @@ impl Wallet {
             ..
         }: Persisted,
     ) -> Result<Self, WalletError> {
+        // The words the wallet shows for backup must be the ones its seed
+        // came from.
+        if entropy.is_some_and(|entropy| seed_of(entropy) != seed) {
+            return Err(WalletError::BadKeyfile);
+        }
         // The key rotates exactly once per ratchet, and every ratchet is
         // recorded, so the rotation index is the count of them.
         if p.index as usize != p.ratcheted.len() {
@@ -3522,6 +3527,24 @@ mod tests {
             glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
         assert!(Wallet::from_keyfile(&w.to_keyfile()).is_ok());
         persisted.account.index = 2;
+        let tampered = bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
+            .expect("serialises");
+        assert_eq!(
+            Wallet::from_keyfile(&tampered).err(),
+            Some(WalletError::BadKeyfile)
+        );
+    }
+
+    /// The 12 words a wallet shows are its entropy, so a keyfile whose
+    /// entropy does not derive its seed is refused.
+    #[test]
+    fn a_keyfile_whose_entropy_does_not_derive_its_seed_is_refused() {
+        let mut rng: StdRng = rand::make_rng();
+        let w = Wallet::generate(&mut rng);
+        let mut persisted: Persisted =
+            glass_core::wire::decode_exact(&w.to_keyfile()).expect("a wallet round-trips");
+        assert!(Wallet::from_keyfile(&w.to_keyfile()).is_ok());
+        persisted.entropy = Some([9u8; 16]);
         let tampered = bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
             .expect("serialises");
         assert_eq!(

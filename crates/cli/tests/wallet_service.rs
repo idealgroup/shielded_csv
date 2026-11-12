@@ -12,7 +12,7 @@ use glass_core::archive::Archive;
 use glass_core::claim::sigil::{Nullifier, PublisherKey};
 use glass_core::ledger::StateRoot;
 use glass_core::parameters::{
-    CONSENSUS_VERSION, Consensus, ConsensusMismatch, InvalidWindowBounds,
+    CONSENSUS_VERSION, Consensus, ConsensusMismatch, InvalidWindowBounds, MAX_MONEY,
 };
 use glass_core::resource::value::Value;
 use glass_core::validator::ValidatorKey;
@@ -1432,6 +1432,102 @@ async fn a_max_anchor_age_above_the_uniqueness_window_is_refused() {
     ));
 }
 
+/// An entry that fails for a reason of its own, here a coin that overflows
+/// the payee's balance, is skipped: it does not stop the pull, and a payment
+/// listed after it still arrives.
+#[tokio::test]
+async fn a_failing_courier_entry_does_not_block_the_ones_after_it() {
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(url),
+        ..nodes.network.clone()
+    };
+    let mut wallets = Vec::new();
+    for _ in 0..3 {
+        let (service, _) = nodes.wallet().await;
+        let storage = MemoryStorage::new();
+        storage.save(&service.wallet().to_keyfile()).await.unwrap();
+        wallets.push(
+            WalletService::open(
+                network.clone(),
+                ReqwestTransport::shared(),
+                Box::new(storage),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let mut carol = wallets.pop().unwrap();
+    let mut mallory = wallets.pop().unwrap();
+    let mut bob = wallets.pop().unwrap();
+    bob.mint(Value(1)).await.unwrap();
+    mallory.mint(Value(MAX_MONEY)).await.unwrap();
+    carol.mint(Value(10)).await.unwrap();
+    let request = bob.new_request(None, None).await.unwrap();
+    let to = request.address;
+
+    let paid = carol
+        .pay(
+            vec![recipient(&request, Some(5), None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    mallory
+        .pay(
+            vec![recipient(
+                &request,
+                Some(MAX_MONEY),
+                Some(Destination::FileDownload),
+            )],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    assert!(matches!(
+        carol.ratchet().await,
+        Ok(RatchetOutcome::Landed(_))
+    ));
+    assert!(matches!(
+        mallory.ratchet().await,
+        Ok(RatchetOutcome::Landed(_))
+    ));
+    let courier_url = carol.history()[0].courier.clone().unwrap();
+    carol
+        .deliver(paid.ids[0], Destination::Courier(courier_url))
+        .await
+        .unwrap();
+    // Mallory's entry is listed first.
+    let first = courier.list(&to, 0).unwrap()[0].posted_at;
+    let code = mallory.history()[0].coin_code();
+    let proof = mallory.coin_proof(code).await.unwrap().proof;
+    courier
+        .post(&to, &glass_core::wire::encode(&proof), first - 1)
+        .unwrap();
+
+    // An intrinsically invalid sender proof is rejected too, rather than
+    // being confused with a proof-service verification failure.
+    let mut invalid = proof.clone();
+    invalid.coin.amount = Value(1);
+    assert!(!invalid.verify());
+    courier
+        .post(&to, &glass_core::wire::encode(&invalid), first - 2)
+        .unwrap();
+
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.received.len(), 1);
+    assert_eq!(receipts.rejected, 2);
+    assert_eq!(bob.balance(), Value(6));
+    let again = bob.receive(Origin::Courier).await.unwrap();
+    assert!(again.received.is_empty());
+    assert_eq!(again.rejected, 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Anyone can run a vRPC, so one may serve proofs under a history the
 /// ledger never had. Its proofs verify under its own root, but the pinned
 /// validator has not had that root and does not sign it, so the wallet
@@ -1865,4 +1961,138 @@ async fn pay_resends_a_backlogged_sigil_until_its_timeout() {
     assert!(matches!(paid, Err(Error::PublisherBacklogged)));
     assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > 1, "resent");
     assert!(alice.ratchet_pending());
+}
+
+/// A vRPC's invalid consistency proof says nothing about a valid courier
+/// payment. Both sender-anchor and receiver-history failures must leave that
+/// entry available when the proof service recovers, without reopening a wallet.
+#[tokio::test]
+async fn a_bad_node_consistency_proof_does_not_consume_a_courier_payment() {
+    use glass_core::ledger::mmr::MmrConsistencyProof;
+    use glass_core::vrpc::RootConsistencyResponse;
+    use glass_wallet::transport::{BoxFuture, Response, Transport, TransportError};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct OnceBad {
+        inner: ReqwestTransport,
+        path: String,
+        bad: AtomicBool,
+    }
+    impl Transport for OnceBad {
+        fn get<'a>(
+            &'a self,
+            url: &'a str,
+            cap: usize,
+        ) -> BoxFuture<'a, Result<Response, TransportError>> {
+            Box::pin(async move {
+                let mut response = self.inner.get(url, cap).await?;
+                if url.contains(&self.path) && self.bad.swap(false, Ordering::SeqCst) {
+                    let mut proof: RootConsistencyResponse =
+                        wire::decode_exact(&response.body).unwrap();
+                    proof.proof = MmrConsistencyProof::identity();
+                    response.body = wire::encode(&proof);
+                }
+                Ok(response)
+            })
+        }
+        fn post<'a>(
+            &'a self,
+            url: &'a str,
+            ty: &'static str,
+            body: Vec<u8>,
+            cap: usize,
+        ) -> BoxFuture<'a, Result<Response, TransportError>> {
+            self.inner.post(url, ty, body, cap)
+        }
+        fn put<'a>(
+            &'a self,
+            url: &'a str,
+            ty: &'static str,
+            body: Vec<u8>,
+            cap: usize,
+        ) -> BoxFuture<'a, Result<Response, TransportError>> {
+            self.inner.put(url, ty, body, cap)
+        }
+    }
+
+    let mut nodes = Nodes::start().await;
+    let (courier, _, dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(courier.clone()),
+        ..nodes.network.clone()
+    };
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let mut request = bob.new_request(None, None).await.unwrap();
+    request.courier = Some(courier.clone());
+    alice.mint(Value(10)).await.unwrap();
+    let paid = alice
+        .pay(
+            vec![recipient(&request, Some(5), None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let sender_anchor = alice.wallet().anchor();
+    alice
+        .deliver(paid.ids[0], Destination::Courier(courier))
+        .await
+        .unwrap();
+    // Advance the tip beyond the delivered proof's anchor. Receiving now
+    // needs both sender->tip and receiver->tip consistency proofs.
+    alice
+        .create_outgoing_coin(&request, Value(1))
+        .await
+        .unwrap();
+    alice.publish().await.unwrap();
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+
+    for sender_failure in [false, true] {
+        let storage = MemoryStorage::new();
+        storage.save(&bob.wallet().to_keyfile()).await.unwrap();
+        let from = if sender_failure {
+            sender_anchor
+        } else {
+            bob.wallet().ledger_state()
+        };
+        let mut receiver = WalletService::open(
+            network.clone(),
+            Arc::new(OnceBad {
+                inner: ReqwestTransport::new(),
+                path: format!("/consistency-roots/{}/", hex::encode(from.digest())),
+                bad: AtomicBool::new(true),
+            }),
+            Box::new(storage),
+        )
+        .await
+        .unwrap();
+        let first = receiver.receive(Origin::Courier).await;
+        assert!(
+            matches!(
+                (&first, sender_failure),
+                (Err(Error::Wallet(WalletError::UnchainableRoot)), false)
+                    | (Err(Error::InvalidProof(_)), true)
+            ),
+            "failed node proof must stay retryable: {first:?}"
+        );
+        assert_eq!(receiver.balance(), Value(0));
+        assert!(receiver.history().is_empty());
+        let received = receiver.receive(Origin::Courier).await.unwrap();
+        assert_eq!(received.received.len(), 1);
+        assert_eq!(received.rejected, 0);
+        assert_eq!(receiver.balance(), Value(5));
+        assert!(
+            receiver
+                .receive(Origin::Courier)
+                .await
+                .unwrap()
+                .received
+                .is_empty()
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

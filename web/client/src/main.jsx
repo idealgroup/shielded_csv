@@ -2686,7 +2686,8 @@ function App() {
       try {
         const res = await fetch("https://mempool.space/api/v1/prices");
         const { USD } = await res.json();
-        if (USD) {
+        // A third party's answer: anything but a positive number is ignored.
+        if (Number.isFinite(USD) && USD > 0) {
           setPrice(USD);
           writeCache({ price: USD });
         }
