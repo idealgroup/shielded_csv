@@ -157,6 +157,14 @@ no TCP listener. See [Caddy's admin documentation](https://caddyserver.com/docs/
 
 The `l2-demo` Environment holds everything the job uses: `DEPLOY_HOST` and `DEPLOY_HOST_KEY`, `DEPLOY_SSH_KEY`, the `L2_VALIDATOR_PUBKEY` and `L2_PUBLISHER_PUBKEY` variables (x-only public keys, hex), the `GLASS_L2_VALIDATOR_SECRET` and `GLASS_L2_PUBLISHER_SECRET` secrets they derive from (32-byte secrets, hex), and `GLASS_L2_DA_SECRET`, a funded Mutinynet key of this network's own; the job's first step fails naming whatever is unset. The keys are this network's own, never the demo keys. A key pair can be made with `openssl ecparam -name secp256k1 -genkey -noout | openssl ec -text -noout`: the secret is `priv`'s 32 bytes (drop a leading `00`), the x-only public key the 32 bytes after `pub`'s leading `04`. The workflow passes all three secrets through `node-l2.env`, installed as root with group `glasscoins` and mode 0640. The node reads them from its environment; they never enter its command-line arguments. Config substitution handles public keys alone. Local staging uses a private temporary directory and an EXIT cleanup trap; all remote install inputs (the binary, app, config and units) share a root-owned `mktemp` directory removed by an always-run cleanup step, including after failed copies or installs. The job expects a host `main`'s deploy has set up (the `glasscoins` user, Caddy and the certificate) and fails before touching anything otherwise.
 
+Setup requires the operator's SSH client to trust the target host. Before
+writing GitHub Environment settings or secrets, it reads the server's Ed25519
+public host key through that authenticated SSH connection with strict host
+checking, validates the key, and pins it for the runner's target host. It
+never trusts a fresh unauthenticated key scan or blindly copies another
+deployment's host pin. A failed read or invalid key stops setup before any
+GitHub mutation.
+
 The workflow requires `L2_SCAN_START_HEIGHT` in the `l2-demo` Environment and
 substitutes it into `scan_start_height`. Set it to the verified first-batch
 height (or an earlier origin); for a new network, choose a height before its

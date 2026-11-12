@@ -1265,8 +1265,17 @@ async fn reconcile_replay_chain<D: NullifierDa>(
                 continue;
             }
         };
-        if D::MAY_LAG && chain_tip.is_none_or(|height| height < tip.height) {
-            eprintln!("replay scan (retrying): DA backend is behind the saved live tip");
+        // Match the forward scanner's lag policy: a network replica below
+        // every saved anchor cannot establish a fork. A shorter chain that
+        // overlaps the anchors can, including one ending at the fork itself.
+        if D::MAY_LAG
+            && trail
+                .first()
+                .is_some_and(|oldest| chain_tip.is_none_or(|height| height < oldest.height))
+        {
+            eprintln!(
+                "replay scan (retrying): DA backend is behind every saved replay-chain anchor"
+            );
             tokio::time::sleep(SCAN_POLL).await;
             continue;
         }

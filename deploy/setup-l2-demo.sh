@@ -15,7 +15,8 @@
 # prints the DA address to fund and checks the first network is untouched.
 #
 # Needs: gh (logged in: `gh auth login`, scopes repo + workflow), openssl,
-# ssh with root access to the host. HOST defaults to main's
+# ssh with root access and a verified host identity in known_hosts. The runner's
+# host pin is read through authenticated SSH. HOST defaults to main's
 # DEPLOY_HOST variable. Nothing here touches main, its deploy settings,
 # or chat-demo.
 set -euo pipefail
@@ -39,7 +40,7 @@ branch="validator-demo"
 say() { printf '\n==> %s\n' "$*"; }
 die() { echo "error: $*" >&2; exit 1; }
 
-for tool in gh openssl ssh ssh-keygen ssh-keyscan curl; do
+for tool in gh openssl ssh ssh-keygen curl; do
   command -v "$tool" >/dev/null || die "$tool is not installed"
 done
 gh auth status >/dev/null 2>&1 || die "gh is not logged in; run: gh auth login   (scopes: repo, workflow)"
@@ -133,16 +134,18 @@ cat <<EOF
 EOF
 
 # --------------------------------------------------- GitHub Environment ----
+# The operator's SSH access above established this host's identity. Read its
+# public key through that authenticated channel, with host checking required;
+# a fresh unauthenticated scan must never replace the runner's trust anchor.
+server_key=$(ssh -o StrictHostKeyChecking=yes "root@$host" 'cat /etc/ssh/ssh_host_ed25519_key.pub') || die "could not read the authenticated SSH host key"
+[[ "$server_key" != *$'\n'* ]] || die "malformed authenticated SSH host key: expected one key"
+read -r key_type key_data key_comment <<< "$server_key"
+[ "$key_type" = ssh-ed25519 ] && [ -n "$key_data" ] || die "malformed authenticated SSH host key: expected ed25519"
+printf '%s %s\n' "$key_type" "$key_data" | ssh-keygen -lf - >/dev/null 2>&1 || die "malformed authenticated SSH host key"
+host_key="$host $key_type $key_data"
 say "GitHub Environment $env_name"
 gh api -X PUT "repos/$repo/environments/$env_name" >/dev/null   # all branches may deploy
-host_key=$(main_var DEPLOY_HOST_KEY)
-if [ -z "$host_key" ] || [ "${host_key%% *}" != "$host" ]; then
-  host_key=$(ssh-keyscan -t ed25519 "$host" 2>/dev/null | head -1)
-  [ -n "$host_key" ] || die "ssh-keyscan returned nothing for $host"
-  echo "  DEPLOY_HOST_KEY from ssh-keyscan"
-else
-  echo "  DEPLOY_HOST_KEY copied from main's deploy settings"
-fi
+echo "  DEPLOY_HOST_KEY from authenticated SSH"
 gh variable set L2_SCAN_START_HEIGHT --env "$env_name" --body "$scan_start_height"
 gh variable set DEPLOY_HOST --env "$env_name" --body "$host"
 gh variable set DEPLOY_HOST_KEY --env "$env_name" --body "$host_key"

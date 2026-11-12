@@ -111,22 +111,17 @@ where
         let publisher = publisher.clone();
         Box::pin(async move {
             let publisher = publisher.lock().await;
-            let unconfirmed = publisher.unconfirmed();
-            // Under validator sequencing what is in flight is a batch of
-            // blocks the ledger already holds: `/blocks` lists them as
-            // posted, and nothing here is still to be sequenced.
-            let in_flight = match publisher.sequencing() {
-                Sequencing::L1 => unconfirmed.in_flight,
-                Sequencing::Validator => None,
-            };
+            // A validator's batches have already been sequenced, including
+            // orphaned historical carriers. Read only bounded queue metadata;
+            // loading those bodies here would serve no part of this response.
+            let in_flight = publisher.in_flight_bundle();
             Pending {
-                queued: unconfirmed
-                    .queued
+                queued: publisher
+                    .queued_nullifiers(MAX_PENDING)
                     .iter()
-                    .take(MAX_PENDING)
                     .map(ToString::to_string)
                     .collect(),
-                queued_count: unconfirmed.queued.len(),
+                queued_count: publisher.pending(),
                 in_flight: in_flight.map(|bundle| InFlightView {
                     txids: bundle
                         .handles

@@ -788,24 +788,35 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         self.queue.len()
     }
 
-    /// The sigils accepted and not yet ingested: those queued for a bundle,
-    /// and the bundle in flight with the transactions that carried it.
-    pub fn unconfirmed(&self) -> Unconfirmed<D::Handle> {
-        if self.disk.is_some() {
-            let in_flight = self.watched().into_iter().last().filter(|(bid, _, _)| {
-                self.disk.as_ref().and_then(|index| index.ingested(*bid)) == Some(false)
-            });
-            return Unconfirmed {
-                queued: self.queue.iter().map(Sigil::nullifier).collect(),
-                in_flight: in_flight.map(|(_, bytes, handles)| InFlight { bytes, handles }),
-            };
+    /// At most `limit` queued nullifiers, without copying the rest of the
+    /// queue or loading any publication bodies.
+    pub fn queued_nullifiers(&self, limit: usize) -> Vec<Nullifier> {
+        self.queue
+            .iter()
+            .take(limit)
+            .map(Sigil::nullifier)
+            .collect()
+    }
+
+    /// The L1 bundle not yet ingested, with its DA handles. A validator
+    /// batch is already in the ledger, so it is never in flight here, even
+    /// when a reorganisation made its carrier unavailable.
+    pub fn in_flight_bundle(&self) -> Option<InFlight<D::Handle>> {
+        if self.sequencing == Sequencing::Validator {
+            return None;
         }
+        self.in_flight().map(|p| InFlight {
+            handles: p.handles.clone(),
+            bytes: p.payload.bytes(),
+        })
+    }
+
+    /// The sigils accepted and not yet ingested: those queued for a bundle,
+    /// and, under L1 sequencing, the bundle in flight with its DA handles.
+    pub fn unconfirmed(&self) -> Unconfirmed<D::Handle> {
         Unconfirmed {
-            queued: self.queue.iter().map(Sigil::nullifier).collect(),
-            in_flight: self.in_flight().map(|p| InFlight {
-                handles: p.handles.clone(),
-                bytes: p.payload.bytes(),
-            }),
+            queued: self.queued_nullifiers(usize::MAX),
+            in_flight: self.in_flight_bundle(),
         }
     }
 

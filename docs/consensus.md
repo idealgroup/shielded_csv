@@ -533,6 +533,9 @@ publisher's in-memory maps. SQLite has a bounded page cache. Explorer pages
 read at most 360,000 encoded body bytes (with one block always allowed) and at
 most the requested count, releasing the publisher mutex between requests.
 Constructing and resending an active batch still reads its complete bytes.
+Under validator sequencing, `/pending` reads only the first 100 queued
+nullifiers and the queue count. It does not load active or orphaned historical
+batch bodies, including after a ledger rebuild.
 Ephemeral validator publishers reserve space for every admitted queued sigil
 and stop accepting new work before their encoded signed-body history exceeds
 8 MiB. Further new submissions return `507 persistence-required`, an operator
@@ -575,8 +578,11 @@ before and after replay commits, so a fork between the old source and the live
 tip cannot hide behind parent-contiguous historical scanning. Reorganisation
 handling durably rewinds publication locations and publisher landings before
 updating the replay context. Shorter replacement chains shorten the saved pass
-boundary. Transient reads retry; a backend behind the saved live trail waits
-rather than discarding history. Only a proven stale scan exits 65; other fatal
+boundary. A shorter networked backend that overlaps the saved replay-chain
+anchors proceeds to fork discovery and reconciliation. An empty backend, or
+one whose tip is below every saved replay anchor, waits rather than discarding
+history.
+Transient reads retry. Only a proven stale scan exits 65; other fatal
 scan errors exit 1. The L2 deploy stops the node, confirms it is inactive, and
 rebuilds its shared `archive/` ledger in place while retaining `bundles.jsonl`
 and `queue.bin`. Other ledger and derived-index files move into a dated backup

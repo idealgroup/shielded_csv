@@ -231,6 +231,64 @@ elif sys.argv[1:3]==['variable','get']:
                 self.assertNotIn('variable set',log.read_text())
                 self.assertNotIn('secret set',log.read_text())
 
+    def setup_host_key_fixture(self, base, main_pin="", remote_key=None, remote_failure=False):
+        # Execute the entire setup script, with no network calls or real keys.
+        # ssh-keygen remains real so malformed authenticated responses are
+        # rejected by the same parser that production uses.
+        public = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"
+        commands=base/'bin'; commands.mkdir(); log=base/'commands.jsonl'
+        keys=base/'keys'; keys.mkdir()
+        for name,pub in [('validator','11'*32),('publisher','22'*32),('da','33'*32)]:
+            (keys/(name+'.secret')).write_text('fixture-only-secret')
+            (keys/(name+'.pub')).write_text(pub)
+        (keys/'deploy_key').write_text('fixture-only-deploy-key')
+        (keys/'deploy_key.pub').write_text(public)
+        standin=r'''#!/usr/bin/env python3
+import json,os,pathlib,sys
+name=pathlib.Path(sys.argv[0]).name; args=sys.argv[1:]
+with pathlib.Path(os.environ['SETUP_LOG']).open('a') as f: f.write(json.dumps([name,*args])+'\n')
+if name=='gh':
+    if args[:2]==['repo','view']: print('owner/repo')
+    elif args[:2]==['variable','get']:
+        print({'L2_SCAN_START_HEIGHT':'100','L2_VALIDATOR_PUBKEY':'11'*32,'L2_PUBLISHER_PUBKEY':'22'*32,'DEPLOY_HOST_KEY':os.environ['MAIN_PIN']}.get(args[2],''))
+    elif args[:2]==['secret','set']: sys.stdin.read()
+elif name=='ssh':
+    if args[-1]=='cat /etc/ssh/ssh_host_ed25519_key.pub':
+        if os.environ['REMOTE_FAILURE']=='1': sys.exit(73)
+        print(os.environ['REMOTE_KEY'])
+elif name=='ssh-keyscan': print('example.test ssh-ed25519 attacker-key-from-unauthenticated-scan')
+else: sys.exit('unexpected external action: '+name)
+'''
+        for name in ['gh','ssh','ssh-keyscan','openssl','curl']:
+            path=commands/name; path.write_text(standin); path.chmod(0o755)
+        result=subprocess.run(['bash',str(ROOT/'deploy/setup-l2-demo.sh'),'--host','example.test','--scan-start-height','100','--no-deploy'],env={**os.environ,'PATH':f'{commands}:{os.environ["PATH"]}','SETUP_LOG':str(log),'L2_DEMO_DIR':str(keys),'MAIN_PIN':main_pin,'REMOTE_KEY':public+' authenticated host comment' if remote_key is None else remote_key,'REMOTE_FAILURE':str(int(remote_failure))},capture_output=True,text=True)
+        records=[json.loads(line) for line in log.read_text().splitlines()]
+        return result,records,public
+
+    def test_setup_pins_the_key_from_authenticated_ssh_instead_of_a_fresh_scan(self):
+        for main_pin in ['', 'other.test ssh-ed25519 main-host-key', 'example.test ssh-ed25519 stale-main-pin']:
+            with self.subTest(main_pin=main_pin),tempfile.TemporaryDirectory() as tmp:
+                result,calls,public=self.setup_host_key_fixture(Path(tmp),main_pin)
+                self.assertEqual(result.returncode,0,result.stderr)
+                pins=[c[-1] for c in calls if c[:4]==['gh','variable','set','DEPLOY_HOST_KEY']]
+                self.assertEqual(pins,['example.test '+public])
+                self.assertFalse(any(c[0]=='ssh-keyscan' for c in calls))
+                lookup=[c for c in calls if c[0]=='ssh' and c[-1]=='cat /etc/ssh/ssh_host_ed25519_key.pub']
+                self.assertEqual(len(lookup),1)
+                self.assertIn('StrictHostKeyChecking=yes',lookup[0])
+                self.assertLess(calls.index(lookup[0]),next(i for i,c in enumerate(calls) if c[:3]==['gh','secret','set']))
+                self.assertNotIn('fixture-only-secret',result.stdout+result.stderr)
+
+    def test_setup_refuses_unreadable_or_malformed_authenticated_host_keys_before_github_writes(self):
+        public="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"
+        for key,failure in [('',True),('',False),('ssh-rsa AAAA',False),('ssh-ed25519 not-a-key',False),(public+'\n'+public,False)]:
+            with self.subTest(key=key,failure=failure),tempfile.TemporaryDirectory() as tmp:
+                result,calls,_=self.setup_host_key_fixture(Path(tmp),remote_key=key,remote_failure=failure)
+                self.assertNotEqual(result.returncode,0)
+                self.assertIn('authenticated SSH host key',result.stderr)
+                self.assertFalse(any(c[0]=='ssh-keyscan' for c in calls))
+                self.assertFalse(any(c[:3] in [['gh','variable','set'],['gh','secret','set']] or c[:2]==['gh','api'] for c in calls))
+
     def test_dated_l2_backups_are_actually_pruned(self):
         with tempfile.TemporaryDirectory() as tmp:
             base=Path(tmp); host=Host(base)

@@ -818,6 +818,9 @@ struct FailOnceDa {
     inner: MemoryDa,
     fail: Arc<AtomicBool>,
     failures: Arc<AtomicUsize>,
+    // Cap the backend's visible chain without changing its eventual contents:
+    // None is an empty replica, Some(u32::MAX) exposes the complete chain.
+    visible_tip: Arc<std::sync::Mutex<Option<u32>>>,
 }
 struct FallibleScanner(MemoryScanner);
 impl NullifierScanner for FallibleScanner {
@@ -834,7 +837,8 @@ impl NullifierDa for FailOnceDa {
     type Error = &'static str;
     type Handle = MemoryHandle;
     type Scanner = FallibleScanner;
-    const MAY_LAG: bool = false;
+    // Pin this fixture to the production network backend's shorter-tip policy.
+    const MAY_LAG: bool = <crate::da::annex::AnnexDa as NullifierDa>::MAY_LAG;
     async fn publish(&self, bytes: &[u8]) -> Result<MemoryHandle, Self::Error> {
         Ok(self.inner.publish(bytes).await.unwrap())
     }
@@ -842,12 +846,27 @@ impl NullifierDa for FailOnceDa {
         Ok(self.inner.known(handle).await.unwrap())
     }
     async fn tip_height(&self) -> Result<Option<u32>, Self::Error> {
-        Ok(self.inner.tip_height().await.unwrap())
+        let visible = *self.visible_tip.lock().unwrap();
+        Ok(self
+            .inner
+            .tip_height()
+            .await
+            .unwrap()
+            .zip(visible)
+            .map(|(tip, limit)| tip.min(limit)))
     }
     async fn block_hash(&self, height: u32) -> Result<Option<[u8; 32]>, Self::Error> {
         if self.fail.swap(false, Ordering::SeqCst) {
             self.failures.fetch_add(1, Ordering::SeqCst);
             return Err("simulated Esplora timeout");
+        }
+        if self
+            .visible_tip
+            .lock()
+            .unwrap()
+            .is_none_or(|limit| height > limit)
+        {
+            return Ok(None);
         }
         Ok(self.inner.block_hash(height).await.unwrap())
     }
@@ -862,6 +881,7 @@ async fn replay_predecessor_timeout_retries_without_invalidating_saved_state() {
         inner: MemoryDa::default(),
         fail: Arc::new(AtomicBool::new(false)),
         failures: Arc::new(AtomicUsize::new(0)),
+        visible_tip: Arc::new(std::sync::Mutex::new(Some(u32::MAX))),
     };
     for _ in 0..30 {
         da.inner.mine(vec![]);
@@ -977,6 +997,8 @@ async fn deferred_replay_reconciles_a_reorg_above_its_rewound_cursor() {
         (2, false, true, 95),
         (3, true, true, 101),
         (4, false, true, 90),
+        (5, true, false, 95),
+        (6, true, true, 90),
     ] {
         let dir = std::env::temp_dir().join(format!(
             "glass-replay-live-chain-{case}-{}",
@@ -988,6 +1010,7 @@ async fn deferred_replay_reconciles_a_reorg_above_its_rewound_cursor() {
             inner: memory.clone(),
             fail: Arc::new(AtomicBool::new(false)),
             failures: Arc::new(AtomicUsize::new(0)),
+            visible_tip: Arc::new(std::sync::Mutex::new(Some(u32::MAX))),
         };
         let mut cfg = settings(0, Some(dir.clone()));
         cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
@@ -1100,6 +1123,41 @@ async fn deferred_replay_reconciles_a_reorg_above_its_rewound_cursor() {
                 block_hash: old_hash
             })
         );
+        if case == 5 {
+            // A genuinely lagging network replica has no overlap with any
+            // saved replay-chain anchor. Neither an empty replica nor a tip
+            // below the oldest anchor authorizes discarding indexed landings.
+            let cursor = services.committer.cursor().await;
+            let trail = services
+                .committer
+                .with_trail(|ledger| ledger.replay_chain_trail())
+                .await;
+            let old_location = services.index.publications_at(&first.root);
+            for visible in [None, Some(5)] {
+                *da.visible_tip.lock().unwrap() = visible;
+                assert!(
+                    tokio::time::timeout(
+                        Duration::from_millis(150),
+                        reconcile_replay_chain(&services, &da),
+                    )
+                    .await
+                    .is_err(),
+                    "a backend behind every saved anchor must wait, not infer a reorg"
+                );
+                assert_eq!(services.committer.cursor().await, cursor);
+                assert_eq!(
+                    services
+                        .committer
+                        .with_trail(|ledger| ledger.replay_chain_trail())
+                        .await,
+                    trail
+                );
+                assert_eq!(services.index.publications_at(&first.root), old_location);
+            }
+            *da.visible_tip.lock().unwrap() = Some(u32::MAX);
+            assert_eq!(reconcile_replay_chain(&services, &da).await.unwrap(), None);
+            assert_eq!(services.index.publications_at(&first.root), old_location);
+        }
         memory.reorg(90);
         for _ in 91..=replacement_tip {
             memory.mine(vec![]);
