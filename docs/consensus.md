@@ -280,7 +280,12 @@ existing deployments, but does not reconstruct an existing ledger. The node
 catches up through a captured DA tip before starting its HTTP services or
 publisher.
 Newer blocks are left to the live scan; replacing the captured tip stops
-startup before services are enabled. A saved
+startup before services are enabled; this remains a restartable failure.
+An unrecoverable saved scan trail exits 65 during startup as it does during
+live scanning, allowing the supervisor to rebuild the directory. A network
+backend reporting an empty chain while a saved cursor exists is treated as
+lagging and retried; an empty in-process DA instead requires a fresh directory.
+A saved
 ledger instead resumes after its newest scanned height, so blocks mined while
 the node was down are still processed. The scan cursor is that saved height
 and block hash; the surrounding trail provides reorganisation fork points.

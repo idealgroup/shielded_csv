@@ -388,11 +388,12 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         );
     }
 
-    match settings.da.clone().as_str() {
+    let result = match settings.da.clone().as_str() {
         "memory" => run_memory(settings).await,
         "mutinynet" => run_mutinynet(settings).await,
         other => anyhow::bail!("unknown da `{other}`, expected `memory` or `mutinynet`"),
-    }
+    };
+    finish_startup(result)
 }
 
 /// The publisher handle, over whichever shared ledger shape the node runs.
@@ -837,16 +838,27 @@ async fn start_scan<D: NullifierDa>(services: &Services<D>, da: &D) -> anyhow::R
 /// Finish historical replay through a fixed DA tip before enabling publishing
 /// or serving validator roots. The background scan starts from this checkpoint.
 async fn catch_up<D: NullifierDa + Clone>(services: &Services<D>, da: &D) -> anyhow::Result<()> {
-    let tip = da
-        .tip_height()
-        .await
-        .map_err(|e| anyhow::anyhow!("reading the DA tip: {e:?}"))?;
-    let Some(height) = tip else {
-        anyhow::ensure!(
-            services.committer.cursor().await.is_none(),
-            "the DA chain is empty but the ledger has a saved scan cursor"
+    let height = loop {
+        let tip = da
+            .tip_height()
+            .await
+            .map_err(|e| anyhow::anyhow!("reading the DA tip: {e:?}"))?;
+        if let Some(height) = tip {
+            break height;
+        }
+        if services.committer.cursor().await.is_none() {
+            return Ok(());
+        }
+        if !D::MAY_LAG {
+            return Err(StaleScan(
+                "the DA chain is empty but the ledger has a saved scan cursor".into(),
+            )
+            .into());
+        }
+        eprintln!(
+            "scan error (retrying): the DA backend is empty and behind the saved scan cursor"
         );
-        return Ok(());
+        tokio::time::sleep(SCAN_POLL).await;
     };
     let block_hash = da
         .block_hash(height)
@@ -969,11 +981,12 @@ async fn scan_loop<D: NullifierDa>(
                             }
                         }
                     }
-                    return Err(anyhow::anyhow!(
+                    return Err(StaleScan(format!(
                         "none of the last {SCAN_TRAIL_LEN} scanned blocks is on the DA chain any \
                          more — a reorganisation deeper than the scan trail, or a different chain \
                          (e.g. a restarted in-memory DA behind a persisted data directory)"
-                    ));
+                    ))
+                    .into());
                 }
                 Err(e) => {
                     eprintln!("scan error (retrying): {e:?}");
@@ -1109,6 +1122,28 @@ async fn commit_all<D: NullifierDa>(
 /// parsing the message; the deploy workflow moves the directory aside and
 /// starts over.
 const EXIT_STALE_DATA: i32 = 65;
+
+/// A scan failure that restarting with the same directory cannot repair.
+#[derive(Debug)]
+struct StaleScan(String);
+
+impl std::fmt::Display for StaleScan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StaleScan {}
+
+fn finish_startup(result: anyhow::Result<()>) -> anyhow::Result<()> {
+    if let Err(error) = &result
+        && error.is::<StaleScan>()
+    {
+        eprintln!("fatal: {error:#}");
+        std::process::exit(EXIT_STALE_DATA);
+    }
+    result
+}
 
 fn resume<T>(opened: std::io::Result<T>, what: &'static str) -> anyhow::Result<T> {
     match opened {
