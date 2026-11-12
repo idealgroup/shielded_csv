@@ -51,8 +51,8 @@ use glass_core::resource::value::Value;
 use glass_node::config::Config;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
-    Binding, Delivered, Destination, Error, Handoff, LedgerStateAdvance, Origin, RatchetOutcome,
-    Recipient,
+    Binding, Delivered, Destination, Error, Handoff, Incoming, LedgerStateAdvance, Origin,
+    RatchetOutcome, Recipient,
 };
 use glass_wallet::storage::FileStorage;
 use glass_wallet::transport::ReqwestTransport;
@@ -569,7 +569,7 @@ fn recipients(wallet: &WalletService, groups: Vec<Vec<String>>) -> anyhow::Resul
 
 async fn pay(wallet: &mut WalletService, to: Vec<Vec<String>>, timeout: u64) -> anyhow::Result<()> {
     let recipients = recipients(wallet, to)?;
-    // A proof on stdout stays alone there, as with `deliver <id> -`.
+    // A handoff on stdout stays alone there, as with `deliver <id> -`.
     let to_stdout = recipients
         .iter()
         .any(|r| matches!(r.destination, Some(Destination::FileDownload)));
@@ -597,13 +597,14 @@ async fn pay(wallet: &mut WalletService, to: Vec<Vec<String>>, timeout: u64) -> 
         )?,
         None => writeln!(
             out,
-            "published, not on the ledger after {timeout}s: run `ratchet`, then `deliver` for \
-             payments {:?} (a later `pay` ratchets first, but delivers only to couriers)",
+            "published, not on the ledger after {timeout}s: payments {:?} are handed over \
+             pending the sigil, and their payees complete them once it lands; run `ratchet` \
+             once it lands to pay again (a later `pay` ratchets first)",
             paid.ids
         )?,
     }
     writeln!(out, "  balance:   {}", wallet.balance().0)?;
-    // A script reading the proof from stdout must not take an empty one
+    // A script reading the handoff from stdout must not take an empty one
     // for success.
     anyhow::ensure!(
         !to_stdout
@@ -611,7 +612,8 @@ async fn pay(wallet: &mut WalletService, to: Vec<Vec<String>>, timeout: u64) -> 
                 .deliveries
                 .iter()
                 .any(|(_, d)| matches!(d, Ok(Delivered::Download(_)))),
-        "no proof was written to stdout: `deliver <id> -` once the payment is ratcheted"
+        "no handoff was written to stdout: no receipt was held; `deliver <id> -` once the \
+         payment is ratcheted"
     );
     Ok(())
 }
@@ -639,17 +641,20 @@ async fn create_coin(
     println!("  balance:   {}", sent.balance.0);
     println!("  nullifier (on next publish): {}", sent.nullifier);
     println!();
-    println!("coin code — once `publish` and `ratchet` have run, `deliver <code>`");
-    println!("hands the recipient its proof:");
+    println!("coin code — once `publish` has run, `deliver <code>` hands the recipient");
+    println!("its coin, pending the sigil; after `ratchet`, its proof:");
     println!("  {}", sent.code);
     Ok(())
 }
 
 async fn publish(wallet: &mut WalletService) -> anyhow::Result<()> {
     let published = wallet.publish().await?;
-    wallet.announce().await;
+    wallet.deliver_pending().await;
     print_published(&mut std::io::stdout(), &published)?;
-    println!("run `ratchet` once it lands; the coins it carries are transferable after that");
+    println!(
+        "its payees hold their coins pending and complete them once it lands; run `ratchet` \
+         once it lands to pay again"
+    );
     Ok(())
 }
 
@@ -764,17 +769,17 @@ async fn deliver(
 fn print_delivered(id: u64, delivered: &Delivered) {
     match delivered {
         Delivered::Courier { new: true } => {
-            eprintln!("payment {id}: proof delivered to the courier")
+            eprintln!("payment {id}: handed over to the courier")
         }
         Delivered::Courier { new: false } => {
-            eprintln!("payment {id}: the courier already holds its proof")
+            eprintln!("payment {id}: the courier already holds it")
         }
         Delivered::File(path) => {
-            eprintln!("payment {id}: proof written to {}", path.display())
+            eprintln!("payment {id}: written to {}", path.display())
         }
-        // The proof alone on stdout, so `deliver <id> - > coin.proof` leaves
+        // The handoff alone on stdout, so `deliver <id> - > coin.proof` leaves
         // a file the recipient passes straight to `receive`.
-        Delivered::Download(proof) => println!("{proof}"),
+        Delivered::Download(handoff) => println!("{handoff}"),
     }
 }
 
@@ -804,14 +809,18 @@ async fn receive(wallet: &mut WalletService, proof: Option<&str>) -> anyhow::Res
             println!("  sender's publication: {link}");
         }
     }
+    print_incoming(&mut std::io::stdout(), wallet.incoming())?;
     if pulled {
-        for incoming in wallet.incoming() {
-            println!(
-                "incoming {} announced by its payer, not yet provable (not in the balance)",
-                incoming.code.amount
+        if wallet.ratchet_pending() {
+            eprintln!(
+                "incoming credits are waiting for this wallet's pending sigil to be ratcheted; \
+                 run `glass wallet ratchet`"
             );
         }
-        if receipts.received.is_empty() && wallet.incoming().next().is_none() {
+        if receipts.received.is_empty()
+            && wallet.incoming().next().is_none()
+            && receipts.deferred == 0
+        {
             println!("nothing new at the courier");
         }
         if receipts.rejected > 0 {
@@ -821,10 +830,24 @@ async fn receive(wallet: &mut WalletService, proof: Option<&str>) -> anyhow::Res
             );
         }
         if receipts.deferred > 0 {
-            eprintln!(
-                "deferred {} entries no proof service can place yet",
-                receipts.deferred
-            );
+            eprintln!("deferred {} entries for a later pull", receipts.deferred);
+        }
+    }
+    Ok(())
+}
+
+fn print_incoming(
+    out: &mut impl Write,
+    incoming: impl IntoIterator<Item = Incoming>,
+) -> std::io::Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for candidate in incoming {
+        if seen.insert(candidate.code.identifier) {
+            writeln!(
+                out,
+                "incoming {} pending its sender's publication (preconfirmed, not in the balance)",
+                candidate.code.amount,
+            )?;
         }
     }
     Ok(())
@@ -841,4 +864,47 @@ fn parse_key(flag: &str, s: &str) -> anyhow::Result<XOnlyPublicKey> {
         .map_err(|_| anyhow::anyhow!("{flag} must be 32 bytes (64 hex chars)"))?;
     XOnlyPublicKey::from_slice(&bytes)
         .with_context(|| format!("{flag} is not a valid x-only public key"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incoming_output_shows_one_payment_per_coin_identifier() {
+        let candidate = |identifier, amount| Incoming {
+            code: CoinCode {
+                identifier: [identifier; 32],
+                recipient: [9; 32],
+                amount,
+            },
+            nullifier: glass_core::claim::sigil::Nullifier::RESERVED,
+            posted_at: None,
+        };
+        let mut out = Vec::new();
+        print_incoming(
+            &mut out,
+            [
+                candidate(1, 3),
+                candidate(1, 3),
+                candidate(2, 3),
+                candidate(3, 5),
+            ],
+        )
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out.lines().count(), 3);
+        assert_eq!(
+            out.lines()
+                .filter(|line| line.starts_with("incoming 3 "))
+                .count(),
+            2
+        );
+        assert_eq!(
+            out.lines()
+                .filter(|line| line.starts_with("incoming 5 "))
+                .count(),
+            1
+        );
+    }
 }

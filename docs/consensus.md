@@ -269,7 +269,9 @@ rely on their pinned validator rather than configuring the scan origin.
 
 Version 4 adds the sequencing mode to the consensus wire identity and the
 validator-batch ingest rule, on top of version 3's counted MMR roots. Both
-sequencing modes report version 9. Earlier-version data directories are
+sequencing modes use that identity. Version 9 restricts deferred replay to the
+configured scan origin; version 10 adds prepared sigils and binds their signed
+anchors to exclusion endpoints. Both modes now report version 10. Earlier-version data directories are
 refused (exit 65) and must be rebuilt; wallets and services must run matching
 versions. Hash preimages and MMR root values are unchanged by this version bump.
 
@@ -581,7 +583,7 @@ checks each opening against the permanent history MMR before using its sigil
 root. This allows pruned nodes to index complete L2 batches larger than
 retention, including after a crash/reopen, without retaining their sigils.
 Open requires the checkpointed prefix, refuses missing/short files, and
-truncates uncheckpointed tails. Sidecar format 21 and consensus version 9 refuse
+truncates uncheckpointed tails. Sidecar format 21 and consensus version 10 refuse
 older data. Version 5 introduced the DA-order candidate-selection rule; version 6 added
 durable replay-chain context and stable publication ordinals to persisted node
 state. Version 9 enforces the explicit scan origin during deferred replay and
@@ -593,12 +595,13 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
-Wallet keyfile and backup format 14 persist the
-link-refresh cursor, retry attempt counts and next eligible lookup times.
+Wallet keyfile and backup format 17 combine prepared handoffs and independent
+confirmation with the link-refresh cursor, retry attempt counts and next eligible
+lookup times introduced in format 14.
 Unlinked transfers retry with exponential backoff, then once every six hours;
 successful links discard their retry records. Retry-only saves preserve local
-progress without making a backup upload due. Formats 13 and earlier are
-refused without migration; this changes wallet metadata, not protocol encodings.
+progress without making a backup upload due. Formats 16 and earlier are refused
+without migration; the retry metadata itself changes no protocol encoding.
 
 Fresh validator-sequenced followers require an explicit `scan_start_height`,
 no later than the first batch. A future candidate without block 1 at the tip

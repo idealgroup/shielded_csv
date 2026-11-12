@@ -310,15 +310,21 @@ async fn pay(
     let ratcheted = paid.ratcheted.expect("ratcheted on the sequenced block");
     assert_eq!(ratcheted.confirmed.len(), 1);
     let id = paid.ids[0];
-    let Some((_, Ok(Delivered::Download(proof)))) = paid.deliveries.into_iter().next() else {
-        panic!("the payment's proof is handed back");
+    // The receipt was held, so the coin was handed back pending the
+    // sequenced block; the payee completes it from the block, now signed.
+    let Some((_, Ok(Delivered::Download(handoff)))) = paid.deliveries.into_iter().next() else {
+        panic!("the payment's coin is handed back");
     };
-    payee
-        .receive(glass_wallet::service::Origin::Handoff(
-            glass_wallet::service::Handoff::Proof(proof),
-        ))
+    let handoff: glass_wallet::service::Handoff = handoff.to_string().parse().unwrap();
+    assert!(matches!(
+        handoff,
+        glass_wallet::service::Handoff::Pending(_)
+    ));
+    let receipts = payee
+        .receive(glass_wallet::service::Origin::Handoff(handoff))
         .await
         .unwrap();
+    assert_eq!(receipts.received.len(), 1);
     id
 }
 
@@ -778,7 +784,7 @@ async fn primary_index_miss_uses_archive_and_preserves_saved_links() {
         panic!("the payment's proof is handed back");
     };
     bob.receive(glass_wallet::service::Origin::Handoff(
-        glass_wallet::service::Handoff::Proof(proof),
+        proof.to_string().parse().unwrap(),
     ))
     .await
     .unwrap();

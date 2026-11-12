@@ -406,14 +406,26 @@ async fn pay_takes_a_group_per_recipient() {
         "1",
     ]))
     .await;
-    // Carol's proof was to go to stdout, which stays empty while the sigil
-    // is not on the ledger: a failure, with the report on stderr.
-    assert!(!ok);
-    assert!(out.is_empty(), "{out}");
+    // The receipt is held, so both coins are handed over at once, pending
+    // the sigil: Carol's to stdout, alone there, with the report on stderr;
+    // Bob's to his file.
+    assert!(ok, "{err}");
     assert!(err.contains("not on the ledger after 0s"), "{err}");
-    assert!(err.contains("no proof was written to stdout"), "{err}");
+    let carols: glass_wallet::service::Handoff = out.trim().parse().unwrap();
+    assert!(matches!(carols, glass_wallet::service::Handoff::Pending(_)));
+    let bobs: glass_wallet::service::Handoff = std::fs::read_to_string(dir.join("bob.proof"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(matches!(bobs, glass_wallet::service::Handoff::Pending(_)));
     let alice = load(&alice_key);
     assert_eq!(alice.history().len(), 2);
+    assert!(
+        alice
+            .history()
+            .iter()
+            .all(|t| t.status == glass_wallet::Status::Delivered)
+    );
     assert_eq!(alice.balance(), Value(7));
     assert!(alice.ratchet_pending());
 

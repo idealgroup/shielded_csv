@@ -405,6 +405,7 @@ struct TransferView {
     coin: String,
     nullifier: Option<String>,
     status: &'static str,
+    confirmation: &'static str,
     timestamp: Option<u64>,
     /// The DA transaction carrying the sigil (hex), once located; see
     /// `explorer_url`.
@@ -436,6 +437,12 @@ impl From<&Transfer> for TransferView {
                 Status::Confirmed => "confirmed",
                 Status::Delivered => "delivered",
                 Status::DeliveryFailed => "delivery_failed",
+            },
+            confirmation: match t.confirmation {
+                glass_wallet::Confirmation::Pending => "pending",
+                glass_wallet::Confirmation::Published => "published",
+                glass_wallet::Confirmation::L2Confirmed => "l2_confirmed",
+                glass_wallet::Confirmation::Confirmed => "confirmed",
             },
             timestamp: t.timestamp,
             txid: t.txid.clone(),
@@ -822,20 +829,21 @@ impl GlassWallet {
         to_js(&views)
     }
 
-    /// Payments their payers announced in this wallet's courier mailboxes,
-    /// with a receipt from the pinned publisher, and not yet received,
-    /// oldest first: `[{ coin, address, amount, timestamp }]`, `coin` the
-    /// coin identifier and `address` this wallet's address it pays, in hex.
-    /// The payer's word only — the receipt does not show
-    /// the coin is in the sigil — never in the balance, until `receive`
-    /// credits the coin from its proof.
+    /// Payments handed to this wallet pending their sigil's publication —
+    /// verified, with a receipt from the party that signs receipts on this
+    /// network — and not yet credited, oldest first:
+    /// `[{ coin, address, amount, timestamp }]`, `coin` the coin identifier
+    /// and `address` this wallet's address it pays, in hex, `timestamp` when
+    /// the courier took it or null. Preconfirmed, not in the balance:
+    /// `receive` or the background `update_ledger_state` credits each once
+    /// its sigil lands.
     pub fn incoming(&self) -> Result<JsValue, JsValue> {
         #[derive(Serialize)]
         struct View {
             coin: String,
             address: String,
             amount: u64,
-            timestamp: u64,
+            timestamp: Option<u64>,
         }
         let service = self.service()?;
         let views: Vec<View> = service
@@ -1352,22 +1360,24 @@ impl GlassWallet {
         to_js(&LedgerStateView::from(advance))
     }
 
-    /// Sent payment `payment`'s coin proof as text, without marking it
-    /// delivered: the app hands it on, then `deliver(payment, "download")`
-    /// marks it.
+    /// Sent payment `payment`'s handoff as text, without marking it
+    /// delivered: the coin pending its sigil while the receipt is held, the
+    /// whole proof once the finalisation is ratcheted on. The app hands it
+    /// on, then `deliver(payment, "download")` marks it.
     pub async fn coin_proof(&self, payment: u64) -> Result<String, JsValue> {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
-        let proven = service.borrow().coin_proof_for(payment).await;
-        Ok(proven.map_err(error)?.proof.to_string())
+        let handoff = service.borrow().handoff_for(payment).await;
+        Ok(handoff.map_err(error)?.to_string())
     }
 
-    /// Hand sent payment `payment`'s coin proof over, once its
-    /// finalisation is ratcheted on: `destination` is `{ courier }` to post
-    /// it there, or `"download"` to have it back. Returns `{ id, delivered,
-    /// proof? }`; rejects if the courier does not take it, and the payment is
-    /// marked `delivery_failed`.
+    /// Hand sent payment `payment`'s coin over — pending its sigil while the
+    /// receipt is held, as its proof once the finalisation is ratcheted on:
+    /// `destination` is `{ courier }` to post it there, or `"download"` to
+    /// have it back. Returns `{ id, delivered, proof? }`; rejects if the
+    /// courier does not take it, and the payment is marked
+    /// `delivery_failed`.
     pub async fn deliver(&self, payment: u64, destination: JsValue) -> Result<JsValue, JsValue> {
         #[derive(serde::Deserialize)]
         #[serde(untagged)]
@@ -1412,14 +1422,15 @@ impl GlassWallet {
         service.borrow_mut().back_up().await.map_err(error)
     }
 
-    /// Announce the pending sigil's payments to their payees' couriers,
-    /// with the publisher's receipt, once it is held; best effort, each coin
-    /// once a session. `pay` with a zero timeout leaves this to the caller.
-    pub async fn announce(&self) {
+    /// Hand the pending sigil's payments to their payees' couriers as coins
+    /// pending the sigil, once the receipt is held; best effort, a payment
+    /// whose courier refused is tried again on the next call. `pay` does
+    /// this itself; a background cycle calls it for what a courier refused.
+    pub async fn deliver_pending(&self) {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
-        service.borrow_mut().announce().await;
+        service.borrow_mut().deliver_pending().await;
     }
 
     /// Credit coins: from the sender's coin proof `handoff`, or — without

@@ -541,7 +541,8 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
         wallets.push(new);
     }
     faucet.pay_welcomes().await;
-    // Each payee sees its welcome announced before the sigil lands.
+    // Faucet delivery is deferred outside its wallet lock. No handoff is
+    // uploaded before the sigil lands and its account is ratcheted.
     for new in &mut wallets {
         assert!(
             new.receive(Origin::Courier)
@@ -550,8 +551,8 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
                 .received
                 .is_empty()
         );
-        let announced: Vec<_> = new.incoming().map(|i| i.code.amount).collect();
-        assert_eq!(announced, [WELCOME]);
+        assert!(new.incoming().next().is_none());
+        assert_eq!(new.balance(), Value::default());
     }
     // A fourth while that sigil lands waits for it. A 202 reserves a
     // welcome's coins: with one and a half welcomes left, a fifth is

@@ -1,16 +1,15 @@
 //! HTTP client for opaque courier mailboxes and account backups; proof
 //! decoding and backup encryption belong to the wallet.
 
-use crate::CoinCode;
 use crate::request::PaymentRequest;
 use crate::rpc::HttpClient;
 use crate::transport::{Response, SharedTransport, TransportError};
-use glass_core::claim::sigil::{Sigil, Signature};
+use glass_core::claim::sigil::Signature;
 use glass_core::hash::Digest;
-use glass_core::relations::coin::CoinProof;
+use glass_core::relations::coin::{CoinHandoff, CoinProof, PendingCoin};
 use glass_core::resource::id::{Address, PublicKey};
 use glass_core::wire;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// Most of a courier's response the wallet reads: twice the largest entry a
 /// courier holds (512 KiB), and its largest backup. A payment request names its payee's courier, so
@@ -32,26 +31,27 @@ pub struct Entry {
     pub posted_at: u64,
 }
 
-/// What a mailbox entry holds: a payment's coin proof, the payer's early
-/// notice of it, or a payment request someone asks the mailbox's owner to
-/// pay.
+/// What a mailbox entry holds: a payment's coin proof, the payment pending
+/// its sigil's publication, or a payment request someone asks the mailbox's
+/// owner to pay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mail {
     Proof(Box<CoinProof>),
-    Announcement(Box<Announcement>),
+    Pending(Box<PendingCoin>),
     Request(Box<PaymentRequest>),
 }
 
 impl Mail {
-    /// Read an entry. A proof is tried first: the two wire encodings are
-    /// not disjoint by construction, and a proof is verified before
-    /// anything is credited from it, so a misread entry can at worst lose an
-    /// announcement. A request is its bech32m text, whose checksum no wire
-    /// encoding passes by chance. `None` for anything else.
+    /// Read an entry. The two coin handoffs share one tagged wire encoding
+    /// ([`CoinHandoff`]), so neither reads as the other; a request is its
+    /// bech32m text, whose first byte is no handoff tag and whose checksum no
+    /// wire encoding passes by chance. `None` for anything else.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         wire::decode_exact(bytes)
-            .map(|proof| Mail::Proof(Box::new(proof)))
-            .or_else(|| wire::decode_exact(bytes).map(|a| Mail::Announcement(Box::new(a))))
+            .map(|handoff| match handoff {
+                CoinHandoff::Proof(proof) => Mail::Proof(proof),
+                CoinHandoff::Pending(pending) => Mail::Pending(pending),
+            })
             .or_else(|| {
                 let text = std::str::from_utf8(bytes).ok()?;
                 PaymentRequest::decode(text)
@@ -59,18 +59,6 @@ impl Mail {
                     .map(|r| Mail::Request(Box::new(r)))
             })
     }
-}
-
-/// A payer's notice that a payment is on its way, posted once the publisher
-/// has accepted its sigil: the coin's code, the sigil, and the publisher's
-/// receipt for it. The receipt shows that an accepted sigil stands behind
-/// the notice, not that the coin is in it — the sigil commits to the payer's
-/// state through one blinded hash — so the payee credits nothing from it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Announcement {
-    pub code: CoinCode,
-    pub sigil: Sigil,
-    pub receipt: Signature,
 }
 
 /// A delivery's entry id, and whether the courier lacked it before.
@@ -144,19 +132,11 @@ impl CourierClient {
         }
     }
 
-    /// Post `proof` to its recipient's mailbox.
-    pub async fn deliver(&self, proof: &CoinProof) -> Result<Delivered, ClientError> {
-        self.post(&proof.coin.recipient, wire::encode(proof)).await
-    }
-
-    /// Post `announcement` to its payee's mailbox, before the payment's
-    /// proof can be made.
-    pub async fn announce(&self, announcement: &Announcement) -> Result<Delivered, ClientError> {
-        self.post(
-            &Address(announcement.code.recipient),
-            wire::encode(announcement),
-        )
-        .await
+    /// Post `handoff` — a coin's proof, or the coin pending its sigil's
+    /// publication — to its recipient's mailbox.
+    pub async fn deliver(&self, handoff: &CoinHandoff) -> Result<Delivered, ClientError> {
+        self.post(&handoff.coin().recipient, wire::encode(handoff))
+            .await
     }
 
     /// Post `request`, a payment request's bech32m text, to `payer`'s
@@ -289,32 +269,57 @@ mod tests {
     use crate::request::Chain;
     use glass_core::claim::coin::{Coin, CoinAccumulatorRoot};
     use glass_core::ledger::{StateRoot, accumulator::Accumulator, mmr::MmrAccumulator};
-    use glass_core::relations::state_transition::{
-        AccountValidityProof, RelationProof, ratchet::RatchetProof,
-    };
+    use glass_core::relations::coin::CoinRelationProof;
+    use glass_core::relations::prepare_sigil::{PrepareSigilProof, PreparedSigil};
     use glass_core::resource::value::Value;
     use glass_node::courier::{CourierLimits, CourierStore};
     use std::sync::Arc;
 
-    fn proof() -> CoinProof {
-        let coin = Coin {
+    fn coin() -> Coin {
+        Coin {
             identifier: [1; 32],
             recipient: Address([2; 32]),
             amount: Value(3),
             anchor: StateRoot::empty(),
-        };
+        }
+    }
+
+    /// A coin proof as the courier carries it: the statement, written
+    /// directly, since the courier reads none of it.
+    fn proof() -> CoinProof {
+        let coin = coin();
         let mut mmr = MmrAccumulator::new();
         mmr.append(coin.outgoing_leaf());
         CoinProof {
             coin,
             index: 0,
             opening: mmr.inclusion_proof_as_of(0, 1).unwrap(),
-            account: AccountValidityProof {
-                relation: RelationProof::Ratchet(RatchetProof),
-                anchor: StateRoot([3; 32]),
+            sent_root: CoinAccumulatorRoot(mmr.get_root()),
+            sent_count: 1,
+            anchor: StateRoot([3; 32]),
+            proof: CoinRelationProof,
+        }
+    }
+
+    /// The same coin pending its sigil's publication.
+    fn pending() -> PendingCoin {
+        let coin = coin();
+        let mut mmr = MmrAccumulator::new();
+        mmr.append(coin.outgoing_leaf());
+        let sigil = glass_core::testing::sigil(1);
+        PendingCoin {
+            prepared: PreparedSigil {
+                sigil,
+                end: StateRoot::genesis(),
+                end_ordinal: 0,
                 sent_root: CoinAccumulatorRoot(mmr.get_root()),
-                finalised_index: 1,
+                sent_count: 1,
+                proof: PrepareSigilProof,
             },
+            coin,
+            index: 0,
+            opening: mmr.inclusion_proof_as_of(0, 1).unwrap(),
+            receipt: glass_core::testing::test_publisher().receipt(&sigil),
         }
     }
 
@@ -334,15 +339,6 @@ mod tests {
         assert!(message.starts_with("[2Jnox"));
     }
 
-    fn announcement(coin: &Coin) -> Announcement {
-        let sigil = glass_core::testing::sigil(1);
-        Announcement {
-            code: CoinCode::new(coin),
-            sigil,
-            receipt: glass_core::testing::test_publisher().receipt(&sigil),
-        }
-    }
-
     fn request() -> PaymentRequest {
         PaymentRequest {
             amount: Some(Value(7)),
@@ -356,15 +352,18 @@ mod tests {
     #[test]
     fn entries_are_told_apart() {
         let proof = proof();
-        let announcement = announcement(&proof.coin);
+        let pending = pending();
         let request = request();
+        let proof_bytes = wire::encode(&CoinHandoff::Proof(Box::new(proof.clone())));
         assert_eq!(
-            Mail::decode(&wire::encode(&proof)),
+            Mail::decode(&proof_bytes),
             Some(Mail::Proof(Box::new(proof.clone())))
         );
         assert_eq!(
-            Mail::decode(&wire::encode(&announcement)),
-            Some(Mail::Announcement(Box::new(announcement)))
+            Mail::decode(&wire::encode(&CoinHandoff::Pending(Box::new(
+                pending.clone()
+            )))),
+            Some(Mail::Pending(Box::new(pending)))
         );
         assert_eq!(
             Mail::decode(request.encode().unwrap().as_bytes()),
@@ -373,14 +372,17 @@ mod tests {
         let mut broken = request.encode().unwrap().into_bytes();
         let last = broken.len() - 1;
         broken[last] = if broken[last] == b'q' { b'p' } else { b'q' };
-        let mut truncated = wire::encode(&proof);
+        let mut truncated = proof_bytes.clone();
         truncated.pop();
+        // An untagged proof is not a handoff.
+        let untagged = wire::encode(&proof);
         for junk in [
             &b"garbage"[..],
             &[],
             &[0xff; 40],
             &broken,
             &truncated,
+            &untagged,
             format!("scsv:{}", request.encode().unwrap()).as_bytes(),
         ] {
             assert_eq!(Mail::decode(junk), None);
@@ -395,8 +397,8 @@ mod tests {
         let url =
             glass_node::testing::spawn_router(glass_node::courier::router(store.clone())).await;
         let client = CourierClient::new(url);
-        let proof = proof();
-        let coin = proof.coin;
+        let proof = CoinHandoff::Proof(Box::new(proof()));
+        let coin = *proof.coin();
         let delivered = client.deliver(&proof).await.unwrap();
         assert!(delivered.new);
         let again = client.deliver(&proof).await.unwrap();
@@ -406,16 +408,22 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, delivered.id);
         assert_eq!(entries[0].size, wire::encode(&proof).len() as u64);
+        let CoinHandoff::Proof(inner) = proof else {
+            unreachable!()
+        };
         assert_eq!(
             client.fetch(&coin.recipient, &delivered.id).await.unwrap(),
-            Some(Mail::Proof(Box::new(proof)))
+            Some(Mail::Proof(inner))
         );
         assert_eq!(client.fetch(&coin.recipient, &[0; 32]).await.unwrap(), None);
-        let announcement = announcement(&coin);
-        let announced = client.announce(&announcement).await.unwrap();
+        let pending = CoinHandoff::Pending(Box::new(pending()));
+        let posted = client.deliver(&pending).await.unwrap();
+        let CoinHandoff::Pending(inner) = pending else {
+            unreachable!()
+        };
         assert_eq!(
-            client.fetch(&coin.recipient, &announced.id).await.unwrap(),
-            Some(Mail::Announcement(Box::new(announcement)))
+            client.fetch(&coin.recipient, &posted.id).await.unwrap(),
+            Some(Mail::Pending(inner))
         );
         let asked = client
             .ask(&coin.recipient, &request().encode().unwrap())
