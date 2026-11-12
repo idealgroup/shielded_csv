@@ -40,6 +40,11 @@ pub struct Config {
     /// protocol parameter like `B`, at most `B`. Unset means the protocol's
     /// [`A`](glass_core::parameters::MAX_ANCHOR_AGE).
     pub max_anchor_age: Option<u32>,
+    /// The sequencing mode, a consensus parameter like `A` and `B`: `l1`
+    /// (the default: one ledger block per DA block) or `validator` (the
+    /// validator orders sigils into ledger blocks itself and posts them to
+    /// the DA layer afterwards).
+    pub sequencing: Option<String>,
     /// Funded secret key (hex) for the DA layer (publishing and scanner
     /// construction).
     pub secret: Option<String>,
@@ -152,6 +157,10 @@ pub struct ValidatorSection {
     /// Only for a node that does not run the validator: one that does signs
     /// in-process.
     pub url: Option<String>,
+    /// Under validator sequencing, the minimum time between ledger blocks
+    /// `T_L2`, in milliseconds; default 2000. Local to the validator: no
+    /// other node can check it.
+    pub block_time_ms: Option<u64>,
 }
 
 /// The block explorer's API ([`crate::explorer`]): it serves from the
@@ -402,6 +411,84 @@ mod tests {
     }
 
     /// The shipped example carries reasonable defaults *active*, with only
+    /// The second demo node's config, the validator-sequenced network
+    /// (`deploy/glass_coins_l2.toml`): it parses, runs the mode with its own
+    /// marker and ports beside the first node's, and carries placeholders,
+    /// never keys, where the deploy puts this network's own.
+    #[test]
+    fn the_deployed_l2_config_runs_validator_sequencing_with_placeholder_keys() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/glass_coins_l2.toml");
+        let config: Config = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(config.da.as_deref(), Some("mutinynet"));
+        assert_eq!(config.sequencing.as_deref(), Some("validator"));
+        assert_eq!(config.scan_start_height, Some(0));
+        assert_eq!(config.validator.block_time_ms, Some(2000));
+        assert_eq!(config.marker.as_deref(), Some("5c06"));
+        assert!(
+            config.secret.is_none(),
+            "the DA key comes from the environment"
+        );
+        for (section, enable, addr) in [
+            (
+                "publisher",
+                config.publisher.enable,
+                config.publisher.addr.as_deref(),
+            ),
+            ("vrpc", config.vrpc.enable, config.vrpc.addr.as_deref()),
+            (
+                "archive",
+                config.archive.enable,
+                config.archive.addr.as_deref(),
+            ),
+            (
+                "validator",
+                config.validator.enable,
+                config.validator.addr.as_deref(),
+            ),
+            (
+                "courier",
+                config.courier.enable,
+                config.courier.addr.as_deref(),
+            ),
+            (
+                "explorer",
+                config.explorer.enable,
+                config.explorer.addr.as_deref(),
+            ),
+        ] {
+            assert_eq!(enable, Some(true), "{section} runs");
+            assert!(
+                addr.is_some_and(|addr| addr.starts_with("127.0.0.2:9")),
+                "{section} binds the second loopback address in the 9000s: {addr:?}"
+            );
+        }
+        for dir in [
+            config.publisher.data_dir.as_deref(),
+            config.vrpc.data_dir.as_deref(),
+            config.archive.data_dir.as_deref(),
+            config.courier.data_dir.as_deref(),
+        ] {
+            assert!(dir.unwrap().starts_with("/var/lib/glasscoins/node-l2"));
+        }
+        assert!(
+            config.validator.secret.is_none(),
+            "signing secrets come from the environment"
+        );
+        assert_eq!(
+            config.validator.pubkey.as_deref(),
+            Some("L2_VALIDATOR_PUBKEY")
+        );
+        assert!(
+            config.publisher.secret.is_none(),
+            "signing secrets come from the environment"
+        );
+        assert_eq!(
+            config.publisher.pubkey.as_deref(),
+            Some("L2_PUBLISHER_PUBKEY")
+        );
+        assert!(config.faucet.addr.is_none(), "no faucet on this network");
+    }
+
     /// situational options commented (`#option = ...`; prose comments use
     /// `# `). Two guarantees: as shipped it parses to a sensible offline
     /// setup, and with every commented option uncommented it parses with the
@@ -462,6 +549,8 @@ mod tests {
         assert!(shipped.publisher.secret.is_none());
         // No login, so no secret, is configured.
         assert!(shipped.faucet.github.client_id.is_none());
+        // L1 sequencing unless a deployment chooses otherwise.
+        assert!(shipped.sequencing.is_none());
 
         // With every commented option uncommented: the whole option surface
         // is documented and still parses.
@@ -480,6 +569,8 @@ mod tests {
         assert!(full.da.is_some());
         assert!(full.uniqueness_window.is_some());
         assert!(full.max_anchor_age.is_some());
+        assert_eq!(full.sequencing.as_deref(), Some("validator"));
+        assert!(full.validator.block_time_ms.is_some());
         assert!(full.secret.is_some());
         assert!(full.marker.is_some());
         assert_eq!(full.scan_start_height, Some(0));

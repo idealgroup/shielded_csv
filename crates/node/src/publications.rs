@@ -15,7 +15,7 @@
 //! - `GET /publications/{root}` — `{ height, block_hash, txids }` of the
 //!   complete canonical ledger block whose publication root is `root`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -33,23 +33,43 @@ use serde::{Deserialize, Serialize};
 use crate::rpc::parse_nullifier;
 use glass_core::claim::sigil::decode_bundle;
 use glass_core::hash::{Digest, hash_bytes};
+use glass_core::ledger::batch::{Batch, L2Block};
 use glass_core::ledger::sigil_log::SigilRecord;
 use glass_core::ledger::{Ledger, SigilStore, StateRoot};
+use glass_core::parameters::Sequencing;
 
 /// The canonical ledger facts needed to distinguish individual sigil
 /// locations from publication of a complete block.
 pub trait PublicationLedger {
+    fn sequencing(&self) -> Sequencing;
+    fn ordinal(&self, _root: &StateRoot) -> Option<u64> {
+        None
+    }
     fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot>;
     fn complete_block_records(&self, root: &StateRoot, records: &[SigilRecord]) -> bool;
+    fn contains_l2_block(&self, block: &L2Block) -> bool;
 }
 
 impl<I: SigilStore> PublicationLedger for Ledger<I> {
+    fn ordinal(&self, root: &StateRoot) -> Option<u64> {
+        (self.config().consensus.sequencing == Sequencing::Validator)
+            .then(|| self.history_leaf_count_of(&root.0)?.checked_sub(1))
+            .flatten()
+    }
+    fn sequencing(&self) -> Sequencing {
+        self.config().consensus.sequencing
+    }
+
     fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot> {
         Ledger::accepted_root(self, record)
     }
 
     fn complete_block_records(&self, root: &StateRoot, records: &[SigilRecord]) -> bool {
         Ledger::complete_block_records(self, root, records)
+    }
+
+    fn contains_l2_block(&self, block: &L2Block) -> bool {
+        Ledger::contains_l2_block(self, block)
     }
 }
 
@@ -59,6 +79,9 @@ pub const INDEX_FILE: &str = "publications.jsonl";
 /// One DA block's publications, keyed by the transaction that carried each.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishedBlock {
+    /// Stable L2 ordinal, separate from the carrier's position in DA history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinal: Option<u64>,
     pub height: u32,
     /// The block hash, display hex.
     pub block_hash: String,
@@ -83,6 +106,7 @@ impl PublishedBlock {
     /// Index carriers in this DA block against the node's accepted history.
     /// L1 bundles can relocate individual accepted sigils; complete ordered
     /// coverage is required before the entry certifies the whole block.
+    /// Validator-mode batches must match complete canonical L2 blocks first.
     /// Exact replays remain valid carriers without reapplying their blocks.
     pub fn scanned<'a>(
         height: u32,
@@ -93,27 +117,52 @@ impl PublishedBlock {
         let mut blocks: Vec<Self> = Vec::new();
         let mut records_by_root: HashMap<[u8; 32], Vec<SigilRecord>> = HashMap::new();
         for (txid, payload) in publications {
-            let Some(bundle) = decode_bundle(payload).filter(|bundle| bundle.verify()) else {
-                continue;
+            let records: Vec<(SigilRecord, Option<StateRoot>)> = match ledger.sequencing() {
+                Sequencing::L1 => {
+                    let Some(bundle) = decode_bundle(payload).filter(|bundle| bundle.verify())
+                    else {
+                        continue;
+                    };
+                    bundle
+                        .sigils
+                        .iter()
+                        .filter(|sigil| sigil.verify(&sigil.sig))
+                        .map(|sigil| (SigilRecord::of(sigil, bundle.publisher), None))
+                        .collect()
+                }
+                Sequencing::Validator => {
+                    let Some(batch) = Batch::decode(payload) else {
+                        continue;
+                    };
+                    // A root signature alone does not authenticate an arbitrary
+                    // supplied body. Check its full canonical contents first.
+                    batch
+                        .blocks
+                        .iter()
+                        .filter(|block| ledger.contains_l2_block(block))
+                        .flat_map(|block| {
+                            block.sigils.iter().map(|sigil| {
+                                (SigilRecord::of(sigil, block.publisher), Some(block.root))
+                            })
+                        })
+                        .collect()
+                }
             };
-            let records = bundle
-                .sigils
-                .iter()
-                .filter(|sigil| sigil.verify(&sigil.sig))
-                .map(|sigil| SigilRecord::of(sigil, bundle.publisher));
-            for record in records {
-                let Some(root) = ledger.accepted_root(&record) else {
+            for (record, root) in records {
+                let Some(root) = root.or_else(|| ledger.accepted_root(&record)) else {
                     continue;
                 };
                 let accepted = records_by_root.entry(root.digest()).or_default();
                 if !accepted.contains(&record) {
                     accepted.push(record);
                 }
+                let ordinal = ledger.ordinal(&root);
                 let root = hex::encode(root.digest());
                 let at = match blocks.iter().position(|block| block.root == root) {
                     Some(at) => at,
                     None => {
                         blocks.push(Self {
+                            ordinal,
                             height,
                             block_hash: hex::encode(block_hash),
                             root,
@@ -205,6 +254,7 @@ struct Inner {
     /// Root hex → the latest entry carrying the complete canonical block.
     /// Individual sigil relocations cannot replace that evidence.
     by_root: HashMap<String, usize>,
+    by_ordinal: BTreeMap<u64, usize>,
     /// Nullifier hex → (block, tx) indices; the latest publication wins.
     by_nullifier: HashMap<String, (usize, usize)>,
     /// The blocks that hold a bundle landing there now, in order: block
@@ -338,6 +388,29 @@ impl PublicationIndex {
         })
     }
 
+    /// The exact sigil's carrier within a verified complete block. This
+    /// avoids using another sigil's transaction as withdrawal depth evidence.
+    pub fn publication_in_block(
+        &self,
+        root: &StateRoot,
+        nullifier: &[u8; 32],
+    ) -> Option<PublicationLocation> {
+        let inner = self.0.lock().unwrap();
+        let &at = inner.by_root.get(&hex::encode(root.digest()))?;
+        let block = &inner.blocks[at];
+        let nullifier = hex::encode(nullifier);
+        let tx = block
+            .txs
+            .iter()
+            .find(|tx| tx.nullifiers.contains(&nullifier))?;
+        Some(PublicationLocation {
+            txid: tx.txid.clone(),
+            height: block.height,
+            block_hash: block.block_hash.clone(),
+            number: inner.landed.partition_point(|&landed| landed <= at),
+        })
+    }
+
     /// The recorded blocks, newest first: those numbered below `before`
     /// when given, at most `limit`. Paged by number, not height: a DA block
     /// can hold several, one per ledger root. A transaction is listed where
@@ -385,6 +458,38 @@ impl PublicationIndex {
             .collect()
     }
 
+    /// Canonical L2 ordinals, independent of DA replay order. Bound the cloned
+    /// metadata before leaving the index lock, as well as the requested count.
+    pub fn recent_l2(&self, before: Option<u64>, limit: usize) -> Vec<(u64, PublishedBlock)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let inner = self.0.lock().unwrap();
+        let mut bytes = 0;
+        inner
+            .by_ordinal
+            .range((Unbounded, before.map_or(Unbounded, Excluded)))
+            .rev()
+            .take(limit)
+            .take_while(|(_, b)| {
+                let block = &inner.blocks[**b];
+                let size = block
+                    .txs
+                    .iter()
+                    .map(|tx| tx.nullifiers.len())
+                    .sum::<usize>()
+                    * glass_core::claim::sigil::SIGIL_BYTES
+                    + glass_core::ledger::batch::BLOCK_OVERHEAD;
+                let fits = bytes == 0 || bytes + size <= crate::publisher::MAX_BATCH_BYTES;
+                bytes += size;
+                fits
+            })
+            .map(|(&ordinal, &b)| (ordinal, inner.blocks[b].clone()))
+            .collect()
+    }
+
+    pub fn l2_block_count(&self) -> usize {
+        self.0.lock().unwrap().by_ordinal.len()
+    }
+
     /// How many blocks [`recent`](Self::recent) lists in all: the blocks
     /// that carry a bundle landing there now.
     pub fn landed_blocks(&self) -> usize {
@@ -418,6 +523,7 @@ impl Inner {
             .filter(|block| height.is_some_and(|height| block.height <= height))
             .collect();
         self.by_root.clear();
+        self.by_ordinal.clear();
         self.by_nullifier.clear();
         self.landed.clear();
         self.seen.clear();
@@ -446,6 +552,9 @@ impl Inner {
         let b = self.blocks.len();
         self.blocks.push(block);
         let block = &self.blocks[b];
+        if let Some(ordinal) = block.ordinal.filter(|_| block.complete) {
+            self.by_ordinal.insert(ordinal, b);
+        }
         if block.complete {
             self.by_root.insert(block.root.clone(), b);
         }
@@ -546,6 +655,10 @@ mod tests {
     }
 
     impl PublicationLedger for TestLedger {
+        fn sequencing(&self) -> Sequencing {
+            Sequencing::L1
+        }
+
         fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot> {
             self.0
                 .iter()
@@ -560,6 +673,10 @@ mod tests {
                 .map(|(record, _)| *record)
                 .collect::<Vec<_>>()
                 == records
+        }
+
+        fn contains_l2_block(&self, _: &L2Block) -> bool {
+            false
         }
     }
 
@@ -794,17 +911,18 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    fn ledger() -> Ledger<Archival> {
+    fn ledger(sequencing: Sequencing) -> Ledger<Archival> {
         Ledger::new(LedgerConfig {
-            consensus: Consensus::new(8, 8),
+            consensus: Consensus::new(8, 8).with_sequencing(sequencing),
             publisher: Some(test_publisher().public()),
+            validator: Some(glass_core::testing::test_validator().public()),
             ..LedgerConfig::new(8)
         })
     }
 
     #[test]
     fn a_publisher_signature_cannot_relocate_a_sigil_with_an_invalid_anchor_signature() {
-        let mut ledger = ledger();
+        let mut ledger = ledger(Sequencing::L1);
         let valid = sigil(1);
         let original = bundle(std::slice::from_ref(&valid));
         ledger.ingest_block(1, [&original]);
@@ -845,7 +963,7 @@ mod tests {
 
     #[test]
     fn a_partial_l1_carrier_preserves_its_sigil_location_without_certifying_the_block() {
-        let mut ledger = ledger();
+        let mut ledger = ledger(Sequencing::L1);
         let complete = bundle(&[sigil(1), sigil(2)]);
         ledger.ingest_block(1, [&complete]);
         let root = ledger.root();
@@ -866,6 +984,11 @@ mod tests {
         );
         assert!(index.publication(&sigil(2).nullifier().0).is_none());
         assert!(index.publications_at(&root).is_none());
+        assert!(
+            index
+                .publication_in_block(&root, &sigil(1).nullifier().0)
+                .is_none()
+        );
 
         for indexed in PublishedBlock::scanned(
             3,
@@ -893,13 +1016,20 @@ mod tests {
             "partial-again"
         );
         assert_eq!(index.publications_at(&root).unwrap().height, 3);
+        assert_eq!(
+            index
+                .publication_in_block(&root, &sigil(2).nullifier().0)
+                .unwrap()
+                .txid,
+            "complete"
+        );
     }
 
     #[test]
     fn a_reorganisation_removes_complete_locations_durably() {
         let dir = std::env::temp_dir().join(format!("publication-rewind-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut ledger = ledger();
+        let mut ledger = ledger(Sequencing::L1);
         let payload = bundle(&[sigil(1)]);
         ledger.ingest_block(1, [&payload]);
         let root = ledger.root();
@@ -928,6 +1058,137 @@ mod tests {
             index.record(indexed).unwrap();
         }
         assert_eq!(index.publications_at(&root).unwrap().height, 11);
+        drop(index);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_complete_canonical_l2_block_establishes_an_l1_location() {
+        let mut ledger = ledger(Sequencing::Validator);
+        let block = ledger
+            .sequence_block(
+                test_publisher().public(),
+                &[sigil(1), sigil(2)],
+                &glass_core::testing::test_validator(),
+            )
+            .unwrap();
+        let partial = Batch {
+            blocks: vec![L2Block {
+                sigils: vec![block.sigils[0]],
+                ..block.clone()
+            }],
+        }
+        .encode();
+        assert!(
+            PublishedBlock::scanned(
+                10,
+                [10; 32],
+                [("partial".into(), partial.as_slice())],
+                &ledger
+            )
+            .is_empty()
+        );
+        // L1 bundles are not a publication format under validator sequencing.
+        let wrong_format = bundle(&block.sigils);
+        assert!(
+            PublishedBlock::scanned(
+                10,
+                [10; 32],
+                [("bundle".into(), wrong_format.as_slice())],
+                &ledger
+            )
+            .is_empty()
+        );
+
+        let payload = Batch {
+            blocks: vec![block.clone()],
+        }
+        .encode();
+        let index = PublicationIndex::default();
+        for indexed in PublishedBlock::scanned(
+            11,
+            [11; 32],
+            [("canonical".into(), payload.as_slice())],
+            &ledger,
+        ) {
+            assert!(indexed.complete);
+            index.record(indexed).unwrap();
+        }
+        assert_eq!(
+            index.publications_at(&block.root).unwrap().txids,
+            vec!["canonical"]
+        );
+        assert_eq!(
+            index
+                .publication_in_block(&block.root, &sigil(2).nullifier().0)
+                .unwrap()
+                .txid,
+            "canonical"
+        );
+        // Replay changes no ledger state, but still relocates the complete carrier.
+        assert_eq!(ledger.ingest_block(12, [&payload]).accepted, 0);
+        for indexed in PublishedBlock::scanned(
+            12,
+            [12; 32],
+            [("relocated".into(), payload.as_slice())],
+            &ledger,
+        ) {
+            index.record(indexed).unwrap();
+        }
+        assert_eq!(index.publications_at(&block.root).unwrap().height, 12);
+        assert_eq!(
+            index
+                .publication_in_block(&block.root, &sigil(2).nullifier().0)
+                .unwrap()
+                .txid,
+            "relocated"
+        );
+    }
+
+    #[test]
+    fn a_reorganisation_removes_complete_validator_locations_durably() {
+        let dir = std::env::temp_dir().join(format!(
+            "publication-rewind-validator-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ledger = ledger(Sequencing::Validator);
+        let block = ledger
+            .sequence_block(
+                test_publisher().public(),
+                &[sigil(1)],
+                &glass_core::testing::test_validator(),
+            )
+            .unwrap();
+        let payload = Batch {
+            blocks: vec![block.clone()],
+        }
+        .encode();
+        let index = PublicationIndex::open(&dir).unwrap();
+        for indexed in PublishedBlock::scanned(
+            10,
+            [10; 32],
+            [("orphaned".into(), payload.as_slice())],
+            &ledger,
+        ) {
+            index.record(indexed).unwrap();
+        }
+        assert!(index.publications_at(&block.root).is_some());
+        index.rewind_after(9).unwrap();
+        assert!(index.publications_at(&block.root).is_none());
+        assert!(index.publication(&sigil(1).nullifier().0).is_none());
+        drop(index);
+        let index = PublicationIndex::open(&dir).unwrap();
+        assert!(index.publications_at(&block.root).is_none());
+        for indexed in PublishedBlock::scanned(
+            11,
+            [11; 32],
+            [("relocated".into(), payload.as_slice())],
+            &ledger,
+        ) {
+            index.record(indexed).unwrap();
+        }
+        assert_eq!(index.publications_at(&block.root).unwrap().height, 11);
         drop(index);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1028,5 +1289,61 @@ mod tests {
         // A rewind event requires its explicit key, even when its value is
         // null; malformed complete JSON cannot silently clear the index.
         assert!(serde_json::from_str::<IndexRecord>("{}").is_err());
+    }
+    #[test]
+    fn pruned_catch_up_indexes_every_block_beyond_retention_and_after_reopen() {
+        use glass_core::ledger::Pruned;
+        use glass_core::ledger::batch::Batch;
+        use glass_core::testing::{sigil_anchored, test_validator};
+        let config = LedgerConfig {
+            consensus: Consensus::new(2, 2).with_sequencing(Sequencing::Validator),
+            publisher: Some(test_publisher().public()),
+            validator: Some(test_validator().public()),
+            ..LedgerConfig::new(2)
+        };
+        let mut source = Ledger::<Pruned>::new(config);
+        let mut blocks = Vec::new();
+        for i in 1..=8 {
+            let sigil = sigil_anchored(i, source.root());
+            blocks.push(
+                source
+                    .sequence_block(test_publisher().public(), &[sigil], &test_validator())
+                    .unwrap(),
+            );
+        }
+        let payload = Batch {
+            blocks: blocks.clone(),
+        }
+        .encode();
+        let dir = std::env::temp_dir().join(format!("glass-pruned-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ledger = Ledger::<Pruned>::open(config, dir.clone()).unwrap();
+        ledger.commit_block(9, [9; 32], [&payload]).unwrap();
+        for pass in 0..2 {
+            let index = PublicationIndex::default();
+            for entry in
+                PublishedBlock::scanned(9, [9; 32], [("tx".into(), payload.as_slice())], &ledger)
+            {
+                index.record(entry).unwrap();
+            }
+            for block in &blocks {
+                assert!(
+                    index.publication(&block.sigils[0].nullifier().0).is_some(),
+                    "pass {pass}, ordinal {}",
+                    block.ordinal
+                );
+                assert!(index.publications_at(&block.root).is_some());
+            }
+            let mut forged = blocks[0].clone();
+            forged.sigils = vec![sigil(999)];
+            assert!(!ledger.contains_l2_block(&forged));
+            drop(ledger);
+            ledger = Ledger::<Pruned>::open(config, dir.clone()).unwrap();
+        }
+        drop(ledger);
+        // A missing committed opening must refuse rather than manufacture it.
+        std::fs::remove_file(dir.join("history-openings")).unwrap();
+        assert!(Ledger::<Pruned>::open(config, dir.clone()).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -6,6 +6,7 @@ fn settings(dir: PathBuf) -> Settings {
         da: "memory".into(),
         consensus: Consensus::new(8, 8),
         publisher_key: test_publisher().public(),
+        validator_pubkey: None,
         secret: None,
         marker: "",
         scan_start_height: Some(0),
