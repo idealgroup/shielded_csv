@@ -389,39 +389,26 @@ pub fn welcome_router(faucet: Arc<Faucet>) -> Router {
         .with_state(faucet)
 }
 
-/// Rename `dir` to a timestamped `.bak-` sibling, for a data directory the
-/// faucet cannot resume: `<dir>.bak-<unix seconds>`, like the deploy's
-/// `node.bak-<time>`.
+/// Rename the faucet's `wallet/` directory, which it cannot resume, to a
+/// timestamped sibling inside `data_dir`: `wallet.bak-<unix seconds>`, like
+/// the deploy's `node.bak-<time>`.
 fn set_aside(dir: &std::path::Path) -> anyhow::Result<PathBuf> {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut name = dir
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_else(|| "faucet".into());
-    name.push(format!(".bak-{secs}"));
-    let aside = dir.with_file_name(name);
+    let aside = dir.with_file_name(format!("wallet.bak-{secs}"));
     std::fs::rename(dir, &aside).with_context(|| format!("setting aside {}", dir.display()))?;
     Ok(aside)
 }
 
-/// An exclusive lock on `<dir>.lock`, a sibling of the data directory, held
-/// while the faucet opens or sets aside the directory. Fails at once if
-/// another faucet holds it.
-fn lock_sibling(dir: &std::path::Path) -> anyhow::Result<std::fs::File> {
-    if let Some(parent) = dir.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut name = dir
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_else(|| "faucet".into());
-    name.push(".lock");
-    let path = dir.with_file_name(name);
+/// An exclusive lock on `<data_dir>/faucet.lock`, held while the faucet
+/// opens or sets aside its `wallet/` directory. Creates `data_dir` if need
+/// be. Fails at once if another faucet holds it.
+fn lock_data_dir(data_dir: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    std::fs::create_dir_all(data_dir)
+        .with_context(|| format!("creating {}", data_dir.display()))?;
+    let path = data_dir.join("faucet.lock");
     let mut options = std::fs::OpenOptions::new();
     options.create(true).read(true).write(true).truncate(false);
     #[cfg(unix)]
@@ -435,7 +422,7 @@ fn lock_sibling(dir: &std::path::Path) -> anyhow::Result<std::fs::File> {
     lock.try_lock().map_err(|e| match e {
         std::fs::TryLockError::WouldBlock => anyhow::anyhow!(
             "another faucet is starting from {}: it holds {}",
-            dir.display(),
+            data_dir.display(),
             path.display()
         ),
         std::fs::TryLockError::Error(e) => e.into(),
@@ -489,23 +476,27 @@ impl Faucet {
              [faucet.google] or [faucet.x], or welcome_addr"
         );
 
-        let dir = section
+        let data_dir = section
             .data_dir
             .clone()
             .unwrap_or_else(|| PathBuf::from(".data/faucet"));
+        // The wallet and its claims live in a subdirectory, so that setting
+        // them aside and the lock below stay inside `data_dir`: the faucet
+        // needs write access to that directory only, not to its parent.
+        let dir = data_dir.join("wallet");
         let keyfile = dir.join("wallet.bin");
         let chain = network.chain;
         // Held for the rest of this function, so two starts cannot both
         // find an older keyfile and one rename the other's fresh directory
-        // away. It sits beside the directory, not in it, since the
-        // directory may be renamed under it; the running wallet is then
-        // guarded by its own keyfile lock as usual.
-        let _dir_lock = lock_sibling(&dir)?;
+        // away. It sits in `data_dir`, beside `wallet/`, which may be renamed
+        // under it; the running wallet is then guarded by its own keyfile
+        // lock as usual.
+        let _dir_lock = lock_data_dir(&data_dir)?;
         let mut wallet = if keyfile.exists() {
             // A keyfile format bump (a protocol change) leaves the faucet's
             // wallet unreadable, like every other wallet's. It held demo
             // coins only, so rather than stay down until an operator moves
-            // it aside, set the whole directory aside — the claims with it —
+            // it aside, set `wallet/` aside — the claims with it —
             // and start afresh, as the node does with a data directory it
             // cannot resume. Only the leading format tells an older keyfile
             // from a corrupt one: corruption that leaves it intact stops the

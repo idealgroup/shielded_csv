@@ -425,14 +425,16 @@ web app also asks the browser to keep its storage (`navigator.storage.persist()`
 
 `glass faucet` (`crates/cli/src/faucet.rs`, `[faucet]` in the config) is a
 wallet run as a service that gets new users their first coins. On its first
-start it creates its keyfile (`<data_dir>/wallet.bin`) and mints `total`
+start it creates its keyfile (`<data_dir>/wallet/wallet.bin`) and mints `total`
 into it once: unbacked demo issuance, exactly like `wallet mint`, so its coins
 are worth nothing and nothing limits how many a faucet operator creates. A
 keyfile format bump leaves that keyfile unreadable like every other wallet's;
-since it held demo coins only, the faucet then moves its data directory (the
-claims with it) to a `<data_dir>.bak-<unix seconds>` sibling and starts afresh,
+since it held demo coins only, the faucet then moves `<data_dir>/wallet` (the
+claims with it) to `<data_dir>/wallet.bak-<unix seconds>` and starts afresh,
 as the node does with a data directory it cannot resume (`Wallet::keyfile_is_older`),
-under a lock on a `<data_dir>.lock` sibling so two starts cannot both do so.
+under a lock on `<data_dir>/faucet.lock` so two starts cannot both do so. All of
+this stays inside `data_dir`, so the faucet needs write access to that
+directory only, not to the one above it.
 Only the keyfile's leading format tells older from corrupt: corruption that
 leaves it intact stops the faucet, corruption of that one integer cannot be
 told from an older version, and either way nothing is deleted. It

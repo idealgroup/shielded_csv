@@ -353,7 +353,7 @@ async fn a_login_claims_once_a_day_until_the_faucet_runs_dry() {
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     assert!(!waiting.is_finished());
     waiting.abort();
-    let claims = std::fs::read_to_string(dir.join("faucet/claims.json")).unwrap();
+    let claims = std::fs::read_to_string(dir.join("faucet/wallet/claims.json")).unwrap();
     assert_eq!(claims.matches("github:").count(), 1, "{claims}");
     nodes.flush_and_scan().await;
     faucet.settle().await;
@@ -362,7 +362,7 @@ async fn a_login_claims_once_a_day_until_the_faucet_runs_dry() {
     assert_eq!(alice.balance(), Value(AMOUNT));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
-        let claims = std::fs::read_to_string(dir.join("faucet/claims.json")).unwrap();
+        let claims = std::fs::read_to_string(dir.join("faucet/wallet/claims.json")).unwrap();
         if claims.matches("github:").count() == 2 {
             break;
         }
@@ -396,7 +396,7 @@ async fn a_login_claims_once_a_day_until_the_faucet_runs_dry() {
         .unwrap()
         .as_secs();
     assert!(next > now && next <= now + DAY, "{next}");
-    let claims = std::fs::read_to_string(dir.join("faucet/claims.json")).unwrap();
+    let claims = std::fs::read_to_string(dir.join("faucet/wallet/claims.json")).unwrap();
     assert!(
         !claims.contains("someone") && claims.matches("github:").count() == 2,
         "{claims}"
@@ -418,7 +418,7 @@ async fn a_login_claims_once_a_day_until_the_faucet_runs_dry() {
         browser.finish(&other, &cookie).await,
         "https://app.test/?faucet=empty"
     );
-    let claims = std::fs::read_to_string(dir.join("faucet/claims.json")).unwrap();
+    let claims = std::fs::read_to_string(dir.join("faucet/wallet/claims.json")).unwrap();
     assert_eq!(claims.matches("github:").count(), 2, "{claims}");
     // A login is finished once.
     assert_eq!(
@@ -627,13 +627,17 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
 
 /// A keyfile format bump leaves the faucet's wallet unreadable. One saved by
 /// an older version is set aside, claims and all, and the faucet starts a
-/// fresh minted wallet; one that is merely corrupt still stops it.
+/// fresh minted wallet; one that is merely corrupt still stops it. All of it
+/// happens inside `data_dir`, so the faucet needs no write access to the
+/// directory above it (on the deploy host, a root-owned `/var/lib/glasscoins`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_older_keyfile_is_set_aside_and_the_faucet_starts_afresh() {
     let dir = std::env::temp_dir().join(format!("glass-faucet-older-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let nodes = Nodes::spawn(&dir).await;
-    let data_dir = dir.join("faucet");
+    let parent = dir.join("state");
+    let data_dir = parent.join("faucet");
+    let wallet_dir = data_dir.join("wallet");
     let section = FaucetSection {
         url: Some("http://127.0.0.1:1".into()),
         app: Some("https://app.test/".into()),
@@ -643,10 +647,20 @@ async fn an_older_keyfile_is_set_aside_and_the_faucet_starts_afresh() {
         ..Default::default()
     };
     let faucet = Faucet::open(nodes.network.clone(), &section).await.unwrap();
-    let keyfile = data_dir.join("wallet.bin");
+    let keyfile = wallet_dir.join("wallet.bin");
     let saved = std::fs::read(&keyfile).unwrap();
-    std::fs::write(data_dir.join("claims.json"), b"{}").unwrap();
+    std::fs::write(wallet_dir.join("claims.json"), b"{}").unwrap();
     drop(faucet);
+
+    // From here on the faucet may write inside `data_dir` only.
+    #[cfg(unix)]
+    let read_only = |read_only: bool| {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if read_only { 0o555 } else { 0o755 };
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    #[cfg(unix)]
+    read_only(true);
 
     // Corrupt with the format intact (a newer format, or a truncated body):
     // the faucet refuses to touch the directory. Only the leading format
@@ -664,21 +678,21 @@ async fn an_older_keyfile_is_set_aside_and_the_faucet_starts_afresh() {
         assert_eq!(std::fs::read(&keyfile).unwrap(), corrupt);
     }
 
-    // Another faucet starting from the same directory holds the sibling
-    // lock: this one does not get as far as reading the keyfile.
+    // Another faucet starting from the same directory holds its lock: this
+    // one does not get as far as reading the keyfile.
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(dir.join("faucet.lock"))
+        .open(data_dir.join("faucet.lock"))
         .unwrap();
     lock.try_lock().unwrap();
     let busy = Faucet::open(nodes.network.clone(), &section).await;
     assert!(format!("{:#}", busy.err().expect("locked")).contains("another faucet is starting"));
     drop(lock);
 
-    // Older: the directory moves to a `.bak-` sibling and a new wallet is
-    // created and minted in a fresh one.
+    // Older: `wallet/` moves to a `wallet.bak-` sibling inside `data_dir`
+    // and a new wallet is created and minted in a fresh one.
     let mut older = saved.clone();
     older[0] -= 1;
     std::fs::write(&keyfile, &older).unwrap();
@@ -693,21 +707,28 @@ async fn an_older_keyfile_is_set_aside_and_the_faucet_starts_afresh() {
     assert_eq!(status["balance"].as_u64(), Some(AMOUNT * 3));
     let fresh = std::fs::read(&keyfile).unwrap();
     assert_ne!(fresh, older);
-    assert!(!data_dir.join("claims.json").exists());
-    let aside: Vec<_> = std::fs::read_dir(&dir)
+    assert!(!wallet_dir.join("claims.json").exists());
+    let aside: Vec<_> = std::fs::read_dir(&data_dir)
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("faucet.bak-"))
+                .is_some_and(|n| n.starts_with("wallet.bak-"))
         })
         .collect();
     assert_eq!(aside.len(), 1, "{aside:?}");
     assert_eq!(std::fs::read(aside[0].join("wallet.bin")).unwrap(), older);
     assert!(aside[0].join("claims.json").exists());
+    let above: Vec<_> = std::fs::read_dir(&parent)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(above, ["faucet"], "nothing is written beside data_dir");
     drop(faucet);
 
+    #[cfg(unix)]
+    read_only(false);
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
 }
