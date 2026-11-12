@@ -27,7 +27,7 @@ export async function refreshFaucet({ faucet, retry, onStatus, onRetry, onError 
 // A previous status remains visible, but actions need a successful new check.
 export function createFaucetRefresher({ onLoading, onUsable, ...options }) {
   let generation = 0;
-  return async () => {
+  const refresh = async () => {
     const current = ++generation;
     const latest = callback => value => {
       if (generation === current) callback(value);
@@ -52,4 +52,13 @@ export function createFaucetRefresher({ onLoading, onUsable, ...options }) {
       if (generation === current) onLoading(false);
     }
   };
+  // Capture the current refresh for messages from a separate pending action.
+  // The action still completes, but a newer refresh owns what the user sees.
+  refresh.guard = callback => {
+    const current = generation;
+    return value => {
+      if (generation === current) callback(value);
+    };
+  };
+  return refresh;
 }

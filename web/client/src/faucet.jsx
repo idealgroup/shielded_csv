@@ -40,14 +40,16 @@ export function GetCoins({ request }) {
   };
   const retryWelcome = async () => {
     if (!statusUsable) return;
+    const showNotice = refreshStatus.guard(setNotice);
+    const showError = refreshStatus.guard(setError);
     setLeaving(true);
     setError("");
     setNotice("");
     try {
       await sendWelcomeRetry(await request());
-      setNotice("Welcome retry accepted for this browser’s saved address.");
+      showNotice("Welcome retry accepted for this browser’s saved address.");
     } catch (err) {
-      setError(err.message);
+      showError(err.message);
     } finally {
       setLeaving(false);
     }

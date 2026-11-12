@@ -136,7 +136,9 @@ welcome retries. Refreshes keep the last successful faucet status visible and
 clear old notices. Only the latest refresh can update the displayed results or
 finish loading. Payment actions stay disabled until that refresh successfully
 checks faucet status, including after a failed refresh. Each refresh also
-turns welcome retries off until its own capability check enables them.
+turns welcome retries off until its own capability check enables them. A retry
+that completes after a newer refresh still finishes its request and clears its
+busy state, but its notice or error cannot replace that refresh’s message.
 Deduplication covers the saved recipient address in this browser. Restoring in
 another browser or clearing site data may issue a new address and receive
 another welcome; this is not a per-wallet issuance limit.

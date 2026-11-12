@@ -144,3 +144,47 @@ test("fresh status cannot reuse the previous refresh's retry permission", async 
   await second;
   assert.equal(shown.retry, false);
 });
+
+for (const failed of [false, true]) {
+  test(`an older retry's ${failed ? "error" : "notice"} cannot hide a reopened popover's status`, async () => {
+    const { shown, refresh, respond } = controlledRefresh();
+    let finishRetry;
+    const response = new Promise((resolve, reject) => { finishRetry = failed ? reject : resolve; });
+    const showNotice = refresh.guard(value => { shown.notice = value; });
+    const showError = refresh.guard(value => { shown.error = value; });
+    shown.leaving = true;
+    const retry = (async () => {
+      try {
+        await response;
+        showNotice("Welcome retry accepted");
+      } catch (err) {
+        showError(err.message);
+      } finally {
+        shown.leaving = false;
+      }
+    })();
+
+    // Closing and reopening starts a refresh while the retry is in flight.
+    const loading = refresh();
+    respond(0, { providers: [], balance: 0, welcome_available: false });
+    respond(1, { enabled: true });
+    await loading;
+    finishRetry(failed ? new Error("Old retry failed") : undefined);
+    await retry;
+    assert.equal(shown.status.balance, 0);
+    assert.equal(shown.notice, undefined);
+    assert.equal(shown.error, "");
+    assert.equal(shown.leaving, false);
+  });
+}
+
+test("retry messages still appear when no newer refresh supersedes them", async () => {
+  const { shown, refresh } = controlledRefresh();
+  const showNotice = refresh.guard(value => { shown.notice = value; });
+  const showError = refresh.guard(value => { shown.error = value; });
+  await Promise.resolve();
+  showNotice("Welcome retry accepted");
+  showError("Retry failed");
+  assert.equal(shown.notice, "Welcome retry accepted");
+  assert.equal(shown.error, "Retry failed");
+});
