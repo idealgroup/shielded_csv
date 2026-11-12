@@ -139,7 +139,7 @@ where
             else {
                 return Ok(None);
             };
-            let bytes = publisher.lock().await.bundle_carried_by(|h| *h == handle);
+            let bytes = publisher.lock().await.bundle_carried_by(&handle);
             Ok(bytes.map(|payload| Carried {
                 carrier: Carrier::Annex,
                 framing: vec![
