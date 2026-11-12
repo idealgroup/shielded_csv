@@ -70,6 +70,20 @@ verification remains a stub. The ratchet relation and every pending coin's
 proof need only the publication (`verify_sigil`). A payee never holds the
 account proof.
 
+Pending-payment failure regressions run in both sequencing modes. The L1
+cases are in `crates/cli/tests/wallet_service.rs`; the validator-sequencing
+counterparts are in
+[`pending_payments.rs`](../crates/cli/tests/validator_sequencing/pending_payments.rs),
+using the persisted validator-node fixture. The L2 tests exercise replacement
+handoffs across reload, delivery retry before the payer ratchets, authenticated
+expiry at the anchor-age boundary, queue overflow, invalid proof retry and
+credit deferral while the receiver's own ratchet is pending. Receipts must
+verify under the validator key, not the publisher key, and every scenario
+finishes before any batch is posted to the DA layer. The replacement and
+expiry fixtures explicitly model an issuer that signs a receipt but withholds
+the candidate. These are functional checks; recursive PCD remains stubbed.
+Run them with `cargo test --locked -p glass-cli --test validator_sequencing pending_payments`.
+
 ## Account ID, addresses, and keys
 
 An account's **identity** — its account id — is `H(0x01 ‖ accumulator ‖ P ‖

@@ -1283,3 +1283,6 @@ async fn late_da_link_is_retried_after_cooldown_at_an_unchanged_ledger_root() {
     node.stop().await;
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[path = "validator_sequencing/pending_payments.rs"]
+mod pending_payments;

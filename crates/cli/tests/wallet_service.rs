@@ -3548,7 +3548,6 @@ async fn pending_delivery_save_failure_keeps_confirmation_and_event_retryable() 
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-
 #[derive(Clone)]
 struct SavedPendingStorage(Arc<MemoryStorage>);
 impl Storage for SavedPendingStorage {
