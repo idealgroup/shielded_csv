@@ -2346,7 +2346,7 @@ function ContactLabel({ tx, contacts, onName, onPay }) {
       align="start"
       // Below the row's other lines (its description and time), not over them.
       offset={8 + 18 * (historyDescription(tx) ? 2 : 1)}
-      className="w-[248px] p-2.5!"
+      className="w-[280px] p-2.5! font-sans"
       trigger={
         <PressDepth depth={0} className="h-auto! justify-start! border-0! px-0! text-[14px]!">
           <Swap id={label}>{label}</Swap>
@@ -2366,8 +2366,11 @@ function ContactLabel({ tx, contacts, onName, onPay }) {
           onChange={setName}
           maxLength={40}
           autoComplete="off"
+          // One line, whatever the font: a label that wraps runs into the field. The count sits by Save.
+          className="[&_label]:whitespace-nowrap"
+          hintRow={false}
         />
-        <div className="flex gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <PressDepth type="submit">Save</PressDepth>
           {tx.direction === "OUTGOING" && tx.nullifier && (
             <PressDepth onClick={() => location.assign(`/explorer#${tx.nullifier}`)} aria-label="This payment's sigil in the explorer">
@@ -2385,6 +2388,9 @@ function ContactLabel({ tx, contacts, onName, onPay }) {
               Pay again
             </PressDepth>
           )}
+          <span aria-hidden className="ml-auto font-mono text-[10.5px] tabular-nums">
+            {name.length} / 40
+          </span>
         </div>
       </form>
     </Popover>
