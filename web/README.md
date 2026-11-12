@@ -124,6 +124,26 @@ spends free creates and requires its own captcha exchange on every attempt.
 
 [The deploy workflow](../.github/workflows/deploy.yml) builds the app with the node and rolls both out to the demo host; units and Caddyfile are in [`deploy/`](../deploy). It sets `metrics`, `captcha` and `faucet` in the `network.json` it builds to the demo host's `/metrics`, `/create` and `/faucet`, and the app's unit keeps the counts in `/var/lib/glasscoins/app/metrics.json`, outside the app directory each deploy replaces. It also runs [the faucet](../docs/wallet.md#faucet) ([`deploy/glasscoins-faucet.service`](../deploy/glasscoins-faucet.service), configured by the `[faucet]` section of [`deploy/glass_coins.toml`](../deploy/glass_coins.toml)) in welcomes-only mode: no login provider is configured, so new wallets are paid ₿ 5 through its welcome listener on `127.0.0.1:8141` (which Caddy does not proxy; the app unit's `FAUCET_WELCOME_URL` names it) and Get coins directly submits to the app server's welcome retry endpoint once its capability check succeeds. The first start mints the faucet's own balance, and a node data directory that has to start over takes the faucet's with it.
 
+Shared Caddy deployment uses [`deploy/caddy-transaction.sh`](../deploy/caddy-transaction.sh).
+The main workflow installs and health-checks the app first, then installs,
+validates and activates Caddy in one SSH call under the host lock. A root-only
+durable snapshot is the sole recovery record: its manifest records the prior
+active state, activation phase and original asset-presence bits alongside
+the previous binary, unit and configuration. Binary/unit changes or a missing admin socket restart;
+configuration changes reload, and an inactive service starts. Validation,
+activation and immediate health failures restore the old generation and its
+availability. Failed recovery retains the snapshot for an explicit `recover`
+or the next deployment. Interrupted installs recover before taking a new
+snapshot. Unknown or incomplete records are refused without discarding assets.
+A completed record is atomically retired before its files are removed, so
+interrupted cleanup cannot become a later rollback baseline.
+
+Caddy imports `/etc/caddy/sites/*.caddy` and exposes its admin endpoint only
+on `/run/caddy/admin.sock`, inside a mode-0700 runtime directory. Other site
+installers must hold the same host lock and refuse changes while a recovery
+snapshot exists. The main deployment owns the transition from an older
+admin-off host. See [Caddy's admin documentation](https://caddyserver.com/docs/caddyfile/options#admin).
+
 Upgrade the publisher before the wallets. A publisher without receipts answers `200 accepted`, which a receipt-aware wallet rejects as malformed after the publisher has queued the sigil. Nothing is lost: the wallet keeps the sigil pending and resends it on every `publish`. But every retry fails the same way until the publisher is upgraded (then it answers with a receipt) or the sigil lands (then it answers `409 in-ledger`), and until then the payments show as pending.
 
 Gift recovery regression checks (no services or browser required):

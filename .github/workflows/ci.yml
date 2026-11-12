@@ -24,6 +24,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
+      - name: Deployment staging regressions
+        run: python3 -m unittest discover -s deploy/tests
+
       - name: Test
         run: cargo test --locked
 

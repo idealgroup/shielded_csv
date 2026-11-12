@@ -138,7 +138,7 @@ jobs:
           scp -F "$RUNNER_TEMP/deploy-ssh/config" \
             target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service deploy/glasscoins-faucet.service node.env \
             deploy/glasscoins-prune deploy/glasscoins-prune.service deploy/glasscoins-prune.timer \
-            app.tar.gz deploy/glasscoins-app.service deploy/caddy.service deploy/Caddyfile \
+            app.tar.gz deploy/glasscoins-app.service deploy/caddy.service deploy/Caddyfile deploy/caddy-transaction.sh \
             "deploy:$stage/"
 
       - name: Install and restart the node
@@ -207,25 +207,6 @@ jobs:
             exit 1
           '
 
-      # Caddy is started only once the app has moved off port 80, in the next step.
-      - name: Install Caddy
-        run: |
-          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
-            set -e
-            stage=${{ env.STAGE }}
-            if ! /usr/local/bin/caddy version 2>/dev/null | grep -q "^v${{ env.CADDY_VERSION }} "; then
-              curl -fsSL -o "$stage/caddy.tar.gz" "https://github.com/caddyserver/caddy/releases/download/v${{ env.CADDY_VERSION }}/caddy_${{ env.CADDY_VERSION }}_linux_amd64.tar.gz"
-              echo "${{ env.CADDY_SHA512 }}  $stage/caddy.tar.gz" | sha512sum --check --strict -
-              tar xzf "$stage/caddy.tar.gz" -C "$stage" caddy
-              install -m 755 "$stage/caddy" /usr/local/bin/caddy
-            fi
-            id caddy >/dev/null 2>&1 || useradd --system --home-dir /var/lib/caddy --create-home --shell /usr/sbin/nologin caddy
-            install -d -m 755 /etc/caddy /etc/caddy/sites
-            install -m 644 "$stage/Caddyfile" /etc/caddy/Caddyfile
-            install -m 644 "$stage/caddy.service" /etc/systemd/system/caddy.service
-            /usr/local/bin/caddy validate --config /etc/caddy/Caddyfile
-          '
-
       - name: Install and restart the app
         run: |
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
@@ -240,12 +221,23 @@ jobs:
             systemctl daemon-reload
             systemctl enable --now glasscoins-app
             systemctl restart glasscoins-app
-            systemctl enable --now caddy
-            systemctl reload-or-restart caddy
-            sleep 2
-            systemctl is-active glasscoins-app
-            systemctl is-active caddy
-            curl -fsS -o /dev/null http://127.0.0.1:3000/network.json
+            for _ in $(seq 30); do
+              if systemctl is-active --quiet glasscoins-app && curl -fsS -o /dev/null http://127.0.0.1:3000/network.json; then exit 0; fi
+              systemctl is-failed --quiet glasscoins-app && break
+              sleep 1
+            done
+            journalctl -u glasscoins-app -n 20 --no-pager
+            exit 1
+          '
+
+      # Only a ready app may start a Caddy transaction. The helper holds
+      # the shared host lock continuously through installation and activation.
+      - name: Install Caddy
+        run: |
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
+            set -e
+            stage=${{ env.STAGE }}
+            bash "$stage/caddy-transaction.sh" deploy "$stage" "${{ env.CADDY_VERSION }}" "${{ env.CADDY_SHA512 }}"
           '
 
       # The first certificate is issued on demand, so allow the ACME exchange
