@@ -315,6 +315,19 @@ impl RecoveryProgress {
     }
 }
 
+/// The faucet's admission state for an accepted welcome. It describes the
+/// sender only: none of these establishes that the recipient credited it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WelcomeStatus {
+    /// Newly queued.
+    New,
+    /// Already queued, or paid with a proof not yet delivered.
+    Pending,
+    /// Paid and delivered; proof re-delivery was scheduled.
+    Redelivering,
+}
+
 /// The welcome queue and the addresses the faucet's wallet has paid: its
 /// sent history, kept as a set so a welcome checks it without the wallet.
 /// One lock covers both, so a payout moves a payee from the queue to `paid`
@@ -324,6 +337,9 @@ struct Welcomes {
     queue: VecDeque<PaymentRequest>,
     queued: HashSet<AddressDigest>,
     paid: HashSet<AddressDigest>,
+    /// Paid addresses with a sent transfer not yet Delivered: their first
+    /// delivery is still under way, so a retry reports it as pending.
+    undelivered: HashSet<AddressDigest>,
     /// Explicit recovery requests for already-made payments. Bounded and
     /// coalesced by address; each transfer completes independently.
     redeliver: HashMap<AddressDigest, u64>,
@@ -397,14 +413,30 @@ impl Welcomes {
     }
 
     /// Record the payees of `wallet`'s sent transfers from position `from`.
+    /// Only that range is read: a payment made since cannot be Delivered
+    /// yet, and older ones change status only through [`undelivered`].
     fn record_paid(&mut self, wallet: &WalletService, from: usize) {
-        self.paid.extend(
-            wallet.history()[from..]
-                .iter()
-                .filter(|t| t.direction == Direction::Sent)
-                .map(|t| t.counterparty.0),
-        );
+        for t in &wallet.history()[from..] {
+            if t.direction == Direction::Sent {
+                self.paid.insert(t.counterparty.0);
+                if t.status != Status::Delivered {
+                    self.undelivered.insert(t.counterparty.0);
+                }
+            }
+        }
     }
+}
+
+/// The payees of `wallet` still awaiting a first delivery. Built before the
+/// welcome queue's lock is taken, so admission never waits on this scan; the
+/// caller holds the wallet, so no payment is recorded in between.
+fn undelivered(wallet: &WalletService) -> HashSet<AddressDigest> {
+    wallet
+        .history()
+        .iter()
+        .filter(|t| t.direction == Direction::Sent && t.status != Status::Delivered)
+        .map(|t| t.counterparty.0)
+        .collect()
 }
 
 pub struct Faucet {
@@ -922,6 +954,11 @@ impl Faucet {
     /// Sent history persists the payment decision across restarts.
     /// Never waits for the wallet: a payout under way does not delay it.
     pub fn queue_welcome(&self, request: &str) -> Result<usize, Unwelcome> {
+        self.queue_welcome_status(request).map(|(queued, _)| queued)
+    }
+
+    /// Admission status describes sender state, never recipient receipt.
+    pub fn queue_welcome_status(&self, request: &str) -> Result<(usize, WelcomeStatus), Unwelcome> {
         let request = self
             .payable(request, self.welcome_amount)
             .ok_or(Unwelcome::Request)?;
@@ -934,12 +971,19 @@ impl Faucet {
             // cannot overwrite a newer generation with an older one.
             self.recovery_generation
                 .store(welcomes.recovery_sequence, Ordering::Relaxed);
+            // A payment whose first delivery is under way is still pending:
+            // recovery only replays proofs already Delivered.
+            let status = if welcomes.undelivered.contains(&request.address.0) {
+                WelcomeStatus::Pending
+            } else {
+                WelcomeStatus::Redelivering
+            };
             drop(welcomes);
             self.delivery_due.notify_one();
-            return Ok(0);
+            return Ok((0, status));
         }
         if welcomes.queued.contains(&request.address.0) {
-            return Ok(welcomes.queue.len());
+            return Ok((welcomes.queue.len(), WelcomeStatus::Pending));
         }
         if welcomes.queue.len() >= MAX_WELCOMES {
             return Err(Unwelcome::Full);
@@ -956,7 +1000,7 @@ impl Faucet {
         let queued = welcomes.queue.len();
         drop(welcomes);
         self.welcomed.notify_one();
-        Ok(queued)
+        Ok((queued, WelcomeStatus::New))
     }
 
     /// Pay the welcomes queued, up to [`WELCOME_BATCH`] on one sigil and no
@@ -1236,6 +1280,9 @@ impl Faucet {
         {
             eprintln!("faucet: delivering payout {id}: {e}");
         }
+        let wallet = self.wallet.lock().await;
+        let undelivered = undelivered(&wallet);
+        self.welcomes.lock().unwrap().undelivered = undelivered;
     }
 }
 
@@ -1348,11 +1395,11 @@ async fn login(
 
 /// Queue a welcome for the wallet app's server.
 async fn welcome(State(faucet): State<Arc<Faucet>>, Json(body): Json<WelcomeBody>) -> Response {
-    let (status, error) = match faucet.queue_welcome(&body.request) {
-        Ok(queued) => {
+    let (status, error) = match faucet.queue_welcome_status(&body.request) {
+        Ok((queued, payment_status)) => {
             return (
                 StatusCode::ACCEPTED,
-                Json(serde_json::json!({ "queued": queued })),
+                Json(serde_json::json!({ "queued": queued, "payment_status": payment_status })),
             )
                 .into_response();
         }
@@ -1568,7 +1615,11 @@ mod tests {
         }
         // The coin exists but cannot be proven until it is finalized. There
         // is no upload to fail and no DeliveryFailed status to rescue it.
-        assert_eq!(faucet.queue_welcome(&request.encode().unwrap()), Ok(0));
+        // Its first delivery is still under way, so the retry is pending.
+        assert_eq!(
+            faucet.queue_welcome_status(&request.encode().unwrap()),
+            Ok((0, WelcomeStatus::Pending))
+        );
         tokio::time::timeout(Duration::from_millis(100), faucet.delivery_due.notified())
             .await
             .unwrap();
@@ -1632,7 +1683,11 @@ mod tests {
         assert!(!welcomes.recovery_progress.contains_key(&request.address.0));
         assert!(!welcomes.recovery_started.contains_key(&request.address.0));
         drop(welcomes);
-        assert_eq!(faucet.queue_welcome(&request.encode().unwrap()), Ok(0));
+        assert_eq!(
+            faucet.queue_welcome_status(&request.encode().unwrap()),
+            Ok((0, WelcomeStatus::Pending)),
+            "an undelivered payment stays pending after recovery gives up"
+        );
         drop(faucet);
         std::fs::remove_dir_all(&dir).unwrap();
     }
