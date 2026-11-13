@@ -1349,6 +1349,18 @@ async fn deliver_and_receive_move_proofs_through_the_courier() {
             .iter()
             .any(|e| matches!(e, Event::PaymentDelivered(t) if t.id == 0))
     );
+    alice.record_delivery(paid.ids[0], false).await.unwrap();
+    assert_eq!(alice.history()[0].status, Status::Delivered);
+    alice.record_delivery(paid.ids[0], true).await.unwrap();
+    assert_eq!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, Event::PaymentDelivered(t) if t.id == paid.ids[0]))
+            .count(),
+        1
+    );
     let code = alice.history()[0].coin_code();
     let mut unknown = alice.coin_proof(code).await.unwrap().proof;
     unknown.account.anchor = StateRoot([0xab; 32]);
@@ -2651,5 +2663,314 @@ async fn landed_gift_sweeps_resume_before_at_and_after_anchor_expiry() {
             .received
             .is_empty()
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A failed transfer retains its bytes across a later ratchet, while the
+/// successful transfer to the same address is removed from the batch.
+#[tokio::test]
+async fn shared_delivery_retries_only_failed_transfer_with_prepared_bytes() {
+    use glass_wallet::service::DeliveryBatch;
+    let mut nodes = Nodes::start().await;
+    let (_, courier, dir) = nodes.courier_url().await;
+    let uploads = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let observed = uploads.clone();
+    nodes.network.courier = Some(
+        spawn_router(glass_node::courier::router(courier.clone()).layer(
+            axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let observed = observed.clone();
+                    async move {
+                        let (parts, body) = req.into_parts();
+                        let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                        let reject = if parts.method == axum::http::Method::POST {
+                            let mut observed = observed.lock().unwrap();
+                            observed.push(bytes.to_vec());
+                            observed.len() == 2
+                        } else {
+                            false
+                        };
+                        if reject {
+                            return axum::response::IntoResponse::into_response(
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            );
+                        }
+                        next.run(axum::extract::Request::from_parts(
+                            parts,
+                            axum::body::Body::from(bytes),
+                        ))
+                        .await
+                    }
+                },
+            ),
+        ))
+        .await,
+    );
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let request = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(20)).await.unwrap();
+    let paid = alice
+        .pay(
+            vec![
+                recipient(&request, Some(3), None),
+                recipient(&request, Some(4), None),
+            ],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    // The faucet explicitly defers uploads even when an earlier sigil landed.
+    let deferred = alice
+        .pay_deferred(vec![recipient(&request, Some(1), None)])
+        .await
+        .unwrap();
+    assert!(deferred.deliveries.is_empty());
+    assert!(uploads.lock().unwrap().is_empty());
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let alice = Mutex::new(alice);
+    let mut batch = DeliveryBatch::new(paid.ids);
+    // Expiry after waiting for the wallet must prevent the HTTP request.
+    let starts = std::sync::atomic::AtomicUsize::new(0);
+    let allowed = std::sync::atomic::AtomicBool::new(true);
+    let locks = std::sync::atomic::AtomicUsize::new(0);
+    assert!(
+        WalletService::deliver_shared_observed(
+            || {
+                if locks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    allowed.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                alice.lock()
+            },
+            &mut batch,
+            || allowed.load(std::sync::atomic::Ordering::SeqCst),
+            || {
+                starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        )
+        .await
+        .is_empty()
+    );
+    assert!(uploads.lock().unwrap().is_empty());
+    assert!(!batch.is_empty());
+    assert_eq!(
+        starts.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "expiry while acquiring the wallet must not charge an upload"
+    );
+    // Expiry during the first upload must prevent the next transfer's upload.
+    let acquisitions = std::sync::atomic::AtomicUsize::new(0);
+    assert!(
+        WalletService::deliver_shared_while(
+            || {
+                acquisitions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                alice.lock()
+            },
+            &mut batch,
+            || uploads.lock().unwrap().is_empty()
+        )
+        .await
+        .is_empty()
+    );
+    assert_eq!(
+        acquisitions.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "preparation and recording need no separate transport lock"
+    );
+    assert_eq!(uploads.lock().unwrap().len(), 1);
+    assert!(!batch.is_empty());
+    assert_eq!(
+        WalletService::deliver_shared(|| alice.lock(), &mut batch)
+            .await
+            .len(),
+        1
+    );
+    assert!(!batch.is_empty());
+    let later = bob.new_request(None, None).await.unwrap();
+    alice
+        .lock()
+        .await
+        .pay(
+            vec![recipient(&later, Some(2), None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    alice.lock().await.ratchet().await.unwrap();
+    assert!(
+        WalletService::deliver_shared(|| alice.lock(), &mut batch)
+            .await
+            .is_empty()
+    );
+    assert!(batch.is_empty());
+    let uploads = uploads.lock().unwrap();
+    assert_eq!(uploads.len(), 3);
+    assert_eq!(uploads[1], uploads[2]);
+    assert_eq!(courier.list(&request.address, 0).unwrap().len(), 2);
+    drop(uploads);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_delivery_save_leaves_the_event_retryable() {
+    use glass_wallet::storage::StorageError;
+    use glass_wallet::transport::BoxFuture;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[derive(Clone)]
+    struct FailNextSave {
+        inner: Arc<MemoryStorage>,
+        fail: Arc<AtomicBool>,
+        pause: Arc<AtomicBool>,
+    }
+    impl Storage for FailNextSave {
+        fn load(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>, StorageError>> {
+            self.inner.load()
+        }
+        fn save<'a>(&'a self, bytes: &'a [u8]) -> BoxFuture<'a, Result<(), StorageError>> {
+            Box::pin(async move {
+                if self.fail.swap(false, Ordering::SeqCst) {
+                    return Err(std::io::Error::other("controlled delivery save failure").into());
+                }
+                if self.pause.load(Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
+                self.inner.save(bytes).await
+            })
+        }
+        fn describe(&self) -> String {
+            "controlled delivery storage".into()
+        }
+    }
+    let mut nodes = Nodes::start().await;
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(5)).await.unwrap();
+    let to = PaymentRequest::new(Chain::Local, alice.address());
+    alice
+        .pay(
+            vec![recipient(&to, Some(2), Some(Destination::FileDownload))],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let store = FailNextSave {
+        inner: Arc::new(MemoryStorage::new()),
+        fail: Arc::new(AtomicBool::new(false)),
+        pause: Arc::new(AtomicBool::new(false)),
+    };
+    store.save(&alice.wallet().to_keyfile()).await.unwrap();
+    let mut alice = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(store.clone()),
+    )
+    .await
+    .unwrap();
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = events.clone();
+    alice.subscribe(Box::new(move |event| {
+        sink.lock().unwrap().push(event.clone())
+    }));
+    store.fail.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        alice.record_delivery(0, true).await,
+        Err(Error::Storage(_))
+    ));
+    assert_eq!(alice.history()[0].status, Status::Confirmed);
+    assert!(
+        !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, Event::PaymentDelivered(_)))
+    );
+    store.pause.store(true, Ordering::SeqCst);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), alice.record_delivery(0, true))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        alice.history()[0].status,
+        Status::Confirmed,
+        "cancelling a save must not leave an unsaved Delivered acknowledgement"
+    );
+    store.pause.store(false, Ordering::SeqCst);
+    alice.record_delivery(0, true).await.unwrap();
+    // Re-acknowledgement is a no-op even when storage would reject a save.
+    store.fail.store(true, Ordering::SeqCst);
+    alice.record_delivery(0, true).await.unwrap();
+    alice.record_delivery(0, false).await.unwrap();
+    assert_eq!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, Event::PaymentDelivered(t) if t.id == 0))
+            .count(),
+        1
+    );
+    assert!(
+        store.fail.load(Ordering::SeqCst),
+        "no save attempted for an unchanged Delivered transfer"
+    );
+    let reopened = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(store),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened.history()[0].status, Status::Delivered);
+}
+
+/// CLI pay uses this ordinary service path: a zero wait for the new payment
+/// must still hand over earlier payments when their sigil has landed.
+#[tokio::test]
+async fn zero_timeout_pay_still_delivers_earlier_courier_payments() {
+    let mut nodes = Nodes::start().await;
+    let (url, _, dir) = nodes.courier_url().await;
+    nodes.network.courier = Some(url);
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    let to = bob.new_request(None, None).await.unwrap();
+    let first = alice
+        .pay(
+            vec![recipient(&to, Some(3), None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    let later = alice
+        .pay(
+            vec![recipient(&to, Some(2), None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(later.deliveries.len(), 1);
+    assert_eq!(later.deliveries[0].0, first.ids[0]);
+    assert!(matches!(
+        later.deliveries[0].1,
+        Ok(Delivered::Courier { .. })
+    ));
+    assert_eq!(alice.history()[0].status, Status::Delivered);
+    assert!(later.ratcheted.is_none());
+    assert_eq!(
+        bob.receive(Origin::Courier).await.unwrap().received.len(),
+        1
+    );
+    assert_eq!(bob.balance(), Value(3));
     std::fs::remove_dir_all(dir).unwrap();
 }

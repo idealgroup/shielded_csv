@@ -721,7 +721,7 @@ impl Wallet {
         self.set_delivery(id, Status::DeliveryFailed)
     }
 
-    fn set_delivery(&mut self, id: u64, status: Status) -> bool {
+    pub(crate) fn set_delivery(&mut self, id: u64, status: Status) -> bool {
         if let Some(t) = self.history.iter_mut().find(|t| {
             t.id == id
                 && t.direction == Direction::Sent

@@ -15,6 +15,11 @@ caller-given timeout with a caller-supplied `sleep`. Service endpoints are
 deployment configuration: each frontend builds the `Network` from its own
 flags or config, and the keyfile never stores them.
 
+Ordinary `pay`, including with a zero timeout, delivers earlier payments it
+ratchets on to their couriers. Background callers can use `pay_deferred` to
+publish without waiting or uploading proofs, then arrange delivery after
+releasing the wallet lock.
+
 ## Client root-update
 
 A client fetches proofs from a vRPC, or an archive behind it, neither of which
