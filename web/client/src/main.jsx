@@ -471,7 +471,6 @@ const PERSON_ICON = "M480-480q-66 0-113-47t-47-113q0-66 47-113t113-47q66 0 113 4
 const ADD_ICON = "M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z";
 const MESSAGE_ICON = "M80-80v-720q0-33 23.5-56.5T160-880h640q33 0 56.5 23.5T880-800v480q0 33-23.5 56.5T800-240H240L80-80Zm126-240h594v-480H160v525l46-45Zm-46 0v-480 480Z";
 const COURIER_ICON = "M240-160q-50 0-85-35t-35-85H40v-440q0-33 23.5-56.5T120-800h560v160h120l120 160v200h-80q0 50-35 85t-85 35q-50 0-85-35t-35-85H360q0 50-35 85t-85 35Zm0-80q17 0 28.5-11.5T280-280q0-17-11.5-28.5T240-320q-17 0-28.5 11.5T200-280q0 17 11.5 28.5T240-240ZM120-360h32q17-18 39-29t49-11q27 0 49 11t39 29h272v-360H120v360Zm600 120q17 0 28.5-11.5T760-280q0-17-11.5-28.5T720-320q-17 0-28.5 11.5T680-280q0 17 11.5 28.5T720-240Zm-40-200h170l-90-120h-80v120ZM360-540Z";
-const CHEVRON_LEFT_ICON = "M560-240 320-480l240-240 56 56-184 184 184 184-56 56Z";
 const CLOSE_ICON = "m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z";
 const EDIT_ICON = "M200-200h57l391-391-57-57-391 391v57Zm-80 80v-170l528-527q12-11 26.5-17t30.5-6q16 0 31 6t26 18l55 56q12 11 17.5 26t5.5 30q0 16-5.5 30.5T817-647L290-120H120Zm640-584-56-56 56 56Zm-141 85-28-29 57 57-29-28Z";
 const BACKSPACE_ICON = "m456-320 104-104 104 104 56-56-104-104 104-104-56-56-104 104-104-104-56 56 104 104-104 104 56 56Zm-96 160q-19 0-36-8.5T296-192L80-480l216-288q11-15 28-23.5t36-8.5h440q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H360ZM180-480l180 240h440v-480H360L180-480Zm400 0Z";
@@ -903,99 +902,36 @@ function namedContacts(contacts) {
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
-// Send's contacts, listed on its first step: a tap on a contact pays it,
-// its pen edits it in a modal like the backup words, and Add contact takes
-// a name and a payment request typed or pasted. One with no request to pay
-// (named in Activity on one of this wallet's own addresses, or its request
-// cleared) is edited by a tap instead. Share my contact shows this wallet's
-// own contact card. A contact link opened, scanned or pasted (`offer`)
-// opens the form with it filled in, once (`onOffered`).
-function ContactBook({ contacts, offer, onOffered, onPick, onChange }) {
-  const [open, setOpen] = useState(false);
-  // The contact being edited, {} for a new one, or null for the card.
-  const [editing, setEditing] = useState(null);
-  const nameField = useRef(null);
-  const named = namedContacts(contacts);
-  useEffect(() => {
-    if (!offer) return;
-    setEditing(offer);
-    setOpen(true);
-    onOffered();
-  }, [offer]);
-  const view = editing ? (editing.address ? "edit" : "add") : "card";
-  // The form's name field focused in the tap that opens it, keyboard and
-  // all: iOS raises the keyboard only for a focus within the tap.
-  const edit = (contact) => {
-    flushSync(() => {
-      setEditing(contact);
-      setOpen(true);
-    });
-    nameField.current?.focus({ preventScroll: true });
-  };
-  const close = () => setOpen(false);
+// The contacts as rows in Activity's frame, for Request: a tap picks one
+// to ask (only one with a request can be), its pen edits it. The faucet
+// and other contacts kept without a request are dimmed.
+function ContactRows({ contacts, empty, onPick, onEdit }) {
   return (
-    <>
-      <div className="no-scrollbar flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto">
-        {named.length ? (
-          named.map((c) => (
-            <div key={c.address} className="flex items-center gap-2">
-              <PressDepth
-                onClick={() => (c.request ? onPick(c.request) : edit(c))}
-                wrapperClassName="min-w-0 flex-1"
-                className="h-auto! w-full flex-col! items-start! gap-0! py-1.5! text-left"
-              >
-                <span className="w-full truncate text-[14px] font-semibold">{c.name}</span>
-                <span className="w-full truncate text-[11.5px] font-normal tabular-nums">
-                  {c.request ? shortAddress(c.address) : "No payment request"}
-                </span>
-              </PressDepth>
-              <PressDepth aria-label={`Edit ${c.name}`} onClick={() => edit(c)} className="w-10! px-0!">
-                <Icon path={EDIT_ICON} className="size-[16px]" />
-              </PressDepth>
-            </div>
-          ))
-        ) : (
-          <p className="py-6 text-center text-[13px]">No contacts yet. Add one with their contact link or payment request, or name a payee in Activity.</p>
-        )}
-      </div>
-      <div className="mt-2 flex justify-between gap-2">
-        <PressDepth
-          onClick={() => {
-            setEditing(null);
-            setOpen(true);
-          }}
-        >
-          <Icon path={SHARE_ICON} className="size-[16px]" />
-          Share my contact
-        </PressDepth>
-        <PressDepth onClick={() => edit({})}>
-          <Icon path={ADD_ICON} className="size-[16px]" />
-          Add contact
-        </PressDepth>
-      </div>
-      {/* Left as it is while it closes, so it fades out whole. */}
-      <Modal open={open} onClose={close} title={{ edit: "Edit contact", add: "Add contact", card: "Share my contact" }[view]}>
-        {editing ? (
-          <ContactForm
-            contact={editing}
-            contacts={contacts}
-            nameField={nameField}
-            onSave={(address, contact) => {
-              if (editing.address && editing.address !== address) onChange(editing.address, null);
-              onChange(address, contact);
-              close();
-            }}
-            onDelete={() => {
-              onChange(editing.address, null);
-              close();
-            }}
-            onBack={close}
-          />
-        ) : (
-          <MyContact onBack={close} />
-        )}
-      </Modal>
-    </>
+    <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
+      {empty ? (
+        <p className="px-6 py-10 text-center text-[13px]">No contacts yet. Add one with their contact link, or share yours and ask them to send theirs back.</p>
+      ) : contacts.length === 0 ? (
+        <p className="px-6 py-10 text-center text-[13px]">No contact by that name</p>
+      ) : (
+        contacts.map((c) => (
+          <div key={c.address} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
+            <PressDepth
+              depth={0}
+              onClick={() => (c.request ? onPick(c) : onEdit(c))}
+              aria-label={c.request ? `Ask ${c.name}` : `Edit ${c.name}`}
+              wrapperClassName="min-w-0 flex-1"
+              className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal! ${c.request ? "" : "opacity-50"}`}
+            >
+              <span className="w-full truncate text-[14px] font-semibold">{c.name}</span>
+              <span className="w-full truncate text-[11.5px] tabular-nums">{c.request ? shortAddress(c.address) : "No payment request"}</span>
+            </PressDepth>
+            <PressDepth depth={0} aria-label={`Edit ${c.name}`} onClick={() => onEdit(c)} className="h-8! w-8! border-0! px-0!">
+              <Icon path={EDIT_ICON} className="size-[16px]" />
+            </PressDepth>
+          </div>
+        ))
+      )}
+    </div>
   );
 }
 
@@ -1189,12 +1125,13 @@ function Steps({ items }) {
 // right) or back.
 const SEND_ORDER = { to: 0, pad: 1, scan: 2, gift: 2, link: 3 };
 
-// Send, in two steps: first who to pay (a payment request typed, pasted or
+// Send, in two steps: first who to pay (a payment request pasted or
 // scanned, or a contact), then the amount on the number pad, and slide to
 // send. + beside 0 keeps that payment and begins again for another; the
-// payments kept are listed in the top section above the tab bar, every one
-// paid by the slide. Or, for a gift, the amount alone, and the link it makes.
-function SendFlow({ start, balance, price, header, contacts, onContact, onSend, onGift, onGiftLink, onDone }) {
+// payments kept are listed over the pad, every one paid by the slide. Or,
+// for a gift, the amount alone, and the link it makes. The contacts' two
+// actions go in the row above the tab bar (`foot`, which `onFoot` asks for).
+function SendFlow({ start, balance, price, header, foot, onFoot, contacts, onContact, onSend, onGift, onGiftLink, onDone }) {
   const reduced = useReducedMotion();
   // "to" (the first step), "pad" (the second), "scan", "gift" (the pad
   // making a gift) or "link" (the gift made), and the side the view it
@@ -1209,9 +1146,17 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
   // there is none.
   const [recipient, setRecipient] = useState(null);
   const [recipientError, setRecipientError] = useState("");
-  const [touched, setTouched] = useState(false);
   // A contact link opened, scanned or pasted, offered to the contacts to save.
   const [offer, setOffer] = useState(start.contact ?? null);
+  const [contactOpen, setContactOpen] = useState(false);
+  // The contact being edited, {} for a new one, or null for the card.
+  const [editing, setEditing] = useState(null);
+  const nameField = useRef(null);
+  const named = namedContacts(contacts);
+  const contactView = editing ? (editing.address ? "edit" : "add") : "card";
+  // A request typed where the clipboard cannot be read.
+  const [typing, setTyping] = useState(false);
+  const [typed, setTyped] = useState("");
   // A payment link's request, while it is on its way; one given up on, or
   // left behind when Send closes, stops being watched for.
   const pending = useRef(null);
@@ -1221,7 +1166,10 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
   };
   useEffect(() => () => pending.current?.stop(), []);
   const reads = useRef(0);
-  const field = useRef(null);
+  // The pad's spacer, and the payments list over the top section down to it.
+  const room = useRef(null);
+  const frame = useRef(null);
+  const [listHeight, setListHeight] = useState(undefined);
   const [status, setStatus] = useState("");
   const [requested, setRequested] = useState(null);
   const [sent, setSent] = useState(false);
@@ -1284,7 +1232,6 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
         (e) => {
           if (pending.current !== arriving) return;
           setRecipient(null);
-          setTouched(true);
           setRecipientError(uiError(e, "This payment link has expired"));
           go("to");
         },
@@ -1324,6 +1271,55 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
     if (start.address) resolve(start.address);
   }, []);
 
+  useEffect(() => {
+    if (!offer) return;
+    setEditing(offer);
+    setContactOpen(true);
+    setOffer(null);
+  }, [offer]);
+
+  useEffect(() => {
+    onFoot(mode === "to");
+  }, [mode]);
+
+  // The list's height: from the top of the top section to 8px above the
+  // amount line, which the spacer's bottom is.
+  useLayoutEffect(() => {
+    if (mode !== "pad") return;
+    const measure = () => {
+      const pane = room.current?.getBoundingClientRect();
+      const top = frame.current?.getBoundingClientRect();
+      if (pane && top) setListHeight(Math.round(pane.bottom - top.top - 8));
+    };
+    measure();
+    const watch = new ResizeObserver(measure);
+    if (room.current) watch.observe(room.current);
+    if (frame.current) watch.observe(frame.current);
+    return () => watch.disconnect();
+  }, [mode, header]);
+
+  // The form's name field focused in the tap that opens it, keyboard and
+  // all: iOS raises the keyboard only for a focus within the tap.
+  const edit = (contact) => {
+    flushSync(() => {
+      setEditing(contact);
+      setContactOpen(true);
+    });
+    nameField.current?.focus({ preventScroll: true });
+  };
+
+  const paste = async () => {
+    let text;
+    try {
+      text = await navigator.clipboard.readText();
+    } catch {
+      setTyped("");
+      setTyping(true);
+      return;
+    }
+    resolve(text.trim());
+  };
+
   // Check the payee on the pad: false, with the reason shown, when it
   // cannot be paid (`together`: with others on one sigil).
   const ready = (together = many) => {
@@ -1333,10 +1329,8 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
       return false;
     }
     if (!recipient) {
-      setTouched(true);
       if (!recipientError) setRecipientError("Enter a payment request");
       go("to");
-      field.current?.focus();
       return false;
     }
     if (!sats) {
@@ -1368,7 +1362,6 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
     setAt(i);
     reads.current += 1;
     dropPending();
-    setTouched(false);
     setRecipientError("");
     setStatus("");
     setRequested(null);
@@ -1414,12 +1407,6 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
     show(Math.min(at, list.length - 1), list);
   };
 
-  // ‹ on the pad: back to the first step, to change the payee.
-  const back = () => {
-    setPayments(withPad());
-    go("to");
-  };
-
   // Pay the gift account; the link shows once the payment is made.
   const makeGift = () => {
     if (!sats) {
@@ -1460,33 +1447,59 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
     return (to && contacts[to]?.name) || shortAddress(to || p.address);
   };
 
+  // What its request is: the address it pays (its start and end), then the
+  // courier its proof goes to and the payee's message.
+  const details = (p) => {
+    const request = p.recipient;
+    if (!request?.address) return "";
+    const via = request.courier ? hostOf(request.courier) : "No courier";
+    return [shortAddress(request.address), via, request.memo && `“${request.memo}”`].filter(Boolean).join(" · ");
+  };
+
+  // The payments listed, in Activity's frame.
+  const paymentList = (
+    <div className="no-scrollbar h-full overflow-y-auto rounded-[12px] border border-black dark:border-white">
+      <AnimatePresence initial={false} mode="popLayout">
+        {listed.map((p) => (
+          <motion.div key={p.id} {...FADE} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
+            <PressDepth
+              depth={0}
+              aria-label={`Change the payment to ${label(p)}`}
+              onClick={() => pick(p.i)}
+              wrapperClassName="min-w-0 flex-1"
+              className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
+            >
+              <span className={`w-full truncate text-[14px] ${p.i === at ? "font-bold" : "font-semibold"}`}>{label(p)}</span>
+              <span className="w-full truncate text-[11.5px] tabular-nums">{details(p)}</span>
+            </PressDepth>
+            <div className="text-right tabular-nums">
+              <div className={`text-[14px] text-red-600 dark:text-[#f44336] ${p.i === at ? "font-bold" : "font-medium"}`}>-{formatBtc(p.amount)}</div>
+              <div className="text-[12px] text-black dark:text-white">{formatUsd(p.amount, price)}</div>
+            </div>
+            <PressDepth depth={0} aria-label={`Remove the payment to ${label(p)}`} onClick={() => drop(p.i)} className="h-8! w-8! border-0! px-0!">
+              <Icon path={CLOSE_ICON} className="size-[12px]" />
+            </PressDepth>
+          </motion.div>
+        ))}
+      </AnimatePresence>
+    </div>
+  );
+
   const top =
-    mode === "to" || mode === "pad" ? (
+    mode === "pad" ? (
+      <Slide key="pad-list" dir={side} className="absolute inset-0">
+        <div ref={frame} className="absolute inset-x-0 top-0 z-10" style={{ height: listHeight }}>
+          {paymentList}
+        </div>
+      </Slide>
+    ) : mode === "to" ? (
       listed.length ? (
-        <Slide key="list" dir={side} className="no-scrollbar absolute inset-0 flex flex-col gap-1 overflow-y-auto">
-          <AnimatePresence initial={false} mode="popLayout">
-            {listed.map((p) => (
-              <motion.div key={p.id} {...FADE} className="flex shrink-0 items-center gap-1">
-                <PressDepth
-                  depth={0}
-                  aria-label={`Change the payment to ${label(p)}`}
-                  onClick={() => pick(p.i)}
-                  wrapperClassName="min-w-0 flex-1"
-                  className={`h-7! w-full justify-between! border-0! px-1.5! text-[12.5px]! ${p.i === at ? "font-semibold!" : "font-normal!"}`}
-                >
-                  <span className="truncate">{label(p)}</span>
-                  <span className="shrink-0 tabular-nums">{formatBtc(p.amount)}</span>
-                </PressDepth>
-                <PressDepth depth={0} aria-label={`Remove the payment to ${label(p)}`} onClick={() => drop(p.i)} className="h-7! w-7! border-0! px-0!">
-                  <Icon path={CLOSE_ICON} className="size-[12px]" />
-                </PressDepth>
-              </motion.div>
-            ))}
-          </AnimatePresence>
+        <Slide key="to-list" dir={side} className="absolute inset-0">
+          {paymentList}
         </Slide>
       ) : (
-        <Slide key="hint" dir={side} className="absolute inset-0 grid place-items-center pb-4">
-          <Steps items={["Paste or scan a payment request, or pick a contact", "Pick the amount and slide to send"]} />
+        <Slide key="balance" dir={side} className="absolute inset-0">
+          <Balance balance={balance} usd={formatUsd(balance, price)} />
         </Slide>
       )
     ) : (
@@ -1515,73 +1528,68 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
           </AnimatePresence>,
           header,
         )}
+      {foot &&
+        createPortal(
+          <AnimatePresence initial={false} mode="popLayout">
+            {mode === "to" && (
+              <motion.span key="contacts" {...FADE} className="flex w-full min-w-0 items-center justify-between gap-1">
+                <TextAction
+                  icon={SHARE_ICON}
+                  onClick={() => {
+                    setEditing(null);
+                    setContactOpen(true);
+                  }}
+                >
+                  Share my contact
+                </TextAction>
+                <TextAction icon={ADD_ICON} onClick={() => edit({})}>
+                  Add contact
+                </TextAction>
+              </motion.span>
+            )}
+          </AnimatePresence>,
+          foot,
+        )}
       <AnimatePresence initial={false} mode="popLayout" custom={side}>
         {mode === "to" && (
           <Slide key="to" dir={side} className="flex min-h-0 flex-1 flex-col">
-            <div className="flex items-start gap-2 pb-2">
-              <FloatingLabelInput
-                label="Payment request"
-                value={address}
-                inputRef={field}
-                onChange={(value) => {
-                  setTouched(false);
-                  resolve(value);
-                }}
-                onBlur={() => setTouched(true)}
-                autoComplete="off"
-                hint={touched ? recipientError : ""}
-                invalid={touched && !!recipientError}
-                trailing={
-                  !address &&
-                  navigator.clipboard?.readText && (
-                    <PasteButton
-                      compact
-                      onPaste={(text) => {
-                        setTouched(true);
-                        resolve(text.trim());
-                      }}
-                    />
-                  )
-                }
-                className="min-w-0 flex-1"
-              />
-              <div className="flex gap-1.5 pt-[20px]">
-                <PressDepth aria-label="Scan QR code" onClick={() => go("scan")}>
-                  <Icon path={SCAN_ICON} className="size-[18px]" />
+            <div className="grid grid-cols-3 gap-2">
+              <PressDepth onClick={() => go("scan")} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[13px]!">
+                <Icon path={SCAN_ICON} className="size-[26px]" />
+                Scan
+              </PressDepth>
+              <PressDepth onClick={paste} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[13px]!">
+                <Icon path={PASTE_ICON} className="size-[26px]" />
+                Paste
+              </PressDepth>
+              {/* A gift is made on its own, not among payments kept. */}
+              {!listed.length && (
+                <PressDepth onClick={() => go("gift")} wrapperClassName="w-full" className="h-[84px]! w-full flex-col! gap-2! text-[13px]!">
+                  <Icon path={QR_ICON} className="size-[26px]" />
+                  Gift
                 </PressDepth>
-                {/* A gift is made on its own, not among payments kept. */}
-                {!many && (
-                  <PressDepth aria-label="Send a gift link" onClick={() => go("gift")}>
-                    <Icon path={QR_ICON} className="size-[18px]" />
-                  </PressDepth>
-                )}
-              </div>
+              )}
             </div>
-            <ContactBook
-              contacts={contacts}
-              offer={offer}
-              onOffered={() => setOffer(null)}
-              onChange={onContact}
-              onPick={(request) => {
-                setTouched(true);
-                resolve(request);
-              }}
-            />
+            <AnimatePresence initial={false}>
+              {recipientError && (
+                <Collapse key={recipientError}>
+                  <p className="pt-3 text-[12.5px] text-red-600 dark:text-red-400">{recipientError}</p>
+                </Collapse>
+              )}
+            </AnimatePresence>
+            <div className="flex min-h-0 flex-1 flex-col pt-3">
+              <ContactRows contacts={named} empty={named.length === 0} onPick={(c) => resolve(c.request)} onEdit={edit} />
+            </div>
           </Slide>
         )}
         {mode === "scan" && (
           <Slide key="scan" dir={side}>
             <Scanner
               onBack={() => go("to")}
-              onResult={async (value) => {
-                if ((await resolve(value)) === false) setTouched(true);
-              }}
+              onResult={resolve}
               onCancel={(message) => {
                 go("to");
-                if (message) {
-                  setTouched(true);
-                  setRecipientError(message);
-                }
+                if (message) setRecipientError(message);
               }}
             />
           </Slide>
@@ -1593,17 +1601,7 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
         )}
         {(mode === "pad" || mode === "gift") && (
           <Slide key="pad" dir={side} className="flex min-h-0 flex-1 flex-col justify-end">
-            <div className="flex min-h-0 flex-1 flex-col items-start justify-center overflow-hidden">
-              {/* The payee, and the way back to change it. */}
-              {mode === "pad" && (
-                <PressDepth depth={0} aria-label="Change the payee" onClick={back} className="h-auto! max-w-full gap-2! border-0! px-1! py-1! font-normal!">
-                  <Icon path={CHEVRON_LEFT_ICON} className="size-[18px] shrink-0" />
-                  <Swap id={recipient?.address ? `${recipient.address}:${recipient.courier}:${recipient.memo}` : "link"} className="min-w-0">
-                    {recipient?.address ? <RequestDetails request={recipient} /> : <span className="text-[13px]">Payment link</span>}
-                  </Swap>
-                </PressDepth>
-              )}
-            </div>
+            <div ref={room} className="min-h-0 flex-1" />
             <AmountLine
               amount={amount}
               price={price}
@@ -1634,20 +1632,45 @@ function SendFlow({ start, balance, price, header, contacts, onContact, onSend, 
           </Slide>
         )}
       </AnimatePresence>
+      {/* Left as it is while it closes, so it fades out whole. */}
+      <Modal open={contactOpen} onClose={() => setContactOpen(false)} title={{ edit: "Edit contact", add: "Add contact", card: "Share my contact" }[contactView]}>
+        {editing ? (
+          <ContactForm
+            contact={editing}
+            contacts={contacts}
+            nameField={nameField}
+            onSave={(address, contact) => {
+              if (editing.address && editing.address !== address) onContact(editing.address, null);
+              onContact(address, contact);
+              setContactOpen(false);
+            }}
+            onDelete={() => {
+              onContact(editing.address, null);
+              setContactOpen(false);
+            }}
+            onBack={() => setContactOpen(false)}
+          />
+        ) : (
+          <MyContact onBack={() => setContactOpen(false)} />
+        )}
+      </Modal>
+      <Modal open={typing} onClose={() => setTyping(false)} title="Payment request">
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            setTyping(false);
+            if (typed.trim()) resolve(typed.trim());
+            else setRecipientError("Enter a payment request");
+          }}
+          className="flex flex-col gap-2"
+        >
+          <FloatingLabelInput label="Payment request" value={typed} onChange={setTyped} autoComplete="off" hintRow={false} />
+          <PressDepth type="submit" wrapperClassName="self-end">
+            Done
+          </PressDepth>
+        </form>
+      </Modal>
     </>
-  );
-}
-
-// What the payment request on Send's pad is, in two lines for the band above
-// the amount: the address it pays (its start and end), then the courier its
-// proof goes to and the payee's message.
-function RequestDetails({ request }) {
-  const via = request.courier ? hostOf(request.courier) : "No courier";
-  return (
-    <div className="flex max-w-full flex-col items-start gap-0.5 text-[13px]">
-      <span className="font-medium tabular-nums">{shortAddress(request.address)}</span>
-      <span className="max-w-full truncate">{request.memo ? `${via} · “${request.memo}”` : via}</span>
-    </div>
   );
 }
 
@@ -2864,12 +2887,15 @@ function App() {
   // A payment came in since the request was taken: it may have paid it.
   const requestUsed = useRef(false);
   const [requestLink, setRequestLink] = useState("");
-  // The top section above the tab bar, where Send puts its payment request field.
+  // The top section above the tab bar: Send puts the balance or the payments there.
   const [sendTop, setSendTop] = useState(null);
   // Request's top section: the amount it asks, which Request puts there.
   const [requestTop, setRequestTop] = useState(null);
   // Request's foot above the tab bar: its import and history, which Request puts there.
   const [requestFoot, setRequestFoot] = useState(null);
+  // Send's foot above the tab bar: the contacts' two actions, which Send puts there while it asks who to pay.
+  const [sendFoot, setSendFoot] = useState(null);
+  const [sendHasFoot, setSendHasFoot] = useState(false);
   const [failure, setFailure] = useState(null);
   const [backupFailure, setBackupFailure] = useState(null);
   const [giftNotice, setGiftNotice, takeGift, createGiftWallet] = useGift();
@@ -3401,6 +3427,8 @@ function App() {
                   />
                 ) : tab === "request" ? (
                   <div ref={(el) => el && setRequestFoot(el)} className="contents" />
+                ) : tab === "send" && sendHasFoot ? (
+                  <div ref={(el) => el && setSendFoot(el)} className="contents" />
                 ) : null
               }
               top={
@@ -3481,6 +3509,8 @@ function App() {
                       <SendFlow
                         start={sendStart}
                         header={sendTop}
+                        foot={sendFoot}
+                        onFoot={setSendHasFoot}
                         contacts={contacts}
                         onContact={updateContact}
                         balance={balance}
