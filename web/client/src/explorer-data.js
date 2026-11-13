@@ -77,9 +77,30 @@ export function createBlockRefresh(get, pageSize) {
   };
 }
 
+// Keep raw lookup answers: sequencing mode may still be loading when a
+// response arrives. Only the current mode decides how a cached answer is shown.
+export function createPublicationLookup(get) {
+  const asked = new Set();
+  const locations = new Map();
+  return {
+    async read(nullifier) {
+      if (asked.has(nullifier)) return false;
+      asked.add(nullifier);
+      const location = await get(`/publication/${nullifier}`).catch(() => null);
+      if (!location) return false;
+      locations.set(nullifier, location);
+      return true;
+    },
+    position(nullifier, sequencing) {
+      return publicationPosition(locations.get(nullifier), sequencing);
+    },
+  };
+}
+
 // /publication's number counts DA landings. It is never an L2 ordinal.
-export function publicationPosition(location, validator = true) {
-  return location && { txid: location.txid, height: location.height, ...(!validator ? { number: location.number } : {}) };
+// An unknown mode must not silently interpret it as an L1 block number.
+export function publicationPosition(location, sequencing) {
+  return location && { txid: location.txid, height: location.height, ...(sequencing === "l1" ? { number: location.number } : {}) };
 }
 
 export function publicationNotice(payload) {

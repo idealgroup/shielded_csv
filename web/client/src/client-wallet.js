@@ -178,7 +178,7 @@ function locked(fn) {
     const before = localStorage.getItem(KEYFILE_KEY);
     if (wallet && before !== loaded) {
       const previous = wallet;
-      load(await GlassWallet.open(network));
+      load(await previous.reopen());
       previous.free();
       emitWalletEvent({ type: "wallet_reloaded" });
     }

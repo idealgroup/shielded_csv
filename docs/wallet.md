@@ -556,10 +556,14 @@ seed has one backup.
 stored bytes are the nonce and the ciphertext.
 
 **Upload.** Each save counts a revision. Account, ledger-state and link
-changes mark the backup due, as does the start of each session. A save that
-only records unsuccessful publication lookups updates local retry progress
-without making another backup upload due. Its revision preserves ordering
-when a later account or link change is backed up.
+changes mark the backup due, as does the start of each session. An automatic
+cross-tab reload uses `WalletService::reopen`: if all wallet state except local
+lookup bookkeeping and revision matches the existing instance, it retains that
+session's backup state, including an upload still owed after a failure. A real
+wallet change starts with a backup due. A fresh `open` retains the normal
+once-per-session upload. A save that only records unsuccessful publication
+lookups updates local retry progress without making another backup upload due.
+Its revision preserves ordering when a later account or link change is backed up.
 `WalletService::back_up` uploads it to the network's backup courier
 (`Network::backup`; the CLI's courier, the web app's `network.json` courier
 whichever courier the user names) with `PUT /backup/{key}` ([API](../API.md#courier)):

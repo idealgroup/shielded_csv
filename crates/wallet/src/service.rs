@@ -941,6 +941,22 @@ impl WalletService {
         Ok(Self::new(wallet, network, transport, storage))
     }
 
+    /// Reopen a newer shared keyfile as part of this live session.
+    /// Unlike a fresh [`Self::open`], a metadata-only reload retains whether
+    /// the session already uploaded (or still owes) a backup. Real wallet
+    /// changes keep the new service's backup due. Callers must serialize the
+    /// read with shared storage writes, just as when opening a wallet.
+    pub async fn reopen(&self, storage: Box<dyn Storage>) -> Result<Self, Error> {
+        let mut reopened =
+            Self::open(self.network.clone(), self.transport.clone(), storage).await?;
+        if reopened.wallet.same_backup_state(&self.wallet) {
+            reopened.backed_up = self.backed_up;
+            reopened.backup_due = self.backup_due;
+            reopened.backup_too_large = self.backup_too_large;
+        }
+        Ok(reopened)
+    }
+
     /// Restore into `storage`, which must be empty, the wallet the 12 backup
     /// `words` derive from its backup at the network's backup courier: the account
     /// as last backed up, checked as a keyfile is, with identity, keys and

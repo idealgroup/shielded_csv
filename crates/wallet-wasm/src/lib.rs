@@ -696,6 +696,20 @@ impl GlassWallet {
         Ok(GlassWallet::new(service))
     }
 
+    /// Reopen the shared keyfile during an automatic cross-tab reload,
+    /// retaining this session's backup state when only lookup metadata changed.
+    pub async fn reopen(&self) -> Result<GlassWallet, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let reopened = service
+            .borrow()
+            .reopen(Box::new(BrowserStorage))
+            .await
+            .map_err(error)?;
+        Ok(GlassWallet::new(reopened))
+    }
+
     /// Restore the wallet the 12 backup `words` derive from its encrypted
     /// backup at the network's `backup` courier into the page's storage,
     /// once the backup is found and checked; `open` it then. A wallet stored

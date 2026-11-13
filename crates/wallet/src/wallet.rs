@@ -1444,6 +1444,19 @@ impl Wallet {
         self.revision
     }
 
+    /// Equality of backup-relevant state, ignoring local lookup bookkeeping.
+    /// Normalizing a clone keeps every other field in the comparison, including
+    /// future fields, signed pending state, receipts, proofs and wallet identity.
+    pub(crate) fn same_backup_state(&self, other: &Self) -> bool {
+        let mut state = self.clone();
+        state.revision = other.revision;
+        state.publication_cursor = other.publication_cursor;
+        state
+            .publication_retries
+            .clone_from(&other.publication_retries);
+        state == *other
+    }
+
     /// Whether this wallet is an earlier state of `later`: the same account,
     /// saved fewer times, with every ratchet, coin, address and transfer it
     /// records recorded in `later` too, and its pending sigil, if any,
@@ -4145,6 +4158,29 @@ mod tests {
         .unwrap();
         assert_eq!(w.state.ledger_state, root3);
     }
+    #[test]
+    fn backup_state_equality_ignores_only_lookup_metadata() {
+        let mut original = wallet(1);
+        original.mint(Value(5)).unwrap();
+        original.send(wallet(2).address(), Value(2)).unwrap();
+        let signed = original.sign().unwrap();
+        let mut metadata = original.clone();
+        metadata.count_revision();
+        metadata.set_publication_cursor(9);
+        metadata
+            .record_publication_lookup(PublicationKey::Sent(signed.sigil.nullifier()), Some(100));
+        assert!(metadata.same_backup_state(&original));
+        assert!(original.same_backup_state(&metadata));
+        let mut receipt = metadata.clone();
+        receipt.set_receipt(glass_core::testing::test_validator().receipt(&signed.sigil));
+        assert!(!receipt.same_backup_state(&original));
+        let mut linked = metadata.clone();
+        linked.link_publication(&signed.sigil.nullifier(), &"ab".repeat(32));
+        assert!(!linked.same_backup_state(&metadata));
+        let other = wallet(3);
+        assert!(!other.same_backup_state(&original));
+    }
+
     #[test]
     fn publication_retry_metadata_round_trips_without_changing_pending_signed_state() {
         let mut wallet = build_at([3; 32], 1, StateRoot::genesis().digest());

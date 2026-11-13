@@ -16,7 +16,7 @@
 // DA blocks since), and opening one lays out the batch that carries it, or
 // the block alone until one does.
 
-import { createBlockRefresh, refreshExplorer, publicationPosition, publicationNotice, bundleParts, sigilParts } from "./explorer-data.js";
+import { createBlockRefresh, refreshExplorer, createPublicationLookup, publicationNotice, bundleParts, sigilParts } from "./explorer-data.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from "motion/react";
@@ -518,13 +518,14 @@ function Pending({ pending, mine }) {
 // mempool, or in a block this page loaded, all of which every viewer gets
 // alike. Only a sigil in none of them is looked up, once, in the
 // publication index, and that lookup does tell the service the nullifier.
-function Yours({ mine, blocks, pending, focus, validator }) {
-  const [found, setFound] = useState({});
+function Yours({ mine, blocks, pending, focus, sequencing }) {
+  const [, setLookupRevision] = useState(0);
+  const lookup = useRef(null);
+  if (!lookup.current) lookup.current = createPublicationLookup(get);
   // The row open (the one the wallet linked to, at first), and the payloads
   // read for them, by the path read.
   const [open, setOpen] = useState(focus || null);
   const [bundles, setBundles] = useState({});
-  const asked = useRef(new Set());
   const queued = new Set(pending.queued);
   const flying = new Set(pending.in_flight?.nullifiers ?? []);
   const list = [...mine];
@@ -538,18 +539,16 @@ function Yours({ mine, blocks, pending, focus, validator }) {
     }
     return at;
   }, [blocks]);
-  const where = (n) => loaded[n] ?? found[n];
+  const where = (n) => loaded[n] ?? lookup.current.position(n, sequencing);
   // Each is asked once, so its answer is kept whenever it comes.
   useEffect(() => {
     (async () => {
       for (const n of list) {
-        if (where(n) || queued.has(n) || flying.has(n) || asked.current.has(n)) continue;
-        asked.current.add(n);
-        const location = await get(`/publication/${n}`).catch(() => null);
-        if (location) setFound((all) => ({ ...all, [n]: publicationPosition(location, validator) }));
+        if (where(n) || queued.has(n) || flying.has(n)) continue;
+        if (await lookup.current.read(n)) setLookupRevision((revision) => revision + 1);
       }
     })();
-  }, [list.join(), loaded, pending, validator]);
+  }, [list.join(), loaded, pending, sequencing]);
   const state = (n) =>
     where(n)
       ? [where(n).number ? `Block ${formatDigits(where(n).number)}` : `DA block ${formatDigits(where(n).height)}`, where(n).label].filter(Boolean).join(" · ")
@@ -671,7 +670,7 @@ function Explorer() {
                 <Landed catchingUp={catchingUp} blocks={blocks} mine={mine} more={more && blocks.length > 0} onMore={loadMore} validator={validator} />
               )}
               {tab === "pending" && <Pending pending={pending} mine={mine} />}
-              {tab === "yours" && <Yours mine={mine} blocks={blocks} pending={pending} focus={focus} validator={validator} />}
+              {tab === "yours" && <Yours mine={mine} blocks={blocks} pending={pending} focus={focus} sequencing={status?.sequencing} />}
             </Pane>
           </AnimatePresence>
         </div>

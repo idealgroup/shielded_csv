@@ -349,15 +349,31 @@ async fn validator_sequencing_end_to_end() {
     let mut bob = create_wallet(&node.network, &bob_key).await;
     alice.mint(Value(10)).await.unwrap();
     bob.mint(Value(10)).await.unwrap();
-    let alice_paid = pay(&mut alice, &mut bob, 3, &node).await;
+    // Assemble Alice's handoff without recording a successful delivery, so
+    // the failed courier attempt below genuinely starts from Confirmed.
+    let to = PaymentRequest::new(Chain::Local, bob.new_address().await.unwrap());
+    let sent = alice.create_outgoing_coin(&to, Value(3)).await.unwrap();
+    let alice_paid = alice.history().last().unwrap().id;
+    alice.publish().await.unwrap();
+    node.publisher.lock().await.sequence();
+    assert!(matches!(
+        alice.ratchet().await.unwrap(),
+        glass_wallet::service::RatchetOutcome::Landed(_)
+    ));
+    let proof = alice.coin_proof(sent.code).await.unwrap().proof;
+    bob.receive(glass_wallet::service::Origin::Handoff(
+        glass_wallet::service::Handoff::Proof(Box::new(proof)),
+    ))
+    .await
+    .unwrap();
     let bob_paid = pay(&mut bob, &mut alice, 2, &node).await;
     assert_eq!((alice.balance(), bob.balance()), (Value(9), Value(11)));
-    for (wallet, id) in [(&alice, alice_paid), (&bob, bob_paid)] {
+    for (wallet, id, status) in [
+        (&alice, alice_paid, Status::Confirmed),
+        (&bob, bob_paid, Status::Delivered),
+    ] {
         let sent = &wallet.history()[id as usize];
-        assert_eq!(
-            (sent.direction, sent.status),
-            (Direction::Sent, Status::Delivered)
-        );
+        assert_eq!((sent.direction, sent.status), (Direction::Sent, status));
         // No DA transaction carries the sigil yet: the ratchet ran first.
         assert_eq!(sent.txid, None);
         // Nor the coin the wallet received: its proof arrived before the
@@ -856,6 +872,120 @@ async fn link_retry_metadata_saves_do_not_upload_backups_but_found_links_do() {
     let mut reopened = open_wallet(&node.network, &keyfile).await;
     reopened.back_up().await.unwrap();
     drop((reopened, bob));
+    node.stop().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Browser tabs replace their service when a different tab saves a newer
+/// keyfile. Local retry revisions must not become session-start uploads.
+#[tokio::test]
+async fn automatic_reopen_preserves_backup_state_across_retry_only_saves() {
+    use axum::response::IntoResponse;
+    use glass_node::courier::{CourierLimits, CourierStore};
+    use glass_wallet::courier::CourierClient;
+    use glass_wallet::storage::{MemoryStorage, Storage};
+
+    async fn snapshot(wallet: &WalletService) -> Box<dyn Storage> {
+        let storage = MemoryStorage::new();
+        storage.save(&wallet.wallet().to_keyfile()).await.unwrap();
+        Box::new(storage)
+    }
+
+    let dir = std::env::temp_dir().join(format!("glass-tab-backup-reload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let da = MemoryDa::default();
+    let mut node = ValidatorNode::start(&da, &dir).await;
+    let store =
+        Arc::new(CourierStore::open(dir.join("courier"), CourierLimits::default()).unwrap());
+    let fail_upload = Arc::new(AtomicBool::new(false));
+    let fail = fail_upload.clone();
+    let router = glass_node::courier::router(store).layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let fail = fail.clone();
+            async move {
+                if request.method() == axum::http::Method::PUT
+                    && request.uri().path().starts_with("/backup/")
+                    && fail.load(Ordering::SeqCst)
+                {
+                    return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                next.run(request).await
+            }
+        },
+    ));
+    let (url, task) = serve(router).await;
+    node.servers.push(task);
+    node.network.backup = Some(url.clone());
+    let mut alice = create_wallet(&node.network, &dir.join("alice.bin")).await;
+    let mut bob = create_wallet(&node.network, &dir.join("bob.bin")).await;
+    alice.mint(Value(10)).await.unwrap();
+    pay(&mut alice, &mut bob, 1, &node).await;
+    alice.back_up().await.unwrap();
+    let client = CourierClient::with_transport(&url, ReqwestTransport::shared());
+    let backup_key = alice.wallet().backup_key();
+    let first_session_backup = client.backup(&backup_key).await.unwrap().unwrap();
+
+    // A genuinely new tab still performs its once-per-session keepalive.
+    let mut second_tab = WalletService::open(
+        node.network.clone(),
+        ReqwestTransport::shared(),
+        snapshot(&alice).await,
+    )
+    .await
+    .unwrap();
+    second_tab.back_up().await.unwrap();
+    let held = client.backup(&backup_key).await.unwrap().unwrap();
+    assert!(
+        held != first_session_backup,
+        "fresh open skipped its session backup"
+    );
+
+    // Exchange saved keyfiles just as two tabs do under their browser lock.
+    // Every miss changes the serialized wallet, but not its backup contents.
+    for now in [1_000, 1_005, 1_015] {
+        alice.set_clock(Box::new(move || now));
+        let revision = alice.wallet().revision();
+        alice.update_ledger_state().await.unwrap();
+        assert!(alice.wallet().revision() > revision);
+        second_tab = second_tab.reopen(snapshot(&alice).await).await.unwrap();
+        second_tab.back_up().await.unwrap();
+        assert!(
+            client.backup(&backup_key).await.unwrap().unwrap() == held,
+            "automatic metadata-only reopen uploaded another backup"
+        );
+        alice = alice.reopen(snapshot(&second_tab).await).await.unwrap();
+    }
+
+    // A link written in another tab is a real backup change, even though
+    // the L2 ledger root does not advance when its DA carrier lands.
+    node.flush().await;
+    node.scan(&da, 0, &mut []).await;
+    alice.set_clock(Box::new(|| 100_000));
+    alice.update_ledger_state().await.unwrap();
+    assert!(alice.history()[0].txid.is_some());
+    second_tab = second_tab.reopen(snapshot(&alice).await).await.unwrap();
+    second_tab.back_up().await.unwrap();
+    let linked = client.backup(&backup_key).await.unwrap().unwrap();
+    assert!(linked != held, "automatic reopen hid a newly written link");
+
+    // A failed real backup remains due through later metadata-only reloads.
+    // The failure must not be mistaken for an acknowledged session backup.
+    alice = alice.reopen(snapshot(&second_tab).await).await.unwrap();
+    pay(&mut alice, &mut bob, 1, &node).await;
+    second_tab = second_tab.reopen(snapshot(&alice).await).await.unwrap();
+    fail_upload.store(true, Ordering::SeqCst);
+    assert!(second_tab.back_up().await.is_err());
+    alice.set_clock(Box::new(|| 200_000));
+    alice.update_ledger_state().await.unwrap();
+    second_tab = second_tab.reopen(snapshot(&alice).await).await.unwrap();
+    fail_upload.store(false, Ordering::SeqCst);
+    second_tab.back_up().await.unwrap();
+    assert!(
+        client.backup(&backup_key).await.unwrap().unwrap() != linked,
+        "metadata-only reopen discarded an outstanding failed backup"
+    );
+
+    drop((alice, second_tab, bob));
     node.stop().await;
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -70,8 +70,11 @@ independently even when another read fails; that failure remains visible.
 Older opened rows refresh over successive cycles, so their
 posting state and confirmation counts can lag. The final history page is trimmed
 at the oldest opened boundary. Load more waits for an active poll and disappears
-at block 1. L1 publication lookups retain their block number; validator-mode DA
-landing counters are never presented as L2 ordinals.
+at block 1. Publication lookup answers are cached as raw locations, and their
+labels follow the latest known sequencing mode. While `/status` is unavailable,
+only the DA height is shown. An explicit L1 mode retains the lookup's block
+number; validator-mode DA landing counters are never presented as L2 ordinals,
+regardless of whether status or the lookup finishes first.
 
 
 ## Get coins
@@ -91,6 +94,12 @@ Counterparties keep sharing one long-lived address, so the app lets you name it:
 ## Storage
 
 The keyfile is the whole wallet, kept unencrypted in `localStorage` by the wasm wallet (see [the wallet lifecycle](../docs/wallet.md)); clearing the site's data loses it, and the words then restore it from the courier backup. Any number of tabs can have the wallet open (in a browser with Web Locks and IndexedDB, as every current one has). Each call into the wallet holds a Web Lock, and starts from the keyfile the last call in any tab saved: that keyfile is kept in IndexedDB too (`glass-wallet`) with a count of saves, also kept in `localStorage`, since one tab can read another's `localStorage` write late; a tab that finds a newer one opens the wallet again from it first, and a keyfile saved by a call whose tab closed before sharing it counts as the newest. So no tab signs from, or saves over, a state another tab has moved on from, and every tab's Activity follows. The tabs on screen run the background cycle, and a hidden one only when no tab has run it for a while (`glass_cycled_at`), so a hidden tab's slowed timers do not hold payments up. (A lock held for as long as a tab is open would pick one too, but WebKit then never finishes reloading that tab.) The requests, queued payments and names the app keeps in `localStorage` follow other tabs' changes too. When a stored wallet cannot be opened (the network, say), the app stays on it with the reason and Retry rather than going to the login, and a new wallet is never made over a stored one: only a saved wallet file replaces it. A keyfile in a format this app cannot read (an older one) holds nothing it can spend, so that one goes to the login, where Create or a saved file replaces it. Create in a tab opened before another tab made this browser's wallet opens that wallet, and keeps what that tab keeps (its queued payments, requests and contact card); only a wallet still unused starts afresh.
+
+Automatic cross-tab reloads use the existing wallet's `reopen` method. When
+only retry metadata and revision changed, the replacement retains that session's
+backup bookkeeping instead of uploading the encrypted wallet again. Real wallet
+changes still make a backup due, failed uploads stay due, and a fresh page open
+keeps the normal once-per-session backup.
 
 ## Loading without waiting
 
@@ -281,10 +290,11 @@ Gift recovery regression checks (no services or browser required):
 node --test web/client/src/gifts.test.mjs web/client/src/given-gifts.test.mjs # from the repository root
 ```
 
-After building the WASM package, verify the actual gift error boundary as CI does:
+After building the WASM package, verify the actual gift error and automatic
+reload boundaries as CI does:
 
 ```sh
-node --test web/client/src/gift-wasm.test.mjs
+node --test web/client/src/gift-wasm.test.mjs web/client/src/reload-wasm.test.mjs
 ```
 
 The app server's `GET /welcome-retry` capability endpoint hides welcome submission when `FAUCET_WELCOME_URL` is absent; missing `captcha` configuration also hides that action. `GET <faucet>/status` independently discovers login providers. Neither check creates a wallet payment request, polls periodically, clears a payment notice, nor applies a balance gate to proof recovery. Checks run on mounting, reconnect and returning to the visible page. `POST /welcome-retry` uses the same challenge exchange as `/create`; every explicit submission remains challenged and leaves the daily free-create count unchanged.

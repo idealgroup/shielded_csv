@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createBlockRefresh, refreshExplorer, publicationPosition, publicationNotice, bundleParts, sigilParts} from './explorer-data.js';
+import {createBlockRefresh, refreshExplorer, createPublicationLookup, publicationPosition, publicationNotice, bundleParts, sigilParts} from './explorer-data.js';
 
 const rows = (tip, oldest = 1, state = 'sequenced') => Array.from({length: tip - oldest + 1}, (_, i) => ({number: tip - i, state}));
 const pageFrom = (chain, url, byteLimit = Infinity) => {
@@ -126,7 +126,7 @@ test('a DA landing counter is never labelled as an L2 block ordinal', () => {
 });
 
 test('L1 lookup retains its block number', () => {
-  assert.deepEqual(publicationPosition({number:7,height:900,txid:'tx'},false), {number:7,height:900,txid:'tx'});
+  assert.deepEqual(publicationPosition({number:7,height:900,txid:'tx'},'l1'), {number:7,height:900,txid:'tx'});
 });
 
 test('no server payload kind or self-reported verification authenticates a copied wallet key', () => {
@@ -289,3 +289,34 @@ test('an early status failure does not release the poll before a delayed block r
   await rejected;
   assert.equal(appliedBlocks,refreshed);
 });
+
+
+for (const responseFirst of [true, false]) {
+  for (const sequencing of ['validator', 'l1']) {
+    test(`publication answers use the latest ${sequencing} mode when ${responseFirst ? 'lookup' : 'status'} finishes first`, async () => {
+      let finish;
+      let calls = 0;
+      const location = {number:7,height:900,txid:'tx'};
+      const lookup = createPublicationLookup(async () => { calls++; return new Promise(resolve => { finish = resolve; }); });
+      let mode;
+      const read = lookup.read('wallet-key');
+      assert.equal(lookup.position('wallet-key', mode), undefined);
+      if (responseFirst) {
+        finish(location);
+        assert.equal(await read, true);
+        // This is also the persistent state after a failed /status read:
+        // show only the known DA height until a later status poll recovers.
+        assert.deepEqual(lookup.position('wallet-key', mode), {height:900,txid:'tx'});
+        mode = sequencing;
+      } else {
+        mode = sequencing;
+        finish(location);
+        assert.equal(await read, true);
+      }
+      assert.deepEqual(lookup.position('wallet-key', mode), sequencing === 'l1'
+        ? {number:7,height:900,txid:'tx'} : {height:900,txid:'tx'});
+      assert.equal(await lookup.read('wallet-key'), false, 'a mode change uses the cached raw answer');
+      assert.equal(calls, 1);
+    });
+  }
+}
