@@ -105,6 +105,21 @@ The challenges are [ALTCHA](https://altcha.org)'s, self-hosted: `server.js` make
 
 This is a speed bump, not a limit: `mint` is unbacked demo issuance, which the CLI or a modified client can call without asking anyone; a script can call `/create` and solve the challenge as the app does, so the faucet cannot tell the app from a script, and each welcome it pays costs one free create or one solved challenge; and an address with many users behind it shares the count.
 
+`server.js` uses the exported `createAdmissionHandler` factory in
+`create-handler.js`; production and concurrency tests share the same handler,
+with verification, challenge generation and listener submission supplied as
+async dependencies.
+
+Initial `/create` submissions remember admitted faucet-request hashes for the
+current UTC day, up to 100,000 requests. Concurrent or repeated submissions of
+the same initial request replay its original result, including a failed or
+lost listener response, without submitting to the listener again. In-flight
+submissions share one result. Admission is rechecked after proof verification
+and challenge creation. A failed initial result also remains cached; retrying
+the listener requires `/welcome-retry` and its captcha. Beyond the bound,
+requests are not remembered. This memory resets on restart; existing wallets recover through `/welcome-retry`, which never
+spends free creates and requires its own captcha exchange on every attempt.
+
 ## Deploy
 
 [The deploy workflow](../.github/workflows/deploy.yml) builds the app with the node and rolls both out to the demo host; units and Caddyfile are in [`deploy/`](../deploy). It sets `metrics`, `captcha` and `faucet` in the `network.json` it builds to the demo host's `/metrics`, `/create` and `/faucet`, and the app's unit keeps the counts in `/var/lib/glasscoins/app/metrics.json`, outside the app directory each deploy replaces. It also runs [the faucet](../docs/wallet.md#faucet) ([`deploy/glasscoins-faucet.service`](../deploy/glasscoins-faucet.service), configured by the `[faucet]` section of [`deploy/glass_coins.toml`](../deploy/glass_coins.toml)) in welcomes-only mode: no login provider is configured, so new wallets are paid ₿ 5 through its welcome listener on `127.0.0.1:8141` (which Caddy does not proxy; the app unit's `FAUCET_WELCOME_URL` names it) and Get coins directly submits to the app server's welcome retry endpoint once its capability check succeeds. The first start mints the faucet's own balance, and a node data directory that has to start over takes the faucet's with it.
