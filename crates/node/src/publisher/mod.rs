@@ -80,8 +80,9 @@ pub const MAX_QUEUE_SIGILS: usize = 10_000;
 /// The most bytes one batch takes under validator sequencing: what always
 /// fits one DA payload. A block of [`MAX_BUNDLE_SIGILS`] fits on its own.
 pub const MAX_BATCH_BYTES: usize = 360_000;
-/// Ephemeral validators apply backpressure before their retained signed body
-/// history exceeds this budget. Persisted validators keep those bodies on disk.
+/// Ephemeral validators apply backpressure before the signed history they
+/// retain in memory, every block and the batch that posts it, exceeds this
+/// budget. Persisted validators keep both on disk.
 pub const MAX_MEMORY_HISTORY_BYTES: usize = 8 * 1024 * 1024;
 
 const _: () = assert!(
@@ -221,8 +222,6 @@ pub struct Publisher<D: NullifierDa, S: SigilStore = Pruned> {
     da: D,
     /// The identity this publisher signs its bundles with.
     key: PublisherKey,
-    /// The ledger's sequencing mode, which this publisher runs its side of.
-    sequencing: Sequencing,
     /// Under validator sequencing, the key that signs receipts and blocks:
     /// absent until [`Self::sequencing_with`], and nothing is admitted or
     /// persisted without it.
@@ -237,7 +236,8 @@ pub struct Publisher<D: NullifierDa, S: SigilStore = Pruned> {
     /// The sigils of the L1 bundle in flight, which the ledger does not hold
     /// yet. Empty under validator sequencing, where it holds every block.
     in_flight: Vec<Sigil>,
-    /// Without a data directory, the bytes of the blocks sequenced so far and
+    /// Without a data directory, the bytes the index holds for the blocks
+    /// sequenced so far and their batches ([`history_cost`] bounds them), and
     /// the most [`Self::submit`] lets them reach.
     history_bytes: usize,
     history_limit: usize,
@@ -304,7 +304,6 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             config,
             da,
             key,
-            sequencing,
             validator_key: None,
             directory: None,
             index: index::Index::open(None, sequencing).expect("an in-memory index opens"),
@@ -353,7 +352,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let mut index = index::Index::open(Some(dir), self.sequencing)?;
+        let mut index = index::Index::open(Some(dir), self.sequencing())?;
         let log = dir.join(LOG_FILE);
         let offset = index.offset()?;
         match std::fs::OpenOptions::new()
@@ -371,6 +370,9 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                 file.seek(SeekFrom::Start(offset))?;
                 let mut reader = io::BufReader::new(file);
                 let mut complete = offset;
+                // One transaction for the whole tail: a rebuilt index replays
+                // every event, and each carries its offset with its changes.
+                index.begin()?;
                 loop {
                     let mut line = Vec::new();
                     if reader.read_until(b'\n', &mut line)? == 0 {
@@ -394,6 +396,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                         self.replayed_log_events += 1;
                     }
                 }
+                index.commit()?;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound && offset == 0 => {}
             Err(e) => return Err(e),
@@ -407,15 +410,15 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// Under validator sequencing a block logged but not yet checkpointed by
     /// the ledger is applied again. Under L1 sequencing the ledger decides
     /// whether the newest bundle is still in flight. Either way the queue
-    /// loses the sigils the newest logged bundle or block already holds, and
-    /// landing claims beyond the durable scan cursor are invalidated by a
-    /// logged reconciliation before publication resumes; a complete ledger
-    /// reset invalidates every landing.
+    /// loses every sigil the ledger or the bundle in flight already holds,
+    /// and landing claims beyond the durable scan cursor are invalidated by
+    /// a logged reconciliation before publication resumes; a complete
+    /// ledger reset invalidates every landing.
     fn recover(&mut self) -> io::Result<()> {
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
         let shared = self.validator.clone();
         let mut ledger = shared.lock().unwrap();
-        let logged = match self.sequencing {
+        match self.sequencing() {
             Sequencing::Validator => {
                 let count = self.index.count();
                 let tip = ledger.history_leaf_count() - 1;
@@ -442,21 +445,14 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                 if applied {
                     ledger.checkpoint()?;
                 }
-                // A crash between logging a block and rewriting the queue
-                // leaves its sigils in both.
-                self.index
-                    .block(count)
-                    .map_or_else(Vec::new, |block| block.sigils)
             }
-            Sequencing::L1 => match self.index.newest() {
-                // The log notes a bundle ingested just before the ledger
-                // checkpoints the block, so after a crash in between it is
-                // ahead of the ledger; and a crash after the checkpoint but
-                // before the note leaves it behind. The ledger decides: the
-                // newest bundle is ingested iff all its nullifiers are in
-                // the window. A crash between logging it and rewriting the
-                // queue leaves its sigils in both.
-                Some((bid, bytes)) => {
+            // The log notes a bundle ingested just before the ledger
+            // checkpoints the block, so after a crash in between it is ahead
+            // of the ledger; and a crash after the checkpoint but before the
+            // note leaves it behind. The ledger decides: the newest bundle is
+            // ingested iff all its nullifiers are in the window.
+            Sequencing::L1 => {
+                if let Some((bid, bytes)) = self.index.newest() {
                     let sigils = decode_bundle(&bytes)
                         .ok_or_else(|| invalid("the log holds this publisher's bundles"))?
                         .sigils;
@@ -465,17 +461,20 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                         .all(|sigil| ledger.window().is_spent(&sigil.nullifier()));
                     self.index.set_ingested(&bid, ingested)?;
                     if !ingested {
-                        self.in_flight = sigils.clone();
+                        self.in_flight = sigils;
                     }
-                    sigils
                 }
-                None => Vec::new(),
-            },
-        };
+            }
+        }
+        // A crash between logging a block or bundle and rewriting the queue
+        // leaves its sigils in both, and a queue file older than that holds
+        // sigils long since ingested. Neither may be published again.
+        let before = self.queue.len();
+        self.queue.retain(|sigil| {
+            !self.in_flight.contains(sigil) && !ledger.nullifier_is_spent(&sigil.nullifier())
+        });
         let through = ledger.cursor().map(|cursor| cursor.height);
         drop(ledger);
-        let before = self.queue.len();
-        self.queue.retain(|sigil| !logged.contains(sigil));
         if before != self.queue.len() {
             self.save_queue();
         }
@@ -486,7 +485,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     }
 
     fn require_configured(&self) -> io::Result<()> {
-        if self.sequencing == Sequencing::Validator && self.validator_key.is_none() {
+        if self.sequencing() == Sequencing::Validator && self.validator_key.is_none() {
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "validator publisher requires its pinned signing key",
@@ -591,7 +590,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// batch is already in the ledger, so it is never in flight here, even
     /// when a reorganisation made its carrier unavailable.
     pub fn in_flight_bundle(&self) -> Option<InFlight<D::Handle>> {
-        if self.sequencing == Sequencing::Validator {
+        if self.sequencing() == Sequencing::Validator {
             return None;
         }
         self.index
@@ -616,15 +615,15 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
 
     /// The ledger's sequencing mode, which this publisher runs its side of.
     pub fn sequencing(&self) -> Sequencing {
-        self.sequencing
+        self.index.sequencing()
     }
 
     /// Under validator sequencing, the blocks this validator sequenced,
     /// newest first: those with an ordinal below `before` when given, at
     /// most `limit`, each with where its batch stands. Read from the
-    /// publication log, which holds every block since the ledger's genesis:
-    /// the blocks in no batch yet, then every batch, newest first. Empty
-    /// under L1 sequencing.
+    /// index of the publication log, which holds every block since the
+    /// ledger's genesis; a page stops early rather than exceed
+    /// [`MAX_BATCH_BYTES`] of block bodies. Empty under L1 sequencing.
     pub fn sequenced_blocks(
         &self,
         before: Option<u64>,
@@ -686,14 +685,13 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             return Err(SubmitError::Spent);
         }
         // An ephemeral validator keeps every block it signs in memory:
-        // leave room for the queue, this sigil included, to be sequenced.
+        // leave room for the queue, this sigil included, to be sequenced
+        // and posted.
         let queued = self.queue.len() + 1;
-        if self.sequencing == Sequencing::Validator
+        if self.sequencing() == Sequencing::Validator
             && self.directory.is_none()
             && self.history_bytes
-                + queued * glass_core::claim::sigil::SIGIL_BYTES
-                + queued.div_ceil(self.config.max_bundle_size)
-                    * glass_core::ledger::batch::BLOCK_OVERHEAD
+                + history_cost(queued, queued.div_ceil(self.config.max_bundle_size))
                 > self.history_limit
         {
             return Err(SubmitError::PersistenceRequired);
@@ -721,7 +719,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// The receipt for an admitted `sigil`: signed by the publisher under L1
     /// sequencing, by the validator under validator sequencing.
     fn receipt(&self, sigil: &Sigil) -> Signature {
-        match self.sequencing {
+        match self.sequencing() {
             Sequencing::L1 => self.key.receipt(sigil),
             Sequencing::Validator => self.validator_key().receipt(sigil),
         }
@@ -729,7 +727,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
 
     /// The key a receipt from this publisher verifies under.
     pub fn receipt_pubkey(&self) -> PublicKey {
-        match self.sequencing {
+        match self.sequencing() {
             Sequencing::L1 => self.key.public(),
             Sequencing::Validator => PublicKey(self.validator_key().public()),
         }
@@ -758,7 +756,8 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             self.record(Event::Sequenced {
                 block: hex::encode(block.encode()),
             });
-            self.history_bytes += block.encoded_len();
+            // Its logged body, and its place in the batch that will post it.
+            self.history_bytes += block.encoded_len() + block.carried_len() + 8;
             if let Err(e) = ledger.checkpoint() {
                 fatal("checkpointing a sequenced block", e);
             }
@@ -827,7 +826,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         if self.index.in_flight() {
             return None;
         }
-        let bytes = match self.sequencing {
+        let bytes = match self.sequencing() {
             Sequencing::L1 => {
                 if self.queue.is_empty() {
                     return None;
@@ -847,7 +846,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         self.record(Event::Published {
             bytes: hex::encode(&bytes),
         });
-        if self.sequencing == Sequencing::L1 {
+        if self.sequencing() == Sequencing::L1 {
             self.save_queue();
         }
         Some((hash_bytes(&bytes), bytes))
@@ -911,6 +910,17 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             }
         }
     }
+}
+
+/// The most bytes an ephemeral validator's index takes for `sigils` sigils
+/// sequenced into `blocks` blocks: each block's logged body, and the same
+/// block again in the batch that posts it, were every block to get a batch
+/// and every sigil an anchor group of its own.
+fn history_cost(sigils: usize, blocks: usize) -> usize {
+    use glass_core::claim::sigil::SIGIL_BYTES;
+    use glass_core::ledger::batch::{BLOCK_OVERHEAD, CARRIED_BLOCK_OVERHEAD, CARRIED_SIGIL_BYTES};
+    sigils * (SIGIL_BYTES + CARRIED_SIGIL_BYTES)
+        + blocks * (BLOCK_OVERHEAD + CARRIED_BLOCK_OVERHEAD + 8)
 }
 
 /// Stop the node: a publisher that cannot record what it accepted or
@@ -1778,7 +1788,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deploy_rebuild_preserves_signed_blocks_and_reconciles_only_exact_queued_sigils() {
+    async fn deploy_rebuild_preserves_signed_blocks_and_drops_queued_sigils_the_ledger_holds() {
         use glass_core::testing::sigil_anchored;
         let base =
             std::env::temp_dir().join(format!("glass-deploy-rebuild-{}", std::process::id()));
@@ -1794,7 +1804,9 @@ mod tests {
         let second = publisher.sequence().unwrap();
         let pending = sigil_anchored(3, second.root);
         publisher.submit(pending).unwrap();
-        // Crash after a Sequenced event was synced but before its queue rewrite.
+        // Crash after a Sequenced event was synced but before its queue
+        // rewrite, over a queue file that was stale already.
+        publisher.queue.insert(0, first.sigils[0]);
         publisher.queue.insert(0, second.sigils[0]);
         publisher.save_queue();
         let signed_log = std::fs::read(dir.join(LOG_FILE)).unwrap();
@@ -1815,6 +1827,11 @@ mod tests {
         assert_eq!(root(&recovered), second.root);
         assert_eq!(recovered.queue, vec![pending]);
         assert_eq!(
+            recovered.submit(first.sigils[0]),
+            Err(SubmitError::Spent),
+            "a sequenced sigil is answered from the ledger at once"
+        );
+        assert_eq!(
             recovered.watched(),
             posted,
             "repost the original batch bytes and handles"
@@ -1833,9 +1850,11 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
-    /// Incompatible caches need no migrations: refusing them must preserve
-    /// the signed source records, and removing only the cache must recover
-    /// exactly the same blocks, batch bytes, broadcast handles and queue.
+    /// Incompatible caches need no migrations: an index of another format is
+    /// rebuilt from the log on startup, and a corrupt one is refused until the
+    /// operator removes only the cache. Either way the signed source records
+    /// are preserved and recover exactly the same blocks, batch bytes,
+    /// broadcast handles and queue.
     #[tokio::test]
     async fn incompatible_index_rebuilds_from_the_retained_log_without_resigning() {
         use glass_core::testing::{sigil_anchored, test_publisher, test_validator};
@@ -1872,27 +1891,28 @@ mod tests {
             } else {
                 std::fs::write(&cache, b"corrupt cache").unwrap();
             }
-            let original_cache = std::fs::read(&cache).unwrap();
-            let mut refused = Publisher::with_ledger(
-                da.clone(),
-                self::config(8),
-                test_publisher(),
-                share(Ledger::<Pruned>::new(config)),
-            )
-            .sequencing_with(test_validator());
-            assert!(refused.persist(&log_dir).is_err());
-            drop(refused);
-            assert_eq!(std::fs::read(&cache).unwrap(), original_cache);
-            assert_eq!(std::fs::read(log_dir.join(LOG_FILE)).unwrap(), signed_log);
-            assert_eq!(
-                std::fs::read(log_dir.join(QUEUE_FILE)).unwrap(),
-                signed_queue
-            );
-
-            // Explicit operator recovery, with every connection closed: the
-            // signed log and queue remain in place while only the derived
-            // cache is removed. A fresh ledger must recover from those bytes.
-            std::fs::remove_file(&cache).unwrap();
+            if version.is_none() {
+                let mut refused = Publisher::with_ledger(
+                    da.clone(),
+                    self::config(8),
+                    test_publisher(),
+                    share(Ledger::<Pruned>::new(config)),
+                )
+                .sequencing_with(test_validator());
+                assert!(refused.persist(&log_dir).is_err());
+                drop(refused);
+                assert_eq!(std::fs::read(&cache).unwrap(), b"corrupt cache");
+                assert_eq!(std::fs::read(log_dir.join(LOG_FILE)).unwrap(), signed_log);
+                assert_eq!(
+                    std::fs::read(log_dir.join(QUEUE_FILE)).unwrap(),
+                    signed_queue
+                );
+                // Explicit operator recovery, with every connection closed:
+                // the signed log and queue remain in place while only the
+                // derived cache is removed.
+                std::fs::remove_file(&cache).unwrap();
+            }
+            // A fresh ledger must recover from the signed bytes alone.
             let mut recovered = sequencing_publisher(&da, &base.join("recovered-ledger"), &log_dir);
             assert!(recovered.replayed_log_events > 0);
             assert_eq!(root(&recovered), second.root);
@@ -2048,8 +2068,7 @@ mod tests {
         }));
         let mut publisher = Publisher::with_ledger(da.clone(), config(2), test_publisher(), ledger)
             .sequencing_with(test_validator());
-        publisher.history_limit = 3 * glass_core::claim::sigil::SIGIL_BYTES
-            + 2 * glass_core::ledger::batch::BLOCK_OVERHEAD;
+        publisher.history_limit = history_cost(3, 2);
         let first = publisher.submit(sigil(1)).unwrap();
         publisher.submit(sigil(2)).unwrap();
         let third = publisher.submit(sigil(3)).unwrap();
@@ -2075,7 +2094,7 @@ mod tests {
             Err(SubmitError::PersistenceRequired)
         );
         assert_eq!(publisher.sequence().unwrap().sigils, vec![sigil(3)]);
-        assert_eq!(publisher.history_bytes, publisher.history_limit);
+        assert!(publisher.history_bytes <= publisher.history_limit);
         assert!(publisher.queue.is_empty());
         assert_eq!(publisher.sequenced_count(), 2);
         assert_eq!(
@@ -2093,6 +2112,10 @@ mod tests {
             publisher.submit(sigil(4)),
             Err(SubmitError::PersistenceRequired),
             "posting is not permission to retain unbounded signed history"
+        );
+        assert!(
+            publisher.index.body_bytes() <= publisher.history_bytes,
+            "the budget covers the blocks and the batch that posted them"
         );
     }
 
@@ -2201,6 +2224,173 @@ mod tests {
         assert_eq!(rebuilt.replayed_log_events, 10);
         assert_eq!(root(&rebuilt), expected);
         drop(rebuilt);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// An L1 publisher over `ledger_dir` with its log in `log_dir`, one sigil
+    /// to a bundle.
+    fn l1_publisher(
+        da: &MemoryDa,
+        ledger_dir: &Path,
+        log_dir: &Path,
+    ) -> io::Result<Publisher<MemoryDa>> {
+        let ledger = Ledger::open(
+            Publisher::<MemoryDa>::validator_config(config(1)),
+            ledger_dir.to_path_buf(),
+        )?;
+        let mut publisher = Publisher::with_ledger(
+            da.clone(),
+            config(1),
+            glass_core::testing::test_publisher(),
+            share(ledger),
+        );
+        publisher.persist(log_dir)?;
+        Ok(publisher)
+    }
+
+    /// Flush one bundle and commit the block it landed in.
+    async fn publish_and_commit(publisher: &mut Publisher<MemoryDa>) -> BlockOutcome {
+        let handles = publisher.flush().await.unwrap();
+        assert_eq!(handles.len(), 1);
+        let payloads = publisher.da.payloads(handles[0].height).unwrap();
+        publisher
+            .commit_block(handles[0].height, handles[0].hash, payloads)
+            .unwrap()
+    }
+
+    /// Bundle signing is deterministic, so the same sigils bundled a second
+    /// time are the same bytes. That is the same publication in flight again,
+    /// sent in a new transaction, and not a conflict in the log.
+    #[tokio::test]
+    async fn a_bundle_signed_again_with_the_same_bytes_is_published_again() {
+        let base = std::env::temp_dir().join(format!("glass-same-bundle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (log, rebuilt) = (base.join("log"), base.join("rebuilt"));
+        let da = MemoryDa::default();
+        let mut publisher = l1_publisher(&da, &base.join("ledger"), &log).unwrap();
+        for i in 1..=2 {
+            publisher.submit(sigil(i)).unwrap();
+            assert_eq!(publish_and_commit(&mut publisher).await.accepted, 1);
+        }
+        drop(publisher);
+        // A fresh ledger over the retained log has not seen the first sigil
+        // again yet, so it is admitted, then ingested by the rescan.
+        let mut publisher = l1_publisher(&da, &rebuilt, &log).unwrap();
+        publisher.submit(sigil(1)).unwrap();
+        for height in 0..2 {
+            let hash = da.block_hash(height).await.unwrap().unwrap();
+            publisher
+                .commit_block(height, hash, da.payloads(height).unwrap())
+                .unwrap();
+        }
+        assert!(publisher.in_flight_bundle().is_none());
+        let first = da.payloads(0).unwrap();
+        assert_eq!(publish_and_commit(&mut publisher).await.accepted, 0);
+        assert_eq!(da.payloads(2).unwrap(), first, "byte for byte");
+        assert!(publisher.in_flight_bundle().is_none());
+        assert!(publisher.watched().is_empty());
+        assert!(publisher.flush().await.unwrap().is_empty());
+        drop(publisher);
+        // The repeated record replays, from the index and from the log.
+        drop(l1_publisher(&da, &rebuilt, &log).unwrap());
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(log.join(format!("publisher-index.sqlite{suffix}")));
+        }
+        let publisher = l1_publisher(&da, &rebuilt, &log).unwrap();
+        assert!(publisher.replayed_log_events > 0);
+        assert!(publisher.watched().is_empty());
+        drop(publisher);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A queue file older than the log holds sigils the ledger ingested long
+    /// ago: startup drops them, so a resubmission is answered as spent.
+    #[tokio::test]
+    async fn a_stale_queue_file_loses_what_the_ledger_already_holds() {
+        let base = std::env::temp_dir().join(format!("glass-stale-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let da = MemoryDa::default();
+        let mut publisher = l1_publisher(&da, &base, &base).unwrap();
+        for i in 1..=3 {
+            publisher.submit(sigil(i)).unwrap();
+        }
+        let stale = std::fs::read(base.join(QUEUE_FILE)).unwrap();
+        publish_and_commit(&mut publisher).await;
+        publish_and_commit(&mut publisher).await;
+        drop(publisher);
+        std::fs::write(base.join(QUEUE_FILE), stale).unwrap();
+        let mut publisher = l1_publisher(&da, &base, &base).unwrap();
+        assert_eq!(publisher.queue, vec![sigil(3)]);
+        assert_eq!(publisher.submit(sigil(1)), Err(SubmitError::Spent));
+        drop(publisher);
+        let reopened = l1_publisher(&da, &base, &base).unwrap();
+        assert_eq!(
+            reopened.queue,
+            vec![sigil(3)],
+            "the trimmed queue was saved"
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Under L1 sequencing too, a landing noted beyond the ledger's
+    /// checkpoint is cleared by a logged reconciliation on startup, once.
+    #[tokio::test]
+    async fn an_l1_restart_reconciles_landings_beyond_the_checkpoint() {
+        let base = std::env::temp_dir().join(format!("glass-l1-reconcile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let da = MemoryDa::default();
+        let mut publisher = l1_publisher(&da, &base, &base).unwrap();
+        publisher.submit(sigil(1)).unwrap();
+        publisher.flush().await.unwrap();
+        // The landing is logged, and the process dies before the checkpoint.
+        publisher.note_landings(0, &da.payloads(0).unwrap());
+        assert!(publisher.watched().is_empty());
+        drop(publisher);
+        let last_event = || {
+            let log = std::fs::read_to_string(base.join(LOG_FILE)).unwrap();
+            (log.len(), log.lines().last().unwrap().to_owned())
+        };
+        let mut publisher = l1_publisher(&da, &base, &base).unwrap();
+        let (len, event) = last_event();
+        assert_eq!(event, r#"{"event":"reconciled","through":null}"#);
+        assert_eq!(publisher.watched().len(), 1, "watched until it is scanned");
+        assert!(publisher.flush().await.unwrap().is_empty(), "the DA has it");
+        drop(publisher);
+        let mut publisher = l1_publisher(&da, &base, &base).unwrap();
+        assert_eq!(last_event().0, len, "nothing left to reconcile");
+        let hash = da.block_hash(0).await.unwrap().unwrap();
+        publisher
+            .commit_block(0, hash, da.payloads(0).unwrap())
+            .unwrap();
+        assert!(publisher.watched().is_empty());
+        drop(publisher);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A sequenced block in an L1 publisher's log is another network's
+    /// record: startup refuses it and leaves the log as found.
+    #[tokio::test]
+    async fn an_l1_log_holding_a_sequenced_block_is_refused() {
+        let base = std::env::temp_dir().join(format!("glass-l1-sequenced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let da = MemoryDa::default();
+        let mut publisher = l1_publisher(&da, &base, &base).unwrap();
+        publisher.submit(sigil(1)).unwrap();
+        publisher.flush().await.unwrap();
+        drop(publisher);
+        let path = base.join(LOG_FILE);
+        let mut log = std::fs::read(&path).unwrap();
+        log.extend_from_slice(b"{\"event\":\"sequenced\",\"block\":\"00\"}\n");
+        std::fs::write(&path, &log).unwrap();
+        for _ in 0..2 {
+            let Err(error) = l1_publisher(&da, &base, &base) else {
+                panic!("an L1 publisher opened a validator's log");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("sequenced block"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), log);
+        }
         std::fs::remove_dir_all(base).unwrap();
     }
 

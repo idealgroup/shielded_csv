@@ -540,14 +540,19 @@ A persisted publisher keeps it in `publisher-index.sqlite`, a transactional
 disk index of `bundles.jsonl`; an ephemeral one keeps the same tables in
 memory. Each applied event checkpoints its log offset atomically
 with its index changes, after the audit log has been synced. Normal startup
-seeks to that offset and streams only subsequent complete events. A missing
+seeks to that offset and streams only subsequent complete events, applying
+them in one index transaction. A missing
 derived index is rebuilt by streaming the full event
-log. The derived SQLite cache accepts only schema 5; older or unknown schemas
-are refused without changing the cache, signed audit log or queue. An unreadable
-SQLite header also refuses startup. Stop the node before removing only `publisher-index.sqlite` and its SQLite WAL/SHM
+log. The derived SQLite cache is schema 5. The node itself empties a cache of
+any other schema, older or newer, and rebuilds it from the log the same way,
+so an upgrade needs no operator step; there are no migrations between cache
+schemas, and the signed audit log and queue are never changed by this. A file
+that is not a readable SQLite database is not treated as a cache: it refuses
+startup and is left as found. Stop the node before removing only
+`publisher-index.sqlite` and its SQLite WAL/SHM
 companions to rebuild the cache from the retained `bundles.jsonl`. Preserve
 `queue.bin` and the audit log throughout; the cache cannot replace either.
-There are no migrations from older cache schemas. An unterminated
+An unterminated
 log tail is discarded; a missing committed prefix or conflicting signed block
 refuses startup. Keep the audit log and queue during any reset.
 
@@ -560,10 +565,18 @@ history necessarily costs work proportional to that history. Under L1
 sequencing a bundle reaches the ledger only when it is scanned back, so the
 ledger decides whether the newest bundle is still in flight, and the publisher
 keeps that bundle's sigils in memory to answer resubmissions and conflicts.
-In both modes the queue then loses the sigils of the newest logged block or
-bundle: the log is written before the queue file, so a crash in between
-leaves exactly those in both. An older sequenced sigil left in a queue file
-is refused as spent when it is next sequenced.
+In both modes the queue then loses every sigil whose nullifier the ledger
+already holds as spent, and under L1 sequencing those of the bundle in
+flight. The log is written before the queue file, so a crash in between
+leaves a block's or bundle's sigils in both; an older queue file can hold
+sigils ingested long before. Dropping them at startup means `POST /tx`
+answers such a sigil as already in the ledger and `/pending` does not list
+it, from the first request.
+
+Bundle signing is deterministic, so the same sigils bundled twice are the
+same bytes. The index treats a repeated publication as the same one: it is in
+flight again and is sent in a new transaction, like any bundle the DA layer
+has to carry once more.
 
 A validator setup cannot admit transactions or
 persist before its pinned signing key is configured. The audit-log and queue
@@ -585,8 +598,10 @@ Under validator sequencing, `/pending` reads only the first 100 queued
 nullifiers and the queue count. It does not load active or orphaned historical
 batch bodies, including after a ledger rebuild.
 Ephemeral validator publishers reserve space for every admitted queued sigil
-and stop accepting new work before their encoded signed-body history exceeds
-8 MiB. Further new submissions return `507 persistence-required`, an operator
+and stop accepting new work before the signed history their in-memory index
+retains exceeds 8 MiB. That history is each sequenced block's logged body and
+the batch that posts it, which carries the block a second time; the
+reservation assumes the largest encoding of both. Further new submissions return `507 persistence-required`, an operator
 action rather than a transient backlog. `WalletService::pay` retains the signed
 pending transaction and returns without retrying. The browser background
 cycle shares its retry pause
@@ -612,7 +627,7 @@ older data. Version 12 changed the batch format to carry each block as a signed
 bundle without its root, and publisher logs written before it cannot be
 replayed. The publisher index is format 5, which indexes L1 bundles as well
 and no longer keeps a table of sequenced sigils; the log format is unchanged,
-so an older index is removed and rebuilt from the log. Version 5 introduced the DA-order candidate-selection rule; version 6 added
+so the node empties an older index and rebuilds it from the log on startup. Version 5 introduced the DA-order candidate-selection rule; version 6 added
 durable replay-chain context and stable publication ordinals to persisted node
 state. Version 9 enforces the explicit scan origin during deferred replay and
 refuses earlier histories, which may already contain pre-origin publications.

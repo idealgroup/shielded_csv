@@ -49,7 +49,8 @@ fn carrier_key(handle: &impl Serialize) -> io::Result<String> {
 }
 
 impl Index {
-    /// The index in `dir`, or one in memory.
+    /// The index in `dir`, or one in memory. The `batches` table holds every
+    /// payload published: batches, or bundles under L1 sequencing.
     pub fn open(dir: Option<&Path>, sequencing: Sequencing) -> io::Result<Self> {
         let mut db = io(match dir {
             Some(dir) => Connection::open(dir.join("publisher-index.sqlite")),
@@ -61,17 +62,26 @@ impl Index {
             [],
             |r| r.get(0),
         ))?;
-        if (initialized && version != INDEX_FORMAT) || (!initialized && version != 0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "incompatible derived publisher index; retain bundles.jsonl and queue.bin, and rebuild only the index from that audit log (never discard the signed log or queue)",
-            ));
-        }
         io(db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;"))?;
-        if !initialized {
-            // Only create the current derived schema. Signed events and the
-            // pending queue remain the sources of truth, never migration inputs.
+        if !initialized || version != INDEX_FORMAT {
+            // Only create the current derived schema. An index of another
+            // format is emptied, never migrated: the caller rebuilds it from
+            // the log, which with the pending queue remains the source of
+            // truth and is not touched here.
             let tx = io(db.transaction())?;
+            let stale = {
+                let mut stmt = io(tx.prepare(
+                    "SELECT type,name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type='table'",
+                ))?;
+                let rows =
+                    io(stmt
+                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))))?;
+                io(rows.collect::<rusqlite::Result<Vec<_>>>())?
+            };
+            for (kind, name) in stale {
+                let name = name.replace('"', "\"\"");
+                io(tx.execute_batch(&format!("DROP {kind} IF EXISTS \"{name}\"")))?;
+            }
             io(tx.execute_batch("CREATE TABLE progress (id INTEGER PRIMARY KEY CHECK(id=1), offset INTEGER NOT NULL);
                 INSERT INTO progress VALUES (1,0);
                 CREATE TABLE blocks (ordinal INTEGER PRIMARY KEY, body BLOB NOT NULL, batch TEXT);
@@ -85,6 +95,17 @@ impl Index {
         }
         Ok(Self(db, sequencing))
     }
+    pub fn sequencing(&self) -> Sequencing {
+        self.1
+    }
+    /// Start a transaction for several [`Self::apply`] calls, so replaying a
+    /// long log syncs once; [`Self::commit`] ends it.
+    pub fn begin(&self) -> io::Result<()> {
+        io(self.0.execute_batch("BEGIN"))
+    }
+    pub fn commit(&self) -> io::Result<()> {
+        io(self.0.execute_batch("COMMIT"))
+    }
     pub fn offset(&self) -> io::Result<u64> {
         io(self
             .0
@@ -95,7 +116,8 @@ impl Index {
         event: Event<H>,
         offset: u64,
     ) -> io::Result<()> {
-        let tx = io(self.0.transaction())?;
+        // A savepoint is a transaction of its own outside `begin`.
+        let tx = io(self.0.savepoint())?;
         match event {
             Event::Sequenced { block } => {
                 if self.1 == Sequencing::L1 {
@@ -127,8 +149,8 @@ impl Index {
                 ))?;
             }
             Event::Published { bytes } => {
-                let bytes =
-                    hex::decode(bytes).map_err(|_| io::Error::other("bad logged batch hex"))?;
+                let bytes = hex::decode(bytes)
+                    .map_err(|_| io::Error::other("bad logged publication hex"))?;
                 let bid = hex::encode(hash_bytes(&bytes));
                 // A batch posts sequenced blocks; an L1 bundle stands alone.
                 if self.1 == Sequencing::Validator {
@@ -155,10 +177,32 @@ impl Index {
                         ))?;
                     }
                 }
-                io(tx.execute(
-                    "INSERT INTO batches(bid,body) VALUES (?,?)",
-                    params![bid, bytes],
-                ))?;
+                let held: Option<i64> = io(tx
+                    .query_row("SELECT id FROM batches WHERE bid=?", [&bid], |r| r.get(0))
+                    .optional())?;
+                match held {
+                    // Signing is deterministic, so the same sigils bundled
+                    // again are the same publication: it is the newest and in
+                    // flight again, and must travel in a new transaction.
+                    Some(id) => {
+                        let newest: i64 =
+                            io(tx.query_row("SELECT MAX(id)+1 FROM batches", [], |r| r.get(0)))?;
+                        io(tx.execute(
+                            "UPDATE batches SET id=?,ingested=0,handles='[]' WHERE id=?",
+                            params![newest, id],
+                        ))?;
+                        io(tx.execute(
+                            "UPDATE carriers SET batch=? WHERE batch=?",
+                            params![newest, id],
+                        ))?;
+                    }
+                    None => {
+                        io(tx.execute(
+                            "INSERT INTO batches(bid,body) VALUES (?,?)",
+                            params![bid, bytes],
+                        ))?;
+                    }
+                }
             }
             Event::Broadcast { bid, handle } => {
                 let held: Option<String> = io(tx
@@ -242,6 +286,17 @@ impl Index {
         }
         io(tx.execute("UPDATE progress SET offset=?", [offset]))?;
         io(tx.commit())
+    }
+    /// The bytes of every body held: blocks, and the payloads published.
+    #[cfg(test)]
+    pub fn body_bytes(&self) -> usize {
+        self.0
+            .query_row(
+                "SELECT (SELECT COALESCE(SUM(LENGTH(body)),0) FROM blocks)+(SELECT COALESCE(SUM(LENGTH(body)),0) FROM batches)",
+                [],
+                |r| r.get(0),
+            )
+            .expect("publisher index size")
     }
     pub fn count(&self) -> u64 {
         self.0
@@ -460,8 +515,11 @@ mod tests {
             .collect()
     }
 
+    /// The index is derived from the log: one of another format is emptied
+    /// for the caller to rebuild, one that is not SQLite at all is refused as
+    /// found, and neither touches the signed log or the queue.
     #[test]
-    fn incompatible_and_corrupt_indices_are_refused_without_mutating_any_state() {
+    fn an_incompatible_index_is_emptied_and_a_corrupt_one_refused_without_touching_signed_state() {
         for version in [0, 1, 2, 4, 99] {
             let (dir, _, _) = populated_index(&format!("refuse-{version}"));
             let log = dir.join(LOG_FILE);
@@ -471,15 +529,28 @@ mod tests {
             let path = dir.join("publisher-index.sqlite");
             let db = Connection::open(&path).unwrap();
             db.pragma_update(None, "user_version", version).unwrap();
+            // Whatever an unknown format holds goes with it.
+            db.execute_batch(
+                "CREATE TABLE sigils (body BLOB PRIMARY KEY) WITHOUT ROWID;
+                 CREATE VIEW newest AS SELECT MAX(id) FROM batches;
+                 UPDATE progress SET offset=7;",
+            )
+            .unwrap();
             drop(db);
-            let before = std::fs::read(&path).unwrap();
-            let error = Index::open(Some(&dir), Sequencing::Validator)
-                .err()
-                .expect("incompatible cache must be refused");
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-            assert!(error.to_string().contains("derived publisher index"));
-            assert!(error.to_string().contains("audit log"));
-            assert_eq!(std::fs::read(&path).unwrap(), before);
+            let index = Index::open(Some(&dir), Sequencing::Validator).unwrap();
+            assert_eq!(index.offset().unwrap(), 0, "the whole log is replayed");
+            assert_eq!(index.body_bytes(), 0);
+            assert!(index.watched::<serde_json::Value>().is_empty());
+            let (format, objects): (u32, u32) = index
+                .0
+                .query_row(
+                    "SELECT (SELECT user_version FROM pragma_user_version),COUNT(*) FROM sqlite_master WHERE name IN ('sigils','newest')",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((format, objects), (INDEX_FORMAT, 0));
+            drop(index);
             assert_eq!(
                 std::fs::read(&log).unwrap(),
                 b"signed audit log must survive"
@@ -488,6 +559,9 @@ mod tests {
                 std::fs::read(&queue).unwrap(),
                 b"pending signed state must survive"
             );
+            for suffix in ["-wal", "-shm"] {
+                let _ = std::fs::remove_file(dir.join(format!("publisher-index.sqlite{suffix}")));
+            }
             std::fs::write(&path, b"corrupt cache").unwrap();
             assert!(Index::open(Some(&dir), Sequencing::Validator).is_err());
             assert_eq!(std::fs::read(&path).unwrap(), b"corrupt cache");
