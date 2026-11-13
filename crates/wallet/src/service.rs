@@ -29,7 +29,7 @@
 //! Every method returns what happened as a value; the frontends (CLI, web,
 //! iOS) render it. Nothing here prints.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::time::Duration;
 
@@ -57,6 +57,25 @@ use glass_core::resource::{
 };
 use glass_core::validator::AttestedResponse;
 use glass_core::vrpc::{InclusionResponse, RangeNonInclusionResponse};
+
+/// Progress for a delivery pass. Successful transfers are removed; prepared
+/// proofs survive failures so subsequent account changes cannot change retries.
+#[derive(Clone, Default)]
+pub struct DeliveryBatch {
+    pending: HashMap<u64, Option<(CoinProof, String)>>,
+}
+
+impl DeliveryBatch {
+    pub fn new(payments: impl IntoIterator<Item = u64>) -> Self {
+        Self {
+            pending: payments.into_iter().map(|id| (id, None)).collect(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
 
 /// The services a wallet talks to. `vrpc`, `validator` and `validator_url`
 /// go together: a proof is fetched from the vRPC, or the archive behind it,
@@ -1370,9 +1389,9 @@ impl WalletService {
 
     /// Pay every recipient on one sigil: the spec's payment flow end to end.
     /// An earlier finalisation still pending is ratcheted on first, and its
-    /// payments delivered to their couriers. Every recipient's amount and
-    /// destination, and the total against the balance, are checked before
-    /// any coin is made. Then one coin per recipient
+    /// payments delivered to their couriers, including with a zero timeout.
+    /// Every recipient's amount and destination, and the total against the
+    /// balance, are checked before any coin is made. Then one coin per recipient
     /// ([`Self::create_outgoing_coin`]), one [`Self::publish`], and — once the
     /// sigil lands — one [`Self::ratchet`] and a [`Self::deliver`] per
     /// recipient.
@@ -1380,12 +1399,37 @@ impl WalletService {
     /// The ledger is asked at most until `timeout`, `sleep`ing between asks;
     /// the caller supplies `sleep`, since the SDK has no timer of its own on
     /// every platform. A ratchet already under way finishes even past the
-    /// timeout. A zero timeout publishes and returns.
+    /// timeout. A zero timeout publishes the new payments and returns, but
+    /// still delivers earlier payments ratcheted on by this call. Background
+    /// callers that must defer all uploads can use [`Self::pay_deferred`].
     pub async fn pay<S, F>(
         &mut self,
         recipients: Vec<Recipient>,
         timeout: Duration,
+        sleep: S,
+    ) -> Result<Paid, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        self.pay_inner(recipients, timeout, sleep, true).await
+    }
+
+    /// Publish new payments with no wait and no proof uploads, including for
+    /// earlier payments ratcheted on by this call. The caller must arrange
+    /// background delivery with [`Self::deliver_shared`] after releasing its
+    /// wallet lock. Announcements remain the caller's responsibility too.
+    pub async fn pay_deferred(&mut self, recipients: Vec<Recipient>) -> Result<Paid, Error> {
+        self.pay_inner(recipients, Duration::ZERO, |_| async {}, false)
+            .await
+    }
+
+    async fn pay_inner<S, F>(
+        &mut self,
+        recipients: Vec<Recipient>,
+        timeout: Duration,
         mut sleep: S,
+        deliver_earlier: bool,
     ) -> Result<Paid, Error>
     where
         S: FnMut(Duration) -> F,
@@ -1397,12 +1441,14 @@ impl WalletService {
             let Some(earlier) = self.ratchet_until(timeout, &mut waited, &mut sleep).await? else {
                 return Err(WalletError::PublicationPending.into());
             };
-            for transfer in &earlier.confirmed {
-                if let Some(courier) = transfer.courier.clone() {
-                    let delivered = self
-                        .deliver(transfer.id, Destination::Courier(courier))
-                        .await;
-                    deliveries.push((transfer.id, delivered));
+            if deliver_earlier {
+                for transfer in &earlier.confirmed {
+                    if let Some(courier) = transfer.courier.clone() {
+                        let delivered = self
+                            .deliver(transfer.id, Destination::Courier(courier))
+                            .await;
+                        deliveries.push((transfer.id, delivered));
+                    }
                 }
             }
         }
@@ -1988,11 +2034,7 @@ impl WalletService {
         payment: u64,
         destination: Destination,
     ) -> Result<Delivered, Error> {
-        let transfer = self
-            .transfer(payment)
-            .filter(|t| t.direction == Direction::Sent)
-            .ok_or(Error::NoSuchPayment(payment))?;
-        let proof = self.wallet.coin_proof(&transfer.coin_code())?;
+        let proof = self.delivery_proof(payment)?;
         let delivered = match destination {
             Destination::Courier(url) => {
                 let posted = CourierClient::with_transport(&url, self.transport.clone())
@@ -2001,8 +2043,7 @@ impl WalletService {
                 match posted {
                     Ok(posted) => Delivered::Courier { new: posted.new },
                     Err(e) => {
-                        self.wallet.mark_delivery_failed(payment);
-                        self.persist().await?;
+                        self.record_delivery(payment, false).await?;
                         return Err(e.into());
                     }
                 }
@@ -2014,12 +2055,155 @@ impl WalletService {
             }
             Destination::FileDownload => Delivered::Download(Box::new(proof)),
         };
-        self.wallet.mark_delivered(payment);
-        self.persist().await?;
-        self.emit(Event::PaymentDelivered(
-            self.transfer(payment).expect("existing payment"),
-        ));
+        self.record_delivery(payment, true).await?;
         Ok(delivered)
+    }
+
+    /// Prepare an existing transfer's proof without network I/O. A caller
+    /// may release its wallet lock while uploading this immutable proof.
+    pub fn delivery_proof(&self, payment: u64) -> Result<CoinProof, Error> {
+        let transfer = self
+            .transfer(payment)
+            .filter(|t| t.direction == Direction::Sent)
+            .ok_or(Error::NoSuchPayment(payment))?;
+        Ok(self.wallet.coin_proof(&transfer.coin_code())?)
+    }
+
+    /// Persist the result of uploading a prepared proof. Transfer IDs are
+    /// stable while other wallet operations run between preparation and upload.
+    pub async fn record_delivery(&mut self, payment: u64, delivered: bool) -> Result<(), Error> {
+        let transfer = self
+            .transfer(payment)
+            .filter(|t| t.direction == Direction::Sent)
+            .ok_or(Error::NoSuchPayment(payment))?;
+        // Only a successfully persisted transition leaves this status in
+        // memory. Recovery acknowledges no new state and needs no keyfile write.
+        if transfer.status == Status::Delivered {
+            return Ok(());
+        }
+        let marked = if delivered {
+            self.wallet.mark_delivered(payment)
+        } else {
+            self.wallet.mark_delivery_failed(payment)
+        };
+        if !marked {
+            return Err(WalletError::NotFinalised.into());
+        }
+        // Serialize the new status, then restore the old one while saving.
+        // A failed or cancelled save leaves the transition (and event) retryable.
+        self.wallet.count_revision();
+        let snapshot = self.wallet.to_keyfile();
+        self.wallet.set_delivery(payment, transfer.status);
+        self.save_snapshot(&snapshot).await?;
+        if delivered {
+            self.wallet.mark_delivered(payment);
+        } else {
+            self.wallet.mark_delivery_failed(payment);
+        }
+        if delivered {
+            self.emit(Event::PaymentDelivered(
+                self.transfer(payment).expect("existing payment"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Deliver a batch through short caller-supplied wallet locks. Uploads
+    /// use this service's configured transport with no wallet guard held.
+    /// The caller serializes passes over a batch and retains it for retries.
+    pub async fn deliver_shared<L, F, G>(lock: L, batch: &mut DeliveryBatch) -> Vec<(u64, Error)>
+    where
+        L: Fn() -> F,
+        F: Future<Output = G>,
+        G: std::ops::DerefMut<Target = Self>,
+    {
+        Self::deliver_shared_while(lock, batch, || true).await
+    }
+
+    /// Like [`Self::deliver_shared`], but consult `may_upload` before each
+    /// transfer and again after acquiring the wallet. Once an upload starts,
+    /// its result is recorded even if the caller's deadline passes meanwhile.
+    /// Unattempted transfers remain in the batch for the caller to discard or retry.
+    pub async fn deliver_shared_while<L, F, G, C>(
+        lock: L,
+        batch: &mut DeliveryBatch,
+        may_upload: C,
+    ) -> Vec<(u64, Error)>
+    where
+        L: Fn() -> F,
+        F: Future<Output = G>,
+        G: std::ops::DerefMut<Target = Self>,
+        C: Fn() -> bool,
+    {
+        Self::deliver_shared_observed(lock, batch, may_upload, || {}).await
+    }
+
+    /// Deliver with a hook immediately before each courier HTTP upload.
+    /// Preparation failures or a caller stopping after wallet-lock acquisition
+    /// never invoke the hook, so callers can account for actual uploads only.
+    pub async fn deliver_shared_observed<L, F, G, C, U>(
+        lock: L,
+        batch: &mut DeliveryBatch,
+        may_upload: C,
+        mut on_upload: U,
+    ) -> Vec<(u64, Error)>
+    where
+        L: Fn() -> F,
+        F: Future<Output = G>,
+        G: std::ops::DerefMut<Target = Self>,
+        C: Fn() -> bool,
+        U: FnMut(),
+    {
+        let mut failures = Vec::new();
+        let mut transport = None;
+        let ids: Vec<_> = batch.pending.keys().copied().collect();
+        for id in ids {
+            if !may_upload() {
+                break;
+            }
+            if transport.is_none() || batch.pending[&id].is_none() {
+                let wallet = lock().await;
+                transport = Some(wallet.transport.clone());
+                if batch.pending[&id].is_none() {
+                    let prepared = (|| {
+                        let courier = wallet
+                            .transfer(id)
+                            .and_then(|t| t.courier)
+                            .ok_or(Error::NoCourier)?;
+                        Ok::<_, Error>((wallet.delivery_proof(id)?, courier))
+                    })();
+                    match prepared {
+                        Ok(proof) => {
+                            batch.pending.insert(id, Some(proof));
+                        }
+                        Err(e) => {
+                            failures.push((id, e));
+                            continue;
+                        }
+                    }
+                }
+            }
+            if !may_upload() {
+                break;
+            }
+            let (proof, courier) = batch.pending[&id].as_ref().expect("prepared");
+            on_upload();
+            let result = CourierClient::with_transport(
+                courier,
+                transport.as_ref().expect("prepared transport").clone(),
+            )
+            .deliver(proof)
+            .await;
+            let recorded = lock().await.record_delivery(id, result.is_ok()).await;
+            match (result, recorded) {
+                (_, Err(e)) => failures.push((id, e)),
+                (Err(e), _) => failures.push((id, e.into())),
+                (Ok(_), Ok(())) => {
+                    batch.pending.remove(&id);
+                }
+            }
+        }
+        failures
     }
 
     /// Pull every issued address's mailbox from this wallet's courier and
@@ -2503,7 +2687,11 @@ impl WalletService {
     /// Save the wallet, as its next revision, and mark its backup due.
     async fn persist(&mut self) -> Result<(), Error> {
         self.wallet.count_revision();
-        self.storage.save(&self.wallet.to_keyfile()).await?;
+        self.save_snapshot(&self.wallet.to_keyfile()).await
+    }
+
+    async fn save_snapshot(&mut self, snapshot: &[u8]) -> Result<(), Error> {
+        self.storage.save(snapshot).await?;
         self.backup_due = true;
         self.backup_too_large = false;
         Ok(())
