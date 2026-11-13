@@ -18,10 +18,13 @@ pub const MAX_ANCHOR_AGE: u32 = 100;
 pub const UNIQUENESS_WINDOW: u32 = 10000;
 
 /// The version of the consensus rules this build runs.
+// Version 9 keeps deferred replay inside the configured scan origin.
+// Versions 7 and 8 were already used by prepared-payment and withdrawal
+// networks with the earlier replay rule and cannot identify this one.
 // Version 6 preserves replay-chain identity and stable publication metadata.
 // Version 5 removes cache-dependent candidate selection. Version 4 adds sequencing to the consensus wire identity and validator
 // batches as an alternative ingest rule; version 3 introduced counted MMR roots.
-pub const CONSENSUS_VERSION: u32 = 6;
+pub const CONSENSUS_VERSION: u32 = 9;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);

@@ -1294,8 +1294,22 @@ async fn restore_replay_trail<D: NullifierDa>(
     let Some(last) = services.committer.cursor().await else {
         return Ok(());
     };
+    // The explicit origin's predecessor is the oldest permitted reorg
+    // anchor. Rebuilding context must not authorize scanning below it.
+    let oldest = services
+        .committer
+        .with_trail(|ledger| {
+            ledger
+                .scan_start_height()
+                .map_or(0, |from| from.saturating_sub(1))
+        })
+        .await;
+    let from = last
+        .height
+        .saturating_sub(SCAN_TRAIL_LEN as u32 - 1)
+        .max(oldest);
     let mut trail = Vec::new();
-    for height in last.height.saturating_sub(SCAN_TRAIL_LEN as u32 - 1)..=last.height {
+    for height in from..=last.height {
         let block_hash = loop {
             match da.block_hash(height).await {
                 Ok(hash) => break hash,

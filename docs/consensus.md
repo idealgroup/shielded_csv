@@ -269,7 +269,7 @@ rely on their pinned validator rather than configuring the scan origin.
 
 Version 4 adds the sequencing mode to the consensus wire identity and the
 validator-batch ingest rule, on top of version 3's counted MMR roots. Both
-sequencing modes report version 6. Earlier-version data directories are
+sequencing modes report version 9. Earlier-version data directories are
 refused (exit 65) and must be rebuilt; wallets and services must run matching
 versions. Hash preimages and MMR root values are unchanged by this version bump.
 
@@ -369,6 +369,9 @@ A saved
 ledger instead resumes after its newest scanned height, so blocks mined while
 the node was down are still processed. The scan cursor is that saved height
 and block hash; the surrounding trail provides reorganisation fork points.
+Restoring a deferred replay's predecessor trail never adds anchors below an
+explicit origin's immediate predecessor. A reorganisation replacing that
+predecessor requires a rebuild; it cannot authorize scanning below the origin.
 An initialized empty chain resumes at height `0`, so a first publication mined
 during downtime is not skipped by choosing a new tip.
 The configured policy is persisted: changing between unset and an explicit
@@ -542,6 +545,13 @@ inactive memory history maps. A validator setup cannot admit transactions or
 persist before its pinned signing key is configured. The audit-log, queue and
 index encodings and their sync ordering remain unchanged.
 
+Before applying a carried L2 block, a follower previews the post-expiry SMT root
+with a multiproof for only the changed keys. The same proof primitive used for
+ordinary SMT openings recomputes the root with removed keys set to zero and
+accepted nullifiers inserted. This leaves the live tree untouched while checking
+the signed root, without copying its complete uniqueness window for each
+candidate. A rejected body changes neither the tree nor append-only history.
+
 Historical bodies and publication metadata stay on disk rather than in the
 publisher's in-memory maps. SQLite has a bounded page cache. Explorer pages
 read at most 360,000 encoded body bytes (with one block always allowed) and at
@@ -568,11 +578,18 @@ checks each opening against the permanent history MMR before using its sigil
 root. This allows pruned nodes to index complete L2 batches larger than
 retention, including after a crash/reopen, without retaining their sigils.
 Open requires the checkpointed prefix, refuses missing/short files, and
-truncates uncheckpointed tails. Sidecar format 21 and consensus version 6 refuse
-older data. Version 5 introduced the DA-order candidate-selection rule; version 6 adds
+truncates uncheckpointed tails. Sidecar format 21 and consensus version 9 refuse
+older data. Version 5 introduced the DA-order candidate-selection rule; version 6 added
 durable replay-chain context and stable publication ordinals to persisted node
-state. Nodes and wallets must upgrade together. Hashes and batch/receipt
-encodings are unchanged.
+state. Version 9 enforces the explicit scan origin during deferred replay and
+refuses earlier histories, which may already contain pre-origin publications.
+Versions 7 and 8 already identified published prepared-payment and withdrawal
+networks using the earlier replay rule; version 9 does not reuse either identity.
+Nodes and wallets must upgrade together. Hashes, batch/receipt encodings and the
+sidecar layout are unchanged. Incompatible directories require rebuilding;
+retain signed publisher audit logs and pending queues throughout. Their existing
+identity checks refuse incompatible source records without silently migrating
+or discarding them.
 
 Fresh validator-sequenced followers require an explicit `scan_start_height`,
 no later than the first batch. A future candidate without block 1 at the tip

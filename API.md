@@ -32,6 +32,10 @@ The publisher, vRPC and archive report their node's consensus in `/status` as
 empty when unset), and `scan_start_height`, the inclusive historical replay
 origin or `null` when fresh ledgers start at the live tip. An explicit `0`
 replays from DA genesis. Existing ledgers always resume their saved cursor.
+This backend reports consensus version 9. Versions 7 and 8 already identified
+earlier prepared-payment and withdrawal networks and are refused, as is version 6
+replay history that may contain publications before its configured scan origin.
+The sidecar remains format 21; older data directories must be re-synced.
 See [Consensus version](docs/consensus.md#consensus-version).
 
 ## Publisher

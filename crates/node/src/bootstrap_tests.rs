@@ -1334,3 +1334,176 @@ async fn chain_classification_preserves_fork_lag_stale_and_retry_boundaries() {
         ChainView::Stale
     );
 }
+
+async fn replay_reorg_before_explicit_origin(restart: bool) {
+    use glass_core::ledger::batch::Batch;
+    let da = MemoryDa::default();
+    let dir = restart
+        .then(|| std::env::temp_dir().join(format!("glass-replay-origin-{}", std::process::id())));
+    if let Some(dir) = &dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    let mut cfg = settings(100, dir.clone());
+    cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
+    cfg.validator_pubkey = Some(validator_key(5).public());
+    let mut source = Ledger::<Pruned>::new(LedgerConfig {
+        consensus: cfg.consensus,
+        publisher: Some(cfg.publisher_key),
+        validator: cfg.validator_pubkey,
+        ..LedgerConfig::new(8)
+    });
+    let first = source
+        .sequence_block(cfg.publisher_key, &[sigil(81001)], &validator_key(5))
+        .unwrap();
+    let second = source
+        .sequence_block(cfg.publisher_key, &[sigil(81002)], &validator_key(5))
+        .unwrap();
+    for _ in 0..100 {
+        da.mine(vec![]);
+    }
+    da.mine(vec![
+        Batch {
+            blocks: vec![second.clone()],
+        }
+        .encode(),
+    ]);
+    da.mine(vec![
+        Batch {
+            blocks: vec![first.clone()],
+        }
+        .encode(),
+    ]);
+    let mut follower = build_services(&cfg, da.clone()).unwrap();
+    start_scan(&follower, &da).await.unwrap();
+    let mut scanner = da.scanner(100);
+    for _ in 100..=101 {
+        let block = scanner.next_block().await.unwrap();
+        commit_scanned(
+            &follower,
+            &PendingScan {
+                height: block.height,
+                block_hash: block.hash,
+                publications: block.publications(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(root(&follower), first.root);
+    assert_eq!(
+        follower
+            .committer
+            .with_trail(|l| l.replay_from())
+            .await
+            .unwrap(),
+        Some(100)
+    );
+    restore_replay_trail(&follower, &da).await.unwrap();
+    if restart {
+        drop(follower);
+        follower = build_services(&cfg, da.clone()).unwrap();
+        start_scan(&follower, &da).await.unwrap();
+    }
+    // Both exact signed blocks remain on the replacement chain. Block 2 was
+    // only deferred before the fork; accepting it now at 92 would widen the
+    // configured origin and disagree with a fresh scan starting at 100.
+    da.reorg(90);
+    for height in 91..=101 {
+        let payloads = match height {
+            92 => vec![
+                Batch {
+                    blocks: vec![second.clone()],
+                }
+                .encode(),
+            ],
+            100 => vec![
+                Batch {
+                    blocks: vec![first.clone()],
+                }
+                .encode(),
+            ],
+            _ => vec![],
+        };
+        da.mine(payloads);
+    }
+    let error = reconcile_replay_chain(&follower, &da).await.unwrap_err();
+    assert!(error.is::<StaleScan>(), "{error:#}");
+    assert_eq!(scan_exit_status(&error), EXIT_STALE_DATA);
+    assert_eq!(follower.committer.cursor().await.unwrap().height, 99);
+    assert!(
+        follower
+            .committer
+            .with_trail(|l| l.replay_chain_trail())
+            .await
+            .iter()
+            .all(|point| point.height >= 99)
+    );
+    let mut fresh_cfg = settings(100, None);
+    fresh_cfg.consensus = cfg.consensus;
+    fresh_cfg.validator_pubkey = cfg.validator_pubkey;
+    let fresh = build_services(&fresh_cfg, da.clone()).unwrap();
+    start_scan(&fresh, &da).await.unwrap();
+    caught_up(&fresh, &da).await;
+    assert_eq!(root(&follower), root(&fresh));
+    assert_eq!(root(&fresh), first.root);
+    assert!(fresh.index.publications_at(&second.root).is_none());
+    drop(follower);
+    if let Some(dir) = dir {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn replay_does_not_cross_explicit_origin() {
+    replay_reorg_before_explicit_origin(false).await;
+}
+
+#[tokio::test]
+async fn reopened_replay_does_not_cross_explicit_origin() {
+    replay_reorg_before_explicit_origin(true).await;
+}
+
+#[test]
+fn version_six_replay_state_is_refused_without_changing_files() {
+    fn files(dir: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut result = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                result.extend(files(&path));
+            } else {
+                result.insert(path.clone(), std::fs::read(path).unwrap());
+            }
+        }
+        result
+    }
+    let dir = std::env::temp_dir().join(format!("glass-replay-v6-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let config = LedgerConfig {
+        consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
+        scan_start_height: Some(100),
+        publisher: Some(test_publisher().public()),
+        validator: Some(validator_key(5).public()),
+        ..LedgerConfig::new(8)
+    };
+    let mut old_config = config;
+    old_config.consensus.version = 6;
+    let mut old = Ledger::<Pruned>::open(old_config, dir.clone()).unwrap();
+    old.start_trail(&[Cursor {
+        height: 99,
+        block_hash: [99; 32],
+    }])
+    .unwrap();
+    drop(old);
+    // The ledger refusal must also leave its publisher source records alone.
+    std::fs::write(dir.join("bundles.jsonl"), b"audit-log-sentinel\n").unwrap();
+    std::fs::write(dir.join("queue.bin"), b"pending-queue-sentinel").unwrap();
+    let before = files(&dir);
+    let error = Ledger::<Pruned>::open(config, dir.clone())
+        .err()
+        .expect("version 6 history requires a fresh ledger");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("consensus"), "{error}");
+    assert_eq!(files(&dir), before);
+    std::fs::remove_dir_all(dir).unwrap();
+}

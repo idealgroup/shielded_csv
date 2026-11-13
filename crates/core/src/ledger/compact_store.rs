@@ -32,7 +32,6 @@ use crate::hash::KeccakSmtHasher;
 
 /// A leaf with the hash its chain starts from, so reading a node above it
 /// does not hash again.
-#[derive(Clone)]
 struct Leaf {
     value: H256,
     /// `hash_base_node(0, parent_path(0), value)`: the one hash the crate's
@@ -42,7 +41,6 @@ struct Leaf {
 
 /// A branch with two non-zero children, and the hash the chain above it
 /// starts from.
-#[derive(Clone)]
 struct Fork {
     node: BranchNode,
     /// The branch's merged value, which is a plain hash since neither child
@@ -54,7 +52,7 @@ struct Fork {
     base: H256,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct CompactStore {
     leaves: BTreeMap<H256, Leaf>,
     /// Only branches whose two children are both non-zero.

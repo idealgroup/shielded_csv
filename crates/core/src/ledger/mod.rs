@@ -61,9 +61,7 @@ use crate::claim::sigil::Nullifier;
 use crate::claim::sigil::Sigil;
 use crate::claim::sigil::{Bundle, decode_bundle};
 use crate::hash::Digest;
-use crate::ledger::accumulator::{
-    Accumulator, InclusionAccumulator, NonInclusionAccumulator, RemovableAccumulator,
-};
+use crate::ledger::accumulator::{Accumulator, InclusionAccumulator, NonInclusionAccumulator};
 use crate::ledger::batch::{Batch, L2Block};
 use crate::ledger::block_log::{BlockLog, BlockLogCheckpoint};
 use crate::ledger::block_tree::BlockTreeProof;
@@ -1509,13 +1507,19 @@ impl<I: SigilStore> Ledger<I> {
     }
 
     fn prospective_root(&self, height: u32, records: &[SigilRecord]) -> StateRoot {
-        let mut smt = self.window.smt().clone();
-        for nullifier in self.leaving_window() {
-            smt.remove(&key_of(&nullifier.0));
-        }
-        smt.batch_append(records.iter().map(|record| record.nullifier.0));
+        let removals = self
+            .leaving_window()
+            .into_iter()
+            .map(|nullifier| (key_of(&nullifier.0), crate::hash::ZERO_DIGEST));
+        let additions = records
+            .iter()
+            .map(|record| (key_of(&record.nullifier.0), record.nullifier.0));
+        let smt_root = self
+            .window
+            .smt()
+            .root_after_updates(removals.chain(additions));
         let leaves: Vec<Digest> = records.iter().map(SigilRecord::inclusion_leaf).collect();
-        let leaf = history_leaf(height, &smt.get_root(), &block_tree::root(&leaves));
+        let leaf = history_leaf(height, &smt_root, &block_tree::root(&leaves));
         StateRoot(self.window.history().peaks().append(&leaf).root())
     }
 
@@ -3081,35 +3085,39 @@ mod tests {
     /// must reject old-root data before restoration can trim its crash tail.
     #[test]
     fn old_root_consensus_is_refused_before_restoring_same_format_files() {
-        let dir = std::env::temp_dir().join("scsv_old_root_consensus_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        let config = LedgerConfig::new(4);
-        let old_config = LedgerConfig {
-            consensus: Consensus {
-                version: 2,
-                ..config.consensus
-            },
-            ..config
-        };
-        Ledger::<Archival>::open_for_testing(old_config, dir.clone())
-            .unwrap()
-            .commit_block(1, [1; 32], [block(&[1])])
-            .unwrap();
-        let path = dir.join("history/mmr_nodes");
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap()
-            .write_all(&[0xaa; 17])
-            .unwrap();
-        let before = std::fs::read(&path).unwrap();
-        let Err(error) = Ledger::<Archival>::open_for_testing(config, dir.clone()) else {
-            panic!("consensus-2 data must not reopen under count-bound roots");
-        };
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("under consensus"));
-        assert_eq!(std::fs::read(path).unwrap(), before);
-        std::fs::remove_dir_all(dir).unwrap();
+        // Published versions 7 and 8 share this store shape; the version
+        // guard must run before opening files can trim a crash tail.
+        for version in [2, 7, 8] {
+            let dir = std::env::temp_dir().join(format!("scsv_old_root_consensus_test_{version}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            let config = LedgerConfig::new(4);
+            let old_config = LedgerConfig {
+                consensus: Consensus {
+                    version,
+                    ..config.consensus
+                },
+                ..config
+            };
+            Ledger::<Archival>::open_for_testing(old_config, dir.clone())
+                .unwrap()
+                .commit_block(1, [1; 32], [block(&[1])])
+                .unwrap();
+            let path = dir.join("history/mmr_nodes");
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(&[0xaa; 17])
+                .unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let Err(error) = Ledger::<Archival>::open_for_testing(config, dir.clone()) else {
+                panic!("older consensus data must not reopen under the current rules");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("under consensus"));
+            assert_eq!(std::fs::read(path).unwrap(), before);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -3491,6 +3499,21 @@ mod tests {
             let block = sequence(&mut source, &[sigil]);
             follower.apply_block(&block).unwrap();
             assert_eq!(follower.root(), source.root());
+        }
+    }
+
+    #[test]
+    fn carried_root_preview_reinserts_nullifiers_expiring_in_the_same_block() {
+        use crate::testing::sigil_anchored;
+        let config = sequenced_config(2);
+        let mut source = Ledger::<Archival>::new(config);
+        let mut follower = Ledger::<Archival>::new(config);
+        for i in 0..8 {
+            let sigil = sigil_anchored(i % 2 + 1, source.root());
+            let block = sequence(&mut source, &[sigil]);
+            follower.apply_block(&block).unwrap();
+            assert_eq!(follower.root(), source.root());
+            assert!(follower.window.is_spent(&sigil.nullifier()));
         }
     }
 

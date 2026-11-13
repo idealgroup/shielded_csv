@@ -1860,33 +1860,37 @@ async fn a_conflicting_sigil_at_the_publisher_is_an_error() {
 async fn a_publisher_on_another_consensus_is_refused() {
     let nodes = Nodes::start().await;
     let (alice, _) = nodes.wallet().await;
-    let theirs = Consensus {
-        version: CONSENSUS_VERSION + 1,
-        ..CONSENSUS
-    };
-    let (url, hits) = stub_publisher(theirs, axum::http::StatusCode::OK, "").await;
-    let storage = MemoryStorage::new();
-    storage.save(&alice.wallet().to_keyfile()).await.unwrap();
-    let mut alice = WalletService::open(
-        Network {
-            publisher: url,
-            ..nodes.network.clone()
-        },
-        ReqwestTransport::shared(),
-        Box::new(storage),
-    )
-    .await
-    .unwrap();
-    alice.mint(Value(10)).await.unwrap();
-    let to = PaymentRequest::new(Chain::Local, alice.address());
-    alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
-    assert!(matches!(
-        alice.publish().await,
-        Err(Error::OtherConsensus(ConsensusMismatch { ours, theirs: served }))
-            if ours == CONSENSUS && served == theirs
-    ));
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert!(alice.ratchet_pending());
+    // The old prepared-payment and withdrawal networks must not receive
+    // this wallet's signed publication, despite their still-valid HTTP shape.
+    for version in [7, 8, CONSENSUS_VERSION + 1] {
+        let theirs = Consensus {
+            version,
+            ..CONSENSUS
+        };
+        let (url, hits) = stub_publisher(theirs, axum::http::StatusCode::OK, "").await;
+        let storage = MemoryStorage::new();
+        storage.save(&alice.wallet().to_keyfile()).await.unwrap();
+        let mut alice = WalletService::open(
+            Network {
+                publisher: url,
+                ..nodes.network.clone()
+            },
+            ReqwestTransport::shared(),
+            Box::new(storage),
+        )
+        .await
+        .unwrap();
+        alice.mint(Value(10)).await.unwrap();
+        let to = PaymentRequest::new(Chain::Local, alice.address());
+        alice.create_outgoing_coin(&to, Value(1)).await.unwrap();
+        assert!(matches!(
+            alice.publish().await,
+            Err(Error::OtherConsensus(ConsensusMismatch { ours, theirs: served }))
+                if ours == CONSENSUS && served == theirs
+        ));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(alice.ratchet_pending());
+    }
 }
 
 /// A wallet configured for another consensus than the nodes' is refused
