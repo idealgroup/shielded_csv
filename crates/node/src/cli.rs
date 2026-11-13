@@ -2029,28 +2029,18 @@ mod tests {
             ..LedgerConfig::new(200)
         });
         let first = source
-            .sequence_block(test_publisher().public(), &[sigil(1)], &validator)
+            .sequence_block(&test_publisher(), &[sigil(1)], &validator)
             .unwrap();
         let second = source
-            .sequence_block(test_publisher().public(), &[sigil(2)], &validator)
+            .sequence_block(&test_publisher(), &[sigil(2)], &validator)
             .unwrap();
         let bad = L2Block {
             sigils: vec![sigil(99)],
             ..second.clone()
         };
-        da.mine(vec![Batch { blocks: vec![bad] }.encode()]);
-        da.mine(vec![
-            Batch {
-                blocks: vec![second.clone()],
-            }
-            .encode(),
-        ]);
-        da.mine(vec![
-            Batch {
-                blocks: vec![first],
-            }
-            .encode(),
-        ]);
+        da.mine(vec![Batch::encode_blocks(&[bad])]);
+        da.mine(vec![Batch::encode_blocks(std::slice::from_ref(&second))]);
+        da.mine(vec![Batch::encode_blocks(&[first])]);
         for _ in 0..200 {
             if let Some(landed) = follower.index.publications_at(&second.root)
                 && landed.height == 1

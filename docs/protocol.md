@@ -244,14 +244,18 @@ Under validator sequencing the validator posts its ledger blocks to the DA
 layer in batches (`crates/core/src/ledger/batch.rs`; **protocol format**):
 
 ```
-batch = 0xc2 ‖ count u16 ‖ block ×count
-block = ordinal u64 ‖ publisher 32 ‖ n u16 ‖ sigil ×n ‖ root 32 ‖ sig 64
+batch = first_ordinal u64 ‖ (len u32 ‖ bundle ‖ validator_sig 64)+
 ```
 
-Integers are little-endian, each sigil is in its 160-byte `canonical_bytes`
-form, and `sig` is the validator's root signature over `root`. The encoding is
-unique: at least one block, ordinals consecutive, every block non-empty,
-nothing trailing. A block's ordinal is also its height under this mode.
+Integers are little-endian. Each block is carried as a bundle in its
+[bundle encoding](#what-a-client-posts) (`encode_bundle`), anchor-grouped and signed by the publisher,
+with `len` its byte length. Block `i` has ordinal `first_ordinal + i`, which
+is also its height under this mode. `validator_sig` is the validator's
+signature over the root after the block. The root is not carried: a follower
+computes it by applying the block, then checks the signature. A block's sigils
+are therefore in publication order (anchor, then nullifier), since a bundle
+requires it. The encoding is unique: at least one block, each bundle in its
+unique form, nothing trailing.
 
 ## Payment requests
 

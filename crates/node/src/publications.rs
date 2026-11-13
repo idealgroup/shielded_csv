@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use crate::rpc::parse_nullifier;
 use glass_core::claim::sigil::decode_bundle;
 use glass_core::hash::{Digest, hash_bytes};
-use glass_core::ledger::batch::{Batch, L2Block};
+use glass_core::ledger::batch::{Batch, CarriedBlock};
 use glass_core::ledger::sigil_log::SigilRecord;
 use glass_core::ledger::{Ledger, SigilStore, StateRoot};
 use glass_core::parameters::Sequencing;
@@ -47,7 +47,7 @@ pub trait PublicationLedger {
     }
     fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot>;
     fn complete_block_records(&self, root: &StateRoot, records: &[SigilRecord]) -> bool;
-    fn contains_l2_block(&self, block: &L2Block) -> bool;
+    fn carried_block_root(&self, block: &CarriedBlock) -> Option<StateRoot>;
 }
 
 impl<I: SigilStore> PublicationLedger for Ledger<I> {
@@ -68,8 +68,8 @@ impl<I: SigilStore> PublicationLedger for Ledger<I> {
         Ledger::complete_block_records(self, root, records)
     }
 
-    fn contains_l2_block(&self, block: &L2Block) -> bool {
-        Ledger::contains_l2_block(self, block)
+    fn carried_block_root(&self, block: &CarriedBlock) -> Option<StateRoot> {
+        Ledger::carried_block_root(self, block)
     }
 }
 
@@ -139,10 +139,11 @@ impl PublishedBlock {
                     batch
                         .blocks
                         .iter()
-                        .filter(|block| ledger.contains_l2_block(block))
-                        .flat_map(|block| {
-                            block.sigils.iter().map(|sigil| {
-                                (SigilRecord::of(sigil, block.publisher), Some(block.root))
+                        .filter_map(|block| Some((block, ledger.carried_block_root(block)?)))
+                        .flat_map(|(block, root)| {
+                            let bundle = &block.bundle;
+                            bundle.sigils.iter().map(move |sigil| {
+                                (SigilRecord::of(sigil, bundle.publisher), Some(root))
                             })
                         })
                         .collect()
@@ -675,8 +676,8 @@ mod tests {
                 == records
         }
 
-        fn contains_l2_block(&self, _: &L2Block) -> bool {
-            false
+        fn carried_block_root(&self, _: &CarriedBlock) -> Option<StateRoot> {
+            None
         }
     }
 
@@ -1067,18 +1068,15 @@ mod tests {
         let mut ledger = ledger(Sequencing::Validator);
         let block = ledger
             .sequence_block(
-                test_publisher().public(),
+                &test_publisher(),
                 &[sigil(1), sigil(2)],
                 &glass_core::testing::test_validator(),
             )
             .unwrap();
-        let partial = Batch {
-            blocks: vec![L2Block {
-                sigils: vec![block.sigils[0]],
-                ..block.clone()
-            }],
-        }
-        .encode();
+        let partial = Batch::encode_blocks(&[glass_core::testing::rebundled(
+            &block,
+            vec![block.sigils[0]],
+        )]);
         assert!(
             PublishedBlock::scanned(
                 10,
@@ -1100,10 +1098,7 @@ mod tests {
             .is_empty()
         );
 
-        let payload = Batch {
-            blocks: vec![block.clone()],
-        }
-        .encode();
+        let payload = Batch::encode_blocks(std::slice::from_ref(&block));
         let index = PublicationIndex::default();
         for indexed in PublishedBlock::scanned(
             11,
@@ -1155,15 +1150,12 @@ mod tests {
         let mut ledger = ledger(Sequencing::Validator);
         let block = ledger
             .sequence_block(
-                test_publisher().public(),
+                &test_publisher(),
                 &[sigil(1)],
                 &glass_core::testing::test_validator(),
             )
             .unwrap();
-        let payload = Batch {
-            blocks: vec![block.clone()],
-        }
-        .encode();
+        let payload = Batch::encode_blocks(std::slice::from_ref(&block));
         let index = PublicationIndex::open(&dir).unwrap();
         for indexed in PublishedBlock::scanned(
             10,
@@ -1307,14 +1299,11 @@ mod tests {
             let sigil = sigil_anchored(i, source.root());
             blocks.push(
                 source
-                    .sequence_block(test_publisher().public(), &[sigil], &test_validator())
+                    .sequence_block(&test_publisher(), &[sigil], &test_validator())
                     .unwrap(),
             );
         }
-        let payload = Batch {
-            blocks: blocks.clone(),
-        }
-        .encode();
+        let payload = Batch::encode_blocks(&blocks);
         let dir = std::env::temp_dir().join(format!("glass-pruned-index-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut ledger = Ledger::<Pruned>::open(config, dir.clone()).unwrap();
@@ -1334,9 +1323,8 @@ mod tests {
                 );
                 assert!(index.publications_at(&block.root).is_some());
             }
-            let mut forged = blocks[0].clone();
-            forged.sigils = vec![sigil(999)];
-            assert!(!ledger.contains_l2_block(&forged));
+            let forged = glass_core::testing::rebundled(&blocks[0], vec![sigil(999)]);
+            assert_eq!(ledger.carried_block_root(&(&forged).into()), None);
             drop(ledger);
             ledger = Ledger::<Pruned>::open(config, dir.clone()).unwrap();
         }

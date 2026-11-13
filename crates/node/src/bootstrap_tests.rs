@@ -682,15 +682,10 @@ async fn the_deployed_l2_origin_rebuilds_batches_after_a_data_reset() {
         ..LedgerConfig::new(8)
     });
     let first = sequencer
-        .sequence_block(test_publisher().public(), &[sigil(600)], &key)
+        .sequence_block(&test_publisher(), &[sigil(600)], &key)
         .unwrap();
     let da = MemoryDa::default();
-    da.mine(vec![
-        Batch {
-            blocks: vec![first],
-        }
-        .encode(),
-    ]);
+    da.mine(vec![Batch::encode_blocks(&[first])]);
     let initial = build_services(&cfg, da.clone()).unwrap();
     start_scan(&initial, &da).await.unwrap();
     caught_up(&initial, &da).await;
@@ -701,17 +696,12 @@ async fn the_deployed_l2_origin_rebuilds_batches_after_a_data_reset() {
     std::fs::remove_dir_all(&dir).unwrap();
     let second = sequencer
         .sequence_block(
-            test_publisher().public(),
+            &test_publisher(),
             &[sigil_anchored(601, sequencer.root())],
             &key,
         )
         .unwrap();
-    da.mine(vec![
-        Batch {
-            blocks: vec![second],
-        }
-        .encode(),
-    ]);
+    da.mine(vec![Batch::encode_blocks(&[second])]);
     let rebuilt = build_services(&cfg, da.clone()).unwrap();
     start_scan(&rebuilt, &da).await.unwrap();
     caught_up(&rebuilt, &da).await;
@@ -758,29 +748,19 @@ async fn a_replay_keeps_shallow_reorg_recovery_after_the_source_ages_out() {
         ..LedgerConfig::new(8)
     });
     let first = source
-        .sequence_block(test_publisher().public(), &[sigil(700)], &validator_key(5))
+        .sequence_block(&test_publisher(), &[sigil(700)], &validator_key(5))
         .unwrap();
     let second = source
-        .sequence_block(test_publisher().public(), &[sigil(701)], &validator_key(5))
+        .sequence_block(&test_publisher(), &[sigil(701)], &validator_key(5))
         .unwrap();
     for _ in 0..10 {
         da.mine(vec![]);
     }
-    da.mine(vec![
-        Batch {
-            blocks: vec![second],
-        }
-        .encode(),
-    ]);
+    da.mine(vec![Batch::encode_blocks(&[second])]);
     for _ in 11..100 {
         da.mine(vec![]);
     }
-    da.mine(vec![
-        Batch {
-            blocks: vec![first],
-        }
-        .encode(),
-    ]);
+    da.mine(vec![Batch::encode_blocks(&[first])]);
     let services = build_services(&cfg, da.clone()).unwrap();
     // Drive commits directly so the test can interrupt precisely when
     // replay rewinds to the old, long-expired DA source.
@@ -924,14 +904,9 @@ async fn too_late_follower_origin_reports_the_missing_first_block() {
     });
     for i in 1..=2 {
         let block = source
-            .sequence_block(cfg.publisher_key, &[sigil(i)], &validator_key(5))
+            .sequence_block(&test_publisher(), &[sigil(i)], &validator_key(5))
             .unwrap();
-        da.mine(vec![
-            Batch {
-                blocks: vec![block],
-            }
-            .encode(),
-        ]);
+        da.mine(vec![Batch::encode_blocks(&[block])]);
     }
     let services = build_services(&cfg, da.clone()).unwrap();
     start_scan(&services, &da).await.unwrap();
@@ -959,28 +934,18 @@ async fn copied_future_block_before_genesis_does_not_stop_a_follower() {
         ..LedgerConfig::new(8)
     });
     let first = source
-        .sequence_block(cfg.publisher_key, &[sigil(901)], &validator_key(5))
+        .sequence_block(&test_publisher(), &[sigil(901)], &validator_key(5))
         .unwrap();
     let copied = glass_core::ledger::batch::L2Block {
         ordinal: 99,
         ..first.clone()
     };
-    da.mine(vec![
-        Batch {
-            blocks: vec![copied],
-        }
-        .encode(),
-    ]);
+    da.mine(vec![Batch::encode_blocks(&[copied])]);
     let services = build_services(&cfg, da.clone()).unwrap();
     start_scan(&services, &da).await.unwrap();
     caught_up(&services, &da).await;
     assert_eq!(root(&services), StateRoot::genesis());
-    da.mine(vec![
-        Batch {
-            blocks: vec![first],
-        }
-        .encode(),
-    ]);
+    da.mine(vec![Batch::encode_blocks(&[first])]);
     caught_up(&services, &da).await;
     assert_eq!(root(&services), source.root());
 }
@@ -1022,29 +987,19 @@ async fn deferred_replay_reconciles_a_reorg_above_its_rewound_cursor() {
             ..LedgerConfig::new(8)
         });
         let first = source
-            .sequence_block(cfg.publisher_key, &[sigil(1901)], &validator_key(5))
+            .sequence_block(&test_publisher(), &[sigil(1901)], &validator_key(5))
             .unwrap();
         let second = source
-            .sequence_block(cfg.publisher_key, &[sigil(1902)], &validator_key(5))
+            .sequence_block(&test_publisher(), &[sigil(1902)], &validator_key(5))
             .unwrap();
         for _ in 0..10 {
             memory.mine(vec![]);
         }
-        memory.mine(vec![
-            Batch {
-                blocks: vec![second.clone()],
-            }
-            .encode(),
-        ]);
+        memory.mine(vec![Batch::encode_blocks(std::slice::from_ref(&second))]);
         for _ in 11..100 {
             memory.mine(vec![]);
         }
-        memory.mine(vec![
-            Batch {
-                blocks: vec![first.clone()],
-            }
-            .encode(),
-        ]);
+        memory.mine(vec![Batch::encode_blocks(std::slice::from_ref(&first))]);
         let old_hash = memory.block_hash(100).await.unwrap().unwrap();
         let mut services = build_services(&cfg, da.clone()).unwrap();
         start_scan(&services, &da).await.unwrap();
@@ -1229,20 +1184,15 @@ async fn a_reorg_ending_at_the_fork_services_ready_replay_without_a_new_da_block
         ..LedgerConfig::new(8)
     });
     source
-        .sequence_block(cfg.publisher_key, &[sigil(1991)], &validator_key(5))
+        .sequence_block(&test_publisher(), &[sigil(1991)], &validator_key(5))
         .unwrap();
     let future = source
-        .sequence_block(cfg.publisher_key, &[sigil(1992)], &validator_key(5))
+        .sequence_block(&test_publisher(), &[sigil(1992)], &validator_key(5))
         .unwrap();
     for _ in 0..10 {
         da.mine(vec![]);
     }
-    da.mine(vec![
-        Batch {
-            blocks: vec![future],
-        }
-        .encode(),
-    ]);
+    da.mine(vec![Batch::encode_blocks(&[future])]);
     for _ in 11..=100 {
         da.mine(vec![]);
     }
@@ -1353,26 +1303,16 @@ async fn replay_reorg_before_explicit_origin(restart: bool) {
         ..LedgerConfig::new(8)
     });
     let first = source
-        .sequence_block(cfg.publisher_key, &[sigil(81001)], &validator_key(5))
+        .sequence_block(&test_publisher(), &[sigil(81001)], &validator_key(5))
         .unwrap();
     let second = source
-        .sequence_block(cfg.publisher_key, &[sigil(81002)], &validator_key(5))
+        .sequence_block(&test_publisher(), &[sigil(81002)], &validator_key(5))
         .unwrap();
     for _ in 0..100 {
         da.mine(vec![]);
     }
-    da.mine(vec![
-        Batch {
-            blocks: vec![second.clone()],
-        }
-        .encode(),
-    ]);
-    da.mine(vec![
-        Batch {
-            blocks: vec![first.clone()],
-        }
-        .encode(),
-    ]);
+    da.mine(vec![Batch::encode_blocks(std::slice::from_ref(&second))]);
+    da.mine(vec![Batch::encode_blocks(std::slice::from_ref(&first))]);
     let mut follower = build_services(&cfg, da.clone()).unwrap();
     start_scan(&follower, &da).await.unwrap();
     let mut scanner = da.scanner(100);
@@ -1410,18 +1350,8 @@ async fn replay_reorg_before_explicit_origin(restart: bool) {
     da.reorg(90);
     for height in 91..=101 {
         let payloads = match height {
-            92 => vec![
-                Batch {
-                    blocks: vec![second.clone()],
-                }
-                .encode(),
-            ],
-            100 => vec![
-                Batch {
-                    blocks: vec![first.clone()],
-                }
-                .encode(),
-            ],
+            92 => vec![Batch::encode_blocks(std::slice::from_ref(&second))],
+            100 => vec![Batch::encode_blocks(std::slice::from_ref(&first))],
             _ => vec![],
         };
         da.mine(payloads);

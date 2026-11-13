@@ -12,7 +12,7 @@ const RECONCILE_ABOVE_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM batches WHERE m
 const RECONCILE_ANY_QUERY: &str =
     "SELECT EXISTS(SELECT 1 FROM batches WHERE max_landing IS NOT NULL)";
 
-const INDEX_FORMAT: u32 = 3;
+const INDEX_FORMAT: u32 = 4;
 
 pub(super) struct Index(Connection);
 fn io<T>(result: rusqlite::Result<T>) -> io::Result<T> {
@@ -132,7 +132,8 @@ impl Index {
                             |r| r.get(0),
                         )
                         .optional())?;
-                    if held.as_deref() != Some(block.encode().as_slice()) {
+                    let held = held.as_deref().and_then(L2Block::decode);
+                    if held.as_ref().map(CarriedBlock::from) != Some(block.clone()) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "batch missing or conflicting sequenced record",
@@ -273,15 +274,16 @@ impl Index {
             .prepare("SELECT body FROM blocks WHERE batch IS NULL ORDER BY ordinal LIMIT 2048")
             .expect("publisher unposted query");
         let mut blocks = Vec::new();
-        let mut bytes = 3;
+        let mut bytes = Batch::encoded_len::<L2Block>(&[]);
         let mut rows = stmt.query([]).expect("publisher unposted rows");
         while let Some(row) = rows.next().expect("publisher unposted read") {
             let body: Vec<u8> = row.get(0).expect("publisher unposted body");
-            if bytes + body.len() > MAX_BATCH_BYTES && !blocks.is_empty() {
+            let block = L2Block::decode(&body).expect("indexed block");
+            if bytes + block.carried_len() > MAX_BATCH_BYTES && !blocks.is_empty() {
                 break;
             }
-            bytes += body.len();
-            blocks.push(L2Block::decode(&body).expect("indexed block"));
+            bytes += block.carried_len();
+            blocks.push(block);
         }
         blocks
     }

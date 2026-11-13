@@ -315,7 +315,7 @@ impl<H: Clone + PartialEq + Serialize + serde::de::DeserializeOwned> Mode<H> {
                     return None;
                 }
                 let blocks = index.unposted();
-                (!blocks.is_empty()).then(|| Batch { blocks }.encode())
+                (!blocks.is_empty()).then(|| Batch::encode_blocks(&blocks))
             }
             Self::Validator {
                 storage: ValidatorStorage::Memory(history),
@@ -332,7 +332,7 @@ impl<H: Clone + PartialEq + Serialize + serde::de::DeserializeOwned> Mode<H> {
                         break;
                     }
                 }
-                Some(Batch { blocks }.encode())
+                Some(Batch::encode_blocks(&blocks))
             }
             _ => None,
         }
@@ -431,7 +431,7 @@ fn apply_memory<H>(
                     let Some((held, batch_index)) = signed.sequenced.get_mut(&block.ordinal) else {
                         return Err(invalid("batch missing its sequenced log record"));
                     };
-                    if held.as_ref() != block {
+                    if CarriedBlock::from(held.as_ref()) != *block {
                         return Err(invalid("batch conflicts with sequenced log record"));
                     }
                     bodies.push(held.clone());

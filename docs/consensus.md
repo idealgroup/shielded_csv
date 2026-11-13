@@ -226,16 +226,20 @@ config:
   a reveal transaction, whose witness contains the batch bytes. Under this mode
   `Ledger::ingest_block` reads payloads as batches and ignores bundles. It
   replays blocks in ordinal order (`Ledger::apply_block`), skipping one it
-  already has and refusing one whose
-  root the pinned validator (`LedgerConfig::validator`, `[validator] pubkey`)
-  did not sign, whose publisher is not the pinned one, or that holds a sigil
-  the rules reject. It computes the resulting root before appending anything;
-  a body that does not reproduce the signed root is rejected without changing
-  the ledger or stopping the scan. A root signature alone does not authenticate
-  a separately supplied block body.
+  already has. A batch carries each block as its publisher's signed bundle and
+  the validator's signature, but not the root (see
+  [batches](protocol.md#batches)). The node refuses a block whose bundle the
+  pinned publisher did not sign or that holds a sigil the rules reject. It
+  then computes the resulting root before appending anything, and rejects the
+  block unless the pinned validator (`LedgerConfig::validator`,
+  `[validator] pubkey`) signed that root. A rejected body leaves the ledger
+  unchanged and does not stop the scan. A root signature alone does not
+  authenticate a separately supplied block body.
 
   Blocks that arrive before their predecessors record their earliest DA source,
-  without retaining candidate bodies in an acceptance cache. Eligible blocks
+  without retaining candidate bodies in an acceptance cache. Their root cannot
+  be computed yet, so only the publisher's bundle signature is checked before
+  deferral; the validator's signature is checked when the block is replayed. Eligible blocks
   are checked in payload order for the entire DA block before a deferred-source
   replay begins. A restart can trigger an extra scan pass but cannot put a
   cached candidate ahead of a later eligible candidate. This rule makes honest
@@ -269,7 +273,7 @@ rely on their pinned validator rather than configuring the scan origin.
 
 Version 4 adds the sequencing mode to the consensus wire identity and the
 validator-batch ingest rule, on top of version 3's counted MMR roots. Both
-sequencing modes report version 9. Earlier-version data directories are
+sequencing modes report version 10. Earlier-version data directories are
 refused (exit 65) and must be rebuilt; wallets and services must run matching
 versions. Hash preimages and MMR root values are unchanged by this version bump.
 
@@ -578,8 +582,10 @@ checks each opening against the permanent history MMR before using its sigil
 root. This allows pruned nodes to index complete L2 batches larger than
 retention, including after a crash/reopen, without retaining their sigils.
 Open requires the checkpointed prefix, refuses missing/short files, and
-truncates uncheckpointed tails. Sidecar format 21 and consensus version 9 refuse
-older data. Version 5 introduced the DA-order candidate-selection rule; version 6 added
+truncates uncheckpointed tails. Sidecar format 21 and consensus version 10 refuse
+older data. Version 10 changed the batch format to carry each block as a signed
+bundle without its root; the publisher index is format 4, and publisher logs
+written before it cannot be replayed. Version 5 introduced the DA-order candidate-selection rule; version 6 added
 durable replay-chain context and stable publication ordinals to persisted node
 state. Version 9 enforces the explicit scan origin during deferred replay and
 refuses earlier histories, which may already contain pre-origin publications.

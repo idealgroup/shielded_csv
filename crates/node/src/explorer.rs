@@ -37,8 +37,8 @@
 //!   decoded. A bundle: `{ kind: "bundle", carrier, framing, publisher,
 //!   signature, groups: [{ anchor, count, sigils: [{ nullifier, commitment,
 //!   anchor, signature }] }], bytes }`; a batch: `{ kind: "batch", carrier,
-//!   framing, tag, count, blocks: [<block>], bytes }`, each block
-//!   `{ ordinal, publisher, count, sigils, root, signature }`. Hex
+//!   framing, count, blocks: [<block>], bytes }`, each block
+//!   `{ ordinal, publisher, bundle_signature, groups, signature }`. Hex
 //!   throughout. `carrier` is `annex` or `witness`; `framing` the parts
 //!   around the payload in transaction order (see `da::annex::FramingPart`);
 //!   `bytes` the annex's or the leaf script's length. On Mutinynet read from
@@ -74,7 +74,7 @@ use crate::publisher::server::SharedPublisher;
 use crate::publisher::{Posting, SequencedBlock};
 use glass_core::claim::sigil::{Sigil, anchor_groups, decode_bundle};
 use glass_core::ledger::SigilStore;
-use glass_core::ledger::batch::{BATCH_TAG, Batch, L2Block};
+use glass_core::ledger::batch::{Batch, CarriedBlock, L2Block};
 use glass_core::parameters::Sequencing;
 
 const DEFAULT_LIMIT: usize = 20;
@@ -547,7 +547,7 @@ struct BundleView {
     bytes: usize,
 }
 
-/// One block inside a batch, laid out as it is encoded there.
+/// A sequenced block, with the root its signature is over.
 #[derive(Serialize)]
 struct BlockView {
     ordinal: u64,
@@ -571,16 +571,47 @@ impl From<&L2Block> for BlockView {
     }
 }
 
+/// One block inside a batch, laid out as it is encoded there: a bundle and
+/// the validator's signature. The root is not carried.
+#[derive(Serialize)]
+struct CarriedBlockView {
+    ordinal: u64,
+    publisher: String,
+    bundle_signature: String,
+    groups: Vec<GroupView>,
+    signature: String,
+}
+
+impl From<&CarriedBlock> for CarriedBlockView {
+    fn from(block: &CarriedBlock) -> Self {
+        Self {
+            ordinal: block.ordinal,
+            publisher: hex::encode(block.bundle.publisher.to_bytes()),
+            bundle_signature: hex::encode(block.bundle.sig.0.serialize()),
+            groups: group_views(&block.bundle.sigils),
+            signature: hex::encode(block.signature.serialize()),
+        }
+    }
+}
+
+fn group_views(sigils: &[Sigil]) -> Vec<GroupView> {
+    anchor_groups(sigils)
+        .map(|group| GroupView {
+            anchor: hex::encode(group[0].anchor),
+            count: group.len(),
+            sigils: group.iter().map(SigilView::from).collect(),
+        })
+        .collect()
+}
+
 #[derive(Serialize)]
 struct BatchView {
     verification: &'static str,
     kind: &'static str,
     carrier: Carrier,
     framing: Vec<FramingPart>,
-    /// The batch tag, hex.
-    tag: String,
     count: usize,
-    blocks: Vec<BlockView>,
+    blocks: Vec<CarriedBlockView>,
     bytes: usize,
 }
 
@@ -604,7 +635,9 @@ async fn bundle(State(state): State<ExplorerState>, Path(txid): Path<String>) ->
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
     };
-    if let Some(bundle) = decode_bundle(&carried.payload) {
+    if state.sequencing == Sequencing::L1
+        && let Some(bundle) = decode_bundle(&carried.payload)
+    {
         return Json(BundleView {
             verification: "not_checked",
             kind: "bundle",
@@ -612,26 +645,21 @@ async fn bundle(State(state): State<ExplorerState>, Path(txid): Path<String>) ->
             framing: carried.framing,
             publisher: hex::encode(bundle.publisher.to_bytes()),
             signature: hex::encode(bundle.sig.0.serialize()),
-            groups: anchor_groups(&bundle.sigils)
-                .map(|group| GroupView {
-                    anchor: hex::encode(group[0].anchor),
-                    count: group.len(),
-                    sigils: group.iter().map(SigilView::from).collect(),
-                })
-                .collect(),
+            groups: group_views(&bundle.sigils),
             bytes: carried.bytes,
         })
         .into_response();
     }
-    if let Some(batch) = Batch::decode(&carried.payload) {
+    if state.sequencing == Sequencing::Validator
+        && let Some(batch) = Batch::decode(&carried.payload)
+    {
         return Json(BatchView {
             verification: "not_checked",
             kind: "batch",
             carrier: carried.carrier,
             framing: carried.framing,
-            tag: hex::encode([BATCH_TAG]),
             count: batch.blocks.len(),
-            blocks: batch.blocks.iter().map(BlockView::from).collect(),
+            blocks: batch.blocks.iter().map(CarriedBlockView::from).collect(),
             bytes: carried.bytes,
         })
         .into_response();
@@ -664,7 +692,7 @@ async fn block(State(state): State<ExplorerState>, Path(ordinal): Path<u64>) -> 
         state: entry.state,
         block: BlockView::from(&entry.block),
         txids,
-        bytes: entry.block.encoded_len(),
+        bytes: entry.block.carried_len(),
     })
     .into_response()
 }
@@ -742,11 +770,11 @@ mod tests {
         };
         let mut ledger = Ledger::<Pruned>::new(cfg);
         let first = ledger
-            .sequence_block(test_publisher().public(), &[sigil(1)], &test_validator())
+            .sequence_block(&test_publisher(), &[sigil(1)], &test_validator())
             .unwrap();
         let second = ledger
             .sequence_block(
-                test_publisher().public(),
+                &test_publisher(),
                 &[sigil_anchored(2, ledger.root())],
                 &test_validator(),
             )
@@ -755,10 +783,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let index = PublicationIndex::open(&dir).unwrap();
         for (height, block) in [(1, &first), (2, &second), (3, &first)] {
-            let bytes = Batch {
-                blocks: vec![block.clone()],
-            }
-            .encode();
+            let bytes = Batch::encode_blocks(std::slice::from_ref(block));
             for entry in PublishedBlock::scanned(
                 height,
                 [height as u8; 32],
@@ -843,25 +868,27 @@ mod tests {
             ..LedgerConfig::new(8)
         });
         let mut block = ledger
-            .sequence_block(test_publisher().public(), &[sigil(1)], &test_validator())
+            .sequence_block(&test_publisher(), &[sigil(1)], &test_validator())
             .unwrap();
-        block.root.0 = [99; 32]; // copied signature cannot authenticate this root
-        assert!(block.signed_root(&test_validator().public()).is_none());
-        let payload = Batch {
-            blocks: vec![block],
-        }
-        .encode();
+        // A genuine signature over another block's root: the route does not
+        // check it.
+        block.signature = ledger
+            .sequence_block(&test_publisher(), &[sigil(2)], &test_validator())
+            .unwrap()
+            .signature;
+        let payload = Batch::encode_blocks(&[block]);
         let raw_bundle =
             glass_core::claim::sigil::encode_bundle(&test_publisher().sign(vec![sigil(1)]));
-        for (payload, kind) in [
-            (payload, Some("batch")),
-            (raw_bundle, Some("bundle")),
-            (vec![BATCH_TAG, 0xff, 0xff], None),
+        for (payload, sequencing, kind) in [
+            (payload, Sequencing::Validator, Some("batch")),
+            (raw_bundle.clone(), Sequencing::L1, Some("bundle")),
+            (raw_bundle, Sequencing::Validator, None),
+            (vec![0xff; 3], Sequencing::Validator, None),
         ] {
             let state = ExplorerState {
                 index: PublicationIndex::default(),
                 marker: String::new(),
-                sequencing: Sequencing::Validator,
+                sequencing,
                 scanned: Arc::new(|| Box::pin(async { None })),
                 pending: None,
                 l2: None,

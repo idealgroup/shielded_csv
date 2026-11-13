@@ -1862,7 +1862,7 @@ async fn a_publisher_on_another_consensus_is_refused() {
     let (alice, _) = nodes.wallet().await;
     // The old prepared-payment and withdrawal networks must not receive
     // this wallet's signed publication, despite their still-valid HTTP shape.
-    for version in [7, 8, CONSENSUS_VERSION + 1] {
+    for version in [7, 8, 9, CONSENSUS_VERSION + 1] {
         let theirs = Consensus {
             version,
             ..CONSENSUS

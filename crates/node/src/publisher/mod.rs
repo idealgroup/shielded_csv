@@ -55,7 +55,7 @@ use glass_core::claim::sigil::{
     Nullifier, PublisherKey, Sigil, Signature, decode_bundle, encode_bundle,
 };
 use glass_core::hash::{Digest, hash_bytes};
-use glass_core::ledger::batch::{Batch, L2Block};
+use glass_core::ledger::batch::{Batch, CarriedBlock, L2Block};
 use glass_core::ledger::{
     BlockOutcome, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, SigilStore, share,
 };
@@ -89,8 +89,8 @@ pub const MAX_BATCH_BYTES: usize = 360_000;
 pub const MAX_MEMORY_HISTORY_BYTES: usize = 8 * 1024 * 1024;
 
 const _: () = assert!(
-    3 + glass_core::ledger::batch::BLOCK_OVERHEAD
-        + MAX_BUNDLE_SIGILS * glass_core::claim::sigil::SIGIL_BYTES
+    8 + glass_core::ledger::batch::CARRIED_BLOCK_OVERHEAD
+        + MAX_BUNDLE_SIGILS * glass_core::ledger::batch::CARRIED_SIGIL_BYTES
         <= MAX_BATCH_BYTES
 );
 
@@ -203,14 +203,7 @@ impl Payload {
     fn bytes(&self) -> Vec<u8> {
         match self {
             Self::Bundle(bytes) => bytes.clone(),
-            Self::Batch(blocks) => {
-                let mut bytes = vec![glass_core::ledger::batch::BATCH_TAG];
-                bytes.extend_from_slice(&(blocks.len() as u16).to_le_bytes());
-                for block in blocks {
-                    block.encode_into(&mut bytes);
-                }
-                bytes
-            }
+            Self::Batch(blocks) => Batch::encode_blocks(blocks),
         }
     }
 }
@@ -529,7 +522,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                 )
             })?;
             ledger
-                .apply_block(&block)
+                .apply_block(&CarriedBlock::from(&block))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             applied = true;
         }
@@ -786,7 +779,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         let take = self.queue.len().min(self.config.max_bundle_size);
         let shared = self.validator.clone();
         let mut ledger = shared.lock().unwrap();
-        let block = ledger.sequence_block(self.key.public(), &self.queue[..take], &key);
+        let block = ledger.sequence_block(&self.key, &self.queue[..take], &key);
         if let Some(block) = &block {
             self.record(Event::Sequenced {
                 block: hex::encode(block.encode()),
@@ -2125,10 +2118,12 @@ mod tests {
         let cfg = publisher.validator.lock().unwrap().config().to_owned();
         drop(publisher);
         let mut source = Ledger::<Pruned>::new(cfg);
-        source.apply_block(&first).unwrap();
+        source
+            .apply_block(&glass_core::ledger::batch::CarriedBlock::from(&first))
+            .unwrap();
         let second = source
             .sequence_block(
-                test_publisher().public(),
+                &test_publisher(),
                 &[sigil_anchored(2, first.root)],
                 &test_validator(),
             )

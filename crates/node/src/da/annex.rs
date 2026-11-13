@@ -1341,19 +1341,18 @@ mod tests {
             .into_iter()
             .map(|sigils| {
                 validator
-                    .sequence_block(test_publisher().public(), &sigils, &test_validator())
+                    .sequence_block(&test_publisher(), &sigils, &test_validator())
                     .unwrap()
             })
-            .collect();
-        let batch = Batch { blocks };
-        let payload = batch.encode();
+            .collect::<Vec<_>>();
+        let payload = Batch::encode_blocks(&blocks);
         let (commit, reveal) = offline_da("")
             .build_commit_reveal(&payload, fake_utxos(1))
             .unwrap();
         assert_eq!(extract_payload(&commit), None);
         let recovered = extract_payload(&reveal).unwrap();
         assert_eq!(recovered, payload);
-        assert_eq!(Batch::decode(&recovered), Some(batch));
+        assert_eq!(Batch::decode(&recovered).unwrap().encode(), payload);
         let mut follower = Ledger::<Archival>::new(config);
         assert_eq!(follower.ingest_block(10, [recovered]).accepted, 3);
         assert_eq!(follower.root(), validator.root());
