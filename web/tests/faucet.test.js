@@ -65,9 +65,11 @@ test("real React: welcome-only Get coins submits directly and coalesces clicks",
     assert.equal(app.button("Open faucet"), undefined);
     await app.click("Get coins"); await app.click("Get coins");
     assert.deepEqual(submitted, ["same-wallet"]);
+    assert.equal(app.text().includes("Requesting coins"), false);
+    assert.equal(app.button("Get coins").disabled, true);
     await act(async () => { finish(); await tick(); });
     assert.match(app.text(), /Coin request accepted/);
-    assert.match(app.text(), /existing payment is reused/);
+    assert.match(app.text(), /Delivery is not confirmed/);
     await app.online();
     assert.match(app.text(), /Coin request accepted/);
   } finally { await app.close(); }
@@ -126,5 +128,18 @@ test("real React: failed sign-in is retried by choosing that provider again", as
     await app.click("GitHub");
     assert.equal(requests, 2); assert.equal(app.navigations.length, 1);
     assert.doesNotMatch(app.text(), /Could not start sign-in/);
+  } finally { await app.close(); }
+});
+
+test("real React: proof re-delivery shows no notice and clears an earlier one", async () => {
+  let calls = 0;
+  const app = await harness({ submit: async () => { if (++calls === 1) throw new Error("queue full"); return "redelivering"; } });
+  try {
+    await app.click("Get coins");
+    assert.match(app.text(), /Could not get coins/);
+    await app.click("Get coins");
+    assert.equal(calls, 2);
+    assert.equal(document.querySelector('[role="status"]'), null, "re-delivery leaves no notice");
+    assert.equal(app.button("Get coins").disabled, false);
   } finally { await app.close(); }
 });

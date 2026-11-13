@@ -37,10 +37,16 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onUnava
   };
   return {
     welcome: () => run(async () => {
-      onResult({ title: "Requesting coins…" });
+      onResult(null);
       try {
-        await submit(await request());
-        onResult({ title: "Coin request accepted", description: "Any existing payment is reused. This does not add another welcome." });
+        const status = await submit(await request());
+        // Re-delivery of a delivered proof is silent: Activity already shows it.
+        if (status === "redelivering") return onResult(null);
+        const results = {
+          new: { title: "Welcome payment queued", description: "The faucet has queued your first welcome payment. Coins appear in your balance once the payment completes and its proof arrives." },
+          pending: { title: "Welcome payment pending", description: "Your welcome payment is already under way. No additional payment was created. Coins appear once the payment completes and its proof arrives." },
+        };
+        onResult(results[status] ?? { title: "Coin request accepted", description: "The faucet did not report a payment status. Delivery is not confirmed." });
       } catch (error) {
         if (error?.permanent) onUnavailable(error.reason);
         onResult({ title: "Could not get coins", description: error?.message || "Try Get coins again.", error: true });

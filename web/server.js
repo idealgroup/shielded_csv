@@ -115,8 +115,8 @@ async function welcome(request) {
       body: JSON.stringify({ request }),
       signal: AbortSignal.timeout(5000),
     });
-    if (res.ok) return { welcome: true };
     const answer = await res.json().catch(() => null);
+    if (res.ok) return { welcome: true, ...(["new", "pending", "redelivering"].includes(answer?.payment_status) ? { payment_status: answer.payment_status } : {}) };
     const error = ["empty", "full", "request"].includes(answer?.error)
       ? answer.error : "unavailable";
     return { welcome: false, error };

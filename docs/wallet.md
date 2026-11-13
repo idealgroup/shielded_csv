@@ -751,3 +751,17 @@ a pending payment, or recovers an already Delivered proof. Refusals distinguish
 empty, full, invalid request, disabled service and unavailable service; they do
 not promise a retry will succeed in a minute. Hard request/configuration errors
 hide the welcome action until capabilities are checked again.
+
+Welcome acceptance includes `payment_status`: `new` (newly queued),
+`pending` (already queued, or made with a proof not yet delivered) or
+`redelivering` (delivered, proof re-delivery scheduled). These describe
+admission under the welcome queue lock, not recipient receipt: a made payment
+may still need publication or proof delivery, and courier acceptance does not
+establish that the wallet credited it. The faucet tracks undelivered payees
+from its sent history, refreshed after each payout and delivery pass, so it
+never waits for the wallet. The app server forwards this optional field;
+older servers remain compatible with a neutral acceptance notice.
+
+Get coins status notices do not create Activity transactions. Only wallet
+payment announcements and verified receipts populate payment history; a
+request acceptance or duplicate proof does not create another received entry.

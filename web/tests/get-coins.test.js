@@ -19,13 +19,20 @@ function action(overrides = {}) {
   }) };
 }
 
-test("Get coins submits immediately and acknowledges reuse rather than new funds", async () => {
-  const app = action();
+test("Get coins displays each explicit sender status and handles older servers", async () => {
+  for (const [status, title] of [["new", "Welcome payment queued"], ["pending", "Welcome payment pending"], [undefined, "Coin request accepted"]]) {
+    const app = action({ submit: async () => status });
+    await app.click();
+    assert.equal(app.results.at(-1).title, title);
+    assert.doesNotMatch(app.results.at(-1).description, /If |already received your payment/);
+  }
+});
+
+test("proof recovery stays silent throughout the request", async () => {
+  const app = action({ submit: async () => "redelivering" });
   await app.click();
-  assert.deepEqual(app.submitted, ["saved-wallet-address"]);
+  assert.deepEqual(app.results, [null, null]);
   assert.deepEqual(app.busy, [true, false]);
-  assert.match(app.results.at(-1).description, /existing payment is reused/);
-  assert.doesNotMatch(app.results.at(-1).title, /Coins on the way|Welcome coins requested/);
 });
 
 test("rapid clicks share one submission and a later click reuses the same address", async () => {
@@ -38,6 +45,8 @@ test("rapid clicks share one submission and a later click reuses the same addres
   await Promise.resolve();
   await app.click();
   assert.equal(calls, 1);
+  assert.deepEqual(app.results, [null], "a pending request must not show a progress popup");
+  assert.deepEqual(app.busy, [true]);
   finish(); await first;
   await app.click();
   assert.deepEqual(app.submitted, ["saved-wallet-address", "saved-wallet-address"]);
