@@ -2,8 +2,9 @@ const PROVIDERS = new Set(["github", "google", "x"]);
 
 // Discover login and welcome support independently. A missing captcha endpoint
 // must not hide configured login providers, and a status failure must not gate
-// idempotent welcome recovery on balance or queue capacity.
-export async function discoverFaucetActions({ faucet, retry, onProviders, onProvidersError = () => onProviders([]), onWelcome }) {
+// idempotent welcome recovery on balance or queue capacity. `onAmounts` hears
+// what the faucet says it pays, `{ welcome, claim }`, where it says.
+export async function discoverFaucetActions({ faucet, retry, onProviders, onProvidersError = () => onProviders([]), onWelcome, onAmounts = () => {} }) {
   await Promise.all([
     (async () => {
       if (!faucet) return onProviders([]);
@@ -12,6 +13,8 @@ export async function discoverFaucetActions({ faucet, retry, onProviders, onProv
         if (!res.ok) throw new Error();
         const status = await res.json();
         onProviders(Array.isArray(status?.providers) ? [...new Set(status.providers.filter(p => PROVIDERS.has(p)))] : []);
+        const amount = value => (Number.isSafeInteger(value) && value > 0 ? value : null);
+        onAmounts({ welcome: amount(status?.welcome_amount), claim: amount(status?.amount) });
       } catch { onProvidersError(); }
     })(),
     (async () => {
@@ -26,7 +29,9 @@ export async function discoverFaucetActions({ faucet, retry, onProviders, onProv
 
 // One shared in-flight guard covers welcome and provider actions. The wallet's
 // saved request is reused; admission and payment decisions stay on the server.
-export function createFaucetActions({ request, submit, onBusy, onResult, onUnavailable = () => {}, faucet, navigate }) {
+// `onStatus` hears the faucet's own word for an accepted welcome ("new",
+// "pending", "redelivering", or none from an older server).
+export function createFaucetActions({ request, submit, onBusy, onResult, onStatus = () => {}, onUnavailable = () => {}, faucet, navigate }) {
   let busy = false;
   const run = async operation => {
     if (busy) return;
@@ -40,6 +45,7 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onUnava
       onResult(null);
       try {
         const status = await submit(await request());
+        onStatus(status);
         // Re-delivery of a delivered proof is silent: Activity already shows it.
         if (status === "redelivering") return onResult(null);
         const results = {
