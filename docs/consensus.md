@@ -564,7 +564,10 @@ Ephemeral validator publishers reserve space for every admitted queued sigil
 and stop accepting new work before their encoded signed-body history exceeds
 8 MiB. Further new submissions return `507 persistence-required`, an operator
 action rather than a transient backlog. `WalletService::pay` retains the signed
-pending transaction and returns without retrying. Already admitted work can still
+pending transaction and returns without retrying. The browser background
+cycle shares its retry pause
+across tabs and reopen, surfaces the operator-action error, and allows an
+explicit retry of that same pending transaction. Already admitted work can still
 sequence; signed history is never dropped to make room. This is a demo limit: configure a data directory for a network
 that must keep progressing. Persisted validators use the disk index instead.
 The index, audit log and history grow on disk. Watched-batch queries use a partial
@@ -590,6 +593,8 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
+Wallet keyfile format 13 persists the link-refresh cursor, so short sessions
+rotate through old and new transfers fairly.
 
 Fresh validator-sequenced followers require an explicit `scan_start_height`,
 no later than the first batch. A future candidate without block 1 at the tip

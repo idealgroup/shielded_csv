@@ -5,6 +5,7 @@ use glass_node::vrpc as vrpc_server;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use secp256k1::SecretKey;
 
@@ -141,7 +142,13 @@ async fn serve(router: axum::Router) -> String {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("glass-cli-courier-{}-{name}", std::process::id()));
+    // Concurrent test cases share the PID and may request the same store tag.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "glass-cli-courier-{}-{id}-{name}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

@@ -29,6 +29,10 @@ pub struct PublisherStatus {
     pub uniqueness_window: u32,
     /// The publisher's maximum anchor age `A`, in nullifier-bearing blocks.
     pub max_anchor_age: u32,
+    /// The publisher's sequencing mode; absent from a node that predates
+    /// it, which runs L1 sequencing.
+    #[serde(default)]
+    pub sequencing: glass_core::parameters::Sequencing,
 }
 
 /// Errors talking to a publisher.
@@ -63,6 +67,13 @@ impl ClientError {
     /// ahead for the sigil's anchor to stay admissible. Resend it later.
     pub fn is_backlogged(&self) -> bool {
         matches!(self, ClientError::Rejected { status: 429, .. })
+    }
+
+    /// Whether an ephemeral publisher requires operator action to retain more
+    /// signed history. This is permanent capacity exhaustion, not retryable
+    /// congestion; the wallet keeps its pending signed transaction.
+    pub fn is_persistence_required(&self) -> bool {
+        matches!(self, ClientError::Rejected { status: 507, message } if message.starts_with("persistence-required"))
     }
 
     /// Whether the publisher rejected the transaction with
@@ -117,8 +128,10 @@ impl PublisherClient {
     }
 
     /// Submit a transaction to the publisher's `POST /tx` endpoint, returning
-    /// its receipt: the publisher's signature promising the sigil will be
-    /// ingested. The caller verifies it against the pinned publisher key.
+    /// its receipt: a signature promising the sigil will be ingested, by the
+    /// publisher under L1 sequencing and the validator under validator
+    /// sequencing. The caller verifies it against
+    /// [`Network::receipt_key`](crate::service::Network::receipt_key).
     pub async fn submit(&self, tx: &Transaction) -> Result<Signature, ClientError> {
         let res = self
             .http
@@ -156,5 +169,32 @@ impl PublisherClient {
             });
         }
         serde_json::from_slice(&res.body).map_err(|_| ClientError::Malformed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistence_required_is_distinct_from_retryable_publisher_rejections() {
+        let error=ClientError::Rejected {status:507,message:"persistence-required: configure durable publisher storage without discarding signed state".into()};
+        assert!(error.is_persistence_required());
+        assert!(!error.is_backlogged());
+        assert!(!error.is_unknown_anchor());
+        assert!(!error.is_stale_anchor());
+        assert!(!error.is_in_ledger());
+        assert!(
+            error
+                .to_string()
+                .contains("configure durable publisher storage")
+        );
+        assert!(
+            !ClientError::Rejected {
+                status: 429,
+                message: "backlogged".into()
+            }
+            .is_persistence_required()
+        );
     }
 }

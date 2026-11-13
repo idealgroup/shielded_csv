@@ -61,5 +61,5 @@ jobs:
         working-directory: web
         run: |
           npm ci
-          node --test tests/*.test.js client/src/gifts.test.mjs client/src/given-gifts.test.mjs client/src/gift-wasm.test.mjs
+          node --test tests/*.test.js client/src/publication-retry.test.mjs client/src/explorer-data.test.mjs client/src/gifts.test.mjs client/src/given-gifts.test.mjs client/src/gift-wasm.test.mjs
           npm run build
