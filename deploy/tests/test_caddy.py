@@ -17,8 +17,11 @@ from deploy_test_support import Host, MOCK, ROOT, remote_step
 class Caddy(unittest.TestCase):
     def fixture(self, base, binary_changed=True, unit_changed=True, *, active=True, admin=True, existing=True):
         host=Host(base)
+        systemctl=host.bin/'systemctl'
+        systemctl.write_text(systemctl.read_text().replace("    elif args[0]=='reload':\n", "    elif args[0]=='reload':\n        if not s.get('caddy_active',True):\n            p.write_text(json.dumps(s)); sys.exit(1)\n"))
         stage=base/'stage'; stage.mkdir()
         shutil.copy2(ROOT/'deploy/caddy-transaction.sh',stage/'caddy-transaction.sh')
+        shutil.copy2(ROOT/'deploy/recover-l2-caddy.sh',stage/'recover-l2-caddy.sh')
         config=base/'config'; config.mkdir()
         unit=base/'installed-caddy.service'
         desired_unit=(ROOT/'deploy/caddy.service').read_text()
@@ -118,6 +121,62 @@ sys.exit(subprocess.run([REAL,*out]).returncode)
         self.assertEqual(process.returncode,-9,error)
         self.assertEqual((snapshot/'manifest').read_text().splitlines()[2],'pending')
         return fixture
+
+    def interrupted_l2(self, host):
+        config=Path(host.env['CADDY_CONFIG']).parent
+        saved=config/'.l2-rollback'; saved.mkdir()
+        (saved/'Caddyfile').write_text('old config')
+        (saved/'l2.caddy').write_text('old site')
+        (config/'sites').mkdir(exist_ok=True)
+        (config/'Caddyfile').write_text('interrupted L2 config')
+        (config/'sites/l2.caddy').write_text('new site')
+        return saved
+
+    def test_stopped_caddy_with_interrupted_l2_does_not_block_main_deploy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host,_,snapshot,script,_=self.fixture(Path(tmp),active=False)
+            saved=self.interrupted_l2(host)
+            result=host.run(script)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertTrue(host.read()['caddy_active'])
+            self.assertEqual(host.read()['caddy_runtime_config'],'new config')
+            self.assertIn('start',self.actions(host))
+            self.assertNotIn('reload',self.actions(host))
+            self.assertFalse(saved.exists())
+            self.assertFalse(snapshot.exists())
+            self.assertEqual((Path(host.env['CADDY_CONFIG']).parent/'sites/l2.caddy').read_text(),'old site')
+
+    def test_stopped_caddy_with_interrupted_l2_does_not_block_main_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host,_,snapshot,script,old=self.fixture(Path(tmp))
+            self.assertNotEqual(host.run(script,KILL_AFTER_VALIDATE='1').returncode,0)
+            saved=self.interrupted_l2(host)
+            state=host.read(); state['caddy_active']=False; state['calls']=[]
+            host.state.write_text(json.dumps(state))
+            result=self.recover(host)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.originals(host,old)
+            self.assertTrue(host.read()['caddy_active'])
+            self.assertEqual(host.read()['caddy_runtime_config'],'old config')
+            self.assertIn('start',self.actions(host))
+            self.assertNotIn('reload',self.actions(host))
+            self.assertFalse(saved.exists())
+            self.assertFalse(snapshot.exists())
+
+    def test_failed_live_l2_recovery_retains_its_snapshot_for_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host,_,snapshot,script,_=self.fixture(Path(tmp))
+            saved=self.interrupted_l2(host)
+            result=host.run(script,FAIL_OLD_ACTIVATION='1')
+            self.assertNotEqual(result.returncode,0)
+            self.assertTrue(saved.exists())
+            self.assertFalse(snapshot.exists())
+            self.assertTrue(host.read()['caddy_active'])
+            self.assertFalse(any(a in self.actions(host) for a in ['stop','start','restart']))
+            result=host.run(script)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertFalse(saved.exists())
+            self.assertTrue(host.read()['caddy_active'])
 
     def test_private_admin_socket_and_reload_unit_are_shipped(self):
         self.assertIn('admin unix//run/caddy/admin.sock',(ROOT/'deploy/Caddyfile').read_text())

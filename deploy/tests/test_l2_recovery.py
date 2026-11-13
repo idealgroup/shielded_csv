@@ -88,6 +88,23 @@ class Recovery(unittest.TestCase):
                     self.assertEqual((config/'sites/l2.caddy').read_text(),'old site')
                 else: self.assertEqual((config/'sites/l2.caddy').read_text(),'new site')
 
+    def test_interrupted_l2_caddy_is_recovered_before_next_generation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp); host=Host(base)
+            config=base/'caddy'; (config/'sites').mkdir(parents=True)
+            pending=config/'.l2-rollback'; pending.mkdir()
+            (pending/'Caddyfile').write_text('old main')
+            (pending/'l2.caddy').write_text('old site')
+            (config/'Caddyfile').write_text('unvalidated main')
+            (config/'sites/l2.caddy').write_text('new site')
+            script=base/'recover'
+            script.write_text('source "'+str(ROOT/'deploy/recover-l2-caddy.sh')+'"\nrecover_l2_caddy "'+str(config)+'" "'+str(host.bin/'caddy')+'"\n')
+            result=host.run(script,MOCK_CADDY_DIR=str(config))
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual((config/'Caddyfile').read_text(),'old main')
+            self.assertEqual((config/'sites/l2.caddy').read_text(),'old site')
+            self.assertFalse(pending.exists())
+
     def test_l2_caddy_refuses_a_pending_main_generation_without_mutation(self):
         for pending in ['snapshot']:
             with self.subTest(pending=pending),tempfile.TemporaryDirectory() as tmp:
@@ -114,6 +131,7 @@ class Recovery(unittest.TestCase):
                 result=subprocess.run(['python3',str(ROOT/'deploy/verify-l2-network.py'),str(old),str(new)],capture_output=True,text=True)
                 self.assertNotEqual(result.returncode,0)
                 self.assertIn('refusing automatic network identity change',result.stderr)
+            old.write_text(source.replace('scan_start_height = 0', ''))
             new.write_text(source)
             subprocess.run(['python3',str(ROOT/'deploy/verify-l2-network.py'),str(old),str(new)],check=True)
 
@@ -163,7 +181,7 @@ elif sys.argv[1:3]==['variable','get']:
                 self.assertNotIn('variable set',log.read_text())
                 self.assertNotIn('secret set',log.read_text())
 
-    def setup_host_key_fixture(self, base, main_pin="", remote_key=None, remote_failure=False):
+    def setup_host_key_fixture(self, base, main_pin="", remote_key=None, remote_failure=False, deploy=False, origin="100", established=False):
         # Execute the entire setup script, with no network calls or real keys.
         # ssh-keygen remains real so malformed authenticated responses are
         # rejected by the same parser that production uses.
@@ -175,8 +193,15 @@ elif sys.argv[1:3]==['variable','get']:
             (keys/(name+'.pub')).write_text(pub)
         (keys/'deploy_key').write_text('fixture-only-deploy-key')
         (keys/'deploy_key.pub').write_text(public)
+        remote_config=base/'remote-config'; remote_config.mkdir()
+        (remote_config/'l2-config-pending').mkdir()
+        remote_node=base/'remote-node'; remote_node.mkdir()
+        from test_l2_uncommitted import initialize_startup
+        initialize_startup(remote_node)
+        if established:
+            (remote_config/'l2-config-pending/glass_coins_l2.toml').write_text('existing config')
         standin=r'''#!/usr/bin/env python3
-import json,os,pathlib,sys
+import json,os,pathlib,subprocess,sys
 name=pathlib.Path(sys.argv[0]).name; args=sys.argv[1:]
 with pathlib.Path(os.environ['SETUP_LOG']).open('a') as f: f.write(json.dumps([name,*args])+'\n')
 if name=='gh':
@@ -184,18 +209,42 @@ if name=='gh':
     elif args[:2]==['variable','get']:
         print({'L2_SCAN_START_HEIGHT':'100','L2_VALIDATOR_PUBKEY':'11'*32,'L2_PUBLISHER_PUBKEY':'22'*32,'DEPLOY_HOST_KEY':os.environ['MAIN_PIN']}.get(args[2],''))
     elif args[:2]==['secret','set']: sys.stdin.read()
+    elif args[:2]==['workflow','run']: print('https://github.com/owner/repo/actions/runs/123')
 elif name=='ssh':
+    if 'python3' in args:
+        sys.exit(subprocess.run([sys.executable,'-',os.environ['REMOTE_CONFIG'],os.environ['REMOTE_NODE']],input=sys.stdin.read(),text=True).returncode)
     if args[-1]=='cat /etc/ssh/ssh_host_ed25519_key.pub':
         if os.environ['REMOTE_FAILURE']=='1': sys.exit(73)
         print(os.environ['REMOTE_KEY'])
+elif name=='curl': print('{"main":true}')
 elif name=='ssh-keyscan': print('example.test ssh-ed25519 attacker-key-from-unauthenticated-scan')
 else: sys.exit('unexpected external action: '+name)
 '''
         for name in ['gh','ssh','ssh-keyscan','openssl','curl']:
             path=commands/name; path.write_text(standin); path.chmod(0o755)
-        result=subprocess.run(['bash',str(ROOT/'deploy/setup-l2-demo.sh'),'--host','example.test','--scan-start-height','100','--no-deploy'],env={**os.environ,'PATH':f'{commands}:{os.environ["PATH"]}','SETUP_LOG':str(log),'L2_DEMO_DIR':str(keys),'MAIN_PIN':main_pin,'REMOTE_KEY':public+' authenticated host comment' if remote_key is None else remote_key,'REMOTE_FAILURE':str(int(remote_failure))},capture_output=True,text=True)
+        result=subprocess.run(['bash',str(ROOT/'deploy/setup-l2-demo.sh'),'--host','example.test','--scan-start-height',origin,*([] if deploy else ['--no-deploy'])],env={**os.environ,'PATH':f'{commands}:{os.environ["PATH"]}','SETUP_LOG':str(log),'L2_DEMO_DIR':str(keys),'MAIN_PIN':main_pin,'REMOTE_KEY':public+' authenticated host comment' if remote_key is None else remote_key,'REMOTE_FAILURE':str(int(remote_failure)),'REMOTE_CONFIG':str(remote_config),'REMOTE_NODE':str(remote_node)},capture_output=True,text=True)
         records=[json.loads(line) for line in log.read_text().splitlines()]
         return result,records,public
+
+    def test_setup_corrects_first_origin_with_startup_caches_but_preserves_established_network(self):
+        for established in [False, True]:
+            with self.subTest(established=established),tempfile.TemporaryDirectory() as tmp:
+                result,calls,_=self.setup_host_key_fixture(Path(tmp),origin='101',established=established)
+                if established:
+                    self.assertNotEqual(result.returncode,0)
+                    self.assertFalse(any(c[:3]==['gh','variable','set'] for c in calls))
+                else:
+                    self.assertEqual(result.returncode,0,result.stderr)
+                    self.assertIn(['gh','variable','set','L2_SCAN_START_HEIGHT','--env','l2-demo','--body','101'],calls)
+                self.assertTrue(any(c[0]=='ssh' and 'python3' in c for c in calls))
+
+    def test_setup_watches_exact_dispatched_run_and_preserves_protections(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result,calls,_=self.setup_host_key_fixture(Path(tmp),deploy=True)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertIn(['gh','run','watch','123','--exit-status'],calls)
+            self.assertFalse(any(c[:3]==['gh','run','list'] for c in calls))
+            self.assertFalse(any(c[:4]==['gh','api','-X','PUT'] for c in calls))
 
     def test_setup_pins_the_key_from_authenticated_ssh_instead_of_a_fresh_scan(self):
         for main_pin in ['', 'other.test ssh-ed25519 main-host-key', 'example.test ssh-ed25519 stale-main-pin']:
@@ -208,6 +257,7 @@ else: sys.exit('unexpected external action: '+name)
                 lookup=[c for c in calls if c[0]=='ssh' and c[-1]=='cat /etc/ssh/ssh_host_ed25519_key.pub']
                 self.assertEqual(len(lookup),1)
                 self.assertIn('StrictHostKeyChecking=yes',lookup[0])
+                self.assertTrue(all('StrictHostKeyChecking=yes' in c for c in calls if c[0]=='ssh'))
                 self.assertLess(calls.index(lookup[0]),next(i for i,c in enumerate(calls) if c[:3]==['gh','secret','set']))
                 self.assertNotIn('fixture-only-secret',result.stdout+result.stderr)
 

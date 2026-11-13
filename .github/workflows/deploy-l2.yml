@@ -143,7 +143,7 @@ jobs:
           scp -F "$RUNNER_TEMP/deploy-ssh/config" \
             target/release/glass "$local_stage/glass_coins_l2.toml" \
             deploy/glasscoins-node-l2.service "$local_stage/node-l2.env" \
-            app-l2.tar.gz deploy/glasscoins-app-l2.service deploy/l2.caddy deploy/rebuild-l2-ledger.sh deploy/wait-l2-ready.sh deploy/restart-l2-node.sh deploy/install-l2-caddy.sh deploy/verify-l2-network.py \
+            app-l2.tar.gz deploy/glasscoins-app-l2.service deploy/l2.caddy deploy/rebuild-l2-ledger.sh deploy/wait-l2-ready.sh deploy/restart-l2-node.sh deploy/install-l2-caddy.sh deploy/recover-l2-caddy.sh deploy/verify-l2-network.py deploy/install-l2-node-config.sh deploy/check-l2-uncommitted.py \
             "deploy:$stage/"
 
       - name: Install and restart the node
@@ -162,18 +162,18 @@ jobs:
               echo "port $port is held by pid $pid ($(ps -o unit=,args= -p "$pid")); choose other ports in deploy/glass_coins_l2.toml"
               exit 1
             done
-            python3 "$stage/verify-l2-network.py" /etc/glasscoins/glass_coins_l2.toml "$stage/glass_coins_l2.toml"
+            if [ ! -d /etc/glasscoins/l2-config-pending ]; then
+              python3 "$stage/verify-l2-network.py" /etc/glasscoins/glass_coins_l2.toml "$stage/glass_coins_l2.toml"
+            fi
             install -m 755 "$stage/glass" /usr/local/bin/glass-l2
             install -d -o glasscoins -g glasscoins /var/lib/glasscoins/node-l2
             install -d /etc/glasscoins
-            install -m 640 -o root -g glasscoins "$stage/glass_coins_l2.toml" /etc/glasscoins/glass_coins_l2.toml
-            install -m 640 -o root -g glasscoins "$stage/node-l2.env" /etc/glasscoins/node-l2.env
             install -m 644 "$stage/glasscoins-node-l2.service" /etc/systemd/system/glasscoins-node-l2.service
-            rm "$stage/node-l2.env"
             systemctl daemon-reload
             systemctl reset-failed glasscoins-node-l2 2>/dev/null || true
             systemctl enable glasscoins-node-l2
-            bash "$stage/restart-l2-node.sh" "$stage"
+            bash "$stage/install-l2-node-config.sh" "$stage"
+            rm "$stage/node-l2.env"
 
           REMOTE
 
@@ -205,8 +205,8 @@ jobs:
       # The 8443 site is a file of its own under /etc/caddy/sites, imported by
       # one line in the Caddyfile main's deploy writes. That line is appended
       # only if it is missing; if Caddy refuses the result, the Caddyfile is
-      # put back byte for byte, the site file removed, and the job fails
-      # without reloading Caddy.
+      # restored with the previous site, and the job fails after attempting
+      # to reload the restored configuration.
       - name: Install the Caddy site
         run: |
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "${{ env.L2_STAGE }}" <<'REMOTE'

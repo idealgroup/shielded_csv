@@ -298,6 +298,8 @@ if [ "${1:-}" = recover ] || [ "${1:-}" = _recover ]; then
   if [ "$1" = recover ]; then
     exec 9>"${CADDY_LOCK_FILE:-/run/lock/glasscoins-caddy.lock}"
     flock 9
+    source "$(dirname "$script")/recover-l2-caddy.sh"
+    recover_l2_caddy "$(dirname "$config")" "$binary"
   fi
   recovery_valid=no
   recovery_ready=no
@@ -316,6 +318,8 @@ health_origin=$5
 [[ "$health_origin" = https://* ]] || exit 64
 exec 9>"${CADDY_LOCK_FILE:-/run/lock/glasscoins-caddy.lock}"
 flock 9
+source "$(dirname "$script")/recover-l2-caddy.sh"
+recover_l2_caddy "$(dirname "$config")" "$binary"
 sweep
 on_error() {
   local status=$?

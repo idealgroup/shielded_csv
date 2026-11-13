@@ -55,20 +55,30 @@ if [ -z "$host" ]; then
   host=$(main_var DEPLOY_HOST)
   [ -n "$host" ] || die "pass --host HOST (no DEPLOY_HOST variable is readable here)"
 fi
+# This read-only check allows correction of an unused first attempt, including
+# its startup caches. The installer repeats it with the node stopped before reset.
+can_correct_first_config() {
+  ssh -o StrictHostKeyChecking=yes "root@$host" python3 - /etc/glasscoins /var/lib/glasscoins/node-l2 < "$(dirname "$0")/check-l2-uncommitted.py"
+}
 saved_origin=$(gh variable get L2_SCAN_START_HEIGHT --env "$env_name" 2>/dev/null || true)
 if [ -z "$scan_start_height" ]; then scan_start_height=$saved_origin; fi
 [[ "$scan_start_height" =~ ^(0|[1-9][0-9]*)$ ]] && [ "$scan_start_height" -le 4294967295 ] || die "pass --scan-start-height HEIGHT: use a verified origin"
-[ -z "$saved_origin" ] || [ "$saved_origin" = "$scan_start_height" ] || die "refusing to change the existing network scan origin"
+if [ -n "$saved_origin" ] && [ "$saved_origin" != "$scan_start_height" ]; then
+  can_correct_first_config || die "refusing to change the existing network scan origin"
+fi
 saved_validator=$(gh variable get L2_VALIDATOR_PUBKEY --env "$env_name" 2>/dev/null || true)
 saved_publisher=$(gh variable get L2_PUBLISHER_PUBKEY --env "$env_name" 2>/dev/null || true)
 if [ -n "$saved_validator$saved_publisher" ]; then
   for name in validator publisher da; do
     [ -s "$dir/$name.secret" ] && [ -s "$dir/$name.pub" ] || die "existing network: restore its original local key files; refusing to generate replacement keys"
   done
-  [ "$(cat "$dir/validator.pub")" = "$saved_validator" ] && [ "$(cat "$dir/publisher.pub")" = "$saved_publisher" ] || die "local keys do not match the existing network"
+  if [ "$(cat "$dir/validator.pub")" != "$saved_validator" ] || [ "$(cat "$dir/publisher.pub")" != "$saved_publisher" ]; then
+    can_correct_first_config || die "local keys do not match the existing network"
+  fi
 else
   # Missing Environment variables do not authorize replacing a deployed node.
-  ssh "root@$host" 'test ! -f /etc/glasscoins/glass_coins_l2.toml' || die "deployed network exists: restore its Environment and keys before setup"
+  remote_state=$(ssh -o StrictHostKeyChecking=yes "root@$host" 'if test -f /etc/glasscoins/glass_coins_l2.toml; then echo exists; else echo absent; fi') || die "could not inspect deployed network over SSH"
+  [ "$remote_state" = absent ] || die "deployed network exists: restore its Environment and keys before setup"
 fi
 say "Host: $host"
 
@@ -108,16 +118,16 @@ if [ ! -s "$dir/deploy_key" ]; then
   echo "  made $dir/deploy_key"
 fi
 pubkey=$(cat "$dir/deploy_key.pub")
-if ssh -o BatchMode=yes -o ConnectTimeout=10 -i "$dir/deploy_key" -o IdentitiesOnly=yes "root@$host" true 2>/dev/null; then
+if ssh -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=10 -i "$dir/deploy_key" -o IdentitiesOnly=yes "root@$host" true 2>/dev/null; then
   echo "  already accepted by root@$host"
 else
   echo "  installing it in root@$host's authorized_keys with your own ssh access"
-  ssh "root@$host" "mkdir -p -m 700 ~/.ssh && grep -qxF '$pubkey' ~/.ssh/authorized_keys 2>/dev/null || echo '$pubkey' >> ~/.ssh/authorized_keys"
+  ssh -o StrictHostKeyChecking=yes "root@$host" "mkdir -p -m 700 ~/.ssh && grep -qxF '$pubkey' ~/.ssh/authorized_keys 2>/dev/null || echo '$pubkey' >> ~/.ssh/authorized_keys"
 fi
 
 # ------------------------------------------------------ host firewall ----
 say "Port 8443 on the host"
-ssh "root@$host" '
+ssh -o StrictHostKeyChecking=yes "root@$host" '
   if command -v ufw >/dev/null && ufw status | grep -q "^Status: active"; then
     ufw allow 8443/tcp >/dev/null && echo "  ufw: 8443/tcp allowed"
   else
@@ -144,7 +154,14 @@ read -r key_type key_data key_comment <<< "$server_key"
 printf '%s %s\n' "$key_type" "$key_data" | ssh-keygen -lf - >/dev/null 2>&1 || die "malformed authenticated SSH host key"
 host_key="$host $key_type $key_data"
 say "GitHub Environment $env_name"
-gh api -X PUT "repos/$repo/environments/$env_name" >/dev/null   # all branches may deploy
+# Never PUT an existing Environment: omitted protection fields are reset.
+if ! gh api "repos/$repo/environments/$env_name" >/dev/null; then
+  environments=$(gh api --paginate "repos/$repo/environments" --jq '.environments[].name') || die "cannot inspect Environments"
+  if printf '%s\n' "$environments" | grep -qxF "$env_name"; then
+    die "cannot read existing Environment; refusing to overwrite protections"
+  fi
+  gh api -X PUT "repos/$repo/environments/$env_name" >/dev/null
+fi
 echo "  DEPLOY_HOST_KEY from authenticated SSH"
 gh variable set L2_SCAN_START_HEIGHT --env "$env_name" --body "$scan_start_height"
 gh variable set DEPLOY_HOST --env "$env_name" --body "$host"
@@ -161,10 +178,11 @@ echo "  5 variables and 4 secrets set"
 
 # -------------------------------------------------------------- deploy ----
 say "Deploying from $branch"
-before=$(curl -fsS "https://$host/network.json" | shasum -a 256 | cut -c1-16 || true)
-gh workflow run deploy-l2.yml --ref "$branch"
-sleep 5
-run_id=$(gh run list --workflow deploy-l2.yml --branch "$branch" -L1 --json databaseId -q '.[0].databaseId')
+before=$(curl -fsS "https://$host/network.json") || die "main network is unreachable before deployment"
+# Modern gh returns the dispatched URL. Never guess from the newest run.
+dispatch=$(gh workflow run deploy-l2.yml --ref "$branch") || die "dispatch failed"
+run_id=$(printf '%s\n' "$dispatch" | sed -n "s#.*https://github.com/$repo/actions/runs/\([0-9][0-9]*\).*#\1#p")
+[[ "$run_id" =~ ^[0-9]+$ ]] || die "workflow dispatched, but gh returned no exact run URL; inspect Actions manually or upgrade gh"
 echo "  run $run_id: https://github.com/$repo/actions/runs/$run_id"
 if ! gh run watch "$run_id" --exit-status; then
   gh run view "$run_id" --log-failed | tail -60
@@ -173,7 +191,7 @@ fi
 
 # -------------------------------------------------------------- verify ----
 say "Checks"
-after=$(curl -fsS "https://$host/network.json" | shasum -a 256 | cut -c1-16 || true)
+after=$(curl -fsS "https://$host/network.json") || die "main network is unreachable after deployment"
 if [ -n "$before" ] && [ "$before" = "$after" ]; then
   echo "  first network: https://$host/network.json unchanged"
 else
@@ -181,10 +199,10 @@ else
 fi
 curl -fsS -o /dev/null "https://$host:8443/network.json" && echo "  L2 wallet:   https://$host:8443/"
 curl -fsS -o /dev/null "https://$host:8443/explorer-api/status" && echo "  L2 explorer: https://$host:8443/explorer"
-ssh "root@$host" 'systemctl is-active glasscoins-node glasscoins-app glasscoins-node-l2 glasscoins-app-l2 | paste -sd" " | sed "s/^/  units (node app node-l2 app-l2): /"'
+ssh -o StrictHostKeyChecking=yes "root@$host" 'systemctl is-active glasscoins-node glasscoins-app glasscoins-node-l2 glasscoins-app-l2 | paste -sd" " | sed "s/^/  units (node app node-l2 app-l2): /"'
 
 say "Fund the L2 network's DA key"
-addr=$(ssh "root@$host" "journalctl -u glasscoins-node-l2 --no-pager -o cat | grep -m1 'publisher address' | sed 's/.*publisher address: *//'" || true)
+addr=$(ssh -o StrictHostKeyChecking=yes "root@$host" "journalctl -u glasscoins-node-l2 --no-pager -o cat | grep -m1 'publisher address' | sed 's/.*publisher address: *//'" || true)
 if [ -n "$addr" ]; then
   echo "  send MutinyNet sats to: $addr"
   echo "  faucet: https://faucet.mutinynet.com"

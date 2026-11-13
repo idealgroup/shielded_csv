@@ -288,7 +288,11 @@ The L2 site installer saves the shared main config and existing L2 site,
 validates the replacement, and gracefully reloads Caddy. Failure restores both
 files and reloads the old configuration. It never restarts Caddy and refuses a
 host without the private admin socket, a reload-capable unit, or with a pending
-main recovery snapshot.
+main recovery snapshot. The durable `.l2-rollback` snapshot is recovered under
+both deployments' shared lock before installing another generation. Recovery
+reloads a running Caddy; if Caddy is stopped, it restores and validates the
+files and leaves activation to main deployment or main recovery. A failed live
+reload retains the snapshot for another attempt.
 
 The `l2-demo` Environment holds everything the job uses: `DEPLOY_HOST` and `DEPLOY_HOST_KEY`, `DEPLOY_SSH_KEY`, the `L2_VALIDATOR_PUBKEY` and `L2_PUBLISHER_PUBKEY` variables (x-only public keys, hex), the `GLASS_L2_VALIDATOR_SECRET` and `GLASS_L2_PUBLISHER_SECRET` secrets they derive from (32-byte secrets, hex), and `GLASS_L2_DA_SECRET`, a funded Mutinynet key of this network's own; the job's first step fails naming whatever is unset. The keys are this network's own, never the demo keys. A key pair can be made with `openssl ecparam -name secp256k1 -genkey -noout | openssl ec -text -noout`: the secret is `priv`'s 32 bytes (drop a leading `00`), the x-only public key the 32 bytes after `pub`'s leading `04`. The workflow passes all three secrets through `node-l2.env`, installed as root with group `glasscoins` and mode 0640. The node reads them from its environment; they never enter its command-line arguments. Config substitution handles public keys alone. Local staging uses a private temporary directory and an EXIT cleanup trap; all remote install inputs (the binary, app, config and units) share a root-owned `mktemp` directory removed by an always-run cleanup step, including after failed copies or installs. The job expects a host `main`'s deploy has set up (the `glasscoins` user, Caddy and the certificate) and fails before touching anything otherwise.
 
@@ -310,7 +314,33 @@ readiness. Exit errors or repeated systemd restarts fail promptly, including
 non-65 auto-restart loops; a slow, uninterrupted catch-up may use the full
 30-minute deadline. The L2 workflow uses its own concurrency group.
 Setup on another machine refuses to generate replacement keys for an existing
-network, and both setup and install reject origin or public-key changes.
+network. An established identity remains pinned across failed deployments.
+Legacy installed configs without `scan_start_height` may adopt the explicitly
+verified Environment origin while preserving both signing keys and marker.
+
+The install keeps a private `l2-config-pending` snapshot until readiness succeeds.
+A readiness timeout leaves the candidate configuration and node running so
+catch-up can continue; it does not stop or roll back the node. Retrying that
+identity can also install corrections to nonidentity settings.
+
+A mistaken first origin or public key can be corrected through setup and the
+workflow without deleting files by hand. This requires a pending first install
+with no earlier config in its snapshot. The shared read-only
+`deploy/check-l2-uncommitted.py` check permits only known genesis ledger files,
+scan checkpoints and an empty initialized publisher SQLite cache. Any signed
+log, pending queue (including a temporary write), history beyond genesis,
+courier state, unknown file, incompatible format or unreadable state refuses
+replacement. The installer checks before stopping the first attempt and again
+while it is stopped; if signed activity appeared during that interval, it
+restarts the original process and refuses the change. Otherwise it moves the
+whole unused data directory into a dated backup and starts the corrected config
+with fresh data. The existing pruning policy removes those backups after seven
+days. No ledger, queue, signed-log or protocol format changes are involved.
+
+Setup requires strict host authentication on every SSH call, preserves existing
+Environment protections, and watches only the URL returned by its dispatch.
+If the installed gh cannot return that URL, inspect Actions manually. Main-site
+reachability failures stop verification.
 
 Exit-65 recovery stops the node and rebuilds the shared `archive/` ledger in
 place. It retains the signed publisher log (`bundles.jsonl`) and pending queue

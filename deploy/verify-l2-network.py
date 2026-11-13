@@ -42,6 +42,10 @@ def identity(path):
 old_path, new_path = map(pathlib.Path, sys.argv[1:])
 if old_path.exists():
     old, new = identity(old_path), identity(new_path)
+    # Legacy configs did not pin an origin. The operator supplies a verified
+    # historical origin through L2_SCAN_START_HEIGHT; keys must still match.
+    if (None, 'scan_start_height') not in old:
+        old[(None, 'scan_start_height')] = new.get((None, 'scan_start_height'))
     for key in FIELDS:
         if old.get(key) != new.get(key):
             raise SystemExit(f'refusing automatic network identity change: {key}; provision a new network explicitly')

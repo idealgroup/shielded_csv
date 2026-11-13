@@ -4,20 +4,17 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/deploy-l2.yml"
 
 
+from deploy_test_support import workflow_step
+
+
 def step_script(name):
-    section = WORKFLOW.read_text().split("      - name: " + name + "\n", 1)[1]
-    section = section.split("\n      - ", 1)[0]
-    body = section.split("        run: ", 1)[1]
-    if body.startswith("|\n"):
-        return textwrap.dedent(body[2:])
-    return body.strip() + "\n"
+    return workflow_step(name, "deploy-l2.yml")
 
 
 class L2Staging(unittest.TestCase):
