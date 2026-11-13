@@ -12,7 +12,7 @@
 # add their own sites as /etc/caddy/sites/*.caddy, which this file imports,
 # so a deploy from main, which rewrites this file, keeps them. A glob that
 # matches nothing is a warning, not an error, so a host with no such sites
-# validates; deploy.yml creates the directory.
+# validates; caddy-transaction.sh creates the directory.
 {
 	admin unix//run/caddy/admin.sock
 }

@@ -1,4 +1,4 @@
-"""Shared command fixtures, independent of either deployment workflow."""
+"""Mock host commands for the Caddy transaction; never invoke host services."""
 import json
 import os
 from pathlib import Path
@@ -22,40 +22,53 @@ import json, os, pathlib, sys
 p=pathlib.Path(os.environ['HOST_STATE'])
 s=json.loads(p.read_text()); name=pathlib.Path(sys.argv[0]).name; args=sys.argv[1:]
 s['calls'].append([name,*args]); out=''; code=0
-if name=='date':
-    if args[-1]=='+%s':
-        s['clock']+=int(os.environ.get('CLOCK_STEP','1')); out=str(s['clock'])
-    elif args[-1]=='+%Y%m%d': out='20261105'
-    else: out='20261112T000000Z'
-elif name=='curl':
+if name=='curl':
     s['curls']+=1
     if any('github.com/caddyserver/' in arg for arg in args):
         pathlib.Path(args[args.index('-o')+1]).write_text('artifact')
-    elif any('127.0.0.1:3000/network.json' in arg for arg in args):
-        code=1 if os.environ.get('FAIL_APP_HTTP') else 0
-    else: code=0 if s.get('recovered') or (int(os.environ.get('EXIT_STATUS','0'))==0 and s['curls']>int(os.environ.get('READY_AFTER','0'))) else 1
+    else: code=1 if os.environ.get('FAIL_HTTPS') or (os.environ.get('FAIL_NODE_HTTPS') and any('/'+part+'/health' in arg for part in ['vrpc','validator','courier'] for arg in args)) else 0
 elif name=='sync':
     manifest=pathlib.Path(os.environ.get('CADDY_ROLLBACK_DIR','/nonexistent'))/'manifest'
-    phase=manifest.read_text().splitlines()[2] if manifest.exists() else 'prepared'
-    code=1 if os.environ.get('FAIL_PRE_ACTIVATION')=='sync' and phase!='prepared' else 0
+    if os.environ.get('FAIL_HEALTHY_SYNC') and manifest.exists() and manifest.read_text().splitlines()[2]=='healthy': code=1
 elif name=='systemctl':
-    if args[0] in ['daemon-reload','enable'] and os.environ.get('FAIL_PRE_ACTIVATION')==args[0]: code=1
-    elif args[0]=='show':
-        if 'CanReload' in args: out='yes'
-        if 'ExecMainStatus' in args: out='0' if s.get('recovered') else os.environ.get('EXIT_STATUS','0')
-        if 'NRestarts' in args:
-            if os.environ.get('RESTART_LOOP'): s['restarts']+=1
-            out=str(s['restarts'])
-    elif args[0]=='is-failed': code=1
+    activity_query=args[0]=='is-active' or (args[0]=='show' and any('ActiveState' in arg for arg in args))
+    if activity_query: s['activity_queries']=s.get('activity_queries',0)+1
+    query_number=s.get('activity_queries',0)
+    if activity_query and query_number==int(os.environ.get('FAIL_ACTIVITY_QUERY','0')):
+        code=1
+    elif activity_query and args[0]=='show' and query_number==int(os.environ.get('ACTIVITY_QUERY_OUTPUT_AT','0')):
+        out=os.environ.get('ACTIVITY_QUERY_OUTPUT','')
+    elif args[0]=='daemon-reload':
+        if os.environ.get('FAIL_PRE_ACTIVATION')==args[0]: code=1
+        else:
+            manifest=pathlib.Path(os.environ['CADDY_ROLLBACK_DIR'])/'manifest'
+            phase=manifest.read_text().splitlines()[2] if manifest.exists() else ''
+            change=os.environ.get('CHANGE_DURING_PREPARED_RECOVERY')
+            if phase=='rollback-prepared' and change:
+                s['caddy_active']=change!='inactive'
+                s['caddy_invocation']='3'*32
+    elif args[0]=='show' and any('ActiveState' in arg for arg in args):
+        out='active' if s.get('caddy_active',True) else 'inactive'
+    elif args[0]=='show' and 'InvocationID' in args:
+        out=s.get('caddy_invocation','') if s.get('caddy_active') else ''
+    elif args[0]=='is-enabled':
+        out=s.get('enable_state','enabled' if s.get('enabled') else 'disabled')
+        code=0 if out in ['enabled','enabled-runtime','static','indirect','alias','generated','transient'] else 1
+    elif args[0]=='enable':
+        s['enabled']=True; s['enable_state']='enabled-runtime' if '--runtime' in args else 'enabled'
+        if os.environ.get('FAIL_ENABLE'): code=1
+    elif args[0]=='disable': s['enabled']=False; s['enable_state']='disabled'
+    elif args[0]=='mask': s['enable_state']='masked-runtime' if '--runtime' in args else 'masked'
+    elif args[0]=='unmask': s['enable_state']='disabled'
     elif args[0]=='is-active':
         if args[-1]=='caddy':
             config=pathlib.Path(os.environ.get('CADDY_CONFIG','/nonexistent'))
             if os.environ.get('FAIL_CADDY_POST_READY') and config.exists() and config.read_text()=='new config': s['caddy_active']=False
             code=0 if s.get('caddy_active',True) else 3
-        else: code=0 if s.get('running',True) else 3
     elif args[0]=='stop':
         if args[-1]=='caddy': s['caddy_active']=False
-        else: s['running']=False
+    elif args[0]=='start' and s.get('caddy_active',True):
+        pass  # systemctl start is a no-op for an already active unit.
     elif args[0] in ['start','restart']:
         if args[-1]=='caddy':
             config=pathlib.Path(os.environ.get('CADDY_CONFIG','/nonexistent'))
@@ -63,19 +76,15 @@ elif name=='systemctl':
             new=current=='new config'
             s['caddy_active']=False
             code=1 if (new and os.environ.get('FAIL_NEW_ACTIVATION')) or (not new and os.environ.get('FAIL_OLD_ACTIVATION')) else 0
-            if code==0: s['caddy_active']=True; s['caddy_runtime_config']=current
-        else:
-            code=1 if args[-1]=='glasscoins-app' and os.environ.get('FAIL_APP_START') else 0
-            if code==0: s['running']=True
-            if args[0]=='start': s['recovered']=True
+            if code==0:
+                s['caddy_active']=True; s['caddy_runtime_config']=current
+                s['invocation_count']=s.get('invocation_count',1)+1
+                s['caddy_invocation']=format(s['invocation_count'],'032x')
     elif args[0]=='reload':
-        site=pathlib.Path(os.environ.get('MOCK_CADDY_DIR','/nonexistent'))/'sites/l2.caddy'
-        config=pathlib.Path(os.environ.get('CADDY_CONFIG','/nonexistent'))
+        config=pathlib.Path(os.environ['CADDY_CONFIG'])
         current=config.read_text() if config.exists() else ''
-        code=1 if (os.environ.get('FAIL_RELOAD') and site.exists() and site.read_text()=='new site') or (current=='new config' and os.environ.get('FAIL_NEW_ACTIVATION')) or (current!='new config' and os.environ.get('FAIL_OLD_ACTIVATION')) else 0
+        code=1 if (current=='new config' and os.environ.get('FAIL_NEW_ACTIVATION')) or (current!='new config' and os.environ.get('FAIL_OLD_ACTIVATION')) else 0
         if code==0 and config.exists(): s['caddy_runtime_config']=current
-elif name=='caddy':
-    code=1 if os.environ.get('FAIL_VALIDATE') and (pathlib.Path(os.environ['MOCK_CADDY_DIR'])/'sites/l2.caddy').read_text()=='new site' else 0
 p.write_text(json.dumps(s))
 if out: print(out)
 sys.exit(code)
@@ -84,10 +93,10 @@ sys.exit(code)
 class Host:
     def __init__(self, base):
         self.base=base; self.bin=base/'bin'; self.bin.mkdir()
-        self.state=base/'state.json'; self.state.write_text(json.dumps(dict(calls=[],clock=0,curls=0,restarts=0,running=True)))
-        for name in ['date','curl','systemctl','journalctl','sleep','caddy','flock','sync']:
+        self.state=base/'state.json'; self.state.write_text(json.dumps(dict(calls=[],curls=0)))
+        for name in ['curl','systemctl','sleep','flock','sync']:
             path=self.bin/name; path.write_text(MOCK); path.chmod(0o755)
         self.env={**os.environ,'PATH':f"{self.bin}:{os.environ['PATH']}",'HOST_STATE':str(self.state)}
-    def run(self, path, *args, **env):
-        return subprocess.run(['bash',str(path),*map(str,args)],env={**self.env,**env},capture_output=True,text=True,timeout=20)
+    def run(self, path, *args, input='accept\n', **env):
+        return subprocess.run(['bash',str(path),*map(str,args)],env={**self.env,**env},input=input,capture_output=True,text=True,timeout=60)
     def read(self): return json.loads(self.state.read_text())

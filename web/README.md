@@ -126,17 +126,75 @@ spends free creates and requires its own captcha exchange on every attempt.
 
 Shared Caddy deployment uses [`deploy/caddy-transaction.sh`](../deploy/caddy-transaction.sh).
 The main workflow installs and health-checks the app first, then installs,
-validates and activates Caddy in one SSH call under the host lock. A root-only
-durable snapshot is the sole recovery record: its manifest records the prior
-active state, activation phase and original asset-presence bits alongside
-the previous binary, unit and configuration. Binary/unit changes or a missing admin socket restart;
-configuration changes reload, and an inactive service starts. Validation,
-activation and immediate health failures restore the old generation and its
-availability. Failed recovery retains the snapshot for an explicit `recover`
-or the next deployment. Interrupted installs recover before taking a new
-snapshot. Unknown or incomplete records are refused without discarding assets.
-A completed record is atomically retired before its files are removed, so
-interrupted cleanup cannot become a later rollback baseline.
+validates and activates Caddy under the host lock. The host checks HTTPS for
+`/network.json`, then [`caddy-transaction-client.py`](../deploy/caddy-transaction-client.py)
+checks that endpoint from the runner, outside the server. The host keeps its lock
+and rollback snapshot while waiting for the runner's acceptance. Rejection,
+disconnection or a 120-second acceptance timeout triggers rollback. Certificate
+issuance gets bounded retries on both checks. Node endpoint checks (`/vrpc`,
+`/validator`, `/courier`) run separately after acceptance: a node outage fails the
+job without rolling back Caddy.
+
+A root-only version-3 snapshot records the previous active state, systemd
+InvocationID, enablement, asset types and activation phase, plus the HTTPS origin
+and post-activation InvocationID. Binary, unit and configuration symlinks are
+preserved as symlinks, including a masked unit's `/dev/null` link. Older versions
+and incomplete records are refused without changing the service; inspect them
+before recovery. Binary/unit changes or a missing admin socket restart;
+configuration changes reload, and an inactive service starts. Service-state
+queries must succeed before saving a baseline or choosing activation. Query
+errors, unknown responses and startup/shutdown transitions abort instead of
+being treated as inactivity. Enablement is
+changed only after outside acceptance is durably recorded as `healthy`. An
+enablement failure reports an error while leaving the accepted generation
+running and its record intact; `recover` retries enablement and cleanup without
+rolling back that generation. Previously runtime-enabled units remain
+runtime-enabled; static, linked and unfamiliar existing-unit enablement is left
+alone rather than assumed disabled. A missing unit can be enabled on first
+install, even when `is-enabled` prints nothing. Under systemd's normal
+[unit load path](https://www.freedesktop.org/software/systemd/man/258/systemd.unit.html#Unit%20File%20Load%20Path),
+`/etc/systemd/system` precedes `/run/systemd/system`. The installed unit therefore
+takes priority over a runtime mask; the deploy leaves that mask intact so
+restoring an absent `/etc` unit exposes the original mask again.
+
+Validation and other preparation failures restore the previous files without
+restarting a still-active daemon whose InvocationID matches the snapshot. After
+a reboot or other restart, that identity differs, so restoration activates the
+restored files instead of assuming the old daemon is still serving. Rollback
+restores the complete asset set and reloads systemd before interrupting any
+active daemon. It validates the restored Caddy configuration only when starting
+or restarting Caddy. Keeping the original invocation running needs no new
+validation, so a broken shared `sites/*.caddy` file cannot strand a recovery
+record and block its owning installer from repairing that file. If recovery fails,
+a running daemon is left serving. A best-effort start of a previously active
+site is allowed only after all assets were restored and validation succeeded;
+a partial restore or validation failure retains the record without starting a
+mixture of generations. The failure remains
+fatal and the snapshot remains available for another attempt. Recovery cannot
+guarantee availability if restoring files or starting the service itself fails.
+
+An interrupted activation first queries activity state. A failed or ambiguous
+activity response leaves the installed generation and its record unchanged for a later
+attempt. After this preflight succeeds, it retries the installed generation
+once, with both HTTPS checks; a recorded post-activation invocation that is
+still running needs no restart. A failed retry rolls back and ends the deploy
+instead of immediately reinstalling the same failing generation. A successful
+retry completes that pending generation; if the new job requested different
+files or version, it returns exit 75 and asks for another deploy to install them.
+A pending activation's HTTPS origin must match the requested origin before any runtime
+change or outside acceptance handshake. A mismatch returns exit 75 with the
+record and installation unchanged; resume using the original origin, or run
+explicit `recover` before deploying a new origin. Outside acceptance
+is recorded durably as `healthy` before cleanup. Both normal deploy retry and
+explicit `recover` finish enablement and retire a `healthy` record, never
+downgrade it.
+
+A completed record is atomically retired before its files are removed. Later
+transactions sweep abandoned preparation and retired snapshot directories under
+the same lock. The helper persists outside the stage directory; recovery is
+available as `sudo /usr/local/sbin/glasscoins-caddy-transaction recover`.
+With no snapshot it is a no-op. An unfinished snapshot restores the previous
+generation; an accepted snapshot only needs enablement completion and cleanup.
 
 Caddy imports `/etc/caddy/sites/*.caddy` and exposes its admin endpoint only
 on `/run/caddy/admin.sock`, inside a mode-0700 runtime directory. Other site

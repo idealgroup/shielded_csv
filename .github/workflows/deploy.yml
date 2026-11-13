@@ -230,21 +230,18 @@ jobs:
             exit 1
           '
 
-      # Only a ready app may start a Caddy transaction. The helper holds
-      # the shared host lock continuously through installation and activation.
+      # The host keeps its lock and recovery snapshot while the runner checks
+      # public HTTPS. Only that outside result can accept the Caddy deployment.
       - name: Install Caddy
         run: |
-          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
-            set -e
-            stage=${{ env.STAGE }}
-            bash "$stage/caddy-transaction.sh" deploy "$stage" "${{ env.CADDY_VERSION }}" "${{ env.CADDY_SHA512 }}"
-          '
+          python3 deploy/caddy-transaction-client.py \
+            "$RUNNER_TEMP/deploy-ssh/config" "${{ env.STAGE }}" \
+            "${{ env.CADDY_VERSION }}" "${{ env.CADDY_SHA512 }}" "https://${{ vars.DEPLOY_HOST }}"
 
-      # The first certificate is issued on demand, so allow the ACME exchange
-      # a minute before the HTTPS checks give up.
+      # These upstream checks report node outages separately: a node failure
+      # must not roll back an accepted, working Caddy deployment.
       - name: Check HTTPS
         run: |
-          curl -fsS --retry 20 --retry-delay 3 --retry-all-errors -o /dev/null https://${{ vars.DEPLOY_HOST }}/network.json
           curl -fsS https://${{ vars.DEPLOY_HOST }}/vrpc/health
           curl -fsS https://${{ vars.DEPLOY_HOST }}/validator/health
           curl -fsS https://${{ vars.DEPLOY_HOST }}/courier/health
