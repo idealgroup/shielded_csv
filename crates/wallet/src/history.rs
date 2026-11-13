@@ -25,11 +25,13 @@ pub enum Direction {
 /// becomes `Delivered` once its coin is handed over — pending, with the
 /// receipt, as soon as the publisher holds the sigil, or as its proof once
 /// ratcheted on — to a courier, a file or the platform's download, and stays
-/// so through the ratchet: the payee completes the proof itself. It becomes
+/// so through the ratchet. After ratcheting, completed-proof delivery is tracked
+/// separately by [`Transfer::proof_delivered`]; a delivered pending handoff does
+/// not suppress that delivery. It becomes
 /// `DeliveryFailed` when a courier delivery failed; a pending coin's is
-/// retried by `deliver_pending`. The service does not retry a proof's on its
-/// own: the caller delivers it again (the web app's background cycle does) or
-/// the user hands the proof over. [`Transfer::confirmation`] tracks publication
+/// retried by `deliver_pending`. Completed proofs remain eligible for
+/// `deliver_completed` until their delivery succeeds; the browser retries each
+/// cycle, and a manual caller can deliver again. [`Transfer::confirmation`] tracks publication
 /// progress independently, even while status is `Delivered` or `DeliveryFailed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
@@ -77,6 +79,10 @@ pub struct Transfer {
     pub anchor: Option<StateRoot>,
     pub status: Status,
     pub confirmation: Confirmation,
+    /// A completed proof was handed over, independently of the pending handoff.
+    pub proof_delivered: bool,
+    /// At least one handoff (pending or completed) was successfully handed over.
+    pub handoff_delivered: bool,
     /// Unix seconds, if the platform supplied a clock.
     pub timestamp: Option<u64>,
     /// The DA transaction carrying the sigil (display hex), once a node has

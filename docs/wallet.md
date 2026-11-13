@@ -235,7 +235,20 @@ rest with a courier — best effort and kept out of `publish`, so a slow
 courier never holds up a payment; `pay` calls it, the CLI's `publish` after
 publishing, and the web wallet from its background cycle, retrying a payment
 whose courier refused. A payment handed over pending is `Delivered`, and
-stays so through the ratchet: its payee needs nothing more from this wallet.
+stays so through the ratchet. If the sender stays online, it also sends the
+completed proof to the courier after ratcheting, so an offline recipient can
+later receive the proof without completing it itself. `Transfer::proof_delivered`
+tracks that delivery separately: a pending handoff does not set it. Failed
+proof uploads remain eligible after reopening. `deliver_completed` performs
+this best-effort pass; `pay`, the CLI ratchet command, and the browser cycle
+arrange post-ratchet delivery. The ratchet itself performs no courier uploads,
+so deferred faucet callers retain control of delivery timing. Manual file or
+download handoffs can be repeated with `deliver` after ratcheting. Both handoffs
+may coexist at the courier; identifier-based replay checks credit only once.
+Sweep success follows the persisted completed-proof delivery state, so an earlier
+failed pending upload cannot override a later successful proof upload.
+`handoff_delivered` remembers the first successful handoff even if a later proof
+upload fails; `PaymentDelivered` fires only on that first success.
 Its independent `Transfer::confirmation` still progresses through `Published`,
 `L2Confirmed` and `Confirmed`; handing over a coin does not confirm publication.
 A failed pending delivery remains eligible for every `deliver_pending` call,
@@ -932,13 +945,16 @@ Get coins status notices do not create Activity transactions. Wallet-recorded
 transfers and checked incoming handoffs populate Activity; a
 request acceptance or duplicate proof does not create another received entry.
 
-Wallet keyfile and backup format 17 combine the publication-refresh cursor,
+Wallet keyfile and backup format 19 combine the publication-refresh cursor,
 per-publication retry counts and next eligible lookup times with prepared
 sigils, pending incoming candidates and independent transfer confirmation
-progress. Linking removes the corresponding retry record. Format 14 introduced
+progress, plus independent completed-proof and successful-handoff delivery.
+Linking removes the corresponding retry record. Format 14 introduced
 the retry metadata; earlier formats 15 and 16 used different account records
-without this combined recovery state. Format 17 distinguishes these encodings.
-All formats through 16 are recognised as older from their format prefix and refused;
+without this combined recovery state. Format 18 added the completed-proof
+delivery flag; format 19 also preserves successful handoff delivery across later
+proof failures.
+All formats through 18 are recognised as older from their format prefix and refused;
 there is no migration. The retry metadata changes no account proof, signed
 pending sigil, receipt or coin witness. Keyfiles and encrypted backups use the
 same versioned account record. The deterministic format-11 history fixture in

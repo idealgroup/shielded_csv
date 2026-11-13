@@ -444,7 +444,15 @@ Activity uses each transfer's independent confirmation progress. A coin handed
 to its courier while pending remains Preconfirmed until publication verifies,
 then shows L2 confirmed, and is completed after the sender's ratchet. Courier
 delivery failure is shown alongside that progress and pending deliveries retry
-on each cycle without waiting for the ratchet. Incoming candidates are bounded
+on each cycle without waiting for the ratchet. After ratcheting, the cycle also
+sends the completed proof, even if the pending handoff was delivered. The
+persisted `proof_delivered` flag stops repeats after success and keeps failed
+proof uploads eligible across reloads. If a pending handoff succeeded, a later
+proof failure after ratcheting says “Proof delivery retrying” rather than claiming
+the payment was never delivered. A failed replacement pending handoff still says
+“Not delivered, retrying”; an expired candidate’s earlier delivery is not delivery
+of its replacement. Each payment emits only one `PaymentDelivered` notification. An offline recipient can later receive
+either handoff, crediting the coin only once. Incoming candidates are bounded
 and their endpoints authenticated by the shared wallet service; an unknown
 endpoint or unlanded overflow is deferred without being marked seen; a landed
 handoff can be credited directly even when the incoming queue is full.

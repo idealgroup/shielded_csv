@@ -20,3 +20,23 @@ test("delivery failure retains its independent confirmation progress", () => {
   assert.deepEqual(transferProgress({ status: "delivery_failed", confirmation: "confirmed" }, false),
     { status: "COMPLETED", memo: "Not delivered, retrying" });
 });
+
+
+test("a failed proof upload preserves the successful pending handoff label", () => {
+  assert.deepEqual(transferProgress({ status: "delivery_failed", confirmation: "confirmed", handoff_delivered: true, proof_delivered: false }, false),
+    { status: "COMPLETED", memo: "Proof delivery retrying" });
+});
+
+
+test("a failed replacement pending handoff does not claim to be a proof retry", () => {
+  // A delivered old candidate expired. Its replacement has not been handed over.
+  const t = { status: "delivery_failed", handoff_delivered: true, proof_delivered: false };
+  for (const [confirmation, memo] of [
+    ["pending", "Not delivered, retrying"],
+    ["published", "Preconfirmed · Not delivered, retrying"],
+    ["l2_confirmed", "L2 confirmed · Not delivered, retrying"],
+  ]) {
+    assert.deepEqual(transferProgress({ ...t, confirmation }, true),
+      { status: "PENDING", memo });
+  }
+});

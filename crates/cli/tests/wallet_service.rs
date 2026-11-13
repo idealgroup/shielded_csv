@@ -1460,7 +1460,7 @@ async fn deliver_and_receive_move_proofs_through_the_courier() {
             .iter()
             .filter(|e| matches!(e, Event::PaymentDelivered(t) if t.id == paid.ids[0]))
             .count(),
-        1
+        1 // one payment notification across both handoffs
     );
     let code = alice.history()[0].coin_code();
     let mut unknown = alice.coin_proof(code).await.unwrap().proof;
@@ -1500,7 +1500,10 @@ async fn deliver_and_receive_move_proofs_through_the_courier() {
         .unwrap();
     assert!(matches!(
         paid.deliveries[..],
-        [(1, Ok(Delivered::Courier { .. }))]
+        [
+            (1, Ok(Delivered::Courier { .. })),
+            (1, Ok(Delivered::Courier { .. }))
+        ]
     ));
     let storage = MemoryStorage::new();
     storage.save(&bob.wallet().to_keyfile()).await.unwrap();
@@ -1874,12 +1877,21 @@ async fn a_failed_delivery_is_marked_and_left_to_the_user() {
         paid.deliveries[..],
         [
             (0, Err(Error::Courier(_))),
+            (1, Ok(Delivered::Courier { .. })),
+            (0, Err(Error::Courier(_))),
             (1, Ok(Delivered::Courier { .. }))
         ]
     ));
     assert_eq!(alice.history()[0].status, Status::DeliveryFailed);
     assert_eq!(alice.history()[1].status, Status::Delivered);
-    assert!(alice.wallet().undelivered_payments().next().is_none());
+    assert_eq!(
+        alice
+            .wallet()
+            .undelivered_payments()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        [0]
+    );
 
     // The user hands it over another way.
     assert!(matches!(
@@ -2429,7 +2441,10 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
     assert_eq!(alice.balance(), Value(6));
     assert!(matches!(
         paid.deliveries[..],
-        [(0, Ok(Delivered::Courier { .. }))]
+        [
+            (0, Ok(Delivered::Courier { .. })),
+            (0, Ok(Delivered::Courier { .. }))
+        ]
     ));
     // The gift is an ordinary payment of Alice's, to the gift account's address.
     assert_eq!(alice.history()[0].coin_code().recipient, gift.address.0);
@@ -3153,8 +3168,10 @@ async fn a_failed_delivery_save_leaves_the_event_retryable() {
         Status::Confirmed,
         "cancelling a save must not leave an unsaved Delivered acknowledgement"
     );
+    assert!(!alice.history()[0].proof_delivered);
     store.pause.store(false, Ordering::SeqCst);
     alice.record_delivery(0, true).await.unwrap();
+    assert!(alice.history()[0].proof_delivered);
     // Re-acknowledgement is a no-op even when storage would reject a save.
     store.fail.store(true, Ordering::SeqCst);
     alice.record_delivery(0, true).await.unwrap();
@@ -4452,5 +4469,155 @@ async fn rejected_pending_receipts_name_the_pinned_key_and_are_consumed() {
     assert_eq!(bob.receive(Origin::Courier).await.unwrap().rejected, 0);
     assert_eq!(bob.incoming().count(), 0);
     assert_eq!(bob.balance(), Value(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The receiver stays offline until both handoffs are at its courier.
+#[tokio::test]
+async fn completed_proof_follows_pending_delivery_and_retries_after_reload() {
+    use axum::{
+        extract::Request,
+        http::StatusCode,
+        middleware::{Next, from_fn},
+        response::IntoResponse,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut nodes = Nodes::start().await;
+    let (_, courier, dir) = nodes.courier_url().await;
+    let refuse = Arc::new(AtomicBool::new(false));
+    let flag = refuse.clone();
+    let url = spawn_router(glass_node::courier::router(courier.clone()).layer(from_fn(
+        move |request: Request, next: Next| {
+            let flag = flag.clone();
+            async move {
+                if request.method() == axum::http::Method::POST && flag.load(Ordering::SeqCst) {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                next.run(request).await
+            }
+        },
+    )))
+    .await;
+    nodes.network.courier = Some(url.clone());
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let notifications = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let subscribe = |alice: &mut WalletService| {
+        let notifications = notifications.clone();
+        alice.subscribe(Box::new(move |event| {
+            if matches!(event, Event::PaymentDelivered(_)) {
+                notifications.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+    };
+    subscribe(&mut alice);
+    alice.mint(Value(10)).await.unwrap();
+    let request = PaymentRequest {
+        courier: Some(url),
+        ..PaymentRequest::new(Chain::Local, bob.address())
+    };
+    alice
+        .pay(
+            vec![recipient(&request, Some(3), None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice.history()[0].status, Status::Delivered);
+    assert!(!alice.history()[0].proof_delivered);
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    assert_eq!(alice.wallet().undelivered_payments().count(), 1);
+    refuse.store(true, Ordering::SeqCst);
+    assert!(alice.deliver_completed().await[0].1.is_err());
+    assert!(!alice.history()[0].proof_delivered);
+    alice = open_saved_wallet(nodes.network.clone(), &alice.wallet().to_keyfile()).await;
+    assert!(alice.history()[0].handoff_delivered);
+    subscribe(&mut alice);
+    refuse.store(false, Ordering::SeqCst);
+    assert!(alice.deliver_completed().await[0].1.is_ok());
+    assert!(alice.history()[0].proof_delivered);
+    alice = open_saved_wallet(nodes.network.clone(), &alice.wallet().to_keyfile()).await;
+    assert!(alice.deliver_completed().await.is_empty());
+    assert_eq!(courier.list(&bob.address(), 0).unwrap().len(), 2);
+    // A finished proof can be received without fetching publication evidence.
+    let proof = alice.coin_proof_for(0).await.unwrap().proof;
+    assert_eq!(
+        bob.receive(Origin::Handoff(Handoff::Proof(Box::new(proof))))
+            .await
+            .unwrap()
+            .received
+            .len(),
+        1
+    );
+    assert!(
+        bob.receive(Origin::Courier)
+            .await
+            .unwrap()
+            .received
+            .is_empty()
+    );
+    assert_eq!(bob.balance(), Value(3));
+    assert_eq!(notifications.load(Ordering::SeqCst), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn sweep_reports_success_when_completed_delivery_recovers_a_failed_pending_upload() {
+    use axum::{
+        extract::Request,
+        http::StatusCode,
+        middleware::{Next, from_fn},
+        response::IntoResponse,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut nodes = Nodes::start().await;
+    let (_, courier, dir) = nodes.courier_url().await;
+    let first = Arc::new(AtomicBool::new(true));
+    let flag = first.clone();
+    let url = spawn_router(glass_node::courier::router(courier).layer(from_fn(
+        move |req: Request, next: Next| {
+            let flag = flag.clone();
+            async move {
+                if req.method() == axum::http::Method::POST && flag.swap(false, Ordering::SeqCst) {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                next.run(req).await
+            }
+        },
+    )))
+    .await;
+    nodes.network.courier = Some(url.clone());
+    let (mut alice, _) = nodes.wallet().await;
+    let (bob, _) = nodes.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    let to = PaymentRequest {
+        courier: Some(url),
+        ..PaymentRequest::new(Chain::Local, bob.address())
+    };
+    let nodes = Arc::new(Mutex::new(nodes));
+    let lander = nodes.clone();
+    let result = alice
+        .sweep(&to, Duration::from_secs(60), move |_| {
+            let nodes = lander.clone();
+            async move { nodes.lock().await.flush_and_scan().await }
+        })
+        .await
+        .unwrap();
+    assert!(alice.history()[0].proof_delivered);
+    assert!(result.delivered);
+    alice = open_saved_wallet(
+        nodes.lock().await.network.clone(),
+        &alice.wallet().to_keyfile(),
+    )
+    .await;
+    assert!(
+        alice
+            .sweep(&to, Duration::ZERO, |_| async {})
+            .await
+            .unwrap()
+            .delivered
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }

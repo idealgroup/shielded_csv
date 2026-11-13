@@ -560,3 +560,46 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
     assert_eq!(busy.incoming().count(), glass_wallet::INCOMING_KEPT);
     fixture.finish().await;
 }
+
+#[tokio::test]
+async fn l2_completed_proof_follows_pending_delivery_for_an_offline_recipient() {
+    let fixture = Payments::start("completed-delivery").await;
+    let mut alice = fixture.wallet().await;
+    let mut bob = fixture.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    alice
+        .pay(
+            vec![Recipient {
+                to: fixture.request(&bob),
+                amount: Some(Value(3)),
+                destination: None,
+            }],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice.history()[0].status, Status::Delivered);
+    assert!(!alice.history()[0].proof_delivered);
+    fixture.sequence().await;
+    alice.ratchet().await.unwrap();
+    alice = fixture
+        .open(&alice.wallet().to_keyfile(), ReqwestTransport::shared())
+        .await;
+    assert!(alice.deliver_completed().await[0].1.is_ok());
+    assert!(alice.history()[0].proof_delivered);
+    assert!(alice.deliver_completed().await.is_empty());
+    assert_eq!(fixture.courier.list(&bob.address(), 0).unwrap().len(), 2);
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.received.len(), 1);
+    assert_eq!(bob.balance(), Value(3));
+    assert_eq!(bob.incoming().count(), 0);
+    assert!(
+        bob.receive(Origin::Courier)
+            .await
+            .unwrap()
+            .received
+            .is_empty()
+    );
+    fixture.finish().await;
+}

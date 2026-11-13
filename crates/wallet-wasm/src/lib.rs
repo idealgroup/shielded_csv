@@ -406,6 +406,8 @@ struct TransferView {
     nullifier: Option<String>,
     status: &'static str,
     confirmation: &'static str,
+    proof_delivered: bool,
+    handoff_delivered: bool,
     timestamp: Option<u64>,
     /// The DA transaction carrying the sigil (hex), once located; see
     /// `explorer_url`.
@@ -444,6 +446,8 @@ impl From<&Transfer> for TransferView {
                 glass_wallet::Confirmation::L2Confirmed => "l2_confirmed",
                 glass_wallet::Confirmation::Confirmed => "confirmed",
             },
+            proof_delivered: t.proof_delivered,
+            handoff_delivered: t.handoff_delivered,
             timestamp: t.timestamp,
             txid: t.txid.clone(),
             courier: t.courier.clone(),
@@ -779,7 +783,7 @@ impl GlassWallet {
     /// Call `listener(event)` on every change; `event.type` is one of
     /// `balance_update`, `payment_confirmed` (with `transfer` and `proof`,
     /// the handoff for `transfer.counterparty`), `payment_delivered` (with
-    /// `transfer`, once its proof reached the request's courier),
+    /// `transfer`, on the first successful pending or completed handoff only),
     /// `coin_received`, `ledger_state_updated`. The listener runs as a
     /// microtask, which can be while the call that caused the event is still
     /// in progress and holds the wallet, so it should defer, or use the async

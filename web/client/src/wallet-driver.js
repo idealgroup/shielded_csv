@@ -77,7 +77,7 @@ export function createWalletDriver({
     // delivered even when the ledger state cannot move up.
     await step(() => w.update_ledger_state()).catch(() => {});
     const history = await step(() => w.history());
-    for (const t of history.filter((t) => t.direction === "sent" && ["confirmed", "delivery_failed"].includes(t.status) && t.courier)) {
+    for (const t of history.filter((t) => t.direction === "sent" && t.confirmation === "confirmed" && !t.proof_delivered && t.courier)) {
       try {
         await step(() => w.deliver(BigInt(t.id), { courier: t.courier }));
       } catch {

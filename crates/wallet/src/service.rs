@@ -388,6 +388,7 @@ pub enum Event {
     /// [`WalletService::deliver`].
     PaymentConfirmed(Transfer),
     CoinReceived(Transfer),
+    /// First successfully persisted handoff, pending or completed, once per payment.
     PaymentDelivered(Transfer),
     LedgerStateUpdated(LedgerStateAdvance),
 }
@@ -1315,8 +1316,11 @@ impl WalletService {
             // the sigil; the sweep is finished only once that sigil landed.
             return Ok(Swept {
                 delivered: !self.wallet.ratchet_pending()
-                    && !paid.deliveries.is_empty()
-                    && paid.deliveries.iter().all(|(_, d)| d.is_ok()),
+                    && !paid.ids.is_empty()
+                    && paid
+                        .ids
+                        .iter()
+                        .all(|id| self.transfer(*id).is_some_and(|t| t.proof_delivered)),
             });
         }
         let mut waited = Duration::ZERO;
@@ -1351,7 +1355,8 @@ impl WalletService {
             .iter()
             .filter(|t| {
                 t.direction == Direction::Sent
-                    && matches!(t.status, Status::Confirmed | Status::DeliveryFailed)
+                    && t.confirmation == crate::Confirmation::Confirmed
+                    && !t.proof_delivered
             })
             .filter_map(|t| Some((t.id, t.courier.clone()?)))
             .collect();
@@ -1365,7 +1370,7 @@ impl WalletService {
                     .history()
                     .iter()
                     .filter(|t| t.direction == Direction::Sent)
-                    .all(|t| t.status == Status::Delivered),
+                    .all(|t| t.proof_delivered),
         })
     }
 
@@ -1529,13 +1534,12 @@ impl WalletService {
             let Some(earlier) = self.ratchet_until(timeout, &mut waited, &mut sleep).await? else {
                 return Err(WalletError::PublicationPending.into());
             };
-            // A coin handed over pending needs nothing more; one that was
-            // not — no receipt was held, or its courier refused — gets its
-            // proof now. Deferred callers leave every upload to shared delivery.
+            // Send a completed proof even if its pending handoff was delivered.
+            // Deferred callers leave every upload to shared delivery.
             if allow_uploads {
                 for transfer in &earlier.confirmed {
-                    if let (Status::Confirmed, Some(courier)) =
-                        (transfer.status, transfer.courier.clone())
+                    if let (false, Some(courier)) =
+                        (transfer.proof_delivered, transfer.courier.clone())
                     {
                         let delivered = self
                             .deliver(transfer.id, Destination::Courier(courier))
@@ -1625,10 +1629,11 @@ impl WalletService {
         };
         if allow_uploads && ratcheted.is_some() {
             for (id, (_, destination)) in ids.iter().zip(planned) {
-                if self
-                    .transfer(*id)
-                    .is_some_and(|t| t.status == Status::Confirmed)
-                {
+                if self.transfer(*id).is_some_and(|t| {
+                    !t.proof_delivered
+                        && (t.status != Status::Delivered
+                            || matches!(destination, Destination::Courier(_)))
+                }) {
                     let delivered = self.deliver(*id, destination).await;
                     deliveries.push((*id, delivered));
                 }
@@ -1836,6 +1841,23 @@ impl WalletService {
         for (id, courier) in due {
             let _ = self.deliver(id, Destination::Courier(courier)).await;
         }
+    }
+
+    /// Send completed proofs to configured couriers after ratcheting, even
+    /// when the pending handoff was delivered. Failures remain eligible after
+    /// reload; callers may invoke this again on their next delivery pass.
+    /// Kept outside `ratchet` so deferred callers control upload timing.
+    pub async fn deliver_completed(&mut self) -> Vec<(u64, Result<Delivered, Error>)> {
+        let due: Vec<_> = self
+            .wallet
+            .undelivered_payments()
+            .filter_map(|t| Some((t.id, t.courier.clone()?)))
+            .collect();
+        let mut deliveries = Vec::new();
+        for (id, courier) in due {
+            deliveries.push((id, self.deliver(id, Destination::Courier(courier)).await));
+        }
+        deliveries
     }
 
     /// Ask whoever `to` belongs to — a contact's payment request — to pay
@@ -2233,8 +2255,9 @@ impl WalletService {
     /// that sigil, the whole proof goes ([`Wallet::coin_proof`]). The
     /// payment is marked delivered — or, when a courier does not take it,
     /// `DeliveryFailed`, which [`Self::deliver_pending`] retries for a
-    /// pending coin; the service does not retry a proof's on its own: the
-    /// caller delivers again. A delivered payment can be delivered again.
+    /// pending coin. Completed proofs remain eligible for
+    /// [`Self::deliver_completed`] after failure. A delivered payment can be
+    /// delivered again.
     pub async fn deliver(
         &mut self,
         payment: u64,
@@ -2294,7 +2317,10 @@ impl WalletService {
             .ok_or(Error::NoSuchPayment(payment))?;
         // Only a successfully persisted transition leaves this status in
         // memory. Recovery acknowledges no new state and needs no keyfile write.
-        if transfer.status == Status::Delivered {
+        if transfer.proof_delivered
+            || (transfer.status == Status::Delivered
+                && transfer.confirmation != crate::Confirmation::Confirmed)
+        {
             return Ok(());
         }
         let marked = if delivered {
@@ -2309,14 +2335,14 @@ impl WalletService {
         // A failed or cancelled save leaves the transition (and event) retryable.
         self.wallet.count_revision();
         let snapshot = self.wallet.to_keyfile();
-        self.wallet.set_delivery(payment, transfer.status);
+        self.wallet.restore_delivery(&transfer);
         self.save_snapshot(&snapshot).await?;
         if delivered {
             self.wallet.mark_delivered(payment);
         } else {
             self.wallet.mark_delivery_failed(payment);
         }
-        if delivered {
+        if delivered && !transfer.handoff_delivered {
             self.emit(Event::PaymentDelivered(
                 self.transfer(payment).expect("existing payment"),
             ));

@@ -224,9 +224,11 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+// Format 19 also remembers a successful handoff across later proof failures.
+// Format 18 tracks completed-proof delivery separately from pending delivery.
 // Format 17 combines prepared handoffs with persisted publication retries.
 // Formats 15 (old handoffs) and 16 (old withdrawals) lacked those retries.
-const KEYFILE_FORMAT: u32 = 17;
+const KEYFILE_FORMAT: u32 = 19;
 
 /// Retried display lookups never affect payment or proof validity.
 const PUBLICATION_BACKOFF_STEPS: u8 = 12;
@@ -804,6 +806,8 @@ impl Wallet {
             anchor: Some(coin.anchor),
             status: Status::Confirmed,
             confirmation: Confirmation::Confirmed,
+            proof_delivered: false,
+            handoff_delivered: false,
             timestamp: None,
             txid: None,
             courier: None,
@@ -828,12 +832,14 @@ impl Wallet {
         })
     }
 
-    /// Sent payments ratcheted on whose proof has not been handed over, nor
-    /// failed to be.
+    /// Ratcheted sent payments whose completed proof has not been handed over,
+    /// including payments delivered pending and failed proof deliveries.
     pub fn undelivered_payments(&self) -> impl Iterator<Item = &Transfer> {
-        self.history
-            .iter()
-            .filter(|t| t.direction == Direction::Sent && t.status == Status::Confirmed)
+        self.history.iter().filter(|t| {
+            t.direction == Direction::Sent
+                && t.confirmation == Confirmation::Confirmed
+                && !t.proof_delivered
+        })
     }
 
     /// Sent payments under the pending sigil whose coins have not been
@@ -854,13 +860,29 @@ impl Wallet {
     /// Mark sent payment `id` delivered, its coin handed over — pending with
     /// the receipt, or proven; false unless it is published or ratcheted on.
     pub fn mark_delivered(&mut self, id: u64) -> bool {
-        self.set_delivery(id, Status::Delivered)
+        let marked = self.set_delivery(id, Status::Delivered);
+        if marked {
+            let t = self.history.iter_mut().find(|t| t.id == id).unwrap();
+            t.handoff_delivered = true;
+            if t.confirmation == Confirmation::Confirmed {
+                t.proof_delivered = true;
+            }
+        }
+        marked
     }
 
     /// Mark sent payment `id`'s delivery failed; false unless it is
     /// published or ratcheted on.
     pub fn mark_delivery_failed(&mut self, id: u64) -> bool {
         self.set_delivery(id, Status::DeliveryFailed)
+    }
+
+    pub(crate) fn restore_delivery(&mut self, transfer: &Transfer) {
+        if let Some(t) = self.history.iter_mut().find(|t| t.id == transfer.id) {
+            t.status = transfer.status;
+            t.proof_delivered = transfer.proof_delivered;
+            t.handoff_delivered = transfer.handoff_delivered;
+        }
     }
 
     pub(crate) fn set_delivery(&mut self, id: u64, status: Status) -> bool {
@@ -1304,6 +1326,8 @@ impl Wallet {
             anchor: None,
             status: Status::Pending,
             confirmation: Confirmation::Pending,
+            proof_delivered: false,
+            handoff_delivered: false,
             timestamp: None,
             txid: None,
             courier: None,
@@ -1476,8 +1500,8 @@ impl Wallet {
             .iter()
             .map(|coin| coin.anchored(published_at))
             .collect();
-        // A payment whose coin was handed over pending stays delivered: its
-        // payee completes the proof itself.
+        // Preserve pending-handoff status; proof_delivered independently keeps
+        // completed proofs eligible for delivery after this ratchet.
         for t in &mut self.history {
             if t.direction == Direction::Sent && t.nullifier == Some(nullifier) {
                 t.confirmation = Confirmation::Confirmed;
@@ -4657,6 +4681,19 @@ mod tests {
         assert_eq!(alice.unconfirmed_payments().count(), 0);
         assert_eq!(alice.history()[0].status, Status::Delivered);
         assert_eq!(alice.history()[1].status, Status::DeliveryFailed);
+        assert_eq!(alice.undelivered_payments().count(), 2);
+        assert!(!alice.history()[0].proof_delivered);
+        alice.mark_delivered(0);
+        let alice = Wallet::from_keyfile(&alice.to_keyfile()).unwrap();
+        assert!(alice.history()[0].proof_delivered);
+        assert!(!alice.history()[1].proof_delivered);
+        assert_eq!(
+            alice
+                .undelivered_payments()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            [1]
+        );
     }
 
     #[test]

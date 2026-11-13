@@ -239,7 +239,7 @@ async fn courier_delivery_and_receive_through_the_binary() {
     assert!(ok, "{err}");
     let (ok, _, err) = glass(&dir, &alice_key, &flags, &["deliver", &code]).await;
     assert!(ok, "{err}");
-    assert!(err.contains("handed over to the courier"), "{err}");
+    assert!(err.contains("the courier already holds it"), "{err}");
     assert_eq!(
         load(&alice_key).history()[0].status,
         glass_wallet::Status::Delivered

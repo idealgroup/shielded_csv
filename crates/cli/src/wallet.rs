@@ -717,6 +717,14 @@ async fn ratchet(wallet: &mut WalletService) -> anyhow::Result<()> {
             "not on the ledger yet; the sigil can still land in {blocks_until_stale} blocks"
         ),
     }
+    for (id, delivered) in wallet.deliver_completed().await {
+        match delivered {
+            Ok(delivered) => print_delivered(id, &delivered),
+            Err(error) => {
+                eprintln!("payment {id}: proof delivery failed: {error}; retry `deliver {id}`")
+            }
+        }
+    }
     Ok(())
 }
 

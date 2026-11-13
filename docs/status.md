@@ -42,7 +42,9 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   byte limits. Landed handoffs bypass a full queue after the same publication
   and history checks; unlanded overflow remains retryable without marking
   courier entries seen.
-  Delivery is independent of confirmation progress. Recursive verification
+  Delivery is independent of confirmation progress. An online sender sends the
+  completed proof after ratcheting even if its pending handoff was delivered;
+  a persisted flag tracks that second delivery and retries after reopening. Recursive verification
   remains a stub; these checks do not establish payment security.
 - Nodes, `WalletService` and the CLI refuse a maximum anchor age `A` above the
   uniqueness window `B`: a sigil may land up to `A` blocks after its anchor, and
