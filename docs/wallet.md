@@ -738,3 +738,16 @@ The browser saves its welcome address locally; restoring a wallet in another
 browser or clearing site data can issue a different address and receive another
 welcome. This is not a per-wallet issuance limit.
 
+The browser discovers support in the background: faucet `/status` supplies
+configured login providers, while the app server's `GET /welcome-retry` reports
+whether welcome submission is configured. These checks are independent and do
+not carry a wallet request. An unsupported action stays hidden. On a welcomes-
+only faucet, Get coins submits the saved address directly through the app
+server's challenged `/welcome-retry` route, without checking balance or queue
+eligibility. Configured GitHub, Google and X claims remain available in a
+provider-choice popover, including when no captcha/welcome route is configured.
+The faucet decides whether a welcome submission queues a first payment, reuses
+a pending payment, or recovers an already Delivered proof. Refusals distinguish
+empty, full, invalid request, disabled service and unavailable service; they do
+not promise a retry will succeed in a minute. Hard request/configuration errors
+hide the welcome action until capabilities are checked again.

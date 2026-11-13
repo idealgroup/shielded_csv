@@ -159,10 +159,11 @@ async function solvedOnce(payload) {
   return verified && solved.setIfAbsent(payload.challenge.parameters.nonce, true);
 }
 
-// Have the faucet welcome a new wallet, paying `request`: whether it queued
-// the welcome.
+// Keep listener refusal classes, never arbitrary response text. The app can
+// distinguish invalid/configuration errors from capacity that must change.
 async function welcome(request) {
-  if (!WELCOME_URL || typeof request !== "string") return false;
+  if (!WELCOME_URL) return { welcome: false, error: "disabled" };
+  if (typeof request !== "string") return { welcome: false, error: "request" };
   try {
     const res = await fetch(WELCOME_URL, {
       method: "POST",
@@ -170,9 +171,13 @@ async function welcome(request) {
       body: JSON.stringify({ request }),
       signal: AbortSignal.timeout(5000),
     });
-    return res.ok;
+    if (res.ok) return { welcome: true };
+    const answer = await res.json().catch(() => null);
+    const error = ["empty", "full", "request"].includes(answer?.error)
+      ? answer.error : "unavailable";
+    return { welcome: false, error };
   } catch {
-    return false;
+    return { welcome: false, error: "unavailable" };
   }
 }
 
@@ -186,8 +191,9 @@ async function create(req, res, retry = false) {
   // A JSON body needs a CORS preflight, which this server never grants, so
   // another site cannot spend a visitor's free creates.
   if (req.headers["content-type"] !== "application/json") return json(res, 415, {});
-  if (retry && !WELCOME_URL) return json(res, 503, { welcome: false });
+  if (retry && !WELCOME_URL) return json(res, 503, { welcome: false, error: "disabled" });
   const body = await readJson(req);
+  if (retry && typeof body?.request !== "string") return json(res, 400, { welcome: false, error: "request" });
   const day = new Date().toISOString().slice(0, 10);
   if (creators.day !== day) creators = { day, counts: new Map() };
   const client = crypto.createHmac("sha256", ADDRESS_KEY).update(clientKey(clientAddress(req))).digest("base64");
@@ -205,7 +211,7 @@ async function create(req, res, retry = false) {
     });
     return json(res, 200, { challenge });
   }
-  json(res, 200, { welcome: await welcome(body?.request) });
+  json(res, 200, await welcome(body?.request));
 }
 
 function json(res, status, data) {
