@@ -16,9 +16,9 @@ deployment configuration: each frontend builds the `Network` from its own
 flags or config, and the keyfile never stores them.
 
 Ordinary `pay`, including with a zero timeout, delivers earlier payments it
-ratchets on to their couriers. Background callers can use `pay_deferred` to
-publish without waiting or uploading proofs, then arrange delivery after
-releasing the wallet lock.
+ratchets on to their couriers. The faucet instead uses `pay_deferred`, which
+publishes without waiting or uploading any proofs, leaving delivery to its
+background worker after releasing the wallet lock.
 
 ## Client root-update
 
@@ -595,7 +595,7 @@ short rather than locking everyone out) and sets the `state` as an HTTP-only
 `SameSite=Lax` cookie, `Secure` when `[faucet] url` is https. It exchanges
 the code, reads the account's stable id from the provider's user info (GitHub
 `id`, Google `sub`, X `data.id`), holds the claim in memory, and pays the
-request with `pay` (zero timeout): the payout is preconfirmed and announced
+request with `pay_deferred`: the payout is preconfirmed and announced
 to the payee before the browser goes back to the app. A background step every
 five seconds publishes payouts a failed submit left behind, ratchets on the
 sigil once it lands and delivers each proof, retrying a delivery that failed.
@@ -648,34 +648,93 @@ start otherwise), apart from the public API a proxy serves. The faucet checks
 the request as a claim's (this network, its own courier, no other amount) and
 queues it. A retry of an address already queued is accepted without another
 entry; a retry of an address in persisted sent history is accepted without
-another payment (a previous login payout also counts). Queued and paid
-addresses are indexed for duplicate checks, including while payouts are in
-flight. A batch skips queued addresses that a login payout has since paid.
-Deduplication uses the address, not the request text: changing its memo does
-not bypass it. The existing sent history preserves the decision across
-restarts, including pending publication and failed delivery. An unpaid queue
-lost on restart can be requested again. This is per address and per faucet
-wallet lifetime, not per person; resetting the faucet wallet resets its
-history. It cannot tell the app from a script: the server's limit (three
-wallets a day per client address, then a proof-of-work captcha) is the only one
-for creation; welcome retries always require a proof-of-work challenge without
-consuming free creations. These are speed bumps. The queue holds at most 1,000;
-beyond that it refuses, and also when the faucet holds less than this welcome
-and every one queued before it, so a `202` reserves its coins. The background
-step pays the queue, up to 100 payees on one sigil and no more than the faucet
-holds (`pay` takes many recipients; each gets its own coin and announcement),
-whenever no payout is landing and no claim is waiting (claims go first): at
-once when a welcome arrives while none is, else as the last payout lands. So a
-burst of sign-ups costs one sigil per landing, not one each. Claims are not
-reserved for: if they leave the faucet unable to pay one welcome, the queue is
-dropped unpaid, as is a batch whose payment failed before it made a coin; and
-the queue is in memory only, so a restart drops what it held. Each welcome
-grows the faucet's keyfile as a claim does (a coin and a history row, and a
-ratchet per sigil), so a courier backup of it, which the faucet does not keep,
-would pass the courier's 1 MiB within some 4,000 payouts, welcomes and claims
-alike. A faucet with welcomes needs no login provider. Retrying a welcome only
-queues a payment if its recipient has not already been paid; it does not re-
-deliver an expired courier proof. The browser saves its welcome address
-locally; restoring a wallet in another browser or clearing site data can issue
-a different address and receive another welcome.
+another payment (a previous login payout also counts), and schedules re-delivery
+of that address’s existing transfer proofs. Settlement includes previously
+Delivered transfers on this explicit request: a courier acknowledgement does
+not establish that the recipient received the coin, and its proof may have
+expired while the recipient was offline. Recovery reuses the transfer and coin
+identifier, never creating another coin or sigil. A proof is built from the
+current account state when first prepared; it need not match the first delivery's
+bytes after a later payout. Within one recovery request, each prepared proof is
+retained across failures, and each successful transfer is removed independently.
+Retries during an active recovery coalesce without restarting completed transfers
+or resetting its budget. The batch keeps only the transfers selected when that
+recovery starts; later payouts to the same address follow normal delivery.
+Requests coalesce by address (at most 1,000). A request ends after twelve upload rounds
+or two minutes from its first HTTP upload, whichever comes first, releasing
+capacity even when the courier keeps rejecting uploads. A queued request does
+not spend attempts or expire while waiting for its first turn. Each active
+recovery schedules its next attempt at least five seconds after the preceding
+attempt finishes; another address's request cannot advance that schedule.
+Ready recoveries run before the normal backlog, ordered by their own due times.
+Recovery gets a turn that starts uploads for up to five seconds per pass,
+allowing an in-flight upload to finish. Normal delivery yields after five
+seconds only when a recovery is due and not in preparation-only backoff;
+otherwise it drains without that turn limit. Readiness is checked once when
+that normal turn first reaches five seconds; the result is cached for the rest
+of the turn, so remaining uploads do not repeatedly lock the welcome queue or
+rescan recovery maps. A cheap generation check yields to newly admitted
+requests without another scan, after finishing any in-flight upload. Pending, Confirmed and DeliveryFailed payouts always use normal
+delivery, even when their recipient has queued recovery. Recovery selects only
+already Delivered transfers. Waiting for a wallet lock, building a proof, or
+skipping an upload when the turn ends spends no upload round and starts no
+execution deadline. A round counts only if at least one HTTP upload begins.
+Proof preparation has a separate failure limit: twelve failed preparation-only
+rounds or two minutes from the first actual preparation error, whichever comes
+first. Such failures remove the recovery when that limit is reached and do not
+constrain ordinary delivery during their backoff. A wallet-lock wait or skipped
+turn with no preparation error spends neither budget.
+The worker rechecks expiry before each transfer and
+again just before its upload, including after waiting for the wallet lock.
+An upload already in flight is allowed to finish and have its result recorded;
+no further uploads start for the expired request. Another explicit request can
+retry the existing coins.
+Failed recovery uploads leave an already Delivered transfer Delivered, and
+repeated acknowledgements neither save the keyfile nor emit another
+PaymentDelivered event. If saving
+a delivery transition fails, its prior status is restored so a retry can save
+the transition and emit the event once.
+The set is in memory, so a restart before re-delivery needs another request.
+A dedicated delivery worker wakes immediately for recovery and also retries
+five seconds after the previous pass completes, without catching up missed timer
+ticks. It uses `WalletService::deliver_shared_observed` to prepare each proof under
+the wallet lock,
+releases the lock for the courier call, then briefly reacquires it to persist
+the result. Account settlement and welcome batching run separately, so slow
+recovery uploads do not hold up claims or new welcomes. A payout not yet
+finalized stays with ordinary delivery; an earlier finalized coin can be delivered
+while a later sigil is pending. The faucet keeps its
+sent history's payees and queued addresses as sets beside the queue, under
+the queue's own lock,
+so a welcome is checked and queued without waiting for the wallet, which a
+payout holds across its network calls. A batch moves its payees from the queue
+to the set under that lock, and a login payout adds its payee before it
+releases the wallet; a batch also skips any queued payee a login has paid
+since. Concurrent requests and a payout crossing the checks cannot pay twice. Deduplication uses
+the address, not the request text: changing its memo does not bypass it. The existing sent history
+preserves the decision across restarts, including pending publication and
+failed delivery. An unpaid queue lost on restart can be requested again. This
+is per address and per faucet wallet lifetime, not per person; resetting the
+faucet wallet resets its history. It cannot tell
+the app from a script: the server's limit (three wallets a day per client
+address, then a proof-of-work captcha) is the only one for creation;
+welcome retries always require a proof-of-work challenge without consuming
+free creations. These are speed bumps. The queue holds at most 1,000; beyond that it refuses, and also when
+the faucet holds less than this welcome and every one queued before it, so
+a `202` reserves its coins. The background step pays the queue, up to 100
+payees on one sigil and no more than the faucet holds (`pay_deferred` takes many
+recipients; each gets its own coin and announcement), whenever no payout is
+landing and no claim is waiting (claims go first): at once when a welcome
+arrives while none is, else as the last payout lands. So a burst of sign-ups
+costs one sigil per landing, not one each. Claims are not reserved for: if
+they leave the faucet unable to pay one welcome, the queue is dropped
+unpaid, as is a batch whose payment failed before it made a coin; and the
+queue is in memory only, so a restart drops what it held. Each welcome grows
+the faucet's keyfile as a claim does (a coin and a history row, and a
+ratchet per sigil), so a courier backup of it, which the faucet does not
+keep, would pass the courier's 1 MiB within some 4,000 payouts, welcomes
+and claims alike. A faucet with welcomes needs no login provider.
+The browser saves its welcome address locally; restoring a wallet in another
+browser or clearing site data can issue a different address and receive another
+welcome. This is not a per-wallet issuance limit.
 
