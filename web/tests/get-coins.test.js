@@ -80,12 +80,11 @@ function components() {
     location: { search: "" },
     require(name) {
       if (name === "react") return require("react");
-      if (name.includes("captcha")) return { retryWelcome: async () => {}, WELCOME_RETRY: "/welcome-retry" };
+      if (name.includes("captcha")) return { WELCOME_RETRY: "/welcome-retry" };
       if (name.includes("client-wallet")) return { FAUCET: "/faucet" };
-      if (name.includes("get-coins")) return { createFaucetActions, discoverFaucetActions };
-      if (name.includes("popover")) return { Popover: ({ trigger, children }) => React.createElement("section", null, trigger, children) };
-      if (name.includes("press-depth")) return { PressDepth: ({ children, ...props }) => React.createElement("button", props, children) };
-      if (name.includes("shell")) return { GetCoinsAction: props => React.createElement("button", props, "Get coins") };
+      if (name.includes("get-coins")) return { discoverFaucetActions };
+      if (name.includes("press-depth")) return { PressDepth: ({ children, wrapperClassName, ...props }) => React.createElement("button", props, children) };
+      if (name.includes("shell")) return { formatBtc: amount => `B ${amount}` };
       throw new Error(`Unexpected dependency ${name}`);
     },
   };
@@ -95,30 +94,63 @@ function components() {
   return context.module.exports;
 }
 
-test("Get coins is hidden until support is discovered, and unsupported networks have no action", () => {
-  const { GetCoins, GetCoinsControls } = components();
-  let requests = 0;
-  const html = renderToStaticMarkup(React.createElement(GetCoins, {
-    request: async () => { requests++; return "saved"; }, onResult() {},
-  }));
-  assert.equal(requests, 0);
-  assert.equal(html, "");
-  assert.equal(renderToStaticMarkup(React.createElement(GetCoinsControls, { providers: [], welcome: false })), "");
+const offers = (overrides = {}) => ({ providers: [], welcome: false, amounts: { welcome: null, claim: null }, ...overrides });
+const pane = props => renderToStaticMarkup(React.createElement(components().FaucetPane, { offers: offers(), ask: null, welcomed: null, ...props }));
+const buttons = html => (html.match(/<button[^>]*>[^<]*/g) ?? []).map(b => b.replace(/<button[^>]*>/, ""));
+
+test("a faucet that offers nothing has no button, and a welcomed wallet is told so", () => {
+  assert.deepEqual(buttons(pane({})), []);
+  const html = pane({ welcomed: "2026-01-01T00:00:00Z", welcomedAgo: "yesterday" });
+  assert.match(html, /Welcomed yesterday, nothing more to ask/);
+  assert.deepEqual(buttons(html), []);
 });
 
-test("welcome-only support renders a direct action without a status or retry control", () => {
-  const { GetCoinsControls } = components();
-  const html = renderToStaticMarkup(React.createElement(GetCoinsControls, { providers: [], welcome: true }));
-  assert.equal((html.match(/<button/g) ?? []).length, 1);
-  assert.match(html, />Get coins<\/button>/);
-  assert.doesNotMatch(html, /Check faucet status|Retry welcome|Sign in/);
+test("a welcome not yet paid is one Ask Faucet button with the fixed amount", () => {
+  const html = pane({ offers: offers({ welcome: true, amounts: { welcome: 5, claim: null } }) });
+  assert.deepEqual(buttons(html), ["Ask Faucet"]);
+  assert.match(html, /B 5/);
+  assert.doesNotMatch(html, /Retry welcome|Check faucet status|Sign in to claim/);
 });
 
-test("configured providers retain all three sign-in choices even without welcome support", () => {
-  const { GetCoinsControls } = components();
-  const html = renderToStaticMarkup(React.createElement(GetCoinsControls, { providers: ["github", "google", "x"], welcome: false }));
-  for (const provider of ["GitHub", "Google", "X"]) assert.match(html, new RegExp(`>${provider}<`));
-  assert.doesNotMatch(html, /Check faucet status|Retry welcome|Welcome coins/);
+test("sign-ins each get a button, and the welcome only until it is paid", () => {
+  const signIns = offers({ providers: ["github", "google", "x"], welcome: true, amounts: { welcome: 5, claim: 100 } });
+  assert.deepEqual(buttons(pane({ offers: signIns })), ["Ask with GitHub", "Ask with Google", "Ask with X", "Ask Faucet"]);
+  const html = pane({ offers: signIns, welcomed: "2026-01-01T00:00:00Z", welcomedAgo: "yesterday" });
+  assert.deepEqual(buttons(html), ["Ask with GitHub", "Ask with Google", "Ask with X"]);
+  assert.match(html, /B 100/);
+});
+
+test("an ask on its way or queued has no button, and one that failed says why and can be asked again", () => {
+  const welcome = offers({ welcome: true, amounts: { welcome: 5, claim: null } });
+  for (const state of ["asked", "queued"]) assert.deepEqual(buttons(pane({ offers: welcome, ask: { state, amount: 5 }, askedAgo: "just now" })), []);
+  assert.match(pane({ offers: welcome, ask: { state: "queued", amount: 5 }, askedAgo: "just now" }), /Asked just now/);
+  const failed = pane({ offers: welcome, ask: { state: "failed", note: "The faucet queue is full.", amount: 5 } });
+  assert.match(failed, /Not queued: The faucet queue is full\./);
+  assert.deepEqual(buttons(failed), ["Ask Faucet"]);
+});
+
+test("the faucet's row leads while it has something to pay and says what", () => {
+  const { faucetLine, faucetPays } = components();
+  const welcome = offers({ welcome: true, amounts: { welcome: 5, claim: null } });
+  assert.equal(faucetPays({ offers: welcome, welcomed: null }), true);
+  assert.equal(faucetLine({ offers: welcome, welcomed: null }), "Pays B 5 to each new wallet");
+  assert.equal(faucetPays({ offers: welcome, welcomed: "2026-01-01T00:00:00Z" }), false);
+  assert.equal(faucetLine({ offers: welcome, welcomed: "2026-01-01T00:00:00Z", welcomedAgo: "yesterday" }), "Welcomed yesterday");
+  const signIns = offers({ providers: ["github"], amounts: { welcome: null, claim: 100 } });
+  assert.equal(faucetPays({ offers: signIns, welcomed: "2026-01-01T00:00:00Z" }), true);
+  assert.equal(faucetLine({ offers: signIns, welcomed: "2026-01-01T00:00:00Z" }), "Pays B 100 a day to each sign-in");
+  assert.equal(faucetPays({ offers: offers(), welcomed: null }), false);
+});
+
+test("an accepted welcome reports the faucet's own status, and a failure none", async () => {
+  for (const status of ["new", "pending", "redelivering", undefined]) {
+    const heard = [];
+    await createGetCoinsAction({ request: async () => "saved", submit: async () => status, onBusy() {}, onResult() {}, onStatus: value => heard.push(value) })();
+    assert.deepEqual(heard, [status]);
+  }
+  const heard = [];
+  await createGetCoinsAction({ request: async () => "saved", submit: async () => { throw new Error("offline"); }, onBusy() {}, onResult() {}, onStatus: value => heard.push(value) })();
+  assert.deepEqual(heard, []);
 });
 
 test("provider sign-in reuses the saved wallet request and redirects to the chosen provider", async () => {
@@ -160,6 +192,15 @@ async function discover({ retry = "/welcome-retry", status = { providers: [] }, 
   await discoverFaucetActions({ faucet: "/faucet", retry, onProviders: value => { result.providers = value; }, onWelcome: value => { result.welcome = value; } });
   return { calls, ...result };
 }
+
+test("the faucet's amounts are reported where it states them", async () => {
+  const amounts = [];
+  globalThis.fetch = async url => ({ ok: true, json: async () => url.endsWith("/status") ? { providers: [], amount: 100, welcome_amount: 5 } : { enabled: true } });
+  await discoverFaucetActions({ faucet: "/faucet", retry: "/welcome-retry", onProviders() {}, onWelcome() {}, onAmounts: value => amounts.push(value) });
+  globalThis.fetch = async url => ({ ok: true, json: async () => url.endsWith("/status") ? { providers: [], welcome_amount: null } : { enabled: true } });
+  await discoverFaucetActions({ faucet: "/faucet", retry: "/welcome-retry", onProviders() {}, onWelcome() {}, onAmounts: value => amounts.push(value) });
+  assert.deepEqual(amounts, [{ welcome: 5, claim: 100 }, { welcome: null, claim: null }]);
+});
 
 test("no captcha hides welcome but preserves configured provider claims", async () => {
   const result = await discover({ retry: null, status: { providers: ["github", "google", "x"] } });
