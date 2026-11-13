@@ -58,6 +58,8 @@ struct StatusResponse {
     uniqueness_window: u32,
     /// The consensus maximum anchor age `A`, in nullifier-bearing blocks.
     max_anchor_age: u32,
+    /// The sequencing mode: `"l1"` or `"validator"`.
+    sequencing: &'static str,
     /// The DA txid marker the node scans for (hex).
     marker: &'static str,
     /// First DA height configured for a fresh ledger, inclusive.
@@ -160,6 +162,7 @@ where
         consensus_version: config.consensus.version,
         uniqueness_window: config.consensus.uniqueness_window,
         max_anchor_age: config.consensus.max_anchor_age,
+        sequencing: config.consensus.sequencing.name(),
         marker: config.marker,
         scan_start_height: config.scan_start_height,
         tip_height: vrpc.tip_height(),

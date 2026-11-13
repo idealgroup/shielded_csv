@@ -82,13 +82,3 @@ body {
         display: none;
     }
 }
-
-/* interior's streaming-text caret blink: on, then off, a little over a second. */
-@keyframes caret-blink {
-    0%, 45% {
-        opacity: 1;
-    }
-    50%, 95% {
-        opacity: 0;
-    }
-}

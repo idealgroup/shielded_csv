@@ -37,7 +37,7 @@ use glass_wallet::storage::MemoryStorage;
 use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{Network, WalletService};
 
-use glass_cli::faucet::{DAY, Faucet, MAX_WELCOMES, Unwelcome};
+use glass_cli::faucet::{DAY, Faucet, MAX_WELCOMES, Unwelcome, WelcomeStatus};
 
 const WINDOW: u32 = MAX_ANCHOR_AGE;
 const AMOUNT: u64 = 100;
@@ -48,6 +48,7 @@ struct Nodes {
     vrpc: Arc<Mutex<FullVrpc>>,
     network: Network,
     courier_dir: PathBuf,
+    courier: Arc<CourierStore>,
     scanned: u32,
 }
 
@@ -89,13 +90,15 @@ impl Nodes {
             ),
             archive: None,
             backup: None,
-            courier: Some(spawn_router(glass_node::courier::router(courier)).await),
+            courier: Some(spawn_router(glass_node::courier::router(courier.clone())).await),
             chain: Chain::Local,
             validator: Some(pinned),
             publisher_key: Some(publisher_key.public().0),
             validator_url: Some(validator_url),
             consensus: Consensus::new(MAX_ANCHOR_AGE, WINDOW),
             explorer: None,
+            bridge: None,
+            bridge_key: None,
         };
         Self {
             da,
@@ -103,6 +106,7 @@ impl Nodes {
             vrpc,
             network,
             courier_dir,
+            courier,
             scanned: 0,
         }
     }
@@ -524,18 +528,23 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
         let (retry, parallel) = tokio::join!(welcome(&welcomes, &to), welcome(&welcomes, &to));
         assert_eq!(retry.0, StatusCode::ACCEPTED);
         assert_eq!(parallel.0, StatusCode::ACCEPTED);
-        assert_eq!(retry.1, serde_json::json!({ "queued": queued }));
+        assert_eq!(
+            retry.1,
+            serde_json::json!({ "queued": queued, "payment_status": "pending" })
+        );
+        assert_eq!(parallel.1["payment_status"], "pending");
         assert_eq!(
             (status, body),
             (
                 StatusCode::ACCEPTED,
-                serde_json::json!({ "queued": queued })
+                serde_json::json!({ "queued": queued, "payment_status": "new" })
             )
         );
         wallets.push(new);
     }
     faucet.pay_welcomes().await;
-    // Each payee sees its welcome announced before the sigil lands.
+    // Faucet delivery is deferred outside its wallet lock. No handoff is
+    // uploaded before the sigil lands and its account is ratcheted.
     for new in &mut wallets {
         assert!(
             new.receive(Origin::Courier)
@@ -544,8 +553,8 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
                 .received
                 .is_empty()
         );
-        let announced: Vec<_> = new.incoming().map(|i| i.code.amount).collect();
-        assert_eq!(announced, [WELCOME]);
+        assert!(new.incoming().next().is_none());
+        assert_eq!(new.balance(), Value::default());
     }
     // A fourth while that sigil lands waits for it. A 202 reserves a
     // welcome's coins: with one and a half welcomes left, a fifth is
@@ -791,13 +800,21 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
     let faucet = Faucet::open(payout_network, &section).await.unwrap();
     faucet.queue_welcome(&to).unwrap();
     faucet.pay_welcomes().await;
-    assert_eq!(faucet.queue_welcome(&to), Ok(0));
+    // Paid but not yet delivered: the first delivery is still under way.
+    assert_eq!(
+        faucet.queue_welcome_status(&to),
+        Ok((0, WelcomeStatus::Pending))
+    );
     drop(faucet);
     let faucet = Faucet::open(nodes.network.clone(), &section).await.unwrap();
     let mut changed =
         glass_wallet::request::PaymentRequest::parse(&to, nodes.network.chain).unwrap();
     changed.memo = Some("retry with a different memo".into());
-    assert_eq!(faucet.queue_welcome(&changed.encode().unwrap()), Ok(0));
+    // The undelivered state is rebuilt from persisted sent history.
+    assert_eq!(
+        faucet.queue_welcome_status(&changed.encode().unwrap()),
+        Ok((0, WelcomeStatus::Pending))
+    );
     faucet.pay_welcomes().await;
     if failed_submit {
         // Retry publication of the persisted coin, rather than paying again.
@@ -815,7 +832,16 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
         1
     );
     assert_eq!(recipient.balance(), Value(WELCOME));
-    assert_eq!(faucet.queue_welcome(&to), Ok(0));
+    let activity = recipient.history().to_vec();
+    assert_eq!(
+        faucet.queue_welcome_status(&to),
+        Ok((0, WelcomeStatus::Redelivering))
+    );
+    assert_eq!(
+        recipient.history(),
+        activity.as_slice(),
+        "acceptance is not a received payment"
+    );
     faucet.pay_welcomes().await;
     // No new sigil was made, so there is no second DA block to scan.
     faucet.settle().await;
@@ -828,6 +854,11 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
             .is_empty()
     );
     assert_eq!(recipient.balance(), Value(WELCOME));
+    assert_eq!(
+        recipient.history(),
+        activity.as_slice(),
+        "proof redelivery must not add Activity entries"
+    );
     drop(faucet);
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
@@ -894,4 +925,460 @@ async fn a_claim_paying_a_queued_welcome_address_skips_the_welcome() {
 
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// A welcome marked delivered can expire while its recipient is offline.
+/// Recovery proves the existing coin from current state after another payout and restart,
+/// and repeated recovery never creates another transfer or credits it twice.
+#[tokio::test]
+async fn welcome_recovery_redelivers_expired_proof_without_another_payment() {
+    let dir = std::env::temp_dir().join(format!("glass-welcome-expiry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut nodes = Nodes::spawn(&dir).await;
+    let section = FaucetSection {
+        url: Some("http://127.0.0.1:1".into()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("faucet")),
+        total: Some(2 * WELCOME),
+        welcome_addr: Some("127.0.0.1:0".into()),
+        welcome_amount: Some(WELCOME),
+        ..Default::default()
+    };
+    let mut recipient = wallet(&nodes.network).await;
+    let to = request(&mut recipient).await;
+    let address = glass_wallet::request::PaymentRequest::parse(&to, nodes.network.chain)
+        .unwrap()
+        .address;
+    let faucet = Faucet::open(nodes.network.clone(), &section).await.unwrap();
+    faucet.queue_welcome(&to).unwrap();
+    faucet.pay_welcomes().await;
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+    let entries = nodes.courier.list(&address, 0).unwrap();
+    // Keep the actual serialized proof, not the earlier announcement.
+    let original: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            nodes
+                .courier
+                .fetch(&address, &entry.id, 0)
+                .unwrap()
+                .unwrap()
+        })
+        .collect();
+    assert!(!original.is_empty());
+    let mut later = wallet(&nodes.network).await;
+    faucet.queue_welcome(&request(&mut later).await).unwrap();
+    faucet.pay_welcomes().await;
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+    assert!(nodes.courier.sweep(u64::MAX).unwrap() > 0);
+    assert!(
+        recipient
+            .receive(Origin::Courier)
+            .await
+            .unwrap()
+            .received
+            .is_empty()
+    );
+    drop(faucet);
+    let faucet = Faucet::open(nodes.network.clone(), &section).await.unwrap();
+    // There is no balance left for another payment. Admission still succeeds,
+    // and repeated requests coalesce while waiting for settlement.
+    assert_eq!(faucet.queue_welcome(&to), Ok(0));
+    assert_eq!(faucet.queue_welcome(&to), Ok(0));
+    faucet.settle().await;
+    let entries = nodes.courier.list(&address, 0).unwrap();
+    assert_eq!(entries.len(), 1);
+    let recovered = nodes
+        .courier
+        .fetch(&address, &entries[0].id, 0)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !original.contains(&recovered),
+        "a later ratchet changes the account proof while preserving the coin"
+    );
+    let received = recipient.receive(Origin::Courier).await.unwrap().received;
+    assert_eq!(received.len(), 1);
+    assert_eq!(recipient.balance(), Value(WELCOME));
+    let coin = recipient.history()[0].coin;
+    assert_eq!(faucet.queue_welcome(&to), Ok(0));
+    faucet.settle().await;
+    assert!(
+        recipient
+            .receive(Origin::Courier)
+            .await
+            .unwrap()
+            .received
+            .is_empty()
+    );
+    assert_eq!(recipient.balance(), Value(WELCOME));
+    assert_eq!(recipient.history()[0].coin, coin);
+    // Inspect only public transfer metadata; never print the keyfile.
+    let saved = std::fs::read(dir.join("faucet/wallet/wallet.bin")).unwrap();
+    let payer = glass_wallet::Wallet::from_keyfile(&saved).unwrap();
+    assert_eq!(payer.history().len(), 2);
+    assert_eq!(payer.history()[0].coin, coin);
+    assert_eq!(payer.balance(), Value(0));
+    drop(faucet);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A stalled recovery upload must not hold the wallet or the welcome batch.
+#[tokio::test]
+async fn slow_recovery_upload_does_not_block_new_welcomes() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+    let dir = std::env::temp_dir().join(format!("glass-slow-recovery-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut nodes = Nodes::spawn(&dir).await;
+    let gate = Arc::new(AtomicBool::new(false));
+    let posts = Arc::new(AtomicUsize::new(0));
+    let observed = posts.clone();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (g, s, r) = (gate.clone(), started.clone(), release.clone());
+    let router =
+        glass_node::courier::router(nodes.courier.clone()).layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let (g, s, r) = (g.clone(), s.clone(), r.clone());
+                let observed = observed.clone();
+                async move {
+                    let (parts, body) = req.into_parts();
+                    let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                    if matches!(
+                        glass_wallet::courier::Mail::decode(&bytes),
+                        Some(glass_wallet::courier::Mail::Proof(_))
+                    ) {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if parts.method == axum::http::Method::POST
+                        && matches!(
+                            glass_wallet::courier::Mail::decode(&bytes),
+                            Some(glass_wallet::courier::Mail::Proof(_))
+                        )
+                        && g.swap(false, Ordering::SeqCst)
+                    {
+                        s.notify_one();
+                        r.notified().await;
+                    }
+                    next.run(axum::extract::Request::from_parts(
+                        parts,
+                        axum::body::Body::from(bytes),
+                    ))
+                    .await
+                }
+            },
+        ));
+    nodes.network.courier = Some(spawn_router(router).await);
+    let section = FaucetSection {
+        url: Some("http://127.0.0.1:1".into()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("faucet")),
+        total: Some(2 * WELCOME),
+        welcome_addr: Some("127.0.0.1:0".into()),
+        ..Default::default()
+    };
+    let faucet = Arc::new(Faucet::open(nodes.network.clone(), &section).await.unwrap());
+    let mut first = wallet(&nodes.network).await;
+    let to = request(&mut first).await;
+    faucet.queue_welcome(&to).unwrap();
+    faucet.pay_welcomes().await;
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+    gate.store(true, Ordering::SeqCst);
+    faucet.queue_welcome(&to).unwrap();
+    let worker = faucet.clone();
+    let upload = tokio::spawn(async move {
+        worker.settle().await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    // A retry received during the upload coalesces with that active recovery.
+    faucet.queue_welcome(&to).unwrap();
+    let mut second = wallet(&nodes.network).await;
+    faucet.queue_welcome(&request(&mut second).await).unwrap();
+    let batch =
+        tokio::time::timeout(std::time::Duration::from_secs(2), faucet.pay_welcomes()).await;
+    release.notify_one();
+    upload.await.unwrap();
+    assert!(
+        batch.is_ok(),
+        "new payment must proceed while a proof upload is stalled"
+    );
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+    assert_eq!(
+        second
+            .receive(Origin::Courier)
+            .await
+            .unwrap()
+            .received
+            .len(),
+        1
+    );
+    assert_eq!(
+        first.receive(Origin::Courier).await.unwrap().received.len(),
+        1
+    );
+    assert_eq!(first.balance(), Value(WELCOME));
+    faucet.settle().await;
+    assert_eq!(
+        posts.load(Ordering::SeqCst),
+        3,
+        "no replay of the acknowledged recovery"
+    );
+    drop(faucet);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A failed recovery of an old transfer must not capture or delay a later
+/// login payout to that same recipient address.
+#[tokio::test]
+async fn an_active_recovery_does_not_delay_a_later_payment_to_the_same_address() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = std::env::temp_dir().join(format!(
+        "glass-recovery-same-address-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut nodes = Nodes::spawn(&dir).await;
+    let reject = Arc::new(AtomicBool::new(false));
+    let gate = reject.clone();
+    let router = glass_node::courier::router(nodes.courier.clone()).layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let gate = gate.clone();
+            async move {
+                let (parts, body) = req.into_parts();
+                let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                if gate.load(Ordering::SeqCst)
+                    && matches!(glass_wallet::courier::Mail::decode(&bytes), Some(glass_wallet::courier::Mail::Proof(proof)) if proof.index == 0)
+                {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes))).await
+            }
+        }));
+    nodes.network.courier = Some(spawn_router(router).await);
+    let provider = spawn_router(provider_router(Provider::default())).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let section = FaucetSection {
+        url: Some(url.clone()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("faucet")),
+        total: Some(AMOUNT + WELCOME),
+        welcome_addr: Some("127.0.0.1:0".into()),
+        welcome_amount: Some(WELCOME),
+        github: ProviderSection {
+            client_id: Some("faucet".into()),
+            client_secret: Some("shh".into()),
+            auth_url: Some(format!("{provider}/authorize")),
+            token_url: Some(format!("{provider}/token")),
+            userinfo_url: Some(format!("{provider}/user")),
+        },
+        ..Default::default()
+    };
+    let faucet = Arc::new(Faucet::open(nodes.network.clone(), &section).await.unwrap());
+    let router = glass_cli::faucet::router(faucet.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let browser = Browser {
+        http: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+        faucet: url,
+    };
+    let mut recipient = wallet(&nodes.network).await;
+    let to = request(&mut recipient).await;
+    faucet.queue_welcome(&to).unwrap();
+    faucet.pay_welcomes().await;
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+    assert_eq!(
+        recipient
+            .receive(Origin::Courier)
+            .await
+            .unwrap()
+            .received
+            .len(),
+        1
+    );
+    reject.store(true, Ordering::SeqCst);
+    faucet.queue_welcome(&to).unwrap();
+    faucet.settle().await;
+    assert_eq!(browser.claim(&to, 1).await, "https://app.test/?faucet=paid");
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+    assert_eq!(
+        recipient
+            .receive(Origin::Courier)
+            .await
+            .unwrap()
+            .received
+            .len(),
+        1,
+        "deliver the later claim while recovery of the old welcome keeps failing"
+    );
+    assert_eq!(recipient.balance(), Value(AMOUNT + WELCOME));
+    reject.store(false, Ordering::SeqCst);
+    faucet.settle().await;
+    assert!(
+        recipient
+            .receive(Origin::Courier)
+            .await
+            .unwrap()
+            .received
+            .is_empty()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn recovery_gets_a_turn_before_the_normal_delivery_backlog() {
+    let dir = std::env::temp_dir().join(format!("glass-recovery-priority-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut nodes = Nodes::spawn(&dir).await;
+    let uploads = Arc::new(StdMutex::new(Vec::new()));
+    let observed = uploads.clone();
+    let router =
+        glass_node::courier::router(nodes.courier.clone()).layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let observed = observed.clone();
+                async move {
+                    let (parts, body) = req.into_parts();
+                    let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                    if let Some(glass_wallet::courier::Mail::Proof(proof)) =
+                        glass_wallet::courier::Mail::decode(&bytes)
+                    {
+                        let delayed = {
+                            let mut uploads = observed.lock().unwrap();
+                            uploads.push(proof.index);
+                            uploads.len() == 2 && proof.index == 0
+                        };
+                        if delayed {
+                            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                        }
+                    }
+                    next.run(axum::extract::Request::from_parts(
+                        parts,
+                        axum::body::Body::from(bytes),
+                    ))
+                    .await
+                }
+            },
+        ));
+    nodes.network.courier = Some(spawn_router(router).await);
+    let section = FaucetSection {
+        url: Some("http://127.0.0.1:1".into()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("faucet")),
+        total: Some(3 * WELCOME),
+        welcome_addr: Some("127.0.0.1:0".into()),
+        welcome_amount: Some(WELCOME),
+        ..Default::default()
+    };
+    let faucet = Faucet::open(nodes.network.clone(), &section).await.unwrap();
+    let mut first = wallet(&nodes.network).await;
+    let to = request(&mut first).await;
+    faucet.queue_welcome(&to).unwrap();
+    faucet.pay_welcomes().await;
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+    let mut later = Vec::new();
+    for _ in 0..2 {
+        let mut other = wallet(&nodes.network).await;
+        let request = request(&mut other).await;
+        faucet.queue_welcome(&request).unwrap();
+        later.push(request);
+    }
+    faucet.pay_welcomes().await;
+    nodes.flush_and_scan().await;
+    faucet.queue_welcome(&to).unwrap();
+    // This request waits behind the six-second replay. Its payout is already
+    // confirmed, so normal delivery must handle it even before recovery's turn.
+    faucet.queue_welcome(&later[0]).unwrap();
+    faucet.settle().await;
+    let uploads = uploads.lock().unwrap();
+    assert_eq!(uploads.len(), 4);
+    assert_eq!(
+        &uploads[..2],
+        &[0, 0],
+        "recover the original payment before uploading the normal backlog"
+    );
+    let mut normal = uploads[2..].to_vec();
+    normal.sort_unstable();
+    assert_eq!(
+        normal,
+        vec![1, 2],
+        "normal delivery gets a turn in the same pass"
+    );
+    drop(uploads);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_delivery_drains_without_a_turn_limit_when_no_recovery_waits() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = std::env::temp_dir().join(format!("glass-normal-drain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut nodes = Nodes::spawn(&dir).await;
+    let slow_first = Arc::new(AtomicBool::new(true));
+    let router =
+        glass_node::courier::router(nodes.courier.clone()).layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let slow_first = slow_first.clone();
+                async move {
+                    let (parts, body) = req.into_parts();
+                    let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                    if matches!(
+                        glass_wallet::courier::Mail::decode(&bytes),
+                        Some(glass_wallet::courier::Mail::Proof(_))
+                    ) && slow_first.swap(false, Ordering::SeqCst)
+                    {
+                        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                    }
+                    next.run(axum::extract::Request::from_parts(
+                        parts,
+                        axum::body::Body::from(bytes),
+                    ))
+                    .await
+                }
+            },
+        ));
+    nodes.network.courier = Some(spawn_router(router).await);
+    let section = FaucetSection {
+        url: Some("http://127.0.0.1:1".into()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("faucet")),
+        total: Some(2 * WELCOME),
+        welcome_addr: Some("127.0.0.1:0".into()),
+        welcome_amount: Some(WELCOME),
+        ..Default::default()
+    };
+    let faucet = Faucet::open(nodes.network.clone(), &section).await.unwrap();
+    let mut first = wallet(&nodes.network).await;
+    let mut second = wallet(&nodes.network).await;
+    faucet.queue_welcome(&request(&mut first).await).unwrap();
+    faucet.queue_welcome(&request(&mut second).await).unwrap();
+    faucet.pay_welcomes().await;
+    nodes.flush_and_scan().await;
+    // One pass must deliver both, despite the first upload taking six seconds.
+    faucet.settle().await;
+    assert_eq!(
+        first.receive(Origin::Courier).await.unwrap().received.len(),
+        1
+    );
+    assert_eq!(
+        second
+            .receive(Origin::Courier)
+            .await
+            .unwrap()
+            .received
+            .len(),
+        1
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

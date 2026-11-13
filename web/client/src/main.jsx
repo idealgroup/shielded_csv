@@ -24,10 +24,9 @@ import { FloatingLabelInput } from "./components/interior/floating-label";
 import { CollapsibleBanner } from "./components/interior/collapsible-banner";
 import { Modal } from "./components/interior/modal";
 import { Popover } from "./components/interior/popover";
-import { PressDepth } from "./components/interior/press-depth";
+import { PressDepth, usePressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { SlideToConfirm } from "./components/interior/slide-to-confirm";
-import { ValueFlash } from "./components/interior/value-flash";
 import { MnemonicInput } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
 import { CAPTCHA, GATED, askCreate, solve, welcome } from "./captcha.js";
@@ -269,7 +268,7 @@ function historyLabel(tx, contacts) {
   if (tx.status === "QUEUED") return "Queued";
   if (tx.status === "GIFT") return tx.gift.status === "claimed" ? "Gift received" : tx.gift.status === "not_ready" ? "Gift on its way" : "Gift link";
   const recipient = contacts?.[tx.counterparty]?.name;
-  if (tx.status === "PRECONFIRMED") return recipient ? `Announced from ${recipient}` : "Announced";
+  if (tx.status === "PRECONFIRMED") return recipient ? `Preconfirmed from ${recipient}` : "Preconfirmed";
   if (tx.status === "PENDING") return "Pending";
   if (recipient) return tx.direction === "INCOMING" ? `Received from ${recipient}` : `Paid ${recipient}`;
   return tx.direction === "INCOMING" ? "Received" : "Sent";
@@ -473,6 +472,8 @@ const MESSAGE_ICON = "M80-80v-720q0-33 23.5-56.5T160-880h640q33 0 56.5 23.5T880-
 const COURIER_ICON = "M240-160q-50 0-85-35t-35-85H40v-440q0-33 23.5-56.5T120-800h560v160h120l120 160v200h-80q0 50-35 85t-85 35q-50 0-85-35t-35-85H360q0 50-35 85t-85 35Zm0-80q17 0 28.5-11.5T280-280q0-17-11.5-28.5T240-320q-17 0-28.5 11.5T200-280q0 17 11.5 28.5T240-240ZM120-360h32q17-18 39-29t49-11q27 0 49 11t39 29h272v-360H120v360Zm600 120q17 0 28.5-11.5T760-280q0-17-11.5-28.5T720-320q-17 0-28.5 11.5T680-280q0 17 11.5 28.5T720-240Zm-40-200h170l-90-120h-80v120ZM360-540Z";
 const CLOSE_ICON = "m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z";
 const EDIT_ICON = "M200-200h57l391-391-57-57-391 391v57Zm-80 80v-170l528-527q12-11 26.5-17t30.5-6q16 0 31 6t26 18l55 56q12 11 17.5 26t5.5 30q0 16-5.5 30.5T817-647L290-120H120Zm640-584-56-56 56 56Zm-141 85-28-29 57 57-29-28Z";
+const SETTINGS_ICON =
+  "m370-80-16-128q-13-5-24.5-12T307-235l-119 50L78-375l103-78q-1-7-1-13.5v-27q0-6.5 1-13.5L78-585l110-190 119 50q11-8 23-15t24-12l16-128h220l16 128q13 5 24.5 12t22.5 15l119-50 110 190-103 78q1 7 1 13.5v27q0 6.5-2 13.5l103 78-110 190-118-50q-11 8-23 15t-24 12L590-80H370Zm70-80h79l14-106q31-8 57.5-23.5T639-327l99 41 39-68-86-65q5-14 7-29.5t2-31.5q0-16-2-31.5t-7-29.5l86-65-39-68-99 42q-22-23-48.5-38.5T533-694l-13-106h-79l-14 106q-31 8-57.5 23.5T321-633l-99-41-39 68 86 64q-5 15-7 30t-2 32q0 16 2 31t7 30l-86 65 39 68 99-42q22 23 48.5 38.5T427-266l13 106Zm42-180q58 0 99-41t41-99q0-58-41-99t-99-41q-59 0-99.5 41T342-480q0 58 40.5 99t99.5 41Zm-2-140Z";
 const BACKSPACE_ICON = "m456-320 104-104 104 104 56-56-104-104 104-104-56-56-104 104-104-104-56 56 104 104-104 104 56 56Zm-96 160q-19 0-36-8.5T296-192L80-480l216-288q11-15 28-23.5t36-8.5h440q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H360ZM180-480l180 240h440v-480H360L180-480Zm400 0Z";
 
 // Pieces
@@ -651,7 +652,7 @@ function useQrSize(room) {
 // from each corner. One that only changes size keeps showing, scaled, until
 // it is drawn at the new size. A canvas let go of is emptied at once: Safari
 // counts it against its canvas memory until then.
-function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
+function QrImage({ text, size: side = QR_SIZE, onCount, className = "" }) {
   const ref = useRef(null);
   const reduced = useReducedMotion();
   // The text of the QR the card shows (drawn or coming in), or null.
@@ -694,7 +695,8 @@ function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
     renderQr(text, size).then((qr) => {
       if (!live) return;
       showing.current = text;
-      if (!qr) return void drawQr(text, size, canvas);
+      if (!qr) return void onCount?.(drawQr(text, size, canvas).count);
+      onCount?.(qr.count);
       if (reduced || resized) return void ctx.drawImage(qr.image, 0, 0);
       const cells = qrCells(qr.count);
       let start;
@@ -709,9 +711,15 @@ function QrCanvas({ text, onClick, label, size: side = QR_SIZE }) {
       cancelAnimationFrame(frame);
     };
   }, [text, side, reduced]);
+  return <canvas ref={ref} className={`block rounded-[5px] ${className}`} style={{ width: side, height: side }} />;
+}
+
+// The code on a card of its own, a PressDepth: this wallet's contact card
+// and a gift's link.
+function QrCanvas({ text, onClick, label, size = QR_SIZE }) {
   return (
     <PressDepth depth={3} tilt={4} onClick={onClick} aria-label={label} className="h-auto! bg-white! p-2! dark:border-white!">
-      <canvas ref={ref} className="block rounded-[5px]" style={{ width: side, height: side }} />
+      <QrImage text={text} size={size} />
     </PressDepth>
   );
 }
@@ -789,8 +797,8 @@ function ProofNotReady() {
   );
 }
 
-// A payer's proof file, picked from the device; like Copy, the button says
-// how it went.
+// A payer's proof file, picked from the device, as a row of Request's
+// settings; like Copy, the row says how it went.
 function ImportProof() {
   const [status, setStatus] = useState("");
   const timer = useRef(null);
@@ -811,9 +819,16 @@ function ImportProof() {
     }
   };
   return (
-    <TextAction icon={status === "Imported" ? CHECK_ICON : UPLOAD_ICON} onClick={pick}>
-      {status || "Import"}
-    </TextAction>
+    <PressDepth depth={0} onClick={pick} wrapperClassName="w-full" className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-3! py-2! text-left font-normal!">
+      <span className="flex w-full items-center justify-between gap-2 text-[14px] font-semibold">
+        <span className="flex items-center gap-2">
+          <Icon path={status === "Imported" ? CHECK_ICON : UPLOAD_ICON} className="size-[16px]" />
+          Import a proof file
+        </span>
+        <Swap id={status}>{status && <span className="text-[12.5px] font-normal">{status}</span>}</Swap>
+      </span>
+      <span className="w-full truncate text-[11.5px]">A payer with no courier hands their proof over as a file</span>
+    </PressDepth>
   );
 }
 
@@ -900,39 +915,6 @@ function namedContacts(contacts) {
     .filter(([, c]) => c.name)
     .map(([address, c]) => ({ ...c, address }))
     .sort((a, b) => a.name.localeCompare(b.name));
-}
-
-// The contacts as rows in Activity's frame, for Request: a tap picks one
-// to ask (only one with a request can be), its pen edits it. The faucet
-// and other contacts kept without a request are dimmed.
-function ContactRows({ contacts, empty, onPick, onEdit }) {
-  return (
-    <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
-      {empty ? (
-        <p className="px-6 py-10 text-center text-[13px]">No contacts yet. Add one with their contact link, or share yours and ask them to send theirs back.</p>
-      ) : contacts.length === 0 ? (
-        <p className="px-6 py-10 text-center text-[13px]">No contact by that name</p>
-      ) : (
-        contacts.map((c) => (
-          <div key={c.address} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
-            <PressDepth
-              depth={0}
-              onClick={() => (c.request ? onPick(c) : onEdit(c))}
-              aria-label={c.request ? `Ask ${c.name}` : `Edit ${c.name}`}
-              wrapperClassName="min-w-0 flex-1"
-              className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal! ${c.request ? "" : "opacity-50"}`}
-            >
-              <span className="w-full truncate text-[14px] font-semibold">{c.name}</span>
-              <span className="w-full truncate text-[11.5px] tabular-nums">{c.request ? shortAddress(c.address) : "No payment request"}</span>
-            </PressDepth>
-            <PressDepth depth={0} aria-label={`Edit ${c.name}`} onClick={() => onEdit(c)} className="h-8! w-8! border-0! px-0!">
-              <Icon path={EDIT_ICON} className="size-[16px]" />
-            </PressDepth>
-          </div>
-        ))
-      )}
-    </div>
-  );
 }
 
 // A contact's name and the payment request it is paid by, read as Send
@@ -1783,16 +1765,6 @@ function Keypad({ onPress, onDone, onAdd, compact }) {
   );
 }
 
-// interior's streaming-text caret, its blink in CSS (`caret-blink`): what
-// is being typed.
-function TextCaret() {
-  return (
-    <span aria-hidden className="relative inline-block h-[0.9em] w-0 justify-self-start">
-      <span className="absolute inset-y-0 left-px block w-[3px] animate-[caret-blink_1.06s_linear_infinite] rounded-full bg-current" />
-    </span>
-  );
-}
-
 // An amount as it is typed: each character keeps its place, counted from
 // the left, so a digit added at the end pops in and one deleted fades out.
 function Typed({ text }) {
@@ -1836,16 +1808,40 @@ function requestState(entry) {
   return paid > 0 ? `${formatBtc(paid)} paid` : "Open";
 }
 
-// Request: the QR of a request to pay this wallet, the amount it asks (any
-// by default) above, taken on Send's number pad, and the message the payer
-// sees in a field over the QR. Share (Copy where the device cannot share)
-// is under it, and above the tab bar Import and the courier the request
-// names (a dropdown); the requests asked are in Activity. Copy, Share and the
-// QR give a link that opens Send with the request. Tapping the QR copies,
-// and the link says so. Send to sends it to a contact.
+// Request: two modes, remembered in this browser (`REQUEST_MODE_KEY`). QR
+// mode is for whoever is in front of you: one card from the top of the
+// frame, the amount it asks and the message in a tag at its top left, the
+// mode switch and the settings gear in a notch at its top right, and the
+// code below, filling the card; Share (Copy where there is no share sheet)
+// alone under it. Contacts mode is for someone elsewhere: the contacts as
+// rows in Activity's frame, a field above them that filters the list or
+// takes a pasted contact link, Share my contact and Add contact above the
+// tab bar. Tapping the card, or picking a contact, opens the pad: the
+// message, the amount on Send's number pad, and one button, Show QR or Ask
+// Alice. The gear is a page of the same view, not a popover: the courier
+// the requests name (a page deeper) and Import, for a payer's proof file.
+// Copy, Share and the code give a link that opens Send with the request.
 // `shown`: the request asked on show, or null for the any-amount one.
-function RequestPanel({ request, link, shown, contacts, price, header, foot, onCreate, onShow, onCourier }) {
+const REQUEST_MODE_KEY = "glass_request_mode";
+// The card's notch: the two 40 px buttons and their depth, the card's
+// padding under them; its width their two columns and the gap to the tag.
+const NOTCH = { width: 96, height: 52 };
+const CARD_PAD = 8;
+
+function RequestPanel({ request, link, shown, contacts, price, header, foot, onFoot, onCreate, onShow, onCourier, onContact, onAsk }) {
   const setShown = (entry) => onShow(entry?.request ?? null);
+  const [mode, setModeState] = useState(() => (readJson(REQUEST_MODE_KEY, "qr") === "contacts" ? "contacts" : "qr"));
+  const setMode = (next) => {
+    writeJson(REQUEST_MODE_KEY, next);
+    setModeState(next);
+  };
+  // "show" (the code, or the list), "pad", "settings" or "courier".
+  const [view, setView] = useState("show");
+  // The contact picked in contacts mode, on the pad.
+  const [picked, setPicked] = useState(null);
+  const [filter, setFilter] = useState("");
+  // A contact link pasted into the field, offered to the contacts to save.
+  const [offer, setOffer] = useState(null);
   const [courier, setCourierState] = useState(() => wallet.courier());
   const current = shown ? shown.request : request;
   const { copy, status } = useCopyToClipboard();
@@ -1857,17 +1853,12 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onC
   // The share sheet on phones and tablets; Copy on a desktop, whose share
   // sheet is no shorter a way to hand a request over.
   const canShare = !!navigator.share && matchMedia("(pointer: coarse)").matches;
-  // The courier the request on show names; one made before couriers could
-  // be chosen named the current one.
-  const via = (entry) => (entry && "courier" in entry ? entry.courier : courier.current);
   // A new amount or message asks a new request with the other kept; with
-  // neither, the any-amount request shows again.
-  // One at a time, each replacing the request the one before made, so
-  // edits made in quick succession leave one request, not one each.
+  // neither, the any-amount request shows again. One at a time, each
+  // replacing the request the one before made, so edits made in quick
+  // succession leave one request, not one each.
   const made = useRef(undefined);
   const asking = useRef(Promise.resolve());
-  // A request put on show (null: the any-amount one), which the next new
-  // amount or message replaces.
   const showOnly = (entry) => {
     made.current = undefined;
     setShown(entry);
@@ -1875,241 +1866,503 @@ function RequestPanel({ request, link, shown, contacts, price, header, foot, onC
   const ask = (amount, memo) => {
     const replaces = made.current === undefined ? shown?.request : made.current;
     const run = asking.current.then(async () => {
-      const entry = amount || memo ? await onCreate(amount || null, memo, made.current === undefined ? replaces : made.current) : null;
+      const entry = amount || memo ? await onCreate(amount || null, memo, replaces) : null;
       made.current = entry?.request ?? null;
       setShown(entry);
     });
     asking.current = run.catch(() => {});
     return run;
   };
-  // The amount asked, in the top section where the balance is elsewhere,
-  // ₿ 0 for any amount: tapping it swaps the QR for the number pad, from 0,
-  // and tapping it again takes the amount typed and shows the QR of the
-  // request for it.
-  const [editing, setEditing] = useState(false);
+  // What the pad holds: the amount typed, and the message.
   const amount = useAmount({ price, initial: shown?.amount ?? 0 });
-  const toggle = () => {
-    if (!editing) {
-      amount.set(0);
-      setEditing(true);
-      return;
-    }
-    setEditing(false);
-    if ((amount.sats || 0) === (shown?.amount || 0)) return;
-    // Shown at once, while the wallet makes the request for it.
-    setTaking(amount.sats);
-    ask(amount.sats, saying ?? shown?.memo ?? "")
+  const [memo, setMemo] = useState(shown?.memo ?? "");
+  // What the code asks while the wallet makes the request for it: shown
+  // at once, in the tag, with the placeholder in place of the code.
+  const [taking, setTaking] = useState(null);
+  const [error, setError] = useState("");
+  // Sent to a contact: the button says so for a moment before Activity.
+  const [asked, setAsked] = useState(false);
+  const present = useIsPresent();
+  useEffect(() => {
+    if (!asked || !present) return;
+    const timer = setTimeout(() => onAsk(null), 450);
+    return () => clearTimeout(timer);
+  }, [asked, present]);
+  const uri = taking ? "" : current ? payUrl(current) : link;
+  const askedAmount = taking?.amount ?? shown?.amount ?? 0;
+  const askedMemo = taking?.memo ?? shown?.memo ?? "";
+
+  // The pad: for the code, from the request on show; for a contact, empty.
+  const openPad = (contact = null) => {
+    amount.set(contact ? 0 : (shown?.amount ?? 0));
+    setMemo(contact ? "" : (shown?.memo ?? ""));
+    setPicked(contact);
+    setError("");
+    setView("pad");
+  };
+  // Show QR: the amount and message typed become the request on show.
+  const showCode = () => {
+    const text = memo.trim().slice(0, 60);
+    setView("show");
+    if ((amount.sats || 0) === (shown?.amount || 0) && text === (shown?.memo ?? "")) return;
+    setTaking({ amount: amount.sats, memo: text });
+    ask(amount.sats, text)
       .catch(() => {})
       .finally(() => setTaking(null));
   };
-  const [taking, setTaking] = useState(null);
-  // The message given, likewise shown at once: the request for it waits in
-  // the wallet's queue behind the background cycle, seconds on a phone.
-  const [saying, setSaying] = useState(null);
-  // None while a new amount or message waits for its request: the one on
-  // show no longer asks what the page does, so Copy and Share wait too
-  // (dimmed only when there is no request at all, not for that moment).
-  const uri = taking !== null || saying !== null ? "" : current ? payUrl(current) : link;
-  const asked = editing ? amount.sats : (taking ?? shown?.amount ?? 0);
-  // The QR as large as the page leaves room for, between the message over it
-  // and the line under it.
-  const qrPage = useRef(null);
-  const [qrSize, qrSlot] = useQrSize(qrPage);
-  // The pad comes in from the right and the QR back from the left; with
-  // reduced motion they only fade.
-  const turn = useReducedMotion() ? 0 : editing ? 1 : -1;
-  // The figure rolls the way it moves (interior's ValueFlash) as it is typed
-  // and taken; being typed, it has a blinking caret after it. A large one
-  // shrinks to the width of the top section (less the button's padding).
-  const figure = useFit(44, (el) => el.closest("button").parentElement, 24);
-  const top = (
-    <div className="flex h-full items-center justify-center pb-4">
-      <PressDepth
-        depth={0}
-        tilt={3}
-        onClick={toggle}
-        aria-label={`${editing ? "Take this amount" : "Change the amount"}, ${asked ? formatBtc(asked) : "any amount"}`}
-        className="h-auto! flex-col! gap-1! border-0! px-3! py-1!"
-      >
-        <span ref={figure} className="inline-flex whitespace-nowrap text-[44px]">
-          <span ref={amount.scope} className="flex items-center text-[1em] font-semibold leading-none tracking-tight tabular-nums">
-            <Swap id={editing && amount.inUsd ? "usd" : "btc"}>
-              {editing && amount.inUsd ? (
-                <>
-                  <Typed text={formatCurrencyCentsInput(amount.amountStr)} />
-                  <span className="ml-1 inline-flex">
-                    <TextCaret />
-                  </span>
-                </>
-              ) : (
-                <>
-                  {/* As wide as the arrow's slot on the right, as on Activity, so the digits are centred. */}
-                  <span aria-hidden className="w-[calc(1em+0.375rem)] pr-[0.2em] text-right">
-                    ₿
-                  </span>
-                  <ValueFlash
-                    value={asked}
-                    format={formatDigits}
-                    label="Requested in ₿"
-                    trailing={editing ? <TextCaret /> : <Icon path={EDIT_ICON} className="size-[0.36em]" />}
-                    className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight"
-                  />
-                </>
-              )}
-            </Swap>
-          </span>
-        </span>
-        <span className="h-5 whitespace-nowrap text-[14px] font-normal">
-          <Swap id={editing ? "editing" : asked ? "asked" : "any"}>
-            {editing
-              ? amount.inUsd
-                ? formatBtc(amount.sats)
-                : formatUsd(amount.sats, price) || "$0.00"
-              : asked
-                ? formatUsd(asked, price) || ""
-                : "Any amount"}
-          </Swap>
-        </span>
-      </PressDepth>
-    </div>
+  // Ask Alice: a request for the amount and message, sent to the contact.
+  const [busy, setBusy] = useState(false);
+  const askContact = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      await onAsk(picked, amount.sats, memo.trim().slice(0, 60));
+      setAsked(true);
+    } catch (e) {
+      setError(uiError(e, `Could not ask ${picked.name}`));
+    }
+    setBusy(false);
+  };
+  const back = () => {
+    setPicked(null);
+    setError("");
+    setView("show");
+  };
+  // The gear opens the settings over whatever is on show, and closing them
+  // goes back to it: the pad keeps what was typed.
+  const [under, setUnder] = useState("show");
+  const closeSettings = () => setView(under);
+  const gear = () => {
+    if (view === "settings" || view === "courier") return closeSettings();
+    setUnder(view);
+    setView("settings");
+  };
+
+  // Contact book views, in a modal: adding (`{}` or a link's card), editing
+  // a contact, or this wallet's own card.
+  const [modal, setModal] = useState(null);
+  const nameField = useRef(null);
+  useEffect(() => {
+    if (!offer) return;
+    setModal({ edit: offer });
+    setOffer(null);
+  }, [offer]);
+  const edit = (contact) => {
+    flushSync(() => setModal({ edit: contact }));
+    nameField.current?.focus({ preventScroll: true });
+  };
+  const takeField = (value) => {
+    const card = contactFromLink(value);
+    if (card) {
+      setFilter("");
+      setOffer(card);
+      return;
+    }
+    setFilter(value);
+  };
+  const named = namedContacts(contacts);
+  const listed = filter.trim() ? named.filter((c) => c.name.toLowerCase().includes(filter.trim().toLowerCase())) : named;
+
+  // The foot above the tab bar, by view; none on the pad, so its room goes
+  // to the pane as on Send.
+  const footContent =
+    view === "show" && mode === "qr" ? (
+      <div className="flex w-full justify-center">
+        {canShare ? (
+          <TextAction icon={SHARE_ICON} onClick={() => uri && share()} disabled={!uri}>
+            Share
+          </TextAction>
+        ) : (
+          <TextAction icon={status === "copied" ? CHECK_ICON : COPY_ICON} onClick={() => uri && copy(uri)} disabled={!uri}>
+            {status === "copied" ? "Copied" : "Copy"}
+          </TextAction>
+        )}
+      </div>
+    ) : view === "show" ? (
+      <>
+        <TextAction icon={SHARE_ICON} onClick={() => setModal({ card: true })}>
+          Share my contact
+        </TextAction>
+        <TextAction icon={ADD_ICON} onClick={() => edit({})}>
+          Add contact
+        </TextAction>
+      </>
+    ) : view === "courier" ? (
+      <>
+        <span />
+        <TextAction icon={ADD_ICON} onClick={() => setModal({ courier: true })}>
+          Add a courier
+        </TextAction>
+      </>
+    ) : null;
+  useEffect(() => onFoot(!!footContent), [!!footContent]);
+
+  // The pad comes in from the right and the code or list back from the
+  // left; with reduced motion they only fade.
+  const reduced = useReducedMotion();
+  const turn = reduced ? 0 : view === "show" ? -1 : 1;
+  const buttons = (
+    <ModeButtons
+      mode={mode}
+      gearOn={view === "settings" || view === "courier"}
+      onMode={() => {
+        setMode(mode === "qr" ? "contacts" : "qr");
+        back();
+      }}
+      onGear={gear}
+    />
   );
+  const field =
+    view === "settings" || view === "courier" ? (
+      <FloatingLabelInput
+        label="Request"
+        value={view === "courier" ? "Courier" : "Settings"}
+        readOnly
+        hintRow={false}
+        trailing={
+          <span className="flex items-center gap-1">
+            {view === "courier" && (
+              <PressDepth depth={2} aria-label="Back to settings" onClick={() => setView("settings")} className="h-6! w-6! px-0!">
+                <Icon path={CHEVRON_LEFT_ICON} className="size-[14px]" />
+              </PressDepth>
+            )}
+            <PressDepth depth={2} aria-label="Close settings" onClick={closeSettings} className="h-6! w-6! px-0!">
+              <Icon path={CLOSE_ICON} className="size-[12px]" />
+            </PressDepth>
+          </span>
+        }
+        className="min-w-0 flex-1"
+      />
+    ) : picked ? (
+      <FloatingLabelInput
+        label="Request from"
+        value={picked.name}
+        readOnly
+        hintRow={false}
+        trailing={
+          <PressDepth depth={2} aria-label="Choose another contact" onClick={back} className="h-6! w-6! px-0!">
+            <Icon path={CLOSE_ICON} className="size-[12px]" />
+          </PressDepth>
+        }
+        className="min-w-0 flex-1"
+      />
+    ) : mode === "contacts" ? (
+      <FloatingLabelInput
+        label="Request from"
+        value={filter}
+        onChange={takeField}
+        autoComplete="off"
+        autoCapitalize="off"
+        autoCorrect="off"
+        spellCheck={false}
+        hintRow={false}
+        trailing={
+          filter ? (
+            <PressDepth depth={2} aria-label="Clear" onClick={() => setFilter("")} className="h-6! w-6! px-0!">
+              <Icon path={CLOSE_ICON} className="size-[12px]" />
+            </PressDepth>
+          ) : (
+            navigator.clipboard?.readText && <PasteButton compact label="Paste a contact link" onPaste={(text) => takeField(text.trim())} />
+          )
+        }
+        className="min-w-0 flex-1"
+      />
+    ) : (
+      <span className="min-w-0 flex-1" />
+    );
+  // The top section: the field and the buttons, as on Send; in QR mode the
+  // card instead, from the buttons' top down over the pane (`QrCard`).
+  const room = useRef(null);
+  const top =
+    view === "show" && mode === "qr" ? (
+      <QrCard
+        uri={uri}
+        amount={askedAmount}
+        memo={askedMemo}
+        price={price}
+        room={room}
+        buttons={buttons}
+        onClick={() => openPad()}
+      />
+    ) : (
+      <div className="absolute inset-0">
+        <div className="flex items-start gap-2">
+          {field}
+          <div className="flex gap-1.5 pt-[20px]">{buttons}</div>
+        </div>
+        {/* The pad's message, right under the field and the buttons: it
+            takes the rest of the top section and the head of the pane,
+            which the pad, at the pane's foot, leaves free. */}
+        <AnimatePresence initial={false}>
+          {view === "pad" && (
+            <motion.div key="message" {...FADE} className="absolute inset-x-0 top-[66px]">
+              <MessageBox value={memo} onChange={setMemo} />
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
+    );
   return (
     <>
-    {header && createPortal(top, header)}
-    {/* Above the tab bar: Import and the courier. Nothing while the pad is
-        open: the amount is taken or left first. */}
-    {foot &&
-      createPortal(
-        <AnimatePresence initial={false} mode="popLayout">
-          {editing ? null : (
-            <motion.span key="qr" {...FADE} className="flex w-full min-w-0 items-center justify-between gap-1">
-              <ImportProof />
-              <CourierMenu
+      {header &&
+        createPortal(
+          <AnimatePresence initial={false} mode="popLayout">
+            <motion.div key={view === "show" && mode === "qr" ? "card" : "field"} {...FADE} className="absolute inset-0">
+              {top}
+            </motion.div>
+          </AnimatePresence>,
+          header,
+        )}
+      {foot &&
+        createPortal(
+          <AnimatePresence initial={false} mode="popLayout">
+            {footContent && (
+              <motion.span key={`${view}-${mode}`} {...FADE} className="flex w-full min-w-0 items-center justify-between gap-1">
+                {footContent}
+              </motion.span>
+            )}
+          </AnimatePresence>,
+          foot,
+        )}
+      <div ref={room} className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden">
+        <AnimatePresence initial={false} mode="popLayout" custom={turn}>
+          {view === "pad" ? (
+            <Slide key="pad" dir={turn} className="flex min-h-0 flex-1 flex-col justify-end">
+              <AmountLine
+                amount={amount}
+                price={price}
+                sub={
+                  <span className="truncate">
+                    <Swap id={error || (amount.sats ? "amount" : "any")}>
+                      {error ? <span className="text-red-600 dark:text-red-400">{error}</span> : amount.sats ? (amount.inUsd ? formatBtc(amount.sats) : formatUsd(amount.sats, price) || "") : "Any amount"}
+                    </Swap>
+                  </span>
+                }
+              />
+              <Keypad onPress={amount.press} />
+              <div className="mt-2">
+                {picked ? (
+                  <PressDepth onClick={askContact} disabled={busy || asked} wrapperClassName="w-full" className="h-10! w-full">
+                    <Swap id={asked ? "asked" : "ask"} className="gap-2">
+                      <Icon path={asked ? CHECK_ICON : PERSON_ICON} className="size-[16px]" />
+                      {asked ? "Asked" : `Ask ${picked.name}`}
+                    </Swap>
+                  </PressDepth>
+                ) : (
+                  <PressDepth onClick={showCode} wrapperClassName="w-full" className="h-10! w-full">
+                    <Icon path={QR_ICON} className="size-[16px]" />
+                    Show QR
+                  </PressDepth>
+                )}
+              </div>
+            </Slide>
+          ) : view === "settings" ? (
+            <Slide key="settings" dir={turn} className="flex min-h-0 flex-1 flex-col">
+              <SettingsList courier={courier} onCourier={() => setView("courier")} />
+            </Slide>
+          ) : view === "courier" ? (
+            <Slide key="courier" dir={turn} className="flex min-h-0 flex-1 flex-col">
+              <CourierList
                 courier={courier}
-                label={via(shown) ? hostOf(via(shown)) : "No courier"}
-                onPick={(url) => {
+                onPick={async (url) => {
                   const rewritten = wallet.setCourier(url);
                   setCourierState(wallet.courier());
                   showOnly(null);
-                  rewritten.then(onCourier, () => {});
+                  await rewritten.then(onCourier, () => {});
                 }}
               />
-            </motion.span>
+            </Slide>
+          ) : mode === "contacts" ? (
+            <Slide key="list" dir={turn} className="flex min-h-0 flex-1 flex-col">
+              <ContactRows contacts={listed} empty={named.length === 0} onPick={(c) => openPad(c)} onEdit={edit} />
+            </Slide>
+          ) : (
+            // The card is in the top section, over this pane; the pane only
+            // measures the room the card may take.
+            <Slide key="code" dir={turn} className="flex-1" />
           )}
-        </AnimatePresence>,
-        foot,
-      )}
-    <div ref={qrPage} className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto">
-      <AnimatePresence initial={false} mode="popLayout" custom={turn}>
-        {editing ? (
-          <Slide key="pad" dir={turn} className="mt-auto flex flex-col gap-2">
-            {price ? (
-              <div className="flex justify-end">
-                <CurrencyToggle amount={amount} />
-              </div>
-            ) : null}
-            <Keypad onPress={amount.press} onDone={toggle} />
-          </Slide>
-        ) : (
-        <Slide key="qr" dir={turn} className="flex flex-1 flex-col items-center gap-2.5">
-          {/* The message, as wide as the QR card, its left edge on the card's. */}
-          <div className="flex flex-1 flex-col gap-2.5">
-            <MessageField
-              value={saying ?? shown?.memo ?? ""}
-              onDone={(memo) => {
-                setSaying(memo);
-                ask(taking ?? shown?.amount ?? null, memo)
-                  .catch(() => {})
-                  .finally(() => setSaying(null));
-              }}
-            />
-            {/* While a new amount or message becomes a request, the placeholder,
-                never the request it replaces. */}
-            <div {...qrSlot}>
-              <QrCanvas
-                text={uri}
-                onClick={() => uri && copy(uri)}
-                label="Copy payment request"
-                size={qrSize}
-              />
-            </div>
-          </div>
-          <div className="flex items-center gap-4 whitespace-nowrap text-[12.5px]">
-            <SendToContact contacts={contacts} request={uri ? current : ""} />
-            {canShare && (current || link) ? (
-              <TextAction icon={status === "copied" ? CHECK_ICON : SHARE_ICON} onClick={() => uri && share()}>
-                {status === "copied" ? "Copied" : "Share"}
-              </TextAction>
-            ) : (
-              <TextAction icon={status === "copied" ? CHECK_ICON : COPY_ICON} onClick={() => uri && copy(uri)} disabled={!current && !link}>
-                {status === "copied" ? "Copied" : "Copy"}
-              </TextAction>
-            )}
-          </div>
-        </Slide>
-        )}
-      </AnimatePresence>
-    </div>
+        </AnimatePresence>
+      </div>
+      {/* Left as it is while it closes, so it fades out whole. */}
+      <Modal
+        open={!!modal}
+        onClose={() => setModal(null)}
+        title={modal?.card ? "Share my contact" : modal?.courier ? "Add a courier" : modal?.edit?.address ? "Edit contact" : "Add contact"}
+      >
+        {modal?.card ? (
+          <MyContact onBack={() => setModal(null)} />
+        ) : modal?.courier ? (
+          <AddCourier
+            onAdd={async (url) => {
+              await wallet.checkCourier(url);
+              const rewritten = wallet.setCourier(url);
+              setCourierState(wallet.courier());
+              showOnly(null);
+              rewritten.then(onCourier, () => {});
+              setModal(null);
+            }}
+          />
+        ) : modal?.edit ? (
+          <ContactForm
+            contact={modal.edit}
+            contacts={contacts}
+            nameField={nameField}
+            onSave={(address, contact) => {
+              if (modal.edit.address && modal.edit.address !== address) onContact(modal.edit.address, null);
+              onContact(address, contact);
+              setModal(null);
+            }}
+            onDelete={() => {
+              onContact(modal.edit.address, null);
+              setModal(null);
+            }}
+            onBack={() => setModal(null)}
+          />
+        ) : null}
+      </Modal>
     </>
   );
 }
 
-// Send the request on show to a contact: posted to the courier the
-// contact's request names, in the mailbox of its address, so their wallet
-// lists it in Activity, payable; it is signed by the key on this wallet's
-// contact card, so a contact who saved the card sees whom it is from. Only
-// contacts with a request can be sent one.
-function SendToContact({ contacts, request }) {
-  const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  // Whom the request on show went to last.
-  const [sent, setSent] = useState(null);
-  const reachable = namedContacts(contacts).filter((c) => c.request);
-  const send = async (contact) => {
-    setBusy(true);
-    setError("");
-    try {
-      await wallet.sendRequest(contact.request, request);
-      setSent({ request, name: contact.name });
-      setOpen(false);
-    } catch (e) {
-      setError(uiError(e, `Could not send it to ${contact.name}`));
-    }
-    setBusy(false);
-  };
-  const done = sent?.request === request ? `Sent to ${sent.name}` : "";
+// The mode switch (the QR icon in contacts mode, the person in QR mode) and
+// the settings gear, lit while its pages show: at the right of the top
+// section, in the card's notch in QR mode.
+function ModeButtons({ mode, gearOn, onMode, onGear }) {
   return (
-    <Popover
-      label="Send this request to a contact"
-      open={open}
-      onOpenChange={(next) => {
-        setOpen(next && !!request);
-        setError("");
-      }}
-      side="top"
-      align="center"
-      triggerClassName="min-w-0"
-      className="w-[248px] p-2!"
-      trigger={
-        <TextAction icon={done ? CHECK_ICON : PERSON_ICON} disabled={!request}>
-          {done || "Send to"}
-        </TextAction>
-      }
-    >
-      <div className="flex flex-col gap-1.5">
-        {reachable.length ? (
-          reachable.map((c) => (
-            <PressDepth key={c.address} onClick={() => send(c)} disabled={busy} wrapperClassName="w-full" className="h-auto! w-full justify-start! py-2! text-left">
-              <span className="truncate text-[13.5px] font-medium">{c.name}</span>
-            </PressDepth>
-          ))
-        ) : (
-          <p className="text-[12.5px] leading-snug">No contacts yet: add one in Send's contacts with their contact link.</p>
+    <>
+      <PressDepth
+        aria-label={mode === "qr" ? "Contacts" : "Show the QR code"}
+        onClick={onMode}
+        className="h-10! w-10! px-0!"
+      >
+        <Swap id={mode}>
+          <Icon path={mode === "qr" ? PERSON_ICON : QR_ICON} className="size-[18px]" />
+        </Swap>
+      </PressDepth>
+      <PressDepth
+        aria-label={gearOn ? "Close settings" : "Request settings"}
+        aria-expanded={gearOn}
+        onClick={onGear}
+        className={`h-10! w-10! px-0! ${gearOn ? "bg-black! text-white! dark:bg-white! dark:text-black!" : ""}`}
+      >
+        <Icon path={SETTINGS_ICON} className="size-[18px]" />
+      </PressDepth>
+    </>
+  );
+}
+
+// The card of QR mode: from the buttons' top (20 px into the top section)
+// down over the pane (`room`), as wide as the frame; the buttons in a notch
+// at its top right, the tag at its top left, and the code under them, as
+// large as the card's width or the height left allows (a long message in
+// the tag takes its lines from the code). Its outline is one path, drawn
+// here, with the depth under it as a PressDepth has: the card presses, and
+// opens the pad.
+function QrCard({ uri, amount, memo, price, room, buttons, onClick }) {
+  const [box, setBox] = useState({ width: 0, height: 0 });
+  const [tagHeight, setTagHeight] = useState(0);
+  const [count, setCount] = useState(73);
+  const tag = useRef(null);
+  const card = useRef(null);
+  // The card's own width (its parent is the top section, as wide as the
+  // frame) and the height from its top to the pane's bottom.
+  useLayoutEffect(() => {
+    const measure = () => {
+      const pane = room.current?.getBoundingClientRect();
+      const top = card.current?.getBoundingClientRect();
+      if (!pane || !top) return;
+      setBox({ width: Math.round(top.width), height: Math.round(pane.bottom - top.top) });
+      setTagHeight(Math.round(tag.current?.getBoundingClientRect().height ?? 0));
+    };
+    measure();
+    const watch = new ResizeObserver(measure);
+    if (room.current) watch.observe(room.current);
+    if (card.current) watch.observe(card.current);
+    if (tag.current) watch.observe(tag.current);
+    return () => watch.disconnect();
+  }, [room, memo, amount]);
+  const depth = 3;
+  const width = box.width;
+  // The code starts under the notch, or under a taller tag.
+  const band = Math.max(NOTCH.height, CARD_PAD + tagHeight + 4);
+  const size = Math.max(0, Math.floor(Math.min(width - 2 - 2 * CARD_PAD, box.height - depth - 2 - band - 2 * CARD_PAD) / 4) * 4);
+  const ready = width > 0 && size >= 64;
+  // The card is as tall as its code needs; room the pane has left over
+  // stays under it.
+  const height = ready ? band + size + 2 * CARD_PAD + 2 : 0;
+  // The tag's text starts on the code's first module: the code's left edge
+  // and its quiet zone, which is QR_QUIET of the code's `count` modules a side.
+  const inset = ready ? Math.round((width - size) / 2 + (size * QR_QUIET) / count) : CARD_PAD + 10;
+  const { pressed, origin, ref, bind } = usePressDepth();
+  const reduced = useReducedMotion();
+  const lean = pressed && origin && !reduced ? origin : null;
+  const d = notchedPath(width, height, NOTCH.width, NOTCH.height, 9);
+  return (
+    <div data-request-card className="absolute inset-x-0 top-[20px] z-10" style={{ height: box.height || undefined }}>
+      <button
+        ref={(node) => {
+          card.current = node;
+          ref(node);
+        }}
+        type="button"
+        onClick={onClick}
+        aria-label={`Change the amount or message, ${amount ? formatBtc(amount) : "any amount"}${memo ? `, ${memo}` : ""}`}
+        style={{ height: height + depth, touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}
+        className="group relative block w-full select-none text-left outline-none"
+        {...bind}
+      >
+        {ready && (
+          <svg aria-hidden className="absolute left-0 top-0 overflow-visible" width={width} height={height + depth} viewBox={`0 0 ${width} ${height + depth}`}>
+            <path d={d} transform={`translate(0 ${depth})`} className="fill-black dark:fill-white" />
+          </svg>
         )}
-        {error && <p className="text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
-      </div>
-    </Popover>
+        <motion.div
+          initial={false}
+          animate={{ y: pressed ? depth : 0, rotateX: lean ? -lean.y * 2 : 0, rotateY: lean ? lean.x * 2 : 0 }}
+          transition={reduced ? { duration: 0 } : SPRING}
+          style={{ transformPerspective: 900, height }}
+          className="relative w-full"
+        >
+          {ready && (
+            <svg aria-hidden className="absolute left-0 top-0 overflow-visible" width={width} height={height} viewBox={`0 0 ${width} ${height}`}>
+              <path d={d} className="fill-white stroke-black dark:stroke-white" strokeWidth="1" />
+            </svg>
+          )}
+          {/* The tag: one run of text, the message wrapping under the amount. */}
+          <div
+            ref={tag}
+            className="absolute top-[10px] text-[13.5px] leading-[1.35] text-black"
+            style={{ left: inset, right: NOTCH.width + 4, overflowWrap: "anywhere" }}
+          >
+            <span className="mr-1.5 whitespace-nowrap text-[17px] font-semibold">{amount ? formatBtc(amount) : "₿ 0"}</span>
+            {memo ? (
+              <>
+                <Icon path={MESSAGE_ICON} className="mr-1 inline size-[13px] align-[-2px]" />
+                <span className="font-semibold">{memo}</span>
+              </>
+            ) : (
+              <span>{amount ? formatUsd(amount, price) || "" : "Any amount"}</span>
+            )}
+          </div>
+          {ready && (
+            <div className="absolute" style={{ left: (width - size) / 2, top: band + CARD_PAD + 1 }}>
+              <QrImage text={uri} size={size} onCount={setCount} />
+            </div>
+          )}
+        </motion.div>
+      </button>
+      <div className="absolute right-0 top-0 flex gap-1.5">{buttons}</div>
+    </div>
+  );
+}
+
+// The outline of a card `w` by `h` with corners of radius `r` and a notch
+// `nw` by `nh` cut out of its top right: one closed path, drawn clockwise
+// from the top left, its concave corner at the notch's inner corner.
+function notchedPath(w, h, nw, nh, r) {
+  return (
+    `M${r} 0H${w - nw - r}A${r} ${r} 0 0 1 ${w - nw} ${r}V${nh - r}A${r} ${r} 0 0 0 ${w - nw + r} ${nh}H${w - r}` +
+    `A${r} ${r} 0 0 1 ${w} ${nh + r}V${h - r}A${r} ${r} 0 0 1 ${w - r} ${h}H${r}A${r} ${r} 0 0 1 0 ${h - r}V${r}A${r} ${r} 0 0 1 ${r} 0Z`
   );
 }
 
@@ -2125,173 +2378,200 @@ function TextAction({ icon, onClick, disabled, children, label }) {
   );
 }
 
-// A part's trigger: a text action with its icon, its text giving way first.
-function PartAction({ icon, label, id, text }) {
+// The message the payer sees with the request, in a box of two lines under
+// a floating label (the field's own look), Paste inside it while empty
+// and × to clear. Up to 60 characters.
+function MessageBox({ value, onChange }) {
+  const [focused, setFocused] = useState(false);
+  const raised = focused || !!value;
   return (
-    <PressDepth depth={0} aria-label={label} wrapperClassName="min-w-0 max-w-full" className={`${TEXT_ACTION} min-w-0 max-w-full`}>
-      <Icon path={icon} className="size-[14px] shrink-0" />
-      <Swap id={id} className="min-w-0 max-w-full">
-        <span className="min-w-0 truncate">{text}</span>
-      </Swap>
-    </PressDepth>
+    <div className="w-full">
+      <div className="relative pt-[20px]">
+        <div className="relative h-[60px] rounded-[10px] border-2 border-black bg-white dark:border-white dark:bg-black">
+          <textarea
+            value={value}
+            onChange={(event) => onChange(event.target.value.replace(/\n/g, " ").slice(0, 60))}
+            onFocus={() => setFocused(true)}
+            onBlur={() => setFocused(false)}
+            aria-label="Message"
+            maxLength={60}
+            rows={2}
+            autoComplete="off"
+            enterKeyHint="done"
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                event.currentTarget.blur();
+              }
+            }}
+            className="absolute inset-0 h-full w-full resize-none rounded-[9px] bg-transparent px-3 py-[9px] pr-20 text-[13px] leading-[20px] text-black outline-none dark:text-white"
+          />
+          <div className="absolute right-1.5 top-2.5 flex items-center" onMouseDown={(event) => event.preventDefault()}>
+            <Swap id={value ? "clear" : "paste"}>
+              {value ? (
+                <PressDepth depth={2} aria-label="Clear message" onClick={() => onChange("")} className="h-6! w-6! px-0!">
+                  <Icon path={CLOSE_ICON} className="size-[12px]" />
+                </PressDepth>
+              ) : navigator.clipboard?.readText ? (
+                <PasteButton compact label="Paste message" onPaste={(text) => onChange(text.trim().replace(/\n/g, " ").slice(0, 60))} />
+              ) : null}
+            </Swap>
+          </div>
+        </div>
+        <label
+          className={`pointer-events-none absolute left-3 block select-none text-[13px] leading-[16px] text-black transition-[top,font-size] duration-150 dark:text-white ${
+            raised ? "top-0" : "top-[32px]"
+          }`}
+        >
+          Message
+        </label>
+      </div>
+    </div>
   );
 }
 
-// The message the payer sees with the request, a quiet field over the QR,
-// its line dashed while empty: Paste while empty, × to clear. Enter, or
-// leaving it, takes what it holds, read from the field itself, which holds
-// a word iOS was still predicting when its keyboard closed; Paste and ×
-// take theirs at once, without leaving the field first.
-function MessageField({ value, onDone }) {
-  const [memo, setMemo] = useState(value);
-  const input = useRef(null);
-  // A request picked in Activity brings its own message.
-  useEffect(() => {
-    if (document.activeElement !== input.current) setMemo(value);
-  }, [value]);
-  const take = (text) => {
-    text = text.trim().slice(0, 60);
-    setMemo(text);
-    if (text !== value) onDone(text);
-  };
+// The contacts as rows in Activity's frame, for Request: a tap picks one
+// to ask (only one with a request can be), its pen edits it. The faucet
+// and other contacts kept without a request are dimmed.
+function ContactRows({ contacts, empty, onPick, onEdit }) {
   return (
-    <form
-      onSubmit={(event) => {
-        event.preventDefault();
-        input.current?.blur();
-      }}
-      className={`flex h-7 w-0 min-w-full items-center gap-1.5 border-b border-black pl-1 text-[12.5px] focus-within:border-solid dark:border-white ${memo ? "" : "border-dashed"}`}
-    >
-      <Icon path={MESSAGE_ICON} className="size-[13px] shrink-0" />
-      <input
-        ref={input}
-        value={memo}
-        onChange={(event) => setMemo(event.target.value)}
-        onBlur={() => take(input.current?.value ?? memo)}
-        placeholder="Add a message"
-        aria-label="Message"
-        maxLength={60}
-        autoComplete="off"
-        enterKeyHint="done"
-        className="min-w-0 flex-1 bg-transparent font-semibold outline-none placeholder:font-normal placeholder:text-current placeholder:opacity-50"
-      />
-      {/* Kept from taking the focus, so a tap does not first take the text as it is. */}
-      <span className="flex shrink-0" onMouseDown={(event) => event.preventDefault()}>
-        <Swap id={memo ? "clear" : "paste"}>
-          {memo ? (
-            <PressDepth depth={0} aria-label="Clear message" onClick={() => take("")} className="h-6! w-6! border-0! px-0!">
-              <Icon path={CLOSE_ICON} className="size-[12px]" />
+    <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
+      {empty ? (
+        <p className="px-6 py-10 text-center text-[13px]">No contacts yet. Add one with their contact link, or share yours and ask them to send theirs back.</p>
+      ) : contacts.length === 0 ? (
+        <p className="px-6 py-10 text-center text-[13px]">No contact by that name</p>
+      ) : (
+        contacts.map((c) => (
+          <div key={c.address} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
+            <PressDepth
+              depth={0}
+              onClick={() => (c.request ? onPick(c) : onEdit(c))}
+              aria-label={c.request ? `Ask ${c.name}` : `Edit ${c.name}`}
+              wrapperClassName="min-w-0 flex-1"
+              className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal! ${c.request ? "" : "opacity-50"}`}
+            >
+              <span className="w-full truncate text-[14px] font-semibold">{c.name}</span>
+              <span className="w-full truncate text-[11.5px] tabular-nums">{c.request ? shortAddress(c.address) : "No payment request"}</span>
             </PressDepth>
-          ) : navigator.clipboard?.readText ? (
-            <PasteButton quiet label="Paste message" onPaste={take} />
-          ) : null}
-        </Swap>
-      </span>
-    </form>
+            <PressDepth depth={0} aria-label={`Edit ${c.name}`} onClick={() => onEdit(c)} className="h-8! w-8! border-0! px-0!">
+              <Icon path={EDIT_ICON} className="size-[16px]" />
+            </PressDepth>
+          </div>
+        ))
+      )}
+    </div>
   );
 }
 
-// Which courier this wallet's requests name, as a dropdown above the tab bar:
-// this network's, any other added here, or none, when each payer hands the
-// proof over as a file, for Import. Add a courier checks that it answers
-// before it is taken.
-function CourierMenu({ courier, label, onPick }) {
-  const [open, setOpen] = useState(false);
-  const [adding, setAdding] = useState(false);
-  const [url, setUrl] = useState("");
-  const [error, setError] = useState("");
+// Settings, a page of Request: the courier the requests name (a page
+// deeper), and Import, for the proof file a payer with no courier hands over.
+function SettingsList({ courier, onCourier }) {
+  return (
+    <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
+      <div className="border-b border-black dark:border-white">
+        <PressDepth depth={0} onClick={onCourier} wrapperClassName="w-full" className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-3! py-2! text-left font-normal!">
+          <span className="flex w-full items-center justify-between gap-2 text-[14px] font-semibold">
+            <span className="flex items-center gap-2">
+              <Icon path={COURIER_ICON} className="size-[16px]" />
+              Courier
+            </span>
+            <span className="flex items-center gap-1 text-[12.5px] font-normal">
+              {courier.current ? hostOf(courier.current) : "No courier"}
+              <Icon path={CHEVRON_RIGHT_ICON} className="size-[14px]" />
+            </span>
+          </span>
+          <span className="w-full truncate text-[11.5px]">Where your requests say the proof should go</span>
+        </PressDepth>
+      </div>
+      <div className="border-b border-black dark:border-white">
+        <ImportProof />
+      </div>
+    </div>
+  );
+}
+
+// The couriers known to this browser, the current one inverted: this
+// network's, any added here, and none, when each payer hands the proof
+// over as a file, for Import.
+function CourierList({ courier, onPick }) {
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
   const pick = async (choice) => {
     setBusy(true);
     setError("");
     try {
       if (choice && choice !== courier.standard) await wallet.checkCourier(choice);
       await onPick(choice);
-      setOpen(false);
-      setAdding(false);
-      setUrl("");
     } catch (e) {
-      // A fetch that never got an answer is a TypeError, or timed out.
       setError(e instanceof TypeError || e?.name === "TimeoutError" ? "That courier did not answer" : uiError(e, "That courier did not answer"));
     }
     setBusy(false);
   };
   const others = courier.known.filter((c) => c !== courier.standard);
-  const Option = ({ value, title }) => (
-    <PressDepth onClick={() => pick(value)} disabled={busy} wrapperClassName="w-full" className="h-auto! w-full justify-start! py-2! text-left">
-      <span className="flex w-full items-center justify-between gap-2">
-        <span className="truncate text-[13.5px] font-medium">{title}</span>
-        {courier.current === value && <Icon path={CHECK_ICON} className="size-[15px] shrink-0" />}
-      </span>
-    </PressDepth>
-  );
-  return (
-    <Popover
-      label="Courier for your requests"
-      open={open}
-      onOpenChange={(next) => {
-        setOpen(next);
-        if (!next) {
-          setAdding(false);
-          setError("");
-        }
-      }}
-      side="top"
-      align="center"
-      triggerClassName="min-w-0 max-w-[40%]"
-      className="w-[270px] p-2!"
-      trigger={
-        // A long host gives way, so History stays in view.
-        <PartAction icon={COURIER_ICON} label={`Courier: ${label}`} id={label} text={label} />
-      }
-    >
-      <div className="flex flex-col gap-1.5">
-        {courier.standard && <Option value={courier.standard} title={hostOf(courier.standard)} />}
-        {others.map((c) => (
-          <Option key={c} value={c} title={hostOf(c)} />
-        ))}
-        <Option value={null} title="No courier" />
-        <AnimatePresence initial={false} mode="popLayout">
-          {adding ? (
-            <motion.form
-              key="add"
-              {...FADE}
-              onSubmit={(event) => {
-                event.preventDefault();
-                if (url.trim()) pick(url.trim());
-              }}
-              className="flex items-start gap-1.5"
-            >
-              <FloatingLabelInput
-                label="Courier URL"
-                value={url}
-                onChange={(value) => {
-                  setUrl(value);
-                  setError("");
-                }}
-                type="url"
-                autoComplete="off"
-                hint={error}
-                invalid={!!error}
-                className="min-w-0 flex-1"
-              />
-              <div className="pt-[20px]">
-                <PressDepth type="submit" disabled={busy || !url.trim()}>
-                  Add
-                </PressDepth>
-              </div>
-            </motion.form>
-          ) : (
-            <motion.div key="more" {...FADE} className="grid">
-              <PressDepth onClick={() => setAdding(true)} className="w-full">
-                <Icon path={ADD_ICON} className="size-[14px]" />
-                Add a courier
-              </PressDepth>
-            </motion.div>
-          )}
-        </AnimatePresence>
+  const Row = ({ value, title, hint }) => {
+    const on = courier.current === value;
+    return (
+      <div className={`border-b border-black dark:border-white ${on ? "bg-black text-white dark:bg-white dark:text-black" : ""}`}>
+        <PressDepth
+          depth={0}
+          onClick={() => pick(value)}
+          disabled={busy}
+          aria-pressed={on}
+          wrapperClassName="w-full"
+          className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-3! py-2! text-left font-normal! ${on ? "bg-black! text-white! dark:bg-white! dark:text-black!" : ""}`}
+        >
+          <span className="flex w-full items-center justify-between gap-2 text-[14px] font-semibold">
+            <span className="truncate">{title}</span>
+            {on && <Icon path={CHECK_ICON} className="size-[15px] shrink-0" />}
+          </span>
+          {hint && <span className="w-full truncate text-[11.5px]">{hint}</span>}
+        </PressDepth>
       </div>
-    </Popover>
+    );
+  };
+  return (
+    <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
+      {courier.standard && <Row value={courier.standard} title={hostOf(courier.standard)} hint="This network's" />}
+      {others.map((c) => (
+        <Row key={c} value={c} title={hostOf(c)} />
+      ))}
+      <Row value={null} title="No courier" hint="Payers hand proofs over as files" />
+      {error && <p className="px-3 py-2 text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
+    </div>
+  );
+}
+
+// Add a courier, in a modal: its URL, checked to answer as one before it is taken.
+function AddCourier({ onAdd }) {
+  const [url, setUrl] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const add = async () => {
+    if (!url.trim()) return;
+    setBusy(true);
+    setError("");
+    try {
+      await onAdd(url.trim().replace(/\/+$/, ""));
+    } catch (e) {
+      setError(e instanceof TypeError || e?.name === "TimeoutError" ? "That courier did not answer" : uiError(e, "That courier did not answer"));
+    }
+    setBusy(false);
+  };
+  return (
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        add();
+      }}
+      className="flex flex-col gap-1"
+    >
+      <FloatingLabelInput label="Courier URL" value={url} onChange={(value) => { setUrl(value); setError(""); }} type="url" autoComplete="off" hint={error} invalid={!!error} />
+      <div className="flex justify-end pt-1">
+        <PressDepth type="submit" disabled={busy || !url.trim()}>
+          Add
+        </PressDepth>
+      </div>
+    </form>
   );
 }
 
@@ -2684,8 +2964,9 @@ function ContactLabel({ tx, contacts, onName, onPay }) {
   );
 }
 
-// A request asked, among the history: tapping it shows its QR on Request,
-// and the bin takes it off the list (a payment to it still arrives).
+// A request asked, among the history (Asked Alice, when it was sent to a
+// contact): tapping it shows its QR on Request, and the bin takes it off
+// the list (a payment to it still arrives).
 function RequestRow({ entry, onShow, onRemove }) {
   const state = requestState(entry);
   return (
@@ -2697,7 +2978,7 @@ function RequestRow({ entry, onShow, onRemove }) {
         wrapperClassName="min-w-0 flex-1"
         className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
       >
-        <span className="text-[14px] font-medium">Request</span>
+        <span className="text-[14px] font-medium">{entry.to ? `Asked ${entry.to}` : "Request"}</span>
         {entry.memo && <span className="w-full truncate text-[12px]">{entry.memo}</span>}
         <span className="text-[12px]">{timeAgo(entry.created)}</span>
       </PressDepth>
@@ -2891,13 +3172,16 @@ function App() {
   const [sendTop, setSendTop] = useState(null);
   // Request's top section: the amount it asks, which Request puts there.
   const [requestTop, setRequestTop] = useState(null);
-  // Request's foot above the tab bar: its import and history, which Request puts there.
+  // Request's foot above the tab bar, which Request fills by view: none on
+  // its pad, whose room then goes to the pane, as on Send.
   const [requestFoot, setRequestFoot] = useState(null);
   // Send's foot above the tab bar: the contacts' two actions, which Send puts there while it asks who to pay.
   const [sendFoot, setSendFoot] = useState(null);
   const [sendHasFoot, setSendHasFoot] = useState(false);
+  const [requestHasFoot, setRequestHasFoot] = useState(true);
   const [failure, setFailure] = useState(null);
   const [backupFailure, setBackupFailure] = useState(null);
+  const [publicationFailure, setPublicationFailure] = useState(null);
   const [giftNotice, setGiftNotice, takeGift, createGiftWallet] = useGift();
   const [faucetNotice, setFaucetNotice] = useFaucetResult();
   const [contacts, updateContact] = useContacts();
@@ -2999,7 +3283,8 @@ function App() {
     try {
       await opened;
       const { available } = await wallet.getBalance();
-      const { transfers: history, requested: asking } = await wallet.getHistory(20);
+      const { transfers: history, requested: asking, publicationFailure: publication } = await wallet.getHistory(20);
+      setPublicationFailure(publication);
       // New requests first; one this wallet has paid stays paid.
       updateRequested((list) => {
         const fresh = asking.filter((r) => !list.some((e) => e.request === r.request)).reverse();
@@ -3123,6 +3408,23 @@ function App() {
     showTab("request");
   };
 
+  // Ask `contact` to pay: a request for `amount` (any, with 0) and `memo`,
+  // recorded as asked of them, and sent to the courier their request names
+  // (`sendRequest`), signed by the key on this wallet's contact card. With
+  // no contact, the ask is over: Activity shows its row.
+  const askContact = async (contact, amount, memo) => {
+    if (!contact) return showTab("activity");
+    const entry = await createRequest(amount || null, memo);
+    try {
+      await wallet.sendRequest(contact.request, entry.request);
+    } catch (e) {
+      // Never sent: no row for it.
+      updateRequests((list) => list.filter((item) => item.request !== entry.request));
+      throw e;
+    }
+    updateRequests((list) => list.map((e) => (e.request === entry.request ? { ...e, to: contact.name } : e)));
+  };
+
   // Remembered so the payee, once named, can be paid again.
   const remember = (request) =>
     wallet.parseRequest(request).then((parsed) => updateContact(parsed.address, { request }), () => {});
@@ -3141,18 +3443,18 @@ function App() {
       if (resent) updateQueued((list) => list.filter((q) => q.id !== resent));
       remember(address);
       // The payee hears of it once the pending row is on screen.
-      refresh().then(() => wallet.announce());
+      refresh().then(() => wallet.deliverPending());
       return;
     } catch (e) {
       // The wallet's own wording (glass-wallet's PublicationPending) is for
       // the CLI; here it is a wait, not a fault.
       const landing = /not in the ledger yet/.test(e?.message);
-      // Made but not confirmed published (the publisher's answer was lost):
-      // the background cycle sends it again, and Retry would pay twice.
+      // A made payment must not be created twice. Lost answers are retried
+      // in the background; permanent refusals use the publication pause.
       if (!landing && before !== null && (await wallet.transferCount().catch(() => before)) > before) {
         if (resent) updateQueued((list) => list.filter((q) => q.id !== resent));
         remember(address);
-        setFailure({
+        setFailure(e?.publisherCode === "PersistenceRequired" ? null : {
           key: Date.now(),
           landing: true,
           resending: true,
@@ -3197,7 +3499,7 @@ function App() {
       givenGiftStore.add({ secret: fresh, amount, created: new Date().toISOString() });
       syncGifts();
     });
-    refresh().then(() => wallet.announce());
+    refresh().then(() => wallet.deliverPending());
     return giftUrl(secret);
   };
 
@@ -3211,14 +3513,15 @@ function App() {
       before = await wallet.transferCount();
       await wallet.payMany(batch.map((b) => ({ to: b.address, amount: b.amount })));
       batch.forEach((b) => remember(b.address));
-      refresh().then(() => wallet.announce());
+      refresh().then(() => wallet.deliverPending());
       return;
     } catch (e) {
       const landing = /not in the ledger yet/.test(e?.message);
-      // As for one payment: made but not confirmed published, it is sent again.
+      // As for one payment: preserve created coins and surface any permanent
+      // refusal through the saved publication pause.
       if (!landing && before !== null && (await wallet.transferCount().catch(() => before)) > before) {
         batch.forEach((b) => remember(b.address));
-        setFailure({
+        setFailure(e?.publisherCode === "PersistenceRequired" ? null : {
           key: Date.now(),
           landing: true,
           resending: true,
@@ -3358,6 +3661,23 @@ function App() {
         dismissLabel="Dismiss"
       />
     ),
+    publicationFailure && (
+      <CollapsibleBanner
+        key="publication"
+        title="Publication paused"
+        description={publicationFailure}
+        icon={<span className="text-[13px] font-semibold text-red-600 dark:text-red-400">!</span>}
+        dismissible={false}
+        action={<PressDepth className="h-8!" onClick={async () => {
+          try {
+            await wallet.retryPublication();
+          } catch (e) {
+            setFailure({ key: Date.now(), title: "Could not retry publication", detail: uiError(e, "Publication failed") });
+          }
+          refresh();
+        }}>Retry publication</PressDepth>}
+      />
+    ),
     backupFailure && (
       <CollapsibleBanner
         key="backup"
@@ -3423,9 +3743,9 @@ function App() {
                 tab === "activity" ? (
                   <WalletCorners
                     backup={<BackupWords />}
-                    faucet={wallet.FAUCET && <GetCoins request={() => opened.then(wallet.faucetRequest)} />}
+                    faucet={wallet.FAUCET && <GetCoins request={() => opened.then(wallet.faucetRequest)} onResult={setFaucetNotice} />}
                   />
-                ) : tab === "request" ? (
+                ) : tab === "request" && requestHasFoot ? (
                   <div ref={(el) => el && setRequestFoot(el)} className="contents" />
                 ) : tab === "send" && sendHasFoot ? (
                   <div ref={(el) => el && setSendFoot(el)} className="contents" />
@@ -3437,7 +3757,8 @@ function App() {
                     key={tab === "send" ? `send-${sendStart.key}` : tab === "request" ? "request" : "balance"}
                     ref={tab === "send" ? (el) => el && setSendTop(el) : tab === "request" ? (el) => el && setRequestTop(el) : undefined}
                     dir={shift}
-                    className="absolute inset-0"
+                    // Request's card reaches down over the pane in QR mode.
+                    className={`absolute inset-0 ${tab === "request" ? "z-10" : ""}`}
                   >
                     {tab === "activity" && <Balance key={balanceRead} balance={balance} usd={formatUsd(balance, price)} />}
                   </Slide>
@@ -3476,6 +3797,8 @@ function App() {
                                   onRemove={(q) => updateQueued((list) => list.filter((item) => item.id !== q.id))}
                                   onRemoveGift={(g) => { givenGiftStore.remove(g.id); syncGifts(); }}
                                   onShowRequest={(entry) => {
+                                    // Its code, whichever mode Request was left in.
+                                    writeJson(REQUEST_MODE_KEY, "qr");
                                     setShownRequest(entry.request);
                                     selectTab("request");
                                   }}
@@ -3499,10 +3822,13 @@ function App() {
                         contacts={contacts}
                         price={price}
                         header={requestTop}
-                        foot={requestFoot}
+                        foot={requestHasFoot ? requestFoot : null}
+                        onFoot={setRequestHasFoot}
                         onCreate={createRequest}
                         onShow={setShownRequest}
                         onCourier={() => setRequest((shown) => shown && wallet.withCourier(shown))}
+                        onContact={updateContact}
+                        onAsk={askContact}
                       />
                     )}
                     {tab === "send" && (

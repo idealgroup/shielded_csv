@@ -39,7 +39,7 @@ pub fn parse_address(s: &str) -> Result<[u8; 32], Response> {
 }
 
 #[allow(clippy::result_large_err)]
-fn parse_hex32(s: &str, what: &str) -> Result<[u8; 32], Response> {
+pub fn parse_hex32(s: &str, what: &str) -> Result<[u8; 32], Response> {
     hex::decode(s)
         .ok()
         .and_then(|bytes| bytes.try_into().ok())

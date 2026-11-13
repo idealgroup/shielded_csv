@@ -27,5 +27,8 @@ oauth2.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 glass-core = { workspace = true, features = ["testing"] }
 glass-node = { workspace = true, features = ["testing"] }
+bitcoin.workspace = true
+bitcoincore-rpc.workspace = true

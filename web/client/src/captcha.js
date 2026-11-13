@@ -23,13 +23,35 @@ export const WELCOME_RETRY = CAPTCHA ? new URL("welcome-retry", new URL(CAPTCHA,
 // The server response, including a creation challenge or welcome result;
 // `solved` is one solved, `{ challenge, solution }`, and `request` the new
 // wallet's request for the faucet's welcome.
+const WELCOME_FAILURES = {
+  disabled: "Getting coins is not configured on this network.",
+  request: "This faucet cannot pay this wallet request. Check the wallet network and courier.",
+  empty: "The faucet has no coins available for a new welcome. Wait for it to be refilled.",
+  full: "The faucet queue is full. Wait for a slot to become available.",
+  unavailable: "The faucet is unavailable. Try again after it reconnects.",
+};
+
+function welcomeFailure(reason) {
+  const error = new Error(WELCOME_FAILURES[reason] ?? "The faucet did not accept the request.");
+  error.reason = reason;
+  error.permanent = reason === "disabled" || reason === "request";
+  return error;
+}
+
 async function createAnswer(solved, request, url = CAPTCHA) {
-  let answer;
+  let res, answer;
   try {
-    const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...solved, request }), signal: AbortSignal.timeout(15000) });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...solved, request }), signal: AbortSignal.timeout(15000) });
     answer = await res.json();
   } catch {
+    throw new Error("Could not reach the server");
+  }
+  if (!answer || typeof answer !== "object" || Array.isArray(answer)) {
+    throw new Error("Could not reach the server");
+  }
+  // Known structured refusals are useful even when the app server uses 4xx/5xx.
+  // Unrecognized HTTP failures remain transport errors, not arbitrary text.
+  if (!res.ok && (answer.welcome !== false || !Object.hasOwn(WELCOME_FAILURES, answer.error))) {
     throw new Error("Could not reach the server");
   }
   return answer;
@@ -56,12 +78,15 @@ export function solve(challenge) {
 export async function welcome(request) {
   let answer = await createAnswer(undefined, request);
   if (answer.challenge) answer = await createAnswer(await solve(answer.challenge), request);
-  if (answer.welcome !== true) throw new Error("The faucet could not queue coins. Try again in a minute.");
+  if (answer.welcome !== true) throw welcomeFailure(answer.error);
+  return answer.payment_status;
 }
 
 // Retries always solve a challenge and never spend a free wallet creation.
 export async function retryWelcome(request) {
+  if (!WELCOME_RETRY) throw welcomeFailure("disabled");
   let answer = await createAnswer(undefined, request, WELCOME_RETRY);
   if (answer.challenge) answer = await createAnswer(await solve(answer.challenge), request, WELCOME_RETRY);
-  if (answer.welcome !== true) throw new Error("The faucet could not queue coins. Refresh faucet status before retrying.");
+  if (answer.welcome !== true) throw welcomeFailure(answer.error);
+  return answer.payment_status;
 }

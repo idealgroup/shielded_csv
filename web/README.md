@@ -2,25 +2,43 @@
 
 Browser wallet over `crates/wallet-wasm`, and a block explorer, served by a small Node.js static file server (`server.js`; any server that serves `dist/` the same way would do). Coin proofs, gift proofs, payment links and requests to contacts travel through the node's courier; nothing in the app keeps state on a server of its own, apart from the anonymous [onboarding metrics](#metrics) and the day's count of wallets made for the [captcha](#captcha), when they are turned on.
 
-The UI is React with [interior.dev](https://www.interior.dev/) components, set in Glass Sans (`client/fonts`: Quicksand, SIL OFL 1.1, cut into the four weights the app uses with a ₿ drawn from its own B, and renamed as the OFL requires of a modified copy), copied as source into `client/src/components/interior` (MIT, see the `LICENSE` there), styled with Tailwind in black and white only: white on black in dark mode, black on white in light mode, no greys or accent colour (errors stay red, and history amounts are green when received and red when sent, as in the wallet before). Every control is an interior component: buttons, links, list rows and the QR are PressDepths (one without depth reads as text), the backup is HoldToConfirm, sending is Slide to Confirm (added to the interior fork, lucidLuckylee/interior; on the keyboard, Enter or Space held until the knob reaches the end), and menus and fields are their Popover and FloatingLabelInput. `client/src/main.jsx` is the app; `client/src/client-wallet.js` drives the wasm wallet. It is one screen with no overlays, sized for the visible area of a small phone (an iPhone mini or SE with the browser's bars), upright: a phone on its side shows "Turn your phone upright" instead (a page cannot lock the orientation outside fullscreen; the manifest asks for portrait where the wallet is installed): the page itself never scrolls, and a long history scrolls in its own area. A segmented control at the bottom, where the thumb is and with nothing under it, switches between Activity (balance and history, with Hold for backup and Explorer just above the bar), Request (the amount asked, with a small pen saying it can be changed, and the QR, with the request's message over it, a quiet field as wide as the QR with Paste while empty and × to clear, and Share on a phone or tablet (Copy on a desktop) under it; just above the bar Import and the courier, a dropdown that opens upward; the QR takes the room the page leaves, measured, as does the gift’s QR (down to a smallest size, below which the pane scrolls so the buttons stay in reach), and the row gives way while the number pad is open; tapping the QR copies, and the link says so) and Send, in two steps: first who to pay (the balance in the top section, as Activity shows it, then three tiles, Scan, Paste and Gift (hidden while payments are kept, as a gift is made on its own), a red line under them for a request that does not read, and the contacts as rows in Activity's frame, the same rows Request uses, a contact without a request dimmed and edited by a tap; Paste reads the clipboard, or opens a field in a modal where it cannot; Share my contact and Add contact sit in the row above the bar), then the amount (the scheduled payments listed from the top of the top section down to the amount line, each row with its name, address, courier and the payee's message and its amount as Activity formats a sent payment, × dropping it, the one on the pad in bold with its amount as typed, and a tap on another bringing it onto the pad; under them the number pad, with + beside 0 keeping the payment and returning to the first step, and the slide paying them all on one sigil, see below; there is no way back from the pad other than the rows and ×); scanning and gifting show what to do as numbered steps above the bar and Back below; the Gift tile turns the pad into one that makes a gift link). Each sent transfer's history row has a small share button for its coin proof: it opens the system share sheet with the proof file, or saves the file where files cannot be shared. Until the transfer's sigil is on-chain there is no proof, so the button is greyed and a tap or hover opens a popover saying so. While a sent payment's sigil is not on-chain the wallet cannot sign another; a send then offers Queue, which keeps the payment in this browser (`glass_queued` in `localStorage`, not in the keyfile) as a Queued row in Activity. Its button opens a menu: Send opens Send with the request and amount filled in, to confirm with the slide again (a successful send removes the row), and Remove drops it. While a sent payment is still pending, Send is greyed with a line saying to send once the last payment is on-chain. A payment to this wallet shows in Activity as Announced (Announced from Alice when the address it pays is named, as below), on the payer's word alone, as soon as the payer's publisher has accepted it (the payer's announcement in the courier with the publisher's receipt, `incoming()`; the payer's wallet posts it once the sent payment shows as Pending, and again from the background cycle if that failed, so it never holds up the send), not in the balance until its proof arrives and it becomes Received. A payment request is read with the static `GlassWallet.parse_request(network, request)`, outside the wallet queue, so a pasted request is ready at once even while the background cycle waits on the network. Import on Request credits the coin a payer's proof file carries. Recursive proofs are stubs, so where the payee's courier has the proof the shared file is a 200 KB placeholder saying so; importing it changes nothing, as that coin arrives through the courier. A payment to a bare address has no courier: its row says to share the proof with the payee, the button shares the real proof (fetched ahead, since sharing must start within the tap), and the payment counts as delivered once it is shared or saved. The background cycle never downloads a proof by itself. Every tab's top section has the same height, so the bar never moves, and the whole wallet is a fixed-height block centred on taller screens. The 12 backup words are entered and shown in a numbered grid in a modal (`client/src/mnemonic-input.jsx`): paste fills it, words complete from the BIP39 list (`client/src/bip39-english.js`, taken from the `bip39` crate), and unknown words are marked. The words alone restore the wallet, from its encrypted backup at the courier (see Backup).
+The UI is React with [interior.dev](https://www.interior.dev/) components, set in Glass Sans (`client/fonts`: Quicksand, SIL OFL 1.1, cut into the four weights the app uses with a ₿ drawn from its own B, and renamed as the OFL requires of a modified copy), copied as source into `client/src/components/interior` (MIT, see the `LICENSE` there), styled with Tailwind in black and white only: white on black in dark mode, black on white in light mode, no greys or accent colour (errors stay red, and history amounts are green when received and red when sent, as in the wallet before). Every control is an interior component: buttons, links, list rows and the QR are PressDepths (one without depth reads as text), the backup is HoldToConfirm, sending is Slide to Confirm (added to the interior fork, lucidLuckylee/interior; on the keyboard, Enter or Space held until the knob reaches the end), and menus and fields are their Popover and FloatingLabelInput. `client/src/main.jsx` is the app; `client/src/client-wallet.js` drives the wasm wallet. It is one screen with no overlays, sized for the visible area of a small phone (an iPhone mini or SE with the browser's bars), upright: a phone on its side shows "Turn your phone upright" instead (a page cannot lock the orientation outside fullscreen; the manifest asks for portrait where the wallet is installed): the page itself never scrolls, and a long history scrolls in its own area. A segmented control at the bottom, where the thumb is and with nothing under it, switches between Activity (balance and history, with Hold for backup and Explorer just above the bar), Request (two modes, switched by an icon button and remembered: the QR, for whoever is in front of you, on a card that holds the amount and message it asks, with Share on a phone or tablet (Copy on a desktop) under it; and the contacts, for someone elsewhere, as a list to ask from; a tap on the card or on a contact opens the message and Send's number pad; a gear beside the switch opens the courier and Import as pages of the same view; see Request below) and Send, in two steps: first who to pay (the balance in the top section, as Activity shows it, then three tiles, Scan, Paste and Gift (hidden while payments are kept, as a gift is made on its own), a red line under them for a request that does not read, and the contacts as rows in Activity's frame, the same rows Request uses, a contact without a request dimmed and edited by a tap; Paste reads the clipboard, or opens a field in a modal where it cannot; Share my contact and Add contact sit in the row above the bar), then the amount (the scheduled payments listed from the top of the top section down to the amount line, each row with its name, address, courier and the payee's message and its amount as Activity formats a sent payment, × dropping it, the one on the pad in bold with its amount as typed, and a tap on another bringing it onto the pad; under them the number pad, with + beside 0 keeping the payment and returning to the first step, and the slide paying them all on one sigil, see below; there is no way back from the pad other than the rows and ×); scanning and gifting show what to do as numbered steps above the bar and Back below; the Gift tile turns the pad into one that makes a gift link). Each sent transfer's history row has a small share button for its coin proof: it opens the system share sheet with the proof file, or saves the file where files cannot be shared. Until the transfer's sigil is on-chain there is no proof, so the button is greyed and a tap or hover opens a popover saying so. While a sent payment's sigil is not on-chain the wallet cannot sign another; a send then offers Queue, which keeps the payment in this browser (`glass_queued` in `localStorage`, not in the keyfile) as a Queued row in Activity. Its button opens a menu: Send opens Send with the request and amount filled in, to confirm with the slide again (a successful send removes the row), and Remove drops it. While a sent payment is still pending, Send is greyed with a line saying to send once the last payment is on-chain. A payment to this wallet shows in Activity as Announced (Announced from Alice when the address it pays is named, as below), on the payer's word alone, as soon as the payer's publisher has accepted it (the payer's announcement in the courier with the publisher's receipt, `incoming()`; the payer's wallet posts it once the sent payment shows as Pending, and again from the background cycle if that failed, so it never holds up the send), not in the balance until its proof arrives and it becomes Received. A payment request is read with the static `GlassWallet.parse_request(network, request)`, outside the wallet queue, so a pasted request is ready at once even while the background cycle waits on the network. Import, in Request's settings, credits the coin a payer's proof file carries. Recursive proofs are stubs, so where the payee's courier has the proof the shared file is a 200 KB placeholder saying so; importing it changes nothing, as that coin arrives through the courier. A payment to a bare address has no courier: its row says to share the proof with the payee, the button shares the real proof (fetched ahead, since sharing must start within the tap), and the payment counts as delivered once it is shared or saved. The background cycle never downloads a proof by itself. Every tab's top section has the same height, so the bar never moves, and the whole wallet is a fixed-height block centred on taller screens. One width rules the page: the block is as wide as the screen allows, and no wider than its height allows Request's card (below), so on a screen too short for the block the tab bar, the lists, the pads and the QR narrow together rather than the page scrolling (`WalletFrame` in `client/src/shell.jsx`). The 12 backup words are entered and shown in a numbered grid in a modal (`client/src/mnemonic-input.jsx`): paste fills it, words complete from the BIP39 list (`client/src/bip39-english.js`, taken from the `bip39` crate), and unknown words are marked. The words alone restore the wallet, from its encrypted backup at the courier (see Backup).
 
 ## Motion
 
-Everything that changes on screen animates, with [Motion](https://motion.dev) as the interior components do, and only through opacity and transforms (a banner's or an annex's height as it opens and closes, and the row of links above the tab bar, which gives its room to Send, are the exceptions). `client/src/motion.jsx` holds the shared timing: the interior components' spring for things that move, and short fades (180 ms in, 120 ms out) for things that change in place. A change of view is a swipe (`Slide`): switching tabs, the top section, the pane and the links above the bar slide in from the new tab's side while the old ones slide out the other way and take no taps, and the tab bar stays put; Request's QR and number pad, and Send's pad, scanner and gift link, swap the same way. The login and the wallet cross-fade, as do the empty Activity and its history and labels that change in place (Copy, Share, Import, a history row's status). Request's amount rolls its digits the way they move (ValueFlash) as it is typed and taken, with a blinking caret (interior's streaming-text caret) after it while it is typed. A QR drawn before shows at once; any other (a new visit, amount, message, courier or size) shows its placeholder, white with the shield, in the same frame, never the QR it replaces, while a worker draws it on an OffscreenCanvas (`client/src/qr-worker.js`, over `qr-draw.js`; the page itself draws it only where there is no OffscreenCanvas), and then it comes in from each corner towards the middle, module by module, so drawing a QR never holds up anything on the page. History rows fade in and out while the rest glide into place, banners open and close, and the typed amount pops each digit in. Reduced motion (`MotionConfig reducedMotion="user"`) keeps the fades and drops the movement.
+Everything that changes on screen animates, with [Motion](https://motion.dev) as the interior components do, and only through opacity and transforms (a banner's or an annex's height as it opens and closes, and the row of links above the tab bar, which gives its room to Send, are the exceptions). `client/src/motion.jsx` holds the shared timing: the interior components' spring for things that move, and short fades (180 ms in, 120 ms out) for things that change in place. A change of view is a swipe (`Slide`): switching tabs, the top section, the pane and the links above the bar slide in from the new tab's side while the old ones slide out the other way and take no taps, and the tab bar stays put; Request's list, pad and settings pages, and Send's pad, scanner and gift link, swap the same way; Request's card and its field, in the top section, cross-fade. The login and the wallet cross-fade, as do the empty Activity and its history and labels that change in place (Copy, Share, Import, a history row's status). A QR drawn before shows at once; any other (a new visit, amount, message, courier or size) shows its placeholder, white with the shield, in the same frame, never the QR it replaces, while a worker draws it on an OffscreenCanvas (`client/src/qr-worker.js`, over `qr-draw.js`; the page itself draws it only where there is no OffscreenCanvas), and then it comes in from each corner towards the middle, module by module, so drawing a QR never holds up anything on the page. History rows fade in and out while the rest glide into place, banners open and close, and the typed amount pops each digit in. Reduced motion (`MotionConfig reducedMotion="user"`) keeps the fades and drops the movement.
 
 ## Requests, several payees, backup
 
-**Requests with an amount.** Request shows a request for any amount by default. Request's top section shows the amount the request asks, where the balance is on Activity (₿ 0, any amount, by default); tapping it swaps the QR for Send's number pad, starting from 0, and tapping it again, or the check key beside 0, takes the amount typed (0 asks any amount) and shows the QR of the request for it. The field over the QR holds the note the payer sees: Enter, or leaving the field, takes it, and Paste and × take theirs at once. A new amount or message asks a new request with the other kept and shows its QR at once (the request issued ahead takes the amount and message, `GlassWallet.with_terms`, static, on its own fresh address, and the next is issued behind it), which replaces the one on show in Activity unless that one was paid. With neither, the any-amount request shows again. The request on show stays across tabs and reloads (`glass_shown_request`); the any-amount one stays too, until a payment comes in, so a visit to Request does not issue an address (each is one more for every sync to look up). While a new amount or message waits for its request, Copy and Share hand out nothing rather than the request it replaces. Each such request is on an address of its own, so the payments received on that address answer it: Activity shows each as a Request row among the transfers, by the time it was asked, with its amount and Open, ₿ N paid, or Paid; tapping one shows its QR on Request again, and its bin takes it off the list (the one on show gives way to the any-amount request), though a payment to it still arrives. They are kept in this browser (`glass_requests`), with what each transfer to them brought, by transfer, since the wallet's history the app reads is its latest twenty transfers: a payment that has left it still counts.
+**Request.** Request has two modes, switched by the icon button at the right of its top section (the person in QR mode, the QR in contacts mode) and remembered in this browser (`glass_request_mode`); a new wallet starts in QR mode. Beside the switch a gear opens the settings (below). In QR mode one card runs from the buttons' top down the page, as wide as the tab bar: its outline is a single path with a notch at the top right, where the two buttons sit in the place they have beside the field in contacts mode; at its top left a tag says what the code asks, the amount and then the message as one run of text that wraps under the amount (₿ 0 and "Any amount" by default), starting on the code's first module; and the code fills the card's width below (the card is as tall as the code needs, and a long tag takes its lines from the code only where the height is short). Share, or Copy on a desktop, is alone under the card. In contacts mode the top section is a field, Request from, that filters the contacts by name or takes a pasted contact link (which opens the contact form with it, as on Send), and the pane lists the contacts in Activity's frame: a tap asks the contact, its pen edits it, and one kept without a request (named in Activity only) is dimmed and can only be edited; Share my contact and Add contact are above the tab bar.
 
-**Courier.** The courier action above the bar names the courier the requests name (via its host, or "no courier"); its dropdown chooses this network's courier, any courier added in this browser, or none, and Add a courier takes a new one once it answers. Changing it rewrites the request on show to name the new courier on the same address (`GlassWallet.with_courier`, static), so the QR changes at once. The choice is remembered in this browser (`glass_courier`), and every courier chosen is pulled from (`glass_couriers`), since a payment to a request issued earlier goes to the courier that request named. With no courier, a request names none: its payer shares the proof as a file (the row's share button), and the payee imports it with Import on Request. Gifts and payment links keep using this network's courier, whichever courier is chosen, since the link's reader has only that one.
+**The pad.** Tapping the card, or a contact, opens one pad: the message the payer sees, in a box of two lines under the top row (60 characters, Paste while empty, × to clear), the amount in Send's place with the currency toggle, the number pad, and one button. From the card it reads Show QR, and takes the amount and message typed (0 asks any amount): a new amount or message asks a new request with the other kept and shows its QR at once (the request issued ahead takes the amount and message, `GlassWallet.with_terms`, static, on its own fresh address, and the next is issued behind it), which replaces the one on show in Activity unless that one was paid; with neither, the any-amount request shows again. From a contact the pad starts empty and the button reads Ask Alice (Requests to contacts, below). The request on show stays across tabs and reloads (`glass_shown_request`); the any-amount one stays too, until a payment comes in, so a visit to Request does not issue an address (each is one more for every sync to look up). While a new amount or message waits for its request, the card shows the placeholder and Copy and Share hand out nothing rather than the request it replaces. Each such request is on an address of its own, so the payments received on that address answer it: Activity shows each as a Request row among the transfers (Asked Alice when it was sent to a contact), by the time it was asked, with its amount and Open, ₿ N paid, or Paid; tapping one shows its QR on Request again, whichever mode Request was left in, and its bin takes it off the list (the one on show gives way to the any-amount request), though a payment to it still arrives. They are kept in this browser (`glass_requests`), with what each transfer to them brought, by transfer, since the wallet's history the app reads is its latest twenty transfers: a payment that has left it still counts.
+
+**Request's settings.** The gear swaps the pane as picking a contact does, rather than opening a menu over the code: the top field reads Settings, with × back to what was on show (a pad keeps what was typed), the gear is lit, and the pane lists Courier, with the current courier's host, and Import a proof file, which says how the import went. Rarely needed, they stay off the page until asked for.
+
+**Courier.** Courier, in Request's settings, is a page deeper in the same frame (‹ back to the settings, × out of them): its rows are this network's courier, any courier added in this browser, and No courier, the one the requests name inverted with a check; Add a courier, above the tab bar, takes a new one once it answers. Changing it rewrites the request on show to name the new courier on the same address (`GlassWallet.with_courier`, static), so the QR changes at once. The choice is remembered in this browser (`glass_courier`), and every courier chosen is pulled from (`glass_couriers`), since a payment to a request issued earlier goes to the courier that request named. With no courier, a request names none: its payer shares the proof as a file (the row's share button), and the payee imports it with Import in Request's settings. Gifts and payment links keep using this network's courier, whichever courier is chosen, since the link's reader has only that one.
 
 **Several payees on one sigil.** In Send, + beside 0 on the number pad keeps the payment on the pad (once it has a request and an amount it can pay) and returns to the first step for another. While payments are kept, the first step's top section lists them instead of showing the balance, so a tap on a row returns to the pad. On the second step they are listed from the top of the top section down to the amount line, each row with its contact's name or the address it pays, then that address, its courier and the payee's message, and its amount as Activity formats a sent payment, the one on the pad in bold with its amount as it is typed; tapping another brings it onto the pad to check or change (the pad's own must be payable to leave it, so every payment kept is), and × beside it drops it (dropping the pad's own brings the next onto the pad, or begins again when it was the last). The line under the amount gives the total of all of them, and the slide reads how many it pays. The slide pays them all in one `pay` call: one sigil, one finalisation. A payment link is paid on its own, and a gift is made on its own. If the send fails, Queue keeps each payee as a queued row.
+
+A publisher's permanent `507 persistence-required` refusal pauses automatic
+publication for that wallet's pending nullifier at that pinned publisher. The
+pause is shared in browser storage, so another tab or reopening the app does
+not start resubmitting. If the browser cannot save that metadata, it pauses
+this tab and warns to keep it open. Activity shows **Publication paused** with
+the reason.
+After the network operator repairs publisher storage, **Retry publication**
+submits the existing signed pending transaction; it never creates another
+payment. Confirmed deliveries and backups continue. Ledger advancement and
+coin receipt still respect the wallet's pending-publication guard until
+ratcheting succeeds. A refused gift claim retains its saved recovery state and
+stops the current polling loop. Saved gift claims are tried again once when
+the app reopens; they do not use the main wallet's persisted publication pause.
 
 **Backup.** The wallet backs itself up after every background cycle in which it changed, and once each time it opens, so the courier keeps the backup (`back_up`): everything but the seed, encrypted under a key the words derive, at the courier in `client/network.json` whichever courier the user names, since that is where the words alone find it ([backup and restore](../docs/wallet.md#backup-and-restore)). Hold for backup shows the 12 words, which restore the wallet from that backup, and offers Save wallet file: the keyfile, through the share sheet where the device has one, else as a download, which restores it without the courier. On the login screen, I already have a wallet takes the words (`GlassWallet.restore`; "No backup found for these words" when the courier holds none) or, with From file, a saved wallet file; either replaces the unused wallet made in the background, the words only once their backup is found, and only while it is unused: once a tab has taken it (Create, a gift link, or a page that opened it), a restore in a tab still on the login screen is refused ("This browser holds a wallet already: reload to open it"). Whether it is unused is kept beside the shared keyfile in IndexedDB (see Storage), so every tab reads it alike. Anyone with the words or the file can spend the wallet. Once a wallet is open the app asks the browser to keep its storage (`navigator.storage.persist()`), which the browser may refuse. The unused wallet made in the background is not backed up until Create takes it. While a backup fails (the courier out of reach, holding the backup of a copy of this wallet that moved on its own way, or refusing one this large), Activity shows Not backed up with the reason, until an upload succeeds.
 
 ## Payment requests as links
 
-Copy, Share and the QR on Request give the request as a link to this app, `https://<site>/#pay=<request>` (this page's origin and path), so any browser, or a phone's camera app, opens it; after the `#`, the request never reaches the site's server. It opens Send with the request filled in, after Create (or I already have a wallet) for a visitor without one. The app reads it as it loads and takes it out of the address bar at once, as it does a gift's or payment link's secret and a contact card, keeping it in memory until a wallet is open. Links in the `?pay=<request>` form, which earlier versions handed out, open the same way. Send's field (typed, Paste or scanned) and Add contact read such a link, from any site serving the app, as well as a bare request or a `scsv:` or `web+scsv:` link; over https the app also registers itself for `web+scsv:` links. The CLI takes the request itself or a `scsv:` link, not the https one.
+Copy, Share and the QR on Request give the request as a link to this app (a tap on the QR's card opens the pad; Copy copies), `https://<site>/#pay=<request>` (this page's origin and path), so any browser, or a phone's camera app, opens it; after the `#`, the request never reaches the site's server. It opens Send with the request filled in, after Create (or I already have a wallet) for a visitor without one. The app reads it as it loads and takes it out of the address bar at once, as it does a gift's or payment link's secret and a contact card, keeping it in memory until a wallet is open. Links in the `?pay=<request>` form, which earlier versions handed out, open the same way. Send's field (typed, Paste or scanned) and Add contact read such a link, from any site serving the app, as well as a bare request or a `scsv:` or `web+scsv:` link; over https the app also registers itself for `web+scsv:` links. The CLI takes the request itself or a `scsv:` link, not the https one.
 
 ## Gifts and payment links
 
@@ -31,11 +49,41 @@ A payment link meets through the node's courier (`client/src/rendezvous.js`), so
 
 ## Explorer
 
-`/explorer` (`client/explorer.html`, `client/src/explorer.jsx`, linked from Activity and from a sent payment's row) shows what the node's [explorer service](../API.md#explorer) serves, in the wallet's style: its top reads "N Blocks", the Shielded CSV blocks (blocks whose transactions carried sigils), with the DA blocks scanned under it. Landed lists the Shielded CSV blocks alone, newest first, numbered among themselves, each with its DA block height beside it (a DA block whose bundles were accepted under two ledger roots, as after a reorganisation, is listed once per root, so the list pages by number). A transaction shows its whole id, linking to the DA chain's explorer (a small arrow after it marks the link), and Yours when it carries a sigil of this browser's wallet (other sigils' keys are not listed), and tapping a block opens its transactions' publications (closing the one open before), as the node reads them from the DA chain, laid out as tappable parts, the length in bytes of the annex or leaf script after them. An annex shows its prefix and data tag; a commit-reveal reveal shows its witness: the signature, the leaf script's key, `OP_CHECKSIG`, `OP_FALSE`, `OP_IF`, the `glass` tag and one token per data push (the commit, which carries no data, is not shown), `OP_ENDIF` and the control block, with the bundle's parts in a second row. The bundle's parts are the same for both: the publisher key and its bundle signature, then per anchor group the anchor and its one-byte count, each other account's sigil shown by its first bytes, and this browser's own sigil split field by field (nullifier, state commitment, signature), in the same style as every other part; tapping a part opens a popover saying what it is, with Copy for its bytes; a value shortened with dots shows whole in a hint, tapping it copies it, and copying a selection that takes in any of it copies it whole; Pending, the bundle in the mempool and the sigils the publisher accepted, each with a receipt, that no bundle holds yet (preconfirmed); and Yours, where each sigil this browser's wallet signed stands (its Shielded CSV block), opening like a block into its parts: the anchor it was made against, the key it spent, its state commitment and its signature's two halves (the nonce point R and s). Only public data is shown: a sigil is a nullifier, a hiding commitment, an anchor and a signature, with no amount, address, payer or payee. Which sigils are yours comes from this browser alone: the wallet keeps its sent payments' nullifiers with its cached history (`glass_app_cache`), and the explorer page reads them there and finds them in the bundles, mempool and blocks it loads like any viewer. Only one in none of those is looked up in the publication index (`/publication/{nullifier}`), once per page load, and that lookup does tell the explorer service the nullifier (the node learns it anyway when the wallet ratchets).
+`/explorer` (`client/explorer.html`, `client/src/explorer.jsx`, linked from Activity and from a sent payment's row) shows what the node's [explorer service](../API.md#explorer) serves, in the wallet's style: its top reads "N Blocks", the Shielded CSV blocks (blocks whose transactions carried sigils), with the DA blocks scanned under it. Landed lists the Shielded CSV blocks alone, newest first, numbered among themselves, each with its DA block height beside it (a DA block whose bundles were accepted under two ledger roots, as after a reorganisation, is listed once per root, so the list pages by number). A transaction shows its whole id, linking to the DA chain's explorer (a small arrow after it marks the link), and Wallet key match when a nullifier matches this browser's wallet history (other sigils' keys are not listed), and tapping a block opens its transactions' publications (closing the one open before), as the node reads them from the DA chain, laid out as tappable parts, the length in bytes of the annex or leaf script after them. An annex shows its prefix and data tag; a commit-reveal reveal shows its witness: the signature, the leaf script's key, `OP_CHECKSIG`, `OP_FALSE`, `OP_IF`, the `glass` tag and one token per data push (the commit, which carries no data, is not shown), `OP_ENDIF` and the control block, with the bundle's parts in a second row. The bundle's parts are the same for both: the publisher key and its bundle signature, then per anchor group the anchor and its one-byte count, each nonmatching sigil shown by its first bytes, and a sigil matching a local wallet key split field by field (nullifier, state commitment, signature), in the same style as every other part; tapping a part opens a popover saying what it is, with Copy for its bytes; a value shortened with dots shows whole in a hint, tapping it copies it, and copying a selection that takes in any of it copies it whole; Pending, the bundle in the mempool and the sigils the publisher accepted, each with a receipt, that no bundle holds yet (preconfirmed); and Yours, which lists this browser's wallet keys and the locations the node reports for them, opening into the server's claimed anchor, state commitment and signature's two halves (the nonce point R and s). Only public data is shown: a sigil is a nullifier, a hiding commitment, an anchor and a signature, with no amount, address, payer or payee. Which sigils are yours comes from this browser alone: the wallet keeps its sent payments' nullifiers with its cached history (`glass_app_cache`), and the explorer page reads them there and finds them in the bundles, mempool and blocks it loads like any viewer. Only one in none of those is looked up in the publication index (`/publication/{nullifier}`), once per page load, and that lookup does tell the explorer service the nullifier (the node learns it anyway when the wallet ratchets).
+
+The browser does not verify explorer publications. `/block/{ordinal}` and
+`/bundle/{txid}` data are both shown as unverified claims, including when a
+server reports `verification: "verified"`. Both transaction details and Yours
+label matched commitments and signatures as claims. A matching cached wallet
+nullifier identifies only the local key; it authenticates no commitment, anchor,
+signature, validator identity, or ledger acceptance in the response.
+
+Under validator sequencing (`"sequencing": "validator"` in `network.json`, which the explorer reads from the service's `/status`) the blocks are the ledger's own, which exist before any DA block carries them, so the first tab reads Blocks and lists them by ordinal, each Sequenced (the validator signed it; no batch carries it yet), Posted (its batch is in the mempool, its transaction listed) or L1-confirmed (n) (its batch landed, n the DA blocks since, with the DA block beside it); a block's row counts its sigils from the block itself. Opening a posted or landed block lays out the batch that carries it the way a bundle is laid out: its framing (the annex prefix and data tag, or the reveal's witness), the batch tag and block count, then each block's ordinal, publisher key, sigil count, sigils (another account's by its first bytes, matching wallet keys split into nullifier, claimed state commitment, anchor and signature), ledger root and the validator's signature over it; a sequenced block opens as the block alone (`/block/{ordinal}`), with its length inside a batch. Pending then holds only the sigils accepted and not yet sequenced, and Yours says which block each of this wallet's sigils is in and where that block stands. Until a batch lands the validator is the only source of its blocks: Sequenced and Posted are its word.
+
+Explorer polling preserves the oldest opened ordinal when new blocks arrive,
+including after the reader has reached the end of history. Scan-only validator
+nodes list canonical L2 ordinals independently of DA carrier replay order and
+apply the same per-page body budget.
+
+Explorer polling makes at most two `/blocks` requests each cycle: the latest
+page and a rotating historical page. A large tip gap is fetched over multiple
+cycles while the previous contiguous range remains visible with Loading newer
+blocks; head polling resumes once the gap connects. A missing connecting range
+shows a retry error. Successful block, status, and pending reads are applied
+independently even when another read fails; that failure remains visible.
+Older opened rows refresh over successive cycles, so their
+posting state and confirmation counts can lag. The final history page is trimmed
+at the oldest opened boundary. Load more waits for an active poll and disappears
+at block 1. Publication lookup answers are cached as raw locations, and their
+labels follow the latest known sequencing mode. While `/status` is unavailable,
+only the DA height is shown. An explicit L1 mode retains the lookup's block
+number; validator-mode DA landing counters are never presented as L2 ordinals,
+regardless of whether status or the lookup finishes first.
+
 
 ## Get coins
 
-If `client/network.json` names a `faucet` (the `glass faucet` service, see [the faucet](../docs/wallet.md#faucet)), a new wallet starts at ₿ 0, is paid ₿ 5 by the faucet as it is made where there is also a [captcha](#captcha) (the welcome), and Activity has Get coins between Hold for backup and Explorer (`client/src/faucet.jsx`). It opens a popover upward that asks the faucet's `/status` and lists its logins (GitHub, Google, X), or says the faucet is empty, or that it has no sign-in (a faucet with welcomes only); a login opens `<faucet>/login/<provider>?request=…` with the request the faucet pays. The faucet sends the browser back with `?faucet=<outcome>`, which a banner on Activity reads once: the coins are on the way (they show as Announced from Faucet as soon as the payout is preconfirmed, and in the balance once its proof arrives), the account already claimed today (and in how many hours it can again), the faucet is empty, or what failed.
+If `client/network.json` names a `faucet` (the `glass faucet` service, see [the faucet](../docs/wallet.md#faucet)), a new wallet starts at ₿ 0, is paid ₿ 5 by the faucet as it is made where there is also a [captcha](#captcha) (the welcome), and Activity has Get coins between Hold for backup and Explorer (`client/src/faucet.jsx`). Support is discovered in the background and rechecked on reconnect or return to the page. The button stays hidden until supported welcome submission or configured login providers are known. The prerendered shell does not show an unverified action. On a welcomes-only faucet, clicking Get coins directly submits the saved request and solves the challenge under the hood, with progress and result in the Activity notice banner. With configured providers it opens a chooser retaining GitHub, Google and X sign-in, plus a welcome action if that endpoint is supported. There is no manual status-check control. Provider claims work without a captcha endpoint, and a failed welcome capability check does not hide them. A transient provider-status failure retains previously discovered providers. Welcome availability does not depend on faucet balance or queue capacity, since an already-paid address may need proof recovery even when the faucet is empty. An accepted welcome request does not promise a new payout or replenish spent coins.
 
 The faucet pays one request of each wallet, welcome and Get coins alike (`faucetRequest()`): on an address of its own, naming this network's courier (whichever courier is chosen, the wallet always pulls from that one), kept in this browser (`glass_faucet_request`) and made afresh when the one kept is not this wallet's address. That address is in Contacts as Faucet (marked `faucet` in `glass_contacts`; added again on opening the wallet whenever no contact is kept there, in place of an earlier wallet's), so the faucet's payments read Announced from Faucet, then Received from Faucet: as every received payment, by the address it pays, which only the faucet was given (and the wallet server and courier saw). Without a `faucet`, as in the local `network.json`, a new wallet is minted ₿ 5 in the browser instead (`client/src/demo.js`: unbacked demo issuance; past a few a day from one address, only after a [captcha](#captcha) where it is on), and the prerendered new wallet (`build.mjs`) shows whichever starting balance applies, with Get coins when there is a faucet.
 
@@ -45,11 +93,17 @@ Counterparties keep sharing one long-lived address, so the app lets you name it:
 
 **Contact links.** Share my contact, in the contacts, gives this wallet's contact card as a link to this app, `https://<site>/#contact=<request>,<name>` (Copy, or Share on a phone, and its QR): the name typed there and a request for any amount on an address of its own, naming the courier requests name (or this network's, with none) and carrying this wallet's contact key (`contact_card()`), so it can be sent through any messenger and forwarded. The card is kept in this browser (`glass_contact_card`) and the wallet pulls that address with all the others it issued, from every courier chosen here. Opening such a link (or one in the `?contact=` form earlier versions handed out) offers to save the contact, its name editable, in Send's contacts, after Create (or I already have a wallet) for a visitor without one; Send's field (typed, pasted or scanned) offers it too, and the contact form's request field takes the link whole, name and all.
 
-**Requests to contacts.** Send to, beside Share or Copy on Request, sends the request on show (its amount and message) to a contact that has a request: it is posted to the courier that request names, in its address's mailbox, signed by the key on this wallet's contact card. The contact's wallet finds it in its courier pull (`requests()`) and Activity shows it among the transfers as "Bea requests ₿ 7" with its message: the name is the contact's whose saved card carries the key that signed it (`signer`; the contact form keeps that key with the card), else the start and end of the address it pays; a tap or Pay opens Send with it filled in, the row reads Paid once this wallet has paid it, and its bin dismisses it. The same request sent twice shows once. They are kept in this browser (`glass_requested`, the newest 100), since the wallet lists only the newest 50 this session's pulls found, and so are the last 100 dismissed (`glass_dismissed`), so a later pull does not bring one back. So a contact's link alone does not let anyone ask in that contact's name, but a contact saved from a request without a key (a payment request, or an older card) never names a request: saving the contact's current link does. Anyone with one of this wallet's addresses can still post a request, unsigned or signed by a key of their own, shown by its address, in plaintext on the courier, so check what a request asks before paying it. Spam and unencrypted requests are accepted for now.
+**Requests to contacts.** Ask Alice, on the pad a contact's row opens in Request's contacts mode, makes a request for the amount and message typed (none asks any amount) and sends it to that contact, who must have a request of their own: it is posted to the courier that request names, in its address's mailbox, signed by the key on this wallet's contact card. Asking spends nothing, so it is a button, not a slide; once sent, Activity shows the request as Asked Alice, and one that could not be sent is dropped, with the reason on the pad. The contact's wallet finds it in its courier pull (`requests()`) and Activity shows it among the transfers as "Bea requests ₿ 7" with its message: the name is the contact's whose saved card carries the key that signed it (`signer`; the contact form keeps that key with the card), else the start and end of the address it pays; a tap or Pay opens Send with it filled in, the row reads Paid once this wallet has paid it, and its bin dismisses it. The same request sent twice shows once. They are kept in this browser (`glass_requested`, the newest 100), since the wallet lists only the newest 50 this session's pulls found, and so are the last 100 dismissed (`glass_dismissed`), so a later pull does not bring one back. So a contact's link alone does not let anyone ask in that contact's name, but a contact saved from a request without a key (a payment request, or an older card) never names a request: saving the contact's current link does. Anyone with one of this wallet's addresses can still post a request, unsigned or signed by a key of their own, shown by its address, in plaintext on the courier, so check what a request asks before paying it. Spam and unencrypted requests are accepted for now.
 
 ## Storage
 
 The keyfile is the whole wallet, kept unencrypted in `localStorage` by the wasm wallet (see [the wallet lifecycle](../docs/wallet.md)); clearing the site's data loses it, and the words then restore it from the courier backup. Any number of tabs can have the wallet open (in a browser with Web Locks and IndexedDB, as every current one has). Each call into the wallet holds a Web Lock, and starts from the keyfile the last call in any tab saved: that keyfile is kept in IndexedDB too (`glass-wallet`) with a count of saves, also kept in `localStorage`, since one tab can read another's `localStorage` write late; a tab that finds a newer one opens the wallet again from it first, and a keyfile saved by a call whose tab closed before sharing it counts as the newest. So no tab signs from, or saves over, a state another tab has moved on from, and every tab's Activity follows. The tabs on screen run the background cycle, and a hidden one only when no tab has run it for a while (`glass_cycled_at`), so a hidden tab's slowed timers do not hold payments up. (A lock held for as long as a tab is open would pick one too, but WebKit then never finishes reloading that tab.) The requests, queued payments and names the app keeps in `localStorage` follow other tabs' changes too. When a stored wallet cannot be opened (the network, say), the app stays on it with the reason and Retry rather than going to the login, and a new wallet is never made over a stored one: only a saved wallet file replaces it. A keyfile in a format this app cannot read (an older one) holds nothing it can spend, so that one goes to the login, where Create or a saved file replaces it. Create in a tab opened before another tab made this browser's wallet opens that wallet, and keeps what that tab keeps (its queued payments, requests and contact card); only a wallet still unused starts afresh.
+
+Automatic cross-tab reloads use the existing wallet's `reopen` method. When
+only retry metadata and revision changed, the replacement retains that session's
+backup bookkeeping instead of uploading the encrypted wallet again. Real wallet
+changes still make a backup due, failed uploads stay due, and a fresh page open
+keeps the normal once-per-session backup.
 
 ## Loading without waiting
 
@@ -62,6 +116,12 @@ Nothing on screen waits for the wasm (about 320 KB compressed: `scripts/build-wa
 - a payment returns to Activity as the slide completes: its pending row appears there and the balance flashes; a failure shows as a banner there with a retry. A payment the wallet made whose publisher did not answer is not retried, which would pay twice: the banner says it is being sent, and the background cycle sends the same sigil again until the publisher's receipt is in. If publishing failed before a sigil was signed (the vRPC or the publisher out of reach), the cycle publishes the payment once they answer. A proof the payee's courier did not take (the row says "Not delivered, retrying") is posted again on every cycle until it does.
 
 The build (`build.mjs`) names everything under `dist/assets/` by content hash and writes brotli and gzip copies; `server.js` serves those with a one-year immutable cache and revalidates `index.html`, which preloads the bundle and the wasm and carries the stylesheet and `client/network.json` inline. Each page carries a Content-Security-Policy meta tag the build writes: scripts only from the site itself, the page's own inline scripts by their SHA-256 hashes, and `'wasm-unsafe-eval'` for the wallet, with `object-src 'none'` and `base-uri 'none'` (connections are left open, since couriers are the user's to add). `server.js` adds `frame-ancestors 'none'` and `X-Frame-Options: DENY` to every file it serves, so no other site can frame the wallet; a header only, since a meta tag cannot set it, so any other server for `dist/` should send them too. It also sends `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` (a payment link's query and the page's address go nowhere) and a `Permissions-Policy` that leaves only the camera (QR scanning) to the page. `server.js` logs no requests, so a `?pay=` query from the `web+scsv` handler is not logged here; a proxy in front logs what it is set to log.
+
+The browser bootstrap and storage adapters live in `client-wallet.js`.
+`wallet-driver.js` owns the serialized SDK queue, payment submission, history,
+and background maintenance; `gift-claims.js` owns gift recovery orchestration.
+Node tests import these production modules directly with controlled browser
+and SDK adapters. The retry pause remains separate from the signed keyfile.
 
 ## Build
 
@@ -85,9 +145,7 @@ cargo run -p glass-cli --bin glass -- node --config config/glass_coins.example.t
 cd web && npm start
 ```
 
-Open http://localhost:3000. `client/network.json` points the wallet at that node and its courier; it is built into `dist/index.html`, so rebuild after editing it. To try Get coins locally, run `glass faucet --config <file>` with a `[faucet]` section (see [the example config](../config/glass_coins.example.toml)) and a provider's OAuth app, or any OAuth provider set through its `auth_url`, `token_url` and `userinfo_url`, and add `"faucet": "<its url>"` to `client/network.json`. The faucet starts a login only from a page of its own site, so open the app on the faucet's host, http://127.0.0.1:3000 for the example config.
-
-The wallet keeps its keyfile, seed included, as hex in the page's `localStorage`, unencrypted. Any script that runs on the origin can read it, and clearing site data deletes the account. See [the wallet docs](../docs/wallet.md) for what the keyfile holds and why a mnemonic alone does not restore it.
+Open http://localhost:3000. `client/network.json` points the wallet at that node and its courier; it is built into `dist/index.html`, so rebuild after editing it. To try Get coins locally, run `glass faucet --config <file>` with `[faucet] welcome_addr` set to a loopback listener (see [the example config](../config/glass_coins.example.toml)). Point the app server's `FAUCET_WELCOME_URL` at that listener's `/welcome`, and configure `"faucet": "<faucet URL>"` and `"captcha": "<app-server URL>/create"` in `client/network.json`. Rebuild the app after changing that file. No OAuth provider is needed for welcome submission. To offer login claims instead or as well, configure `[faucet.github]`, `[faucet.google]` or `[faucet.x]` with its provider's OAuth `client_id` and supply its secret in the config or `GLASS_FAUCET_<PROVIDER>_SECRET` environment variable. For a custom OAuth endpoint, set its `auth_url`, `token_url` and `userinfo_url` as described in the faucet config. Add the faucet URL to `client/network.json`; login claims need no `captcha` entry or app-server welcome listener. Configure the OAuth callback as `<faucet URL>/callback/<provider>`, and open the wallet on the faucet's site so the sign-in's same-site check accepts it.
 
 ## Metrics
 
@@ -101,15 +159,256 @@ Every new wallet starts with coins, minted in the browser without a faucet, paid
 
 Without a faucet, Create reads Verify you're human once the server asks for the captcha; a tap solves it and asks again with the solution, and the wallet is made and minted once the server accepts it. The wallet is then not made ahead on the login screen (its coins would be minted before the server allowed it), so Create makes it at the tap, as where IndexedDB fails, and a Create tapped on the prerendered login waits for the app; and a gift's new wallet is not minted coins at all: the gift is what it gets.
 
-With a faucet, nothing is minted here, so a wallet is made ahead and Create shows it at once, as without a captcha. Once Create (or a gift link) has taken the new wallet, it sends the server the request the faucet pays (see [Get coins](#get-coins)), solving the challenge itself if asked (no one is asked to tap: a wallet already made has nothing to wait for), and the server, once it lets the wallet through, asks the faucet's welcome listener (`FAUCET_WELCOME_URL`, e.g. `http://127.0.0.1:8141/welcome`: [`[faucet] welcome_addr`](../docs/wallet.md#faucet), loopback only) to pay it ₿ 5. The faucet queues it and pays the queue in batches, many new wallets on one sigil, so the welcome shows as Announced from Faucet once its sigil is accepted (seconds when the faucet is idle, after the faucet's last payout lands in a burst) and in the balance once it lands. A wallet whose welcome fails starts at ₿ 0. On a welcomes-only faucet with funds, Get coins offers Retry welcome using the existing wallet and its kept faucet request. The captcha endpoint must accept the retry and the faucet must acknowledge it; failures are shown. Duplicate queued or previously paid addresses do not create another payment, including after a faucet restart. This retries a missed welcome, not an expired proof or a spent welcome. Retries still use the server’s creation admission limits.
+With a faucet, nothing is minted here, so a wallet is made ahead and Create shows it at once, as without a captcha. Once Create (or a gift link) has taken the new wallet, it sends the server the request the faucet pays (see [Get coins](#get-coins)), solving the challenge itself if asked (no one is asked to tap: a wallet already made has nothing to wait for), and the server, once it lets the wallet through, asks the faucet's welcome listener (`FAUCET_WELCOME_URL`, e.g. `http://127.0.0.1:8141/welcome`: [`[faucet] welcome_addr`](../docs/wallet.md#faucet), loopback only) to pay it ₿ 5. The faucet queues it and pays the queue in batches, many new wallets on one sigil, so the welcome shows as Announced from Faucet once its sigil is accepted (seconds when the faucet is idle, after the faucet's last payout lands in a burst) and in the balance once it lands. A wallet whose welcome fails starts at ₿ 0. Clicking Get coins submits the existing wallet's saved payment request directly to the app server's `/welcome-retry` endpoint. There is no separate retry/status button or balance gate. When login providers are configured, their sign-in choices remain available in a popover. The app solves the required proof-of-work challenge under the hood and disables Get coins while the request is in flight, without a progress notice. It shows acceptance for new or pending payments, stays silent for proof redelivery, and reports failures in the wallet's notice banner. Concurrent clicks share one submission; after a failure, click Get coins again for the same saved address. Acceptance acknowledges the request, not a new payout or spendable balance. A queued address is reused, and an already-paid address schedules recovery of its existing proof without issuing another coin, even when the faucet has no balance left. Recovery does not replenish a spent welcome. Retries always require a proof-of-work challenge without consuming free creations.
 
-The challenges are [ALTCHA](https://altcha.org)'s, self-hosted: `server.js` makes and checks them with `altcha-lib` (MIT; its notice heads the worker the build writes), PBKDF2-SHA-256 signed with an HMAC key, and nothing goes to a third party. `server.js` answers `POST /create` (`{ request }`, the request for the faucet's welcome, where there is a faucet) with `{ welcome }` when the wallet may be made, `welcome` whether the faucet queued its welcome, else `{ challenge }`; the client sends back `{ challenge, solution, request }`. Any other body than `application/json` is refused (415): such a request needs a CORS preflight, which the server never grants, so another site cannot use up a visitor's free creates. A challenge expires after ten minutes and counts once: the server keeps the solved ones' nonces (the last 10 000) in memory. The key is `CAPTCHA_HMAC_KEY` in the environment (any string); without it the server makes a random one at start, and a challenge handed out before a restart then no longer verifies. The count is kept in memory only, by an HMAC of the client's address under a key made at start and never stored, for at most 100 000 addresses a day (any further one needs the captcha), and resets each day and on restart. The client's address is the last entry of `X-Forwarded-For` when the request comes from this host (Caddy, which sets it to the address it saw), and the connection's address otherwise; an IPv6 address counts by its /64, the block one subscriber holds.
+The challenges are [ALTCHA](https://altcha.org)'s, self-hosted: `server.js` makes and checks them with `altcha-lib` (MIT; its notice heads the worker the build writes), PBKDF2-SHA-256 signed with an HMAC key, and nothing goes to a third party. `server.js` answers `POST /create` (`{ request }`, the request for the faucet's welcome, where there is a faucet) with `{ welcome }` when the wallet may be made, `welcome` whether the faucet queued its welcome (with the faucet's `payment_status` when it accepted, see [Get coins](#get-coins)), else `{ challenge }`; the client sends back `{ challenge, solution, request }`. Any other body than `application/json` is refused (415): such a request needs a CORS preflight, which the server never grants, so another site cannot use up a visitor's free creates. A challenge expires after ten minutes and counts once: the server keeps the solved ones' nonces (the last 10 000) in memory. The key is `CAPTCHA_HMAC_KEY` in the environment (any string); without it the server makes a random one at start, and a challenge handed out before a restart then no longer verifies. The count is kept in memory only, by an HMAC of the client's address under a key made at start and never stored, for at most 100 000 addresses a day (any further one needs the captcha), and resets each day and on restart. The client's address is the last entry of `X-Forwarded-For` when the request comes from this host (Caddy, which sets it to the address it saw), and the connection's address otherwise; an IPv6 address counts by its /64, the block one subscriber holds.
 
 This is a speed bump, not a limit: `mint` is unbacked demo issuance, which the CLI or a modified client can call without asking anyone; a script can call `/create` and solve the challenge as the app does, so the faucet cannot tell the app from a script, and each welcome it pays costs one free create or one solved challenge; and an address with many users behind it shares the count.
 
+`server.js` uses the exported `createAdmissionHandler` factory in
+`create-handler.js`; production and concurrency tests share the same handler,
+with verification, challenge generation and listener submission supplied as
+async dependencies.
+
+Initial `/create` submissions remember admitted faucet-request hashes for the
+current UTC day, up to 100,000 requests. Concurrent or repeated submissions of
+the same initial request replay its original result, including a failed or
+lost listener response, without submitting to the listener again. In-flight
+submissions share one result. Admission is rechecked after proof verification
+and challenge creation. A failed initial result also remains cached; retrying
+the listener requires `/welcome-retry` and its captcha. Beyond the bound,
+requests are not remembered. This memory resets on restart; existing wallets recover through `/welcome-retry`, which never
+spends free creates and requires its own captcha exchange on every attempt.
+
 ## Deploy
 
-[The deploy workflow](../.github/workflows/deploy.yml) builds the app with the node and rolls both out to the demo host; units and Caddyfile are in [`deploy/`](../deploy). It sets `metrics`, `captcha` and `faucet` in the `network.json` it builds to the demo host's `/metrics`, `/create` and `/faucet`, and the app's unit keeps the counts in `/var/lib/glasscoins/app/metrics.json`, outside the app directory each deploy replaces. It also runs [the faucet](../docs/wallet.md#faucet) ([`deploy/glasscoins-faucet.service`](../deploy/glasscoins-faucet.service), configured by the `[faucet]` section of [`deploy/glass_coins.toml`](../deploy/glass_coins.toml)) in welcomes-only mode: no login provider is configured, so new wallets are paid ₿ 5 through its welcome listener on `127.0.0.1:8141` (which Caddy does not proxy; the app unit's `FAUCET_WELCOME_URL` names it) and Get coins says the faucet has no sign-in. The first start mints the faucet's own balance, and a node data directory that has to start over takes the faucet's with it. Offering a login needs an OAuth app, which needs a domain name: add `[faucet.github]`, `[faucet.google]` or `[faucet.x]` with its `client_id` to `deploy/glass_coins.toml` and its secret to `/etc/glasscoins/faucet.env` on the host.
+[The deploy workflow](../.github/workflows/deploy.yml) builds the app with the node and rolls both out to the demo host; units and Caddyfile are in [`deploy/`](../deploy). It sets `metrics`, `captcha` and `faucet` in the `network.json` it builds to the demo host's `/metrics`, `/create` and `/faucet`, and the app's unit keeps the counts in `/var/lib/glasscoins/app/metrics.json`, outside the app directory each deploy replaces. It also runs [the faucet](../docs/wallet.md#faucet) ([`deploy/glasscoins-faucet.service`](../deploy/glasscoins-faucet.service), configured by the `[faucet]` section of [`deploy/glass_coins.toml`](../deploy/glass_coins.toml)) in welcomes-only mode: no login provider is configured, so new wallets are paid ₿ 5 through its welcome listener on `127.0.0.1:8141` (which Caddy does not proxy; the app unit's `FAUCET_WELCOME_URL` names it) and Get coins directly submits to the app server's welcome retry endpoint once its capability check succeeds. The first start mints the faucet's own balance, and a node data directory that has to start over takes the faucet's with it.
+
+Shared Caddy deployment uses [`deploy/caddy-transaction.sh`](../deploy/caddy-transaction.sh).
+The main workflow installs and health-checks the app first, then installs,
+validates and activates Caddy under the host lock. The host checks HTTPS for
+`/network.json`, then [`caddy-transaction-client.py`](../deploy/caddy-transaction-client.py)
+checks that endpoint from the runner, outside the server. The host keeps its lock
+and rollback snapshot while waiting for the runner's acceptance. Rejection,
+disconnection or a 120-second acceptance timeout triggers rollback. Certificate
+issuance gets bounded retries on both checks. Node endpoint checks (`/vrpc`,
+`/validator`, `/courier`) run separately after acceptance: a node outage fails the
+job without rolling back Caddy.
+
+A root-only version-3 snapshot records the previous active state, systemd
+InvocationID, enablement, asset types and activation phase, plus the HTTPS origin
+and post-activation InvocationID. Binary, unit and configuration symlinks are
+preserved as symlinks, including a masked unit's `/dev/null` link. Binary and unit
+links also save regular target contents for change detection, so relative links
+compare correctly after moving into the snapshot. These optional comparison
+copies do not change version-3 recovery: restoration still uses the links
+themselves, and existing records remain recoverable. Older versions
+and incomplete records are refused without changing the service; inspect them
+before recovery. Binary/unit changes or a missing admin socket restart;
+configuration changes reload, and an inactive service starts. Activity and
+InvocationID queries must succeed before saving a baseline or choosing
+activation. Failed or malformed identity reads abort instead of being treated
+as a different daemon. A successful empty or zero ID is recorded as `unknown`,
+preserving conservative recovery for genuinely unavailable identities. Activity
+query errors, unknown responses and startup/shutdown transitions abort instead
+of being treated as inactivity. Enablement is
+changed only after outside acceptance is durably recorded as `healthy`. An
+enablement failure reports an error while leaving the accepted generation
+running and its record intact; `recover` retries enablement and cleanup without
+rolling back that generation. Previously runtime-enabled units remain
+runtime-enabled; static, linked and unfamiliar existing-unit enablement is left
+alone rather than assumed disabled. A missing unit can be enabled on first
+install, even when `is-enabled` prints nothing. Under systemd's normal
+[unit load path](https://www.freedesktop.org/software/systemd/man/258/systemd.unit.html#Unit%20File%20Load%20Path),
+`/etc/systemd/system` precedes `/run/systemd/system`. The installed unit therefore
+takes priority over a runtime mask; the deploy leaves that mask intact so
+restoring an absent `/etc` unit exposes the original mask again.
+
+Validation and other preparation failures restore the previous files without
+restarting a still-active daemon whose InvocationID matches the snapshot. After
+a reboot or other restart, that identity differs, so restoration activates the
+restored files instead of assuming the old daemon is still serving. Identity
+lookups are needed only to preserve an active original daemon in a prepared
+transaction. Rollback after a runtime attempt restores the old generation
+without querying the candidate's identity. For a previously active service, it
+restores the complete asset set and reloads systemd before interrupting the
+active daemon. For a previously inactive service, it stops any candidate before
+restoring files; a recovery failure also retries stopping it when activity is
+active or unreadable. It validates the restored Caddy configuration only when
+starting or restarting Caddy. Keeping the original invocation running needs no
+new validation, so a broken shared `sites/*.caddy` file cannot strand a recovery
+record and block its owning installer from repairing that file. If recovery fails,
+a previously active site's running daemon is left serving. A best-effort start
+of a previously active site is allowed only after all assets were restored and
+validation succeeded; a partial restore or validation failure retains the
+record without starting a mixture of generations. The failure remains fatal
+and the snapshot remains available for another attempt. Recovery cannot
+guarantee availability if restoring files or starting the service itself fails.
+
+Recovery commands write both output streams to the root-only last-attempt log
+`/var/lib/caddy-deploy/recovery.log` (mode 0600), independently of SSH. Diagnostics
+are forwarded to the caller only after recovery finishes, on a best-effort basis.
+A closed SSH pipe therefore cannot interrupt validation or service restoration.
+If the log cannot be opened, recovery discards output rather than depending on
+the SSH connection. The log is overwritten on each recovery attempt.
+
+An interrupted activation first queries identity and activity state. A failed
+or malformed preflight response leaves the installed generation and its record
+unchanged for a later attempt. After this preflight succeeds, it retries the installed generation
+once, with both HTTPS checks; a recorded post-activation invocation that is
+still running needs no restart. A failed retry rolls back and ends the deploy
+instead of immediately reinstalling the same failing generation. A successful
+retry completes that pending generation; if the new job requested different
+files or version, it returns exit 75 and asks for another deploy to install them.
+A pending activation's HTTPS origin must match the requested origin before any runtime
+change or outside acceptance handshake. A mismatch returns exit 75 with the
+record and installation unchanged; resume using the original origin, or run
+explicit `recover` before deploying a new origin. Outside acceptance
+is recorded durably as `healthy` before cleanup. Both normal deploy retry and
+explicit `recover` finish enablement and retire a `healthy` record, never
+downgrade it.
+
+If the post-activation identity read fails after health checks, the candidate
+and its durable activation intent are retained for a later retry; the metadata
+error does not undo successful runtime work. Manifest updates and outside
+acceptance still run within the rollback boundary after a successful read.
+
+A completed record is atomically retired before its files are removed. Later
+transactions sweep abandoned preparation and retired snapshot directories under
+the same lock. The helper persists outside the stage directory; recovery is
+available as `sudo /usr/local/sbin/glasscoins-caddy-transaction recover`.
+Its `recover-l2-caddy.sh` dependency is installed alongside it before the main
+helper is published, so explicit recovery also works after staging is removed.
+With no snapshot it is a no-op. An unfinished snapshot restores the previous
+generation; an accepted snapshot only needs enablement completion and cleanup.
+
+Caddy imports `/etc/caddy/sites/*.caddy` and exposes its admin endpoint only
+on `/run/caddy/admin.sock`, inside a mode-0700 runtime directory. Other site
+installers must hold the same host lock and refuse changes while a recovery
+snapshot exists. The main deployment owns the transition from an older
+admin-off host. See [Caddy's admin documentation](https://caddyserver.com/docs/caddyfile/options#admin).
+
+**The validator-sequenced network.** On the `validator-demo` branch, [the deploy workflow](../.github/workflows/deploy-l2.yml) is a second workflow beside main's: a standalone demo of validator sequencing, triggered only by that branch (and by hand), running in the `l2-demo` GitHub Environment and rolling out only a second network beside the first on the same host. It never installs or restarts the first network's node, app, faucet, config or data, and only adds the site import to `/etc/caddy/Caddyfile` if absent, so a push to that branch cannot change the web wallet main deploys. It installs: a second node ([`deploy/glass_coins_l2.toml`](../deploy/glass_coins_l2.toml), [`glasscoins-node-l2.service`](../deploy/glasscoins-node-l2.service), the binary as `/usr/local/bin/glass-l2`) running `sequencing = "validator"` with a two-second block time, its own data directory under `/var/lib/glasscoins/node-l2`, its own DA marker and its services on `127.0.0.2:9280`–`9330` (a loopback address of its own, so the other nodes on the host, all on `127.0.0.1`, cannot take its ports; the job refuses to install while any of them is held by another process); a build of this app with a `network.json` of its own (`"sequencing": "validator"`, that network's validator and publisher keys, every endpoint under `https://<host>:8443`), served by a second `server.js` on `127.0.0.2:3001` ([`glasscoins-app-l2.service`](../deploy/glasscoins-app-l2.service), its own metrics file under `/var/lib/glasscoins/app-l2`, no faucet: new wallets mint their starting coins in the browser); and Caddy's site for both on port 8443 of the same address ([`deploy/l2.caddy`](../deploy/l2.caddy)), installed as `/etc/caddy/sites/l2.caddy`. That site shares the first site's certificate (the ACME challenges still run on 80 and 443), and the host's firewall has to let 8443 in.
+
+The L2 site installer saves the shared main config and existing L2 site,
+validates the replacement, and gracefully reloads Caddy. Failure restores both
+files and reloads the old configuration. It never restarts Caddy and refuses a
+host without the private admin socket, a reload-capable unit, or with a pending
+main recovery snapshot. The durable `.l2-rollback` snapshot is recovered under
+both deployments' shared lock before installing another generation. Recovery
+reloads a running Caddy; if Caddy is stopped, it restores and validates the
+files and leaves activation to main deployment or main recovery. A failed live
+reload retains the snapshot for another attempt. Recovery must successfully
+query a stable Caddy `ActiveState`; query failures, empty results and
+activating/deactivating or unrecognized states retain the record and fail rather
+than assuming Caddy is stopped. An active/reloading/refreshing service reloads the restored files;
+only confirmed inactive/failed states skip reload.
+
+The `l2-demo` Environment holds everything the job uses: `DEPLOY_HOST` and `DEPLOY_HOST_KEY`, `DEPLOY_SSH_KEY`, the `L2_VALIDATOR_PUBKEY` and `L2_PUBLISHER_PUBKEY` variables (x-only public keys, hex), the `GLASS_L2_VALIDATOR_SECRET` and `GLASS_L2_PUBLISHER_SECRET` secrets they derive from (32-byte secrets, hex), and `GLASS_L2_DA_SECRET`, a funded Mutinynet key of this network's own; the job's first step fails naming whatever is unset. The keys are this network's own, never the demo keys. A key pair can be made with `openssl ecparam -name secp256k1 -genkey -noout | openssl ec -text -noout`: the secret is `priv`'s 32 bytes (drop a leading `00`), the x-only public key the 32 bytes after `pub`'s leading `04`. The workflow passes all three secrets through `node-l2.env`, installed as root with group `glasscoins` and mode 0640. The node reads them from its environment; they never enter its command-line arguments. Config substitution handles public keys alone. Local staging uses a private temporary directory and an EXIT cleanup trap; all remote install inputs (the binary, app, config and units) share a root-owned `mktemp` directory removed by an always-run cleanup step, including after failed copies or installs. The job expects a host `main`'s deploy has set up (the `glasscoins` user, Caddy and the certificate) and fails before touching anything otherwise.
+
+Setup requires the operator's SSH client to trust the target host. Before
+writing GitHub Environment settings or secrets, it reads the server's Ed25519
+public host key through that authenticated SSH connection with strict host
+checking, validates the key, and pins it for the runner's target host. It
+never trusts a fresh unauthenticated key scan or blindly copies another
+deployment's host pin. A failed read or invalid key stops setup before any
+GitHub mutation.
+
+The workflow requires `L2_SCAN_START_HEIGHT` in the `l2-demo` Environment and
+substitutes it into `scan_start_height`. Set it to the verified first-batch
+height (or an earlier origin); for a new network, choose a height before its
+first publication. Do not replace an existing network's origin with the current
+tip. `deploy/setup-l2-demo.sh --scan-start-height HEIGHT` sets it, and subsequent
+runs reuse the saved variable. The workflow waits up to 30 minutes for node
+readiness. Exit errors or repeated systemd restarts fail promptly, including
+non-65 auto-restart loops; a slow, uninterrupted catch-up may use the full
+30-minute deadline. The L2 workflow uses its own concurrency group.
+Setup on another machine refuses to generate replacement keys for an existing
+network. An established identity remains pinned across failed deployments.
+Legacy installed configs without `scan_start_height` may adopt the explicitly
+verified Environment origin while preserving both signing keys and marker.
+
+The install keeps a private `l2-config-pending` snapshot until readiness succeeds.
+A readiness timeout leaves the candidate configuration and node running so
+catch-up can continue; it does not stop or roll back the node. Retrying that
+identity can also install corrections to nonidentity settings. The snapshot
+records both the earlier config and the intended candidate before installation;
+retries authorize against those durable identities even if the installed TOML
+is missing or damaged. Config and environment files are installed through
+sibling temporary files and atomic renames so a failed copy leaves the previous
+file intact. Signed logs and queued sigils are not moved during such a repair. For an
+unfinished first installation, a complete installed identity is checked before
+trusting its intent pin. Older failed cutovers that left a different bootable
+config cannot overwrite activity under that config: a changed identity must
+pass the stopped-state checks again, while retrying the complete installed
+identity preserves its data. Missing/incomplete files remain repairable from
+the durable pin.
+
+Older pending snapshots without a candidate pin can use their original config
+when it has an explicit origin. A legacy original without an origin additionally
+requires an intact installed config with an explicit matching origin; otherwise
+restore the verified config before retrying, rather than guessing an adopted
+origin or deleting node data. Quoted and dotted TOML identity keys are compared
+in the same namespace as bare keys. Unsupported key/table encodings or multiline
+values fail closed; only a genuinely missing legacy origin is adopted.
+
+A mistaken first origin or public key can be corrected through setup and the
+workflow without deleting files by hand. This requires a pending first install
+with no earlier config in its snapshot. The shared read-only
+`deploy/check-l2-uncommitted.py` check permits only known genesis ledger files,
+scan checkpoints and an empty initialized publisher SQLite cache. SQLite reads
+use a private copy opened writable to allow its WAL/SHM setup; the node's
+original files remain unchanged. Any signed log, pending queue (including a temporary write), history beyond genesis,
+courier state, unknown file, incompatible format or unreadable state refuses
+replacement. The installer checks before stopping the first attempt and again
+while it is stopped; if signed activity appeared during that interval, it
+restarts the original process and refuses the change. Otherwise it removes the
+old TOML from the enabled unit's boot path before moving the unused data
+directory into a dated backup or publishing the corrected candidate pin. A
+reboot or interrupted copy therefore cannot start the old identity against the
+reset directory. The corrected config starts with fresh data once installation
+finishes. The existing pruning policy removes those backups after seven
+days. No ledger, queue, signed-log or protocol format changes are involved.
+
+Setup requires strict host authentication on every SSH call, preserves existing
+Environment protections, and watches only the URL returned by its dispatch.
+If the installed gh cannot return that URL, inspect Actions manually. Main-site
+reachability failures stop verification.
+
+Exit-65 recovery stops the node and rebuilds the shared `archive/` ledger in
+place. It retains the signed publisher log (`bundles.jsonl`) and pending queue
+(`queue.bin`), moves the other ledger files into a unique backup directory, and
+leaves courier mailboxes and backups untouched. Retained blocks, including
+unposted blocks, are replayed before sequencing resumes. An incompatible signed
+log stops startup rather than being discarded. This applies to format and
+consensus upgrades as well as reorganisation recovery.
+
+The L2 app archive includes the runtime's local modules, including
+`create-handler.js`. Its package regression executes the workflow's tar recipe,
+extracts it, starts the real server and handler, and checks local HTTP endpoints.
+Only bare npm dependencies are stand-ins; the smoke does not test ALTCHA
+cryptography, rebuild WASM, or perform a deployment.
+
+No deployment is performed by the local regression checks:
+`python3 -m unittest discover -s deploy/tests` exercises staging with fake SSH
+and SCP commands, literal remote stdin payloads, copy failure, cleanup,
+identity guards, simulated clocks and systemd restarts, the exact exit-65 gate,
+stop-before-reset ordering, dated backups, and Caddy reload/rollback.
+`cargo test --locked -p glass-cli --test deploy_l2_startup` runs the real node
+binary with offline memory DA and the L2 deployment configuration adapted to
+local paths and test keys. It checks the deployment checker against files the
+node actually created, before and after the genesis scan checkpoint. This test
+also runs in the mandatory `cargo test --locked` CI step: a new ledger or
+publisher startup file, sidecar format or publisher index schema must stay
+compatible with the checker or fail the test. The test disables the courier and
+explorer and fails at the first service bind, so it does not cover files those
+services write; the checker refuses courier data regardless, so such a file
+fails closed (correction then needs operator inspection) rather than being
+caught in CI. The Python fixtures alone do not check that compatibility.
+`node --test client/src/explorer-data.test.mjs` checks refresh of older explorer
+pages and prevents a DA landing count from being labelled an L2 ordinal.
+Explorer polling refreshes every opened page; byte-limited short pages do not
+imply the end of history.
 
 Upgrade the publisher before the wallets. A publisher without receipts answers `200 accepted`, which a receipt-aware wallet rejects as malformed after the publisher has queued the sigil. Nothing is lost: the wallet keeps the sigil pending and resends it on every `publish`. But every retry fails the same way until the publisher is upgraded (then it answers with a receipt) or the sigil lands (then it answers `409 in-ledger`), and until then the payments show as pending.
 
@@ -119,26 +418,48 @@ Gift recovery regression checks (no services or browser required):
 node --test web/client/src/gifts.test.mjs web/client/src/given-gifts.test.mjs # from the repository root
 ```
 
-After building the WASM package, verify the actual gift error boundary as CI does:
+After building the WASM package, verify the actual gift error, automatic
+reload, and imported pending-publication boundaries as CI does:
 
 ```sh
-node --test web/client/src/gift-wasm.test.mjs
+node --test web/client/src/gift-wasm.test.mjs web/client/src/reload-wasm.test.mjs web/client/src/pending-import-wasm.test.mjs
 ```
 
-Welcome retries use `GET /welcome-retry` to check whether the app server has
-`FAUCET_WELCOME_URL` configured, then `POST /welcome-retry` with the same body
-and challenge exchange as `/create`. Every retry requires a proof-of-work
-challenge and leaves the daily free-create count unchanged. Get coins offers
-this action only when the faucet status reports `welcome_available`, accounting
-for queued reservations and queue capacity. Faucet status and retry capability
-checks run independently in parallel; a failed capability check disables only
-welcome retries. Refreshes keep the last successful faucet status visible and
-clear old notices. Only the latest refresh can update the displayed results or
-finish loading. Payment actions stay disabled until that refresh successfully
-checks faucet status, including after a failed refresh. Each refresh also
-turns welcome retries off until its own capability check enables them. A retry
-that completes after a newer refresh still finishes its request and clears its
-busy state, but its notice or error cannot replace that refresh’s message.
-Deduplication covers the saved recipient address in this browser. Restoring in
-another browser or clearing site data may issue a new address and receive
-another welcome; this is not a per-wallet issuance limit.
+The app server's `GET /welcome-retry` capability endpoint hides welcome submission when `FAUCET_WELCOME_URL` is absent; missing `captcha` configuration also hides that action. `GET <faucet>/status` independently discovers login providers. Neither check creates a wallet payment request, polls periodically, clears a payment notice, nor applies a balance gate to proof recovery. Checks run on mounting, reconnect and returning to the visible page. `POST /welcome-retry` uses the same challenge exchange as `/create`; every explicit submission remains challenged and leaves the daily free-create count unchanged.
+
+A refused welcome returns `{ welcome: false, error }`, with `error` equal to `disabled`, `request`, `empty`, `full` or `unavailable`. The UI explains what must change: fix configuration/request settings, wait for the faucet to be refilled, wait for queue capacity, or wait for service connectivity. It does not promise that repeating the challenge in a minute will work. Hard configuration or request errors hide the welcome action until the next capability check; the error notice remains visible. Empty/full errors do not globally disable recovery for other already-paid addresses. Idempotency is enforced by the faucet using the saved recipient address. Restoring in another browser or clearing site data may issue a new address and receive another welcome; this is not a per-wallet issuance limit.
+
+Get coins reports the faucet admission status: `new` queues a first welcome payment, `pending` keeps a payment already queued or made whose proof is not yet delivered, and `redelivering` schedules proof redelivery for a payment already delivered. The app shows notices for new and pending payments, and stays silent during submission and proof redelivery. None confirms receipt by the wallet. Older servers without a status receive a neutral acceptance notice. This additive HTTP field changes no signing, persistence or payment decisions.
+
+If a gift coin was created before a durable-storage publisher refusal, its
+link still opens and remains saved. Activity shows the paused publication and
+manual retry. Retry pauses for completed or superseded pending keys are removed
+when history is refreshed. The pause identity comes from the saved pending
+sigil, so imported CLI keyfiles without sent-history rows also pause on a typed
+permanent publisher refusal and retain the same signed transaction for manual retry.
+
+Activity shows one incoming payment per coin identifier, using its most
+recently retained candidate. Replacement candidates remain separate in the
+wallet for verification, and duplicates do not consume the Activity row limit.
+The production snapshot mapping is in `client/src/activity.js`; its regressions
+import that module directly, without extracting or evaluating browser source.
+
+Activity uses each transfer's independent confirmation progress. A coin handed
+to its courier while pending remains Preconfirmed until publication verifies,
+then shows L2 confirmed, and is completed after the sender's ratchet. Courier
+delivery failure is shown alongside that progress and pending deliveries retry
+on each cycle without waiting for the ratchet. After ratcheting, the cycle also
+sends the completed proof, even if the pending handoff was delivered. The
+persisted `proof_delivered` flag stops repeats after success and keeps failed
+proof uploads eligible across reloads. If a pending handoff succeeded, a later
+proof failure after ratcheting says “Proof delivery retrying” rather than claiming
+the payment was never delivered. A failed replacement pending handoff still says
+“Not delivered, retrying”; an expired candidate’s earlier delivery is not delivery
+of its replacement. Each payment emits only one `PaymentDelivered` notification. An offline recipient can later receive
+either handoff, crediting the coin only once. Incoming candidates are bounded
+and their endpoints authenticated by the shared wallet service; an unknown
+endpoint or unlanded overflow is deferred without being marked seen; a landed
+handoff can be credited directly even when the incoming queue is full.
+
+Run the Activity and status mapping regressions with
+`node --test web/client/src/activity.test.mjs web/client/src/transfer-progress.test.js` from the repository root.

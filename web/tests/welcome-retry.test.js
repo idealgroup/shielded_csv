@@ -3,6 +3,8 @@ import { spawn } from "node:child_process";
 import http from "node:http";
 import { once } from "node:events";
 import test from "node:test";
+import { createChallenge, solveChallenge } from "altcha-lib";
+import { deriveKey } from "altcha-lib/algorithms/pbkdf2";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -17,7 +19,7 @@ async function app(t, welcomeUrl) {
   const cwd = await mkdtemp(path.join(tmpdir(), "glass-welcome-test-"));
   const child = spawn(process.execPath, [fileURLToPath(new URL("../server.js", import.meta.url))], {
     cwd,
-    env: { HOST: "127.0.0.1", PORT: String(port), FAUCET_WELCOME_URL: welcomeUrl ?? "" },
+    env: { HOST: "127.0.0.1", PORT: String(port), FAUCET_WELCOME_URL: welcomeUrl ?? "", CAPTCHA_HMAC_KEY: "welcome-test-key" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   t.after(async () => {
@@ -44,7 +46,7 @@ async function app(t, welcomeUrl) {
 test("unconfigured welcomes disable retries without spending creates", async t => {
   const call = await app(t);
   assert.deepEqual(await call("/welcome-retry"), { enabled: false });
-  assert.deepEqual(await call("/welcome-retry", { request: "saved" }), { welcome: false });
+  assert.deepEqual(await call("/welcome-retry", { request: "saved" }), { welcome: false, error: "disabled" });
   for (let i = 0; i < 3; i++) assert.equal((await call("/create", {})).challenge, undefined);
   assert.ok((await call("/create", {})).challenge);
 });
@@ -55,4 +57,70 @@ test("retry challenges leave all three free creates available", async t => {
   for (let i = 0; i < 5; i++) assert.ok((await call("/welcome-retry", { request: "saved" })).challenge);
   for (let i = 0; i < 3; i++) assert.equal((await call("/create", {})).challenge, undefined);
   assert.ok((await call("/create", {})).challenge);
+});
+
+
+test("invalid retry bodies are refused before asking for proof of work", async t => {
+  const call = await app(t, "http://127.0.0.1:1/welcome");
+  assert.deepEqual(await call("/welcome-retry", {}), { welcome: false, error: "request" });
+});
+
+
+// A cheap challenge signed with this test app's key exercises real verification
+// and nonce accounting without spending production-scale proof-of-work in tests.
+async function solved() {
+  const challenge = await createChallenge({ algorithm: "PBKDF2/SHA-256", cost: 1,
+    counter: 0, deriveKey, hmacSignatureSecret: "welcome-test-key" });
+  const solution = await solveChallenge({ challenge, deriveKey });
+  assert.ok(solution);
+  return { challenge, solution };
+}
+
+test("listener refusal classes survive the real challenged app-server exchange", async t => {
+  let reason = "empty", posts = 0;
+  const listener = http.createServer(async (req, res) => {
+    let body = ""; for await (const chunk of req) body += chunk;
+    assert.equal(JSON.parse(body).request, "saved-address");
+    posts++;
+    res.setHeader("Content-Type", "application/json");
+    res.writeHead(reason === "paid" ? 202 : reason === "request" ? 400 : 503);
+    res.end(JSON.stringify(reason === "paid" ? { queued: 0, payment_status: "redelivering" } : { error: reason }));
+  });
+  listener.listen(0, "127.0.0.1"); await once(listener, "listening");
+  t.after(async () => { await new Promise(resolve => listener.close(resolve)); });
+  const call = await app(t, `http://127.0.0.1:${listener.address().port}/welcome`);
+  assert.ok((await call("/welcome-retry", { request: "saved-address" })).challenge);
+  assert.equal(posts, 0, "inspection must not queue without a solved challenge");
+  for (reason of ["empty", "full", "request"]) {
+    assert.deepEqual(await call("/welcome-retry", { request: "saved-address", ...await solved() }),
+      { welcome: false, error: reason });
+  }
+  reason = "paid";
+  assert.deepEqual(await call("/welcome-retry", { request: "saved-address", ...await solved() }),
+    { welcome: true, payment_status: "redelivering" }, "a paid address still reaches the listener without a balance precheck");
+  reason = "private listener text";
+  assert.deepEqual(await call("/welcome-retry", { request: "saved-address", ...await solved() }),
+    { welcome: false, error: "unavailable" });
+});
+
+test("only known payment statuses are forwarded from an accepted welcome", async t => {
+  let body;
+  const listener = http.createServer(async (req, res) => {
+    for await (const _ of req);
+    res.writeHead(202, { "Content-Type": "application/json" });
+    res.end(body);
+  });
+  listener.listen(0, "127.0.0.1"); await once(listener, "listening");
+  t.after(async () => { await new Promise(resolve => listener.close(resolve)); });
+  const call = await app(t, `http://127.0.0.1:${listener.address().port}/welcome`);
+  for (const payment_status of ["new", "pending", "redelivering"]) {
+    body = JSON.stringify({ queued: 1, payment_status });
+    assert.deepEqual(await call("/welcome-retry", { request: "saved-address", ...await solved() }),
+      { welcome: true, payment_status });
+  }
+  for (body of [JSON.stringify({ queued: 1, payment_status: "credited" }), JSON.stringify({ queued: 1, payment_status: 7 }),
+    JSON.stringify({ queued: 1 }), "not json"]) {
+    assert.deepEqual(await call("/welcome-retry", { request: "saved-address", ...await solved() }),
+      { welcome: true }, `dropped for ${body}`);
+  }
 });

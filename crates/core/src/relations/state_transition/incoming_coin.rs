@@ -39,9 +39,10 @@ impl IncomingCoinProof {
 ///
 /// Both directions are [`MmrAccumulator::verify_consistency`] — hash
 /// operations only, the identity proof when the receiver already sits at the
-/// coin's anchor. No validator signature is checked: `coin_anchor` is carried by the sender's validity proof, and what
-/// places it in real history is the receiver's own ledger state, whose
-/// provenance is the receiving account's affair rather than this coin's.
+/// coin's anchor. No validator signature is checked: `coin_anchor` is the
+/// coin proof's statement, and what places it in real history is the
+/// receiver's own ledger state, whose provenance is the receiving account's
+/// affair rather than this coin's.
 fn check_coin_anchor(
     ledger_state: StateRoot,
     coin_anchor: StateRoot,
@@ -63,16 +64,16 @@ fn check_coin_anchor(
 /// `coin_proof` proves.
 ///
 /// The coin is read off the proof: as the sender addressed it, opened
-/// against the sent root the sender's validity proof carries and shown
-/// finalised by its index ([`CoinProof::verify`]), and timed at that
-/// account's anchor ([`CoinProof::credited`]).
+/// against the sent root the proof states and shown finalised by its index
+/// ([`CoinProof::verify`]), and timed at the root the finalising sigil's
+/// publication verified under ([`CoinProof::credited`]).
 ///
 /// The constraints are checked directly rather than through
 /// [`AccountState::receive`], which would fold them into one opaque
 /// check-and-mutate call:
 ///
 /// - `coin_proof` recursively verifies: the stub, plus the hash-only
-///   opening of the coin below the sender's finalised index.
+///   opening of the coin below the sent count its statement carries.
 /// - `c.recipient == H(0x04 ‖ σ.identity ‖ blind)` ([`Address::derive`]).
 ///   `blind` is supplied by the caller; `identity` is read from `state`, the
 ///   account being credited — so knowing another account's identity and
@@ -88,8 +89,7 @@ fn check_coin_anchor(
 ///   to the ledger, and it is hash-only: no validator signature is verified
 ///   here, or anywhere else in this module. Whether the anchor is a root the
 ///   validator signed is the recipient's own check, made outside this
-///   relation
-///   ([`AccountValidityProof::anchor_is_attested`](super::AccountValidityProof::anchor_is_attested)).
+///   relation ([`CoinProof::anchor_is_attested`]).
 ///
 /// then `claimed` must equal `state` with `σ.receivedCoins.push(c)` — the
 /// coin as proven, time included — and `σ.balance += c.value`, and nothing
@@ -165,9 +165,7 @@ mod tests {
     use crate::state::account::account_state::{received_coin_absence, received_coins_smt};
     use crate::{
         claim::coin::Coin,
-        relations::state_transition::{
-            Account, AccountValidityProof, RelationProof, ratchet::RatchetProof,
-        },
+        relations::{coin::CoinRelationProof, state_transition::Account},
         resource::{id::IDSeed, value::Value},
         vrpc::FullVrpc,
     };
@@ -191,9 +189,11 @@ mod tests {
     }
 
     /// A coin proof as a receiver gets it: the coin as the sender addressed
-    /// it, around the sender's validity proof anchored at `anchor` — the
-    /// coin's time. These tests exercise the *receiving*-side checks, so the
-    /// sender is otherwise irrelevant: one sent coin, finalised.
+    /// it, opened under the sender's sent coins, timed at `anchor`. These
+    /// tests exercise the *receiving*-side checks, so the sender is otherwise
+    /// irrelevant: one sent coin, finalised. The statement is written
+    /// directly — the relation proof is a stub — rather than proved from a
+    /// landed sigil, which [`crate::relations::coin`]'s tests cover.
     fn proof(recipient: Address, anchor: StateRoot) -> CoinProof {
         use crate::ledger::accumulator::Accumulator;
         let coin = Coin {
@@ -208,12 +208,10 @@ mod tests {
             coin,
             index: 0,
             opening: mmr.inclusion_proof_as_of(0, 1).expect("in range"),
-            account: AccountValidityProof {
-                relation: RelationProof::Ratchet(RatchetProof),
-                anchor,
-                sent_root: crate::claim::coin::CoinAccumulatorRoot(mmr.get_root()),
-                finalised_index: 1,
-            },
+            sent_root: crate::claim::coin::CoinAccumulatorRoot(mmr.get_root()),
+            sent_count: 1,
+            anchor,
+            proof: CoinRelationProof,
         }
     }
 

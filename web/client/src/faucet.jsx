@@ -1,117 +1,78 @@
-// Get coins: the network's faucet (network.json's `faucet`, the `glass
-// faucet` service) pays a fresh request of this wallet once the user has
-// signed in with one of its logins, at most once a day per account. The
-// login runs on the faucet's pages, which send the browser back here with
-// `?faucet=<outcome>`.
-import { useState } from "react";
+// Welcome-only faucets submit directly; configured logins retain their
+// provider chooser. Capability checks run in the background, without a manual
+// status control or a balance gate on idempotent welcome recovery.
+import { useEffect, useRef, useState } from "react";
 import { Popover } from "./components/interior/popover";
 import { PressDepth } from "./components/interior/press-depth";
-import { WELCOME_RETRY, retryWelcome as sendWelcomeRetry } from "./captcha.js";
-import { createFaucetRefresher } from "./faucet-status.js";
+import { WELCOME_RETRY, retryWelcome } from "./captcha.js";
 import { FAUCET } from "./client-wallet.js";
-import { GetCoinsAction, formatBtc } from "./shell.jsx";
+import { createFaucetActions, discoverFaucetActions } from "./get-coins.js";
+import { GetCoinsAction } from "./shell.jsx";
 
 const PROVIDERS = { github: "GitHub", google: "Google", x: "X" };
 
-// The menu of the faucet's logins; `request` resolves to the request a
-// claim pays.
-export function GetCoins({ request }) {
+export function GetCoinsControls({ providers, welcome, busy, onWelcome, onSignIn }) {
   const [open, setOpen] = useState(false);
-  const [status, setStatus] = useState(null);
-  const [error, setError] = useState("");
-  const [leaving, setLeaving] = useState(false);
-  const [retryEnabled, setRetryEnabled] = useState(false);
-  const [notice, setNotice] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [statusUsable, setStatusUsable] = useState(false);
-  const [refreshStatus] = useState(() => createFaucetRefresher({
-    faucet: FAUCET,
-    retry: WELCOME_RETRY,
-    onStatus: setStatus,
-    onRetry: setRetryEnabled,
-    onError: setError,
-    onLoading: setLoading,
-    onUsable: setStatusUsable,
-  }));
-  const load = () => {
-    setError("");
-    setNotice("");
-    return refreshStatus();
-  };
-  const retryWelcome = async () => {
-    if (!statusUsable) return;
-    const showNotice = refreshStatus.guard(setNotice);
-    const showError = refreshStatus.guard(setError);
-    setLeaving(true);
-    setError("");
-    setNotice("");
-    try {
-      await sendWelcomeRetry(await request());
-      showNotice("Welcome retry accepted for this browser’s saved address.");
-    } catch (err) {
-      showError(err.message);
-    } finally {
-      setLeaving(false);
-    }
-  };
-  const signIn = async (provider) => {
-    if (!statusUsable) return;
-    setLeaving(true);
-    try {
-      const to = await request();
-      location.assign(`${FAUCET}/login/${provider}?request=${encodeURIComponent(to)}`);
-    } catch {
-      setLeaving(false);
-      setError("This wallet could not make a request");
-    }
-  };
-  const canRetryWelcome = retryEnabled && status && !status.providers.length && status.welcome_available;
-  const empty = status && status.balance < (!status.providers.length && status.welcome_amount != null ? status.welcome_amount : status.amount);
+  useEffect(() => { if (!providers.length) setOpen(false); }, [providers.length]);
+  if (!providers.length) {
+    return welcome ? <GetCoinsAction onClick={onWelcome} disabled={busy} aria-busy={busy} /> : null;
+  }
   return (
-    <Popover
-      label="Get coins"
-      open={open}
-      onOpenChange={(next) => {
-        setOpen(next);
-        if (next) load();
-      }}
-      side="top"
-      align="center"
-      className="w-[240px] p-2.5!"
-      trigger={<GetCoinsAction />}
-    >
+    <Popover label="Get coins" open={open} onOpenChange={setOpen} side="top" align="center"
+      className="w-[240px] p-2.5!" trigger={<GetCoinsAction disabled={busy} />}>
       <div className="flex flex-col gap-2">
-        <p className="text-[12.5px] leading-snug">
-          {error || notice ||
-            (!status
-              ? "Asking the faucet…"
-              : empty
-                ? "The faucet is empty"
-                : !status.providers.length
-                  ? canRetryWelcome ? "Retry this wallet’s missed welcome. This browser reuses its saved address; only that address is protected against repeat payments." : status.welcome_amount != null && !status.welcome_available ? "The faucet has no room for another welcome yet" : "This faucet has no sign-in"
-                  : `Sign in to get ${formatBtc(status.amount)}, once a day per account`)}
-        </p>
-        {(error || (status && !status.providers.length)) && <PressDepth onClick={load} disabled={leaving || loading}>{loading ? "Checking faucet status…" : "Check faucet status"}</PressDepth>}
-        {canRetryWelcome && !empty && (
-          <PressDepth onClick={retryWelcome} disabled={leaving || !statusUsable}>{leaving ? "Retrying welcome…" : "Retry welcome"}</PressDepth>
-        )}
-        {status &&
-          !empty &&
-          status.providers.map((provider) => (
-            <PressDepth key={provider} onClick={() => signIn(provider)} disabled={leaving || !statusUsable} wrapperClassName="w-full" className="w-full">
-              {PROVIDERS[provider] ?? provider}
-            </PressDepth>
-          ))}
+        <p className="text-[12.5px] leading-snug">Sign in to claim coins</p>
+        {providers.map(provider => <PressDepth key={provider} onClick={() => onSignIn(provider)} disabled={busy}>{PROVIDERS[provider]}</PressDepth>)}
+        {welcome && <PressDepth onClick={onWelcome} disabled={busy}>Welcome coins</PressDepth>}
       </div>
     </Popover>
   );
+}
+
+export function GetCoins({ request, onResult }) {
+  const [busy, setBusy] = useState(false);
+  const [providers, setProviders] = useState([]);
+  const [providersChecked, setProvidersChecked] = useState(false);
+  const [welcome, setWelcome] = useState(false);
+  const blocked = useRef(false);
+  const requestRef = useRef(request);
+  const resultRef = useRef(onResult);
+  requestRef.current = request;
+  resultRef.current = onResult;
+  const [actions] = useState(() => createFaucetActions({
+    request: () => requestRef.current(), submit: retryWelcome, faucet: FAUCET,
+    navigate: url => location.assign(url), onBusy: setBusy,
+    onResult: result => resultRef.current?.(result),
+    onUnavailable: () => { blocked.current = true; setWelcome(false); },
+  }));
+  useEffect(() => {
+    let generation = 0, active = true;
+    const check = () => {
+      const current = ++generation;
+      blocked.current = false;
+      discoverFaucetActions({
+        faucet: FAUCET, retry: WELCOME_RETRY,
+        onProviders: value => { if (active && current === generation) { setProviders(value); setProvidersChecked(true); } },
+        // Retain known logins on a transport failure: never silently switch
+        // a provider chooser into a welcome request during a refresh.
+        onProvidersError: () => { if (active && current === generation) setProvidersChecked(true); },
+        onWelcome: value => { if (active && current === generation) setWelcome(value && !blocked.current); },
+      });
+    };
+    const visible = () => { if (document.visibilityState === "visible") check(); };
+    check();
+    window.addEventListener("online", check);
+    document.addEventListener("visibilitychange", visible);
+    return () => { active = false; window.removeEventListener("online", check); document.removeEventListener("visibilitychange", visible); };
+  }, []);
+  return <GetCoinsControls providers={providers} welcome={welcome && providersChecked} busy={busy} onWelcome={actions.welcome} onSignIn={actions.signIn} />;
 }
 
 const RESULTS = {
   paid: { title: "Coins on the way", description: "They show here once the faucet's payment lands." },
   empty: { title: "The faucet is empty", description: "It has too few coins left to pay you.", error: true },
   busy: { title: "The faucet is busy", description: "Try again in a minute.", error: true },
-  expired: { title: "The sign-in expired", description: "Start it again from Get coins.", error: true },
+  expired: { title: "The sign-in expired", description: "Choose a sign-in provider from Get coins again.", error: true },
   denied: { title: "Sign-in cancelled", error: true },
   request: { title: "Could not get coins", description: "The faucet could not pay this wallet's request.", error: true },
   failed: { title: "Could not get coins", description: "The sign-in or the payment failed. Try again.", error: true },

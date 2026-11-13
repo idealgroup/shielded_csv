@@ -74,9 +74,10 @@ const MAX_DATA_LEN: usize = 360_000;
 // A full bundle fits even when every sigil opens its own anchor group: a
 // 96-byte header, then 161 bytes per sigil (`encode_bundle`).
 const _: () = assert!(96 + 161 * crate::publisher::MAX_BUNDLE_SIGILS <= MAX_DATA_LEN);
+const _: () = assert!(crate::publisher::MAX_BATCH_BYTES <= MAX_DATA_LEN);
 
 /// Witness weight of a plain Taproot key-path spend input (stack count + sig).
-const KEY_SPEND_WITNESS_WEIGHT: Weight = Weight::from_wu(66);
+pub(crate) const KEY_SPEND_WITNESS_WEIGHT: Weight = Weight::from_wu(66);
 
 /// Where a publication carries its payload: the `da_publish` setting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -891,7 +892,7 @@ fn sign_all_inputs(
 /// with the Schnorr signature and, if `annex_bytes` is given, the annex. The
 /// signature commits to the annex per BIP-341, so it must be included in the
 /// sighash here.
-fn taproot_key_spend_sign(
+pub(crate) fn taproot_key_spend_sign(
     tx: &mut Transaction,
     idx: usize,
     prev_outs: &[TxOut],
@@ -1318,6 +1319,44 @@ mod tests {
                     .expect("reveal signature verifies");
             }
         }
+    }
+
+    /// Validator sequencing and the witness carrier compose: a batch of
+    /// complete L2 blocks survives the commit-reveal envelope unchanged and
+    /// replays to the validator's signed root.
+    #[test]
+    fn validator_batch_roundtrips_through_commit_reveal() {
+        use glass_core::ledger::{Archival, Ledger, LedgerConfig, batch::Batch};
+        use glass_core::parameters::{Consensus, Sequencing};
+        use glass_core::testing::{sigil, test_publisher, test_validator};
+
+        let config = LedgerConfig {
+            consensus: Consensus::new(8, 8).with_sequencing(Sequencing::Validator),
+            publisher: Some(test_publisher().public()),
+            validator: Some(test_validator().public()),
+            ..LedgerConfig::new(8)
+        };
+        let mut validator = Ledger::<Archival>::new(config);
+        let blocks = [vec![sigil(1), sigil(2)], vec![sigil(3)]]
+            .into_iter()
+            .map(|sigils| {
+                validator
+                    .sequence_block(test_publisher().public(), &sigils, &test_validator())
+                    .unwrap()
+            })
+            .collect();
+        let batch = Batch { blocks };
+        let payload = batch.encode();
+        let (commit, reveal) = offline_da("")
+            .build_commit_reveal(&payload, fake_utxos(1))
+            .unwrap();
+        assert_eq!(extract_payload(&commit), None);
+        let recovered = extract_payload(&reveal).unwrap();
+        assert_eq!(recovered, payload);
+        assert_eq!(Batch::decode(&recovered), Some(batch));
+        let mut follower = Ledger::<Archival>::new(config);
+        assert_eq!(follower.ingest_block(10, [recovered]).accepted, 3);
+        assert_eq!(follower.root(), validator.root());
     }
 
     /// Mining grinds the reveal's txid, the one a scanner fetches, to the

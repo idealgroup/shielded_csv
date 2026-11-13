@@ -13,7 +13,7 @@ import { deriveKey } from "altcha-lib/algorithms/pbkdf2";
 import crypto from "node:crypto";
 import http from "node:http";
 import https from "node:https";
-import net from "node:net";
+import { createAdmissionHandler, json } from "./create-handler.js";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -80,71 +80,15 @@ for (const signal of ["SIGTERM", "SIGINT"]) {
   process.on(signal, () => save().then(() => process.exit(0)));
 }
 
-// Wallet creations: a new wallet starts with coins, minted in the browser
-// or, with a faucet, paid by it, so the first FREE_CREATES a client makes in
-// a UTC day are free and each one after needs an ALTCHA proof-of-work
-// captcha solved. Kept in memory by a keyed hash of the client's address
-// (the key is made at start and never stored), never the address itself,
-// for at most MAX_CREATORS clients a day; any client beyond those needs the
-// captcha.
-const FREE_CREATES = 3;
-const MAX_CREATORS = 100_000;
-const ADDRESS_KEY = crypto.randomBytes(32);
 // Signs the challenges. Without CAPTCHA_HMAC_KEY a key is made at start, and
 // a challenge handed out before a restart no longer verifies.
 const CAPTCHA_KEY = process.env.CAPTCHA_HMAC_KEY || crypto.randomBytes(32).toString("hex");
-let creators = { day: "", counts: new Map() };
 // The challenges solved, by nonce, so none counts twice. A challenge expires
 // after ten minutes; beyond 10 000 the oldest are forgotten.
 const solved = new CappedMap({ maxSize: 10_000 });
 // The faucet's welcome listener (`glass faucet`, [faucet] welcome_addr), on
 // this host: it pays each new wallet let through a welcome.
 const WELCOME_URL = process.env.FAUCET_WELCOME_URL;
-
-// The client's address. Behind Caddy, on this host, it is the address Caddy
-// puts last in X-Forwarded-For; any other peer could set the header itself.
-function clientAddress(req) {
-  const peer = req.socket.remoteAddress;
-  const forwarded = req.headers["x-forwarded-for"];
-  const local = peer === "127.0.0.1" || peer === "::1" || peer === "::ffff:127.0.0.1";
-  return local && forwarded ? forwarded.split(",").at(-1).trim() : peer;
-}
-
-// What identifies a client: its IPv4 address, or its IPv6 /64, which is the
-// smallest block a network hands one subscriber, so one subscriber cannot be
-// many clients.
-function clientKey(address) {
-  const mapped = address.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
-  if (mapped) return mapped[1];
-  if (!net.isIPv6(address)) return address;
-  let [head, tail] = address.split("%")[0].split("::");
-  const groups = (part) =>
-    part
-      ? part.split(":").flatMap((g) => {
-          if (!g.includes(".")) return [parseInt(g, 16)];
-          const [a, b, c, d] = g.split(".").map(Number);
-          return [(a << 8) | b, (c << 8) | d];
-        })
-      : [];
-  head = groups(head);
-  tail = tail === undefined ? [] : groups(tail);
-  const zeros = Array(Math.max(0, 8 - head.length - tail.length)).fill(0);
-  return `${[...head, ...zeros, ...tail].slice(0, 4).map((g) => g.toString(16)).join(":")}::/64`;
-}
-
-// A JSON body of at most 8 KiB, or null.
-async function readJson(req) {
-  let body = "";
-  for await (const chunk of req) {
-    body += chunk;
-    if (body.length > 8192) return null;
-  }
-  try {
-    return JSON.parse(body);
-  } catch {
-    return null;
-  }
-}
 
 // Whether `payload` (`{ challenge, solution }`) solves a challenge signed
 // here that has not expired and was not solved before.
@@ -159,10 +103,11 @@ async function solvedOnce(payload) {
   return verified && solved.setIfAbsent(payload.challenge.parameters.nonce, true);
 }
 
-// Have the faucet welcome a new wallet, paying `request`: whether it queued
-// the welcome.
+// Keep listener refusal classes, never arbitrary response text. The app can
+// distinguish invalid/configuration errors from capacity that must change.
 async function welcome(request) {
-  if (!WELCOME_URL || typeof request !== "string") return false;
+  if (!WELCOME_URL) return { welcome: false, error: "disabled" };
+  if (typeof request !== "string") return { welcome: false, error: "request" };
   try {
     const res = await fetch(WELCOME_URL, {
       method: "POST",
@@ -170,9 +115,13 @@ async function welcome(request) {
       body: JSON.stringify({ request }),
       signal: AbortSignal.timeout(5000),
     });
-    return res.ok;
+    const answer = await res.json().catch(() => null);
+    if (res.ok) return { welcome: true, ...(["new", "pending", "redelivering"].includes(answer?.payment_status) ? { payment_status: answer.payment_status } : {}) };
+    const error = ["empty", "full", "request"].includes(answer?.error)
+      ? answer.error : "unavailable";
+    return { welcome: false, error };
   } catch {
-    return false;
+    return { welcome: false, error: "unavailable" };
   }
 }
 
@@ -182,36 +131,19 @@ async function welcome(request) {
 // `{ challenge }` to solve and send back as `{ challenge, solution, request }`.
 // `/welcome-retry` uses the same exchange, always requiring a challenge
 // rather than consuming a free creation.
-async function create(req, res, retry = false) {
-  // A JSON body needs a CORS preflight, which this server never grants, so
-  // another site cannot spend a visitor's free creates.
-  if (req.headers["content-type"] !== "application/json") return json(res, 415, {});
-  if (retry && !WELCOME_URL) return json(res, 503, { welcome: false });
-  const body = await readJson(req);
-  const day = new Date().toISOString().slice(0, 10);
-  if (creators.day !== day) creators = { day, counts: new Map() };
-  const client = crypto.createHmac("sha256", ADDRESS_KEY).update(clientKey(clientAddress(req))).digest("base64");
-  const made = creators.counts.get(client) ?? 0;
-  if (!retry && made < FREE_CREATES && (made > 0 || creators.counts.size < MAX_CREATORS)) {
-    creators.counts.set(client, made + 1);
-  } else if (!(await solvedOnce(body))) {
-    const challenge = await createChallenge({
-      algorithm: "PBKDF2/SHA-256",
-      cost: 1000,
-      counter: randomInt(4000, 2000),
-      deriveKey,
-      expiresAt: new Date(Date.now() + 600_000),
-      hmacSignatureSecret: CAPTCHA_KEY,
-    });
-    return json(res, 200, { challenge });
-  }
-  json(res, 200, { welcome: await welcome(body?.request) });
-}
-
-function json(res, status, data) {
-  res.writeHead(status, { "Content-Type": "application/json" });
-  res.end(JSON.stringify(data));
-}
+const create = createAdmissionHandler({
+  welcomeEnabled: Boolean(WELCOME_URL),
+  solvedOnce,
+  welcome,
+  createChallenge: () => createChallenge({
+    algorithm: "PBKDF2/SHA-256",
+    cost: 1000,
+    counter: randomInt(4000, 2000),
+    deriveKey,
+    expiresAt: new Date(Date.now() + 600_000),
+    hmacSignatureSecret: CAPTCHA_KEY,
+  }),
+});
 
 // Static file serving: hashed files under assets/ are cached for good,
 // everything else is revalidated. A file's .br or .gz sibling (written by the
@@ -316,5 +248,5 @@ const server = TLS
 // HOST narrows the interface (the demo host binds loopback behind Caddy);
 // unset, the server listens on all of them.
 server.listen(PORT, process.env.HOST, () => {
-  console.log(`Listening on ${TLS ? "https" : "http"}://localhost:${PORT}`);
+  console.log(`Listening on ${TLS ? "https" : "http"}://localhost:${server.address().port}`);
 });

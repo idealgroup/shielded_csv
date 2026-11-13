@@ -62,13 +62,14 @@ use oauth2::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Notify};
+use tokio::time::Instant as RecoveryInstant;
 
 use glass_core::account::BalanceError;
 use glass_core::hash::Digest as AddressDigest;
 use glass_core::resource::value::Value;
 use glass_node::config::{Config, FaucetSection, ProviderSection};
 use glass_wallet::request::{Chain, PaymentRequest};
-use glass_wallet::service::{Destination, Error, Recipient};
+use glass_wallet::service::{DeliveryBatch, Error, Recipient};
 use glass_wallet::storage::{FileStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{Direction, Network, Status, Wallet, WalletError, WalletService};
@@ -283,8 +284,48 @@ pub enum Unwelcome {
     Request,
     /// The faucet holds less than a welcome.
     Empty,
-    /// [`MAX_WELCOMES`] are queued already.
+    /// [`MAX_WELCOMES`] welcomes or proof-recovery addresses are queued already.
     Full,
+}
+
+/// Retry state belonging to one explicit recovery request. Preparation
+/// failures have their own bound and never consume the HTTP-upload budget.
+struct RecoveryProgress {
+    batch: DeliveryBatch,
+    upload_rounds: u8,
+    preparation_failures: u8,
+    preparation_failed_at: Option<RecoveryInstant>,
+}
+
+impl RecoveryProgress {
+    fn new(batch: DeliveryBatch) -> Self {
+        Self {
+            batch,
+            upload_rounds: 0,
+            preparation_failures: 0,
+            preparation_failed_at: None,
+        }
+    }
+
+    fn preparation_expired(&self) -> bool {
+        self.preparation_failures >= 12
+            || self
+                .preparation_failed_at
+                .is_some_and(|first| first.elapsed() >= WAIT)
+    }
+}
+
+/// The faucet's admission state for an accepted welcome. It describes the
+/// sender only: none of these establishes that the recipient credited it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WelcomeStatus {
+    /// Newly queued.
+    New,
+    /// Already queued, or paid with a proof not yet delivered.
+    Pending,
+    /// Paid and delivered; proof re-delivery was scheduled.
+    Redelivering,
 }
 
 /// The welcome queue and the addresses the faucet's wallet has paid: its
@@ -296,18 +337,106 @@ struct Welcomes {
     queue: VecDeque<PaymentRequest>,
     queued: HashSet<AddressDigest>,
     paid: HashSet<AddressDigest>,
+    /// Paid addresses with a sent transfer not yet Delivered: their first
+    /// delivery is still under way, so a retry reports it as pending.
+    undelivered: HashSet<AddressDigest>,
+    /// Explicit recovery requests for already-made payments. Bounded and
+    /// coalesced by address; each transfer completes independently.
+    redeliver: HashMap<AddressDigest, u64>,
+    recovery_sequence: u64,
+    recovery_started: HashMap<AddressDigest, RecoveryInstant>,
+    recovery_due: HashMap<AddressDigest, RecoveryInstant>,
+    recovery_progress: HashMap<AddressDigest, RecoveryProgress>,
 }
 
 impl Welcomes {
-    /// Record the payees of `wallet`'s sent transfers from position `from`.
-    fn record_paid(&mut self, wallet: &WalletService, from: usize) {
-        self.paid.extend(
-            wallet.history()[from..]
-                .iter()
-                .filter(|t| t.direction == Direction::Sent)
-                .map(|t| t.counterparty.0),
-        );
+    fn request_recovery(&mut self, address: AddressDigest) -> Result<(), Unwelcome> {
+        self.expire_recovery();
+        // An active request already covers this address. Do not restart its
+        // completed transfers or reset its attempt budget during an upload.
+        if self.redeliver.contains_key(&address) {
+            return Ok(());
+        }
+        if self.redeliver.len() >= MAX_WELCOMES {
+            return Err(Unwelcome::Full);
+        }
+        // Queueing spends neither an attempt nor the execution deadline.
+        self.recovery_due.insert(address, RecoveryInstant::now());
+        self.recovery_sequence = self.recovery_sequence.wrapping_add(1);
+        self.redeliver.insert(address, self.recovery_sequence);
+        Ok(())
     }
+
+    fn expire_recovery(&mut self) {
+        self.redeliver.retain(|address, _| {
+            self.recovery_started
+                .get(address)
+                .is_none_or(|start| start.elapsed() < WAIT)
+                && !self
+                    .recovery_progress
+                    .get(address)
+                    .is_some_and(RecoveryProgress::preparation_expired)
+        });
+        self.recovery_started
+            .retain(|address, _| self.redeliver.contains_key(address));
+        self.recovery_progress
+            .retain(|address, _| self.redeliver.contains_key(address));
+        self.recovery_due
+            .retain(|address, _| self.redeliver.contains_key(address));
+    }
+
+    /// Preparation-only backoff must not slow normal delivery. A due request
+    /// without a known preparation failure can need an HTTP-upload turn.
+    fn has_ready_recovery(&mut self) -> bool {
+        self.expire_recovery();
+        self.redeliver.keys().any(|address| {
+            self.recovery_due
+                .get(address)
+                .is_some_and(|due| *due <= RecoveryInstant::now())
+                && self
+                    .recovery_progress
+                    .get(address)
+                    .is_none_or(|progress| progress.preparation_failed_at.is_none())
+        })
+    }
+
+    fn finish_recovery(
+        &mut self,
+        requested: &HashMap<AddressDigest, u64>,
+        completed: &HashSet<AddressDigest>,
+    ) {
+        // A new request may arrive after this upload completed but before
+        // other addresses in the batch finish. Its newer generation survives.
+        self.redeliver.retain(|address, generation| {
+            !completed.contains(address) || requested.get(address) != Some(generation)
+        });
+    }
+
+    /// Record the payees of `wallet`'s sent transfers from position `from`.
+    /// Only that range is read: a payment made since cannot be Delivered
+    /// yet, and older ones change status only through [`undelivered`].
+    fn record_paid(&mut self, wallet: &WalletService, from: usize) {
+        for t in &wallet.history()[from..] {
+            if t.direction == Direction::Sent {
+                self.paid.insert(t.counterparty.0);
+                if t.status != Status::Delivered {
+                    self.undelivered.insert(t.counterparty.0);
+                }
+            }
+        }
+    }
+}
+
+/// The payees of `wallet` still awaiting a first delivery. Built before the
+/// welcome queue's lock is taken, so admission never waits on this scan; the
+/// caller holds the wallet, so no payment is recorded in between.
+fn undelivered(wallet: &WalletService) -> HashSet<AddressDigest> {
+    wallet
+        .history()
+        .iter()
+        .filter(|t| t.direction == Direction::Sent && t.status != Status::Delivered)
+        .map(|t| t.counterparty.0)
+        .collect()
 }
 
 pub struct Faucet {
@@ -328,6 +457,9 @@ pub struct Faucet {
     /// at once even while a payout holds the wallet.
     welcomes: std::sync::Mutex<Welcomes>,
     welcomed: Notify,
+    delivery_due: Notify,
+    recovery_generation: AtomicU64,
+    delivering: Mutex<()>,
     welcome_amount: Value,
     welcome_addr: Option<SocketAddr>,
     /// Claims waiting to pay: welcomes give way to them.
@@ -364,6 +496,15 @@ struct StatusBody {
     welcome_available: bool,
 }
 
+/// Wait from the end of the last pass, so slow uploads never accumulate
+/// missed timer ticks. Explicit recovery requests still wake immediately.
+async fn wait_for_delivery(delivery_due: &Notify) {
+    tokio::select! {
+        () = tokio::time::sleep(POLL) => {},
+        () = delivery_due.notified() => {},
+    }
+}
+
 pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
     let file = Config::load(args.config.as_deref())?;
     let network = args.network.network(&file)?;
@@ -373,10 +514,18 @@ pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
         let mut poll = tokio::time::interval(POLL);
         loop {
             tokio::select! {
-                _ = poll.tick() => settling.settle().await,
+                _ = poll.tick() => {},
                 () = settling.welcomed.notified() => {}
             }
+            settling.settle_account().await;
             settling.pay_welcomes().await;
+        }
+    });
+    let delivering = faucet.clone();
+    tokio::spawn(async move {
+        loop {
+            delivering.deliver_pending().await;
+            wait_for_delivery(&delivering.delivery_due).await;
         }
     });
     if let Some(addr) = faucet.welcome_addr {
@@ -619,6 +768,9 @@ impl Faucet {
             amount,
             welcomes: std::sync::Mutex::new(welcomes),
             welcomed: Notify::new(),
+            delivery_due: Notify::new(),
+            recovery_generation: AtomicU64::new(0),
+            delivering: Mutex::new(()),
             welcome_amount,
             welcome_addr,
             claiming: AtomicUsize::new(0),
@@ -763,9 +915,7 @@ impl Faucet {
                 amount: Some(self.amount),
                 destination: None,
             };
-            let result = wallet
-                .pay(vec![recipient], Duration::ZERO, tokio::time::sleep)
-                .await;
+            let result = wallet.pay_deferred(vec![recipient]).await;
             let paid = wallet.history().len() > made;
             if paid {
                 // Before the wallet is released, so a welcome batch after
@@ -775,7 +925,6 @@ impl Faucet {
             self.balance.store(wallet.balance().0, Ordering::Relaxed);
             match result {
                 Ok(_) => {
-                    wallet.announce().await;
                     return (Outcome::Paid, true);
                 }
                 Err(Error::Wallet(WalletError::PublicationPending))
@@ -799,9 +948,16 @@ impl Faucet {
     /// Queue a welcome paying `request`, if the faucet holds enough for it
     /// and every welcome queued before it; how many are queued with it.
     /// Retries for an address already queued or paid are accepted without
-    /// another payment. Sent history persists this decision across restarts.
+    /// another payment. A paid address schedules re-delivery of its existing
+    /// proofs, including delivered ones that may have expired at the courier.
+    /// Sent history persists the payment decision across restarts.
     /// Never waits for the wallet: a payout under way does not delay it.
     pub fn queue_welcome(&self, request: &str) -> Result<usize, Unwelcome> {
+        self.queue_welcome_status(request).map(|(queued, _)| queued)
+    }
+
+    /// Admission status describes sender state, never recipient receipt.
+    pub fn queue_welcome_status(&self, request: &str) -> Result<(usize, WelcomeStatus), Unwelcome> {
         let request = self
             .payable(request, self.welcome_amount)
             .ok_or(Unwelcome::Request)?;
@@ -809,10 +965,24 @@ impl Faucet {
         // its welcomes off the queue into `paid`.
         let mut welcomes = self.welcomes.lock().unwrap();
         if welcomes.paid.contains(&request.address.0) {
-            return Ok(0);
+            welcomes.request_recovery(request.address.0)?;
+            // Publish while holding the queue lock so concurrent admissions
+            // cannot overwrite a newer generation with an older one.
+            self.recovery_generation
+                .store(welcomes.recovery_sequence, Ordering::Relaxed);
+            // A payment whose first delivery is under way is still pending:
+            // recovery only replays proofs already Delivered.
+            let status = if welcomes.undelivered.contains(&request.address.0) {
+                WelcomeStatus::Pending
+            } else {
+                WelcomeStatus::Redelivering
+            };
+            drop(welcomes);
+            self.delivery_due.notify_one();
+            return Ok((0, status));
         }
         if welcomes.queued.contains(&request.address.0) {
-            return Ok(welcomes.queue.len());
+            return Ok((welcomes.queue.len(), WelcomeStatus::Pending));
         }
         if welcomes.queue.len() >= MAX_WELCOMES {
             return Err(Unwelcome::Full);
@@ -829,7 +999,7 @@ impl Faucet {
         let queued = welcomes.queue.len();
         drop(welcomes);
         self.welcomed.notify_one();
-        Ok(queued)
+        Ok((queued, WelcomeStatus::New))
     }
 
     /// Pay the welcomes queued, up to [`WELCOME_BATCH`] on one sigil and no
@@ -851,6 +1021,7 @@ impl Faucet {
                 queue,
                 queued,
                 paid,
+                ..
             } = &mut *guard;
             // A claim may have paid a payee since it was queued.
             queue.retain(|to| !paid.contains(&to.address.0));
@@ -878,9 +1049,7 @@ impl Faucet {
         }
         let count = recipients.len();
         let made = wallet.history().len();
-        let result = wallet
-            .pay(recipients, Duration::ZERO, tokio::time::sleep)
-            .await;
+        let result = wallet.pay_deferred(recipients).await;
         {
             let mut welcomes = self.welcomes.lock().unwrap();
             for _ in 0..count {
@@ -893,7 +1062,6 @@ impl Faucet {
         match result {
             Ok(_) => {
                 println!("faucet: welcomed {count} on one sigil");
-                wallet.announce().await;
             }
             Err(e) if wallet.history().len() > made => {
                 eprintln!("faucet: publishing {count} welcomes: {e}");
@@ -905,34 +1073,213 @@ impl Faucet {
     /// Carry the payouts on: publish what was made and not accepted, ratchet
     /// on the sigil once it lands, and deliver every proof not yet taken.
     pub async fn settle(&self) {
+        self.settle_account().await;
+        self.deliver_pending().await;
+    }
+
+    async fn settle_account(&self) {
         let mut wallet = self.wallet.lock().await;
         let unpublished = wallet
             .history()
             .iter()
             .any(|t| t.direction == Direction::Sent && t.status == Status::Pending);
-        if unpublished || (wallet.ratchet_pending() && !wallet.holds_receipt()) {
-            match wallet.publish().await {
-                Ok(_) => wallet.announce().await,
-                Err(e) => eprintln!("faucet: publishing payouts: {e}"),
-            }
+        if (unpublished || (wallet.ratchet_pending() && !wallet.holds_receipt()))
+            && let Err(e) = wallet.publish().await
+        {
+            eprintln!("faucet: publishing payouts: {e}");
         }
         if wallet.ratchet_pending()
             && let Err(e) = wallet.ratchet().await
         {
             eprintln!("faucet: ratcheting: {e}");
-            return;
         }
-        let undelivered: Vec<_> = wallet
-            .history()
-            .iter()
-            .filter(|t| matches!(t.status, Status::Confirmed | Status::DeliveryFailed))
-            .filter_map(|t| Some((t.id, t.courier.clone()?)))
-            .collect();
-        for (id, courier) in undelivered {
-            if let Err(e) = wallet.deliver(id, Destination::Courier(courier)).await {
-                eprintln!("faucet: delivering payout {id}: {e}");
+    }
+
+    async fn deliver_pending(&self) {
+        // Serialize upload workers, not wallet operations. Neither proof
+        // preparation nor recording a result holds the wallet during HTTP.
+        let _delivering = self.delivering.lock().await;
+        let requested = {
+            let mut welcomes = self.welcomes.lock().unwrap();
+            welcomes.expire_recovery();
+            welcomes.redeliver.clone()
+        };
+        let mut normal = {
+            let wallet = self.wallet.lock().await;
+            let mut welcomes = self.welcomes.lock().unwrap();
+            welcomes.expire_recovery();
+            // Freeze recovery membership once, retaining only transfer IDs.
+            // Payments created later for the same address use normal delivery.
+            let mut new_batches: HashMap<_, Vec<u64>> = requested
+                .iter()
+                .filter(|(address, generation)| {
+                    welcomes.redeliver.get(*address) == Some(*generation)
+                        && !welcomes.recovery_progress.contains_key(*address)
+                })
+                .map(|(address, _)| (*address, Vec::new()))
+                .collect();
+            for transfer in wallet
+                .history()
+                .iter()
+                .filter(|t| t.direction == Direction::Sent)
+            {
+                // First deliveries remain ordinary work even if their
+                // recipient has requested recovery. Only acknowledged payouts
+                // need this explicit replay path.
+                if transfer.status == Status::Delivered
+                    && let Some(ids) = new_batches.get_mut(&transfer.counterparty.0)
+                {
+                    ids.push(transfer.id);
+                }
+            }
+            for (address, ids) in new_batches {
+                welcomes
+                    .recovery_progress
+                    .insert(address, RecoveryProgress::new(DeliveryBatch::new(ids)));
+            }
+            DeliveryBatch::new(
+                wallet
+                    .history()
+                    .iter()
+                    .filter(|t| {
+                        t.direction == Direction::Sent
+                            && matches!(t.status, Status::Confirmed | Status::DeliveryFailed)
+                    })
+                    .map(|t| t.id),
+            )
+        };
+        let mut completed = HashSet::new();
+        let mut scheduled: Vec<_> = requested.keys().copied().collect();
+        {
+            let welcomes = self.welcomes.lock().unwrap();
+            // Old queued work precedes later requests and newly scheduled retries.
+            scheduled.sort_by_key(|address| {
+                (
+                    welcomes.recovery_due.get(address).copied(),
+                    requested[address],
+                )
+            });
+        }
+        let recovery_turn = RecoveryInstant::now();
+        for address in &scheduled {
+            if recovery_turn.elapsed() >= POLL {
+                break;
+            }
+            // Earlier uploads may have used up this request's entire budget.
+            // Recheck the live generation too: admission can expire and
+            // replace requests while the worker is uploading other proofs.
+            let started = {
+                let mut welcomes = self.welcomes.lock().unwrap();
+                welcomes.expire_recovery();
+                if welcomes.redeliver.get(address) != requested.get(address) {
+                    continue;
+                }
+                if welcomes.recovery_due[address] > RecoveryInstant::now() {
+                    continue;
+                }
+                welcomes.recovery_started.get(address).copied()
+            };
+            let Some(mut progress) = self
+                .welcomes
+                .lock()
+                .unwrap()
+                .recovery_progress
+                .remove(address)
+            else {
+                continue;
+            };
+            let upload_state = std::sync::Mutex::new((started, false));
+            let failures = WalletService::deliver_shared_observed(
+                || self.wallet.lock(),
+                &mut progress.batch,
+                || {
+                    upload_state
+                        .lock()
+                        .unwrap()
+                        .0
+                        .is_none_or(|start| start.elapsed() < WAIT)
+                        && recovery_turn.elapsed() < POLL
+                },
+                || {
+                    // Start the budget only when an HTTP upload actually starts,
+                    // after proof preparation and all wallet-lock waits.
+                    let mut welcomes = self.welcomes.lock().unwrap();
+                    let first = *welcomes
+                        .recovery_started
+                        .entry(*address)
+                        .or_insert_with(RecoveryInstant::now);
+                    *upload_state.lock().unwrap() = (Some(first), true);
+                },
+            )
+            .await;
+            let preparation_failed = !upload_state.lock().unwrap().1 && !failures.is_empty();
+            for (id, e) in failures {
+                eprintln!("faucet: recovering payout {id}: {e}");
+            }
+            let (started, uploaded) = *upload_state.lock().unwrap();
+            // Twelve attempts or two minutes, whichever comes first. A later
+            // explicit request can start a new recovery without another coin.
+            let mut welcomes = self.welcomes.lock().unwrap();
+            // Coalesced requests share progress; a request admitted after
+            // expiry has its own budget and must not inherit this old batch.
+            if welcomes.redeliver.get(address) != requested.get(address) {
+                continue;
+            }
+            progress.upload_rounds += u8::from(uploaded);
+            if uploaded {
+                progress.preparation_failures = 0;
+                progress.preparation_failed_at = None;
+            } else if preparation_failed {
+                progress.preparation_failures += 1;
+                progress
+                    .preparation_failed_at
+                    .get_or_insert_with(RecoveryInstant::now);
+            }
+            if progress.batch.is_empty()
+                || progress.upload_rounds >= 12
+                || progress.preparation_expired()
+                || started.is_some_and(|start| start.elapsed() >= WAIT)
+            {
+                completed.insert(*address);
+            } else {
+                welcomes
+                    .recovery_due
+                    .insert(*address, RecoveryInstant::now() + POLL);
+                welcomes.recovery_progress.insert(*address, progress);
             }
         }
+        {
+            let mut welcomes = self.welcomes.lock().unwrap();
+            welcomes.finish_recovery(&requested, &completed);
+            welcomes.expire_recovery();
+        }
+        // Decide once, when this turn first reaches its time budget. A long
+        // uncontended batch must not rescan the recovery maps under the
+        // welcome-queue lock before every remaining upload. A cheap generation
+        // check lets newly admitted work end the turn without another scan.
+        // Existing retry deadlines are due by this first scan: retry backoff
+        // and the normal-turn budget both use POLL. In-flight uploads still
+        // finish before yielding.
+        let normal_turn = RecoveryInstant::now();
+        let recovery_generation = self.recovery_generation.load(Ordering::Relaxed);
+        let yield_to_recovery = std::sync::OnceLock::new();
+        for (id, e) in WalletService::deliver_shared_while(
+            || self.wallet.lock(),
+            &mut normal,
+            || {
+                normal_turn.elapsed() < POLL
+                    || (!*yield_to_recovery
+                        .get_or_init(|| self.welcomes.lock().unwrap().has_ready_recovery())
+                        && self.recovery_generation.load(Ordering::Relaxed) == recovery_generation)
+            },
+        )
+        .await
+        {
+            eprintln!("faucet: delivering payout {id}: {e}");
+        }
+        let wallet = self.wallet.lock().await;
+        let undelivered = undelivered(&wallet);
+        self.welcomes.lock().unwrap().undelivered = undelivered;
     }
 }
 
@@ -1045,11 +1392,11 @@ async fn login(
 
 /// Queue a welcome for the wallet app's server.
 async fn welcome(State(faucet): State<Arc<Faucet>>, Json(body): Json<WelcomeBody>) -> Response {
-    let (status, error) = match faucet.queue_welcome(&body.request) {
-        Ok(queued) => {
+    let (status, error) = match faucet.queue_welcome_status(&body.request) {
+        Ok((queued, payment_status)) => {
             return (
                 StatusCode::ACCEPTED,
-                Json(serde_json::json!({ "queued": queued })),
+                Json(serde_json::json!({ "queued": queued, "payment_status": payment_status })),
             )
                 .into_response();
         }
@@ -1088,6 +1435,261 @@ async fn callback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_upload_acknowledgement_cannot_erase_a_newer_recovery_request() {
+        let mut welcomes = Welcomes::default();
+        let address = [7u8; 32];
+        welcomes.request_recovery(address).unwrap();
+        let uploading = welcomes.redeliver.clone();
+        welcomes
+            .recovery_started
+            .insert(address, RecoveryInstant::now() - WAIT);
+        welcomes.request_recovery(address).unwrap();
+        let completed = HashSet::from([address]);
+        welcomes.finish_recovery(&uploading, &completed);
+        assert!(welcomes.redeliver.contains_key(&address));
+        let latest = welcomes.redeliver.clone();
+        welcomes.finish_recovery(&latest, &completed);
+        assert!(welcomes.redeliver.is_empty());
+    }
+
+    #[test]
+    fn requests_during_an_upload_coalesce_without_restarting_recovery() {
+        let mut welcomes = Welcomes::default();
+        let address = [8u8; 32];
+        welcomes.request_recovery(address).unwrap();
+        let uploading = welcomes.redeliver.clone();
+        welcomes
+            .recovery_started
+            .insert(address, RecoveryInstant::now());
+        let started = welcomes.recovery_started[&address];
+        welcomes.request_recovery(address).unwrap();
+        assert_eq!(welcomes.redeliver, uploading);
+        assert_eq!(welcomes.recovery_started[&address], started);
+        welcomes.finish_recovery(&uploading, &HashSet::from([address]));
+        assert!(welcomes.redeliver.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_delivery_does_not_accumulate_retry_ticks() {
+        let due = Notify::new();
+        // A slow pass uses up many polling periods before scheduling its wait.
+        tokio::time::advance(POLL * 12).await;
+        assert!(
+            tokio::time::timeout(POLL - Duration::from_millis(1), wait_for_delivery(&due))
+                .await
+                .is_err()
+        );
+        due.notify_one();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), wait_for_delivery(&due))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn expired_recovery_releases_admission_capacity() {
+        let mut welcomes = Welcomes::default();
+        for n in 0..MAX_WELCOMES {
+            let mut address = [0; 32];
+            address[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            welcomes.request_recovery(address).unwrap();
+        }
+        assert_eq!(welcomes.request_recovery([255; 32]), Err(Unwelcome::Full));
+        for address in welcomes.redeliver.keys() {
+            welcomes
+                .recovery_started
+                .insert(*address, RecoveryInstant::now() - WAIT);
+        }
+        welcomes.request_recovery([255; 32]).unwrap();
+        assert_eq!(welcomes.redeliver.len(), 1);
+        assert!(welcomes.recovery_started.is_empty());
+        assert_eq!(welcomes.recovery_due.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_recovery_does_not_expire_before_its_first_attempt() {
+        let mut welcomes = Welcomes::default();
+        let address = [9; 32];
+        welcomes.request_recovery(address).unwrap();
+        tokio::time::advance(WAIT * 2).await;
+        welcomes.expire_recovery();
+        assert!(welcomes.redeliver.contains_key(&address));
+        assert!(!welcomes.recovery_started.contains_key(&address));
+        assert!(welcomes.recovery_due[&address] <= RecoveryInstant::now());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preparation_deadline_releases_a_recovery_without_any_http_attempt() {
+        let mut welcomes = Welcomes::default();
+        let address = [10; 32];
+        welcomes.request_recovery(address).unwrap();
+        let mut progress = RecoveryProgress::new(DeliveryBatch::new([0]));
+        progress.preparation_failures = 1;
+        progress.preparation_failed_at = Some(RecoveryInstant::now());
+        welcomes.recovery_progress.insert(address, progress);
+        tokio::time::advance(WAIT).await;
+        welcomes.expire_recovery();
+        assert!(!welcomes.redeliver.contains_key(&address));
+        assert!(welcomes.recovery_progress.is_empty());
+        assert!(welcomes.recovery_started.is_empty());
+        assert!(welcomes.recovery_due.is_empty());
+    }
+
+    #[test]
+    fn due_uploads_and_fresh_recoveries_can_yield_normal_delivery() {
+        let mut welcomes = Welcomes::default();
+        let address = [11; 32];
+        welcomes.request_recovery(address).unwrap();
+        assert!(welcomes.has_ready_recovery());
+        welcomes
+            .recovery_started
+            .insert(address, RecoveryInstant::now());
+        welcomes
+            .recovery_due
+            .insert(address, RecoveryInstant::now() + POLL);
+        assert!(!welcomes.has_ready_recovery());
+        welcomes
+            .recovery_due
+            .insert(address, RecoveryInstant::now());
+        assert!(welcomes.has_ready_recovery());
+        let mut progress = RecoveryProgress::new(DeliveryBatch::new([0]));
+        progress.preparation_failures = 1;
+        progress.preparation_failed_at = Some(RecoveryInstant::now());
+        welcomes.recovery_progress.insert(address, progress);
+        assert!(
+            !welcomes.has_ready_recovery(),
+            "a later preparation failure must not throttle normal delivery after earlier uploads"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proof_preparation_failures_are_bounded_without_spending_upload_budget() {
+        use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
+        use glass_wallet::storage::MemoryStorage;
+        let dir = std::env::temp_dir().join(format!("glass-proof-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let network = Network {
+            publisher: "http://127.0.0.1:1".into(),
+            courier: Some("http://127.0.0.1:1".into()),
+            vrpc: None,
+            archive: None,
+            backup: None,
+            chain: Chain::Local,
+            validator: None,
+            publisher_key: None,
+            validator_url: None,
+            consensus: Consensus::new(MAX_ANCHOR_AGE, MAX_ANCHOR_AGE),
+            explorer: None,
+            bridge: None,
+            bridge_key: None,
+        };
+        let section = FaucetSection {
+            url: Some("http://127.0.0.1:1".into()),
+            app: Some("https://app.test/".into()),
+            data_dir: Some(dir.clone()),
+            total: Some(5),
+            welcome_addr: Some("127.0.0.1:0".into()),
+            ..Default::default()
+        };
+        let faucet = Faucet::open(network.clone(), &section).await.unwrap();
+        let (mut recipient, _) = WalletService::create(
+            network,
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+        )
+        .await
+        .unwrap();
+        let request = recipient.new_request(None, None).await.unwrap();
+        {
+            let mut wallet = faucet.wallet.lock().await;
+            wallet
+                .create_outgoing_coin(&request, Value(5))
+                .await
+                .unwrap();
+            assert!(wallet.record_delivery(0, true).await.is_err());
+            faucet.welcomes.lock().unwrap().record_paid(&wallet, 0);
+        }
+        // The coin exists but cannot be proven until it is finalized. There
+        // is no upload to fail and no DeliveryFailed status to rescue it.
+        // Its first delivery is still under way, so the retry is pending.
+        assert_eq!(
+            faucet.queue_welcome_status(&request.encode().unwrap()),
+            Ok((0, WelcomeStatus::Pending))
+        );
+        tokio::time::timeout(Duration::from_millis(100), faucet.delivery_due.notified())
+            .await
+            .unwrap();
+        faucet.welcomes.lock().unwrap().recovery_progress.insert(
+            request.address.0,
+            RecoveryProgress::new(DeliveryBatch::new([0])),
+        );
+        faucet.deliver_pending().await;
+        assert!(
+            faucet
+                .welcomes
+                .lock()
+                .unwrap()
+                .redeliver
+                .contains_key(&request.address.0)
+        );
+        for n in 0..16 {
+            faucet
+                .welcomes
+                .lock()
+                .unwrap()
+                .request_recovery([n; 32])
+                .unwrap();
+            faucet.deliver_pending().await;
+            assert_eq!(
+                faucet.welcomes.lock().unwrap().recovery_progress[&request.address.0].upload_rounds,
+                0,
+                "unrelated wake-ups must not spend this recovery's attempts"
+            );
+        }
+        tokio::time::advance(POLL).await;
+        {
+            let mut welcomes = faucet.welcomes.lock().unwrap();
+            assert_eq!(
+                welcomes.recovery_progress[&request.address.0].preparation_failures,
+                1
+            );
+            assert!(
+                !welcomes.has_ready_recovery(),
+                "a preparation-only retry must not throttle normal delivery even when due"
+            );
+        }
+        faucet.deliver_pending().await;
+        assert!(
+            faucet
+                .welcomes
+                .lock()
+                .unwrap()
+                .redeliver
+                .contains_key(&request.address.0)
+        );
+        for _ in 2..12 {
+            tokio::time::advance(POLL).await;
+            faucet.deliver_pending().await;
+        }
+        let welcomes = faucet.welcomes.lock().unwrap();
+        assert!(
+            welcomes.redeliver.is_empty(),
+            "twelve preparation failures release admission capacity"
+        );
+        assert!(!welcomes.recovery_progress.contains_key(&request.address.0));
+        assert!(!welcomes.recovery_started.contains_key(&request.address.0));
+        drop(welcomes);
+        assert_eq!(
+            faucet.queue_welcome_status(&request.encode().unwrap()),
+            Ok((0, WelcomeStatus::Pending)),
+            "an undelivered payment stays pending after recovery gives up"
+        );
+        drop(faucet);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_login_claims_once_a_day() {

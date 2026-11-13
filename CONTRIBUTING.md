@@ -11,6 +11,10 @@ missing proof system; preserve that distinction in code, tests, and explanations
 - Native tests use in-memory DA and local HTTP servers. They need loopback sockets
   and temporary storage, but no Bitcoin node, funded key, or external service.
 - The first Cargo run needs registry access unless dependencies are cached.
+- Deployment regressions (`python3 -m unittest discover -s deploy/tests`) need
+  Python 3, Node.js 22 and loopback sockets. The extracted L2 app smoke uses the
+  real server/local modules with stand-ins for npm packages; it needs no npm
+  install or external service. CI provisions Node before running this suite.
 
 ```sh
 cargo build --locked
@@ -51,7 +55,10 @@ Anything added to `SUMMARY.md` or linked from a page in it becomes public.
 | Account state / keys | `cargo test --locked -p glass-wallet` | Frozen pending state, keyfile reconstruction, replay and recipient checks |
 | Shared payment flow | `cargo test --locked -p glass-cli --test wallet_service` | Persistence before submit, retry and stale re-sign, `pay`'s up-front checks, delivery failure, service events |
 | CLI handoff | `cargo test --locked -p glass-cli --test cli_flow --test cli_receive` | Full payment, `pay`'s `--to` groups, and bare-code rejection through the binary |
+| Validator sequencing | `cargo test --locked -p glass-cli --test validator_sequencing` | Two wallets paying before anything is posted, a validator restart with unposted blocks, a scanning node rebuilt from batches, a lost batch posted again, payments linked to their transaction once it lands |
 | Faucet | `cargo test --locked -p glass-cli --lib --test faucet faucet` | Once-a-day limit per login, login state and cookie, payout through the courier, an empty faucet |
+| L2 first-install recovery / startup storage layout | `cargo test --locked -p glass-cli --test deploy_l2_startup` | The real node binary writes its startup data; the deployment checker must accept unused pre/post-checkpoint state. Run `python3 -m unittest discover -s deploy/tests` for setup, recovery and rejection cases too. |
+| Withdrawals / bridge | `cargo test --locked -p glass-core claim::withdrawal -p glass-node bridge` and `cargo test --locked -p glass-cli --test wallet_service withdrawal --test cli_flow withdrawal` | Commitment domain and key pinning, policy refusals, a claim acknowledged then paid at depth, a dead sigil expiring, the bridge reopened from its log, the wallet's keyfile keeping the opening and outcome |
 | Publisher / HTTP / DA | `cargo test --locked -p glass-node` | Submit error classes, publisher identity, scanning and config |
 | Service latency, node memory | `load/profile.sh vrpc -e MODE=ramp` ([load/README.md](load/README.md)) | p95 per VU level against the thresholds, RSS and fds per run; needs k6 |
 
@@ -103,3 +110,10 @@ Use memory DA for development (the default in
 [the example config](config/glass_coins.example.toml)).
 [Mutinynet config](config/mutinynet.toml) and [deployment](.github/workflows/deploy.yml)
 perform real external operations; running tests does not authorize either.
+`da = "regtest"` runs against a local `bitcoind -regtest` instead (`[bitcoind]`
+in the config). One ignored test starts its own `bitcoind` (it must be on the
+`PATH`) and takes a withdrawal through to a mined payout transaction:
+
+```sh
+cargo test -p glass-cli --test regtest_withdrawal -- --ignored --nocapture
+```
