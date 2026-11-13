@@ -39,10 +39,10 @@ elif name=='systemctl':
     elif activity_query and args[0]=='show' and query_number==int(os.environ.get('ACTIVITY_QUERY_OUTPUT_AT','0')):
         out=os.environ.get('ACTIVITY_QUERY_OUTPUT','')
     elif args[0]=='daemon-reload':
-        if os.environ.get('FAIL_PRE_ACTIVATION')==args[0]: code=1
+        manifest=pathlib.Path(os.environ['CADDY_ROLLBACK_DIR'])/'manifest'
+        phase=manifest.read_text().splitlines()[2] if manifest.exists() else ''
+        if os.environ.get('FAIL_PRE_ACTIVATION')==args[0] or (os.environ.get('FAIL_ROLLBACK_DAEMON_RELOAD') and phase=='rollback'): code=1
         else:
-            manifest=pathlib.Path(os.environ['CADDY_ROLLBACK_DIR'])/'manifest'
-            phase=manifest.read_text().splitlines()[2] if manifest.exists() else ''
             change=os.environ.get('CHANGE_DURING_PREPARED_RECOVERY')
             if phase=='rollback-prepared' and change:
                 s['caddy_active']=change!='inactive'
@@ -50,7 +50,13 @@ elif name=='systemctl':
     elif args[0]=='show' and any('ActiveState' in arg for arg in args):
         out='active' if s.get('caddy_active',True) else 'inactive'
     elif args[0]=='show' and 'InvocationID' in args:
-        out=s.get('caddy_invocation','') if s.get('caddy_active') else ''
+        s['invocation_queries']=s.get('invocation_queries',0)+1
+        if s['invocation_queries']==int(os.environ.get('FAIL_INVOCATION_QUERY','0')):
+            code=1
+        elif s['invocation_queries']==int(os.environ.get('INVOCATION_QUERY_OUTPUT_AT','0')):
+            out=os.environ.get('INVOCATION_QUERY_OUTPUT','')
+        else:
+            out=s.get('caddy_invocation','') if s.get('caddy_active') else ''
     elif args[0]=='is-enabled':
         out=s.get('enable_state','enabled' if s.get('enabled') else 'disabled')
         code=0 if out in ['enabled','enabled-runtime','static','indirect','alias','generated','transient'] else 1
@@ -66,7 +72,12 @@ elif name=='systemctl':
             if os.environ.get('FAIL_CADDY_POST_READY') and config.exists() and config.read_text()=='new config': s['caddy_active']=False
             code=0 if s.get('caddy_active',True) else 3
     elif args[0]=='stop':
-        if args[-1]=='caddy': s['caddy_active']=False
+        if args[-1]=='caddy':
+            if os.environ.get('FAIL_STOP_ONCE') and not s.get('stop_failed'):
+                s['stop_failed']=True; code=1
+            elif not s.get('caddy_active',True) and not pathlib.Path(os.environ.get('CADDY_UNIT','/nonexistent')).exists():
+                code=5
+            else: s['caddy_active']=False
     elif args[0]=='start' and s.get('caddy_active',True):
         pass  # systemctl start is a no-op for an already active unit.
     elif args[0] in ['start','restart']:

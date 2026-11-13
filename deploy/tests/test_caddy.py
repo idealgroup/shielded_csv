@@ -1,6 +1,7 @@
 """Run the shared-host transaction independently of the L2 demo workflow."""
 import json
 import os
+import select
 import subprocess
 import sys
 from pathlib import Path
@@ -102,6 +103,21 @@ sys.exit(subprocess.run([REAL,*out]).returncode)
         return [c[1] for c in host.read()['calls'] if c[0]=='systemctl' and c[-1]=='caddy']
 
     def recover(self,host,**env): return host.run(ROOT/'deploy/caddy-transaction.sh','recover',**env)
+
+    def interrupted_pending_fixture(self, base):
+        fixture=self.fixture(base)
+        host,_,snapshot,script,_=fixture
+        process=subprocess.Popen(['bash',str(script)],env=host.env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        try:
+            readable,_,_=select.select([process.stdout],[],[],20)
+            self.assertTrue(readable,'host helper did not reach outside acceptance')
+            self.assertEqual(process.stdout.readline(),'GLASS_CADDY_READY\n')
+        finally:
+            if process.poll() is None: process.kill()
+            _,error=process.communicate(timeout=10)
+        self.assertEqual(process.returncode,-9,error)
+        self.assertEqual((snapshot/'manifest').read_text().splitlines()[2],'pending')
+        return fixture
 
     def test_private_admin_socket_and_reload_unit_are_shipped(self):
         self.assertIn('admin unix//run/caddy/admin.sock',(ROOT/'deploy/Caddyfile').read_text())
@@ -702,3 +718,274 @@ if not os.environ.get('INSIDE_HOST'):
                 self.assertFalse(any(a in self.actions(host) for a in ['start','stop','restart','reload','enable','disable']))
                 self.assertFalse(any(c[0]=='curl' for c in host.read()['calls']))
                 self.assertNotIn('GLASS_CADDY_READY',result.stdout)
+
+    def test_initial_identity_query_failure_does_not_publish_or_mutate(self):
+        failures=[dict(FAIL_INVOCATION_QUERY='1'),dict(INVOCATION_QUERY_OUTPUT_AT='1',INVOCATION_QUERY_OUTPUT='malformed')]
+        for failure in failures:
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                host,_,snapshot,script,old=self.fixture(Path(tmp))
+                result=host.run(script,**failure)
+                self.assertNotEqual(result.returncode,0)
+                self.originals(host,old)
+                self.assertTrue(host.read()['caddy_active'])
+                self.assertEqual(host.read()['caddy_invocation'],'1'*32)
+                self.assertEqual(host.read()['caddy_runtime_config'],'old config')
+                self.assertFalse(any(a in self.actions(host) for a in ['start','stop','restart','reload','enable','disable']))
+                self.assertFalse(any(c[0]=='curl' for c in host.read()['calls']))
+                self.assertNotIn('GLASS_CADDY_READY',result.stdout)
+                self.assertFalse(snapshot.exists())
+
+    def test_prepared_recovery_identity_query_failure_leaves_record_for_retry(self):
+        failures=[dict(FAIL_INVOCATION_QUERY='1'),dict(INVOCATION_QUERY_OUTPUT_AT='1',INVOCATION_QUERY_OUTPUT='malformed')]
+        for failure in failures:
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                host,_,snapshot,script,old=self.fixture(Path(tmp))
+                self.assertNotEqual(host.run(script,KILL_AFTER_VALIDATE='1').returncode,0)
+                state=host.read(); state['calls']=[]; state['invocation_queries']=0
+                host.state.write_text(json.dumps(state))
+                installed={name:Path(host.env[env]).read_bytes() for name,env in [('binary','CADDY_BIN'),('unit','CADDY_UNIT'),('config','CADDY_CONFIG')]}
+                saved={p.name:p.read_bytes() for p in snapshot.iterdir()}
+                result=self.recover(host,**failure)
+                self.assertNotEqual(result.returncode,0)
+                self.assertEqual({p.name:p.read_bytes() for p in snapshot.iterdir()},saved)
+                self.originals(host,installed)
+                self.assertTrue(host.read()['caddy_active'])
+                self.assertEqual(host.read()['caddy_invocation'],'1'*32)
+                self.assertEqual(host.read()['caddy_runtime_config'],'old config')
+                self.assertFalse(any(a in self.actions(host) for a in ['start','stop','restart','reload','enable','disable']))
+                result=self.recover(host); self.assertEqual(result.returncode,0,result.stderr)
+                self.originals(host,old)
+                self.assertEqual(host.read()['caddy_invocation'],'1'*32)
+                self.assertFalse(any(a in self.actions(host) for a in ['start','stop','restart','reload','enable','disable']))
+                self.assertFalse(snapshot.exists())
+
+    def test_pending_identity_query_failure_preserves_candidate_until_retry(self):
+        failures=[dict(FAIL_INVOCATION_QUERY='1'),dict(INVOCATION_QUERY_OUTPUT_AT='1',INVOCATION_QUERY_OUTPUT='malformed')]
+        for failure in failures:
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                host,_,snapshot,script,_=self.interrupted_pending_fixture(Path(tmp))
+                state=host.read(); candidate=state['caddy_invocation']; state['calls']=[]; state['invocation_queries']=0
+                host.state.write_text(json.dumps(state))
+                installed={name:Path(host.env[env]).read_bytes() for name,env in [('binary','CADDY_BIN'),('unit','CADDY_UNIT'),('config','CADDY_CONFIG')]}
+                saved={p.name:p.read_bytes() for p in snapshot.iterdir()}
+                result=host.run(script,**failure)
+                self.assertNotEqual(result.returncode,0)
+                self.assertTrue(snapshot.exists())
+                self.assertEqual({p.name:p.read_bytes() for p in snapshot.iterdir()},saved)
+                self.originals(host,installed)
+                self.assertTrue(host.read()['caddy_active'])
+                self.assertEqual(host.read()['caddy_invocation'],candidate)
+                self.assertEqual(host.read()['caddy_runtime_config'],'new config')
+                self.assertFalse(any(a in self.actions(host) for a in ['start','stop','restart','reload','enable','disable']))
+                self.assertFalse(any(c[0]=='curl' for c in host.read()['calls']))
+                self.assertNotIn('GLASS_CADDY_READY',result.stdout)
+                result=host.run(script); self.assertEqual(result.returncode,0,result.stderr)
+                self.originals(host,installed)
+                self.assertEqual(host.read()['caddy_invocation'],candidate)
+                self.assertEqual(host.read()['caddy_runtime_config'],'new config')
+                self.assertNotIn('restart',self.actions(host))
+                self.assertFalse(snapshot.exists())
+
+    def test_successful_unavailable_identity_conservatively_restarts_pending_candidate(self):
+        for output in ['', '0'*32]:
+            with self.subTest(output=output), tempfile.TemporaryDirectory() as tmp:
+                host,_,snapshot,script,_=self.interrupted_pending_fixture(Path(tmp))
+                state=host.read(); candidate=state['caddy_invocation']; state['calls']=[]; state['invocation_queries']=0
+                host.state.write_text(json.dumps(state))
+                result=host.run(script,INVOCATION_QUERY_OUTPUT_AT='1',INVOCATION_QUERY_OUTPUT=output)
+                self.assertEqual(result.returncode,0,result.stderr)
+                self.assertEqual(self.actions(host).count('restart'),1)
+                self.assertNotEqual(host.read()['caddy_invocation'],candidate)
+                self.assertEqual(host.read()['caddy_runtime_config'],'new config')
+                self.assertTrue(host.read()['caddy_active'])
+                self.assertFalse(snapshot.exists())
+
+    def test_postactivation_identity_query_failure_preserves_intent_and_candidate(self):
+        failures=[dict(FAIL_INVOCATION_QUERY='2'),dict(INVOCATION_QUERY_OUTPUT_AT='2',INVOCATION_QUERY_OUTPUT='malformed')]
+        for failure in failures:
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                host,_,snapshot,script,_=self.fixture(Path(tmp))
+                result=host.run(script,**failure)
+                self.assertNotEqual(result.returncode,0)
+                self.assertTrue(snapshot.exists())
+                self.assertEqual((snapshot/'manifest').read_text().splitlines()[2],'restart')
+                self.assertEqual(Path(host.env['CADDY_CONFIG']).read_text(),'new config')
+                self.assertEqual(host.read()['caddy_runtime_config'],'new config')
+                self.assertTrue(host.read()['caddy_active'])
+                self.assertEqual([a for a in self.actions(host) if a in ['start','stop','restart','reload']],['restart'])
+                self.assertNotIn('GLASS_CADDY_READY',result.stdout)
+                result=host.run(script); self.assertEqual(result.returncode,0,result.stderr)
+                self.assertEqual(host.read()['caddy_runtime_config'],'new config')
+                self.assertNotIn('start',self.actions(host)); self.assertNotIn('stop',self.actions(host))
+                self.assertFalse(snapshot.exists())
+
+    def test_unavailable_original_identity_cannot_preserve_a_restarted_generation(self):
+        for output in ['', '0'*32]:
+            with self.subTest(output=output), tempfile.TemporaryDirectory() as tmp:
+                host,_,snapshot,script,old=self.fixture(Path(tmp))
+                result=host.run(script,KILL_AFTER_VALIDATE='1',INVOCATION_QUERY_OUTPUT_AT='1',INVOCATION_QUERY_OUTPUT=output)
+                self.assertNotEqual(result.returncode,0)
+                self.assertEqual((snapshot/'manifest').read_text().splitlines()[6],'unknown')
+                state=host.read(); state['calls']=[]; state['invocation_queries']=0
+                state['caddy_runtime_config']='new config'; state['caddy_invocation']='2'*32
+                host.state.write_text(json.dumps(state))
+                result=self.recover(host,INVOCATION_QUERY_OUTPUT_AT='1',INVOCATION_QUERY_OUTPUT=output)
+                self.assertEqual(result.returncode,0,result.stderr)
+                self.originals(host,old)
+                self.assertEqual(self.actions(host).count('restart'),1)
+                self.assertEqual(host.read()['caddy_runtime_config'],'old config')
+                self.assertTrue(host.read()['caddy_active'])
+                self.assertFalse(snapshot.exists())
+
+    def test_resumed_posthealth_identity_query_failure_preserves_pending_candidate(self):
+        failures=[dict(FAIL_INVOCATION_QUERY='2'),dict(INVOCATION_QUERY_OUTPUT_AT='2',INVOCATION_QUERY_OUTPUT='malformed')]
+        for failure in failures:
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                host,_,snapshot,script,_=self.interrupted_pending_fixture(Path(tmp))
+                state=host.read(); candidate=state['caddy_invocation']; state['calls']=[]; state['invocation_queries']=0
+                host.state.write_text(json.dumps(state))
+                installed={name:Path(host.env[env]).read_bytes() for name,env in [('binary','CADDY_BIN'),('unit','CADDY_UNIT'),('config','CADDY_CONFIG')]}
+                saved={p.name:p.read_bytes() for p in snapshot.iterdir()}
+                result=host.run(script,**failure)
+                self.assertNotEqual(result.returncode,0)
+                self.assertTrue(snapshot.exists())
+                self.assertEqual({p.name:p.read_bytes() for p in snapshot.iterdir()},saved)
+                self.originals(host,installed)
+                self.assertTrue(host.read()['caddy_active'])
+                self.assertEqual(host.read()['caddy_invocation'],candidate)
+                self.assertEqual(host.read()['caddy_runtime_config'],'new config')
+                self.assertFalse(any(a in self.actions(host) for a in ['start','stop','restart','reload','enable','disable']))
+                self.assertEqual(sum(c[0]=='curl' for c in host.read()['calls']),1)
+                self.assertNotIn('GLASS_CADDY_READY',result.stdout)
+                result=host.run(script); self.assertEqual(result.returncode,0,result.stderr)
+                self.originals(host,installed)
+                self.assertEqual(host.read()['caddy_invocation'],candidate)
+                self.assertEqual(host.read()['caddy_runtime_config'],'new config')
+                self.assertNotIn('restart',self.actions(host))
+                self.assertFalse(snapshot.exists())
+
+    def test_failed_activation_rollback_ignores_unneeded_identity_query(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host,_,snapshot,script,old=self.fixture(Path(tmp))
+            result=host.run(script,FAIL_NEW_ACTIVATION='1',FAIL_INVOCATION_QUERY='2')
+            self.assertNotEqual(result.returncode,0)
+            self.assertTrue(host.read()['caddy_active'],'old generation was not restarted after candidate activation failed')
+            self.originals(host,old)
+            self.assertEqual(host.read()['caddy_runtime_config'],'old config')
+            self.assertEqual(host.read()['invocation_queries'],1)
+            self.assertEqual([a for a in self.actions(host) if a in ['start','stop','restart','reload']],['restart','start'])
+            self.assertFalse(snapshot.exists())
+
+    def test_runtime_recovery_does_not_require_invocation_identity(self):
+        for phase in ['start','restart','reload','pending','rollback']:
+            for running in [True,False]:
+                with self.subTest(phase=phase,running=running), tempfile.TemporaryDirectory() as tmp:
+                    host,_,snapshot,_,old=self.interrupted_pending_fixture(Path(tmp))
+                    manifest=(snapshot/'manifest').read_text().splitlines(); manifest[2]=phase
+                    if phase in ['start','restart','reload']: manifest[7]='unknown'
+                    (snapshot/'manifest').write_text('\n'.join(manifest)+'\n')
+                    state=host.read(); state['calls']=[]; state['invocation_queries']=0; state['caddy_active']=running
+                    if not running: state['caddy_invocation']=''
+                    host.state.write_text(json.dumps(state))
+                    result=self.recover(host,FAIL_INVOCATION_QUERY='1')
+                    self.assertEqual(result.returncode,0,result.stderr)
+                    self.originals(host,old)
+                    self.assertTrue(host.read()['caddy_active'])
+                    self.assertEqual(host.read()['caddy_runtime_config'],'old config')
+                    self.assertEqual(host.read()['invocation_queries'],0)
+                    self.assertEqual([a for a in self.actions(host) if a in ['start','stop','restart','reload']],['restart' if running else 'start'])
+                    self.assertFalse(snapshot.exists())
+
+    def test_inactive_prepared_recovery_skips_unneeded_identity_query(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host,_,snapshot,script,old=self.fixture(Path(tmp))
+            self.assertNotEqual(host.run(script,KILL_AFTER_VALIDATE='1').returncode,0)
+            state=host.read(); state['calls']=[]; state['invocation_queries']=0
+            state['caddy_active']=False; state['caddy_invocation']=''
+            host.state.write_text(json.dumps(state))
+            result=self.recover(host,FAIL_INVOCATION_QUERY='1')
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.originals(host,old)
+            self.assertTrue(host.read()['caddy_active'])
+            self.assertEqual(host.read()['caddy_runtime_config'],'old config')
+            self.assertEqual(host.read()['invocation_queries'],0)
+            self.assertEqual([a for a in self.actions(host) if a in ['start','stop','restart','reload']],['start'])
+            self.assertFalse(snapshot.exists())
+
+    def test_inactive_baseline_stays_stopped_when_rollback_daemon_reload_fails(self):
+        for existing in [False,True]:
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as tmp:
+                host,_,snapshot,script,old=self.fixture(Path(tmp),active=False,existing=existing)
+                result=host.run(script,input='reject\n',FAIL_ROLLBACK_DAEMON_RELOAD='1')
+                self.assertNotEqual(result.returncode,0)
+                self.assertFalse(host.read()['caddy_active'])
+                self.originals(host,old)
+                self.assertEqual((snapshot/'manifest').read_text().splitlines()[2],'rollback')
+                self.assertEqual([a for a in self.actions(host) if a in ['start','stop','restart','reload']],['start','stop'])
+                result=self.recover(host); self.assertEqual(result.returncode,0,result.stderr)
+                self.assertFalse(host.read()['caddy_active'])
+                self.originals(host,old)
+                self.assertFalse(snapshot.exists())
+
+    def test_inactive_baseline_stays_stopped_during_partial_asset_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host,_,snapshot,script,old=self.fixture(Path(tmp),active=False)
+            result=host.run(script,input='reject\n',FAIL_RESTORE_COPY='config')
+            self.assertNotEqual(result.returncode,0)
+            self.assertFalse(host.read()['caddy_active'])
+            self.assertEqual(Path(host.env['CADDY_CONFIG']).read_text(),'new config')
+            self.assertEqual(Path(host.env['CADDY_BIN']).read_bytes(),old['binary'])
+            self.assertEqual((snapshot/'manifest').read_text().splitlines()[2],'rollback')
+            self.assertEqual([a for a in self.actions(host) if a in ['start','stop','restart','reload']],['start','stop'])
+            result=self.recover(host); self.assertEqual(result.returncode,0,result.stderr)
+            self.originals(host,old)
+            self.assertFalse(host.read()['caddy_active'])
+            self.assertFalse(snapshot.exists())
+
+    def test_inactive_baseline_failed_stop_is_retried_without_accepting_partial_recovery(self):
+        for failed_query in ['0','5']:
+            with self.subTest(failed_query=failed_query), tempfile.TemporaryDirectory() as tmp:
+                host,_,snapshot,script,old=self.fixture(Path(tmp),active=False)
+                # Query 5 is the failure handler's check after the first stop
+                # fails. Unreadable activity must not leave this candidate up.
+                result=host.run(script,input='reject\n',FAIL_STOP_ONCE='1',FAIL_ACTIVITY_QUERY=failed_query)
+                self.assertNotEqual(result.returncode,0)
+                if failed_query=='5': self.assertIn('could not query Caddy activity',result.stderr)
+                self.assertFalse(host.read()['caddy_active'])
+                self.assertTrue(host.read()['stop_failed'])
+                self.assertTrue(snapshot.exists())
+                self.assertEqual((snapshot/'manifest').read_text().splitlines()[2],'rollback')
+                self.assertEqual([a for a in self.actions(host) if a in ['start','stop','restart','reload']],['start','stop','stop'])
+                result=self.recover(host); self.assertEqual(result.returncode,0,result.stderr)
+                self.originals(host,old)
+                self.assertFalse(host.read()['caddy_active'])
+                self.assertFalse(snapshot.exists())
+
+    def test_accepted_first_install_is_not_stopped_by_failed_completion_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host,_,snapshot,script,_=self.fixture(Path(tmp),active=False,existing=False)
+            result=host.run(script,FAIL_ENABLE='1')
+            self.assertNotEqual(result.returncode,0)
+            manifest=(snapshot/'manifest').read_text().splitlines()
+            self.assertEqual(manifest[1],'no'); self.assertEqual(manifest[2],'healthy')
+            state=host.read(); state['calls']=[]; host.state.write_text(json.dumps(state))
+            result=self.recover(host,FAIL_ENABLE='1')
+            self.assertNotEqual(result.returncode,0)
+            self.assertTrue(host.read()['caddy_active'])
+            self.assertEqual(host.read()['caddy_runtime_config'],'new config')
+            self.assertNotIn('stop',self.actions(host))
+            self.assertTrue(snapshot.exists())
+            result=self.recover(host); self.assertEqual(result.returncode,0,result.stderr)
+            self.assertTrue(host.read()['caddy_active'])
+            self.assertNotIn('stop',self.actions(host))
+            self.assertFalse(snapshot.exists())
+
+    def test_failed_first_validation_restores_absence_without_stopping_a_missing_unit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host,_,snapshot,script,old=self.fixture(Path(tmp),active=False,existing=False)
+            result=host.run(script,FAIL_NEW_VALIDATE='1')
+            self.assertNotEqual(result.returncode,0)
+            self.originals(host,old)
+            self.assertFalse(host.read()['caddy_active'])
+            self.assertFalse(any(a in self.actions(host) for a in ['start','stop','restart','reload']))
+            self.assertFalse(snapshot.exists())

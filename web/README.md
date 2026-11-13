@@ -138,13 +138,20 @@ job without rolling back Caddy.
 A root-only version-3 snapshot records the previous active state, systemd
 InvocationID, enablement, asset types and activation phase, plus the HTTPS origin
 and post-activation InvocationID. Binary, unit and configuration symlinks are
-preserved as symlinks, including a masked unit's `/dev/null` link. Older versions
+preserved as symlinks, including a masked unit's `/dev/null` link. Binary and unit
+links also save regular target contents for change detection, so relative links
+compare correctly after moving into the snapshot. These optional comparison
+copies do not change version-3 recovery: restoration still uses the links
+themselves, and existing records remain recoverable. Older versions
 and incomplete records are refused without changing the service; inspect them
 before recovery. Binary/unit changes or a missing admin socket restart;
-configuration changes reload, and an inactive service starts. Service-state
-queries must succeed before saving a baseline or choosing activation. Query
-errors, unknown responses and startup/shutdown transitions abort instead of
-being treated as inactivity. Enablement is
+configuration changes reload, and an inactive service starts. Activity and
+InvocationID queries must succeed before saving a baseline or choosing
+activation. Failed or malformed identity reads abort instead of being treated
+as a different daemon. A successful empty or zero ID is recorded as `unknown`,
+preserving conservative recovery for genuinely unavailable identities. Activity
+query errors, unknown responses and startup/shutdown transitions abort instead
+of being treated as inactivity. Enablement is
 changed only after outside acceptance is durably recorded as `healthy`. An
 enablement failure reports an error while leaving the accepted generation
 running and its record intact; `recover` retries enablement and cleanup without
@@ -160,22 +167,34 @@ restoring an absent `/etc` unit exposes the original mask again.
 Validation and other preparation failures restore the previous files without
 restarting a still-active daemon whose InvocationID matches the snapshot. After
 a reboot or other restart, that identity differs, so restoration activates the
-restored files instead of assuming the old daemon is still serving. Rollback
-restores the complete asset set and reloads systemd before interrupting any
-active daemon. It validates the restored Caddy configuration only when starting
-or restarting Caddy. Keeping the original invocation running needs no new
-validation, so a broken shared `sites/*.caddy` file cannot strand a recovery
+restored files instead of assuming the old daemon is still serving. Identity
+lookups are needed only to preserve an active original daemon in a prepared
+transaction. Rollback after a runtime attempt restores the old generation
+without querying the candidate's identity. For a previously active service, it
+restores the complete asset set and reloads systemd before interrupting the
+active daemon. For a previously inactive service, it stops any candidate before
+restoring files; a recovery failure also retries stopping it when activity is
+active or unreadable. It validates the restored Caddy configuration only when
+starting or restarting Caddy. Keeping the original invocation running needs no
+new validation, so a broken shared `sites/*.caddy` file cannot strand a recovery
 record and block its owning installer from repairing that file. If recovery fails,
-a running daemon is left serving. A best-effort start of a previously active
-site is allowed only after all assets were restored and validation succeeded;
-a partial restore or validation failure retains the record without starting a
-mixture of generations. The failure remains
-fatal and the snapshot remains available for another attempt. Recovery cannot
+a previously active site's running daemon is left serving. A best-effort start
+of a previously active site is allowed only after all assets were restored and
+validation succeeded; a partial restore or validation failure retains the
+record without starting a mixture of generations. The failure remains fatal
+and the snapshot remains available for another attempt. Recovery cannot
 guarantee availability if restoring files or starting the service itself fails.
 
-An interrupted activation first queries activity state. A failed or ambiguous
-activity response leaves the installed generation and its record unchanged for a later
-attempt. After this preflight succeeds, it retries the installed generation
+Recovery commands write both output streams to the root-only last-attempt log
+`/var/lib/caddy-deploy/recovery.log` (mode 0600), independently of SSH. Diagnostics
+are forwarded to the caller only after recovery finishes, on a best-effort basis.
+A closed SSH pipe therefore cannot interrupt validation or service restoration.
+If the log cannot be opened, recovery discards output rather than depending on
+the SSH connection. The log is overwritten on each recovery attempt.
+
+An interrupted activation first queries identity and activity state. A failed
+or malformed preflight response leaves the installed generation and its record
+unchanged for a later attempt. After this preflight succeeds, it retries the installed generation
 once, with both HTTPS checks; a recorded post-activation invocation that is
 still running needs no restart. A failed retry rolls back and ends the deploy
 instead of immediately reinstalling the same failing generation. A successful
@@ -188,6 +207,11 @@ explicit `recover` before deploying a new origin. Outside acceptance
 is recorded durably as `healthy` before cleanup. Both normal deploy retry and
 explicit `recover` finish enablement and retire a `healthy` record, never
 downgrade it.
+
+If the post-activation identity read fails after health checks, the candidate
+and its durable activation intent are retained for a later retry; the metadata
+error does not undo successful runtime work. Manifest updates and outside
+acceptance still run within the rollback boundary after a successful read.
 
 A completed record is atomically retired before its files are removed. Later
 transactions sweep abandoned preparation and retired snapshot directories under

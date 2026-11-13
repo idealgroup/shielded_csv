@@ -24,8 +24,17 @@ activity() {
 }
 invocation() {
   local current
-  current=$(systemctl show -p InvocationID --value caddy) || return 1
-  [[ "$current" =~ ^[[:xdigit:]]{32}$ ]] || return 1
+  if ! current=$(systemctl show -p InvocationID --value caddy); then
+    echo 'could not query Caddy invocation' >&2
+    return 1
+  fi
+  # A successful empty/zero property is genuinely unavailable (for example,
+  # an inactive unit). A failed query must never look like a changed daemon.
+  if [ -z "$current" ] || [ "$current" = 00000000000000000000000000000000 ]; then
+    printf 'unknown\n'
+    return 0
+  fi
+  [[ "$current" =~ ^[[:xdigit:]]{32}$ ]] || { echo 'invalid Caddy invocation response' >&2; return 1; }
   printf '%s\n' "$current"
 }
 read_manifest() {
@@ -71,6 +80,11 @@ prepare() {
     path=${!name}
     if [ -L "$path" ]; then
       cp -Pp "$path" "$saved/$name"
+      # Relative links stop resolving when relocated into the snapshot. Save
+      # regular target bytes for comparison, but keep the link for restoration.
+      case "$name" in
+        binary|unit) if [ -f "$path" ]; then cp -Lp "$path" "$saved/$name.contents"; fi ;;
+      esac
       assets="${assets}2"
     elif [ -f "$path" ]; then
       cp -p "$path" "$saved/$name"
@@ -80,7 +94,7 @@ prepare() {
     fi
   done
   was_active=$(activity)
-  old_invocation=$(invocation) || old_invocation=unknown
+  old_invocation=$(invocation)
   candidate_invocation=unknown
   enable_attempted=no
   was_enabled=$(systemctl is-enabled caddy || true)
@@ -127,14 +141,22 @@ restore() {
   recovery_ready=no
   if [ "$phase" = healthy ]; then complete_accepted; return; fi
   local keep_runtime=no active current name path tmp
-  # A prepared record never requested activation. InvocationID distinguishes
-  # its still-serving daemon from one started after a reboot or other restart.
-  current=$(invocation) || current=unknown
-  active=$(activity)
-  if { [ "$phase" = prepared ] || [ "$phase" = rollback-prepared ]; } && [ "$was_active" = yes ] && [ "$old_invocation" != unknown ] && [ "$current" = "$old_invocation" ] && [ "$active" = yes ]; then
-    keep_runtime=yes
+  # Only preparation can preserve the original daemon without activation.
+  # Actual rollback does not use its identity and must not depend on reading it.
+  if { [ "$phase" = prepared ] || [ "$phase" = rollback-prepared ]; } && [ "$was_active" = yes ] && [ "$old_invocation" != unknown ]; then
+    active=$(activity)
+    if [ "$active" = yes ]; then
+      current=$(invocation)
+      if [ "$current" = "$old_invocation" ]; then keep_runtime=yes; fi
+    fi
   fi
   if [ "$keep_runtime" = yes ]; then write_manifest rollback-prepared; else write_manifest rollback; fi
+  # A candidate must not survive a failed restore of an inactive baseline.
+  # Stop before changing its files or unit; missing/inactive units need no stop.
+  if [ "$was_active" = no ]; then
+    active=$(activity)
+    if [ "$active" = yes ]; then systemctl stop caddy; fi
+  fi
   # Undo only enablement that this transaction attempted. Remove links while
   # the candidate unit still exists, before restoring an absent/masked unit.
   if [ "$enable_attempted" = yes ]; then
@@ -182,7 +204,7 @@ restore() {
     fi
     systemctl is-active --quiet caddy
     if [ "$keep_runtime" = yes ]; then
-      current=$(invocation) || current=unknown
+      current=$(invocation)
       [ "$current" = "$old_invocation" ] || { echo 'Caddy invocation changed during recovery; retained recovery snapshot' >&2; return 1; }
     fi
   else
@@ -192,23 +214,55 @@ restore() {
   sync
   finish
 }
+recovery_output() {
+  recovery_log=${CADDY_RECOVERY_LOG:-$(dirname "$snapshot")/recovery.log}
+  # Preserve a channel for best-effort diagnostics only AFTER recovery ends.
+  if ! exec 7>&2; then exec 7>/dev/null; fi
+  umask 077
+  recovery_log_ready=no
+  if { install -d -m 700 "$(dirname "$snapshot")" && exec 8>"$recovery_log" && chmod 600 "$recovery_log"; } 2>/dev/null; then
+    recovery_log_ready=yes
+  else
+    # Log failures must not make service restoration depend on SSH again.
+    exec 8>/dev/null
+  fi
+  exec 1>&8 2>&8
+}
+relay_recovery_log() {
+  if [ "${recovery_log_ready:-no}" = yes ]; then
+    local bytes
+    # Bound the read even if a caller also redirected stderr into this log.
+    if bytes=$(wc -c < "$recovery_log"); then
+      head -c "$((bytes))" "$recovery_log" >&7 2>/dev/null || true
+    fi
+  fi
+}
 recovery_failed() {
   local status=$?
   trap - EXIT
   if [ "$status" -ne 0 ] && [ -e "$snapshot" ]; then
-    # Best effort is allowed only after the entire old generation was restored
-    # and validated. A partial copy must not start a mixture of generations.
-    if [ "${recovery_valid:-no}" = yes ] && [ "${recovery_ready:-no}" = yes ] && [ "$phase" != healthy ] && [ "$was_active" = yes ]; then
+    if [ "${recovery_valid:-no}" = yes ] && [ "$phase" != healthy ]; then
       local active
-      if active=$(activity); then
-        if [ "$active" = no ]; then
-          systemctl reset-failed caddy || true
-          systemctl start caddy || echo 'could not restart Caddy during failed recovery' >&2
+      if [ "$was_active" = no ]; then
+        # Stopping needs no restored/validated files. A failed activity query
+        # cannot excuse leaving a candidate running against an inactive baseline.
+        if ! active=$(activity) || [ "$active" = yes ]; then
+          systemctl stop caddy || echo 'could not stop Caddy during failed recovery' >&2
+        fi
+      elif [ "${recovery_ready:-no}" = yes ]; then
+        # Starting is safe only after the entire old generation was restored
+        # and validated. Never start a partially restored mixture of generations.
+        if active=$(activity); then
+          if [ "$active" = no ]; then
+            systemctl reset-failed caddy || true
+            systemctl start caddy || echo 'could not restart Caddy during failed recovery' >&2
+          fi
         fi
       fi
     fi
     echo "Caddy recovery failed; retained recovery snapshot at $snapshot" >&2
   fi
+  relay_recovery_log
   exit "$status"
 }
 health() {
@@ -247,6 +301,8 @@ if [ "${1:-}" = recover ] || [ "${1:-}" = _recover ]; then
   fi
   recovery_valid=no
   recovery_ready=no
+  recovery_log_ready=no
+  if [ -e "$snapshot" ]; then recovery_output; fi
   trap recovery_failed EXIT
   if [ -e "$snapshot" ]; then restore; fi
   sweep
@@ -287,7 +343,7 @@ if [ -e "$snapshot" ]; then
       fi
       # Retry the installed generation, never downgrade a possibly successful
       # activation first. A known post-activation invocation need not restart.
-      current=$(invocation) || current=unknown
+      current=$(invocation)
       # An unreadable preflight is not a failed activation attempt.
       active=$(activity)
       trap on_error EXIT
@@ -295,7 +351,11 @@ if [ -e "$snapshot" ]; then
         systemctl restart caddy
       fi
       health
-      candidate_invocation=$(invocation) || candidate_invocation=unknown
+      # A metadata read failure after healthy runtime work is not evidence
+      # that the candidate failed. Preserve its durable intent for a retry.
+      trap - EXIT
+      candidate_invocation=$(invocation)
+      trap on_error EXIT
       write_manifest pending
       accept
       # This invocation already retried the pending deployment. Do not install
@@ -334,7 +394,9 @@ done
 restart=no
 for name in binary unit; do
   path=${!name}
-  if [ ! -f "$snapshot/$name" ] || ! cmp -s "$snapshot/$name" "$path"; then restart=yes; fi
+  previous="$snapshot/$name"
+  if [ -L "$previous" ]; then previous="$snapshot/$name.contents"; fi
+  if [ ! -f "$previous" ] || ! cmp -s "$previous" "$path"; then restart=yes; fi
 done
 systemctl daemon-reload
 active=$(activity)
@@ -348,6 +410,8 @@ fi
 write_manifest "$action"
 systemctl "$action" caddy
 health
-candidate_invocation=$(invocation) || candidate_invocation=unknown
+trap - EXIT
+candidate_invocation=$(invocation)
+trap on_error EXIT
 write_manifest pending
 accept
