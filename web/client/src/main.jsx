@@ -1113,17 +1113,20 @@ const SEND_ORDER = { to: 0, pad: 1, scan: 2, gift: 2, link: 3 };
 // payments kept are listed over the pad, every one paid by the slide. Or,
 // for a gift, the amount alone, and the link it makes. The contacts' two
 // actions go in the row above the tab bar (`foot`, which `onFoot` asks for).
-function SendFlow({ start, balance, price, header, foot, onFoot, contacts, onContact, onSend, onGift, onGiftLink, onDone }) {
+// The payments scheduled when Send last closed (`draft`, a ref the App
+// keeps) come back, unless Send opens with a request of its own.
+function SendFlow({ start, draft, balance, price, header, foot, onFoot, contacts, onContact, onSend, onGift, onGiftLink, onDone }) {
   const reduced = useReducedMotion();
+  const [restored] = useState(() => (!start.address && draft.current) || null);
   // "to" (the first step), "pad" (the second), "scan", "gift" (the pad
   // making a gift) or "link" (the gift made), and the side the view it
   // brought came in from.
-  const [view, setView] = useState({ mode: start.address ? "pad" : "to", side: 1 });
+  const [view, setView] = useState({ mode: start.address || restored?.list[restored.at].address ? "pad" : "to", side: 1 });
   const { mode, side } = view;
   const go = (next) => setView((v) => ({ mode: next, side: reduced ? 0 : SEND_ORDER[next] < SEND_ORDER[v.mode] ? -1 : 1 }));
   // The gift link being made, a promise.
   const [gift, setGift] = useState(null);
-  const [address, setAddress] = useState(start.address ?? "");
+  const [address, setAddress] = useState(start.address || restored?.list[restored.at].address || "");
   // The parsed request, or `{ link: true }` for a payment link; null while
   // there is none.
   const [recipient, setRecipient] = useState(null);
@@ -1159,10 +1162,10 @@ function SendFlow({ start, balance, price, header, foot, onFoot, contacts, onCon
   // amount, recipient }]`, the one at `at` on the pad (or on the first step,
   // being chosen), which holds its request and amount while it is on show;
   // its entry here is updated when the pad moves on.
-  const ids = useRef(1);
+  const ids = useRef(restored ? Math.max(...restored.list.map((p) => p.id)) + 1 : 1);
   const fresh = () => ({ id: ids.current++, address: "", amount: 0, recipient: null });
-  const [payments, setPayments] = useState(() => [fresh()]);
-  const [at, setAt] = useState(0);
+  const [payments, setPayments] = useState(() => restored?.list ?? [fresh()]);
+  const [at, setAt] = useState(restored?.at ?? 0);
   const many = payments.length > 1;
   const others = payments.reduce((sum, p, i) => (i === at ? sum : sum + p.amount), 0);
   const present = useIsPresent();
@@ -1206,10 +1209,12 @@ function SendFlow({ start, balance, price, header, foot, onFoot, contacts, onCon
       const arriving = awaitPaymentLink(link);
       pending.current = arriving;
       arriving.then(
-        (invoice) => {
+        async (invoice) => {
           if (pending.current !== arriving) return;
           setAddress(invoice);
-          setRecipient({});
+          // Read for the list; one that does not read is still paid as it came.
+          const request = await wallet.parseRequest(invoice).catch(() => ({}));
+          if (pending.current === arriving) setRecipient(request);
         },
         (e) => {
           if (pending.current !== arriving) return;
@@ -1249,6 +1254,7 @@ function SendFlow({ start, balance, price, header, foot, onFoot, contacts, onCon
 
   useEffect(() => {
     if (start.address) resolve(start.address);
+    else if (restored) show(restored.at, restored.list);
   }, []);
 
   useEffect(() => {
@@ -1328,6 +1334,17 @@ function SendFlow({ start, balance, price, header, foot, onFoot, contacts, onCon
 
   // The payments with the pad's own taken in.
   const withPad = () => payments.map((p, i) => (i === at ? { ...p, address, amount: sats, recipient } : p));
+
+  // What Send leaves behind for next time: the payments as they stand,
+  // unless they were sent or none has a payee yet.
+  const leaving = useRef(null);
+  leaving.current = sent ? null : { list: mode === "pad" ? withPad() : payments, at };
+  useEffect(
+    () => () => {
+      draft.current = leaving.current?.list.some((p) => p.address) ? leaving.current : null;
+    },
+    [],
+  );
 
   // The payments as they stand, for the list: the pad's own as it is, and
   // on the first step the one being chosen as it was kept, if it was.
@@ -1431,6 +1448,7 @@ function SendFlow({ start, balance, price, header, foot, onFoot, contacts, onCon
   // courier its proof goes to and the payee's message.
   const details = (p) => {
     const request = p.recipient;
+    if (request?.link) return "Waiting for the request";
     if (!request?.address) return "";
     const via = request.courier ? hostOf(request.courier) : "No courier";
     return [shortAddress(request.address), via, request.memo && `“${request.memo}”`].filter(Boolean).join(" · ");
@@ -1558,7 +1576,7 @@ function SendFlow({ start, balance, price, header, foot, onFoot, contacts, onCon
               )}
             </AnimatePresence>
             <div className="flex min-h-0 flex-1 flex-col pt-3">
-              <ContactRows contacts={named} empty={named.length === 0} onPick={(c) => resolve(c.request)} onEdit={edit} />
+              <ContactRows contacts={named} empty={named.length === 0} verb="Pay" onPick={(c) => resolve(c.request)} onEdit={edit} />
             </div>
           </Slide>
         )}
@@ -2431,7 +2449,7 @@ function MessageBox({ value, onChange }) {
 // The contacts as rows in Activity's frame, for Request: a tap picks one
 // to ask (only one with a request can be), its pen edits it. The faucet
 // and other contacts kept without a request are dimmed.
-function ContactRows({ contacts, empty, onPick, onEdit }) {
+function ContactRows({ contacts, empty, verb = "Ask", onPick, onEdit }) {
   return (
     <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
       {empty ? (
@@ -2444,7 +2462,7 @@ function ContactRows({ contacts, empty, onPick, onEdit }) {
             <PressDepth
               depth={0}
               onClick={() => (c.request ? onPick(c) : onEdit(c))}
-              aria-label={c.request ? `Ask ${c.name}` : `Edit ${c.name}`}
+              aria-label={c.request ? `${verb} ${c.name}` : `Edit ${c.name}`}
               wrapperClassName="min-w-0 flex-1"
               className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal! ${c.request ? "" : "opacity-50"}`}
             >
@@ -3147,6 +3165,8 @@ function App() {
   // Reduced motion: panes only fade.
   const shift = useReducedMotion() ? 0 : dir;
   const [sendStart, setSendStart] = useState({ address: "", key: 0 });
+  // The payments Send had scheduled when its tab was left, for its return.
+  const sendDraft = useRef(null);
   const [queued, setQueued] = useState(() => readJson(QUEUED_KEY, []));
   // Written only on a change: each write wakes every other tab.
   const updateQueued = (change) =>
@@ -3832,6 +3852,7 @@ function App() {
                     {tab === "send" && (
                       <SendFlow
                         start={sendStart}
+                        draft={sendDraft}
                         header={sendTop}
                         foot={sendFoot}
                         onFoot={setSendHasFoot}
