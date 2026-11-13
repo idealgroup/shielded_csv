@@ -3,7 +3,7 @@
 // (build.mjs), so Create on a first visit shows the wallet at once, before
 // any script has run.
 
-import { useCallback, useRef } from "react";
+import { useCallback, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { HoldToConfirm } from "./components/interior/hold-to-confirm";
 import { PressDepth } from "./components/interior/press-depth";
@@ -49,17 +49,37 @@ export function formatBtc(amount) {
   return "₿ " + Number(amount).toLocaleString("en-US").replace(/,/g, " ");
 }
 
+// The frame's height on a small phone, and what its width may be at most
+// for the height it gets: one width rules the page (the tab bar, Request's
+// card, the lists, the pads), so on a screen too short for the frame it
+// narrows as a whole, Request's code with it, rather than scrolling. The
+// card takes the frame's height less the buttons' top (20 px), the foot
+// row, the tab bar and the gaps (108 px), and holds its code under a notch
+// of 52 px with 8 px of padding each way: a frame `h` tall fits a code of
+// `h - 178` a side, in a card 18 px wider.
+export const FRAME_HEIGHT = 524;
+const widthFor = (height) => Math.max(260, height - 160);
+
 export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
   // The page never scrolls: the wallet is a block as tall as a small phone's
   // screen allows, centred, so a taller screen pads it above and below rather
   // than stretching it. Each tab's top section, its pane, the tab's own two
   // actions left and right (`foot`: Activity's backup and explorer, Request's
-  // import and history), and at the bottom, where the thumb is, the tab bar,
+  // share or contacts), and at the bottom, where the thumb is, the tab bar,
   // with nothing under it. The frame's fixed height keeps the bar in place
   // whatever the foot takes; a pane scrolls inside if it must.
+  const [maxWidth, setMaxWidth] = useState(480);
+  const frame = useCallback((el) => {
+    if (!el) return;
+    const fit = () => setMaxWidth(Math.min(480, widthFor(el.getBoundingClientRect().height)));
+    fit();
+    const watch = new ResizeObserver(fit);
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, []);
   return (
     <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
-      <div className="flex h-full max-h-[524px] min-h-0 flex-col">
+      <div ref={frame} style={{ maxWidth }} className="mx-auto flex h-full w-full max-h-[524px] min-h-0 flex-col">
         {/* Clipped at the sides only, where the top sections slide in and out:
             a digit rolling above or below the line must not be cut. */}
         <div className="relative h-[92px] shrink-0 overflow-x-clip">
