@@ -79,6 +79,7 @@ export async function welcome(request) {
   let answer = await createAnswer(undefined, request);
   if (answer.challenge) answer = await createAnswer(await solve(answer.challenge), request);
   if (answer.welcome !== true) throw welcomeFailure(answer.error);
+  return answer.payment_status;
 }
 
 // Retries always solve a challenge and never spend a free wallet creation.
@@ -87,4 +88,5 @@ export async function retryWelcome(request) {
   let answer = await createAnswer(undefined, request, WELCOME_RETRY);
   if (answer.challenge) answer = await createAnswer(await solve(answer.challenge), request, WELCOME_RETRY);
   if (answer.welcome !== true) throw welcomeFailure(answer.error);
+  return answer.payment_status;
 }

@@ -84,7 +84,7 @@ test("listener refusal classes survive the real challenged app-server exchange",
     posts++;
     res.setHeader("Content-Type", "application/json");
     res.writeHead(reason === "paid" ? 202 : reason === "request" ? 400 : 503);
-    res.end(JSON.stringify(reason === "paid" ? { queued: 0 } : { error: reason }));
+    res.end(JSON.stringify(reason === "paid" ? { queued: 0, payment_status: "redelivering" } : { error: reason }));
   });
   listener.listen(0, "127.0.0.1"); await once(listener, "listening");
   t.after(async () => { await new Promise(resolve => listener.close(resolve)); });
@@ -97,8 +97,30 @@ test("listener refusal classes survive the real challenged app-server exchange",
   }
   reason = "paid";
   assert.deepEqual(await call("/welcome-retry", { request: "saved-address", ...await solved() }),
-    { welcome: true }, "a paid address still reaches the listener without a balance precheck");
+    { welcome: true, payment_status: "redelivering" }, "a paid address still reaches the listener without a balance precheck");
   reason = "private listener text";
   assert.deepEqual(await call("/welcome-retry", { request: "saved-address", ...await solved() }),
     { welcome: false, error: "unavailable" });
+});
+
+test("only known payment statuses are forwarded from an accepted welcome", async t => {
+  let body;
+  const listener = http.createServer(async (req, res) => {
+    for await (const _ of req);
+    res.writeHead(202, { "Content-Type": "application/json" });
+    res.end(body);
+  });
+  listener.listen(0, "127.0.0.1"); await once(listener, "listening");
+  t.after(async () => { await new Promise(resolve => listener.close(resolve)); });
+  const call = await app(t, `http://127.0.0.1:${listener.address().port}/welcome`);
+  for (const payment_status of ["new", "pending", "redelivering"]) {
+    body = JSON.stringify({ queued: 1, payment_status });
+    assert.deepEqual(await call("/welcome-retry", { request: "saved-address", ...await solved() }),
+      { welcome: true, payment_status });
+  }
+  for (body of [JSON.stringify({ queued: 1, payment_status: "credited" }), JSON.stringify({ queued: 1, payment_status: 7 }),
+    JSON.stringify({ queued: 1 }), "not json"]) {
+    assert.deepEqual(await call("/welcome-retry", { request: "saved-address", ...await solved() }),
+      { welcome: true }, `dropped for ${body}`);
+  }
 });

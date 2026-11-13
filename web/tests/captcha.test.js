@@ -98,3 +98,10 @@ test("a malformed server response is reported without exposing an internal excep
   globalThis.fetch = async () => ({ ok: true, json: async () => null });
   await assert.rejects(retryWelcome("saved-address"), /Could not reach the server/);
 });
+
+test("retryWelcome preserves explicit payment statuses", async () => {
+  for (const payment_status of ["new", "pending", "redelivering"]) {
+    globalThis.fetch = async () => ({ ok: true, json: async () => ({ welcome: true, payment_status }) });
+    assert.equal(await retryWelcome("saved-address"), payment_status);
+  }
+});

@@ -37,7 +37,7 @@ use glass_wallet::storage::MemoryStorage;
 use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{Network, WalletService};
 
-use glass_cli::faucet::{DAY, Faucet, MAX_WELCOMES, Unwelcome};
+use glass_cli::faucet::{DAY, Faucet, MAX_WELCOMES, Unwelcome, WelcomeStatus};
 
 const WINDOW: u32 = MAX_ANCHOR_AGE;
 const AMOUNT: u64 = 100;
@@ -526,12 +526,16 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
         let (retry, parallel) = tokio::join!(welcome(&welcomes, &to), welcome(&welcomes, &to));
         assert_eq!(retry.0, StatusCode::ACCEPTED);
         assert_eq!(parallel.0, StatusCode::ACCEPTED);
-        assert_eq!(retry.1, serde_json::json!({ "queued": queued }));
+        assert_eq!(
+            retry.1,
+            serde_json::json!({ "queued": queued, "payment_status": "pending" })
+        );
+        assert_eq!(parallel.1["payment_status"], "pending");
         assert_eq!(
             (status, body),
             (
                 StatusCode::ACCEPTED,
-                serde_json::json!({ "queued": queued })
+                serde_json::json!({ "queued": queued, "payment_status": "new" })
             )
         );
         wallets.push(new);
@@ -793,13 +797,21 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
     let faucet = Faucet::open(payout_network, &section).await.unwrap();
     faucet.queue_welcome(&to).unwrap();
     faucet.pay_welcomes().await;
-    assert_eq!(faucet.queue_welcome(&to), Ok(0));
+    // Paid but not yet delivered: the first delivery is still under way.
+    assert_eq!(
+        faucet.queue_welcome_status(&to),
+        Ok((0, WelcomeStatus::Pending))
+    );
     drop(faucet);
     let faucet = Faucet::open(nodes.network.clone(), &section).await.unwrap();
     let mut changed =
         glass_wallet::request::PaymentRequest::parse(&to, nodes.network.chain).unwrap();
     changed.memo = Some("retry with a different memo".into());
-    assert_eq!(faucet.queue_welcome(&changed.encode().unwrap()), Ok(0));
+    // The undelivered state is rebuilt from persisted sent history.
+    assert_eq!(
+        faucet.queue_welcome_status(&changed.encode().unwrap()),
+        Ok((0, WelcomeStatus::Pending))
+    );
     faucet.pay_welcomes().await;
     if failed_submit {
         // Retry publication of the persisted coin, rather than paying again.
@@ -817,7 +829,16 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
         1
     );
     assert_eq!(recipient.balance(), Value(WELCOME));
-    assert_eq!(faucet.queue_welcome(&to), Ok(0));
+    let activity = recipient.history().to_vec();
+    assert_eq!(
+        faucet.queue_welcome_status(&to),
+        Ok((0, WelcomeStatus::Redelivering))
+    );
+    assert_eq!(
+        recipient.history(),
+        activity.as_slice(),
+        "acceptance is not a received payment"
+    );
     faucet.pay_welcomes().await;
     // No new sigil was made, so there is no second DA block to scan.
     faucet.settle().await;
@@ -830,6 +851,11 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
             .is_empty()
     );
     assert_eq!(recipient.balance(), Value(WELCOME));
+    assert_eq!(
+        recipient.history(),
+        activity.as_slice(),
+        "proof redelivery must not add Activity entries"
+    );
     drop(faucet);
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
