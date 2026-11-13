@@ -3392,7 +3392,13 @@ function App() {
   const askContact = async (contact, amount, memo) => {
     if (!contact) return showTab("activity");
     const entry = await createRequest(amount || null, memo);
-    await wallet.sendRequest(contact.request, entry.request);
+    try {
+      await wallet.sendRequest(contact.request, entry.request);
+    } catch (e) {
+      // Never sent: no row for it.
+      updateRequests((list) => list.filter((item) => item.request !== entry.request));
+      throw e;
+    }
     updateRequests((list) => list.map((e) => (e.request === entry.request ? { ...e, to: contact.name } : e)));
   };
 
