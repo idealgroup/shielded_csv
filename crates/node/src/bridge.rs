@@ -193,6 +193,7 @@ struct Store {
     records: Vec<Record>,
     file: Option<File>,
     write_failed: bool,
+    signing_order: Vec<Digest>,
 }
 
 impl Store {
@@ -294,6 +295,7 @@ impl Store {
                     return Err(invalid("a second payout of one claim"));
                 }
                 record.transaction = Some(SignedPayout { tx, fee });
+                self.signing_order.push(key);
             }
             LogEntry::Settled { key, state } => {
                 let key = parse_digest(&key).ok_or_else(|| invalid("bad key"))?;
@@ -424,9 +426,13 @@ pub struct Bridge<S: SigilStore> {
     payer: Option<Payer>,
     /// One payout pass at a time: two would spend the same outputs.
     paying: Mutex<()>,
-    /// Paid claims whose transaction this process has seen in a block: not
-    /// asked about again until restart.
-    confirmed: std::sync::Mutex<HashSet<Digest>>,
+    // Rebuilt on restart. Deep reorgs beyond six confirmations need an operator.
+    final_payouts: std::sync::Mutex<HashSet<Digest>>,
+    dust_reported: std::sync::Mutex<HashSet<Digest>>,
+    dust_deferred:
+        std::sync::Mutex<std::collections::HashMap<Digest, Vec<(::bitcoin::OutPoint, u64)>>>,
+    dust_impossible: std::sync::Mutex<HashSet<Digest>>,
+    retry_failures: std::sync::Mutex<std::collections::HashMap<Digest, String>>,
 }
 
 /// A shared bridge handle.
@@ -448,15 +454,26 @@ impl<S: SigilStore> Bridge<S> {
             store: std::sync::Mutex::new(Store::open(dir)?),
             payer: None,
             paying: Mutex::new(()),
-            confirmed: std::sync::Mutex::new(HashSet::new()),
+            final_payouts: Default::default(),
+            dust_reported: Default::default(),
+            dust_deferred: Default::default(),
+            dust_impossible: Default::default(),
+            retry_failures: Default::default(),
         })
     }
 
     /// Make the payouts as well as record them: each paid claim gets one
-    /// transaction from `payer`'s address ([`Bridge::pay`]).
-    pub fn with_payer(mut self, payer: Payer) -> Self {
+    /// transaction from `payer`'s address ([`Bridge::pay`]). Requires a durable
+    /// claim log; otherwise a restart could pay a withdrawal twice.
+    pub fn with_payer(mut self, payer: Payer) -> io::Result<Self> {
+        if self.store.lock().unwrap().file.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "broadcast payouts require a persistent bridge data_dir",
+            ));
+        }
         self.payer = Some(payer);
-        self
+        Ok(self)
     }
 
     /// The L1 key payouts are made from, if this bridge makes them.
@@ -755,15 +772,16 @@ impl<S: SigilStore> Bridge<S> {
 
     /// One payout pass, for a bridge with a payer; a no-op without one.
     ///
-    /// First every signed payout this process has not seen confirmed is
-    /// looked up, and broadcast again, unchanged, if the chain has it
+    /// Signed payouts are checked in signing order until six confirmations,
+    /// and broadcast again, unchanged, if the chain has them
     /// neither in a block nor in the mempool. Then each paid claim without
     /// a transaction gets one: built from the bridge's spendable outputs,
     /// logged, and only then broadcast. A crash between the log and the
     /// broadcast leaves a logged transaction the next pass broadcasts; one
     /// before the log leaves nothing outside this process, so building anew
-    /// is safe. The pass stops at the first chain or log failure and at a
-    /// shortfall of funds, leaving the rest for the next pass; a claim whose
+    /// is safe. Failed retries are isolated and retain their input reservations.
+    /// New payouts stop at a log failure or shortfall of funds; first broadcasts
+    /// are isolated like retries. A claim whose
     /// value cannot cover its own fee is skipped and stays unpaid on L1.
     ///
     /// Returns the txids broadcast for the first time.
@@ -779,29 +797,120 @@ impl<S: SigilStore> Bridge<S> {
             .collect();
         // The bridge's own transactions: their unconfirmed change is spendable.
         let mut own: HashSet<Txid> = HashSet::new();
-        for record in &paid {
-            let Some(signed) = &record.transaction else {
-                continue;
+        let order = self.store.lock().unwrap().signing_order.clone();
+        let by_key: std::collections::HashMap<_, _> = paid.iter().map(|r| (r.key, r)).collect();
+        let signed_records: Vec<_> = order
+            .iter()
+            .filter_map(|key| by_key.get(key).copied())
+            .collect();
+        let mut reserved: HashSet<_> = signed_records
+            .iter()
+            .flat_map(|r| {
+                r.transaction
+                    .as_ref()
+                    .unwrap()
+                    .tx
+                    .input
+                    .iter()
+                    .map(|input| input.previous_output)
+            })
+            .collect();
+        own.extend(
+            signed_records
+                .iter()
+                .map(|r| r.transaction.as_ref().unwrap().txid()),
+        );
+        let unsigned: Vec<_> = paid
+            .iter()
+            .filter(|r| {
+                if r.transaction.is_some() || self.dust_impossible.lock().unwrap().contains(&r.key)
+                {
+                    return false;
+                }
+                if r.claim.coin().amount.0 < Payer::minimum_value(&r.claim.opening.script) {
+                    self.dust_impossible.lock().unwrap().insert(r.key);
+                    if self.dust_reported.lock().unwrap().insert(r.key) {
+                        eprintln!(
+                            "bridge: withdrawal {} cannot cover the minimum fee and dust limit",
+                            hex::encode(r.key)
+                        );
+                    }
+                    return false;
+                }
+                true
+            })
+            .collect();
+        let mut snapshot = None;
+        if !unsigned.is_empty()
+            || signed_records
+                .iter()
+                .any(|r| !self.final_payouts.lock().unwrap().contains(&r.key))
+        {
+            snapshot = match payer.payout_snapshot().await {
+                Ok(snapshot) => Some(snapshot),
+                Err(error) => {
+                    eprintln!("bridge: payout recheck unavailable: {error}");
+                    None
+                }
             };
-            let txid = signed.txid();
-            own.insert(txid);
-            if self.confirmed.lock().unwrap().contains(&record.key) {
-                continue;
-            }
-            if payer.is_confirmed(txid).await? {
-                self.confirmed.lock().unwrap().insert(record.key);
-            } else if !payer.is_ingested(txid).await? {
-                payer.broadcast(&signed.tx).await?;
-                payer.wait_until_ingested(txid).await?;
-                println!(
-                    "bridge: broadcast payout {txid} again for withdrawal {}",
-                    hex::encode(record.key)
-                );
+            if let Some((mempool, tip)) = &snapshot {
+                for record in signed_records {
+                    if self.final_payouts.lock().unwrap().contains(&record.key) {
+                        continue;
+                    }
+                    let signed = record.transaction.as_ref().unwrap();
+                    let result = async {
+                        match payer
+                            .payout_depth(signed.txid(), mempool.as_ref(), *tip)
+                            .await?
+                        {
+                            Some(depth) if depth >= 6 => {
+                                self.final_payouts.lock().unwrap().insert(record.key);
+                            }
+                            Some(_) => {}
+                            None => {
+                                payer.broadcast(&signed.tx).await?;
+                                payer.wait_until_ingested(signed.txid()).await?;
+                            }
+                        }
+                        Ok::<_, PayoutError>(())
+                    }
+                    .await;
+                    let mut failures = self.retry_failures.lock().unwrap();
+                    match result {
+                        Err(error) => {
+                            let message = error.to_string();
+                            if failures.get(&record.key) != Some(&message) {
+                                eprintln!(
+                                    "bridge: payout {} retry failed: {message}",
+                                    signed.txid()
+                                );
+                                failures.insert(record.key, message);
+                            }
+                        }
+                        Ok(()) => {
+                            failures.remove(&record.key);
+                        }
+                    }
+                }
             }
         }
         let mut sent = Vec::new();
-        for record in paid.iter().filter(|r| r.transaction.is_none()) {
-            let utxos = payer.utxos(&own).await?;
+        let mut utxos = if unsigned.is_empty() {
+            Vec::new()
+        } else {
+            payer
+                .utxos(&own, snapshot.as_ref().and_then(|(pool, _)| pool.as_ref()))
+                .await?
+                .into_iter()
+                .filter(|(outpoint, _)| !reserved.contains(outpoint))
+                .collect::<Vec<_>>()
+        };
+        for record in unsigned {
+            utxos.sort_unstable();
+            if self.dust_deferred.lock().unwrap().get(&record.key) == Some(&utxos) {
+                continue;
+            }
             let signed = match payer.build(
                 &utxos,
                 &record.claim.opening.script,
@@ -810,10 +919,16 @@ impl<S: SigilStore> Bridge<S> {
             ) {
                 Ok(signed) => signed,
                 Err(e @ PayoutError::BelowDust { .. }) => {
-                    eprintln!(
-                        "bridge: withdrawal {} has no payout: {e}",
-                        hex::encode(record.key)
-                    );
+                    self.dust_deferred
+                        .lock()
+                        .unwrap()
+                        .insert(record.key, utxos.clone());
+                    if self.dust_reported.lock().unwrap().insert(record.key) {
+                        eprintln!(
+                            "bridge: withdrawal {} has no payout: {e}",
+                            hex::encode(record.key)
+                        );
+                    }
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -834,11 +949,39 @@ impl<S: SigilStore> Bridge<S> {
                     .find(|r| r.key == record.key)
                     .expect("paid records are never removed");
                 held.transaction = Some(signed.clone());
+                store.signing_order.push(record.key);
             }
+            reserved.extend(signed.tx.input.iter().map(|input| input.previous_output));
             own.insert(txid);
-            payer.broadcast(&signed.tx).await?;
-            payer.wait_until_ingested(txid).await?;
-            sent.push(txid);
+            utxos.retain(|(outpoint, _)| !reserved.contains(outpoint));
+            let result = async {
+                payer.broadcast(&signed.tx).await?;
+                payer.wait_until_ingested(txid).await
+            }
+            .await;
+            match result {
+                Ok(()) => {
+                    // Only expose change after backend ingestion; failed first
+                    // broadcasts retain inputs but cannot fund dependent claims.
+                    for (vout, output) in signed.tx.output.iter().enumerate().skip(2) {
+                        if output.script_pubkey == payer.change_script() {
+                            utxos.push((
+                                ::bitcoin::OutPoint::new(txid, vout as u32),
+                                output.value.to_sat(),
+                            ));
+                        }
+                    }
+                    sent.push(txid);
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    eprintln!("bridge: payout {txid} first broadcast failed: {message}");
+                    self.retry_failures
+                        .lock()
+                        .unwrap()
+                        .insert(record.key, message);
+                }
+            }
         }
         Ok(sent)
     }
@@ -900,6 +1043,8 @@ struct TransactionResponse {
     txid: String,
     /// Satoshis of fee, taken from the withdrawal's value.
     fee: u64,
+    /// Total mining fee, including any discarded bridge change.
+    transaction_fee: u64,
     /// Satoshis the script receives.
     paid: u64,
 }
@@ -908,7 +1053,8 @@ impl TransactionResponse {
     fn of(record: &Record) -> Option<Self> {
         record.transaction.as_ref().map(|signed| Self {
             txid: signed.txid().to_string(),
-            fee: signed.fee,
+            fee: record.claim.coin().amount.0 - signed.paid(),
+            transaction_fee: signed.fee,
             paid: signed.paid(),
         })
     }
@@ -1208,6 +1354,477 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("glass-bridge-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[tokio::test]
+    async fn broadcasting_requires_a_durable_claim_log() {
+        use crate::da::network::{BitcoinNetwork, RpcConfig};
+        let payer = || {
+            Payer::new(
+                SecretKey::from_slice(&[7; 32]).unwrap(),
+                &BitcoinNetwork::regtest(RpcConfig::new("http://127.0.0.1:18443")),
+            )
+        };
+        let bridge = Bridge::open(
+            config(1),
+            Arc::new(Mutex::new(range_vrpc())),
+            PublicationIndex::default(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(bridge.with_payer(payer()), Err(e) if e.kind() == io::ErrorKind::InvalidInput)
+        );
+        let dir = temp_dir("durable-payer");
+        let bridge = Bridge::open(
+            config(1),
+            Arc::new(Mutex::new(range_vrpc())),
+            PublicationIndex::default(),
+            Some(&dir),
+        )
+        .unwrap();
+        assert!(bridge.with_payer(payer()).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A signed but never broadcast transaction survives reopening, and a
+    /// previously confirmed transaction lost in a reorg is sent again verbatim.
+    #[tokio::test]
+    async fn logged_payout_recovers_before_broadcast_and_after_a_reorg() {
+        use crate::da::network::test_esplora;
+        use ::bitcoin::{OutPoint, Txid, hashes::Hash};
+        use axum::routing::{get, post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let status = Arc::new(AtomicUsize::new(0)); // absent, confirmed, server error
+        let broadcasts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let app = Router::new()
+            .route("/blocks/tip/height", get(|| async { "1" }))
+            .route("/tx/{txid}/status", get({
+                let status = status.clone();
+                move || { let status = status.clone(); async move {
+                    match status.load(Ordering::SeqCst) {
+                        0 => (StatusCode::OK, r#"{"confirmed":false}"#.to_string()),
+                        1 => (StatusCode::OK, r#"{"confirmed":true,"block_height":1,"block_hash":"0000000000000000000000000000000000000000000000000000000000000001","block_time":1}"#.to_string()),
+                        3 => (StatusCode::OK, r#"{"confirmed":true}"#.to_string()),
+                        _ => (StatusCode::INTERNAL_SERVER_ERROR, "unavailable".to_string()),
+                    }
+                }}
+            }))
+            .route("/address/{address}/txs/mempool", get(|| async { "[]" }))
+            .route("/tx", post({
+                let status = status.clone(); let broadcasts = broadcasts.clone();
+                move |body: String| { let status = status.clone(); let broadcasts = broadcasts.clone(); async move {
+                    broadcasts.lock().unwrap().push(body);
+                    status.store(1, Ordering::SeqCst);
+                    "ok"
+                }}
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = test_esplora(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let payer = || Payer::new(SecretKey::from_slice(&[7; 32]).unwrap(), &backend);
+        let dir = temp_dir("payout-recovery");
+        let (opening, coin) = withdrawal(p2wpkh(8), 8, 5_000, 8);
+        let (vrpc, pending, sigil_bundle) = sender(&[coin], 0);
+        let nullifier = pending.nullifier();
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let index = PublicationIndex::default();
+        let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir)).unwrap();
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending)),
+            opening,
+        };
+        bridge.submit(claim.clone()).await.unwrap();
+        vrpc.lock().await.ingest_block(2, [sigil_bundle]);
+        let root = vrpc.lock().await.inclusion(nullifier).unwrap().root;
+        land(&index, 2, root, nullifier);
+        assert_eq!(bridge.settle().await.unwrap().paid, vec![claim.key()]);
+        let signed = payer()
+            .build(
+                &[(OutPoint::new(Txid::from_byte_array([1; 32]), 0), 5_100)],
+                &claim.opening.script,
+                5_000,
+                &claim.key(),
+            )
+            .unwrap();
+        bridge
+            .store
+            .lock()
+            .unwrap()
+            .append(&LogEntry::Signed {
+                key: hex::encode(claim.key()),
+                transaction: serialize_hex(&signed.tx),
+                fee: signed.fee,
+            })
+            .unwrap();
+        drop(bridge); // crash after sync, before broadcast
+        let bridge = Bridge::open(config(1), vrpc, index, Some(&dir))
+            .unwrap()
+            .with_payer(payer())
+            .unwrap();
+        assert_eq!(
+            payer().payout_depth(signed.txid(), None, 1).await.unwrap(),
+            None
+        );
+
+        bridge.pay().await.unwrap();
+        let response = TransactionResponse::of(&bridge.record(&claim.key()).unwrap()).unwrap();
+        assert_eq!(response.paid + response.fee, 5_000);
+        assert_eq!(response.transaction_fee, response.fee + 100);
+        bridge.pay().await.unwrap(); // observes confirmation
+        assert_eq!(broadcasts.lock().unwrap().len(), 1);
+        status.store(0, Ordering::SeqCst); // reorg and mempool eviction
+        bridge.pay().await.unwrap();
+        assert_eq!(
+            *broadcasts.lock().unwrap(),
+            vec![serialize_hex(&signed.tx); 2]
+        );
+        status.store(2, Ordering::SeqCst);
+        assert!(payer().payout_depth(signed.txid(), None, 1).await.is_err());
+        bridge.pay().await.unwrap();
+        assert_eq!(broadcasts.lock().unwrap().len(), 2);
+        assert_eq!(bridge.retry_failures.lock().unwrap().len(), 1);
+        bridge.pay().await.unwrap();
+        assert_eq!(bridge.retry_failures.lock().unwrap().len(), 1);
+        status.store(3, Ordering::SeqCst);
+        assert_eq!(
+            payer()
+                .payout_depth(signed.txid(), None, 100)
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        bridge.pay().await.unwrap();
+        assert!(bridge.retry_failures.lock().unwrap().is_empty());
+        assert!(bridge.final_payouts.lock().unwrap().is_empty());
+        assert_eq!(broadcasts.lock().unwrap().len(), 2);
+        server.abort();
+        drop(bridge);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retries_follow_signing_order_isolate_conflicts_and_stop_at_depth_six() {
+        use crate::da::network::test_esplora;
+        use ::bitcoin::{OutPoint, Txid, hashes::Hash};
+        use axum::routing::{get, post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct Chain {
+            known: HashSet<Txid>,
+            attempts: Vec<Txid>,
+            parent: Option<Txid>,
+            child: Option<Txid>,
+            conflict: Option<Txid>,
+            fail_first: bool,
+        }
+        let chain = Arc::new(std::sync::Mutex::new(Chain::default()));
+        let pools = Arc::new(AtomicUsize::new(0));
+        let utxo_queries = Arc::new(AtomicUsize::new(0));
+        let queries = Arc::new(AtomicUsize::new(0));
+        let tip = Arc::new(AtomicUsize::new(1));
+        let app = Router::new()
+            .route("/address/{address}/utxo", get({
+                let utxo_queries = utxo_queries.clone();
+                move || { let utxo_queries = utxo_queries.clone(); async move {
+                utxo_queries.fetch_add(1, Ordering::SeqCst);
+                // The first funding output belongs to the conflicted payout.
+                // A new payout must reserve it and use the independent output.
+                Json(vec![
+                    serde_json::json!({"txid": hex::encode([2; 32]), "vout": 0, "value": 10000, "status": {"confirmed": true, "block_height": 1, "block_hash": hex::encode([9; 32]), "block_time": 1}}),
+                    serde_json::json!({"txid": hex::encode([3; 32]), "vout": 0, "value": 10000, "status": {"confirmed": true, "block_height": 1, "block_hash": hex::encode([9; 32]), "block_time": 1}}),
+                    serde_json::json!({"txid": hex::encode([4; 32]), "vout": 0, "value": 10000, "status": {"confirmed": true, "block_height": 1, "block_hash": hex::encode([9; 32]), "block_time": 1}}),
+                    serde_json::json!({"txid": hex::encode([5; 32]), "vout": 0, "value": 10000, "status": {"confirmed": true, "block_height": 1, "block_hash": hex::encode([9; 32]), "block_time": 1}}),
+                ])
+            }}}))
+            .route("/blocks/tip/height", get({
+                let tip = tip.clone();
+                move || { let tip = tip.clone(); async move { tip.load(Ordering::SeqCst).to_string() } }
+            }))
+            .route("/address/{address}/txs/mempool", get({
+                let pools = pools.clone();
+                move || { let pools = pools.clone(); async move { pools.fetch_add(1, Ordering::SeqCst); "[]" } }
+            }))
+            .route("/tx/{txid}/status", get({
+                let chain = chain.clone(); let queries = queries.clone();
+                move |axum::extract::Path(txid): axum::extract::Path<Txid>| {
+                    let chain = chain.clone(); let queries = queries.clone();
+                    async move {
+                        queries.fetch_add(1, Ordering::SeqCst);
+                        if chain.lock().unwrap().known.contains(&txid) {
+                            (StatusCode::OK, r#"{"confirmed":true,"block_height":1,"block_hash":"0000000000000000000000000000000000000000000000000000000000000001","block_time":1}"#)
+                        } else { (StatusCode::OK, r#"{"confirmed":false}"#) }
+                    }
+                }
+            }))
+            .route("/tx", post({
+                let chain = chain.clone();
+                move |body: String| { let chain = chain.clone(); async move {
+                    let tx: ::bitcoin::Transaction = deserialize_hex(&body).unwrap();
+                    let txid = tx.compute_txid();
+                    let mut chain = chain.lock().unwrap();
+                    chain.attempts.push(txid);
+                    if Some(txid) == chain.conflict || (Some(txid) == chain.child && !chain.known.contains(&chain.parent.unwrap())) {
+                        return (StatusCode::BAD_REQUEST, "missing or spent inputs");
+                    }
+                    if chain.fail_first && Some(txid) != chain.parent && Some(txid) != chain.child {
+                        chain.fail_first = false;
+                        return (StatusCode::BAD_REQUEST, "first broadcast rejected");
+                    }
+                    chain.known.insert(txid);
+                    (StatusCode::OK, "ok")
+                }}
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = test_esplora(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let payer = || Payer::new(SecretKey::from_slice(&[7; 32]).unwrap(), &backend);
+        let dir = temp_dir("signing-order");
+        let mut policy = config(1);
+        policy.policy.min_value = Value(1);
+        let withdrawals: Vec<_> = (1..=6)
+            .map(|i| withdrawal(p2wpkh(i), i, if i == 6 { 400 } else { 5_000 }, i))
+            .collect();
+        let coins: Vec<_> = withdrawals.iter().map(|(_, coin)| *coin).collect();
+        let (vrpc, _, sigil_bundle) = sender(&coins, 0);
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let index = PublicationIndex::default();
+        let bridge = Bridge::open(policy.clone(), vrpc.clone(), index.clone(), Some(&dir)).unwrap();
+        let mut claims = Vec::new();
+        for (i, (opening, _)) in withdrawals.into_iter().enumerate() {
+            let (_, pending, _) = sender(&coins, i);
+            let claim = WithdrawalClaim {
+                handoff: CoinHandoff::Pending(Box::new(pending)),
+                opening,
+            };
+            bridge.submit(claim.clone()).await.unwrap();
+            claims.push(claim);
+        }
+        let nullifier = match &claims[0].handoff {
+            CoinHandoff::Pending(p) => p.nullifier(),
+            _ => unreachable!(),
+        };
+        vrpc.lock().await.ingest_block(2, [sigil_bundle]);
+        let root = vrpc.lock().await.inclusion(nullifier).unwrap().root;
+        land(&index, 2, root, nullifier);
+        assert_eq!(bridge.settle().await.unwrap().paid.len(), 6);
+        let parent = payer()
+            .build(
+                &[(OutPoint::new(Txid::from_byte_array([1; 32]), 0), 20_000)],
+                &claims[1].opening.script,
+                5_000,
+                &claims[1].key(),
+            )
+            .unwrap();
+        let child = payer()
+            .build(
+                &[(OutPoint::new(parent.txid(), 2), 15_000)],
+                &claims[0].opening.script,
+                5_000,
+                &claims[0].key(),
+            )
+            .unwrap();
+        let conflict = payer()
+            .build(
+                &[(OutPoint::new(Txid::from_byte_array([2; 32]), 0), 10_000)],
+                &claims[2].opening.script,
+                5_000,
+                &claims[2].key(),
+            )
+            .unwrap();
+        // Conflict first, then parent, then child; arrival order was child, parent, conflict.
+        for (claim, signed) in [
+            (&claims[2], &conflict),
+            (&claims[1], &parent),
+            (&claims[0], &child),
+        ] {
+            bridge
+                .store
+                .lock()
+                .unwrap()
+                .append(&LogEntry::Signed {
+                    key: hex::encode(claim.key()),
+                    transaction: serialize_hex(&signed.tx),
+                    fee: signed.fee,
+                })
+                .unwrap();
+        }
+        drop(bridge);
+        let bridge = Bridge::open(policy.clone(), vrpc, index, Some(&dir))
+            .unwrap()
+            .with_payer(payer())
+            .unwrap();
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.fail_first = true;
+            chain.parent = Some(parent.txid());
+            chain.child = Some(child.txid());
+            chain.conflict = Some(conflict.txid());
+        }
+        let sent = bridge.pay().await.unwrap();
+        let new = bridge
+            .record(&claims[3].key())
+            .unwrap()
+            .transaction
+            .unwrap();
+        assert_eq!(
+            new.tx.input[0].previous_output.txid,
+            Txid::from_byte_array([3; 32]),
+            "a failed retry retains its input reservation"
+        );
+        let next = bridge
+            .record(&claims[4].key())
+            .unwrap()
+            .transaction
+            .unwrap();
+        assert_eq!(
+            next.tx.input[0].previous_output.txid,
+            Txid::from_byte_array([4; 32]),
+            "the snapshot must not allow reuse of a newly signed input"
+        );
+        assert_eq!(
+            sent,
+            vec![next.txid()],
+            "first broadcast failure must not stop the next independent payout"
+        );
+        assert_eq!(utxo_queries.load(Ordering::SeqCst), 1);
+        assert!(
+            bridge
+                .retry_failures
+                .lock()
+                .unwrap()
+                .contains_key(&claims[3].key())
+        );
+        assert_eq!(
+            chain.lock().unwrap().attempts,
+            vec![
+                conflict.txid(),
+                parent.txid(),
+                child.txid(),
+                new.txid(),
+                next.txid()
+            ]
+        );
+        assert_eq!(
+            pools.load(Ordering::SeqCst),
+            1,
+            "one mempool snapshot, including broadcast polling"
+        );
+        // Once all five reach six confirmations, subsequent passes do no chain queries.
+        chain.lock().unwrap().known.insert(conflict.txid());
+        chain.lock().unwrap().known.insert(new.txid());
+        tip.store(6, Ordering::SeqCst);
+        bridge.pay().await.unwrap();
+        let before = queries.load(Ordering::SeqCst);
+        bridge.pay().await.unwrap();
+        assert_eq!(queries.load(Ordering::SeqCst), before);
+        assert_eq!(pools.load(Ordering::SeqCst), 2);
+        assert!(
+            bridge
+                .record(&claims[5].key())
+                .unwrap()
+                .transaction
+                .is_none()
+        );
+        assert!(
+            bridge
+                .dust_impossible
+                .lock()
+                .unwrap()
+                .contains(&claims[5].key())
+        );
+        bridge
+            .ledger
+            .lock()
+            .await
+            .ingest_block(3, [bundle(&[sigil(2_000_000)])]);
+        bridge.pay().await.unwrap();
+        assert_eq!(
+            pools.load(Ordering::SeqCst),
+            2,
+            "a new block does not retry an intrinsically too-small claim"
+        );
+        server.abort();
+        drop(bridge);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fee_limited_claim_retries_when_inputs_change_without_a_new_block() {
+        use crate::da::network::test_esplora;
+        use axum::routing::{get, post};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let consolidated = Arc::new(AtomicBool::new(false));
+        let broadcast = Arc::new(AtomicBool::new(false));
+        let app = Router::new()
+            .route("/blocks/tip/height", get(|| async { "2" }))
+            .route("/address/{address}/txs/mempool", get(|| async { "[]" }))
+            .route("/address/{address}/utxo", get({
+                let consolidated = consolidated.clone();
+                move || { let consolidated = consolidated.clone(); async move {
+                    let (count, value) = if consolidated.load(Ordering::SeqCst) { (1, 2_000) } else { (20, 50) };
+                    Json((0..count).map(|i| serde_json::json!({"txid": hex::encode([i + 1; 32]), "vout": 0, "value": value, "status": {"confirmed": true, "block_height": 1, "block_hash": hex::encode([9;32]), "block_time": 1}})).collect::<Vec<_>>())
+                }}
+            }))
+            .route("/tx/{txid}/status", get({
+                let broadcast = broadcast.clone();
+                move || { let broadcast = broadcast.clone(); async move {
+                    if broadcast.load(Ordering::SeqCst) { r#"{"confirmed":true,"block_height":2}"# } else { r#"{"confirmed":false}"# }
+                }}
+            }))
+            .route("/tx", post(move || { let broadcast = broadcast.clone(); async move { broadcast.store(true, Ordering::SeqCst); "ok" } }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = test_esplora(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = temp_dir("fee-input-layout");
+        let (opening, coin) = withdrawal(p2wpkh(8), 8, 1_000, 8);
+        let (vrpc, pending, sigil_bundle) = sender(&[coin], 0);
+        let nullifier = pending.nullifier();
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let index = PublicationIndex::default();
+        let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir))
+            .unwrap()
+            .with_payer(Payer::new(
+                SecretKey::from_slice(&[7; 32]).unwrap(),
+                &backend,
+            ))
+            .unwrap();
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending)),
+            opening,
+        };
+        bridge.submit(claim.clone()).await.unwrap();
+        vrpc.lock().await.ingest_block(2, [sigil_bundle]);
+        let root = vrpc.lock().await.inclusion(nullifier).unwrap().root;
+        land(&index, 2, root, nullifier);
+        bridge.settle().await.unwrap();
+        assert!(bridge.pay().await.unwrap().is_empty());
+        assert_eq!(
+            bridge
+                .dust_deferred
+                .lock()
+                .unwrap()
+                .get(&claim.key())
+                .unwrap()
+                .len(),
+            20
+        );
+        assert!(bridge.pay().await.unwrap().is_empty());
+        assert!(
+            !bridge
+                .dust_impossible
+                .lock()
+                .unwrap()
+                .contains(&claim.key())
+        );
+        consolidated.store(true, Ordering::SeqCst);
+        assert_eq!(bridge.pay().await.unwrap().len(), 1);
+        assert!(bridge.record(&claim.key()).unwrap().transaction.is_some());
+        assert_eq!(vrpc.lock().await.tip_height(), Some(2));
+        server.abort();
+        drop(bridge);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

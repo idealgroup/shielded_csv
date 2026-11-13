@@ -151,7 +151,7 @@ impl NetworkArgs {
             backup: courier.clone(),
             courier,
             chain: match file.da.as_deref() {
-                Some("mutinynet") => Chain::Test,
+                Some("mutinynet" | "regtest") => Chain::Test,
                 _ => Chain::Local,
             },
             validator: self
@@ -342,6 +342,7 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
     } = args;
     let file = Config::load(config.as_deref())?;
     let network = network.network(&file)?;
+    let withdrawal_network = withdrawal_network(file.da.as_deref(), network.chain);
     let keyfile = keyfile
         .or(file.wallet.keyfile)
         .unwrap_or_else(|| PathBuf::from(".data/wallet.bin"));
@@ -403,7 +404,7 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
             to,
             amount,
             timeout,
-        } => withdraw(&mut wallet, &to, amount, timeout).await,
+        } => withdraw(&mut wallet, &to, amount, timeout, withdrawal_network).await,
         Commands::Withdrawals => withdrawals(&mut wallet).await,
         Commands::History => {
             history(&wallet);
@@ -827,14 +828,22 @@ fn l1_network(chain: Chain) -> Option<L1Network> {
     }
 }
 
+fn withdrawal_network(da: Option<&str>, chain: Chain) -> Option<L1Network> {
+    if da == Some("regtest") {
+        Some(L1Network::Regtest)
+    } else {
+        l1_network(chain)
+    }
+}
+
 async fn withdraw(
     wallet: &mut WalletService,
     to: &str,
     amount: u64,
     timeout: u64,
+    address_network: Option<L1Network>,
 ) -> anyhow::Result<()> {
-    let script = script_of_address(to, l1_network(wallet.network().chain))
-        .with_context(|| format!("--to {to}"))?;
+    let script = script_of_address(to, address_network).with_context(|| format!("--to {to}"))?;
     let withdrawn = wallet
         .withdraw(
             script,
@@ -1057,6 +1066,46 @@ fn parse_key(flag: &str, s: &str) -> anyhow::Result<XOnlyPublicKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regtest_uses_test_requests_and_checks_regtest_addresses() {
+        #[derive(clap::Parser)]
+        struct Args {
+            #[command(flatten)]
+            network: NetworkArgs,
+        }
+        let args = <Args as clap::Parser>::try_parse_from(["wallet"]).unwrap();
+        let file = Config {
+            da: Some("regtest".into()),
+            ..Config::default()
+        };
+        let network = args.network.network(&file).unwrap();
+        assert_eq!(network.chain, Chain::Test);
+        assert!(
+            PaymentRequest::new(network.chain, glass_core::resource::id::Address([0x11; 32]))
+                .encode()
+                .unwrap()
+                .starts_with("tscsv1")
+        );
+        let expected = withdrawal_network(file.da.as_deref(), network.chain);
+        assert_eq!(expected, Some(L1Network::Regtest));
+        let pair = bitcoin::secp256k1::Keypair::from_secret_key(
+            bitcoin::secp256k1::SECP256K1,
+            &bitcoin::secp256k1::SecretKey::from_slice(&[7; 32]).unwrap(),
+        );
+        for chain in [L1Network::Bitcoin, L1Network::Signet, L1Network::Regtest] {
+            let address = bitcoin::Address::p2tr(
+                bitcoin::secp256k1::SECP256K1,
+                pair.x_only_public_key().0,
+                None,
+                chain,
+            );
+            assert_eq!(
+                script_of_address(&address.to_string(), expected).is_ok(),
+                chain == L1Network::Regtest
+            );
+        }
+    }
 
     #[test]
     fn incoming_output_shows_one_payment_per_coin_identifier() {

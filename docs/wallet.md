@@ -846,7 +846,10 @@ the publisher accepted the sigil. The opening and signed state remain persisted;
 a publication retry resends that signed state rather than creating another coin.
 The CLI is `wallet withdraw --to <address|hex script> --amount <sats>` and
 `wallet withdrawals`; an address is checked against the DA chain's network
-(mainnet for `scsv`, signet for `tscsv`, any for a local ledger).
+(signet for Mutinynet, regtest for `da = "regtest"`). Both Bitcoin test chains
+use the `tscsv` payment-request prefix; only memory DA uses local `rscsv`.
+Raw hex scripts have no address-network check. A memory ledger accepts
+addresses from any network.
 
 Withdrawal protocol compatibility: consensus version 11 adds the three withdrawal
 hash domains and claim/acknowledgement encodings over version 10. Sigil ingestion

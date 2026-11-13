@@ -123,6 +123,12 @@ pub enum BitcoinNetwork {
     Regtest(RpcBackend),
 }
 
+/// One address-mempool snapshot shared by payout recovery and input selection.
+pub struct PayoutMempool {
+    txids: HashSet<Txid>,
+    spent: HashSet<OutPoint>,
+}
+
 impl BitcoinNetwork {
     /// The hosted Mutinynet esplora endpoint.
     pub fn mutinynet_esplora() -> Result<Self, DaError> {
@@ -258,7 +264,7 @@ impl BitcoinNetwork {
                 if in_mempool {
                     return Ok(true);
                 }
-                Ok(esplora.client.get_tx_status(&txid).await?.confirmed)
+                esplora_confirmed(&esplora.client, txid).await
             }
             Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
                 let node = rpc.node().await?;
@@ -284,25 +290,102 @@ impl BitcoinNetwork {
         }
     }
 
-    /// Whether `txid` is in a block of the best chain. `address`/`descriptor`
-    /// identify the key whose watch-only wallet an RPC backend answers from,
-    /// so the transaction must pay to or spend from that address.
-    pub async fn is_confirmed(
+    /// Snapshot the address mempool once for a payout pass (RPC uses direct
+    /// per-transaction lookups instead of an address index).
+    pub async fn payout_mempool(
+        &self,
+        address: &Address,
+    ) -> Result<Option<PayoutMempool>, DaError> {
+        match self {
+            Self::MutinynetEsplora(esplora) => {
+                let transactions = esplora.client.get_mempool_address_txs(address).await?;
+                Ok(Some(PayoutMempool {
+                    txids: transactions.iter().map(|tx| tx.txid).collect(),
+                    spent: transactions
+                        .iter()
+                        .flat_map(|tx| tx.vin.iter().map(|vin| OutPoint::new(vin.txid, vin.vout)))
+                        .collect(),
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub async fn payout_utxos(
+        &self,
+        address: &Address,
+        descriptor: &str,
+        mempool: Option<&PayoutMempool>,
+    ) -> Result<Vec<(OutPoint, u64, bool)>, DaError> {
+        match (self, mempool) {
+            (Self::MutinynetEsplora(esplora), Some(pool)) => Ok(esplora
+                .client
+                .get_address_utxos(address)
+                .await?
+                .into_iter()
+                .map(|u| {
+                    (
+                        OutPoint::new(u.txid, u.vout),
+                        u.value.to_sat(),
+                        u.status.confirmed,
+                    )
+                })
+                .filter(|(outpoint, _, _)| !pool.spent.contains(outpoint))
+                .collect()),
+            _ => self.spendable_utxos(address, descriptor).await,
+        }
+    }
+
+    /// None means absent; Some(0) means unconfirmed, otherwise confirmation depth.
+    pub async fn payout_depth(
         &self,
         txid: Txid,
         address: &Address,
         descriptor: &str,
-    ) -> Result<bool, DaError> {
+        mempool: Option<&PayoutMempool>,
+        tip: u32,
+    ) -> Result<Option<u32>, DaError> {
         match self {
             Self::MutinynetEsplora(esplora) => {
-                Ok(esplora.client.get_tx_status(&txid).await?.confirmed)
+                if mempool.is_some_and(|pool| pool.txids.contains(&txid)) {
+                    return Ok(Some(0));
+                }
+                match esplora.client.get_tx_status(&txid).await {
+                    Ok(status) => Ok(if status.confirmed {
+                        Some(
+                            status
+                                .block_height
+                                .map_or(1, |height| tip.saturating_sub(height) + 1),
+                        )
+                    } else if mempool.is_some() {
+                        None // The address snapshot already ruled out mempool membership.
+                    } else {
+                        // Some Esplora instances return confirmed:false for unknown txids.
+                        checked(txid, esplora.client.get_tx(&txid).await?)?.map(|_| 0)
+                    }),
+                    Err(esplora_client::Error::HttpResponse { status: 404, .. }) => Ok(None),
+                    Err(error) => Err(error.into()),
+                }
             }
             Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
+                let node = rpc.node().await?;
                 let wallet = rpc.wallet(descriptor, address).await?;
-                blocking(move || match wallet.get_transaction(&txid, Some(true)) {
-                    Ok(tx) => Ok(tx.info.confirmations > 0),
-                    Err(e) if rpc_error_code(&e) == Some(RPC_INVALID_ADDRESS_OR_KEY) => Ok(false),
-                    Err(e) => Err(e.into()),
+                blocking(move || {
+                    match wallet.get_transaction(&txid, Some(true)) {
+                        Ok(tx) if tx.info.confirmations > 0 => {
+                            return Ok(Some(tx.info.confirmations as u32));
+                        }
+                        Ok(_) => {}
+                        Err(e) if rpc_error_code(&e) == Some(RPC_INVALID_ADDRESS_OR_KEY) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                    match node.get_mempool_entry(&txid) {
+                        Ok(_) => Ok(Some(0)),
+                        Err(e) if rpc_error_code(&e) == Some(RPC_INVALID_ADDRESS_OR_KEY) => {
+                            Ok(None)
+                        }
+                        Err(e) => Err(e.into()),
+                    }
                 })
                 .await
             }
@@ -556,6 +639,29 @@ fn setup_watch_wallet(
     Ok(wallet)
 }
 
+// An unknown transaction is absent, including a payout logged before its first
+// broadcast. Other HTTP failures must still stop the pass.
+async fn esplora_confirmed(
+    client: &AsyncClient<DefaultSleeper>,
+    txid: Txid,
+) -> Result<bool, DaError> {
+    match client.get_tx_status(&txid).await {
+        Ok(status) => Ok(status.confirmed),
+        Err(esplora_client::Error::HttpResponse { status: 404, .. }) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_esplora(url: &str) -> BitcoinNetwork {
+    BitcoinNetwork::MutinynetEsplora(EsploraBackend {
+        client: EsploraBuilder::new(url)
+            .max_retries(0)
+            .build_async()
+            .unwrap(),
+    })
+}
+
 /// Run a blocking bitcoincore-rpc call on tokio's blocking pool.
 async fn blocking<T, F>(f: F) -> Result<T, DaError>
 where
@@ -589,6 +695,100 @@ mod tests {
             input: vec![],
             output: vec![],
         }
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_status_alone_does_not_establish_transaction_presence() {
+        use ::bitcoin::{TxIn, TxOut};
+        use axum::{Router, http::StatusCode, routing::get};
+        let tx = Transaction {
+            input: vec![TxIn::default()],
+            output: vec![TxOut::NULL],
+            ..empty_tx(0)
+        };
+        let txid = tx.compute_txid();
+        let raw = ::bitcoin::consensus::encode::serialize(&tx);
+        let app = Router::new()
+            .route(
+                "/tx/{txid}/status",
+                get(|| async { r#"{"confirmed":false}"# }),
+            )
+            .route(
+                "/tx/{txid}/raw",
+                get(
+                    move |axum::extract::Path(asked): axum::extract::Path<Txid>| {
+                        let raw = raw.clone();
+                        async move {
+                            if asked == txid {
+                                (StatusCode::OK, raw)
+                            } else {
+                                (StatusCode::NOT_FOUND, b"unknown".to_vec())
+                            }
+                        }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = test_esplora(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let key = ::bitcoin::secp256k1::Keypair::from_secret_key(
+            ::bitcoin::secp256k1::SECP256K1,
+            &::bitcoin::secp256k1::SecretKey::from_slice(&[7; 32]).unwrap(),
+        );
+        let address = Address::p2tr(
+            ::bitcoin::secp256k1::SECP256K1,
+            key.x_only_public_key().0,
+            None,
+            Network::Signet,
+        );
+        let missing = empty_tx(1).compute_txid();
+        assert_eq!(
+            backend
+                .payout_depth(missing, &address, "", None, 1)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            backend
+                .payout_depth(txid, &address, "", None, 1)
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        let pool = PayoutMempool {
+            txids: HashSet::from([txid]),
+            spent: HashSet::new(),
+        };
+        assert_eq!(
+            backend
+                .payout_depth(missing, &address, "", Some(&pool), 1)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            backend
+                .payout_depth(txid, &address, "", Some(&pool), 1)
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        let payer = crate::payout::Payer::new(
+            ::bitcoin::secp256k1::SecretKey::from_slice(&[7; 32]).unwrap(),
+            &backend,
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(30),
+                payer.wait_until_ingested(missing)
+            )
+            .await
+            .is_err(),
+            "a missing transaction must not be accepted as ingested"
+        );
+        payer.wait_until_ingested(txid).await.unwrap();
+        server.abort();
     }
 
     /// A transaction other than the one asked for is refused; the one asked

@@ -213,7 +213,8 @@ pub struct BridgeSection {
     pub data_dir: Option<PathBuf>,
     /// The bridge's funded L1 key (hex, 32 bytes). Set, the bridge makes
     /// each payout as a Bitcoin transaction from this key's P2TR address,
-    /// which needs a Bitcoin DA backend; unset, payouts are recorded only.
+    /// which needs a Bitcoin DA backend and a persistent `data_dir`; unset,
+    /// payouts are recorded only.
     /// `GLASS_BRIDGE_PAYOUT_SECRET` in the environment may hold it instead.
     /// Test keys only, and not the DA `secret`: both would spend the same
     /// outputs.

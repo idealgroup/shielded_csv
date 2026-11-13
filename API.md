@@ -172,10 +172,13 @@ an unterminated final record; corrupt complete records still fail startup.
 | `GET /health` | `200 OK`; `503` after a claim-log write failure, with restart required. |
 | `GET /status` | `{ bridge, receipt_key, depth, scripts, min_value, claims, paid, payouts, address? }`: the bridge's x-only key (hex), the receipt key it checks pending coins against, the depth `D`, the script types it pays (`p2wpkh`, `p2wsh`, `p2tr`, `p2pkh`, `p2sh`), its minimum in satoshis, and how many claims it holds and has paid. `payouts` is `"recorded"`, or `"broadcast"` with the `address` payouts are made from. |
 | `POST /claims` | Octet-stream body: the claim. `201` acknowledged or `200` already held (including paid claims, returning the stored acknowledgement and payout without another write or payout), JSON `{ key, acknowledgement, new, state, payout? }` (`state` one of `acknowledged`, `paid`, `expired`, `rejected`; hex throughout). `400` not a claim; `422` refused, with the reason as text: the handoff does not verify, the opening is not of the coin's recipient, the script or value fails the policy and the bridge holds no claim for the coin (a key it already holds was admitted under an earlier policy and is not refused under a later one), the receipt is not the network's, the proof's anchor is unknown here, or the attempt cannot replace the held claim. `500` the claim could not be durably logged. |
-| `GET /claims/{key}` | `{ key, script, value, acknowledgement, received_at, state, payout?, reason?, txid?, fee?, paid? }`; `404` unknown. A `paid` claim's `payout` is `{ key, script, value, anchor, height, confirmations, recorded_at }`: what the L1 transaction carries, the DA block it was recorded against and its confirmations then. Once a broadcasting bridge has signed the payout transaction, `txid` names it, `fee` is its fee and `paid` what the script receives, in satoshis. |
-| `GET /payouts` | Every payout recorded, oldest first; each with `txid`, `fee` and `paid` once its transaction is signed. |
+| `GET /claims/{key}` | `{ key, script, value, acknowledgement, received_at, state, payout?, reason?, txid?, fee?, transaction_fee?, paid? }`; `404` unknown. A `paid` claim's `payout` is `{ key, script, value, anchor, height, confirmations, recorded_at }`: what the L1 transaction carries, the DA block it was recorded against and its confirmations then. Once a broadcasting bridge has signed the payout transaction, `txid` names it, `fee` is the fee deducted from the withdrawal, `transaction_fee` the total mining fee, and `paid` what the script receives, in satoshis. |
+| `GET /payouts` | Every payout recorded, oldest first; each with `txid`, `fee`, `transaction_fee` and `paid` once its transaction is signed. |
 
 ### Payout transactions
+
+Broadcast mode requires `[bridge] data_dir` so paid keys and signed transactions
+survive restarts. This is checked before backend startup and catch-up.
 
 A bridge with `[bridge] payout_secret` pays from that key's P2TR key-path
 address, which stands in for the spec's bridge script: it is a single hot key,
@@ -184,20 +187,40 @@ value. After each settlement pass it makes one transaction per paid claim:
 
 | Output | Script | Value |
 |---|---|---|
-| 0 | the withdrawal's script | the coin's value less the transaction's fee (1 sat/vB) |
+| 0 | the withdrawal's script | the coin's value less the size fee (1 sat/vB) |
 | 1 | `OP_RETURN` and the 32-byte withdrawal key | 0 |
 | 2 | the bridge's address | the change, omitted when it would be dust and left to the fee |
 
-So a payout takes the coin's value out of the bridge's balance, not more. It
+The withdrawal pays only the size fee: `paid + fee == value`. Any omitted dust
+change is paid by the bridge in addition, so `transaction_fee` includes both
+the withdrawal fee and the bridge's discarded change. The signed log retains
+the total mining fee; the API derives the withdrawal fee from its value and
+the signed output, including for existing logs. A payout consumes the coin's
+value plus any discarded bridge change. It
 spends confirmed outputs and the unconfirmed change of its own payouts. The
 signed transaction is appended to `withdrawals.jsonl` (a `signed` event) before
-its first broadcast. Every pass looks up each logged payout that this process
-has not yet seen in a block and broadcasts the same transaction again if the
-chain has it in neither a block nor the mempool; a payout is never rebuilt, so
-a withdrawal has at most one transaction across failures and restarts. A pass
-stops when the address cannot fund the next payout or the chain backend fails,
-and resumes on the next. A claim whose value cannot cover the fee and the
-script's dust limit stays recorded without a transaction. Payouts are not
+its first broadcast. Each pass checks logged payouts in signing order, so a
+parent is rebroadcast before a payout that spends its change. Esplora's address
+mempool and UTXO list are each fetched once per pass. The local input pool is
+updated after each signed transaction, adding change only after ingestion.
+Failed retries
+are reported when their error changes and skipped; a successful retry resets
+that warning suppression. Their inputs remain reserved, while independent
+payouts can proceed. A payout is never rebuilt, so a withdrawal has at most one
+transaction across failures and restarts.
+
+Payouts are rechecked until six confirmations. Once that depth is observed,
+the process stops checking that transaction; restarting clears this cache and
+checks every logged payout again. A deeper reorg may require operator recovery.
+New payouts stop when the address cannot fund the next payout or a log write
+fails. First broadcast/ingestion failures are isolated just like retries; their
+inputs remain reserved and independent claims can proceed in the same pass.
+A claim whose value cannot cover
+the fee and the script's dust limit stays recorded without a transaction; its
+warning is emitted at most once per process. Claims below the one-input/no-change
+minimum are skipped without chain queries
+for the rest of the process. Other fee-limited claims are rebuilt only when
+the available input layout changes. A block alone does not trigger a rebuild. Payouts are not
 rolled back: a reorganisation that removes a paid sigil's block leaves the
 transaction standing, and one that conflicts a logged payout's inputs needs an
 operator. On an RPC backend the bridge keeps its own watch-only wallet,

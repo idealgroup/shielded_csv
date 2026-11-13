@@ -199,6 +199,7 @@ min_value = 1000
 # Output script types paid; default the native segwit types
 scripts = ["p2wpkh", "p2wsh", "p2tr"]
 # Where the claim log lives; in memory only when unset
+# Required when payout_secret is set: preserves paid keys and signed payouts.
 data_dir = ".data/bridge"
 # Funded L1 key (hex, 32 bytes): set, each payout is also made, as a Bitcoin
 # transaction from this key's P2TR address (printed at startup, and `address`

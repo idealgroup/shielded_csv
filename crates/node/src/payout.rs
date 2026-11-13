@@ -37,7 +37,7 @@ use ::bitcoin::{
 };
 
 use crate::da::annex::{DaError, KEY_SPEND_WITNESS_WEIGHT, taproot_key_spend_sign};
-use crate::da::network::BitcoinNetwork;
+use crate::da::network::{BitcoinNetwork, PayoutMempool};
 use glass_core::hash::Digest;
 
 /// The watch-only wallet an RPC backend keeps for the bridge's address,
@@ -160,16 +160,57 @@ impl Payer {
     /// outputs of its own payouts (`own`), which is its change. A payment
     /// anyone else sent that is still in the mempool is left alone: its
     /// sender could replace it and take a payout down with it.
-    pub async fn utxos(&self, own: &HashSet<Txid>) -> Result<Vec<(OutPoint, u64)>, DaError> {
+    pub async fn utxos(
+        &self,
+        own: &HashSet<Txid>,
+        mempool: Option<&PayoutMempool>,
+    ) -> Result<Vec<(OutPoint, u64)>, DaError> {
         let utxos = self
             .backend
-            .spendable_utxos(&self.address(), &self.descriptor)
+            .payout_utxos(&self.address(), &self.descriptor, mempool)
             .await?;
         Ok(utxos
             .into_iter()
             .filter(|(outpoint, _, confirmed)| *confirmed || own.contains(&outpoint.txid))
             .map(|(outpoint, sats, _)| (outpoint, sats))
             .collect())
+    }
+
+    /// Minimum fee with one input, no change, and the mandatory key output.
+    /// No input selection can make a smaller standard payout at our fee rate.
+    pub fn minimum_fee(script: &[u8]) -> u64 {
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![
+                TxOut {
+                    value: Amount::ZERO,
+                    script_pubkey: ScriptBuf::from_bytes(script.to_vec()),
+                },
+                TxOut {
+                    value: Amount::ZERO,
+                    script_pubkey: ScriptBuf::new_op_return([0; 32]),
+                },
+            ],
+        };
+        (tx.weight().to_wu() + 2 + KEY_SPEND_WITNESS_WEIGHT.to_wu()).div_ceil(4)
+    }
+
+    pub fn minimum_value(script: &[u8]) -> u64 {
+        Self::minimum_fee(script)
+            + ScriptBuf::from_bytes(script.to_vec())
+                .minimal_non_dust()
+                .to_sat()
+    }
+
+    pub fn change_script(&self) -> ScriptBuf {
+        self.address().script_pubkey()
     }
 
     /// Build and sign the payout of `value` to `script` for withdrawal
@@ -265,17 +306,19 @@ impl Payer {
         self.backend.broadcast(tx).await
     }
 
-    /// Whether `txid` is in the mempool or a block.
-    pub async fn is_ingested(&self, txid: Txid) -> Result<bool, DaError> {
-        self.backend
-            .is_ingested(txid, &self.address(), &self.descriptor)
-            .await
+    pub async fn payout_snapshot(&self) -> Result<(Option<PayoutMempool>, u32), DaError> {
+        let mempool = self.backend.payout_mempool(&self.address()).await?;
+        Ok((mempool, self.backend.tip_height().await?))
     }
 
-    /// Whether `txid` is in a block of the best chain.
-    pub async fn is_confirmed(&self, txid: Txid) -> Result<bool, DaError> {
+    pub async fn payout_depth(
+        &self,
+        txid: Txid,
+        mempool: Option<&PayoutMempool>,
+        tip: u32,
+    ) -> Result<Option<u32>, DaError> {
         self.backend
-            .is_confirmed(txid, &self.address(), &self.descriptor)
+            .payout_depth(txid, &self.address(), &self.descriptor, mempool, tip)
             .await
     }
 
@@ -283,7 +326,7 @@ impl Payer {
     /// payout's inputs exclude what it spends.
     pub async fn wait_until_ingested(&self, txid: Txid) -> Result<(), PayoutError> {
         for _ in 0..INGEST_ATTEMPTS {
-            if self.is_ingested(txid).await? {
+            if self.payout_depth(txid, None, 0).await?.is_some() {
                 return Ok(());
             }
             tokio::time::sleep(INGEST_POLL).await;
@@ -369,6 +412,17 @@ mod tests {
         let size_fee = signed.tx.weight().to_wu().div_ceil(4);
         assert_eq!(signed.paid(), 10_000 - size_fee);
         assert_eq!(signed.fee, size_fee + 100);
+        assert_eq!(size_fee, Payer::minimum_fee(&p2wpkh()));
+        let minimum = Payer::minimum_value(&p2wpkh());
+        assert!(
+            payer()
+                .build(&[utxo(2, minimum)], &p2wpkh(), minimum, &[2; 32])
+                .is_ok()
+        );
+        assert!(matches!(
+            payer().build(&[utxo(2, minimum)], &p2wpkh(), minimum - 1, &[2; 32]),
+            Err(PayoutError::BelowDust { .. })
+        ));
     }
 
     #[test]

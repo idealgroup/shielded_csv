@@ -470,7 +470,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                 .bridge
                 .payout_secret
                 .clone()
-                .or_else(|| std::env::var(BRIDGE_PAYOUT_SECRET_ENV).ok())
+                .or_else(|| secret_from_env(BRIDGE_PAYOUT_SECRET_ENV, file.bridge.enable))
                 .map(|hex| {
                     SecretKey::from_str(&hex).context("parsing [bridge] payout_secret as a hex key")
                 })
@@ -568,6 +568,9 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         bitcoind,
     };
     if let Some(payout_key) = settings.bridge.as_ref().and_then(|b| b.payout_key) {
+        if settings.bridge.as_ref().unwrap().data_dir.is_none() {
+            anyhow::bail!("[bridge] payout_secret requires a persistent data_dir");
+        }
         if settings.da == "memory" {
             anyhow::bail!(
                 "[bridge] payout_secret broadcasts payouts on the DA chain, and da = \"memory\" \
@@ -1822,18 +1825,18 @@ where
         fn paying<S: glass_core::ledger::SigilStore>(
             bridge: Bridge<S>,
             payer: Option<Payer>,
-        ) -> Arc<Bridge<S>> {
-            Arc::new(match payer {
-                Some(payer) => bridge.with_payer(payer),
+        ) -> std::io::Result<Arc<Bridge<S>>> {
+            Ok(Arc::new(match payer {
+                Some(payer) => bridge.with_payer(payer)?,
                 None => bridge,
-            })
+            }))
         }
         match handle.clone() {
             WindowHandle::Pruned(v) => {
                 let bridge = paying(
                     Bridge::open(config, v, services.index.clone(), cfg.data_dir.as_deref())?,
                     payer,
-                );
+                )?;
                 bridge::spawn_settler(bridge.clone());
                 set.spawn(async move { bridge::serve(bridge, &addr).await });
             }
@@ -1841,7 +1844,7 @@ where
                 let bridge = paying(
                     Bridge::open(config, v, services.index.clone(), cfg.data_dir.as_deref())?,
                     payer,
-                );
+                )?;
                 bridge::spawn_settler(bridge.clone());
                 set.spawn(async move { bridge::serve(bridge, &addr).await });
             }
@@ -2089,6 +2092,60 @@ mod publication_recovery_tests;
 mod tests {
     use super::*;
     use glass_core::testing::{bundle, sigil, sigil_anchored, test_publisher};
+
+    #[test]
+    fn service_secrets_are_not_read_when_disabled() {
+        assert_eq!(secret_from_env("PATH", Some(false)), None);
+        assert_eq!(secret_from_env("PATH", None), None);
+        assert_eq!(
+            secret_from_env("PATH", Some(true)),
+            std::env::var("PATH").ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_payout_key_without_storage_is_refused_before_backend_startup() {
+        let path = std::env::temp_dir().join(format!(
+            "glass-payout-no-storage-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+da = "regtest"
+[bitcoind]
+url = "http://127.0.0.1:1"
+[publisher]
+enable = true
+[bridge]
+enable = true
+payout_secret = "{}"
+"#,
+                "07".repeat(32)
+            ),
+        )
+        .unwrap();
+        let error = run(NodeArgs {
+            config: Some(path.clone()),
+            da: None,
+            da_publish: None,
+            uniqueness_window: None,
+            max_anchor_age: None,
+            secret: None,
+            marker: None,
+            scan_start_height: None,
+            validator_secret: None,
+            sequencing: None,
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "[bridge] payout_secret requires a persistent data_dir"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
 
     /// Under validator sequencing the validator orders what the publisher
     /// admits, so a node that publishes must run it; and a node that does
