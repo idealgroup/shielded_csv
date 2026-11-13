@@ -88,6 +88,8 @@ use std::collections::HashSet;
 
 /// Basename of the JSON-lines log the bridge persists to.
 pub const LOG_FILE: &str = "withdrawals.jsonl";
+/// Stable lock file, held for the lifetime of a persistent bridge store.
+const LOCK_FILE: &str = "withdrawals.lock";
 /// Largest claim body accepted: a handoff with its Merkle paths, and room
 /// for a PCD-sized proof.
 pub const MAX_CLAIM_BYTES: usize = 512 * 1024;
@@ -194,6 +196,8 @@ struct Store {
     file: Option<File>,
     write_failed: bool,
     signing_order: Vec<Digest>,
+    // Drop after the log handle; never unlink a lock file another opener can use.
+    _lock: Option<File>,
 }
 
 impl Store {
@@ -203,7 +207,27 @@ impl Store {
         };
         let path: PathBuf = dir.join(LOG_FILE);
         std::fs::create_dir_all(dir)?;
-        let mut store = Self::default();
+        // Lock before reading, creating or repairing the log. Each store's
+        // in-memory paid set must have exactly one writer across processes.
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock = options.open(dir.join(LOCK_FILE))?;
+        lock.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("another bridge is using {}", dir.display()),
+            ),
+            std::fs::TryLockError::Error(error) => error,
+        })?;
+        let mut store = Self {
+            _lock: Some(lock),
+            ..Self::default()
+        };
         let existed = path.exists();
         let existing = match File::open(&path) {
             Ok(file) => Some(file),
@@ -1930,6 +1954,64 @@ mod tests {
         assert_eq!(vrpc.lock().await.tip_height(), Some(2));
         server.abort();
         drop(bridge);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn claim_log_excludes_other_openers_and_reopens_after_release() {
+        const CHILD_DIR: &str = "GLASS_TEST_BRIDGE_LOCK_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            assert!(
+                matches!(Store::open(Some(Path::new(&dir))), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            );
+            return;
+        }
+        let dir = temp_dir("exclusive-store");
+        let mut first = Store::open(Some(&dir)).unwrap();
+        // The second opener must not replay or truncate an incomplete write
+        // belonging to the active owner, even from a different process.
+        let tail = b"{\"event\":";
+        first.file.as_mut().unwrap().write_all(tail).unwrap();
+        first.file.as_mut().unwrap().sync_data().unwrap();
+        assert!(
+            matches!(Store::open(Some(&dir)), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "bridge::tests::claim_log_excludes_other_openers_and_reopens_after_release",
+                "--nocapture",
+            ])
+            .env(CHILD_DIR, &dir)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "child lock check: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert_eq!(std::fs::read(dir.join(LOG_FILE)).unwrap(), tail);
+        drop(first);
+        let reopened = Store::open(Some(&dir)).unwrap();
+        assert_eq!(std::fs::metadata(dir.join(LOG_FILE)).unwrap().len(), 0);
+        drop(reopened);
+        assert!(
+            dir.join(LOCK_FILE).exists(),
+            "the stable lock file is retained after release"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_replay_releases_the_bridge_store_lock() {
+        let dir = temp_dir("lock-replay-error");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(LOG_FILE), b"invalid\n").unwrap();
+        assert!(
+            matches!(Store::open(Some(&dir)), Err(error) if error.kind() == io::ErrorKind::InvalidData)
+        );
+        std::fs::write(dir.join(LOG_FILE), b"").unwrap();
+        drop(Store::open(Some(&dir)).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
